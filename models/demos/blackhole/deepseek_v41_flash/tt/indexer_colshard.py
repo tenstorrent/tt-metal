@@ -126,6 +126,11 @@ def cs_cand_pk(sc, lids, colid, cols):
         ttnn.Shape([R, 1, 1, 3 * K // 2]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     u32, bf = ttnn.uint32, ttnn.bfloat16
+    split = int(os.environ.get("DSV41_FZ_SDPA_CANDPK_SPLIT", "3"))
+    # DSV41_FZ_SDPA_CANDPK=1 (default off): the whole score row in one read, the K ids of a row over `split` cores (same output)
+    if os.environ.get("DSV41_FZ_SDPA_CANDPK", "0") == "1" and K % 32 == 0 and n * 2 <= 262144 and R * split <= 120:
+        _cs_cand_pk_fast(sc, lids, colid, pk, R, n, K, cols, split)
+        return pk
     _cs_prog(
         "cs_cand_pk.cpp",
         mesh,
@@ -138,6 +143,47 @@ def cs_cand_pk(sc, lids, colid, cols):
         0xC53,
     )
     return pk
+
+
+def _cs_cand_pk_fast(sc, lids, colid, pk, R, n, K, cols, split):
+    """cs_cand_pk with the whole score row fetched by ONE NoC read (the stock kernel issues K serial 64 B reads per row on one core)
+    and the K ids of a row over ``split`` cores (idx_cs_kernels/cs_cand_pk_fast.cpp, from lane kattn 87201482209)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _cb, _hash
+    from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import _merged_set
+
+    mesh = sc.device()
+    grid = mesh.compute_with_storage_grid_size()
+    cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][: R * split]
+    cset = _merged_set(cores)
+    kp = -(-(K // 32) // split) * 32  # (largest part)
+    u32, bf = ttnn.uint32, ttnn.bfloat16
+    cbs = [
+        _cb(cset, 0, 1, kp * 4, u32),
+        _cb(cset, 1, 1, n * 2, bf),
+        _cb(cset, 2, 1, kp * 2, bf),
+        _cb(cset, 3, 1, kp * 4, u32),
+        _cb(cset, 4, 1, 64, u32),
+    ]
+    kern = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/cs_cand_pk_fast.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cset,
+        compile_time_args=[0, 1, 2, 3, 4, K, cols, n, split] + _acc(sc) + _acc(lids) + _acc(colid) + _acc(pk),
+        runtime_args=ttnn.RuntimeArgs(),
+        common_runtime_args=[
+            sc.buffer_address(),
+            lids.buffer_address(),
+            colid.buffer_address(),
+            pk.buffer_address(),
+            int(grid.x),
+        ],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(
+        0xC54, R, K, n, cols, split, tuple(_acc(sc)), tuple(_acc(lids)), tuple(_acc(colid)), tuple(_acc(pk))
+    )
+    ttnn.generic_op([sc, lids, colid, pk], prog)
 
 
 def cs_final(pos, cand, max_id=0):
@@ -188,7 +234,10 @@ def cs_merge_fast(ix, consts, sr, R, n, vl):
         push = idx_push.get_push(sr.device(), R, k)
         push(pk)
         if use_sel3:
-            return idx_push.cs_sel3(push, k, int(ix.n_alloc) * cols)  # wait + merge top-k + final stage in one program
+            # DSV41_FZ_SDPA_SEL3N=1 (default off): the id-sort bitmap spans the scored slots (n per column) instead of the whole
+            # allocated slab: every candidate id is < n * cols, so the output is the same, its loops shrink with the context
+            mx = int(n if os.environ.get("DSV41_FZ_SDPA_SEL3N", "0") == "1" else ix.n_alloc) * cols
+            return idx_push.cs_sel3(push, k, mx)  # wait + merge top-k + final stage in one program
         cv, ci = idx_push.cs_wait(push, k)  # == the two all_gathers below
     else:
         vals, gids = cs_cand(sr, lids, consts["col_u32"], cols)

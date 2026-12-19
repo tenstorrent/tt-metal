@@ -83,6 +83,7 @@ def test_fzs_idx_long(mesh_device):
     )
     os.environ["DSV41_IDX_CS_PUSH"] = os.environ["DSV41_IDX_SEL3"] = "1"
     g = torch.Generator().manual_seed(11)
+    nbad = [0]
     for ratio in RATIOS:
         n_alloc = (
             -(-(1048576 // ratio + 32) // 32) * 32 // cols
@@ -125,5 +126,19 @@ def test_fzs_idx_long(mesh_device):
                     res[f"push_sel3_s{st}"] = traced_us(md, ps)
                     res[f"chain_s{st}"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
                 os.environ["DSV41_SEL3_STAGE"] = "3"
+                # levers: ids bit-exact against the stock chain (every chip), traced chain time
+                os.environ["DSV41_FZ_SDPA_CANDPK"] = os.environ["DSV41_FZ_SDPA_SEL3N"] = "0"
+                ref = [
+                    ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(cs_merge_fast(ix, consts, d, R, n, vl))
+                ]
+                for arm, (cp, s3) in {"candpk": ("1", "0"), "sel3n": ("0", "1"), "both": ("1", "1")}.items():
+                    os.environ["DSV41_FZ_SDPA_CANDPK"], os.environ["DSV41_FZ_SDPA_SEL3N"] = cp, s3
+                    got = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(cs_merge_fast(ix, consts, d, R, n, vl))]
+                    ok = all(torch.equal(a, b) for a, b in zip(ref, got))
+                    nbad[0] += not ok
+                    res[f"lever_{arm}"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
+                    res[f"exact_{arm}"] = float(ok)
+                os.environ["DSV41_FZ_SDPA_CANDPK"] = os.environ["DSV41_FZ_SDPA_SEL3N"] = "0"
                 print("FZI " + tag + " " + " ".join(f"{k}={v:.1f}" for k, v in res.items()), flush=True)
-    print("FZI_DONE", flush=True)
+    print(f"FZI_DONE inexact={nbad[0]}", flush=True)
+    assert nbad[0] == 0
