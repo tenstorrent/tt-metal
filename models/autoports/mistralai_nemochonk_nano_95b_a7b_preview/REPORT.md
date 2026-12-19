@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served (API tests, bench, gpqa198, swe100 at B=16, WORKERS=16) at RC commit 9b84ca68c38, queued 07:27Z behind rc_decode3 | started 2026-12-19T07:27Z | next: fix what the evals find; qlnx; B=1 MoE packer; batched prefill (ROWINV); served re-captures (served_diag3) | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job held: DRAM OOM in server warm-up at RC defaults (served_diag3: _mqa_prefill_stable temporaries, 96 MB with 29 MB/bank free); fix by the MQA prefill agent, then a server warm-up check | started 2026-12-19T08:00Z | next: rc_served (API, bench, gpqa198, swe100 at B=16) | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -282,6 +282,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   teacher-forced whole-model check (mqa_sel24m3) puts fused vs interim within bounds and the failure also hits interim
   with sel24; a teacher-forced A/B with a row-independence check (active rows with and without inactive rows) is queued
   to decide whether this is a served-path defect. B=16 speed at these lengths: fused 16.66 vs interim 19.60 ms/step.
+- 08:00Z rc_served stopped before it got the device: served_diag3 (2d2d0fdf179, model code = RC apart from opt-in files) died
+  in server warm-up with a DRAM OOM in warm_p0_shapes -> _mqa_prefill_stable (prefill.py:660, the top-k keep mask):
+  100663296 B requested across 8 banks, 29 MB/bank free, largest free block 12.3 MB, KV pool 9232 blocks, on the chunk
+  shape after T0 5120. served_warm (bf16 indexer, the warm-up flags opt-in) had passed. A request of that shape would
+  fail the same way, so this is a served defect. Fix: bound the stable path's [rows, keys] temporaries; then a server
+  warm-up check at the RC config.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
