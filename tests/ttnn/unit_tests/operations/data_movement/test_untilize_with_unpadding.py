@@ -892,6 +892,52 @@ def test_untilize_with_unpadding_multicore_nd_shard_to_legacy_shard(
         assert_equal(input_torch_tensor[slices], ttnn.to_torch(ttnn_output_tensor))
 
 
+# Each core's compute block count must cover the shards its reader/writer walk (i, i + num_cores, ...): CONTIGUOUS_1D
+# with a partly padded last shard, and DRAM input over every bank (launched on the banks' worker cores).
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1", "dram_all_banks"])
+@pytest.mark.parametrize(
+    "distribution_strategy",
+    [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D],
+    ids=["round_robin_1d", "contiguous_1d"],
+)
+@pytest.mark.parametrize(
+    "height, shard_height, op",
+    [
+        (64, 32, "untilize_with_unpadding"),  # whole shards
+        (96, 64, "untilize_with_unpadding"),  # the last shard along the height is half padding
+        (90, 64, "untilize_with_unpadding"),  # same, and the tile padding is cropped
+        (90, 64, "to_layout"),  # to_layout to ROW_MAJOR crops the tile padding through untilize_with_unpadding
+    ],
+)
+def test_untilize_with_unpadding_multicore_nd_shard_per_core_block_count(
+    device, buffer_type, distribution_strategy, height, shard_height, op
+):
+    torch.manual_seed(0)
+    num_cores = device.dram_grid_size().x if buffer_type == ttnn.BufferType.DRAM else 2
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+    # 4 shards per core, as CONTIGUOUS_1D requires a whole number per core
+    tensor_shape = [num_cores, 2, height, 64]
+    nd_shard_spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, shard_height, 64]), grid, ttnn.ShardOrientation.ROW_MAJOR, distribution_strategy
+    )
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(buffer_type, nd_shard_spec),
+    )
+
+    if op == "to_layout":
+        output_tensor = ttnn.to_layout(input_tensor, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        output_tensor = ttnn.untilize_with_unpadding(
+            input_tensor, output_tensor_end=[s - 1 for s in tensor_shape], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
 # ---------------------------------------------------------------------------
 # Legacy 2D HEIGHT_SHARDED (tiled) input -> INTERLEAVED (L1 or DRAM) untilize-with-unpadding where:
 #   * outer dim > 1 (global_batch > 1: several logical matrices), and
