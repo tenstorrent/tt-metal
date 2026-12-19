@@ -8,6 +8,8 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
   DSV41_FZD_COMB: the deferred mHC comb Sinkhorn of the drafter's fronts (tt/comb_defer.py) rides on idle cores of the next drafter
       program that can host it (the attention's cache-row write, the MoE tail) instead of running alone after the sub-layer.
   DSV41_FZD_WM: write_main's three per-stage qk_heads programs as one program, and its three cache-row writes as one.
+  DSV41_FZD_LANE: the attention-side mHC expand of a drafter stage fused into its FFN-side front (DSV41MHC.expand_front, the LANEFUSE
+      program of tt/mhc_lane.py: bit-identical to mhc_expand3 + mhc_mixes_cn) where it applies (T <= 16 rows: B=4 and B=8).
   DSV41_FZD_GLUE: draft_full reuses the draft state built by write_main_full (it already holds the rows' frontier positions) instead of
       building the frontier rows again for nothing.
 """

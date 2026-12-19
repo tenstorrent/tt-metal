@@ -448,6 +448,9 @@ class DraftLayer(DSV41Layer):
         _l1v(md, "  layer: start")
         self.mhc_attn = DSV41MHC(md, *mhc_params["attn"])
         self.mhc_ffn = DSV41MHC(md, *mhc_params["ffn"])
+        self.mhc_ffn.fzd_lane = (
+            True  # DSV41_FZD_LANE: the attention-side expand fused into this front (mhc_lane, bit-identical)
+        )
         _l1v(md, "  layer: after mhc x2")
         # drafter-scoped mHC switches (the global DSV41_MHC_PRE16 / DSV41_MHC_X2LITE also change the verify layers): fused mixes+collapse+norm front at T_d = 9..16, lite x2 write
         pre_max = int(

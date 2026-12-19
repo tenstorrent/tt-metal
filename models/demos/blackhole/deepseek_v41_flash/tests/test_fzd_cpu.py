@@ -194,3 +194,45 @@ def test_kv_rows_write_desc_offset_same_jobs(env):
     assert io0 == io1 and io0[-1] is cache
     assert _jobs(p0) == _jobs(p1)
     assert _cores(p0) == {(0, 0), (1, 0)} and _cores(p1) == {(2, 0), (3, 0)}
+
+
+class _Reached(Exception):
+    pass
+
+
+@pytest.mark.parametrize("drafter", [True, False])
+def test_lane_gate(env, drafter):
+    from models.demos.blackhole.deepseek_v41_flash.tt import mhc as M
+
+    def plan(*a, **k):
+        raise _Reached()
+
+    env.setattr(M, "proj_plan", plan)
+    env.setenv("DSV41_MHC_LANEPAR", "1")
+    env.delenv("DSV41_MHC_LANEFUSE", raising=False)
+
+    class S:
+        fzd_lane = drafter
+        dim, device = 5120, None
+
+        def pre_fused_ok(self, T):
+            return True
+
+    res = FakeT(None, [10, 1, 4, 5120])
+    call = lambda: M.DSV41MHC.expand_front(S(), None, res, None, None, None, None, pool=("mtp", "attn"))
+    assert call() is None  # DSV41_FZD off
+    env.setenv("DSV41_FZD", "1")
+    if drafter:
+        reached = False
+        try:
+            call()
+        except _Reached:
+            reached = True
+        assert reached
+        env.setenv("DSV41_FZD_LANE", "0")
+        assert call() is None
+    else:
+        assert call() is None  # verify-layer mHC objects are not switched
+    env.setenv("DSV41_FZD_LANE", "1")
+    res.shape = [20, 1, 4, 5120]  # T > 16: the lane program does not apply
+    assert call() is None

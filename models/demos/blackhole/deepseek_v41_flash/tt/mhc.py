@@ -80,6 +80,12 @@ def _fused_cn_ok(T):
     return (T <= 8 and _taware()) or T in (4, 16, 32)
 
 
+def _fzd_on(name):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+    return fzd.on(name)
+
+
 def _odd_t(T):
     """T = 5..7 token rows (B=4 spec drafter: 5 rows per user) run on the T=8 kernels: the partial 4-token group of the collapse / expand kernels is not exact there."""
     if _taware():
@@ -298,7 +304,7 @@ class DSV41MHC:
         T = int(residual.shape[0])
         if not (
             _flag("DSV41_MHC_LANEPAR")
-            and _flag("DSV41_MHC_LANEFUSE")
+            and (_flag("DSV41_MHC_LANEFUSE") or (getattr(self, "fzd_lane", False) and _fzd_on("LANE")))
             and pool is not None
             and T <= 16
             and self.pre_fused_ok(T)
