@@ -238,6 +238,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 01:0xZ MQA reference past 2048 keys: the checkpoint runs the indexer q/k in fp8 e4m3 with pow2 scales (reference
+  act_quant); a golden selecting with fp32 scores is not the specified computation (bf16-rounded scores alone move
+  it to gain 0.992). Bound past 2048 is now vs golden.fp8_indexer (f9fdf1f5fdd); fp32-select printed alongside.
+  sp_acc2: sparse exact-selection path gain 0.997/0.997/0.996 vs fp32-select at 5120+640/9000+700/32768+1000;
+  sp_bench2: sparse 132 ms vs dense 26.3 ms per layer at fresh 8K, stays opt-in. Rule slip (MQA prefill agent):
+  a host python imported tt/__init__ (ttnn) - CONFIG line only, no device open; recorded.
 - 00:5xZ padding is rounding, not a leak: gdp_padgold2 (93604ef) - GDP final state vs fp32, unpadded -> padded to
   320/640/1280 rows: 7.649e-3 -> 7.629/7.629/7.606e-3 ([0,288)), 8.487e-3 -> 8.446e-3 ([0,64)); padded never worse,
   legacy and RT identical. MQA side: KL between padded and unpadded comes from the SDPA k_chunk order (0 with equal
