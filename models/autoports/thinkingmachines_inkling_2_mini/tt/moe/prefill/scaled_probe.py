@@ -364,8 +364,10 @@ def check(
                 print("fold schedule", fold_schedule, flush=True)
             fold_width = 4 if fold_schedule in ("quads", "sparse4") else 3
             sparse_rows = fold_schedule in ("sparse", "sparse4")
-            fold_grid = fold_schedule in ("grid", "both")
-            fold_local = fold_schedule in ("local", "both")
+            fold_grid = fold_schedule in ("grid", "both", "early", "issue", "teams")
+            fold_local = fold_schedule in ("local", "both", "split", "issue", "teams", "down")
+            fold_issue = fold_schedule in ("early", "split", "issue", "teams", "down")
+            fold_teams = fold_schedule in ("teams", "down")
             experiment = experiments[run_id]
             if weight_mask:
                 print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
@@ -430,6 +432,8 @@ def check(
                             sparse_rows=sparse_rows,
                             fold_grid=fold_grid,
                             fold_local=fold_local,
+                            fold_issue=fold_issue,
+                            fold_teams=fold_teams,
                             router_copies=copies,
                             router_short=router_short,
                             router_block=router_block,
@@ -483,6 +487,8 @@ def check(
                     sparse_rows=sparse_rows,
                     fold_grid=fold_grid,
                     fold_local=fold_local,
+                    fold_issue=fold_issue,
+                    fold_teams=fold_teams,
                     router_copies=copies,
                     router_short=router_short,
                     router_block=router_block,
@@ -580,7 +586,22 @@ def main():
     ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
     ap.add_argument(
-        "--fold-schedules", nargs="+", choices=("triples", "quads", "sparse", "sparse4", "grid", "local", "both")
+        "--fold-schedules",
+        nargs="+",
+        choices=(
+            "triples",
+            "quads",
+            "sparse",
+            "sparse4",
+            "grid",
+            "local",
+            "both",
+            "early",
+            "split",
+            "issue",
+            "teams",
+            "down",
+        ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
     ap.add_argument("--both-signs", action="store_true", help="Compare both ordinary and signed TP weights")

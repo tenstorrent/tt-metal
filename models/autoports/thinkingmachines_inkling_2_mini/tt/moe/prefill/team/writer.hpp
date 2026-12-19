@@ -204,6 +204,12 @@ inline uint32_t write(
 #ifdef INK_MOE_FOLD_GRID
     noc.async_atomic_barrier();
 #endif
+#ifdef INK_MOE_FOLD_TEAMS
+    // After the last W13 transfer all arrivals have been counted.
+    // The global fence precedes every W2 notification.
+    Semaphore<>(3).set(0);
+    Semaphore<>(4).set(0);
+#endif
     mark(9);
     grid.barrier(4, []() {});
     mark(10);
@@ -220,10 +226,19 @@ inline uint32_t write(
     uint32_t elapsed = 0;
 #endif
 #ifdef INK_MOE_FOLD_LOCAL
+#ifdef INK_MOE_FOLD_TEAMS
+    DownGrid shared{.noc = {}, .worker = worker, .base = stash_base};
+    shared.init();
+#else
     noc.async_write_zeros(activation, 72 * 2048);
     noc.write_zeros_l1_barrier();
+#endif
     for (unsigned i = 0; i < count; ++i) {
+#ifdef INK_MOE_FOLD_TEAMS
+        [[maybe_unused]] auto interval = shared.gather(activation, plan, i, plan->list[part][i]);
+#else
         [[maybe_unused]] auto interval = gather_down(activation, plan, worker, plan->list[part][i], stash_base);
+#endif
 #ifdef INK_MOE_TIMES
         elapsed += interval;
 #endif
@@ -255,6 +270,9 @@ inline uint32_t write(
         exchange(plan, part, group, count);
 #endif
     }
+#endif
+#ifdef INK_MOE_FOLD_TEAMS
+    noc.async_atomic_barrier();
 #endif
     mark(12);
 #ifdef INK_MOE_TIMES

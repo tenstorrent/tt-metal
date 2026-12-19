@@ -134,6 +134,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:11 | Share W13 folded triples, expand W2 during input transfer | 0.175 | 0.097 | 6,086 host triples and 64,800 randomly reordered barrier arrivals passed. Built with router copies or short-column routing. Disabled native instructions match on all five RISCs. |
 | 01:59 | Double the paired gate and up weight burst | 0.07 | 0.042 | 27,648 ring checks passed for ordinary and rotated reads. Five native builds passed on each of three variants. All five disabled instruction streams matched. |
 | 01:51 | Direct low products in spare matrix destinations | 0.105 | 0.077 | 56 random seeded partial sums verified. All five RISCs built for ordinary and batched masks in narrow and grouped schedules. All ten masked-only instruction streams matched. |
+| 02:19 | Overlap scalar input reads and share folded W2 expansions | 0.105 | 0.067 | 972 peer checks, 41,176,512 host coefficient checks and three sets of native builds passed. All five disabled instruction streams match. |
 
 ### Device results on 8f3296e606b
 
@@ -834,3 +835,11 @@ A full wave reads eight experts at a floor of 62.2 µs per chip, of which 41.5 �
 ### Direct low-term experiment
 
 The separate low product copies both halves of each input tile into zero-padded slots in the PACK ring, even when every expert uses just one or two token rows. `DIRECT_LOW` keeps the dense product of the original tile in the next destination pair and the eight ordered sparse products in the first destination pair. A short SFPU copy installs the dense lower faces after matmul. Both pairs start from the previous ordered FP32 sum on W2. This keeps the same arithmetic in all valid rows, uses the 32-page prefill and 24-page decoder rings, and avoids both input copies. The trial disables the two-row W2 matmul since the second row's destinations are occupied. It applies only to sparse high weight masks. The nine-pass projection costs at least 92.16 µs per full 72-worker wave and 9.23 ms at 2048 prefill rows on 108 workers. The target at visit 0 is 1.4 ms per decoder B16 visit and 19 ms per 2048-row prefill visit, close to the reduced PACK traffic of the masked-both-term path. No model-level dispatch is enabled.
+
+### Sharing W2 expansion and overlapping scalar loads
+
+The first transfer variant emitted dependent halfword load/store pairs, visible in the BRISC instruction stream. The issue variant schedules eight independent loads before their eight stores. The team's down projection can also assign one source tile to each of nine consumers of the same partition. Each producer forms up to six triples and keeps two blocks alive. The 36 output stripes per partition then exchange four replicated groups of nine. Each group reads in K order while keeping its own W2 matrix weights.
+
+The existing W13 counters are cleared after the last W13 transfer, before global epoch 4. Down sharing then uses the alternating arrival protocol once per 16-token block. It preserves the original signed TP and expert order, and uses the same 24-page CB60 and 72-page CB56. For 2118 W2 products, the busiest consumer receives 34.7 MB over the NoC at a floor of 0.80 ms, with the same 1.81 ms matrix floor. The ideal scalar issue floor for 3-token groups falls from 4.07 ms to 0.45 ms at one scalar load or store per cycle. Target 3–5 ms for W2.
+
+Use `--fold-schedules issue teams` to compare overlapping scalar loads with and without shared W2 inputs, both with shared W13. The additional names early, split and down isolate shared W13, private W2 and shared W2 respectively.

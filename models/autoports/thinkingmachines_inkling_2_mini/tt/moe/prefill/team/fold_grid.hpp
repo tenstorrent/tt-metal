@@ -10,11 +10,11 @@ namespace ink::moe::prefill::resident {
 // Keep the unused lanes zero across trips through the ring. At each
 // valid token only the diagonal K-lane coefficients are nonzero.
 // Each low face contains the same 16 consecutive values as before.
-template <bool Tile>
+template <bool Tile, unsigned Cells = Tile ? 9 : 8>
 __attribute__((noinline)) void expand_rows(uint32_t source, uint32_t target, uint32_t first, uint32_t n) {
     auto* high = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(source);
     auto* dest = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(target);
-    constexpr uint32_t length = Tile ? 9 : 8;
+    constexpr uint32_t length = Cells;
     for (uint32_t t = 0; t < 3 && first + t < n; ++t) {
         const uint32_t slot = t / 2 * 512 + t % 2 * 128;
         const unsigned row = first + t;
@@ -23,16 +23,45 @@ __attribute__((noinline)) void expand_rows(uint32_t source, uint32_t target, uin
                 const unsigned origin = Tile ? k * 1024 + 256 * f + 16 * row : row * 256 + k * 32 + 16 * f;
                 auto* p = high + origin;
                 auto* q = dest + k * 1024 + 256 * f;
+#ifdef INK_MOE_FOLD_ISSUE
+                // Issue unrelated loads before the first dependent
+                // store. Each half-word is still copied bit for bit.
+                uint16_t v[8];
+#pragma GCC unroll 2
+                for (unsigned i = 0; i < 16; i += 8) {
+#pragma GCC unroll 8
+                    for (unsigned j = 0; j < 8; ++j) {
+                        v[j] = p[i + j];
+                    }
+#pragma GCC unroll 8
+                    for (unsigned j = 0; j < 8; ++j) {
+                        q[slot + i + j * 17] = v[j];
+                    }
+                }
+#else
 #pragma GCC unroll 16
                 for (unsigned j = 0; j < 16; ++j) {
                     q[slot + (j % 8) * 16 + j] = p[j];
                 }
+#endif
                 auto* lo = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(p + (Tile ? 512 : 4096));
                 auto* bottom = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(q + 640 + t * 16);
+#ifdef INK_MOE_FOLD_ISSUE
+                uint32_t u[8];
+#pragma GCC unroll 8
+                for (unsigned j = 0; j < 8; ++j) {
+                    u[j] = lo[j];
+                }
+#pragma GCC unroll 8
+                for (unsigned j = 0; j < 8; ++j) {
+                    bottom[j] = u[j];
+                }
+#else
 #pragma GCC unroll 8
                 for (unsigned j = 0; j < 8; ++j) {
                     bottom[j] = lo[j];
                 }
+#endif
             }
         }
     }
@@ -108,7 +137,74 @@ struct FoldGrid {
 };
 #endif
 
-#ifdef INK_MOE_FOLD_LOCAL
+#ifdef INK_MOE_FOLD_TEAMS
+// Each partition has four identical groups of nine W2 workers.
+// One source tile per worker supplies all peers for up to six
+// consecutive triples. Keep two full blocks alive per source.
+struct DownGrid {
+    const Noc noc;
+    const uint32_t worker;
+    const uint32_t slot = worker / 3 % 9;
+    const uint32_t origin = worker - 3 * slot;
+    const uint32_t raw = DataflowBuffer(60).get_write_ptr();
+    const uint32_t base;
+    void init() const {
+        noc.async_write_zeros(DataflowBuffer(60), 13 * 2048);
+        noc.write_zeros_l1_barrier();
+    }
+    unsigned gather(DataflowBuffer& dst, const volatile tt_l1_ptr Compact* plan, uint32_t i, uint32_t b) const {
+#ifdef INK_MOE_TIMES
+        const auto begin = get_timestamp_32b();
+#endif
+        const auto source = xy(b % teams * 9 + slot);
+        noc.async_read(
+            UnicastEndpoint{},
+            UnicastEndpoint{},
+            2048,
+            {.noc_x = source & 255, .noc_y = source >> 8, .addr = base + b / teams * 2048},
+            {.addr = raw});
+        noc.async_read_barrier();
+#ifdef INK_MOE_TIMES
+        auto elapsed = get_timestamp_32b() - begin;
+#else
+        constexpr unsigned elapsed = 0;
+#endif
+        const unsigned n = plan->length[b];
+        const unsigned block = raw + 2048 * (1 + 6 * (i % 2));
+        for (unsigned first = 0; first < n; first += 3) {
+            expand_rows<true, 1>(raw, block + 2048 * (first / 3), first, n);
+        }
+        Semaphore<> ready(3 + i % 2);
+        for (unsigned j = 1; j < 9; ++j) {
+            const auto peer = xy(origin + 3 * ((slot + j) % 9));
+            ready.up(noc, peer & 255, peer >> 8, 1);
+        }
+        ready.wait_min(8 * (i / 2 + 1));
+        for (unsigned first = 0; first < n; first += 3) {
+            dst.reserve_back(9);
+#ifdef INK_MOE_TIMES
+            const auto start = get_timestamp_32b();
+#endif
+            for (unsigned j = 0; j < 9; ++j) {
+                const unsigned index = (slot + j) % 9;
+                const auto peer = xy(origin + 3 * index);
+                noc.async_read(
+                    UnicastEndpoint{},
+                    dst,
+                    2048,
+                    {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = block + 2048 * (first / 3)},
+                    {.offset_bytes = index * 2048});
+            }
+            noc.async_read_barrier();
+#ifdef INK_MOE_TIMES
+            elapsed += get_timestamp_32b() - start;
+#endif
+            dst.push_back(9);
+        }
+        return elapsed;
+    }
+};
+#elif defined(INK_MOE_FOLD_LOCAL)
 // W2 consumes nine tiles per triple. CB60 holds the original 16-token
 // block and CB56 cycles through eight expanded groups.
 inline unsigned gather_down(
