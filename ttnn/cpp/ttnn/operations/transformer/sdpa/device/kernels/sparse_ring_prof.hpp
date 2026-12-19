@@ -9,6 +9,12 @@
 
 #include <cstdint>
 
+// DEV ONLY timing ablations (outputs wrong): 1 no Q@K^T matmuls, 2 no exp, 4 no P@V matmuls, 8 no row-sum matmuls,
+// 16 no S1 score packs, 32 no S5 packs. From TT_SPARSE_RING_ABLATE.
+#ifndef SRP_ABLATE
+#define SRP_ABLATE 0
+#endif
+
 #if defined(SPARSE_RING_PROF)
 #include "api/debug/kernel_profiler.hpp"
 

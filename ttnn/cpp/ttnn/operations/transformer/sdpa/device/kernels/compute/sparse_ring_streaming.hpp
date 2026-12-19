@@ -218,6 +218,9 @@ static SR_WH_UNPACK_INLINE void res_pv_member(
         for (uint32_t s = 0; s < n_runs; ++s) {
             const uint32_t rw = run_ws[s];
             for (uint32_t t = 0; t < rw; ++t) {
+                if constexpr (SRP_ABLATE & 4) {
+                    continue;
+                }
                 sdpa_matmul_block_no_mop(
                     cb_qkt_im,
                     cb_v_in,
@@ -261,7 +264,9 @@ static SR_WH_UNPACK_INLINE void res_s1_flush(ResidentStepState<kDst, kMaxMembers
     }
     tile_regs_commit();
     tile_regs_wait();
-    res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+    if constexpr (!(SRP_ABLATE & 16)) {
+        res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+    }
     tile_regs_release();
     st.uu = 0;
     st.uu_tiles = 0;
@@ -289,10 +294,15 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+            if constexpr (SRP_ABLATE & 2) {
+                break;
+            }
             exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-        res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+        if constexpr (!(SRP_ABLATE & 32)) {
+            res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+        }
         PACK((llk_pack_relu_config(ReluConfig::none())));
         if (st.batch_completes) {
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
@@ -620,6 +630,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                     const uint32_t c1 = run_col(g, s) + q0;
                     uint32_t in1 = (c1 / Sk_chunk_t) * kt_entry_tiles + c1 % Sk_chunk_t;
                     for (uint32_t d = 0; d < DHt; ++d) {
+                        if constexpr (SRP_ABLATE & 1) {
+                            break;
+                        }
                         sdpa_matmul_block_no_mop(cb_q_in, cb_kt_in, in0, in1, st.uu_tiles, true, cw, Sq_chunk_t, DHt);
                         in0++;
                         in1 += Sk_chunk_t;
@@ -1026,6 +1039,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                     rs_stride = W[g];
                 }
                 for (uint32_t c = 0; c < W[g]; ++c) {
+                    if constexpr (SRP_ABLATE & 8) {
+                        break;
+                    }
                     sdpa_matmul_block_no_mop(
                         cb_qkt_im, cb_sum_identity, sidx(g, 0, c), 0, gg * Sq_chunk_t, false, 1, Sq_chunk_t, W[g]);
                 }

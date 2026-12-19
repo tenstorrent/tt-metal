@@ -1050,6 +1050,9 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     if (const char* p = std::getenv("TT_SPARSE_RING_PROF"); p != nullptr && p[0] == '1') {
         defines["SPARSE_RING_PROF"] = "1";
     }
+    if (const char* p = std::getenv("TT_SPARSE_RING_ABLATE"); p != nullptr && p[0] != '\0') {
+        defines["SRP_ABLATE"] = p;
+    }
     if (args.program_config.matmul_math_fidelity.has_value()) {
         defines["SDPA_MATMUL_FIDELITY"] =
             std::to_string(static_cast<uint32_t>(*args.program_config.matmul_math_fidelity));
