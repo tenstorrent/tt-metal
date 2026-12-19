@@ -1,4 +1,4 @@
-Current item: Qualify the conversation profile and estimate SWE-100 timing | Started 2026-12-19T02:26:44Z | Next: Analyze B16 GDP paired timings and selected layers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Correct worker capacity in auxiliary B2, B4 and B8 timing | Started 2026-12-19T02:30:21Z | Next: Measure the directly assembled 1M attention packets | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2043,3 +2043,33 @@ extension timings in this forecast. Allow at least 4 h and
 additional verifier time. Projection .01 h, .02 h planned.
 Before SWE-100 allow .2 h for saved-turn replay, stagger
 and teacher checks with the selected B1 staging.
+
+02:28 UTC. 1797647129 a2a3fa7cea, 102 s. All 18 paired
+comparisons exact. B16 at 32768, GDP average µs and sampled
+step ms for row12 102.18/20.4812, ring 101.83/20.4913,
+tall 95.96/20.2911, tall with ring 100.11/20.4332.
+Candidate tall saves .1901 ms vs .205 projection. Check
+in HTTP and accuracy after this evaluation cohort.
+
+Million B1 TP selector plan, .12 h host and .05 h device.
+1797643341 warm8 used 17.99 µs reaching the last TP peer.
+Existing sender gathers 4 × 256 B 16 times, each with a
+round-trip barrier. At 300–550 cycles apiece this costs
+3.56–6.52 µs. Assemble the existing 16 KiB by absolute
+shortlist offset on the sender as workers complete the
+local reduction. The ready semaphore already requires all
+64 local workers. Only the final merge consumes a gather
+row, so skip local gather credits in that arm. Retain the
+original source until both directions finish. Separately
+measure releasing all 16 local packets together. Expect
+4–9 µs/layer (32–72 µs over 8 layers).
+
+02:30 UTC. 1797647324 47a3c855e2 B2 auxiliary host gap
+timing stopped at reserve_mixed during construction because
+I passed active rows as total worker capacity. Drivers closed
+cleanly. The serving worker always has 16 slots. Keep that
+capacity in the auxiliary benchmark and seed KV for the
+measured rows. Keep the arena check unchanged. Estimate .02 h
+to fix, .08 h to rerun. 1797647231 same revision, 92 s, all
+504 layer checks passed, minimum PCC .9998723, maximum relative
+residual error 1.41345%, outputs equal across four chips.

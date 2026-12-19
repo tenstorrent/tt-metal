@@ -117,6 +117,7 @@ class Release(unittest.TestCase):
             self.assertEqual(launch.weight_environment(opt), launch.weight_environment(standard))
             self.assertEqual(args[0], "tt.bench")
             self.assertEqual(args[args.index("--batch") + 1], str(b))
+            self.assertEqual(args[args.index("--capacity") + 1], "16")
             self.assertIn("65536", args)
             self.assertIn("--server-weights", args)
             self.assertNotIn("--profile", args)

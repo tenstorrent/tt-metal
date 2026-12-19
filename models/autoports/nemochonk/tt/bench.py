@@ -44,7 +44,9 @@ def run(mesh, args):
         from ..serving import adapter
 
         adapter.configure_weights()
-    model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
+    # Active rows determine seeded KV traffic. The worker arena must
+    # still support the largest bucket configured by the server.
+    model = Model(mesh, ckpt, args.capacity or batch, size, cache_dir=args.cache)
     if args.server_weights:
         adapter.verify_weights(model)
     for kind, layer in zip(model.pattern, model.layers):
@@ -507,6 +509,7 @@ def main():
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--batch", type=int, choices=[1, 2, 4, 8, 16], default=1)
+    p.add_argument("--capacity", type=int, choices=(16,), help="Allocate the sixteen-user worker for sub-batch timing")
     p.add_argument("--profile", type=int, default=0, help="Number of untimed boundary timing samples")
     p.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])

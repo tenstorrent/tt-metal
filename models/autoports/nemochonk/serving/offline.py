@@ -93,6 +93,8 @@ def resolve(argv):
         # The generator reserves enough seeded KV for the measured
         # contexts, replay steps and guard. No prompt or prefix slots.
         flags = dict(batch=DECODE_AUX.get(kind, opt.users), trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
+        if kind in DECODE_AUX:
+            flags["capacity"] = opt.users
         rest.append("--server-weights")
         if opt.page_order:
             flags["page_order"] = opt.page_order
