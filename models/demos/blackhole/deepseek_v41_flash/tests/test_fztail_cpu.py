@@ -355,3 +355,23 @@ def test_dspo_one_program_per_chip(monkeypatch, place):
     assert builds and all(
         sorted((q.x, q.y) for q in d[0]) == sorted((x + 100, y + 200) for x, y in dec.wc[:2]) for d in builds
     )
+
+
+@pytest.mark.parametrize("T,nm", [(4, 40), (8, 80), (16, 80)])
+def test_pfgate_core_is_free(T, nm):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT
+
+    ar = object.__new__(FT.FuseTailAR)
+    ar.md = _MD()
+    ar.comm = {(d, l): (2 * (0 if d == "fwd" else 1) + l, 8) for d in ("fwd", "bwd") for l in range(2)}
+    ar.red_all = [(p, 7) for p in range(10)]
+    V = FT.variant(T)
+    mcores = [(k % 12, k // 12) for k in range(nm)]
+    rest = [(x, y) for y in range(7) for x in (1, 2, 3, 4, 5, 8, 9, 10, 11) if (x, y) not in set(mcores)][:20]
+    g = ar._pf_gate_core(mcores, rest, V)
+    assert g is not None and g not in set(mcores) | set(rest) | set(ar.red_all[: V["NP"]]) | set(ar.comm.values())
+    assert (
+        FT.GATE_SEM != FT.REL_SEM
+        and {FT.GATE_SEM, FT.REL_SEM}.isdisjoint({FT.KSEM, FT.T2SEM})
+        and max(FT.GATE_SEM, FT.REL_SEM) < 16
+    )
