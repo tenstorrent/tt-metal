@@ -22,6 +22,7 @@ from ....utils.substate import rename_substate
 from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, use_fused_agmm
 from .attention_minimax_h3 import MiniMaxH3Attention
+from .mm_config import unfused_mm_config
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
 from .vsa_prepass import MiniMaxH3VSAConfig
 
@@ -179,6 +180,12 @@ class MiniMaxH3TransformerBlock(Module):
                 )
             if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
                 self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
+        # The unfused path's (Linear topology) frozen minimal_matmul blockings for ff1 and ff2, None without a pin.
+        self._ff1_mm_config = self._ff2_mm_config = None
+        if not self.use_fused_agmm:
+            mm_grid = get_matmul_core_grid(mesh_device)
+            self._ff1_mm_config = unfused_mm_config(*self._ff1_kn, mm_grid)
+            self._ff2_mm_config = unfused_mm_config(ffn_dim // self.tp_factor, hidden_size, mm_grid)
         # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
         ff1_compute_kernel_config = self.mm_compute_kernel_config
         if self._ff1_pins is not None:
@@ -519,16 +526,17 @@ class MiniMaxH3TransformerBlock(Module):
             force_transpose=False,
             use_persistent_buffer=self.use_persistent_ccl_buffers,
             persistent_buffer_rows=self.ag_row_capacity,
+            ff2_matmul_config=self._ff2_mm_config,
             **self._ff1_kwargs(normed),
         )
         return ttnn.addcmul(residual, ff_out, modulation(_GATE_MLP))
 
     def _ff1_kwargs(self, normed: ttnn.Tensor) -> dict:
-        """ff1's blocking kwargs on the fused all-gather matmul (class pin, else the length-keyed swept table); none
-        on the unfused path, whose matmul overruns L1 with the swept blockings at long sequence lengths. Its compute
+        """ff1's blocking kwargs on the fused all-gather matmul (class pin, else the length-keyed swept table); on the
+        unfused path its frozen minimal_matmul blocking (`mm_config.UNFUSED_MM_PINS`) when it has one. Its compute
         config is set at construction."""
         if not self.use_fused_agmm:
-            return {}
+            return {} if self._ff1_mm_config is None else {"matmul_config": self._ff1_mm_config}
         kwargs = agmm_kwargs(self._ff1_pins, *self._ff1_kn, normed.padded_shape[-2], self.mm_compute_kernel_config)
         del kwargs["compute_kernel_config"]
         return kwargs
