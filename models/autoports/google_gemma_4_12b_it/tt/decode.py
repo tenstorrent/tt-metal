@@ -138,9 +138,10 @@ P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
 PRE_TAG0 = 0x50000
 # P1 of layer i reads the first PRE14_K blocks of the same layer's P4 weights into the ring once its own weights are
 # in (DRAM idles in P1's head norm / rope tail); at B <= PRE2_MAXB P2 then adds PRE2_K blocks after them. P4 finds
-# P1's tag at ring block P4_RING - 1 and P2's at P4_RING - 2 (p4_reader.cpp PRE_IN, two tags).
+# P1's tag at ring block TAGR - 1 and P2's at TAGR - 2 (p4_reader.cpp PRE_IN, two tags).
 PRE14_K = int(os.environ.get("GEMMA4_PRE14_K", "0"))
 PRE_TAG1 = 0x70000
+TAGR = min(P1_RING, P4_RING)  # P4's preload tags sit at ring blocks TAGR - 1 (P1's) and TAGR - 2 (P2's)
 
 
 KCHUNK = {True: int(os.environ.get("GEMMA4_SDPA_KC_G", "256")), False: int(os.environ.get("GEMMA4_SDPA_KC_S", "128"))}
@@ -195,12 +196,12 @@ class DecodeLayer:
         self.has_prev = False
 
     def pre14(self):
-        assert PRE14_K < P4_RING - 1, "P1 -> P4 preload: ring geometry"
+        assert PRE14_K < TAGR - 1, "P1 -> P4 preload: ring geometry"
         return PRE14_K > 0 and PRELOAD and not ({"p1", "p4"} & ABLATE)
 
     def pre2(self, B):
         """Does this layer's P2 preload its P4's first weight blocks at batch B?"""
-        assert PRE14_K + PRE2_K <= P4_RING - 2 and P4_BLOCK == 20, "P2 -> P4 preload: ring geometry"
+        assert PRE14_K + PRE2_K <= TAGR - 2 and P4_BLOCK == 20, "P2 -> P4 preload: ring geometry"
         return FUSED_ATTN and PRE2_K > 0 and not self.glob and B <= PRE2_MAXB and not ({"sdpa", "p4"} & ABLATE)
 
     def build(self, bk: Bucket, ready_sem, parity):
@@ -229,7 +230,7 @@ class DecodeLayer:
             kv8=kv8,
             pre_want=want,
             ring_blocks=P1_RING,
-            pre=(self.post, PRE_TAG1 + self.i, PRE14_K, P4_RING) if pre14 else None,
+            pre=(self.post, PRE_TAG1 + self.i, PRE14_K, TAGR) if pre14 else None,
         )
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
         io1 += [self.post.w["o"]] if pre14 else []
@@ -264,7 +265,7 @@ class DecodeLayer:
             pre=(nx.pre, PRE_TAG0 + nx.i, preload_k(bk.B), P1_RING) if (pre_on and nx is not None) else None,
             ring_blocks=P4_RING,
             pre_in=(
-                (PRE_TAG1 + self.i if pre14 else 0, P4_RING - 1, PRE_TAG2 + self.i if self.pre2(bk.B) else 0)
+                (PRE_TAG1 + self.i if pre14 else 0, TAGR - 1, PRE_TAG2 + self.i if self.pre2(bk.B) else 0)
                 if (pre14 or self.pre2(bk.B))
                 else None
             ),
@@ -314,7 +315,7 @@ class DecodeLayer:
                 k_new=k8 if upd else None,
                 v_new=v8 if upd else None,
                 pre=(
-                    (self.post, PRE_TAG2 + self.i, PRE2_K, P4_RING - 2, PRE14_K if self.pre14() else 0)
+                    (self.post, PRE_TAG2 + self.i, PRE2_K, TAGR - 2, PRE14_K if self.pre14() else 0)
                     if self.pre2(bk.B)
                     else None
                 ),
