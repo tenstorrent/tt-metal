@@ -126,6 +126,11 @@ def relays(size, reserved, targets, records, buf, delay, pages, projection=None,
                 # Reader i signals relay i % len(peers). Both movers
                 # observe the same cumulative local counters.
                 data.extend((len(range(index, 64, len(peers))), first))
+                # Column ordering changes which cores carry two streams.
+                # The cached generic program requires a fixed count per core.
+                # Preserve the n-dependent wait offsets, pad only the tail.
+                data.extend([0] * (4 * (2 - len(seq))))
+                assert len(data) == 13
             args[x][y] = data
         kernels.append(
             ttnn.KernelDescriptor(

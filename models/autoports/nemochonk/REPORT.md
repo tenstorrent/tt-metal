@@ -1,4 +1,4 @@
-Current item: Test three-slot handoff across adjacent long-context query groups | Started 2026-12-19T10:49:02Z | Next: Finish fused GDP history and projection harness | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Fix per-core argument counts in cached expert relay schedules | Started 2026-12-19T10:53:13Z | Next: Verify GDP history descriptor layouts | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2459,3 +2459,9 @@ The independent GPU-free GDP W2 study tested 32 layers × 4 histories × 2 gate 
 1797677168 (.0269 h), 24 exact snapshots. T4096 residual delivery with pulsed data reduced 7495→7453 and 7242→7216 µs at L5/27. On the paired peer layout 7454/6716 µs control, ahead changed to 7461/6726, read to 7449/7107. Run all 28, estimate .05 h. 1797677266 (.0042 h) first early QK release passed byte comparisons against compact including state and history.
 
 For 1M attention, replace peer pulls with a three-slot chain across neighboring groups. Credits are per link, maximum adjacent skew one page. Forecast shared scan at P811008 6.00 → 4.47–4.79 µs/token at 560 feeder cycles/page, or 4.93–5.13 at 710 cycles. With hits, possible 4.04–4.22. Modeled 739328 B fits 749824 B recorded span. 4280 UBSan transport simulations, 43.27 million ordered score/ID checks incl ties and 2/4/6 tails. Agent since 10:33:37. Estimate .17 h board for direct A/B plus paired windows.
+
+### Dec 19 10:52 UTC · Sparse scheduling and the program cache
+
+1797677281 compared paired selection with independent masks across seven sparse prefixes. Savings at 32K, 196608 and 262144 were 14.63, 48.39 and 135.37 µs per attention layer, but the final two prefixes cost 975 and 1458 µs extra. Interpolation gives a 0.987 s loss on the full prompt. Keep independent masks at long positions.
+
+1797677443 stopped during the change from the original ordering to column scheduling, before producing a valid comparison. Blaze correctly reported a cached 9-word argument vector receiving 13 words. The relay has one or two 4-word records per mover. Reordering targets changes which movers get the second record. Pad the **end** after the two wait parameters to make the size constant while preserving every kernel offset and the cache check. Estimate .03 h plus .03 h device for this correction. No change to normal serving.
