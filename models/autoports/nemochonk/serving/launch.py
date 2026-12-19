@@ -257,6 +257,11 @@ def interleave_options(parser):
         help="Deliver normalized GDP inputs with ten fraction bits before W1",
     )
     parser.add_argument(
+        "--gdp-control",
+        choices=("off", "decode", "prompt", "both"),
+        help="Preserve binary16 beta and decay projections through the GDP control broadcasts",
+    )
+    parser.add_argument(
         "--gdp-history",
         choices=("off", "native", "explicit", "nearest"),
         help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
@@ -609,6 +614,8 @@ def options(argv=None):
         parser.error("--stripe-decode requires --dual")
     if args.gdp_transport == "wave64_lag_compact_x24" and args.gdp_input in ("prompt", "both"):
         parser.error("Striped normalized X in wave64_lag_compact_x24 needs BF16 prompt inputs")
+    if args.gdp_control not in (None, "off") and args.gdp_history in (None, "off"):
+        parser.error("--gdp-control needs binary16 --gdp-history")
     if args.gdp_transport and not args.rolling_gdp:
         parser.error("--gdp-transport needs --rolling-gdp")
     if args.rolling_gdp and not (args.dual and args.shadow_v and args.prefill_4096):
@@ -828,6 +835,7 @@ def weight_environment(args):
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
         NEMO_GDP_INPUT=getattr(args, "gdp_input", None) or "off",
+        NEMO_GDP_CONTROL=getattr(args, "gdp_control", None) or "off",
         NEMO_GDP_HISTORY=getattr(args, "gdp_history", None) or "off",
         NEMO_GDP_WIDE_GATE=getattr(args, "gdp_wide_gate", None) or "off",
         NEMO_GDP_PACK_ROUND=getattr(args, "gdp_pack_round", None) or "off",

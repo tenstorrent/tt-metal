@@ -11,9 +11,7 @@ void clear_tiles(uint32_t base, uint32_t size) {
 }
 }  // namespace
 
-#ifdef NEMO_GDP_HALF
 #include "half_word.hpp"
-#endif
 
 void kernel_main() {
     Markers stamps;
@@ -273,10 +271,13 @@ void kernel_main() {
             // to gates() is still needed for its independent decay.
             auto other = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 6016);
             for (uint32_t r = 0; r < (to == scalar ? 8u : 4u); ++r) {
-                const uint32_t value = (r % 4 == 3 ? 0x42a0 : r < 4 ? decode(x[r]) : decode(other[r - 4])) * 0x10001u;
+                const uint32_t value = (r % 4 == 3 ? gdp_query_beta
+                                        : r < 4    ? decode(x[r])
+                                                   : decode(other[r - 4])) *
+                                       0x10001u;
 #else
             for (uint32_t r = 0; r < 4; ++r) {
-                const uint32_t value = (r == 3 ? 0x42a0 : decode(x[r])) * 0x10001u;
+                const uint32_t value = (r == 3 ? gdp_query_beta : decode(x[r])) * 0x10001u;
 #endif
                 for (uint32_t i = 0; i < 8; ++i) {
                     pair[r * 8 + i] = value;

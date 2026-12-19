@@ -188,7 +188,7 @@ def stage(
             runtime_args=rt,
             config=config,
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
-            + (history_format.flags() if name in ("compact_reader", "compact_compute") else [])
+            + (history_format.flags("decode") if name in ("compact_reader", "compact_compute") else [])
             + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
             + (source_rounding("decode", round_sources) if name == "compact_compute" else [])
             + ([("NEMO_GDP_WIDE_GATE", "1")] if wide and name != "compact_reader" else [])

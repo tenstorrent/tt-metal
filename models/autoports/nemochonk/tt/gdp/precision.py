@@ -27,6 +27,11 @@ def main():
         help="Deliver normalized GDP inputs with ten fraction bits before W1",
     )
     parser.add_argument(
+        "--gdp-control",
+        choices=("off", "decode", "prompt", "both"),
+        help="Preserve binary16 beta and decay projections through the GDP control broadcasts",
+    )
+    parser.add_argument(
         "--gdp-history",
         choices=("off", "native", "explicit", "nearest"),
         help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
@@ -98,6 +103,9 @@ def main():
     os.environ["NEMO_GDP_INPUT"] = args.gdp_input or "off"
     if args.gdp_input not in (None, "off"):
         print("GDP wide input", args.gdp_input, flush=True)
+    if args.gdp_control not in (None, "off") and args.gdp_history in (None, "off"):
+        parser.error("--gdp-control needs binary16 --gdp-history")
+    os.environ["NEMO_GDP_CONTROL"] = args.gdp_control or "off"
     os.environ["NEMO_GDP_HISTORY"] = args.gdp_history or "off"
     if args.gdp_history not in (None, "off"):
         if args.check == "tt.gdp.check_dynamic":

@@ -257,6 +257,23 @@ python "$MODEL_DIR/job.py" --timeout 28800 --stall 900 serving.release gpqa198
 python "$MODEL_DIR/job.py" --timeout 43200 --stall 900 serving.release swe100
 ```
 
+For a full distribution comparison, replay both SWE tasks with one client.
+The diagnostic saves the raw sampler inputs before forcing the exact recorded
+IDs. It uses host sampling and needs about 4 GiB per capture. Run the same
+command on the accepted build first, retaining its job directory as
+`ACCEPTED_JOB`. Set `TEACHER_JOB` to the current job directory.
+
+```bash
+run_nemochonk teacher --profile conversation --load-log "$SWE_JOB"
+python -m models.autoports.nemochonk.serving.report_teacher "$TEACHER_JOB" \
+    --load-log "$SWE_JOB" --accepted "$ACCEPTED_JOB" > "$TEACHER_JOB/comparison.jsonl"
+```
+
+Use `--offline "$REQUESTS_JOB" "$XARRAY_JOB"` in place of `--accepted` to
+check against the two adapter `accuracy` jobs from the same inputs, one per
+`--task-id`. The report contains per-position KL and both argmax IDs and exits
+unsuccessfully if any distribution differs.
+
 The API suite needs the pinned test checkout and its isolated interpreter.
 SWE uses the dedicated solver environment and the qualified
 [SWE-100 image manifest](eval/SWE100.md). GPQA uses the conversation

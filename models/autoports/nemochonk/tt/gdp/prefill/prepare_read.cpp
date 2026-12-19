@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt.hpp"
-#ifdef NEMO_GDP_HALF
 #include "../half_word.hpp"
-#endif
 #include "../markers.hpp"
 #include "../projection/sync.hpp"
 
@@ -234,18 +232,19 @@ void kernel_main() {
         uint16_t rate[8];
         for (uint32_t t = 0; t < 8; ++t) {
 #ifdef NEMO_GDP_HALF
-            rate[t] = t < valid ? half_control(x[t * 1024 + 707]) : 0xc480;
+            rate[t] = t < valid ? half_control(x[t * 1024 + 707]) : gdp_unused_rate;
 #else
-            rate[t] = t < valid ? x[t * 1024 + 707] : 0xc480;
+            rate[t] = t < valid ? x[t * 1024 + 707] : gdp_unused_rate;
 #endif
         }
         for (uint32_t r = 0; r < 32; ++r) {
             uint32_t row = r / 16 * 512 + r % 16 * 16;
             // Solve masks beta by the identity, so only its diagonal is used.
 #ifdef NEMO_GDP_HALF
-            c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : half_control(x[(r / 4) * 1024 + 704 + r % 4]);
+            c[row + r / 16 * 256 + r % 16] =
+                r % 4 == 3 ? gdp_query_beta : half_control(x[(r / 4) * 1024 + 704 + r % 4]);
 #else
-            c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : x[(r / 4) * 1024 + 704 + r % 4];
+            c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? gdp_query_beta : x[(r / 4) * 1024 + 704 + r % 4];
 #endif
 #ifdef NEMO_HALF_DECAY
             // The diagonal beta entries above still use all 32 rows.
@@ -259,7 +258,7 @@ void kernel_main() {
 #endif
             for (uint32_t t = 0; t < 8; ++t) {
                 uint32_t at = row + t / 4 * 256 + t % 4 * 4;
-                c[1024 + at] = t <= r / rows_per_time ? rate[t] : 0xc480;
+                c[1024 + at] = t <= r / rows_per_time ? rate[t] : gdp_unused_rate;
 #ifndef NEMO_REUSE_TAIL
                 c[2048 + at] = rate[t];
 #endif

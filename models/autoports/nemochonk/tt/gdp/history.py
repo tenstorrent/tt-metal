@@ -18,13 +18,21 @@ def wide_input(path):
     return mode in (path, "both")
 
 
-def flags():
+def flags(path=None):
+    control = os.getenv("NEMO_GDP_CONTROL", "off")
+    if control not in ("off", "decode", "prompt", "both"):
+        raise ValueError("Unknown GDP control precision")
     mode = os.getenv("NEMO_GDP_HISTORY", "off")
     if mode not in ("off", "native", "explicit", "nearest"):
         raise ValueError("Unknown GDP history storage")
     if mode == "off":
+        if control != "off":
+            raise ValueError("Binary16 GDP controls require binary16 projections")
         return []
-    return [("NEMO_GDP_HALF", {"native": "1", "explicit": "2", "nearest": "3"}[mode])]
+    result = [("NEMO_GDP_HALF", {"native": "1", "explicit": "2", "nearest": "3"}[mode])]
+    if path and control in (path, "both"):
+        result.append(("NEMO_GDP_CONTROL", "1"))
+    return result
 
 
 def enabled():

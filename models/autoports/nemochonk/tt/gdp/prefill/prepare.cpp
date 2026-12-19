@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "common.hpp"
+#ifdef NEMO_GDP_CONTROL
+#include "../control.hpp"
+#endif
 #ifdef NEMO_CONV_SUM
 #include "../../kernels/four_sum.hpp"
 #endif
@@ -151,6 +154,9 @@ ALWI void decay() {
 #endif
     copy_init(control);
     copy_tile(control, 0, 0);
+#ifdef NEMO_GDP_CONTROL
+    gdp_control::restore(0);
+#endif
     sigmoid_tile_init<false>();
 #ifdef NEMO_ACTIVE_PREP
     MATH((_llk_math_eltwise_unary_sfpu_params_(diagonal_beta, 0, VectorMode::None)));
@@ -169,6 +175,9 @@ ALWI void decay() {
     copy_init(control);
     for (uint32_t i = 0; i < rate_tiles; ++i) {
         copy_tile(control, 1 + i, i);
+#ifdef NEMO_GDP_CONTROL
+        gdp_control::restore<rate_steps>(i, rate_mode);
+#endif
     }
     add_binary_tile_init();
     for (uint32_t i = 0; i < rate_tiles; ++i) {

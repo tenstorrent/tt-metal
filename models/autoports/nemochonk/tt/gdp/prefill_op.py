@@ -112,7 +112,7 @@ def stage(
     the single-row decode layout. Use one invocation per contiguous sequence.
     """
     assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
-    half_flags = projection_history.flags()
+    half_flags = projection_history.flags("prompt")
     if half_flags and sync is None:
         raise ValueError("Binary16 GDP history requires the matching fused W1 producer")
     if packed_gdp:

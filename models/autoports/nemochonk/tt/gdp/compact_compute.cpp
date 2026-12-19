@@ -20,6 +20,9 @@
 
 using namespace ckernel;
 #include "round_source.hpp"
+#ifdef NEMO_GDP_CONTROL
+#include "control.hpp"
+#endif
 #ifdef NEMO_EARLY_QK
 #include "../kernels/four_sum.hpp"
 #endif
@@ -163,6 +166,9 @@ ALWI void gates(uint32_t base = 0) {
     tile_regs_acquire();
     copy_init(logits);
     copy_tile(logits, base, 0);
+#ifdef NEMO_GDP_CONTROL
+    gdp_control::restore<active_steps>(0, active_mode);
+#endif
     sigmoid_tile_init<false>();
     sigmoid_tile<active_mode, false, DST_ACCUM_MODE, active_steps>(0);
     round_source<active_steps>(0, true);
@@ -172,6 +178,9 @@ ALWI void gates(uint32_t base = 0) {
     unary_bcast<BroadcastType::SCALAR>(logits, base + 1, 0);
     unary_bcast<BroadcastType::SCALAR>(logits, base + 2, 1);
     unary_bcast<BroadcastType::SCALAR>(logits, base + 3, 2);
+#ifdef NEMO_GDP_CONTROL
+    gdp_control::restore(0);
+#endif
     add_binary_tile_init();
     add_binary_tile(0, 2, 0);
     softplus_tile_init();

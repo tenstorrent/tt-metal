@@ -393,6 +393,22 @@ class TestDispatch(unittest.TestCase):
                 env = weight_environment(cfg)
                 self.assertEqual((env["NEMO_SHARED_TP"], env["NEMO_DENSE_TP"]), (str(int(shared)), str(int(dense))))
 
+    def test_gdp_control(self):
+        from .launch import weight_environment
+
+        with patch.dict(os.environ, NEMO_GDP_CONTROL="both"):
+            self.assertEqual(weight_environment(options([]))["NEMO_GDP_CONTROL"], "off")
+        for mode in ("off", "decode", "prompt", "both"):
+            for history in ("native", "explicit", "nearest"):
+                cfg = options(flags(options(["--gdp-history", history, "--gdp-control", mode])))
+                self.assertEqual(cfg.gdp_control, mode)
+                env = weight_environment(cfg)
+                self.assertEqual(env["NEMO_GDP_CONTROL"], mode)
+                self.assertEqual(env["NEMO_GDP_HISTORY"], history)
+        for history in ([], ["--gdp-history", "off"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*history, "--gdp-control", "both"])
+
     def test_gdp_history(self):
         from .launch import weight_environment
 
