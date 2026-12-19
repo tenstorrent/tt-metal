@@ -78,6 +78,19 @@ class Release(unittest.TestCase):
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
 
+    def test_swe_agent_limit(self):
+        from . import evaluate
+
+        for task, expected in (("swe100", 12), ("swe-short", 16)):
+            args = parsed(*release.command(release.options([task])))
+            with patch.object(evaluate.subprocess, "run") as run:
+                evaluate.harness(args, "http://localhost:1")
+                prepare, agent = run.call_args_list
+                cmd = prepare.args[0]
+                self.assertEqual(cmd[cmd.index("--workers") + 1], str(expected))
+                self.assertEqual(args.users, 16)
+                self.assertTrue(prepare.kwargs["check"] and agent.kwargs["check"])
+
     def test_commands(self):
         for action, profiles in release.ACTIONS.items():
             for name in profiles:
@@ -107,6 +120,7 @@ class Release(unittest.TestCase):
                             from .evaluate import task_defaults
 
                             task_defaults(obj)
+                            self.assertEqual(obj.swe_workers, 12 if action == "swe100" else None)
                         launch_flags = flags(obj)
                         if getattr(obj, "prefix_slots", 0):
                             launch_flags.extend(["--prefix-slots", str(obj.prefix_slots)])

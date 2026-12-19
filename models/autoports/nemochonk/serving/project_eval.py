@@ -366,6 +366,8 @@ class Agents:
         chunk=2048,
         costs=SUFFIX_MS,
         pressure=False,
+        kv_tokens=524288,
+        baseline=STEP_MS,
         retire=False,
         consumed=False,
     ):
@@ -378,7 +380,9 @@ class Agents:
         self.active = Counter()
         self.tasks, self.users = tasks, users
         self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
-        self.pool = RetainedPages(users) if pressure else None
+        self.pool = RetainedPages(users, kv_tokens) if pressure else None
+        self.baseline = baseline
+        self.kv_tokens = kv_tokens
         self.cache = PrefixCache(
             SimpleNamespace(capacity=slots, copy=lambda *a, **k: None), retire=retire, consumed=consumed
         )
@@ -463,7 +467,7 @@ class Agents:
                 if self.wait[first] <= self.time:
                     self.admit(first)
                     continue
-            dt = step(len(self.live), max(p for p, o in self.live.values()))
+            dt = step(len(self.live), max(p for p, o in self.live.values()), self.baseline)
             n = min(o for p, o in self.live.values())
             if first is not None:
                 n = min(n, math.ceil((self.wait[first] - self.time) / dt))
@@ -474,6 +478,8 @@ class Agents:
             self.tick(n * dt, "decode_s")
             size = sum(p + n + BLOCK for p, o in self.live.values())
             self.peak = max(self.peak, size)
+            if size > self.kv_tokens:
+                self.stats["over_requested_s"] += n * dt
             if size > 524288:
                 self.stats["over_524288_s"] += n * dt
             for lane, (p, o) in list(self.live.items()):
@@ -493,6 +499,7 @@ class Agents:
         return dict(
             users=self.users,
             slots=slots,
+            kv_tokens=self.kv_tokens,
             snapshot_mib=slots * SNAPSHOT_BYTES / 2**20,
             restored=self.cache.reused,
             retired_pins=self.cache.retired,
@@ -514,9 +521,10 @@ def main():
     p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
-    p.add_argument(
-        "--swe-pressure", action="store_true", help="Model physical prompt page loss in the 524288-token pool"
-    )
+    p.add_argument("--swe-pressure", action="store_true", help="Model physical prompt page loss in a finite KV pool")
+    p.add_argument("--swe-kv", type=int, choices=(524288, 884736, 983040))
+    p.add_argument("--swe-steps", type=Path, nargs="+", help="Jobs supplying per-bucket decode intervals")
+    p.add_argument("--swe-short-profile", type=Path, help="Supply the extra 1024-row bucket using a separate job")
     p.add_argument(
         "--swe-prompt-scale",
         type=float,
@@ -539,6 +547,12 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
+    if args.swe_kv and not args.swe_pressure:
+        p.error("--swe-kv requires --swe-pressure")
+    if args.swe_steps and not args.swe:
+        p.error("--swe-steps requires --swe")
+    if args.swe_short_profile and not (args.swe and args.swe_profile and args.swe_chunk == 4096 and args.swe_1024):
+        p.error("Use --swe-short-profile with a 4096-row SWE profile and --swe-1024")
     if args.swe_consumed and not args.swe:
         p.error("--swe-consumed requires a SWE run")
     if args.swe_retire and not (
@@ -562,11 +576,23 @@ def main():
         for users in args.users or [8, 16]:
             print(json.dumps(sample_gpqa(root, users, args.seed, args.samples, args.gpqa_sweep)))
     if args.swe:
+        baseline = STEP_MS
+        if args.swe_steps:
+            baseline, evidence = calibrated_steps(*(lines(root / "steps.jsonl") for root in args.swe_steps))
+            print(json.dumps(dict(measurement=evidence)))
         costs = (
-            profile(args.swe_profile, args.swe_chunk, include_256=args.swe_256, include_1024=args.swe_1024)
+            profile(
+                args.swe_profile,
+                args.swe_chunk,
+                include_256=args.swe_256,
+                include_1024=args.swe_1024 and not args.swe_short_profile,
+            )
             if args.swe_profile
             else SUFFIX_MS
         )
+        if args.swe_short_profile:
+            costs[1024] = profile(args.swe_short_profile, 2048, include_1024=True)[1024]
+            costs = dict(sorted(costs.items()))
         tasks = []
         for root in args.swe:
             tasks.extend(recorded_tasks(root))
@@ -589,6 +615,8 @@ def main():
                         chunk=args.swe_chunk,
                         costs=costs,
                         pressure=args.swe_pressure,
+                        baseline=baseline,
+                        kv_tokens=args.swe_kv or 524288,
                         retire=args.swe_retire,
                         consumed=args.swe_consumed,
                     ).run()

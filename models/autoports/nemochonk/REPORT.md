@@ -1,4 +1,4 @@
-Current item: Verify SWE-short submissions and review retrieval flags | Started 2026-12-19T01:54:00Z | Next: Conversation accuracy, million-token memory schedule | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Evaluate TP history buffers at 1048576 and W1 prefix publication at 4096 | Started 2026-12-19T01:58:41Z | Next: Check concurrent logits and B16 schedules | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -12,7 +12,7 @@ Validation is in progress on four Blackhole chips. These checkpoints span differ
 | Cold prompt through adapter | 1797643955 B16 capacity T128/4096/32768 0.04685/0.42377/3.70675 s, 5.22/18.79/17.44% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797644100, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 161.46/158.17/153.77 t/s and TTFT .05132/.42613/3.70290 s. All three targets met. B16 51.30/30.39/32.91 t/s/user and TTFT .26747/5.22329/37.89718 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
 | FP32 comparison | 1797643626 passed 504/504 layers. Standard 1797643714, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
-| Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
+| Served evaluations | GPQA 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md) and [20:28–01:15 UTC](EXPERIMENTS_03.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
 
@@ -92,6 +92,45 @@ Worker settings verified against the release launcher and plugin `6b5d58cb06a420
 | 1797644100-f58415b9fa | f58415b9faa6d17b505ad4adfc4fe73ce93418a7 | standard | http | 60 |
 
 ## Served evaluation checkpoints
+
+| Run | Raw | Audited | 95% Wilson | Wall (s) | Verifier (s) | Output | TTFT (s) | Tokens/s/user | Total tokens/s | Host steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa10 1797644400-183e0deff3 | 10/10 | 10/10 | 72.25%–100.00% | 482.24 | included | 137647 | 1.011 | 71.69 | 285.43 | 0/47792 (0.00%) |
+| swe-short 1797644933-bb5a63c5ef | 1/2 | 1/2 | 9.45%–90.55% | 347.80 | 120.01 | 51761 | 0.591 | 118.24 | 148.83 | 0/40854 (0.00%) |
+
+Wall includes prompt processing and agent tool calls. SWE verification runs separately. Per-user decode rates exclude the first token. GPQA uses client stream timestamps and SWE uses server request timings.
+
+| Run | Difficulty | Raw | Raw 95% Wilson | Audited | Audited 95% Wilson | Card |
+|---|---|---:|---:|---:|---:|---:|
+| gpqa10 1797644400-183e0deff3 | Easy undergraduate level | 3/3 | 43.85%–100.00% | 3/3 | 43.85%–100.00% | — |
+| gpqa10 1797644400-183e0deff3 | Hard undergraduate level | 3/3 | 43.85%–100.00% | 3/3 | 43.85%–100.00% | — |
+| gpqa10 1797644400-183e0deff3 | Hard graduate level | 4/4 | 51.01%–100.00% | 4/4 | 51.01%–100.00% | — |
+| swe-short 1797644933-bb5a63c5ef | <15 min fix | 1/1 | 20.65%–100.00% | 1/1 | 20.65%–100.00% | — |
+| swe-short 1797644933-bb5a63c5ef | 1-4 hours | 0/1 | 0.00%–79.35% | 0/1 | 0.00%–79.35% | — |
+
+No matching card scores were found for these tasks. See [evaluation setup](eval/notes.md).
+
+| Run | Workers | Prompt | Cached | Recomputed beyond misses | Preemptions | Outside HTTP (s) | Reply flags |
+|---|---:|---:|---:|---:|---:|---:|---|
+| gpqa10 1797644400-183e0deff3 | 16 | 1916 | 0 | 0 | 0 | 0.01 | None |
+| swe-short 1797644933-bb5a63c5ef | 16 | 1689570 | 1567904 | 0 | 0 | 8.53 | possible_retrieval × 15 |
+
+GPQA used the standard profile and both SWE tasks ran concurrently
+on the 16-slot conversation server. Both patches submitted.
+The verifier completed both, with no empty patches or errors.
+I matched all 44 turns to captures and reviewed all 100 commands.
+Of 57 requests commands, 15 turns raised URL alerts for example.com
+preparation, intercepted Session.send (5, 19) or 127.0.0.1 tests.
+The agent read local 89c8cbb and ef8563a history, and changed
+requests/models.py. No repository fetch, package installation or
+downloaded solution. Agent-side tests hit 21 strict keyword errors.
+The verifier passed one new and all five existing tests. Xarray
+used 43 local commands and submitted the same patch as 1797597639.
+Both test_integrate variants failed because DataArray.integrate
+no longer accepted dim. All 2398 pass-to-pass tests passed.
+No loops, caps, missing captures or corruptions flagged.
+
+### Earlier short run
 
 | Run | Raw | Audited | 95% Wilson | Wall (s) | Verifier (s) | Output | TTFT (s) | Tokens/s/user | Total tokens/s | Host steps |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -1586,3 +1625,47 @@ points fit. Local pilot disjointness at and above 811008 and
 all six sample ranges verified. No new L1, no change to the
 SOFTMAX order or per-query KV addresses. CPU 279+7 passed.
 Require the exact winner and attention checks on all layers.
+
+01:56 UTC. 1797644933 at bb5a63c5ef completed the two
+concurrent SWE tasks on the conversation profile, 401 s board
+including launch. Both submitted, no preemption and 92.80%
+prompt hits. All 44 captured responses accounted for. No sign
+of external fixes after 57 requests and 43 xarray commands.
+15 alert turns all on requests. Xarray patch exactly matches
+1797597639. Verifier in progress. Both wave64 short eval
+launch settings match, 61 and 59 worker parameters.
+Estimate .06 h to simulate SWE-100 at 983040 requested tokens,
+using short-run decode intervals and suffix measurements.
+Assess preemption and cache churn before committing concurrency.
+
+01:57 UTC. SWE wall and page study .023 h through CPU 280+7.
+Replay 100 tasks at 983040 KV, 32 consumed snapshots,
+4096-row chunks. Suffix costs from 1797617933 with the extra
+1024 bucket from 1797603646. Decode curves from 1797644100,
+1797644400 and 1797644933. For the last two trajectories alone,
+12/14/16 workers project 1.776/1.623/1.635 h, 842880/943232/
+1016608 peak reserved tokens and 0/0/17 overcommitted turns.
+Across both short runs (4 trajectories), 12/14/16 imply 1.619/
+1.460/1.383 h, 727072/778240/846208 peak. At 25% longer inputs
+1.684/1.531/1.663 h with 0/0/58 overcommitted turns and at 50%
+even 12 workers can overcommit (92 turns). Overcommit estimates
+exclude time for real scheduler preemption and recovery. The
+four trajectories cover only two tasks. Start at 12 clients for
+SWE-100, 16 physical slots unchanged, and monitor actual pressure.
+Compared to 8 workers, expect .32 h saved on the latest pair.
+Implementation and launcher checks allowance .03 h.
+
+01:58 UTC. 1797644933 solved requests only, raw and audited
+1/2. See checkpoint. SWE verification and audit overlap other work,
+.156 h elapsed since launch. The first concurrency implementation
+read an SWE-only argument for GPQA clients. The long socket
+timeout test caught both cases before deployment. Read the field
+only for SWE. Added direct harness checks for the 12/16 choices.
+CPU 281+7 pass, implementation .019 h.
+
+Conversation 1797645334 at 112cad059a, 124 s (.034 h). All
+five logged turns (2017 positions) and three reference suffixes
+match cold logits. FP32 short, long and agent mean KL
+.0012651/.0020268/.0022905, p95 .0039381/.0041155/.0081773,
+top-1 98.87/98.13/99.02%. All buckets pass. No shift in
+accuracy on this profile with the 64-row transfers.

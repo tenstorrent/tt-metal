@@ -162,11 +162,12 @@ def extra_probes(base):
 
 def harness(args, base):
     output = Path(args.task).resolve()
+    workers = args.swe_workers if args.task.startswith("swe") else None
     opts = [
         "--out",
         str(output),
         "--workers",
-        str(args.users),
+        str(workers or args.users),
         "--model",
         NAME,
         "--api-base",
@@ -239,10 +240,13 @@ def main():
     p.add_argument("--prefix-slots", type=int, choices=range(33), help="Model-owned GDP snapshots, 0 disables reuse")
     p.add_argument("--no-prefill-1024", action="store_false", dest="prefill_1024", help="Skip the SWE 1024-row trace")
     p.set_defaults(chunk=None, prefill_1024=None)
+    p.add_argument("--swe-workers", type=int, help="Limit simultaneous SWE agents without changing server geometry")
     p.add_argument("--swe-images", type=Path, help="Use the qualified SWE image manifest, with digest checks")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
     args = p.parse_args()
     task_defaults(args)
+    if args.swe_workers is not None and not (args.task.startswith("swe") and 1 <= args.swe_workers <= args.users):
+        p.error("--swe-workers requires SWE and a count between one and the physical user capacity")
     if args.swe_images and not args.task.startswith("swe"):
         p.error("--swe-images applies only to SWE tasks")
     if args.task.startswith("swe") and not args.swe_python:

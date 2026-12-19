@@ -112,6 +112,16 @@ class TestReplay(unittest.TestCase):
             self.assertGreaterEqual(result["peak_reserved_tokens"], result["peak_tokens"])
             self.assertEqual(result["overcommitted_turns"], 0)
 
+    def test_kv_budget_and_step_calibration(self):
+        tasks = [[(0.01, array.array("i", range(64)), 128)]]
+        jobs = dict(tasks=tasks, users=4, slots=4, count=4, pressure=True)
+        small = Agents(**jobs, kv_tokens=256).run()
+        large = Agents(**jobs, kv_tokens=983040, baseline={b: 1.0 for b in (1, 2, 4)}).run()
+        self.assertGreater(small["overcommitted_turns"], 0)
+        self.assertEqual(large["overcommitted_turns"], 0)
+        self.assertGreater(small["over_requested_s"], 0)
+        self.assertLess(large["decode_s"], small["decode_s"])
+
     def test_finite_slots(self):
         tasks = [[(0.01, array.array("i", range(n)), 10) for n in (62, 131, 202, 259)]]
         full = Agents(tasks, 4, 8, count=4).run()
