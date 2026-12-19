@@ -72,6 +72,20 @@ DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "8"))
 # chunk of 1024+ rows). In the model it gained ~1% at 4096 (0.487 -> 0.482 s) and moved the prefill logits vs fp32
 # both ways (gpqa KL mean 0.0076 -> 0.0120, p95 0.0245 -> 0.0238; code top-1 0.9894 -> 0.9871): off by default.
 PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
+# minimal_matmul block sizes per per-chip weight shape (K, N): (M_block, K_block, N_block, subblock_h, subblock_w),
+# from tests/probe_mm_cfg.py (4096 rows, interleaved rounds, median ms default -> table): qkv sliding 0.774 -> 0.628,
+# qkv global 0.925 -> 0.793, o 0.365 -> 0.320 / 0.608 -> 0.564, GeGLU 2.710 -> 2.467, down 1.049 -> 1.034. The op's
+# default is 8 x 8 x 8 with 2 x 2 subblocks for every shape. Independent of M, so a row's sums keep their order in any
+# chunk length.
+PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "1") == "1"
+MM_BLOCKS = {
+    (3840, 4096): (4, 4, 16, 1, 4),
+    (3840, 5120): (4, 8, 16, 4, 1),
+    (2048, 3840): (4, 8, 4, 1, 4),
+    (4096, 3840): (4, 8, 4, 1, 4),
+    (7680, 3840): (4, 8, 4, 4, 1),
+    (3840, 15360): (4, 20, 16, 2, 2),  # fused GeGLU (gate/up pairs)
+}
 RS_O_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_O_MIN", "512"))
 RS_D_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_D_MIN", "1024"))
 
@@ -364,8 +378,24 @@ class PrefillModel:
                 memory_config=ttnn.L1_MEMORY_CONFIG if MM1D_L1 else ttnn.DRAM_MEMORY_CONFIG,
             )
         return ttnn.experimental.minimal_matmul(
-            x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16
+            x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16, **self._mmcfg(K, N)
         )
+
+    def _mmcfg(self, K, N):
+        b = MM_BLOCKS.get((K, N)) if PREFILL_MMCFG else None
+        if b is None:
+            return {}
+        g = self.mesh.compute_with_storage_grid_size()
+        return {
+            "config": ttnn.MinimalMatmulConfig(
+                M_block_size=b[0],
+                K_block_size=b[1],
+                N_block_size=b[2],
+                subblock_h=b[3],
+                subblock_w=b[4],
+                compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y),
+            )
+        }
 
     def _cfg_1d(self, M, K, N, act):
         """1D in0-multicast matmul for short chunks: each core reads its own weight columns once (probe_prefill_mm:
@@ -501,6 +531,7 @@ class PrefillModel:
                 fuse_swiglu=True,
                 compute_kernel_config=self.mm_ck,
                 dtype=ttnn.bfloat16,
+                **self._mmcfg(h.shape[-1], w["wgu"].shape[-1]),
             )
             ttnn.deallocate(h)
             T.mark("mlp.geglu_mm")
