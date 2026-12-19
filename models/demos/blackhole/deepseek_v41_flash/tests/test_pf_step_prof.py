@@ -161,6 +161,10 @@ class Book:
         def key_w(rt, *a, **k):
             w0 = dict(getattr(rt, "ptrace_why", {}) or {})
             key = f_key(rt, *a, **k)
+            if key is not None and book.tag != "boot" and os.environ.get("PF_FORCE_EAGER", "0") == "1":
+                # (the A/B's eager arm: the same chunk without its trace)
+                rt.ptrace_why["pf forced eager"] = rt.ptrace_why.get("pf forced eager", 0) + 1
+                key = None
             ts = getattr(rt, "ptraces", None)
             book.keys.append((book.tag, str(key), bool(key is not None and ts is not None and key in ts.traces)))
             if os.environ.get("PF_KEYLOG", "0") == "1":  # (every chunk's key at boot and after: start, end, key, why)

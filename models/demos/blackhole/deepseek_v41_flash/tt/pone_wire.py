@@ -2134,6 +2134,14 @@ class PoneBackend:
             self.carry_restored(user, "A", h, self._part_a())
             if part_b and (n - h) not in nob:
                 self.carry_restored(user, "B", h, part_b)  # (a lane hit's zone starts at h: zone_flag needs carry_from)
+            elif part_b:
+                # (a served hit without part B binds a slot whose decoder windows never computed [h - 128, h): their carry is masked at h.
+                #  This junk request's own prefix just computed those rows, so mark them skipped, as the served state has them)
+                wins = self._windows_of(user)
+                for L in sorted(set(getattr(self.p.model, "decoder", None) or part_b)):
+                    w = wins.get(int(L))
+                    if w is not None and hasattr(w, "skip"):
+                        w.skip(0, h)
             self._warm_pieces(user, ids, h, n, k % 2 == 1, halos)
             self.first([user], False)
             m.release_user(user)
