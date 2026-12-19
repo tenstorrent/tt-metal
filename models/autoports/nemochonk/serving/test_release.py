@@ -596,7 +596,7 @@ class Release(unittest.TestCase):
                         argv.append("--candidate")
                     if tuned:
                         argv.append("--tuned")
-                    if name in ("conversation", "extended") and action in ("stagger", "turns", "accuracy"):
+                    if name in ("conversation", "extended") and action in ("stagger", "turns", "accuracy", "teacher"):
                         argv.extend(["--load-log", "/example"])
                     mod, command = release.command(release.options(argv))
                     if mod == "launch":

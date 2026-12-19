@@ -1054,6 +1054,8 @@ def command(args, directory):
             "--middleware",
             "models.autoports.nemochonk.serving.replies.ReplyLog",
         ]
+    if getattr(args, "teacher_replay", False):
+        argv += ["--logits-processors", "models.autoports.nemochonk.serving.teacher_processor:Forced"]
     return env, argv
 
 

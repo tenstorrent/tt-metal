@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contract for forced serial HTTP trajectories."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from . import release
+from .check_teacher import check_row
+from .report_teacher import analyze, capture, teacher
+from .teacher import PLAN, VOCAB, Replay, digest
+
+
+class TeacherTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.prompt = [1, 2, 3, 4]
+        self.row = dict(prompt_sha256=digest(self.prompt), output=[9, 7])
+        (self.root / PLAN).write_text(json.dumps([self.row] * 2))
+        self.params = SimpleNamespace(max_tokens=2, temperature=0, ignore_eos=True)
+        self.add = SimpleNamespace(added=[(0, self.params, self.prompt, [])], moved=[], removed=[], batch_size=1)
+        self.end = SimpleNamespace(added=[], moved=[], removed=[0], batch_size=0)
+        self.replay = Replay(self.root)
+        self.reply = dict(tokens=[9, 7], prompt_sha256=digest(self.prompt))
+
+    def test_before_forcing(self):
+        x = torch.arange(VOCAB).float()[None, :]
+        self.assertFalse(self.replay.is_argmax_invariant())
+        for i in range(2):
+            self.replay.update_state(self.add)
+            self.replay.update_state(None)
+            for token in self.row["output"]:
+                forced = self.replay.apply(x)
+                self.assertEqual(forced.argmax().item(), token)
+                self.assertEqual(forced.isfinite().sum().item(), 1)
+                self.assertEqual(x.argmax().item(), VOCAB - 1)
+            with self.assertRaises(ValueError):
+                self.replay.apply(x)
+            check_row(self.root, i, self.row, self.reply)
+            got = teacher(self.root, i, dict(prompt=self.prompt), self.row)
+            self.assertEqual(got["input_ids"].tolist(), self.prompt + [9])
+            self.assertEqual(got["positions"].tolist(), [3, 4])
+            self.assertTrue(torch.equal(got["logits"], x.expand(2, -1)))
+            report = analyze(got, got)
+            self.assertEqual(report["exact_rows"], 2)
+            self.assertEqual(report["max_kl"], 0)
+        self.replay.update_state(self.end)
+        with self.assertRaises(ValueError):
+            self.replay.update_state(self.add)
+        (self.root / "teacher_http.json").write_text(json.dumps([self.reply] * 2))
+        capture(self.root, [self.row] * 2)
+        with self.assertRaises(ValueError):
+            capture(self.root, [self.row])
+
+    def test_invalid(self):
+        self.prompt[0] = 2
+        with self.assertRaises(ValueError):
+            self.replay.update_state(self.add)
+        self.prompt[0] = 1
+        self.params.max_tokens = 3
+        with self.assertRaises(ValueError):
+            self.replay.update_state(self.add)
+        self.params.max_tokens = 2
+        self.replay.update_state(self.add)
+        for x in (torch.zeros(1, 1), torch.full((1, VOCAB), torch.nan)):
+            with self.assertRaises(ValueError):
+                self.replay.apply(x)
+        for obj in (self.add, self.end):
+            with self.assertRaises(ValueError):
+                self.replay.update_state(obj)
+        with self.assertRaises(AssertionError):
+            check_row(self.root, 0, self.row, self.reply)
+        with self.assertRaises(AssertionError):
+            check_row(self.root, 0, self.row, dict(self.reply, tokens=[9, 8]))
+
+    def test_diagnostic_only(self):
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            release.options(["teacher", "--profile", "conversation"])
+        for name in release.PROFILES:
+            _, cmd = release.command(release.options(["serve", "--profile", name]))
+            self.assertNotIn("--logits-processors", cmd)

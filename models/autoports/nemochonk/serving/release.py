@@ -39,6 +39,7 @@ ACTIONS = {
     "probe": ("standard",),
     "stagger": SESSIONS,
     "turns": SESSIONS,
+    "teacher": SESSIONS,
     **{key: SESSIONS for key in SWE},
     **{key: ("standard", "conversation") for key in GPQA},
 }
@@ -85,9 +86,9 @@ def options(argv=None):
         p.error("--verify-ids is for HTTP correctness sweeps only")
     if a.port is not None and a.action != "serve":
         p.error("--port applies to serve")
-    if a.action == "turns" and not a.load_log:
-        p.error("turns needs --load-log from an SWE job")
-    if a.load_log and (a.action not in ("accuracy", "turns", "stagger") or a.profile not in SESSIONS):
+    if a.action in ("teacher", "turns") and not a.load_log:
+        p.error(f"{a.action} needs --load-log from an SWE job")
+    if a.load_log and (a.action not in ("accuracy", "turns", "stagger", "teacher") or a.profile not in SESSIONS):
         p.error("--load-log needs a conversation replay")
     return a
 
@@ -118,6 +119,8 @@ def command(a):
         ]
     if action == "api":
         return "check_api", [str(harness), *profile.server(**schedule), *cache, "--diagnostics"]
+    if action == "teacher":
+        return "check_teacher", [*profile.server(**schedule), *cache, "--load-log", str(a.load_log.resolve())]
     if action in ("turns", "stagger"):
         tests = [*profile.server(**schedule), *cache, *replay]
         if action == "turns":
