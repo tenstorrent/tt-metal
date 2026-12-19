@@ -109,7 +109,7 @@ def _gather(mesh, cache, pt, nb: int, valid: int, kv: bool, boff: int = 0):
         _run(mesh, 1, cache.kv, local, pt, page_bytes=C.KV_ROW_BYTES, S=C.SUB, nd=cache.nd, ppos=1,
              count=nb * C.SUB, x0=valid, x1=boff)
     else:
-        local = ttnn.allocate_tensor_on_device(ttnn.Shape([1, nb, C.SUB, C.IDX_D]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT,
+        local = ttnn.allocate_tensor_on_device(ttnn.Shape([1, nb, C.SUB, C.IDX_D]), C.IDX_DTYPE, ttnn.TILE_LAYOUT,
                                                mesh, ttnn.DRAM_MEMORY_CONFIG)
         _run(mesh, 1, cache.idx, local, pt, page_bytes=C.IDX_TILE_BYTES, S=4, nd=cache.nd, ppos=0, count=nb * 4,
              x0=valid, x1=boff)

@@ -21,6 +21,7 @@ import ttnn
 
 from .. import ckpt
 from . import cache as C
+from . import fp8idx as FX
 from . import golden as G
 
 A_H, A_D, I_H, I_D, TOPK = 16, 256, 4, 128, 2048
@@ -117,6 +118,28 @@ def _rowmask(mesh, R):
     return _ROWMASK[R]
 
 
+def _idx_keys(kI):
+    """kI bf16 TILE [1,1,T,128] (padding rows zero) -> the cache's indexer keys: the checkpoint's fp8 e4m3 keys in bf16
+    (C.IDX_FP8, fp8idx.qdq_rows: per-token pow2 scale; cached rows merged in are already fp8 values, and the qdq maps
+    them to themselves) or bfp8_b."""
+    if C.IDX_FP8:
+        return FX.qdq_rows_tt(kI)
+    return ttnn.typecast(kI, ttnn.bfloat8_b)
+
+
+def _idx_to_bf16(t):
+    return t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
+
+
+def _idx_q(qI):
+    """qI [1,4,R,128] (fp32 when C.IDX_FP8, else bf16) -> the indexer queries: fp8 e4m3 per (token, head), or as is."""
+    return FX.qdq_rows_tt(qI) if C.IDX_FP8 else qI
+
+
+def _q_dtype():
+    return ttnn.float32 if C.IDX_FP8 else ttnn.bfloat16  # the reference quantizes qI from fp32
+
+
 def _sdpa_cfg(mesh, q_rows, L):
     g = mesh.compute_with_storage_grid_size()
     qc = 64 if q_rows % 64 == 0 else 32
@@ -183,7 +206,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         # gathered tile may hold uninitialised memory)
         tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
                              ttnn.TILE_LAYOUT)
-        tki = ttnn.typecast(C.gather_idx(mesh, caches, pt, 32, start=p0), ttnn.bfloat16)
+        tki = _idx_to_bf16(C.gather_idx(mesh, caches, pt, 32, start=p0))
         if Tp > 32:
             tkv = ttnn.pad(tkv, [(0, 0), (0, 0), (0, Tp - 32), (0, 0)], 0.0)
             tki = ttnn.pad(tki, [(0, 0), (0, 0), (0, Tp - 32), (0, 0)], 0.0)
@@ -191,7 +214,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         kI = ttnn.where(_rows(mesh, Tp, 0, a, I_D), tki, kI)
     if nv < Tp:  # zero the padding rows (the cache gets whole 32-row tiles)
         kI = ttnn.where(_rows(mesh, Tp, 0, nv, I_D), kI, 0.0)
-    kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
+    kI8 = _idx_keys(kI)
     kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
     C.fill_kv(mesh, caches, kv_rm, pt, p0, nv)
     C.fill_idx(mesh, caches, kI8, pt, p0, nv)
@@ -219,8 +242,8 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         hc = ttnn.subtract(hq, mu)
         var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
         hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
-        qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,512]
-        qI = ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3])  # [1,4,R,128]
+        qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=_q_dtype())  # [1,1,R,512]
+        qI = _idx_q(ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3]))  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
         Lq = p0 + s0 + S4  # keys any row of this sub-chunk can see
@@ -303,7 +326,7 @@ def _sp_keys(w, h, caches, pt, p0, a, nv, T):
     if a:
         tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
                              ttnn.TILE_LAYOUT)
-        tki = ttnn.typecast(C.gather_idx(mesh, caches, pt, 32, start=p0), ttnn.bfloat16)
+        tki = _idx_to_bf16(C.gather_idx(mesh, caches, pt, 32, start=p0))
         if T > 32:
             tkv = ttnn.pad(tkv, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
             tki = ttnn.pad(tki, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
@@ -311,7 +334,7 @@ def _sp_keys(w, h, caches, pt, p0, a, nv, T):
         kI = ttnn.where(_rows(mesh, T, 0, a, I_D), tki, kI)
     if nv < T:
         kI = ttnn.where(_rows(mesh, T, 0, nv, I_D), kI, 0.0)
-    kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
+    kI8 = _idx_keys(kI)
     kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
     C.fill_kv(mesh, caches, kv_rm, pt, p0, nv)
     C.fill_idx(mesh, caches, kI8, pt, p0, nv)
@@ -330,6 +353,8 @@ def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *
     T0 = int(h.shape[2])
     n_valid = T0 if n_valid is None else n_valid
     assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
+    # the sparse indexer kernels (idx_pass.cpp) read bfp8_b key tiles and quantize no queries yet
+    assert not C.IDX_FP8, "NEMOCHONK_SPARSE_PREFILL with NEMOCHONK_MQA_FP8IDX: not built yet"
     st = stable.enabled()
     ck = _hifi(_fid("PROJ"))
     a = start_pos % 32
@@ -435,11 +460,12 @@ def _st_keys(w, h, caches, pt, p0, a, nv, lin=None):
         blk = stable.gather_block(mesh, caches, pt, p0 // B, True)  # [1,1,B,512] RM
         tkv = stable.shift(mesh, blk, [1, 1, 32, 512], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, 1024, 0, o, 32)
         ttnn.deallocate(blk)
-        blk = stable.gather_block(mesh, caches, pt, p0 // B, False)  # [1,1,B,128] bfp8 TILE
-        tki = stable.shift(mesh, blk, [1, 1, 32, 128], ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088, 0, o // 32 * 4, 4)
+        blk = stable.gather_block(mesh, caches, pt, p0 // B, False)  # [1,1,B,128] C.IDX_DTYPE TILE
+        tki = stable.shift(mesh, blk, [1, 1, 32, 128], C.IDX_DTYPE, ttnn.TILE_LAYOUT, C.IDX_TILE_BYTES, 0,
+                           o // 32 * 4, 4)
         ttnn.deallocate(blk)
         tkv = ttnn.to_layout(tkv, ttnn.TILE_LAYOUT)
-        tki = ttnn.typecast(tki, ttnn.bfloat16)
+        tki = _idx_to_bf16(tki)
         if T > 32:
             tkv = ttnn.pad(tkv, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
             tki = ttnn.pad(tki, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
@@ -448,7 +474,7 @@ def _st_keys(w, h, caches, pt, p0, a, nv, lin=None):
     m = _st_rowmask(mesh, T, nv)
     kI = ttnn.multiply(kI, m)
     ttnn.deallocate(m)
-    kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
+    kI8 = _idx_keys(kI)
     ttnn.deallocate(kI)
     kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
     stable.fill_kv(mesh, caches, kv_rm, pt, p0, nv)
@@ -510,8 +536,8 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
         hc = ttnn.subtract(hq, mu)
         var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
         hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
-        qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=ttnn.bfloat16)
-        qI = ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3])  # [1,4,R,128]
+        qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=_q_dtype())
+        qI = _idx_q(ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3]))  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
         sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
