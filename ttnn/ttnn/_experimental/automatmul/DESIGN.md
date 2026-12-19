@@ -14566,6 +14566,62 @@ passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x
 exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
 (fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
 
+### 2.84 The coupled per-reader DRAM door service, noc::coupled_pace (FIT5, DOOR1, 2026-12-19)
+
+One formulation of what each reader of a set gets from the 8 DRAM doors, for every consumer: the 2D in0 senders on every
+bank (FIT4-1 / 2D_BLKMAX, OWL1), BANDS / GATHER weight readers (R2D5-2), the 1D il read (TINY9) and the sparse readers
+(SPM9's successor). No caller yet: prices are bit-identical to the head.
+
+**Why not the unbounded potential fixed point (FIT5's statement).** "Each reader gets what its bottleneck door's tree
+grants it with its own demand unbounded and every other reader at its pace" (pot_i,d; pace_i = min(own_i, min_d pot_i,d
+/ frac_i,d)) is ill-posed: for every-bank readers it has a continuum of fixed points, all far from fair (offline,
+scratchpad/door1/py/nash.py, t1.py: ttt8 column 1 rows 2-11 on NoC1 and dt_dn row 2 on NoC0, backlogged; damped starts
+land on different points, e.g. 2.19 .. 0.36 and 0.11 .. 2.26 of the fair pace; the fair point is not one of them).
+Probe F (294970) measures ~5 % on trb. What pins the physical point is the readers' finite issue windows: a reader
+cannot hold a merge's port busy with more requests than it has in flight. Antitone in the other readers' paces, its
+Jacobi iteration keeps a 2-cycle and a decrease-only pass collapses (SPM9), so neither is a solver.
+
+**Model (closed fluid network, no fitted constant).** Reader i keeps win_i pages in flight (its window: block pages x
+blocks ahead), has the unloaded round trip rt_i (cycles, the farthest of its doors: a block lands with its slowest read)
+and its own pace own_i; pace_i = min(own_i, win_i / (rt_i + wait_i)). A door serves door_cap_d pages / cycle and holds
+DOOR_RD accepted reads (DOOR_RD - 1 waiting, FIFO); beyond them the queue sits in its router's input buffers: the router
+output serves its input ports by round robin, a port its two VC buffers (request VC and dateline twin) by round robin
+(RTL order, il_req.hpp), a VC buffer holds REQ_VC_BUF = 16 requests and, when full, backs the queue into the router
+feeding it. Readers queued in one buffer share its wait. Solved in two exact, finite stages:
+1. Door prices. Each door a FIFO with one wait p_d. A reader's latency is rt_i + its highest door price, so the door
+   with the highest clearing price (sum_i frac_i,d min(own_i, win_i / (rt_i + p)) = door_cap_d - the load of readers
+   already fixed) binds every one of its readers: no reader of it sees a higher price elsewhere. Fix that door's readers,
+   add their load to their other doors, repeat: <= 8 rounds, each one monotone root find per door (bracketed bisection
+   to the double's resolution). This is exact for FIFO doors and unique.
+2. Door trees. At each door the readers it binds are solved in its request tree, top-down once: closed (window-driven),
+   each capped at the pace its other doors leave room for (stage-1 pace + the door's slack / frac), the door's other
+   readers open at their stage-1 paces. A port (or VC buffer) whose readers' demand fits its round-robin share takes
+   it with no wait; a backlogged buffer's wait clears its share (root find); past REQ_VC_BUF the next router up
+   arbitrates. Order-independent (each reader is closed at one door).
+Regimes: every-bank readers saturate all their doors together, so they have no room elsewhere and stay at the stage-1
+paces: near fair, the spread only from rt (ttt8 W 16 / 64: 3.0 % / 0.8 %; dt_dn row 2: 8.6 %). One-door readers get
+the tree's hierarchical shares, flattened where their windows cannot keep a port busy. Windows +inf (backlogged, FIT5's
+API default): an overloaded door's price is infinite and its readers' paces are water-filled; the tree is the
+backpressured round robin of FIT5 / SPM9.
+
+**Checks (offline).** The full closed model's fixed point, found by heavy damping (analysis only), against the two
+stages: ttt8 W16 / W64 max deviation 3.1 % / 1.2 %, dt_dn row 2 W16 / W64 2.4 % / 3.7 % (door caps 1/60 so the doors
+saturate); sparse dshn (295762's readers, 4 doors each, banks 0 / 4 at 0.85) per-row pace y2..y9 10.9 10.9 10.9 13.1
+18.3 25.5 36.0 49.7 vs the fixed point 9.7 9.7 9.7 12.7 18.2 26.4 38.4 51.2 (one pass vs the coupled trees: <= 12 %).
+C++ vs the Python prototype (scratchpad/door1/py/fifo.py): <= 2.4e-13. Time: 10 readers 70-80 us, 64 readers 0.26-0.49 ms
+(the 130-reader sparse sets ~1-2 ms: group readers before a per-candidate caller).
+
+**Open.** (a) Measured per-row shares near a slow door fall ~0.9 per row (SPM9 dshn: 38 35 31 28 22 13 9 7 blocks per
+4 k cycles, y9..y2); the model gives ~0.7 per row (49.7 36.0 25.5 18.3 ...): windows and the 16-deep buffers alone do
+not flatten it enough. An offline cycle-level request simulator (scratchpad/door1/sim/rsim.cpp: X / Y / NIU ports, two
+VCs, round robin, DOOR_RD, windows, block barriers) with requests to all four doors of a column sharing the column's
+FIFO buffers (head-of-line) gives the far rows right (y2..y4 end / median 1.29 1.21 1.08 vs 1.26 1.27 1.18) but the near
+rows too flat (0.83 at y9 vs 0.58). Between the two: cross-door head-of-line in the shared row / column buffers (the
+per-door trees treat each door's tree as its own) and the NOC_LOW credit rule are the candidate mechanisms. SPM9's
+one-bank-per-core probe (tcheda-glx-spm9) measures the uncoupled per-merge law and decides. (b) The coupled trees are
+solved in one pass (stage 2 does not feed back into stage 1); an exact finite solve of the coupled tree equilibrium is
+open (its Jacobi map is antitone with gain > 1).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

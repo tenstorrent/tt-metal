@@ -778,63 +778,200 @@ double level(double cap, const std::vector<double>& others) {
     return left;
 }
 
-// coupled_pace (FIT5 + SPM9's backpressure, DESIGN.md 2.84). tree_grant: one door's grant water-filled down its request
-// tree: at every router output, from the eject link up, the link's grant is split by round robin over the link's input
-// ports (key: the arriving link and its dateline bit, or the local injection; rr_shares' key), each port getting at most
-// what its subtree asks, and a port's grant becomes the capacity of its link one hop up (backpressure). One recursion
-// per door, no iteration.
+// coupled_pace (DOOR1, DESIGN.md 2.84; replaces FIT5's tree_grant + SPM9 run4). Closed fluid model of the DRAM doors'
+// request service with finite windows: reader i keeps win_i requests in flight, its pace x_i = min(own_i, win_i / (rt_i
+// + wait_i)). Two exact, finite stages:
+// (1) door prices: every door is a FIFO server; a door's price p_d is the wait that clears it, sum_i frac_i,d
+//     min(own_i, win_i / (rt_i + p_d)) = door_cap_d - the load of readers already fixed. The door with the highest
+//     price binds every one of its readers (a reader's latency is rt_i + its highest door price, and no other door's
+//     price is above it), so the doors are fixed in descending price, each by one monotone root find: <= 8 rounds.
+// (2) door trees: at each reader's binding door the queue beyond the door's DOOR_RD - 1 waiting reads spills into its
+//     request tree: the router's output serves its input ports by round robin, a port its VC buffers by round robin,
+//     a buffer holds REQ_VC_BUF requests (fills back up the tree, then the router above arbitrates), and the readers
+//     queued in one buffer share its wait. Solved top-down once per door (door_tree): the readers bound at the door
+//     closed (window-driven, capped at the pace their other doors leave room for), the rest open at their stage-1
+//     pace. Every-bank readers have no room at their other doors (all are saturated together): they stay at the near
+//     fair stage-1 paces (spread from rt only); one-door readers get the tree's hierarchical shares, flattened by their
+//     windows (a port whose readers' windows cannot keep it busy takes less than its round-robin share).
+// win = +inf (default, FIT5's backlogged API): a reader's demand is own regardless of its wait; at a door those
+// readers alone overload, the price is infinite and they share its room by water-filling their paces.
 namespace {
-struct PortKey {
+constexpr double kInf = std::numeric_limits<double>::infinity();
+struct TKey {
+    int lvl;  // 0: router input port (the arriving link, or the injection), 1: its VC buffer
     bool inj;
     Link link;
     int dl;
-    auto operator<=>(const PortKey&) const = default;
+    auto operator<=>(const TKey&) const = default;
 };
-void tree_grant(
-    const std::vector<std::vector<PortKey>>& paths,  // per flow: its ports from the eject upwards
-    const std::vector<double>& dem,
-    const std::vector<size_t>& members,
-    size_t depth,
-    double cap,
-    std::vector<double>& g) {
-    std::vector<std::pair<PortKey, std::vector<size_t>>> ports;  // first-seen order (deterministic)
-    for (size_t i : members) {
-        const PortKey& k = paths[i][depth];
-        auto it = std::find_if(ports.begin(), ports.end(), [&](const auto& p) { return p.first == k; });
-        if (it == ports.end()) {
-            ports.push_back({k, {i}});
+struct TreeIn {
+    std::vector<std::vector<TKey>> path;  // per member: from the door upwards, P / V levels alternating
+    std::vector<double> frac, win, rt, cap;
+};
+inline double tdem(const TreeIn& t, size_t i, double s) {
+    if (std::isinf(t.win[i])) {
+        return t.frac[i] * t.cap[i];
+    }
+    return t.frac[i] * std::min(t.cap[i], t.win[i] / (t.rt[i] + s));
+}
+// smallest wait w >= 0 (added to base) with sum dem(base + w) <= target; +inf when the members' window-free demand
+// alone exceeds it. Bracketed bisection on a nonincreasing function: deterministic, to the double's resolution.
+double fill_wait(const TreeIn& t, const std::vector<size_t>& m, double target, double base) {
+    auto D = [&](double w) {
+        double s = 0.0;
+        for (size_t i : m) {
+            s += tdem(t, i, base + w);
+        }
+        return s;
+    };
+    if (D(0.0) <= target) {
+        return 0.0;
+    }
+    double lim = 0.0;
+    for (size_t i : m) {
+        lim += std::isinf(t.win[i]) ? t.frac[i] * t.cap[i] : 0.0;
+    }
+    if (lim >= target) {
+        return kInf;
+    }
+    double lo = 0.0, hi = 1.0;
+    while (D(hi) > target) {
+        lo = hi;
+        hi *= 2.0;
+    }
+    for (int k = 0; k < 200 && hi - lo > 1e-13 * hi; ++k) {
+        const double mid = 0.5 * (lo + hi);
+        (D(mid) > target ? lo : hi) = mid;
+    }
+    return hi;
+}
+// round-robin water-fill of c over groups offering off (in the groups' order) -> grants
+std::vector<double> rr_fill(const std::vector<double>& off, double c) {
+    std::vector<size_t> ord(off.size());
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return off[a] < off[b]; });
+    std::vector<double> g(off.size(), 0.0);
+    double left = c;
+    for (size_t j = 0; j < ord.size(); ++j) {
+        g[ord[j]] = std::min(off[ord[j]], left / double(ord.size() - j));
+        left -= g[ord[j]];
+    }
+    return g;
+}
+std::vector<std::pair<TKey, std::vector<size_t>>> group_by(const TreeIn& t, const std::vector<size_t>& m, size_t depth) {
+    std::vector<std::pair<TKey, std::vector<size_t>>> gs;  // first-seen order (deterministic)
+    for (size_t i : m) {
+        const TKey& k = t.path[i][depth];
+        auto it = std::find_if(gs.begin(), gs.end(), [&](const auto& g) { return g.first == k; });
+        if (it == gs.end()) {
+            gs.push_back({k, {i}});
         } else {
             it->second.push_back(i);
         }
     }
-    std::vector<double> offer(ports.size(), 0.0);
+    return gs;
+}
+// one router output's grant c over its ports (P level at depth) and their VC buffers (V level at depth + 1); base =
+// the wait every member already has downstream. Fills wait[] and, for backlogged injections, leaf[] (the member's grant).
+void tree_node(const TreeIn& t, const std::vector<size_t>& m, size_t depth, double c, double base,
+               std::vector<double>& wait, std::vector<double>& leaf) {
+    const auto ports = group_by(t, m, depth);
+    std::vector<double> offp;
+    for (const auto& [k, g] : ports) {
+        double o = 0.0;
+        for (size_t i : g) {
+            o += tdem(t, i, base);
+        }
+        offp.push_back(o);
+    }
+    const auto gp = rr_fill(offp, c);
     for (size_t p = 0; p < ports.size(); ++p) {
-        for (size_t i : ports[p].second) {
-            offer[p] += dem[i];
-        }
-    }
-    std::vector<size_t> ord(ports.size());
-    std::iota(ord.begin(), ord.end(), 0);
-    std::stable_sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return offer[x] < offer[y]; });
-    double left = cap;
-    for (size_t j = 0; j < ord.size(); ++j) {
-        const size_t p = ord[j];
-        const double gr = std::min(offer[p], left / double(ord.size() - j));
-        left -= gr;
-        const auto& m = ports[p].second;
-        if (ports[p].first.inj) {  // the flows' source core: its readers share its grant by demand (equally if unbounded)
-            const bool unb = std::isinf(offer[p]);
-            for (size_t i : m) {
-                g[i] = unb ? (std::isinf(dem[i]) ? gr / double(std::count_if(m.begin(), m.end(), [&](size_t k) {
-                                                                  return std::isinf(dem[k]);
-                                                              }))
-                                                 : dem[i])
-                           : (offer[p] > 0.0 ? gr * dem[i] / offer[p] : 0.0);
+        const auto& g = ports[p].second;
+        if (offp[p] <= gp[p]) {
+            for (size_t i : g) {
+                wait[i] = base;
             }
-        } else {
-            tree_grant(paths, dem, m, depth + 1, gr, g);
+            continue;
+        }
+        const auto vcs = group_by(t, g, depth + 1);
+        std::vector<double> offv;
+        for (const auto& [k, v] : vcs) {
+            double o = 0.0;
+            for (size_t i : v) {
+                o += tdem(t, i, base);
+            }
+            offv.push_back(o);
+        }
+        const auto gv = rr_fill(offv, gp[p]);
+        for (size_t q = 0; q < vcs.size(); ++q) {
+            const auto& v = vcs[q].second;
+            if (offv[q] <= gv[q]) {
+                for (size_t i : v) {
+                    wait[i] = base;
+                }
+                continue;
+            }
+            const double w = fill_wait(t, v, gv[q], base);
+            if (vcs[q].first.inj) {  // the readers' own issue queue: unbounded, the grant is theirs (by demand)
+                const double at = base + (std::isinf(w) ? 0.0 : w);
+                double tot = 0.0;
+                size_t nunb = 0;
+                for (size_t i : v) {
+                    const double di = tdem(t, i, at);
+                    tot += di;
+                    nunb += std::isinf(di) ? 1 : 0;
+                }
+                for (size_t i : v) {  // by demand; readers asking without limit split it equally
+                    const double di = tdem(t, i, at);
+                    wait[i] = base + w;
+                    leaf[i] = nunb > 0 ? (std::isinf(di) ? gv[q] / double(nunb) : 0.0) : (tot > 0.0 ? gv[q] * di / tot : 0.0);
+                }
+            } else if (!std::isinf(w) && gv[q] * w <= double(REQ_VC_BUF)) {
+                for (size_t i : v) {
+                    wait[i] = base + w;
+                }
+            } else {  // the buffer is full: its router's output arbitrates one hop up
+                tree_node(t, v, depth + 2, gv[q], base + double(REQ_VC_BUF) / gv[q], wait, leaf);
+            }
         }
     }
+}
+// one door: the pace it allows each member (win / (rt + wait), or a backlogged issue queue's grant / frac)
+std::vector<double> door_tree(const TreeIn& t, double door_cap) {
+    const size_t n = t.path.size();
+    std::vector<double> wait(n, 0.0), leaf(n, -1.0);
+    std::vector<size_t> all(n);
+    std::iota(all.begin(), all.end(), 0);
+    const double s0 = fill_wait(t, all, door_cap, 0.0);
+    if (s0 > 0.0) {
+        const double fifo = double(DOOR_RD - 1) / door_cap;  // the door's accepted reads waiting for the channel
+        if (s0 <= fifo) {
+            std::fill(wait.begin(), wait.end(), s0);
+        } else {
+            tree_node(t, all, 0, door_cap, fifo, wait, leaf);
+        }
+    }
+    std::vector<double> r(n);
+    for (size_t i = 0; i < n; ++i) {
+        r[i] = leaf[i] >= 0.0 ? leaf[i] / t.frac[i] : (std::isinf(t.win[i]) ? kInf : t.win[i] / (t.rt[i] + wait[i]));
+    }
+    return r;
+}
+std::vector<TKey> tree_path(int noc, XY src, XY door) {
+    const auto rt = route(noc, src, door);
+    const auto dl = req_dateline(noc, rt);
+    std::vector<TKey> p;
+    for (int k = static_cast<int>(rt.size()) - 2; k >= 0; --k) {  // the door router's input first, up to the source
+        if (rt[k].kind == Link::Inject) {
+            const Link l = Link::inj(0, rt[k].a);
+            p.push_back(TKey{0, true, l, 0});
+            p.push_back(TKey{1, true, l, 0});
+        } else {
+            p.push_back(TKey{0, false, rt[k], 0});
+            p.push_back(TKey{1, false, rt[k], dl[k]});
+        }
+    }
+    return p;
 }
 }  // namespace
 
@@ -843,54 +980,133 @@ Coupled coupled_pace(
     const std::vector<XY>& readers,
     const std::vector<std::vector<double>>& frac,
     const std::vector<double>& own,
-    const std::vector<double>& door_cap) {
+    const std::vector<double>& door_cap,
+    const std::vector<double>& win,
+    const std::vector<double>& rt) {
     const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
     const size_t n = readers.size(), nd = ep.size();
-    Coupled o{own, std::vector<double>(nd, 0.0)};
-    // SPM9 run4 (exact, finite): the doors in descending backlogged utilisation (sum own x frac / cap; ties by door
-    // index), each door's tree filled ONCE with the demands the doors before it left (pace x frac); pace_i = min(pace_i,
-    // grant / frac). Iterating instead (Jacobi on the potentials) oscillates; a decrease-only loop collapses (SPM9).
-    std::vector<std::pair<double, size_t>> util;
-    for (size_t d = 0; d < nd; ++d) {
-        double u = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            u += frac[i][d] > 0.0 ? own[i] * frac[i][d] : 0.0;
+    auto W = [&](size_t i) { return win.empty() ? kInf : win[i]; };
+    auto RT = [&](size_t i) { return rt.empty() ? 0.0 : rt[i]; };
+    Coupled o{std::vector<double>(n, 0.0), std::vector<double>(nd, 0.0)};
+    std::vector<int> bind(n, -1);
+    std::vector<char> fixed(n, 0), done(nd, 0);
+    std::vector<double> load(nd, 0.0);
+    // stage 1: door prices, highest first
+    for (size_t round = 0; round < nd; ++round) {
+        int best = -1;
+        double bp = -1.0;
+        for (size_t d = 0; d < nd; ++d) {
+            if (done[d]) {
+                continue;
+            }
+            TreeIn t;
+            std::vector<size_t> m;
+            for (size_t i = 0; i < n; ++i) {
+                if (!fixed[i] && frac[i][d] > 0.0) {
+                    m.push_back(t.frac.size());
+                    t.frac.push_back(frac[i][d]);
+                    t.win.push_back(W(i));
+                    t.rt.push_back(RT(i));
+                    t.cap.push_back(own[i]);
+                }
+            }
+            if (m.empty()) {
+                continue;
+            }
+            const double room = door_cap[d] - load[d];
+            const double p = room <= 0.0 ? kInf : fill_wait(t, m, room, 0.0);
+            if (p > bp) {
+                bp = p;
+                best = int(d);
+            }
         }
-        util.push_back({door_cap[d] > 0.0 ? u / door_cap[d] : 0.0, d});
+        if (best < 0) {
+            break;
+        }
+        const size_t d = size_t(best);
+        done[d] = 1;
+        const double room = std::max(0.0, door_cap[d] - load[d]);
+        std::vector<size_t> m;
+        for (size_t i = 0; i < n; ++i) {
+            if (!fixed[i] && frac[i][d] > 0.0) {
+                m.push_back(i);
+            }
+        }
+        if (!std::isinf(bp)) {
+            for (size_t i : m) {
+                o.pace[i] = std::min(own[i], std::isinf(W(i)) ? kInf : W(i) / (RT(i) + bp));
+            }
+        } else {  // window-free readers overload the door: water-fill their paces (finite-window readers starve)
+            std::vector<size_t> u;
+            for (size_t i : m) {
+                if (std::isinf(W(i))) {
+                    u.push_back(i);
+                } else {
+                    o.pace[i] = 0.0;
+                }
+            }
+            std::stable_sort(u.begin(), u.end(), [&](size_t a, size_t b) { return own[a] < own[b]; });
+            double left = room, wsum = 0.0;
+            for (size_t i : u) {
+                wsum += frac[i][d];
+            }
+            for (size_t i : u) {
+                const double lv = left / wsum;
+                o.pace[i] = std::min(own[i], lv);
+                left -= o.pace[i] * frac[i][d];
+                wsum -= frac[i][d];
+            }
+        }
+        for (size_t i : m) {
+            fixed[i] = 1;
+            bind[i] = int(d);
+            for (size_t e = 0; e < nd; ++e) {
+                load[e] += frac[i][e] * o.pace[i];
+            }
+        }
     }
-    std::stable_sort(util.begin(), util.end(), [](const auto& x, const auto& y) {
-        return x.first > y.first || (x.first == y.first && x.second < y.second);
-    });
-    for (const auto& [u, d] : util) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!fixed[i]) {
+            o.pace[i] = own[i];  // reads no door
+        }
+    }
+    // stage 2: each door's request tree among the readers it binds, each capped at the room its other doors leave
+    const std::vector<double> p1 = o.pace;
+    for (size_t d = 0; d < nd; ++d) {
+        TreeIn t;
         std::vector<size_t> idx;
-        std::vector<std::vector<PortKey>> paths;
-        std::vector<double> dem;
+        bool any = false;
         for (size_t i = 0; i < n; ++i) {
             if (frac[i][d] <= 0.0) {
                 continue;
             }
-            const auto rt = route(noc, readers[i], ep[d]);
-            const auto dl = req_dateline(noc, rt);
-            std::vector<PortKey> p;
-            for (int k = static_cast<int>(rt.size()) - 2; k >= 0; --k) {  // the eject's input port first, up to the source
-                p.push_back(rt[k].kind == Link::Inject ? PortKey{true, Link::inj(0, rt[k].a), 0} : PortKey{false, rt[k], dl[k]});
+            double cap = p1[i];
+            if (bind[i] == int(d)) {
+                any = true;
+                cap = own[i];
+                for (size_t e = 0; e < nd; ++e) {
+                    if (e != d && frac[i][e] > 0.0) {
+                        cap = std::min(cap, p1[i] + std::max(0.0, door_cap[e] - load[e]) / frac[i][e]);
+                    }
+                }
             }
             idx.push_back(i);
-            paths.push_back(std::move(p));
-            dem.push_back(o.pace[i] * frac[i][d]);
+            t.path.push_back(tree_path(noc, readers[i], ep[d]));
+            t.frac.push_back(frac[i][d]);
+            t.win.push_back(W(i));
+            t.rt.push_back(RT(i));
+            t.cap.push_back(cap);
         }
-        if (idx.empty()) {
+        if (!any) {
             continue;
         }
-        std::vector<double> g(idx.size(), 0.0);
-        std::vector<size_t> all(idx.size());
-        std::iota(all.begin(), all.end(), 0);
-        tree_grant(paths, dem, all, 0, door_cap[d], g);
+        const auto r = door_tree(t, door_cap[d]);
         for (size_t j = 0; j < idx.size(); ++j) {
-            o.pace[idx[j]] = std::min(o.pace[idx[j]], g[j] / frac[idx[j]][d]);
+            if (bind[idx[j]] == int(d)) {
+                o.pace[idx[j]] = std::min(t.cap[j], r[j]);
+            }
         }
     }
-    // the doors' served rates at the final paces
     for (size_t i = 0; i < n; ++i) {
         for (size_t d = 0; d < nd; ++d) {
             o.served[d] += frac[i][d] > 0.0 ? o.pace[i] * frac[i][d] : 0.0;

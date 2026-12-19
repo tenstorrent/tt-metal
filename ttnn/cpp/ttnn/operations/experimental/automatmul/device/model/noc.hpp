@@ -358,15 +358,18 @@ std::vector<double> rule_run(const RulePrep& p, const Caps& cap = {});
 // The share one flow asking for everything gets when it water-fills cap with flows asking others_sorted.
 double level(double cap, const std::vector<double>& others_sorted);
 
-// FIT5 (DESIGN.md 2.84; with SPM9's backpressure): the coupled per-reader DRAM door service, one formulation for every
-// reader set (2D in0 senders, BANDS / GATHER weight readers, the 1D il read, sparse readers). Reader i reads the fraction
-// frac[i][d] of its pages from door d (EP_NOC0 / EP_NOC1 by `noc`), in issue order, at most at its own pace own[i]
-// (+inf: backlogged). Per door, the door's rate door_cap[d] is water-filled down its request tree: each router output's
-// grant is split by round robin over its input ports (rr_shares' key), a port getting at most its subtree's demand, and
-// the port's grant caps its link one hop up (backpressure: deep readers starve while near ones run at their own pace).
-// In-order issue couples a reader's doors: pace_i = min(own_i, grant_i(d) / frac_i(d) over its doors). Exact and finite
-// (SPM9 run4): the doors in descending backlogged utilisation (sum own x frac / cap, ties by index), each filled once
-// with the demands the earlier doors left. Units: the caller's (the same for own and door_cap).
+// DOOR1 (DESIGN.md 2.84): the coupled per-reader DRAM door service, one formulation for every reader set (2D in0
+// senders, BANDS / GATHER weight readers, the 1D il read, sparse readers). Reader i reads the fraction frac[i][d] of its
+// pages from door d (EP_NOC0 / EP_NOC1 by `noc`), in issue order, keeps win[i] pages in flight (its issue window, e.g.
+// block pages x blocks ahead; empty or +inf: backlogged) with the unloaded round trip rt[i] (cycles; the farthest of
+// its doors), and runs at most at own[i] (+inf allowed). Its pace = min(own_i, win_i / (rt_i + wait_i)). Stage 1: door
+// prices (every door a FIFO; the door with the highest clearing wait binds all its readers; doors fixed in descending
+// price, <= 8 rounds, one monotone root find each). Stage 2: at each binding door the queue beyond DOOR_RD - 1 spills
+// into its request tree (router input ports, then VC buffers of REQ_VC_BUF, by round robin; readers in one buffer share
+// its wait), solved top-down once per door with the readers it binds closed (capped at the room their other doors
+// leave) and the others open. Every-bank readers stay near fair (spread from rt), one-door readers get the tree's
+// shares flattened by their windows. Exact, finite, deterministic. Units: own, door_cap and the paces in pages per
+// cycle (any per-cycle unit, the same for all), win in pages, rt in cycles.
 struct Coupled {
     std::vector<double> pace;    // per reader, over all its doors
     std::vector<double> served;  // per door
@@ -376,7 +379,9 @@ Coupled coupled_pace(
     const std::vector<XY>& readers,
     const std::vector<std::vector<double>>& frac,
     const std::vector<double>& own,
-    const std::vector<double>& door_cap);
+    const std::vector<double>& door_cap,
+    const std::vector<double>& win = {},
+    const std::vector<double>& rt = {});
 
 // Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
 // Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared
