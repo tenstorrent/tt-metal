@@ -389,7 +389,7 @@ def validated_fuser_configs(
         )
         return
 
-    # Each variant must keep a valid case, as each per-dest file did before variants.
+    # Each variant must keep at least one valid case.
     for variant_name, variant in iter_variants(test_name, definition):
         has_sweep = any(_iter_axes(variant, SWEEP_PARAMETERS))
         valid_count = 0
