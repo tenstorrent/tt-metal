@@ -1,4 +1,4 @@
-Current item: queue the ordered expert comparison after the standalone attention job and live evaluations | started 2026-12-19 07:13:12 UTC | next: audit the first SWE trial and track the second | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: check the first long SWE trajectory for progress and repeated calls | started 2026-12-19 07:22:15 UTC | next: audit the verified result and monitor the second short trial | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -110,31 +110,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 06:48:39 UTC
+## Run cost at 2026-12-19 07:22:16 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,266.9706 API-equivalent · 2,396,474,083 tokens
+$1,295.8117 API-equivalent · 2,445,896,470 tokens
 
-15.4358 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+15.9958 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2385788267 | 2367792584 | 0 | 4365643 | 2390153910 | 1265.7082 | 73.4130 |
+| gpt-6.3-astra | 2435048672 | 2416546140 | 0 | 4497744 | 2439546416 | 1294.5485 | 76.7052 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
+| gpt-6-luna | 29741 | 23709 | 0 | 140 | 29881 | 0.0009 | 0.0013 |
+| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 992069794 | 984636381 | 0 | 1697143 | 993766937 | 521.2076 | 15.4358 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 498184185 | 494340507 | 0 | 924606 | 499108791 | 265.4699 | 15.0520 |
+| main | 1018097026 | 1010559052 | 0 | 1735489 | 1019832515 | 533.9470 | 15.9958 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 506740000 | 502725086 | 0 | 969810 | 507709810 | 272.0017 | 15.8100 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 525330517 | 521429232 | 0 | 1008663 | 526339180 | 280.1285 | 14.4401 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 540007875 | 535875538 | 0 | 1057214 | 541065089 | 289.6975 | 15.6483 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 15.0418 |
-| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 29741 | 23709 | 0 | 140 | 29881 | 0.0009 | 0.0013 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 15.8076 |
+| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -537,8 +539,20 @@ $1,266.9706 API-equivalent · 2,396,474,083 tokens
 | run FP32 and cache checks through the deployed adapter | 2701191 | 2685899 | 0 | 3575 | 2704766 | 1.3397 | 0.0349 |
 | audit FP32 logit margins and disagreement changes as the six adapter fixtures run | 2270460 | 2256967 | 0 | 5445 | 2275905 | 1.2285 | 0.1021 |
 | validate the 131072-token reasoning continuation and generator controls | 1547397 | 1539628 | 0 | 3152 | 1550549 | 0.8041 | 0.0678 |
-| check the deployed server with all 22 TTI parameter cases | 3010991 | 2996819 | 0 | 4348 | 3015339 | 1.4860 | 0.2037 |
-| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
+| check the deployed server with all 22 TTI parameter cases | 3010991 | 2996819 | 0 | 4348 | 3015339 | 1.4860 | 0.2038 |
+| measure cold HTTP speed from 128 through 32768 tokens and all five decode buckets | 1176039 | 1169256 | 0 | 2009 | 1178048 | 0.6023 | 0.0238 |
+| separate waiting for other prefills from decode time during the cold HTTP sweep | 3698139 | 3663374 | 0 | 6506 | 3704645 | 2.0037 | 0.0407 |
+| measure 16 simultaneous 32K prompts and bound further attention and expert speedups | 6012568 | 5876213 | 0 | 18769 | 6031337 | 4.1921 | 0.0745 |
+| verify staggered long generations, batched versus solo and continuation versus cold | 4099493 | 4061463 | 0 | 8985 | 4108478 | 2.2882 | 0.0180 |
+| run staggered sessions and stage offline kernel probes for the two largest excesses | 6270738 | 6199012 | 0 | 25200 | 6295938 | 4.0614 | 0.0748 |
+| run the two short SWE-bench Verified tasks and check reply logs on the deployed worker | 2527260 | 2510086 | 0 | 7202 | 2534462 | 1.4295 | 0.0127 |
+| audit page reuse and recomputed prompt rows on the first SWE task | 7525164 | 7480940 | 0 | 19693 | 7544857 | 4.1339 | 0.0543 |
+| test 128-token cache checkpoints in the pinned allocator under four-session pressure | 4694319 | 4624168 | 0 | 12959 | 4707278 | 2.9292 | 0.0370 |
+| stage page retention and enforce a generated-page hit on session continuation | 5255606 | 5203689 | 0 | 16603 | 5272209 | 3.1609 | 0.0403 |
+| measure the actual new prompt work on the live short SWE requests | 3381630 | 3361883 | 0 | 6358 | 3387988 | 1.7570 | 0.0191 |
+| stage a key expansion timing comparison while the short SWE pair runs | 2320747 | 2310036 | 0 | 5056 | 2325803 | 1.2119 | 0.0139 |
+| queue the ordered expert comparison after the standalone attention job and live evaluations | 2328443 | 2317145 | 0 | 2901 | 2331344 | 1.0709 | 0.1509 |
+| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
 
 <!-- /measured-costs -->
 
@@ -2192,3 +2206,5 @@ Offline 20 processor compilations, 64 descriptor cases, 438 progress simulations
 **Paired W13 trial.** Use both 16-row halves of each expert input tile across two adjacent blocks of the same expert. Preserve the exact reduction order including the dedicated low product. W2 still consumes the original stash order. This is off by default, enabled only by the new scaled probe option. For the historical 18.660 ms baseline, W13 occupies 9.469 ms. Expected 5.95–6.90 ms with pairing, saving .49–.68 s for 192 such visits in a 32K prompt.
 
 Offline checks covered 52 configurations, 15,080 cut schedules, 114 route matrices, 12,312 simulated workers and 2,097,152 FP32 split words. The precise SiTU callback compiled to the same 114 instructions. Disabled processor builds matched original allocated sections. Active timed object text 54,068 bytes, linked size to check on device. Estimate 1.35 h, actual .25 h plus .015 h for review. Device estimate .06 h first trial on visits 0 and 5, both sign settings, at 2,048. Require exact comparisons to the decoder and the old ordered implementation before tail checks.
+
+**SWE runtime.** After 78 calls the first task had 50,152 output tokens and 4,541,069 cumulative input positions with 97.51% prefix hits. All 78 completed turns had one tool call and none was flagged by the automated transport, text or cap checks. This is longer than the 37,844-output initial smoke for the same task. Inspect call repetition and verification progress separately from the reply-level scan. Estimate .03 agent h. A longer sampled trajectory can affect the safe concurrency for SWE-100.
