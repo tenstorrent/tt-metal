@@ -497,6 +497,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     reader_desc.core_ranges = core_grid;
     reader_desc.compile_time_args = reader_compile_time_args;
     reader_desc.defines = defines;
+    reader_desc.named_compile_time_args = {{"runtime_seq_len", 0u}};
     reader_desc.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer_desc;
@@ -506,6 +507,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     writer_desc.core_ranges = core_grid;
     writer_desc.compile_time_args = writer_compile_time_args;
     writer_desc.defines = defines;
+    writer_desc.named_compile_time_args = {{"runtime_seq_len", 0u}};
     writer_desc.config = WriterConfigDescriptor{};
 
     KernelDescriptor compute_desc;
@@ -514,6 +516,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
     compute_desc.defines = defines;
+    compute_desc.named_compile_time_args = {{"runtime_seq_len", 0u}};
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,

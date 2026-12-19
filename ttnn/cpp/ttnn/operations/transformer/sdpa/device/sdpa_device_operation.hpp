@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ttnn/operations/transformer/sdpa/device/sdpa_device_operation_types.hpp"
+#include "ttnn/operations/transformer/sdpa/device/sdpa_program_factory.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/transformer/sdpa_config.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -21,14 +22,14 @@ struct SDPAOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    struct SDPAProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-    };
+    using SDPAProgramFactory = ttnn::prim::SDPAProgramFactory;
+    using SDPARuntimeSeqLenFactory = ttnn::prim::SDPARuntimeSeqLenFactory;
 
-    using program_factory_t = std::variant<SDPAProgramFactory>;
+    using program_factory_t = std::variant<SDPAProgramFactory, SDPARuntimeSeqLenFactory>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
 
@@ -62,6 +63,7 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor = std::nullopt,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     bool output_concat_heads = false,
-    const std::optional<Tensor>& attn_mask_block_map = std::nullopt);
+    const std::optional<Tensor>& attn_mask_block_map = std::nullopt,
+    bool runtime_seq_len = false);
 
 }  // namespace ttnn::prim
