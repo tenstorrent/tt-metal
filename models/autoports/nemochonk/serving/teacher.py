@@ -72,3 +72,62 @@ class Replay:
         result[self.slot, self.output[self.position]] = 0
         self.position += 1
         return result
+
+
+class ScheduledReplay(Replay):
+    """Bridge TT's temporary row eviction without ending a logical teacher request.
+
+    TTInputBatch registers the cached request's actual sampling parameters and
+    mutable output list on every add. An idle scheduling frame can evict a
+    request after a host draw. The very next add must restore those exact
+    objects with the full forced prefix, or the measurement is invalid.
+    """
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.paused = False
+
+    def update_state(self, batch_update):
+        if batch_update is None:
+            return
+        if self.paused:
+            if (
+                batch_update.batch_size != 1
+                or batch_update.moved
+                or batch_update.removed
+                or len(batch_update.added) != 1
+            ):
+                raise ValueError("Expected a single resumed teacher")
+            index, params, prompt, running = batch_update.added[0]
+            if (
+                index != self.slot
+                or params is not self.params
+                or running is not self.history
+                or prompt != self.prompt
+                or running != self.output[: self.position]
+                or params.max_tokens != len(self.output)
+                or params.temperature != 0
+                or not params.ignore_eos
+            ):
+                raise ValueError("Resumed teacher state or token history differs")
+            self.paused = False
+            return
+        if (
+            self.slot is not None
+            and 0 < self.position < len(self.output)
+            and not batch_update.batch_size
+            and not batch_update.added
+            and not batch_update.moved
+            and list(batch_update.removed) == [self.slot]
+        ):
+            self.paused = True
+            return
+        super().update_state(batch_update)
+        if batch_update.added:
+            _, self.params, prompt, self.history = batch_update.added[0]
+            self.prompt = list(prompt)
+
+    def apply(self, logits):
+        if self.paused:
+            raise ValueError("Unexpected sample in an idle scheduler frame")
+        return super().apply(logits)

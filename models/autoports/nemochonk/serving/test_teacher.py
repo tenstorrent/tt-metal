@@ -80,6 +80,38 @@ class TeacherTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_row(self.root, 0, self.row, dict(self.reply, tokens=[9, 8]))
 
+    def test_idle_and_readd(self):
+        from .teacher import ScheduledReplay
+
+        state = ScheduledReplay(self.root)
+        state.update_state(self.add)
+        x = torch.zeros(1, VOCAB)
+        self.assertEqual(state.apply(x).argmax().item(), 9)
+        state.update_state(self.end)
+        state.update_state(None)
+        with self.assertRaises(ValueError):
+            state.apply(x)
+        with self.assertRaises(ValueError):
+            state.update_state(self.add)
+        self.add.added[0][3].append(8)
+        with self.assertRaises(ValueError):
+            state.update_state(self.add)
+        self.add.added[0][3][0] = 9
+        for params, prompt, history in (
+            (self.params, self.prompt, [9]),
+            (SimpleNamespace(**vars(self.params)), self.prompt, self.add.added[0][3]),
+            (self.params, [5, 4, 3, 2], self.add.added[0][3]),
+        ):
+            with self.assertRaises(ValueError):
+                state.update_state(
+                    SimpleNamespace(added=[(0, params, prompt, history)], removed=[], moved=[], batch_size=1)
+                )
+        state.update_state(self.add)
+        self.assertEqual(state.apply(x).argmax().item(), 7)
+        state.update_state(self.end)
+        self.assertEqual(state.next, 1)
+        check_row(self.root, 0, self.row, self.reply)
+
     def test_diagnostic_only(self):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             release.options(["teacher", "--profile", "conversation"])

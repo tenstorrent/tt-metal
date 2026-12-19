@@ -1,10 +1,10 @@
-Current item: Fix reasoning-only replies on the unchanged pinned API suite | Started 2026-12-19T17:51:07Z | Next: Frozen acceptance on one build | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps)
+Current item: Correct HTTP teacher replay across idle scheduler steps | Started 2026-12-19T18:33:23Z | Next: Verify raw HTTP logits, refreeze for full acceptance | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps), marked 76.205% 1797699270, 112-step unmarked 75.57% 1797690233
 
 # NemoChonk Nano 95B A7B on QB2
 
 ## Acceptance status
 
-**13/22 API tests passed** in the previous pinned run. Fixing nine failures takes priority over further tuning. Previous checkpoints reached **173.48 tokens/s at 44.87 ms TTFT** for 128 in and 128 out, **176/198 GPQA** and **62/100 SWE**. These come from separate builds. A single frozen acceptance run is pending. The standard FP32 checks passed, with two additional trajectory stress cases outside the bounds.
+**22/22 pinned API tests passed twice** on `1009fc2c07f`. The acceptance repeat took 272.33 s, with visible text in 141/141 choices and zero waivers (1797703341). The frozen HTTP run delivered **173.46 tokens/s at 42.67 ms TTFT** for 128 in and 128 out, meeting COMPLETE. Earlier builds scored **176/198 GPQA** and **62/100 SWE**. Both scores await frozen repeats. On the frozen build 504/504 layer checks passed. At 32,768 tokens mean and p95 KL were 0.00187 and 0.00602, with 98.13% top-1 agreement. In the earlier build two additional trajectory stress cases exceeded the limits.
 
 ## Checkpoint at 17:00 UTC, 19 December
 
@@ -49,6 +49,103 @@ The source chain in [run_spec.json](run_spec.json) starts from tt-metal 37178622
 | 6b5d58c | Explicit token score requests opt into packed host sampling on one data-parallel rank. Preserves per-request selected IDs and ordinary top-k companions. |
 
 At 08:38:16–20 I ran the CPU reuse calculation via a module whose package initializer imported ttnn outside the job lock. The concurrent job 1797583095 exited cleanly. I excluded it, moved the calculation to report_reuse.py and reran the checks as 1797583541. The combined model regression command now blocks device imports.
+
+## Frozen HTTP performance
+
+Timing uses the standard 16-slot profile. The one-user cold measurements beat all three TTFT targets of 170, 600 and 4,600 ms. Per-user speed is the reciprocal of the mean interval between tokens after the first token. For 16 simultaneous 32,768-token prompts the scheduler completed each generation before admitting the next prompt. All 2,032 decode steps had one active user. The rate during generation, 164.14 tokens/s per user, therefore coexists with 34.72 s mean TTFT and 30.67 total output tokens/s over 66.78 s. The whole sweep used device sampling for all 4,346 decode steps and all 93 first tokens.
+
+### HTTP job 1797704528-1009fc2c07
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 3 | 42.674 | 25.990 | 60.90% | 5.7652 | 4.5084 | 78.20% | 173.456 | 173.456 | 165.175 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 223.134 | 44.088 | 19.76% | 5.8955 | 4.5473 | 77.13% | 169.621 | 169.621 | 131.695 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 387.252 | 84.171 | 21.74% | 5.8966 | 4.5555 | 77.26% | 169.589 | 169.589 | 112.656 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 793.440 | 164.506 | 20.73% | 5.9084 | 4.5719 | 77.38% | 169.252 | 169.258 | 82.908 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 3386.806 | 651.260 | 19.23% | 6.0817 | 4.6702 | 76.79% | 164.427 | 164.427 | 30.775 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 231.899 | 20.169 | 8.70% | 17.5077 | 12.3560 | 70.57% | 57.118 | 913.581 | 833.692 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 4495.858 | 676.199 | 15.04% | 26.7589 | 8.4957 | 31.75% | 37.371 | 198.709 | 192.713 | 0/282 | 0/16 |
+| 16 | 32768 | 128 | 1 | 34722.388 | 5494.591 | 15.82% | 6.0923 | 4.6705 | 76.66% | 164.141 | 32.103 | 30.666 | 0/2032 | 0/16 |
+
+T128 expert unions across layers were 6689, 6475, 6496.
+The 128/128 point meets **COMPLETE**, with 92.22% of the BF16 decode ceiling (188.095 tokens/s) and 0.502× its TTFT ceiling (84.993 ms).
+T2048 expert unions across layers were 11469, 11479, 11558.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt.
+Batched DRAM time weights measured step floors by active users in 1797704528-1009fc2c07.
+Preemptions 0, recomputed prompt tokens 0.
+
+
+## Frozen standard accuracy
+
+### Layer residuals at 1797703808-1009fc2c07
+
+Each program receives its FP32 reference input rounded to the device format. Decode uses position zero on independent pages. Prefill uses contiguous rows. All four chips agreed exactly on every output. Layer indices start at zero.
+
+| Path | Passed | Min PCC | Max relative L2 | Layer at max L2 | Max absolute gain error |
+|---|---:|---:|---:|---|---:|
+| B1 | 72 | 0.9999634 | 0.85653% | DSA 30 | 0.06840% |
+| B2 | 72 | 0.9999636 | 0.85653% | DSA 30 | 0.06838% |
+| B4 | 72 | 0.9999632 | 0.85653% | DSA 30 | 0.06840% |
+| B8 | 72 | 0.9999626 | 0.85653% | DSA 30 | 0.06840% |
+| B16 | 72 | 0.9999666 | 0.85653% | DSA 30 | 0.06838% |
+| T128 | 72 | 0.9999035 | 1.41345% | MoE 67 | 0.13703% |
+| T4096 | 72 | 0.9998723 | 1.26275% | MoE 67 | 0.13525% |
+
+
+The adapter ran the same four teacher histories alone and together with 12 unrelated requests in 16 active slots. Every one of the 1,920 logit vectors, including the unscored rows, matched exactly. Independent CPU rescoring against the pinned FP32 logits reproduced all metrics to 1e−11 absolute tolerance. Complete scored windows must have mean KL ≤ 0.003, p95 ≤ 0.010 and top-1 ≥ 97% short or ≥ 96% long. The 128-position subgroups expose local variation. The mask excludes tool output.
+
+
+### 1797704111-1009fc2c07
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0017361 | 0.0050411 | 98.55% | pass |
+| short | 0–127 | 128 | 0.0014823 | 0.0058595 | 97.66% |  |
+| short | 128–255 | 105 | 0.0036335 | 0.0166837 | 99.05% |  |
+| short | 256–383 | 121 | 0.0011339 | 0.0049759 | 98.35% |  |
+| short | 384–511 | 128 | 0.0010027 | 0.0016432 | 99.22% |  |
+| short | all from 128 | 354 | 0.0010805 | 0.0041242 | 98.02% | pass |
+| short | 128–255 | 105 | 0.0019666 | 0.0081694 | 100.00% |  |
+| short | 256–383 | 121 | 0.0010320 | 0.0035428 | 96.69% |  |
+| short | 384–511 | 128 | 0.0003996 | 0.0016352 | 97.66% |  |
+| long_32768 | all from 32768 | 482 | 0.0018706 | 0.0060213 | 98.13% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0035265 | 0.0104755 | 97.66% |  |
+| long_32768 | 32896–33023 | 98 | 0.0026354 | 0.0089012 | 97.96% |  |
+| long_32768 | 33024–33151 | 128 | 0.0009388 | 0.0033726 | 97.66% |  |
+| long_32768 | 33152–33279 | 128 | 0.0005610 | 0.0027636 | 99.22% |  |
+| agent_33811 | all from 33811 | 512 | 0.0023181 | 0.0069832 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0018361 | 0.0086060 | 98.17% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0031967 | 0.0070716 | 99.22% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0015979 | 0.0068359 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0027476 | 0.0060409 | 99.22% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0011245 | 0.0042412 | 100.00% |  |
+
+### 1797704217-1009fc2c07
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0017361 | 0.0050411 | 98.55% | pass |
+| short | 0–127 | 128 | 0.0014823 | 0.0058595 | 97.66% |  |
+| short | 128–255 | 105 | 0.0036335 | 0.0166837 | 99.05% |  |
+| short | 256–383 | 121 | 0.0011339 | 0.0049759 | 98.35% |  |
+| short | 384–511 | 128 | 0.0010027 | 0.0016432 | 99.22% |  |
+| short | all from 128 | 354 | 0.0010805 | 0.0041242 | 98.02% | pass |
+| short | 128–255 | 105 | 0.0019666 | 0.0081694 | 100.00% |  |
+| short | 256–383 | 121 | 0.0010320 | 0.0035428 | 96.69% |  |
+| short | 384–511 | 128 | 0.0003996 | 0.0016352 | 97.66% |  |
+| long_32768 | all from 32768 | 482 | 0.0018706 | 0.0060213 | 98.13% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0035265 | 0.0104755 | 97.66% |  |
+| long_32768 | 32896–33023 | 98 | 0.0026354 | 0.0089012 | 97.96% |  |
+| long_32768 | 33024–33151 | 128 | 0.0009388 | 0.0033726 | 97.66% |  |
+| long_32768 | 33152–33279 | 128 | 0.0005610 | 0.0027636 | 99.22% |  |
+| agent_33811 | all from 33811 | 512 | 0.0023181 | 0.0069832 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0018361 | 0.0086060 | 98.17% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0031967 | 0.0070716 | 99.22% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0015979 | 0.0068359 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0027476 | 0.0060409 | 99.22% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0011245 | 0.0042412 | 100.00% |  |
+
+Probe 1797704326 streamed 186 text or reasoning chunks with 167 reasoning tokens in 212 generated tokens. The explicit Max request returned the correct product of 23 and 37 in visible content. Plain chat, automatic tool calls and strict JSON schema passed. Sampling ran on the host for 0/212 steps of the Max request and 115/375 across all four checks.
 
 ## HTTP speed checkpoints
 
@@ -360,7 +457,46 @@ pool, respectively. Recheck both after selecting the final schedules.
 | agent_33811 | 34176–34303 | 128 | 0.0016283 | 0.0073001 | 100.00% |  |
 | agent_33811 | 34304–34431 | 19 | 0.0008956 | 0.0040959 | 100.00% |  |
 
-## API checkpoint
+## Pinned API acceptance
+
+All 22 checks passed on the unchanged suite. The confirmation run took 0.1295 device h vs 0.1333 h estimated, including cold server startup and shutdown. The 138 requests returned 141 choices. Every choice had visible text. Independent probes after the suite verified that all three penalties change the selected token. Host sampling includes requests with penalties and logprobs. The full release audit verified the CLI, the plugin, the worker environment and the pinned spec.
+
+Job 1797703341-1009fc2c07, suite 560d03fc50f80b6ddbe7870872edc37c89c18bbf. 22/22 passed in 272.33 s. Host sampling 9756/12055 decode steps.
+
+| Upstream test | Verdict | Class | Response ID | Evidence |
+|---|---|---|---|---|
+| `test_n[2]` | passed | Passed | `8248eab0d64b6006` | 1 response |
+| `test_n[3]` | passed | Passed | `b86043d7f770ecee` | 1 response |
+| `test_max_tokens[5]` | passed | Passed | `921473b89cb9481b` | 1 response |
+| `test_max_tokens[10]` | passed | Passed | `af479c113bf3fd77` | 1 response |
+| `test_stop[stop_seq0]` | passed | Passed | `84d0fc10cc2ade1f` | 1 response |
+| `test_stop[stop_seq1]` | passed | Passed | `81c0729c3bab61a9` | 1 response |
+| `test_seed_reproducibility` | passed | Passed | `86aeb3c188cac516` | 2 responses |
+| `test_coherence_verbatim_echo` | passed | Passed | `b05c1b4f60be0972` | 1 response |
+| `test_non_uniform_seeding` | passed | Passed | `b4af4cdbe0b3bce7` | 32 responses |
+| `test_logprobs` | passed | Passed | `803d2a258c3092e2` | 1 response |
+| `test_determinism_parameters[temperature-0.0]` | passed | Passed | `a23163255fe8f265` | 2 responses |
+| `test_determinism_parameters[top_k-1]` | passed | Passed | `ae9d4c4b65ccb321` | 2 responses |
+| `test_determinism_parameters[top_p-0.01]` | passed | Passed | `9faf56042571951d` | 2 responses |
+| `test_penalties[presence_penalty-1.2-repeat_trap-messages0]` | passed | Passed | `b9253c7d55793a3d` | 10 responses |
+| `test_penalties[presence_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `9f72566a00473baa` | 10 responses |
+| `test_penalties[presence_penalty-1.2-semantic_repetition-messages2]` | passed | Passed | `bb7023d8e65716b3` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-repeat_trap-messages0]` | passed | Passed | `bd8e38d8482d8df7` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `83b882b42ca8551e` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | passed | Passed | `aad8814ee479655d` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-repeat_trap-messages0]` | passed | Passed | `bc2aa1fe5f8d6cfe` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-natural_repetition-messages1]` | passed | Passed | `a677ce9e57fb839f` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | passed | Passed | `919376b7c8265cd9` | 10 responses |
+
+Response IDs omit the chatcmpl- prefix. Penalty seeds list the baseline followed by the penalized requests that exhausted the 1024-token cap without visible text. Independent two-token controls from 1797703341-1009fc2c07 used a repeated first token 29180 and an alternative 3794.
+- presence_penalty 1.2 changed the second token from 29180 to 3794.
+- frequency_penalty 1.2 changed the second token from 29180 to 3794.
+- repetition_penalty 1.5 changed the second token from 29180 to 3794.
+
+Diagnostic requests follow the unmodified suite and do not affect its verdicts. Low is the minimum supported reasoning effort.
+
+
+## API checkpoint before the default prompt fix
 
 The suite used 16 slots, 4096 context and 4096 scheduler tokens, with temperature and penalties as specified by each upstream case. The pytest job returned 1 for the failures below. The vLLM server exited 0. Command lines, per-request logs and step counts are in the job folder. Classes describe the assumption behind a failure. A reply terminating in reasoning can have null visible content even when the API obeys the stop sequence or cap. None of these failures is waived. A prior setup had 12/22, including one additional echo failure, in [the original validation record](serving/validation.md).
 
@@ -697,21 +833,22 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 16:59:59 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1769 completed attempts, including 158 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1769 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 18:02:52 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1795 completed attempts, including 160 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1795 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$3,645.9088 API-equivalent · 6,604,896,786 tokens
+$3,724.9734 API-equivalent · 6,742,866,001 tokens
 
-39.8035 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+40.8514 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 6586672899 | 6521590279 | 0 | 12883632 | 6599556531 | 3644.6424 | 191.4746 |
+| gpt-6.3-astra | 6723545603 | 6656900399 | 0 | 13173777 | 6736719380 | 3722.8729 | 195.5499 |
 | gpt-6.2-sol | 5305974 | 5099133 | 0 | 34281 | 5340255 | 1.2664 | 0.6642 |
-| Total (elapsed) | 6591978873 | 6526689412 | 0 | 12917913 | 6604896786 | 3645.9088 | 39.8035 |
+| gpt-6.2-astra | 804309 | 747714 | 0 | 2057 | 806366 | 0.8341 | 0.0196 |
+| Total (elapsed) | 6729655886 | 6662747246 | 0 | 13210115 | 6742866001 | 3724.9734 | 40.8514 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 2870968774 | 2849081038 | 0 | 4203920 | 2875172694 | 1482.8911 | 39.8035 |
+| main | 2939136896 | 2916750565 | 0 | 4302589 | 2943439485 | 1517.8944 | 40.8514 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
@@ -767,11 +904,14 @@ $3,645.9088 API-equivalent · 6,604,896,786 tokens
 | 01a28efe-50c2-7d30-b27c-c5b7b550fb5d | 26141161 | 25699756 | 0 | 62772 | 26203933 | 16.3220 | 0.6552 |
 | 01a28f03-324b-71d0-a89d-2bfc47dc1c6f | 21147419 | 20765627 | 0 | 71798 | 21219217 | 14.2325 | 0.6268 |
 | 01a28f0c-6831-7201-a3aa-5bcebced0303 | 19291282 | 18907408 | 0 | 56554 | 19347836 | 12.8961 | 0.5343 |
-| 01a28f3b-7750-7b61-bbf6-baf52c0d1a00 | 2518352 | 2372433 | 0 | 7167 | 2525519 | 2.4030 | 0.0626 |
-| 01a28f3b-aaa4-7733-9c1e-b6e09c8b7d41 | 3908291 | 3721864 | 0 | 7136 | 3915427 | 3.2656 | 0.0587 |
-| 01a28f3e-8c32-7b40-8fec-4565cc6401e8 | 181834 | 147694 | 0 | 618 | 182452 | 0.3569 | 0.0076 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 39.7655 |
-| Total (elapsed) | 6591978873 | 6526689412 | 0 | 12917913 | 6604896786 | 3645.9088 | 39.8035 |
+| 01a28f3b-7750-7b61-bbf6-baf52c0d1a00 | 18050488 | 17657680 | 0 | 50645 | 18101133 | 12.2313 | 0.4896 |
+| 01a28f3b-aaa4-7733-9c1e-b6e09c8b7d41 | 29982856 | 29513764 | 0 | 79524 | 30062380 | 18.7392 | 0.9092 |
+| 01a28f3e-8c32-7b40-8fec-4565cc6401e8 | 16093584 | 15782504 | 0 | 41263 | 16134847 | 10.4522 | 0.3978 |
+| 01a28f5e-7cc2-7d01-b2df-c0fb18599e05 | 10745122 | 10522566 | 0 | 32513 | 10777635 | 7.2900 | 0.2746 |
+| 01a28f77-266f-76f2-8464-92ee45824bf4 | 441009 | 406070 | 0 | 2452 | 443461 | 0.5400 | 0.0235 |
+| 01a28f77-5147-7113-8296-d17e644085f1 | 804309 | 747714 | 0 | 2057 | 806366 | 0.8341 | 0.0196 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 40.8272 |
+| Total (elapsed) | 6729655886 | 6662747246 | 0 | 13210115 | 6742866001 | 3724.9734 | 40.8514 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1918,8 +2058,29 @@ $3,645.9088 API-equivalent · 6,604,896,786 tokens
 | Expose three-worker B1 expert residual delivery on staggered servers | 3337559 | 3205580 | 0 | 6633 | 3344192 | 2.6034 | 0.0219 |
 | Refresh HTTP comparison and precision evidence with the 17 UTC ledger | 3102500 | 3037128 | 0 | 8888 | 3111388 | 2.0933 | 0.0206 |
 | Assess expert readiness and rank timing with T4096 | 474934 | 456398 | 0 | 1162 | 476096 | 0.3773 | 0.0027 |
-| Reconcile release evidence and 17 UTC budget | 733021 | 698184 | 0 | 1547 | 734568 | 0.6198 | 0.0033 |
-| Total (elapsed) | 6591978873 | 6526689412 | 0 | 12917913 | 6604896786 | 3645.9088 | 39.8035 |
+| Reconcile release evidence and 17 UTC budget | 9345145 | 9134990 | 0 | 21162 | 9366307 | 6.1817 | 0.0472 |
+| Validate the 245630-token HTTP boundary against the final 130 FP32 rows | 4475826 | 4433302 | 0 | 4661 | 4480487 | 2.3000 | 0.0143 |
+| Verify GPQA prompt text and option order against pinned records before the release run | 1522260 | 1513330 | 0 | 3163 | 1525423 | 0.8033 | 0.0110 |
+| Check the 245630 boundary versus both complete 245248 references | 941507 | 938829 | 0 | 1426 | 942933 | 0.4540 | 0.0033 |
+| Reproduce and fix page ownership for a partial page at 245630 in physical bucket validation | 3927004 | 3868079 | 0 | 8528 | 3935532 | 2.3598 | 0.0255 |
+| Retest the partial-page tail with strict prefix reuse and complete row coverage | 7485220 | 7385793 | 0 | 15647 | 7500867 | 4.3756 | 0.0347 |
+| Test register RMS and separate high and low plane credits in fused experts | 10041926 | 9946145 | 0 | 19009 | 10060935 | 5.5051 | 0.0534 |
+| Verify default-source identity for release jobs and quantify B16 transfer results | 2482842 | 2446982 | 0 | 8390 | 2491232 | 1.6013 | 0.0144 |
+| Verify one-million seeded decode with current vocabulary, relay and packet settings | 9936677 | 9824410 | 0 | 18866 | 9955543 | 5.5825 | 0.0416 |
+| Compare key read channels in the 1M TP index scan | 15901848 | 15756589 | 0 | 28926 | 15930774 | 8.6217 | 0.0692 |
+| Capture HTTP teacher logits from two real SWE tasks in the vLLM sampler | 14928756 | 14734754 | 0 | 44830 | 14973586 | 9.2391 | 0.1111 |
+| Establish the accepted HTTP teacher baseline and verify saved prompts | 4144380 | 4099810 | 0 | 10107 | 4154487 | 2.4008 | 0.0374 |
+| Try eight-page attention selection and overlapping expert activations | 4497824 | 4463601 | 0 | 11599 | 4509423 | 2.5232 | 0.0608 |
+| Test exact binary16 control transport and compare full teacher spans | 6612514 | 6517155 | 0 | 15478 | 6627992 | 3.9889 | 0.0650 |
+| Separate shared tool decisions from divergent continuation errors on the six teachers | 5050862 | 4962510 | 0 | 9583 | 5060445 | 3.0751 | 0.0442 |
+| Check batched GDP history alignment and nearest conversion | 6893576 | 6823153 | 0 | 13002 | 6906578 | 3.8127 | 0.0473 |
+| Measure FP32 distributions directly through HTTP across all four profiles | 11883072 | 11807021 | 0 | 23658 | 11906730 | 6.2775 | 0.0869 |
+| Overlap forwarding of tagged GDP reads with transfer of later weight stripes | 1674492 | 1663619 | 0 | 2155 | 1676647 | 0.8386 | 0.0119 |
+| Qualify C10 short and 4096 expert schedules together over HTTP | 6555969 | 6530432 | 0 | 9970 | 6565939 | 3.2153 | 0.0483 |
+| Reconcile release geometry, route counts and cumulative qualification time | 4579234 | 4559797 | 0 | 6031 | 4585265 | 2.2207 | 0.0280 |
+| Fix reasoning-only replies on the unchanged pinned API suite | 4496726 | 4336080 | 0 | 14939 | 4511665 | 3.6172 | 0.1873 |
+| Frozen acceptance 1009fc2c07f · pinned API repeat and standard profile | 1032374 | 1009637 | 0 | 2619 | 1034993 | 0.6905 | 0.0083 |
+| Total (elapsed) | 6729655886 | 6662747246 | 0 | 13210115 | 6742866001 | 3724.9734 | 40.8514 |
 <!-- cost-end -->
 
 ## Experiments from 15:00 UTC, 19 December
@@ -2385,3 +2546,67 @@ gdpgap17 .169 agent h through first delivery vs 1 h forecast, integration estima
 Vladan stopped speed tuning at 17:50 UTC. Job 1797702497 received SIGINT and is excluded. The supervisor logged the unclean exit and automatic QB2 reset at 17:50:43, released the snapshot and lock and all four device nodes were idle after the cooldown. No further queued speed experiments will run during acceptance.
 
 Estimate 0.25 h for the first fix and live suite. In the pinned renderer explicit effort sets enable_thinking. The launcher supplies false only as a default. For a new chat response without tools in that mode, append the two native empty reasoning markers to the rendered prompt. Native low, high and max requests keep the original token IDs, including both max-effort evals. The sampler, caps, stop processing, reasoning parser and upstream tests are unchanged. The expected effect is visible output within short caps without exposing reasoning. The server charges two additional prompt tokens.
+
+### 19 December, 18:02 UTC · API fix validated and acceptance frozen
+
+Elapsed 0.182 h including the live run. 488 CPU model and serving tests, eight SWE image checks and the pinned tokenizer and grammar checks passed. Default chat adds the exact token pair 34, 35 and all three explicit settings reproduced native IDs. The suite made 138 requests with 141 choices. Empty visible replies dropped from 62 to zero. The concurrent case had 16 identical visible seed-zero answers and 16 distinct answers for the other seeds. No generated reasoning was moved to content. All stop, penalty, deterministic and coherence cases passed.
+
+Job 1797702989-1009fc2c07, suite 560d03fc50f80b6ddbe7870872edc37c89c18bbf. 22/22 passed in 232.36 s. Host sampling 9745/12049 decode steps.
+
+| Upstream test | Verdict | Class | Response ID | Evidence |
+|---|---|---|---|---|
+| `test_n[2]` | passed | Passed | `858df3f9b411930d` | 1 response |
+| `test_n[3]` | passed | Passed | `b79e99d4486c2f1f` | 1 response |
+| `test_max_tokens[5]` | passed | Passed | `80afccb3ec858a6c` | 1 response |
+| `test_max_tokens[10]` | passed | Passed | `9e830ad30a4b074d` | 1 response |
+| `test_stop[stop_seq0]` | passed | Passed | `81a4dde85b841b30` | 1 response |
+| `test_stop[stop_seq1]` | passed | Passed | `9f884cedf1ef820c` | 1 response |
+| `test_seed_reproducibility` | passed | Passed | `b71a63b7066f4516` | 2 responses |
+| `test_coherence_verbatim_echo` | passed | Passed | `b25cbb2180ff27a8` | 1 response |
+| `test_non_uniform_seeding` | passed | Passed | `84a79949c732d33f` | 32 responses |
+| `test_logprobs` | passed | Passed | `b56635a171119f40` | 1 response |
+| `test_determinism_parameters[temperature-0.0]` | passed | Passed | `a448c461243e3a65` | 2 responses |
+| `test_determinism_parameters[top_k-1]` | passed | Passed | `8b66351e35c038eb` | 2 responses |
+| `test_determinism_parameters[top_p-0.01]` | passed | Passed | `8a4b8fe07c44178a` | 2 responses |
+| `test_penalties[presence_penalty-1.2-repeat_trap-messages0]` | passed | Passed | `b90b002049fb9d75` | 10 responses |
+| `test_penalties[presence_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `a14cd851ef769c9b` | 10 responses |
+| `test_penalties[presence_penalty-1.2-semantic_repetition-messages2]` | passed | Passed | `aadbf9b069f064dd` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-repeat_trap-messages0]` | passed | Passed | `b64823e58fe4d86c` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `ae2be391687db1ea` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | passed | Passed | `9c344d720279a31e` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-repeat_trap-messages0]` | passed | Passed | `ab0433819ce43ba5` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-natural_repetition-messages1]` | passed | Passed | `a642bbaa04e8de70` | 10 responses |
+| `test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | passed | Passed | `a22e817afb844d3f` | 10 responses |
+
+Response IDs omit the chatcmpl- prefix. Penalty seeds list the baseline followed by the penalized requests that exhausted the 1024-token cap without visible text. Independent two-token controls from 1797702989-1009fc2c07 used a repeated first token 29180 and an alternative 3794.
+- presence_penalty 1.2 changed the second token from 29180 to 3794.
+- frequency_penalty 1.2 changed the second token from 29180 to 3794.
+- repetition_penalty 1.5 changed the second token from 29180 to 3794.
+
+Diagnostic requests follow the unmodified suite and do not affect its verdicts. Low is the minimum supported reasoning effort.
+
+The release commit is 1009fc2c07fc12b9597855a4a1b1e84efd5f0049. The plugin remains at 6b5d58c. Run the pinned suite again, then standard, million-token, agent, short and long jobs with the release defaults. Forecast 367.1 device minutes and another 0.55 h verification. The physical model and launcher stay frozen while this report and private evidence are updated. Additional public card benchmarks are being prepared separately following Vladan’s request at 17:59.
+
+#### Additional card comparisons planned during the freeze
+
+At 17:59 UTC Vladan requested representative scored comparisons ahead of marginal tuning and discretionary long checks. The original acceptance list remains in the queue. All new clients are staged privately until the frozen measurements complete. Their expected duration depends on completion length. They will use the same server and sampling recipe. The [pinned card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/README.md) has scores for these additional tasks.
+
+| Benchmark | Target and scope | Estimated time |
+|---|---|---|
+| [AA-Omniscience v1.1](https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1) | 19.7% accuracy and 82.4% non-hallucination, 300 public questions of 3000 | 0.45–1.81 device h at 4–16K mean output, plus blind grading. Client took 0.08 agent h. |
+| [SWE-Atlas-QnA-AA](https://huggingface.co/datasets/ArtificialAnalysis/SWE-Atlas-QnA-AA) | 48.4% with Vibe Max. Plan 64 sampled repository questions with the published rubrics. | 0.6–1.2 agent h preparation, 0.9–1.9 device h at 20–40K mean output, plus grading |
+| [Terminal-Bench 4.1](https://github.com/harbor-framework/terminal-bench/releases) | 25.8% with Vibe Max. Use executable checks on a CPU-compatible subset from the public v4.1.0 source. | 0.75–1.58 agent h estimated preparation, 1–2.5 device h |
+
+The Hub task HTML pages returned HTTP 403 for 27 Terminal-Bench tasks. No retry or alternate retrieval of these pages. The independent local builds use the public upstream sources already selected. The [public Omniscience set](https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1/blob/main/README.md) has the same domain proportions as the full set. Confidence intervals on subsets do not account for task selection, harness or judge differences.
+
+Terminal-Bench setup also excluded sound-change-cascade after a permission denial reading the solution control inside the isolated container (exit 126). This task is excluded and will not be retried. The local preparation record is in `.work/terminal19`.
+
+The SWE-Atlas setup excluded paperless-ngx before sampling. Its repository reset lacked permission to create the git index lock with container capabilities dropped. No retry or change in privileges.
+
+The Atlas runtime inventory emitted permission warnings for two unrelated host apt configuration files when listing a package version. No host installs, edits or retries.
+
+### 18:33 UTC · idle scheduler frame in the diagnostic
+
+The initial acceptance pass ended after 1797704937 (0.059 h including reset vs .043 estimated). This was a diagnostic defect. The host sampler captured one FP32 logit row. The next scheduler frame explicitly contained zero scheduled tokens, no finished requests and no preemptions. In the pinned plugin, model_runner._update_states temporarily removes an unscheduled row even though the cached request is still live. The diagnostic rejected this removal, which stopped EngineCore. The supervisor reset QB2 and observed its cooldown. No accuracy inference from that partial file.
+
+Estimate .1 host h for the diagnostic fix, .04–.08 device h for a targeted replay, then repeat the acceptance pass at one commit. An idle interval may suspend a partially captured row. Every resume must have the same cached request objects, matching prompt, sampling constraints and full generated prefix. Reject sampling while suspended. The original teacher state machine, HTTP token checks, file size checks and sampler accounting remain in force. No change to production behavior. In the first sweep, all 93 texts and usage records matched the separate ID run 1797704739. All 11904 IDs matched 1797698896.
