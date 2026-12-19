@@ -618,6 +618,8 @@ def worker_l1_bytes(variant):
 
 
 def small_l1_bytes(variant):
-    """The forty-page wide mask ring uses eight extra ordinary BF16 pages."""
+    """Reserve worker space for wide mask rings and live per-trace semaphores."""
+    if "INK_PROMPT_SLOTS" in variant and float_history(variant):
+        return 4096
     separate = "INK_MOE_SEPARATE_LOW" in variant and "INK_MOE_FIRST_LOW" not in variant
     return 8192 if separate and float_history(variant) else 24576

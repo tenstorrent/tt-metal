@@ -88,6 +88,8 @@ class MixedCache(unittest.TestCase):
     def test_worker_reserve(self):
         flags = ("INK_PRECISE_HISTORY", "INK_FLOAT_RING", "INK_MOE_SEPARATE_LOW")
         self.assertEqual(small_l1_bytes(flags), 8192)
+        for expert in ("INK_MOE_SEPARATE_LOW", "INK_MOE_FOLD"):
+            self.assertEqual(small_l1_bytes((*flags[:2], expert, "INK_PROMPT_SLOTS")), 4096)
         self.assertEqual(small_l1_bytes(flags[:2]), 24576)
         self.assertEqual(small_l1_bytes((*flags, "INK_MOE_FIRST_LOW")), 24576)
 
