@@ -184,6 +184,21 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(argv)
 
+    def test_kv_phase(self):
+        control = [arg for arg in MILLION.server() if arg != "--kv-phase"]
+        self.assertEqual(launch.weight_environment(launch.options(control))["NEMO_KV_PHASE"], "0")
+        opt = launch.options(control + ["--kv-phase"])
+        self.assertEqual(launch.weight_environment(opt)["NEMO_KV_PHASE"], "1")
+        self.assertEqual(flags(opt).count("--kv-phase"), 1)
+        for base in (
+            CONVERSATION.server(),
+            release.STANDARD.server(),
+            control + ["--tp-history", "12"],
+            control + ["--page-order", "scramble"],
+        ):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(base + ["--kv-phase"])
+
     def test_tp_packets(self):
         control = MILLION.server()
         if "--tp-packets" in control:

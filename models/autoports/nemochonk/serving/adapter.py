@@ -189,6 +189,9 @@ def configure_weights():
                 # projection VCs intact and split index reads by X parity.
                 Attention.tp_history = int(os.getenv("NEMO_TP_HISTORY", "0"))
                 Attention.tp_packets = int(os.getenv("NEMO_TP_PACKETS", "0"))
+                from ..tt.dsa import cache as kv_format
+
+                kv_format.KV_PHASE = os.getenv("NEMO_KV_PHASE") == "1"
                 Attention.key_network = 4
                 Attention.pull_exchange = True
             else:

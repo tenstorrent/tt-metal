@@ -103,6 +103,8 @@ def flags(args):
         result.extend(["--batch-route", args.batch_route])
     if getattr(args, "tp_history", None) is not None:
         result.extend(["--tp-history", str(args.tp_history)])
+    if getattr(args, "kv_phase", False):
+        result.append("--kv-phase")
     if getattr(args, "tp_packets", False):
         result.append("--tp-packets")
     if getattr(args, "million_scan", None) is not None:
@@ -410,6 +412,7 @@ def run(base, args, stats, ids):
                 "million_scan",
                 "tp_history",
                 "tp_packets",
+                "kv_phase",
                 "shadow_v",
             ):
                 if getattr(args, key, None) is not None:

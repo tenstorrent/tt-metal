@@ -240,6 +240,11 @@ def interleave_options(parser):
         "--pack-head", action=argparse.BooleanOptionalAction, help="Project packed last-token states together"
     )
     parser.add_argument(
+        "--kv-phase",
+        action="store_true",
+        help="Distribute BF16 KV rows over the eight banks using the physical page",
+    )
+    parser.add_argument(
         "--tp-packets",
         action="store_true",
         help="Assemble 16 KiB index candidate packets in place before TP exchange",
@@ -488,6 +493,8 @@ def options(argv=None):
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
         parser.error("--pack-head and --pack-dsa require short prompt packing")
+    if args.kv_phase and not (args.tp_history == 8 and args.page_order == "xor"):
+        parser.error("--kv-phase requires --tp-history 8 and --page-order xor on the BF16 million-token profile")
     if args.tp_packets and args.tp_history != 8:
         parser.error("--tp-packets requires --tp-history 8")
     if args.tp_history and not (args.bf16_million and args.stripe_decode and args.users == 1):
@@ -636,6 +643,7 @@ def weight_environment(args):
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_CONVERSATION_POOL=str(int(bool(getattr(args, "conversation_pool", False)))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
+        NEMO_KV_PHASE=str(int(bool(getattr(args, "kv_phase", False)))),
         **({"NEMO_TP_PACKETS": "1"} if getattr(args, "tp_packets", False) else {}),
         **({"NEMO_TP_HISTORY": str(args.tp_history)} if getattr(args, "tp_history", None) else {}),
         NEMO_MILLION_SCAN=getattr(args, "million_scan", None) or "striped",

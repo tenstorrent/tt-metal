@@ -378,6 +378,7 @@ class TestDispatch(unittest.TestCase):
         modules = {
             tt + ".mixer": SimpleNamespace(GDP=gdp),
             tt + ".attention": SimpleNamespace(Attention=attention),
+            tt + ".dsa": SimpleNamespace(cache=SimpleNamespace()),
             tt + ".prefill": SimpleNamespace(Prefill=prefill),
             tt + ".model": SimpleNamespace(Model=SimpleNamespace()),
             tt + ".moe": SimpleNamespace(MoE=moe),
@@ -429,6 +430,12 @@ class TestDispatch(unittest.TestCase):
                 modules[tt + ".attention"], "Attention", long_stage
             ):
                 adapter.configure_weights()
+                self.assertFalse(modules[tt + ".dsa"].cache.KV_PHASE)
+                with patch.dict(os.environ, NEMO_KV_PHASE="1"):
+                    adapter.configure_weights()
+                    self.assertTrue(modules[tt + ".dsa"].cache.KV_PHASE)
+                adapter.configure_weights()
+                self.assertFalse(modules[tt + ".dsa"].cache.KV_PHASE)
                 self.assertTrue(long_stage.pull_exchange)
                 self.assertEqual((long_stage.key_network, long_stage.projection_vc), (4, 0))
 
