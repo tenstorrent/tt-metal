@@ -331,6 +331,7 @@ class Prompt:
         self.short_reuse = False
         self.short_burst = ()
         self.short_eight = False
+        self.short_planes = ()
         self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
@@ -369,6 +370,7 @@ class Prompt:
                 "reuse",
                 "burst",
                 "eight",
+                "planes",
                 "fast_rank",
                 "weight_noc1",
             }
@@ -418,6 +420,14 @@ class Prompt:
             self.short_reuse = self.short_reads.get("reuse", False)
             self.short_burst = self.short_reads.get("burst", ())
             self.short_eight = self.short_reads.get("eight", False)
+            self.short_planes = self.short_reads.get("planes", ())
+            if self.short_planes:
+                up, down, ahead = self.short_planes
+                assert 0 <= up <= 255 and 0 <= down <= 255 and ahead in (2, 3, 4)
+                assert self.short_route == 5 and self.short_dma == 1 and self.short_list == 2
+                assert self.short_panel == 32 and self.short_hold == 3 and self.plane_issue == 2
+                assert not (self.short_reuse or self.short_burst or self.short_eight)
+                assert not (self.weight_noc1 or self.short_twin or self.front_replica)
             if self.short_eight or self.short_reads.get("fast_rank"):
                 assert self.short_route == 5 and self.short_list == 2 and self.short_tail == 4
                 assert self.half_sum and self.overlap_sum and self.short_hold == 3

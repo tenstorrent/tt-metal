@@ -1,4 +1,4 @@
-Current item: Validate replay inputs before mesh allocation and test per-bank traffic balance | Started 2026-12-19T12:39:02Z | Next: Confirm standard HTTP results and review active GDP trials | B1 32768 decode DRAM utilization: 75.585% best marked at 6.1788 ms, latest repeated control 74.794% (1797683699), best unmarked 74.754% at 6.2474 ms (1797674242)
+Current item: Integrate column waves in release runner | Started 2026-12-19T12:43:16Z | Next: Verify history arithmetic on Blackhole | B1 32768 decode DRAM utilization: 75.585% best marked at 6.1788 ms, latest repeated control 74.794% (1797683699), best unmarked 74.754% at 6.2474 ms (1797674242)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2202,3 +2202,33 @@ CPU design and verification .64 agent h within 1.35 h for this stream, .03 h int
 B16 lane variant estimated 8.6 µs/layer for 385→450 GB/s when a projection streams alone, falling to 2.9 µs at 2% aggregate loss. Move one W1/W2 stripe pair per bank across physical NoCs, and optionally reverse odd banks, retaining 768 tiles total in both directions. Same compiled programs with new disjoint placements. Validated 6912 synthetic rank descriptors, 24 layouts, 19 invalid inputs. Included in the .77 agent h noted above. Estimate .12 board h.
 
 T128 pulse study estimated .3–.5 agent h and .04 board h. Keep first gate reads on the original route and move only nongate traffic on the busiest banks. Target 9.7→9.0 µs per group or 1.49 ms across 28 layers at 76 groups. Also test earlier eight-row release and exact routing shortcut. 72 offline DM builds, 244 prior short and 1018 long layouts unchanged. 806 plans ×4, 122880 exact Q25 rows, 188 complete transfers between 56 actors, 8144 delayed pulls and 48 intentional missing signals verified.
+
+### Candidate C4 through HTTP and cold prompt controls
+
+1797683832 (.0571 h) on 334d88e02d with the full standard pool, front_peer, dot-five-all, staggered input, dense depth 18, folded route reads, packed mixed prompts, tiled up, join first, finish burst, cold finish and cohort decode. 93/93 returned strings match 1797647996 for the same prompts and seeds. That earlier checkpoint did not retain token IDs. The table reports means across all repeats. Zero of 4346 timed steps sampled on host. Earlier medians for B16 T128 were 276.011 ms and 55.96 t/s/user. B1 T128 mean improves by 6.77 t/s and 2.145 ms. B16 T32768 users see 160.12 t/s after admission because requests complete mostly one at a time. Time to first token and wall throughput still reflect queueing. B1 prompt unions are replays from 1797625205 checked by input digest and recomputed from recorded traces, so the earliest two TTFT floors are estimates for this candidate.
+
+### HTTP job 1797683832-334d88e02d
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 3 | 48.186 | 25.945 | 53.84% | 5.8882 | 4.5084 | 76.57% | 169.831 | 169.831 | 160.788 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 258.216 | 44.088 | 17.07% | 6.0927 | 4.5473 | 74.64% | 164.130 | 164.130 | 124.022 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 395.464 | 84.171 | 21.28% | 6.0976 | 4.5555 | 74.71% | 163.998 | 163.998 | 109.405 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 802.562 | 164.506 | 20.50% | 6.1156 | 4.5719 | 74.76% | 163.517 | 163.517 | 81.047 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 3452.857 | 651.260 | 18.86% | 6.1709 | 4.6702 | 75.68% | 162.052 | 162.052 | 30.212 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 274.858 | 20.265 | 7.37% | 17.8975 | 12.3560 | 69.04% | 55.874 | 893.621 | 803.466 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 4560.902 | 676.002 | 14.82% | 26.9918 | 8.4529 | 31.32% | 37.048 | 196.747 | 190.533 | 0/282 | 0/16 |
+| 16 | 32768 | 128 | 1 | 35330.023 | 5494.865 | 15.55% | 6.2454 | 4.6705 | 74.78% | 160.117 | 31.569 | 30.143 | 0/2032 | 0/16 |
+
+T128 expert unions across layers were 6680, 6449, 6480.
+The 128/128 point meets **COMPLETE**, with 90.29% of the BF16 decode ceiling (188.095 tokens/s) and 0.567× its TTFT ceiling (84.993 ms).
+T2048 expert unions across layers were 11448, 11465, 11542.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797683832-334d88e02d.
+Preemptions 0, recomputed prompt tokens 0.
+
+
+1797684038 (.0233 h) front_mix16 and tail16-third control, standard 16-user pool. Cold T128/4096/32768 .044637/.408389/3.578904 s, 5.48/19.49/18.07% FPU. Last 4096 rows with 28672 cached took .471968 s. 1797684123 (.0023 h) wide GDP decode input, L0/34/70 each passed four positions 0/17/235/511 with zero differing bytes against compact, 92.345/92.272/92.390 µs.
+
+Column waves launcher (.04 h estimate, .021 h implementation) exposes 24/32/40/48 first-wave pages only with the tested 48k sparse delay. Upper estimate .065 ms from marked trial. Still off until the unmarked comparison and integrated checks.
+
+T128 planes experiment after pulse (.35 agent h estimated, .05 board h). Move selected low-plane expert traffic from weight workers to activation workers after the initial five groups. Estimated 0–1.3 ms at 460 GB/s. 75 offline builds, 262 short and 1018 long snapshots, 953 worker bodies and 2016 mappings preserved. 112 actors, 47 plans and five dropped signals per candidate tested the new handoff.

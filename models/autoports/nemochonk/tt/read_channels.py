@@ -231,6 +231,22 @@ def short_pulse():
     }
 
 
+def short_planes():
+    """Split selected banks' high and low planes across the two networks."""
+    base = short_hold()["hold-early"]
+    return {
+        "planes-first": dict(base, planes=(1, 0, 3)),
+        "planes-up": dict(base, planes=(17, 0, 3)),
+        "planes-down": dict(base, planes=(0, 17, 3)),
+        "planes-dual": dict(base, planes=(17, 17, 3)),
+        "planes-edge": dict(base, planes=(81, 17, 3)),
+        "planes-all": dict(base, planes=(255, 255, 3)),
+        "planes-early": dict(base, planes=(17, 17, 4)),
+        "planes-late": dict(base, planes=(17, 17, 2)),
+        "planes-trim": dict(short_hold()["hold-trim"], planes=(17, 17, 3)),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

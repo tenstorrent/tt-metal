@@ -149,6 +149,16 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
         variants = short_schedules()
+        if short == "planes":
+            from .read_channels import short_hold, short_planes
+
+            control = short_hold()["hold-early"]
+            variants = {
+                "dot-five-all": variants["dot-five-all"],
+                "hold-early": control,
+                **short_planes(),
+                "early_repeat": control.copy(),
+            }
         if short == "pulse":
             from .read_channels import short_hold, short_pulse
 

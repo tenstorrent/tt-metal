@@ -179,6 +179,12 @@ def interleave_options(parser):
         help="Start B1 expert reads on sparse attention workers after this many thousand cycles",
     )
     parser.add_argument(
+        "--sparse-waves",
+        type=int,
+        choices=(24, 32, 40, 48),
+        help="Split sparse expert reads by column with this many pages in the first wave",
+    )
+    parser.add_argument(
         "--stagger-input",
         action=argparse.BooleanOptionalAction,
         help="Use bank-seven GDP replicas with staggered B1 input windows and a 50k-cycle gate lead",
@@ -520,6 +526,8 @@ def options(argv=None):
         parser.error("--deep-experts requires --batch-unpack and 16 users")
     if args.sparse_experts and not (args.stage_input == 6 and args.early_experts and args.row_decode):
         parser.error("--sparse-experts requires --stage-input 6, --early-experts and --row-decode")
+    if args.sparse_waves and args.sparse_experts != 48:
+        parser.error("--sparse-waves needs --sparse-experts 48")
     if args.stagger_input and not (args.stage_input == 6 and args.sparse_experts == 48 and not args.protect_gdp):
         parser.error("--stagger-input needs --stage-input 6 --sparse-experts 48 and standard GDP precision")
     if args.stage_input and not (args.early_experts and args.row_decode):
@@ -775,6 +783,7 @@ def weight_environment(args):
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),
         **({"NEMO_STAGE_INPUT": str(args.stage_input)} if getattr(args, "stage_input", None) else {}),
         NEMO_STAGGER_INPUT="1" if getattr(args, "stagger_input", False) else "0",
+        NEMO_SPARSE_WAVES=str(getattr(args, "sparse_waves", None) or 0),
         NEMO_SPARSE_EXPERTS=str(getattr(args, "sparse_experts", None) or 0),
         NEMO_EARLY_EXPERTS=str(int(bool(getattr(args, "early_experts", False)))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),

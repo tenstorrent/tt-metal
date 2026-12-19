@@ -984,6 +984,11 @@ void kernel_main() {
         peer_reads::reserve(0);
     }
 #endif
+#ifdef NEMO_LOW_BANKS
+    static_assert(lag == 1 && NEMO_SHORT_ROUTE == 5 && NEMO_SHORT_LIST == 2 && rows == 128);
+    static_assert(2 <= NEMO_LOW_AHEAD && NEMO_LOW_AHEAD <= 4);
+    const bool split_low = (NEMO_LOW_BANKS >> bank) & 1;
+#endif
     for (uint32_t t = 0; t < groups + lag; ++t) {
         if (t < groups) {
             const auto g = t;
@@ -1125,6 +1130,14 @@ void kernel_main() {
             send_previous(t);
 #endif
             noc_async_read_barrier();
+#ifdef NEMO_LOW_BANKS
+            // The gather barrier also drains the previous low operand. Its
+            // group is still at least one ahead, including at the last push.
+            const uint32_t future = g + NEMO_LOW_AHEAD;
+            if (split_low && future > 5 && future <= groups) {
+                cb_push_back(2, 96);
+            }
+#endif
 #ifdef NEMO_PEER_READS
             if (split) {
                 noc_semaphore_wait_min(peer_reads::complete(), g + 1);
@@ -1211,6 +1224,22 @@ void kernel_main() {
 #endif
                 }
             }
+#ifdef NEMO_LOW_BANKS
+            if (split_low && future >= 5 && future < groups) {
+                if (future == 5) {
+                    // Wait for the first full CB2 lap from the other RISC.
+                    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 3);
+                }
+                // Five slots. Reusing future-5 requires at most g-1.
+                cb_reserve_back(2, 96);
+                const uint32_t id = record(future)[0];
+                const auto chunk = get_arg_val<uint32_t>(22 + id / 64);
+                const auto src = get_noc_addr_from_bank_id<true>(bank, chunk) + (id % 64) * 96 * 896 + 96 * 576;
+                for (uint32_t offset = 0; offset < 96; offset += 8) {
+                    noc_async_read_one_packet(src + offset * 320, get_write_ptr(2) + offset * 320, 8 * 320);
+                }
+            }
+#endif
         }
         stalls.charge(3);
         if (t < lag) {

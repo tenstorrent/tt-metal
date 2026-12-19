@@ -9,6 +9,7 @@ def short_schedules():
         short_flow,
         short_hold,
         short_panels,
+        short_planes,
         short_pulse,
         short_scores,
     )
@@ -46,6 +47,7 @@ def short_schedules():
         **short_hold(),
         **short_flow(),
         **short_pulse(),
+        **short_planes(),
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

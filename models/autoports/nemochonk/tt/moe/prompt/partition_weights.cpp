@@ -164,6 +164,10 @@ void kernel_main() {
 #endif
 #ifdef NEMO_PLANE_ISSUE
     plane_dma::start();
+#ifdef NEMO_LOW_BANKS
+    static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_COMPACT_DMA == 1 && NEMO_PLANE_ISSUE == 2);
+    const bool split_low = (NEMO_LOW_BANKS >> bank) & 1;
+#endif
 #endif
 #if NEMO_SHORT_ROUTE >= 3
 #ifdef NEMO_WEIGHT_STALLS
@@ -240,6 +244,28 @@ void kernel_main() {
 #ifdef NEMO_TRIPLE_QUEUE
         triple_queue::submit(i, src, fetch, peers, waits);
 #elif defined(NEMO_PLANE_ISSUE)
+#ifdef NEMO_LOW_BANKS
+        if (split_low && i >= 5) {
+            static_assert(fetch);
+            if (i == 5) {
+                // Five low pushes wrap CB2 to its base. Its other producer
+                // has the same initial pointer and shares the credit counter.
+                plane_dma::finish(5, waits);
+                asm volatile("fence" ::: "memory");
+                noc_semaphore_set(phase, 3);
+            }
+            cb_reserve_back(1, 96);
+            waits.charge(0);
+            for (uint32_t t = 0; t < 96; t += plane_dma::high_tiles) {
+                noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, plane_dma::high_tiles * 576);
+            }
+            waits.charge(1);
+            noc_async_read_barrier();
+            cb_push_back(1, 96);
+            waits.charge(2);
+            continue;
+        }
+#endif
         plane_dma::submit(i, src, fetch, waits);
 #else
         cb_reserve_back(1, 128);
@@ -304,7 +330,13 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
 #ifdef NEMO_PLANE_ISSUE
+#ifdef NEMO_LOW_BANKS
+    if (!split_low || groups <= 5) {
+        plane_dma::finish(groups, waits);
+    }
+#else
     plane_dma::finish(groups, waits);
+#endif
 #endif
 #ifdef NEMO_READER_STORE
     for (uint32_t i = groups > reader_store::lag ? groups - reader_store::lag : 0; i < groups; ++i) {

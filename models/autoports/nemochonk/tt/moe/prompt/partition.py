@@ -505,6 +505,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 values = list(wr[c.x][c.y])
                 assert not own and not any(values[17:22])
                 values[17:22] = list(rd[c.x][c.y])[11:16]
+                if full.short_planes and full.short_planes[int(k == 32)]:
+                    # Eight weight chunks, in the unused assembly table.
+                    assert not any(values[22:30])
+                    values[22:30] = list(rd[c.x][c.y])[2:10]
                 wr[c.x][c.y] = values
             if full and full.front_replica and (k == 32 or lane >= 2):
                 # Words 17..35 were reserved for the assembly table.
@@ -654,6 +658,14 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     if full.short_dma:
                         assert rows == 128 and full.plane_issue == 2 and not (full.lane_reuse or full.slot_reuse)
                         kernels[-2].defines = [*kernels[-2].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
+                        if full.short_planes and full.short_planes[int(k == 32)]:
+                            mask = full.short_planes[int(k == 32)]
+                            for mover in kernels[-2:]:
+                                mover.defines = [
+                                    *mover.defines,
+                                    ("NEMO_LOW_BANKS", str(mask)),
+                                    ("NEMO_LOW_AHEAD", str(full.short_planes[2])),
+                                ]
                         if full.short_reuse:
                             kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_REUSE", "1")]
                         if full.short_burst:
