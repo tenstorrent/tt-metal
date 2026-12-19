@@ -14850,8 +14850,10 @@ absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under
   all, 0 bad words on either consumer NoC.
 - test_automatmul_ccl_io.py's line cases (every fused line call on the multicast gather): 160 pass, 2 skip (the
   Galaxy's mrs_async, by design), 0 fail of 162.
-- fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
-  alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
+- fp32 x under FABRIC_2D (coordinator item, Galaxy 295539 / 295845 / 296161 / 296276): tt-metal's
+  all_gather_minimal_matmul_async runs an fp32 or bf16 x under FABRIC_2D correctly when untransposed with workers per
+  link matching its grid (2 links x 5, 1 link x 9: PCC 0.99999); automatmul's 2D route is ttnn.all_gather + its
+  matmul (PCC 0.99999). So the 2D fabric (GCL-6) is on the native bar for every x dtype: open (SUPPORT_MATRIX).
 
 **Ring vs line: the fabric's topology; topology=Linear accepted, not honoured (coordinator, 2026-12-19, measured).**
 The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's fabric connects the group's ends,
