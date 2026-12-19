@@ -173,7 +173,7 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  *         (MOVB2D skips the SrcB-to-fp32 conversion GMPOOL needs, and a 32-bit MOVB2D at Dest bank 1 writes bank 0).
  * @note The 16-bit Dest MOP holds no non-max ALU instruction (the copy-back is a move), so it does not refresh the Fp32-Dest mode that the max
  *       compare reads. A 16-bit Row Max that runs after an fp32-Dest kernel on the same core uses the stale Fp32 mode on every tile. Known
- *       limit of #60241 item 2, which the former 16-bit ELWADDDI copy-back refreshed once the first tile had run, so only the first tile was stale.
+ *       limit of #60241 item 2.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
 template <bool EN_32BIT_DEST>
