@@ -102,7 +102,7 @@ def run(mesh, flags, extra=(), datasets=()):
         signs="INK_QKV_SIGNS" in flags,
         half_wo="INK_HALF_WO" in flags,
     )
-    configure(net, ckpt, 8 if "INK_ROUTE_SUM" in flags else 1)
+    configure(net, ckpt, 8 if "INK_ROUTE_SUM" in flags else 1, signs="INK_ROUTE_SIGNS" in flags)
     if "INK_HALF_MLP" in flags:
         from ..tt.moe.input_format import configure as configure_half
 

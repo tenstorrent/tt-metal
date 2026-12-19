@@ -1,4 +1,4 @@
-Current item: preserve the original expert reductions in the first two banks | started 2026-12-19 03:23:57 UTC | next: check scaled signs and mixed 32K suffixes with a common weight bank | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: audit served teacher buckets and resumed logits | started 2026-12-19 03:29:21 UTC | next: check the folded controller and full-capacity runs | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3925,3 +3925,9 @@ Uninstrumented 2.301521 s, 1.921% useful FPU utilization. The second replay took
 </details>
 
 **Initial expert reductions.** The 1.01328 ppm router margin at visit 10 changed when we replaced ordered high-mask and separate-low accumulators throughout with the balanced class reduction. To compare the two arithmetics on a shared checkpoint, keep the first two complete six-visit banks on the earlier arithmetic. Retain the fast folded products from visit 12 through the paired extent. Driven by the first divergence, this is an architectural boundary, independent of any prompt or token. Based on isolated costs, expect a B16 penalty of 12 × (1.936 − .648) = 15.46 ms and B1 ~.26 ms. At 2048 this may add only 12 × (22.62 − 21.61) = 12.12 ms. Require full-depth tests and measured accuracy, including unaffected positions. Estimate .055 h agent, .13 device h long teacher comparisons.
+
+**Early expert order.** 713dae6cc26 (.055 h agent including analysis) passes all six mixed layout unit tests, and all fifteen B1 through B16 offline kernel links at visits 0, 23 and 47 passed in .006 h wall. Ordered experts need two initial expanded banks and use the same weights as the folded version. Both layouts are in the device queue.
+
+**Stall in an isolation trial.** fefab0992bb (.0747 device h) warmed the dense-off plan but stalled while warming the cache-off tiny-head variant. The watchdog collected triage, terminated the job and reset the mesh with the 60 s wait. The captured workers were at masked controller up, not head softmax, so cache-off is not established as the cause. No fork comparison was counted from this run. Use a projection-only check with the ordinary controller and separate input variant to isolate the first divergence.
+
+**Adapter score audit.** Estimate .045 agent h. Cross-check per-bucket top-1 and mean KL with totals. Report all matched continuations and generated-only buckets separately from the full populations. Require exact final logits for cold prefill, resumed prefill and teacher-forced decode. Support signed router weights in the full-pool test harness before running a signed candidate.
