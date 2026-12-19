@@ -213,6 +213,24 @@ def short_flow():
     }
 
 
+def short_pulse():
+    """Keep every gate projection in place while moving a few weight streams."""
+    base = short_hold()["hold-early"]
+    cross = (32, 0, 0, 0, 16, 0, 0, 0)
+    joined = dict(base, eight=True, fast_rank=True)
+    return {
+        "pulse-zero": dict(base, weight_noc1=(16, 0, 0, 0, 0, 0, 0, 0)),
+        "pulse-up": dict(base, weight_noc1=(4, 0, 0, 0) * 2),
+        "pulse-down": dict(base, weight_noc1=(8, 0, 0, 0) * 2),
+        "pulse-cross": dict(base, weight_noc1=cross),
+        "pulse-third": dict(base, weight_noc1=(8, 0, 0, 0, 16, 0, 4, 0)),
+        "pulse-rank": dict(base, fast_rank=True),
+        "pulse-eight": dict(base, eight=True),
+        "pulse-join": joined,
+        "pulse-all": dict(joined, reuse=True, burst=(4, 4), weight_noc1=cross),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

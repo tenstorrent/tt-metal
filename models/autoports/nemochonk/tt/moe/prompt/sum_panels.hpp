@@ -2,7 +2,14 @@
 #pragma once
 // Record timestamps at equal intervals for both readiness granularities.
 namespace sum_panels {
-#ifdef NEMO_QUARTER_SUM
+#ifdef NEMO_SHORT_EIGHT
+// The two links pull four rows each. The final cutoff is the
+// group count itself, leaving the five-slot preview untouched.
+static_assert(NEMO_QUARTER_SUM == 3);
+constexpr uint32_t rows = 8;
+constexpr uint32_t cutoff(uint32_t panel) { return (panel + 1) & 15; }
+static_assert(cutoff(0) == 1 && cutoff(14) == 15 && cutoff(15) == 0);
+#elif defined(NEMO_QUARTER_SUM)
 // The T128 header has space for four or eight marks. Each link
 // pulls eight rows per burst, so no burst crosses a release.
 constexpr uint32_t rows = NEMO_QUARTER_SUM == 3 ? 16 : 32;

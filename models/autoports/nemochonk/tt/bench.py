@@ -613,6 +613,7 @@ def main():
             "batch_transfer_unmarked",
             "batch_rank_unmarked",
             "batch_lead_unmarked",
+            "batch_lanes_unmarked",
             "gdp_sender_unmarked",
         )
         and a.dsa_timing
@@ -625,6 +626,8 @@ def main():
             compare_schedules.plan(a.compare_schedules, a.batch, a.contexts)
         except ValueError as exc:
             p.error(str(exc))
+    if a.compare_routes:
+        compare_schedules.check_route_shapes(a.compare_routes, a.batch, a.contexts, a.trials, a.steps)
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     assert ttnn.get_max_worker_l1_unreserved_size() == UNRESERVED

@@ -330,6 +330,7 @@ class Prompt:
         self.short_twin = False
         self.short_reuse = False
         self.short_burst = ()
+        self.short_eight = False
         self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
@@ -367,6 +368,8 @@ class Prompt:
                 "twin",
                 "reuse",
                 "burst",
+                "eight",
+                "fast_rank",
                 "weight_noc1",
             }
             if "channel" in self.short_reads:
@@ -414,6 +417,16 @@ class Prompt:
             self.score_l1 = self.short_reads.get("score_l1", 0)
             self.short_reuse = self.short_reads.get("reuse", False)
             self.short_burst = self.short_reads.get("burst", ())
+            self.short_eight = self.short_reads.get("eight", False)
+            if self.short_eight or self.short_reads.get("fast_rank"):
+                assert self.short_route == 5 and self.short_list == 2 and self.short_tail == 4
+                assert self.half_sum and self.overlap_sum and self.short_hold == 3
+                assert self.pull_rows == 8 and self.publish_rows == 1 and self.links == 2
+                if self.short_eight:
+                    self.pull_rows = 4
+                if self.short_reads.get("fast_rank"):
+                    # Same Q25 scan and division as the exact routing trial.
+                    self.routing = 9
             if self.short_reuse or self.short_burst:
                 assert self.short_route == 5 and self.short_dma == 1 and self.short_tail == 4
                 assert self.short_list == 2 and self.planner == 4 and self.plane_issue == 2
@@ -1481,6 +1494,8 @@ class Prompt:
                         if self.short_tail:
                             release = {1: "1", 2: "2", 3: "2", 4: "3"}[self.short_tail]
                             k.defines = [*k.defines, ("NEMO_QUARTER_SUM", release)]
+                            if self.short_eight:
+                                k.defines = [*k.defines, ("NEMO_SHORT_EIGHT", "1")]
         if self.rows == 128 and self.fourth_start:
             assert self.short_fourth == self.fourth_start and self.paired_shared == 2 and len(self.spares) == 16
             assert not (self.stage_shared or self.early_shared or self.half_credit)

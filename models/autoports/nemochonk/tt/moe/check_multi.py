@@ -254,6 +254,7 @@ def main():
     p.add_argument(
         "--idle-sweep", type=int, choices=range(4), help="Bracket both B16 idle-row trials at a fixed startup mask"
     )
+    p.add_argument("--lane-sweep", action="store_true", help="Compare B16 per-bank reader network assignment")
     p.add_argument("--lead-sweep", action="store_true", help="Compare B16 first-tile weight reads")
     p.add_argument("--rank-sweep", action="store_true", help="Compare B16 serial and two-mover top-10")
     p.add_argument("--transfer-sweep", action="store_true", help="Compare B16 activation delivery and shared reads")
@@ -267,11 +268,11 @@ def main():
         not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep or a.startup_sweep or a.first_stripe != [0]
     ):
         p.error("--idle-sweep needs --release-shared --shared-depth 1 3 without other sweeps or first stripe")
-    if a.lead_sweep and a.rank_sweep:
-        p.error("Choose one rank or lead sweep")
-    if (a.lead_sweep or a.rank_sweep) and (a.transfer_sweep or a.routing != [0]):
-        p.error("Lead and rank sweeps fix the routing modes and exclude --transfer-sweep")
-    if (a.lead_sweep or a.rank_sweep or a.transfer_sweep) and (
+    if sum((a.lead_sweep, a.rank_sweep, a.lane_sweep)) > 1:
+        p.error("Choose one rank, lead or lane sweep")
+    if (a.lane_sweep or a.lead_sweep or a.rank_sweep) and (a.transfer_sweep or a.routing != [0]):
+        p.error("Lane, lead and rank sweeps fix the routing modes and exclude --transfer-sweep")
+    if (a.lane_sweep or a.lead_sweep or a.rank_sweep or a.transfer_sweep) and (
         not a.release_shared
         or a.shared_depth != [1, 3]
         or a.scale_sweep
@@ -280,10 +281,10 @@ def main():
         or a.first_stripe != [0]
         or a.publish_activation != [0]
     ):
-        p.error(
-            "Lead, rank and transfer sweeps require --release-shared --shared-depth 1 3 without other sweeps or overrides"
-        )
-    if (a.lead_sweep or a.rank_sweep or a.transfer_sweep or a.startup_sweep or a.idle_sweep is not None) and (
+        p.error("These sweeps require --release-shared --shared-depth 1 3 without other sweeps or overrides")
+    if (
+        a.lane_sweep or a.lead_sweep or a.rank_sweep or a.transfer_sweep or a.startup_sweep or a.idle_sweep is not None
+    ) and (
         a.evict != [1]
         or a.tagged_reads != [0]
         or a.plane_reads != [0]
@@ -321,6 +322,11 @@ def main():
         plans = [(*initial, None), (*release, None), *((*deep[:-2], 3, 0, rank) for rank in ranks)]
     else:
         plans = [(*plan, None) for plan in plans]
+    if a.lane_sweep:
+        initial, release, deep = plans
+        plans = [(*initial, 0), (*release, 0), *((*deep[:-3], 3, 0, None, lane) for lane in (*range(9), 0))]
+    else:
+        plans = [(*plan, 0) for plan in plans]
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
@@ -421,6 +427,7 @@ def main():
                             startup,
                             transfer,
                             rank,
+                            lane,
                         ),
                         steady_up,
                         publish,
@@ -460,7 +467,10 @@ def main():
                                 print("lead", lead, flush=True)
                             model.batch_bisect = bool(bisect)
                             print("rank split", bisect, flush=True)
-                        if a.startup_sweep or a.transfer_sweep or a.rank_sweep or a.lead_sweep:
+                        if a.lane_sweep:
+                            model.batch_lanes = lane
+                            print("lanes", lane, flush=True)
+                        if a.startup_sweep or a.transfer_sweep or a.rank_sweep or a.lead_sweep or a.lane_sweep:
                             model.batch_startup = startup
                             print("startup", startup, flush=True)
                         model.batch_native_w1 = native_w1
@@ -635,7 +645,9 @@ def main():
                                     idle=True,
                                 )
                             model.batch_startup = 0
-                        if (a.startup_sweep or a.transfer_sweep or a.rank_sweep or a.lead_sweep) and shared_depth == 3:
+                        if (
+                            a.startup_sweep or a.transfer_sweep or a.rank_sweep or a.lead_sweep or a.lane_sweep
+                        ) and shared_depth == 3:
                             padded_check(
                                 model,
                                 b,

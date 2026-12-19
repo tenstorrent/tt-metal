@@ -197,10 +197,10 @@ class Group:
                     else:
                         depth = 22 if cache_level == 6 else 21
 
-        def kernel(name, config, values):
+        def kernel(name, config, values, cores=None):
             return ttnn.KernelDescriptor(
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
-                core_ranges=self.cores,
+                core_ranges=self.cores if cores is None else cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
                 defines=([("NEMO_ROUTE_AUDIT", str(PAGES))] if name == "weight" and history else [])
                 + (
@@ -313,18 +313,46 @@ class Group:
         # The activation mailbox belongs to BRISC. Swap only the
         # networks, keeping both requests and their barriers together.
         move = {LATENT: 1, EXPERT: 2, GATE: 4, SHARED: 8}[role]
-        if rows == 16 and layer.batch_networks & move:
-            assert layer.dual and striped == (role in (GATE, LATENT))
-            reader = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
-            writer = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
-        else:
-            reader = ttnn.ReaderConfigDescriptor()
-            writer = ttnn.WriterConfigDescriptor()
-        kernels = [
-            kernel("weight", reader, rt),
-            kernel("traffic", writer, wt),
-            kernel("compute", config, scalars),
-        ]
+        swap = bool(rows == 16 and layer.batch_networks & move)
+        lanes = layer.batch_lanes if rows == 16 and role != SHARED else 0
+        runs = [(swap, self.cores, rt, wt)]
+        if lanes:
+            assert 1 <= lanes <= 8 and layer.batch_networks == 14 and layer.dual
+            # r is the original bank-local stripe. Keep the full peer lists
+            # and record offsets, including the two noncontiguous W1 groups.
+            # Each bank exchanges 24 W1 tiles for 32 W2. Reversing the odd
+            # banks also balances aggregate high and low traffic per NoC.
+            selected = (lanes - 1) % 4
+            if role == LATENT:
+                selected = min(selected, 2)
+            runs = []
+            for network in (False, True):
+                workers = [
+                    c
+                    for c, bank, r in self.workers
+                    if (swap ^ (r == selected) ^ (lanes > 4 and bool(bank % 2))) == network
+                ]
+                if workers:
+                    rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                    for c in workers:
+                        rd[c.x][c.y] = rt[c.x][c.y]
+                        wr[c.x][c.y] = wt[c.x][c.y]
+                    runs.append((network, ranges(workers), rd, wr))
+        kernels = []
+        for network, cores, rd, wr in runs:
+            if network:
+                assert layer.dual and striped == (role in (GATE, LATENT))
+                reader = ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
+                )
+                writer = ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                )
+            else:
+                reader = ttnn.ReaderConfigDescriptor()
+                writer = ttnn.WriterConfigDescriptor()
+            kernels.extend([kernel("weight", reader, rd, cores), kernel("traffic", writer, wr, cores)])
+        kernels.append(kernel("compute", config, scalars))
         cb = self._cb
 
         def vec(index, count):

@@ -13,7 +13,9 @@ constexpr uint32_t rows = 128;
 constexpr uint32_t rows = prompt_rows::local;
 #endif
 constexpr uint32_t capacity = (rows * 10 + 31 * 512) / 32, lanes = 3, stride = 34;
-#ifdef NEMO_SHORT_LIST
+#ifdef NEMO_SHORT_EIGHT
+constexpr uint32_t marks = 16, header = 1;
+#elif defined(NEMO_SHORT_LIST)
 constexpr uint32_t marks = 1 + rows / 16, header = 1;
 #else
 constexpr uint32_t marks = 1 + rows / 128, header = (marks + stride - 1) / stride;
@@ -27,7 +29,11 @@ static_assert(words * 2 <= 44032);
 #else
 constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride + 31) / 32 * 32;
 #ifdef NEMO_SHORT_LIST
+#ifdef NEMO_SHORT_EIGHT
+static_assert(rows == 128 && marks == 16 && header == 1 && capacity == 536 && words * 2 == 12288);
+#else
 static_assert(rows == 128 && marks == 9 && header == 1 && capacity == 536 && words * 2 == 12288);
+#endif
 constexpr uint32_t bytes_for(uint32_t groups) { return ((header + groups) * stride * 2 + 63) / 64 * 64; }
 static_assert(bytes_for(0) >= 2 * marks && bytes_for(179) == 2 * words);
 #ifdef NEMO_DOT_ROWS
@@ -61,7 +67,7 @@ inline uint32_t pack_mask(Records records, uint32_t first, uint32_t groups) {
 #endif
 #if NEMO_SHORT_ROUTE >= 3
 // A private, aligned 32-byte region in each 68-byte header. The final
-// count and replicated watermarks touch only the first nine halfwords.
+// count and replicated watermarks use at most the first sixteen halfwords.
 constexpr uint32_t preview = 16;
 static_assert(NEMO_SHORT_ROUTE <= 5 && preview >= marks && preview + 16 <= stride);
 template <typename Records>
@@ -98,7 +104,11 @@ constexpr uint32_t offset(uint32_t group) {
 // The first five records on each lane have already been advertised.
 // Inserting a repeat at its predecessor plus fifteen preserves those
 // slots. A row in panel p may move only inside its new prefix.
+#ifdef NEMO_SHORT_EIGHT
+static_assert(rows == 128 && stride == 34 && lanes == 3 && marks == 16 && header == 1);
+#else
 static_assert(rows == 128 && stride == 34 && lanes == 3 && marks == 9 && header == 1);
+#endif
 static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_SHORT_LIST == 2 && NEMO_PLANNER == 4);
 template <typename Records, typename Table>
 __attribute__((noinline)) uint32_t

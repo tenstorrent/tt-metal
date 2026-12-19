@@ -69,6 +69,8 @@ MODES = (
     "batch_rank_unmarked",
     "batch_lead",
     "batch_lead_unmarked",
+    "batch_lanes",
+    "batch_lanes_unmarked",
     "gdp_sender",
     "gdp_sender_unmarked",
     "batch_startup_staged",
@@ -90,6 +92,17 @@ MODES = (
     "sampler",
     "vocabulary",
 )
+
+
+def check_route_shapes(folder, batch, contexts, trials, steps):
+    """Fail before device allocation for missing or incompatible recorded trajectories."""
+    shape = (trials * steps, 28, batch, 10)
+    for context in contexts:
+        for phase in ("forward", "feedback"):
+            file = folder / f"{phase}_b{batch}_c{context}_routes.pt"
+            routes = torch.load(file, map_location="cpu", weights_only=True)
+            if not isinstance(routes, torch.Tensor) or tuple(routes.shape) != shape:
+                raise ValueError(f"Expected route shape {shape} in {file}, got {getattr(routes, 'shape',type(routes))}")
 
 
 def plan(mode, batch, contexts):
@@ -246,6 +259,15 @@ def plan(mode, batch, contexts):
                 for mode, name in enumerate(("direct", "staged", "gather", "push", "replicate"), 1)
             ),
             ("repeat", {}),
+        ]
+    if mode in ("batch_lanes", "batch_lanes_unmarked"):
+        if batch != 16 or max(contexts) > 245760:
+            raise ValueError("Per-stripe routing requires B16 with a context up to 245760")
+        base = {"E.batch_startup": 3, "*.batch_return": 15, "E.route_stage": 1}
+        return [
+            ("control", {**base, "E.batch_lanes": 0}),
+            *((f"lanes{n}", {**base, "E.batch_lanes": n}) for n in range(1, 9)),
+            ("repeat", {**base, "E.batch_lanes": 0}),
         ]
     if mode in ("batch_lead", "batch_lead_unmarked"):
         if batch != 16 or max(contexts) > 245760:
@@ -900,6 +922,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_transfer_unmarked",
                 "batch_rank_unmarked",
                 "batch_lead_unmarked",
+                "batch_lanes_unmarked",
                 "gdp_sender_unmarked",
                 "gdp_spare_unmarked",
                 "parallel_gains_unmarked",

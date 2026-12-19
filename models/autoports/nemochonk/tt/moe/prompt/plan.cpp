@@ -170,7 +170,11 @@ void kernel_main() {
 #elif defined(NEMO_LANE_PLAN)
 #ifdef NEMO_SHORT_LIST
                         static_assert(stride == lane_plan::stride && rows == 128 && lane_plan::rows == rows);
+#ifdef NEMO_SHORT_EIGHT
+                        static_assert(NEMO_LANE_PLAN == 3 && sum_panels::rows == 8 && lane_plan::marks == 16);
+#else
                         static_assert(NEMO_LANE_PLAN == 3 && sum_panels::rows == 16 && lane_plan::marks == 9);
+#endif
 #else
                         static_assert(
                             stride == lane_plan::stride && rows == lane_plan::rows && sum_panels::rows == 128);
@@ -179,7 +183,11 @@ void kernel_main() {
                         const auto previous = offset;
                         offset = local.take();
                         if (previous) {
+#ifdef NEMO_SHORT_EIGHT
+                            offset = lane_plan::insert_repeat(records, table, previous, offset, groups, i / 8);
+#else
                             offset = lane_plan::insert_repeat(records, table, previous, offset, groups, i / 16);
+#endif
                             // A displaced entry can belong to another
                             // expert in the same five-ID batch.
                             for (uint32_t r = lane + 1; r < batch; ++r) {
@@ -258,6 +266,8 @@ void kernel_main() {
 #ifdef NEMO_PREFER_LANE
                 static_assert(sum_panels::rows == 128 && lane_plan::marks == 1 + rows / 128);
                 local.mark(records, 1 + i / width);
+#elif defined(NEMO_SHORT_EIGHT)
+                records[sum_panels::cutoff(i / width)] = groups;
 #else
                 records[sum_panels::mark(rows) + i / width] = groups;
 #endif

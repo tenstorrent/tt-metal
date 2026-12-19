@@ -779,7 +779,12 @@ void kernel_main() {
     uint32_t panel = 0;
     constexpr uint32_t panels = (rows + sum_panels::rows - 1) / sum_panels::rows;
     auto ready = [&](uint32_t next) {
+#ifdef NEMO_SHORT_EIGHT
+        static_assert(panels == 16 && NEMO_SHORT_LIST == 2 && rows == 128);
+        while (panel < panels && records[sum_panels::cutoff(panel)] <= next) {
+#else
         while (panel < panels && records[sum_panels::mark(rows) + panel] <= next) {
+#endif
 #ifdef NEMO_OVERLAP_SUM
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);

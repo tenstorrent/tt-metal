@@ -14,6 +14,21 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_route_replay_dimensions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            reference = torch.zeros(112, 28, 1, 10, dtype=torch.int32)
+            for phase in ("forward", "feedback"):
+                torch.save(reference, root / f"{phase}_b1_c32768_routes.pt")
+            schedules.check_route_shapes(root, 1, [32768], 7, 16)
+            with self.assertRaises(ValueError):
+                schedules.check_route_shapes(root, 1, [32768], 5, 10)
+            with self.assertRaises(FileNotFoundError):
+                schedules.check_route_shapes(root, 1, [32768, 4096], 7, 16)
+            torch.save(reference[:30], root / "feedback_b1_c32768_routes.pt")
+            with self.assertRaises(ValueError):
+                schedules.check_route_shapes(root, 1, [32768], 7, 16)
+
     def test_index_lead(self):
         for mode in ("index_lead", "index_lead_unmarked", "index_lead_waves", "index_lead_waves_unmarked"):
             for batch, context in ((16, 32768), (1, 1048576)):
@@ -213,6 +228,8 @@ class Compare(unittest.TestCase):
             ("batch_rank_unmarked", 16, 32768),
             ("batch_lead", 16, 32768),
             ("batch_lead_unmarked", 16, 32768),
+            ("batch_lanes", 16, 32768),
+            ("batch_lanes_unmarked", 16, 32768),
             ("gdp_sender", 16, 32768),
             ("gdp_sender_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
@@ -282,6 +299,7 @@ class Compare(unittest.TestCase):
                     batch_transfer=0,
                     batch_bisect=False,
                     batch_lead=0,
+                    batch_lanes=0,
                     batch_routing=0,
                     early_tp=0,
                     split_expansion=0,
@@ -337,6 +355,7 @@ class Compare(unittest.TestCase):
                     "batch_transfer_unmarked",
                     "batch_rank_unmarked",
                     "batch_lead_unmarked",
+                    "batch_lanes_unmarked",
                     "gdp_sender_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
@@ -378,6 +397,14 @@ class Compare(unittest.TestCase):
                 schedules.plan(mode, 16, [32768]),
                 [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
             )
+
+    def test_batch_lanes(self):
+        for mode in ("batch_lanes", "batch_lanes_unmarked"):
+            for batch, context in ((1, 4096), (8, 32768), (16, 245761)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [context])
+            cases = schedules.plan(mode, 16, [32768])
+            self.assertEqual([v["E.batch_lanes"] for _, v in cases], [*range(9), 0])
 
     def test_batch_lead(self):
         for mode in ("batch_lead", "batch_lead_unmarked"):
