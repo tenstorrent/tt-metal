@@ -92,7 +92,7 @@ struct FabricTelemetry {
 
 // An inter-domain router's control block (INTER_DOMAIN_CTRL_ADDR on its active ethernet core): the host commands the
 // router and reads its state here. The device names these tt::tt_fabric::InterDomain* (fabric_common.h); the host
-// reads and writes the block through the HAL's fabric_telemetry factory.
+// reads the block as this struct and takes its size and field offsets from the HAL's fabric_telemetry factory.
 
 enum class InterDomainCommand : uint32_t {
     NONE = 0,
@@ -129,9 +129,12 @@ struct InterDomainRouterControl {
     // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
     // which the host sets when the aux router connects and clears before it disconnects
     uint32_t split_enabled;
-    // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
-    uint32_t oversized_drops;
+    uint32_t padding0;
     uint32_t peer_marker;
     uint32_t padding1[3];
     uint32_t marker[4];
+    uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
+    // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
+    uint32_t oversized_drops;
+    uint32_t padding4[2];
 };
