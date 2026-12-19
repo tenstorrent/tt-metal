@@ -963,12 +963,14 @@
   cmd: |
     export TT_METAL_WATCHER=30
     export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto
-    # -k 8x4: ring_joint / MSA SP / KV cache / model_sp / attention(+chunked) / dense_mlp /
+    # -k 8x4: ring_joint / MSA SP / KV cache / EP MoE / model_sp / attention(+chunked) / dense_mlp /
     # media splice vs HF reference, all @8x4
-    pytest --timeout 900 models/demos/minimax_m3/tests/unit/ --ignore=models/demos/minimax_m3/tests/unit/test_ep_moe_vs_ref.py -k "8x4"
+    pytest --timeout 900 models/demos/minimax_m3/tests/unit/ -k "8x4"
   model: minimax-m3
   skus:
     bh_galaxy:
+      # ~1750 s measured: the test_ep_moe_vs_ref cases take ~140-280 s each (host-side random-weight
+      # build + bf8 convert) and test_attention_packed_vs_alone ~85 s.
       timeout: 38
       tier: 1
   owner_id: U08ECJQ848G # Viacheslav Melnykov
@@ -1090,9 +1092,11 @@
 
 - name: GPT-OSS-120B (disaggregated prefill) unit tests
   # Single-card PCC units for the gpt_oss_d_p prefill package (standalone: random weights +
-  # a self-contained torch reference, no HF_MODEL). Keep router and weight conversion checks.
+  # a self-contained torch reference, no HF_MODEL). Directory glob so the kv-cache / MoE tests
+  # auto-run as they land in the stacked PRs. Multi-device / EP=32 galaxy coverage is added
+  # separately (blackhole_e2e / galaxy job) once those tests exist.
   cmd: |
-    pytest --timeout 600 models/demos/gpt_oss_d_p/tests/unit/ -k "not test_routed_expert_ffn_vs_ref and not test_gpt_oss_moe_vs_ref"
+    pytest --timeout 600 models/demos/gpt_oss_d_p/tests/unit/
   # Same model as the decode/tt-transformers "GPT-OSS 120B" entry above (prefill + decode + specdecode
   # are one model); this is just the d_p prefill package's single-card slice. Not a separate model.
   model: gpt-oss-120b
