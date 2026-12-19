@@ -51,10 +51,12 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False, packet=0):
+def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False, packet=0, row=0):
     assert not retained or mode == 0
     assert not pack_blend or (mode == 0 and not retained)
     assert not switch or pack_blend
+    assert row in (0, 1, 2)
+    assert not row or (mode == 0 and not retained and not fold)
     assert packet in (0, 1, 2, 3)
     assert not packet or (mode == 0 and not retained and not fold)
     workers = [[ttnn.CoreCoord(j % 8, 2 * s + j // 8) for j in range(LANES)] for s in range(SHARDS - 1)]
@@ -84,11 +86,14 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
             defines += ("NEMO_PROBE_PACK_BLEND",)
             if switch:
                 defines += ("NEMO_PROBE_PACK_SWITCH",)
+        options = [(flag, "1") for flag in defines]
+        if row and name == "math.cpp":
+            options.append(("NEMO_PROBE_ROW", str(row)))
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / name),
             config=config,
             core_ranges=cores,
-            defines=[(flag, "1") for flag in defines],
+            defines=options,
             compile_time_args=ct,
             runtime_args=args,
         )
@@ -184,8 +189,25 @@ def run(
     short_pack_blend=False,
     twin_score=False,
     twin_pack=False,
+    row_score=False,
+    row_pack=False,
 ):
-    assert sum((retained_pairs, pack_blend, fold_mask, short_packet, short_pack_blend, twin_score, twin_pack)) <= 1
+    assert (
+        sum(
+            (
+                retained_pairs,
+                pack_blend,
+                fold_mask,
+                short_packet,
+                short_pack_blend,
+                twin_score,
+                twin_pack,
+                row_score,
+                row_pack,
+            )
+        )
+        <= 1
+    )
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
@@ -235,6 +257,33 @@ def run(
             )
             layout.update({3: 3, 4: 3})
         cases.append(cases[0])
+    rows = {}
+    if row_score or row_pack:
+        # Isolate K-loop scheduling from IQ reuse and run the same
+        # transitions through the pre-existing exact payload auditor.
+        if row_score:
+            cases = [
+                cases[0],
+                (0, "paired K row", False, False, False),
+                (0, "paired two-key row", False, False, False),
+                (0, "two-face + twin score", False, False, False),
+                (0, "twin K row", False, False, False),
+                (0, "twin two-key row", False, False, False),
+                cases[0],
+            ]
+            rows = {1: 1, 2: 2, 4: 1, 5: 2}
+            layout = {3: 3, 4: 3, 5: 3}
+        else:
+            cases = [
+                cases[0],
+                (0, "two-face + twin PACK", False, True, False),
+                (0, "twin PACK K row", False, True, False),
+                (0, "twin PACK two-key row", False, True, False),
+                (0, "twin PACK two-key row with transitions", False, True, True),
+                cases[0],
+            ]
+            rows = {2: 1, 3: 2, 4: 2}
+            layout = {1: 3, 2: 3, 3: 3, 4: 3}
     for index, (mode, name, retained, packed, switch) in enumerate(cases):
         times = []
         lengths = (24, 264)
@@ -257,6 +306,7 @@ def run(
                 switch=switch,
                 fold=fold_mask and index == 1,
                 packet=layout.get(index, 0),
+                row=rows.get(index, 0),
             )
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
@@ -279,6 +329,8 @@ if __name__ == "__main__":
     probe.add_argument("--short-pack-blend", action="store_true")
     probe.add_argument("--twin-score", action="store_true")
     probe.add_argument("--twin-pack", action="store_true")
+    probe.add_argument("--row-score", action="store_true")
+    probe.add_argument("--row-pack", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -293,6 +345,8 @@ if __name__ == "__main__":
             args.short_pack_blend,
             args.twin_score,
             args.twin_pack,
+            args.row_score,
+            args.row_pack,
         )
     finally:
         ttnn.close_mesh_device(device)

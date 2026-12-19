@@ -110,6 +110,33 @@ ALWI void finish_on_pack() {
 }  // namespace pf::resident
 #endif
 
+#ifdef NEMO_PROBE_ROW
+namespace pf::resident {
+
+// Both operands remain 32x32 BF16. IK pages are four tiles wide,
+// but in1_k_stride is one tile within either page. A wrapped pair
+// must use two separate starts. Never advance the IK CB for a peek.
+ALWI void score_row(uint32_t lane, uint32_t first) {
+    static_assert(NEMO_PROBE_ROW == 1 || NEMO_PROBE_ROW == 2);
+    static_assert(!INVERT && LANES == 16 && DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
+    const auto q = 4 * lane;
+    if (NEMO_PROBE_ROW == 2 && first + 1 < LANES) {
+        matmul_block_init<true>(IQ, IK, 1, 2, 1, 4);
+        UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(IK, 4)));
+        matmul_block_k<true>(IQ, IK, q, 4 * first, 0, 1, 2, 1, 4, 4, 1);
+        UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(IK, 1)));
+    } else {
+        matmul_block_init<true>(IQ, IK, 1, 1, 1, 4);
+        for (uint32_t tile = 0; tile < 2; ++tile) {
+            const auto k = (first + tile) % LANES;
+            matmul_block_k<true>(IQ, IK, q, 4 * k, tile, 1, 1, 1, 4, 4, 1);
+        }
+    }
+}
+
+}  // namespace pf::resident
+#endif
+
 void kernel_main() {
     using namespace pf;
     using namespace pf::resident;
@@ -155,8 +182,13 @@ void kernel_main() {
 #endif
             cb_reserve_back(LOGITS, 2);
             tile_regs_acquire();
+#ifdef NEMO_PROBE_ROW
+            score_row(lane, key(j, round));
+#else
             matmul_init(IQ, IK, 1);
 #endif
+#endif
+#ifndef NEMO_PROBE_ROW
             for (uint32_t tile = 0; tile < 2; ++tile) {
                 const auto q = INVERT ? target(lane, j + tile) : lane;
                 const auto k = RAW ? 0 : key(INVERT ? lane : j + tile, round);
@@ -164,6 +196,7 @@ void kernel_main() {
                     matmul_tiles(IQ, IK, q * 4 + d, k * 4 + d, tile);
                 }
             }
+#endif
 #ifdef RETAINED_PAIRS
             retained::finish_pair();
 #else

@@ -1,4 +1,4 @@
-Current item: Overlap early T128 expert routing and skip inactive activation rows | Started 2026-12-19T05:26:20Z | Next: Test sparse gathers and partial activation against all 28 teacher layers | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Reuse each index query across two adjacent score tiles with four K iterations | Started 2026-12-19T05:27:48Z | Next: Quantify outstanding device work and inspect GDP credit alternatives | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3662,3 +3662,7 @@ Local copy preflight, 05:25 UTC. Implementation and tests .052 h vs .15 estimate
 #### 05:27 UTC • T128 overlap and partial expert groups
 
 Tail16-third costs about 1184 µs per layer. Issuing weights on first occurrences, skipping reads for inactive rows and reducing SFPU work may save up to 90.5 µs/layer after bandwidth limits, or 2.53 ms over 28 layers. First trial excludes changing MATH shape. See tt/moe/prompt/pipeline.md. Agent estimate 1–2 h, spent .46 h through handoff plus .02 h integration. Hardware estimate .04 h. 534 planner inputs, 245760 selected rows, activation messages through 536 groups, all 23 opt-in schedule pairs, 300 synthetic BH data mover and 18 compute builds. Existing 537 descriptors and 373 preprocessed bodies unchanged in the agent comparison. Replayed the three queue depths with sanitizers here, all lengths 0–179, 64 routing/arrival schedules. CPU suite 320 + 7. No changes to release selection until measurement.
+
+#### 05:27 UTC • Reuse the index query over two pages
+
+Resident probe, 695.53 cycles/page in 1797638775 vs 256 for the four HiFi4 dot tiles. Reusing 8192 operand bytes per pair represents 64 cycles/page at 64 B/cycle. Estimate 0.61–1.37 s at 1M for 20–45 exposed cycles, zero if SFPU limits. Compare the K-loop alone and with adjacent score tiles including wraps. See MULTICAST.md for the control and tests, 36 synthetic BH objects and 36864 symbolic pairs per mode. Work .12 h vs .24 estimated, integration .005 h and board estimate .03 h.

@@ -2047,3 +2047,13 @@ then repeat the 1797640911 windows with `--hit-path` before the
 check name and `--paired-hits` after. The paired check times the
 otherwise identical scalar control and requires bitwise output and
 cache agreement. Keep the skewed team-refinement timing separate.
+
+### Four K steps per score pair
+
+Planning and implementation estimate 0.24 agent h, actual 0.12 h including the LLK review from 04:23 UTC. The control in 1797638775 took 695.53 cycles/page. Four HiFi4 dot tiles take at least 256 cycles. Reusing each IQ tile across two rows of IK removes 8192 operand bytes per pair. At a modeled aggregate 64 B/cycle that traffic represents 64 cycles/page before overlap. The scalar path uses eight individual matmul calls. The candidate replaces them with one four-step block call, including a dynamic throttle check that the individual calls lack. The two operand ports can work independently. The FPU floor is unchanged and a busy SFPU may hide the entire difference. A reduction of 20–45 exposed cycles/page across 2509 average shared pages × 2048 windows × 8 layers at 1.35 GHz would save 0.61–1.37 s.
+
+Run `python -B models/autoports/nemochonk/job.py --timeout 420 --stall 140 tt.dsa.prefill.resident.run --row-score`. Use `--row-pack` separately only after the twin PACK control and transitions have passed. The first probe compares individual calls, four K steps per tile and four K steps for the full pair. It repeats those cases with two-face output, a shared metadata tile and twin blend. The second probe measures the PACK case and checks transitions. The existing exact-packet tests at both lengths and all four ranks remain mandatory.
+
+The page address for depth d is 4 × page + d. The contiguous branch sets in1 column stride to four and advances K by one, restoring stride one before any copy. IK wrap uses two separate starts. The two resulting tiles traverse the original depth indices 0–3 in order, with unchanged BF16 input, HiFi4 compute, FP32 accumulation, metadata, predicates and destination ownership. No retained DST or queue change. A future live use must split any pair spanning a relay delivery into distinct waits and pops.
+
+Synthetic Blackhole builds covered 36 TRISC objects. The expanded score paths had 544 scalar or 456 twin instructions per pair, identical within each control and symbolically equivalent on all 24 output vectors. CPU checks covered 36864 pairs per row mode including 2304 wraps, 54 mock plans with 270 injected corruptions detected, 12 invalid descriptor cases and 26 CLI launches. These checks cannot validate hardware liveness or cycle savings.
