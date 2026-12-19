@@ -102,15 +102,18 @@ Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 
 0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
 
 ### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py, bf16 KV)
-**Release commit ab8a44d1adb** (work/final/ab8a44d1adb/bench2, 09:40Z on 12-19, kernel cache warm):
+**Release commit 35a9412f66b** (work/final/35a9412f66b/bench, 14:02Z on 12-19; server opened with worker_l1_size
+1,386,560 from tt/l1cfg.py; 0 program-cache misses in the whole server run, eager + SDPA warmup on):
 
 | case | TTFT (s) | tok/s per user | tok/s total (steady) |
 |---|---|---|---|
-| 128 in / 128 out, 1 user, warm (3 runs: TTFT 0.0706 / 0.0703 / 0.0700 s) | **0.070** | **34.9** (28.6 ms/token) | 35.2 |
-| 4096 in / 256 out, 1 user | **0.97** | 32.3 | 32.3 |
-| 32768 in / 256 out, 1 user | **10.37** | 31.1 | 31.1 |
-| 4096 in / 512 out, 16 users (arriving together) | 8.44 mean (prefill queue) | 20.6 steady | **330** steady |
+| 128 in / 128 out, 1 user, warm (3 runs: TTFT 0.0698 / 0.0695 / 0.0697 s) | **0.070** | **36.3** (27.8 ms/token) | 36.3 |
+| 4096 in / 256 out, 1 user | **0.95** | 35.2 | 35.2 |
+| 32768 in / 256 out, 1 user | **10.32** | 33.8 | 33.8 |
+| 4096 in / 512 out, 16 users (arriving together) | 8.46 mean (prefill queue) | 21.0 steady | **336** steady |
 
+Previous release commit ab8a44d1adb (work/final/ab8a44d1adb/bench2, kernel cache warm): 0.070 s / 34.9; 0.97 s /
+32.3; 10.37 s / 31.1; 16 users 330 steady.
 The first bench on this commit (work/final/ab8a44d1adb/bench) showed TTFT 2.10 s at 4096 and 13.8 s at 32768: the
 first served use of the narrowed sliding SDPA compiled its kernels (once per kernel cache; the two remaining
 program-cache misses per server, SDPA page-table width classes not covered by the eager warmup, then cost only a
@@ -136,9 +139,9 @@ per step plus the sampler); at 16 users the served steady step (48.5 ms) is 3.5 
 the users sit at mixed contexts and one prefill chunk interleaves now and then.
 
 128/128 floors: TTFT floor = 128-token prefill floor (weights 24.7 ms) + one decode step (24.8 ms) = 49.5 ms ->
-share 0.70; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.87.
+share 0.71; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.89 (27.8 ms/token served).
 Tier (tt-inference-server convention): ceiling step = 11.9 G params × 2 B / 560 GB/s = 42.5 ms -> decode ceiling
-23.5 tok/s, TTFT ceiling 85 ms. Measured (release commit) 34.9 tok/s = 1.49× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 70 ms =
+23.5 tok/s, TTFT ceiling 85 ms. Measured (release commit 35a9412f66b) 36.3 tok/s = 1.54× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 70 ms =
 0.82× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
 
 Served-path defects found and fixed on the way: page tables were rebuilt and checked at full 8192-column width every
