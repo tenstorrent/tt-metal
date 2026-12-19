@@ -1,4 +1,4 @@
-Status: current item: prefill speed (prefill agent device window: chunk size, SDPA key block, sliding narrowing, fused qkv epilogue) | started: 2026-12-19T05:45Z | next item: GPQA subset with all-bf16 weights (does weight precision explain the 6-point gap to the card?) at ~08:15Z | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
+Status: current item: final measurements on ab8a44d1adb (new prefill package + installed SDPA build 79b1364e21d): decode, prefill, long accuracy, served bench + check, GPQA-10 | started: 2026-12-19T08:26Z | next item: GPQA subset with all-bf16 weights (does weight precision explain the gap to the card?) | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
