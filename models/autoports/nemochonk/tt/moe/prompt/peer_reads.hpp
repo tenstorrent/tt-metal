@@ -54,6 +54,30 @@ inline void reserve(uint32_t g) {
     noc_semaphore_set(request(), (g + 1) * unit + get_write_ptr(0));
 }
 
+#ifdef NEMO_GATHER_WINDOW
+// The two outstanding grants may coalesce into one store observed by
+// NCRISC. Both carry the same physical CB0 base. Each RISC supplies
+// the offset for the group it is actually gathering.
+static_assert(tagged && prompt_rows::local == 4096 && NEMO_LANE_REUSE == 96);
+static_assert(NEMO_GATHER_WINDOW == 2 || (NEMO_GATHER_WINDOW == 3 && width == 32));
+constexpr uint32_t inputs = 96 / width;
+constexpr uint32_t input_offset(uint32_t g) { return g % inputs * width * 2048; }
+constexpr uint32_t tag(uint32_t g) { return 1 + (g & 1); }
+
+template <uint32_t cb, uint32_t pages>
+inline void reserve_pair(uint32_t g) {
+    if (!g) {
+        cb_reserve_back(cb, pages);
+    } else {
+        // The older, as yet unpublished group occupies one slot. Probe
+        // both slots across wrap without advancing either CB pointer.
+        while (!cb_pages_reservable_at_back(cb, 2 * pages)) {
+            invalidate_l1_cache();
+        }
+    }
+}
+#endif
+
 template <bool reader>
 inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
     const uint32_t src = base + (g % slots) * stripe;
@@ -147,7 +171,11 @@ inline uint32_t begin(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
 template <typename Stalls>
 inline void assist(uint32_t order, uint32_t g, Stalls& waits) {
     noc_semaphore_wait_min(request(), (g + 1) * unit);
+#ifdef NEMO_GATHER_WINDOW
+    const uint32_t dst = (*request() & (unit - 1)) + input_offset(g);
+#else
     const uint32_t dst = *request() & (unit - 1);
+#endif
     waits.charge(3);
     if constexpr (tagged) {
         noc_async_read_set_trid(1);

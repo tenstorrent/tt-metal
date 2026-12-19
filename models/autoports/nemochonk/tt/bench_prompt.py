@@ -471,6 +471,7 @@ def main():
             "partial",
             "rank",
             "planes",
+            "window",
             "team",
             "low",
             "ready",

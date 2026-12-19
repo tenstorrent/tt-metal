@@ -562,11 +562,22 @@ void kernel_main() {
 #endif
     // Projection is over. CB25 uses four pages per transaction with
     // three live pages. Every DRAM packet begins on a 64-byte line.
+#if NEMO_GATHER_WINDOW == 3
+    // Four slots, eight independently fenced seed groups. Each later
+    // pair uses a cumulative reservation, exactly as on CB0.
+    const auto raw = get_write_ptr(25);
+#endif
     auto issue_latent = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = entry[1];
+#if NEMO_GATHER_WINDOW == 3
+        static_assert(k == 32 && lead == 8 && bytes == 2048);
+        peer_reads::reserve_pair<25, 4>(g > lead ? g - lead : 0);
+        const auto dst = raw + (g % 4) * 4 * bytes;
+#else
         cb_reserve_back(25, 4);
         const uint32_t dst = get_write_ptr(25);
+#endif
 #if NEMO_PRODUCT_DMA & 2
         latents.fetch(entry, n, dst);
 #else
@@ -1062,12 +1073,36 @@ void kernel_main() {
         stalls.charge(5);
     };
 #endif
+#ifdef NEMO_GATHER_WINDOW
+    // Projection has retired CB4. Its alias CB0 starts on a physical
+    // boundary and holds four W1 or three W2 groups. Reserve g+1
+    // before waiting on g, so each mover can progress independently.
+    // The latest required UNPACK for g+1 is g-2, already submitted.
+    static_assert(rows == 4096 && NEMO_PAIR_COLUMNS && NEMO_TILIZE_LATENT && lead == 8);
+    const auto inputs = get_write_ptr(0);
+    auto begin_gather = [&](uint32_t g) {
+        peer_reads::reserve_pair<0, k>(g);
+        noc_semaphore_set(peer_reads::request(), (g + 1) * peer_reads::unit + inputs);
+        noc_async_read_set_trid(peer_reads::tag(g));
+#if NEMO_GATHER_WINDOW == 3
+        if (g + lead < groups) {
+            issue_latent(g + lead);
+        }
+#endif
+        peer_reads::issue<false>(own, g, tiles, inputs + peer_reads::input_offset(g));
+    };
+    if (groups) {
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        begin_gather(0);
+    }
+#else
     if (groups) {
         peer_reads::reserve(0);
 #ifdef NEMO_PEER_LOW
         issue_low(0);
 #endif
     }
+#endif
 #endif
 #ifdef NEMO_EARLY_GATHER
     static_assert(lag == 1 && lead == 8 && rows == 4096 && NEMO_PEER_READS == 2);
@@ -1146,7 +1181,7 @@ void kernel_main() {
             cb_reserve_back(0, k);
 #endif
             stalls.charge(0);
-#if defined(NEMO_TILIZE_LATENT) || NEMO_SHORT_FACES == 2
+#if (defined(NEMO_TILIZE_LATENT) || NEMO_SHORT_FACES == 2) && NEMO_GATHER_WINDOW != 3
             if constexpr (k == producer) {
                 if (g + lead < groups) {
                     // Immutable rows can be prefetched before waiting
@@ -1171,7 +1206,14 @@ void kernel_main() {
             stalls.charge(1);
             send_previous(t);
 #endif
-#ifdef NEMO_EARLY_GATHER
+#ifdef NEMO_GATHER_WINDOW
+            // The extra gather needs producer g+1. W1 publishes it
+            // after gathering through g+3. Those latents were seeded
+            // or published after W2 input g-5, well before this read.
+            if (g + 1 < groups) {
+                begin_gather(g + 1);
+            }
+#elif defined(NEMO_EARLY_GATHER)
             peer_reads::issue<false>(pending, g, tiles, get_write_ptr(0));
 #else
             peer_reads::issue<false>(own, g, tiles, get_write_ptr(0));
@@ -1259,7 +1301,17 @@ void kernel_main() {
 #if NEMO_SCATTER_AHEAD == 1
             send_previous(t);
 #endif
+#ifdef NEMO_GATHER_WINDOW
+            // A tag is reused only two iterations later. The current
+            // group is still protected by the reader acknowledgment.
+            noc_async_read_barrier_with_trid(peer_reads::tag(g));
+            if (g + 1 == groups) {
+                noc_async_read_set_trid(0);
+                noc_async_read_barrier();
+            }
+#else
             noc_async_read_barrier();
+#endif
 #ifdef NEMO_HANDOFF_BANKS
             // The gather barrier also drains the previous operand. Its
             // group is still at least one ahead, including at the last push.
@@ -1320,7 +1372,7 @@ void kernel_main() {
             }
 #endif
             stalls.charge(2);
-#ifdef NEMO_PEER_READS
+#if defined(NEMO_PEER_READS) && !defined(NEMO_GATHER_WINDOW)
             // Reserve early, before draining g-1, to start the next
             // reader as soon as its weight operands have space. CB0
             // has two slots. Releasing g-1 precedes its pack and needs

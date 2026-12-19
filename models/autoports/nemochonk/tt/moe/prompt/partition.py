@@ -370,6 +370,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     columns = [(16384, [25, 28]), (4224, [22]), (196608, [23, 0])]
                 else:
                     columns.append((slots * 65536, [22, 0]))
+                if full.gather_window and full.gather_window[1]:
+                    # CB4's 24-tile pieces retire before CB0's first
+                    # 32-tile group. Keep routing and tilization private.
+                    assert full.pair_columns == 3 and slots == 2 and rows == 4096
+                    columns = [(196608, [0, 4]), (4224, [22]), (32768, [23, 25]), (32768, [28])]
                 for nbytes, indices in columns:
                     cbs.append(
                         ttnn.CBDescriptor(
@@ -389,6 +394,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # The gate gathers on NCRISC. Independent CB4 cursors
                 # let BRISC use the same 48 pages as CB0 after routing.
                 assert m == 32 and slots == 2
+                if full.gather_window and full.gather_window[0]:
+                    slots = 4
                 cbs.append(
                     ttnn.CBDescriptor(
                         core_ranges=active,
@@ -615,6 +622,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.gather_window and (depth := full.gather_window[int(k == 32)]) > 1:
+                    assert split and rows == 4096 and len(movers) == 1 and configure_vc
+                    for op in kernels[-2:]:
+                        op.defines = [*op.defines, ("NEMO_GATHER_WINDOW", str(depth))]
                 if full.peer_planes and (mode := full.peer_planes[int(k == 32)]):
                     assert split and rows == 4096 and len(movers) == 1 and configure_vc
                     reader_op = kernels[-2]

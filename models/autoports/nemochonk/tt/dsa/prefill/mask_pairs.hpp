@@ -31,7 +31,7 @@ constexpr auto offsets = []() {
     return result;
 }();
 
-template <bool Positive>
+template <bool Positive, bool Pipeline = false>
 inline uint32_t append(uint32_t mask, uint32_t k, uint32_t row, uint32_t keys, uint32_t size, uint32_t floor) {
     // size <= 4096 - 64. Even rejecting the last hit only touches
     // the next free entry. Unconsumed slots never enter the shortlist.
@@ -56,12 +56,66 @@ inline uint32_t append(uint32_t mask, uint32_t k, uint32_t row, uint32_t keys, u
         return col;
     };
     auto load = [&](uint32_t j) { return words(row + offsets.bytes[j])[0]; };
-    do {
-        const auto i = pop();
-        consume_hit(i, load(i));
-    } while (mask);
+    if constexpr (Pipeline) {
+        // Start the next offset lookup before storing this candidate.
+        // The header is nonzero and pop() visits bits in source order.
+        auto i = pop();
+        auto score = load(i);
+        while (mask) {
+            const auto j = pop();
+            const auto offset = offsets.bytes[j];
+            consume_hit(i, score);
+            score = words(row + offset)[0];
+            i = j;
+        }
+        consume_hit(i, score);
+    } else {
+        do {
+            const auto i = pop();
+            consume_hit(i, load(i));
+        } while (mask);
+    }
     return (out - keys) >> 2;
 }
+
+#ifdef NEMO_RESIDENT_APPEND
+// All eight pages are complete. No page can cross the shard end or
+// require a cutoff or compaction. Keep the same score, row and bit
+// traversal as page(), including the exact comparison after masking.
+template <uint32_t Half>
+__attribute__((noinline)) inline void full_group(
+    uint32_t input, uint32_t start, uint32_t base, uint32_t* sizes, const uint32_t* threshold) {
+    auto join = [](uint32_t a, uint32_t b) { return (a & 65535u) | (b << 16); };
+    const auto first = input + 256 * Half;
+    for (uint32_t p = 0; p < 8; ++p) {
+        const auto k = start + 32 * p;
+        const auto masks = words(first + 2048 * p + 512);
+        const auto a = masks[0], b = masks[1], c = masks[16], d = masks[17];
+        const auto e = masks[32], f = masks[33], g = masks[48], h = masks[49];
+        // Issue all eight independent loads before any dependent pack.
+        asm volatile("" : : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(f), "r"(g), "r"(h));
+        const uint32_t chunks[] = {join(a, b), join(c, d), join(e, f), join(g, h)};
+        if (!(chunks[0] | chunks[1] | chunks[2] | chunks[3])) {
+            continue;
+        }
+#pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; ++j) {
+            const auto raw = chunks[j];
+            if (!raw) {
+                continue;
+            }
+            const auto size = sizes[j];
+            const auto floor = threshold[j];
+            const auto keys = base + 32768 * j;
+            const auto src = first + 2048 * p + 64 * j;
+            const auto change = (raw ^ (raw >> 8)) & 0xff00u;
+            const auto mask = raw ^ change ^ (change << 8);
+            sizes[j] = floor >= 0x80000000u ? append<true, true>(mask, k, src, keys, size, floor)
+                                            : append<false, true>(mask, k, src, keys, size, floor);
+        }
+    }
+}
+#endif
 #endif
 
 template <uint32_t Half>

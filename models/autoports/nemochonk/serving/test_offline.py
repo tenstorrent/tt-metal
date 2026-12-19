@@ -139,8 +139,8 @@ class Offline(unittest.TestCase):
 
         base = ["--users", "1", "--context", "1048576", "--bf16-million", "--dual", "--million-scan"]
         for name in ("resident_twin_adjacent", "resident_pool_adjacent"):
-            for b in range(1, 16):
-                features = ("early", "bins", "order", "buffer")
+            for b in range(1, 32):
+                features = ("early", "bins", "order", "buffer", "append")
                 text = ",".join(key for i, key in enumerate(features) if b & (1 << i))
                 opt, _ = offline.resolve(["prompt", *base, name, "--resident-options", text, "--", "data"])
                 env = launch.weight_environment(opt)
@@ -160,6 +160,7 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(st, name, text)
                 self.assertEqual(st.relay_depth, 3 if b & 8 else 1)
+                self.assertEqual(st.resident_append, bool(b & 16))
                 self.assertEqual(
                     (st.resident_early, st.resident_bins, st.tail_order), (bool(b & 1), bool(b & 2), bool(b & 4))
                 )

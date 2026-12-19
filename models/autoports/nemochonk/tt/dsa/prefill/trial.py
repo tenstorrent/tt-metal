@@ -111,6 +111,7 @@ def main():
         "resident_four",
         "resident_early",
         "resident_bins",
+        "resident_append",
         "tail_order",
         "peer_signals",
         "twin_score",
@@ -252,6 +253,8 @@ def main():
         p.error("--tail-order requires --rank-window --handoff-tail --ordered-bits --split-merge with six shards")
     if a.tail_order and (a.source_order or a.fused_window or a.direct_rank or a.pair_digits):
         p.error("--tail-order needs the ordinary rank window and sort fallback")
+    if a.resident_append and not (a.resident_four and a.hit_path and a.long_shards == 6):
+        p.error("--resident-append requires --resident-four --hit-path with six shards")
     if a.resident_bins and not (a.resident_four and a.idle_bins and a.long_shards == 6):
         p.error("--resident-bins requires --resident-four --idle-bins with six shards")
     if a.resident_early and not (a.resident_four and a.long_shards == 6):

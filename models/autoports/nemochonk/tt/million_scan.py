@@ -69,7 +69,7 @@ def peer_packets(destinations, peers):
 
 
 RESIDENT_MODES = ("resident_twin_adjacent", "resident_pool_adjacent")
-RESIDENT_OPTIONS = ("early", "bins", "order", "buffer")
+RESIDENT_OPTIONS = ("early", "bins", "order", "buffer", "append")
 
 
 def resident_options(value):
@@ -96,6 +96,7 @@ def configure(stage, mode, options=None):
         mods = resident_options(options).split(",")
         stage.resident_early = "early" in mods
         stage.resident_bins = "bins" in mods
+        stage.resident_append = "append" in mods
         stage.tail_order = "order" in mods
         if "buffer" in mods:
             stage.relay_depth = 3

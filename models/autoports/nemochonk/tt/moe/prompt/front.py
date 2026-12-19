@@ -104,6 +104,7 @@ class Prompt:
     low_plane = ""
     peer_schedule = ()  # Ready-first stages and tagged read VC shift.
     stream_groups = ()
+    gather_window = ()  # Two simultaneous activation gathers in retired projection storage.
     peer_planes = ()  # Independent W1/W2 plane credits on the tagged peer reader.
     triple_queue = 0
     lane_tilers = ()
@@ -242,6 +243,7 @@ class Prompt:
             "peer_schedule",
             "stream_groups",
             "peer_planes",
+            "gather_window",
             "triple_queue",
             "lane_tilers",
             "gather_ahead",
@@ -747,7 +749,7 @@ class Prompt:
         if self.peer_reads:
             up, down, fence = self.peer_reads
             assert up in (0, 2, 3, 4) and down in (0, 2, 3, 4) and up + down and fence in (1, 2)
-        if self.peer_planes:
+        if self.peer_planes or self.gather_window:
             assert rows == 4096 and self.local_plans and self.selector_schedule == (9, 4, 1)
             assert self.peer_reads == (3, 3, 2) and self.expert_channel == "late2" and self.pair_columns == 3
             assert self.tilize_latent and self.dram_reorder == 3 and self.front_half and self.gate_readers == 2
@@ -756,6 +758,16 @@ class Prompt:
             assert not (self.partial_rows or self.fourth_start or self.reader_store or self.overlap_scatter)
             assert not (self.gather_ahead or self.row_gather or self.weight_noc1 or self.short_dma or self.cast_layout)
             assert not (Pipeline.async_notify or Pipeline.read_mode or Pipeline.w1_lag or Pipeline.defer_scatter)
+        if self.gather_window:
+            # 1 expands CB0 only. 2 overlaps peer reads. 3 also reads
+            # the next W2 latent in the matching transaction.
+            assert self.gather_window in ((1, 1), (2, 0), (0, 3), (2, 2), (2, 3))
+            assert not (self.front_replica or self.prefetch or self.share_tiles or self.fourth_start)
+            assert not (self.peer_fanout or self.product_dma or self.sum_reader or self.route_team)
+            assert not (self.projection_overlap or self.tagged_input or self.lane_drain)
+            assert not self.peer_planes or (self.gather_window == (2, 3) and self.peer_planes == (1, 1))
+            assert self.early_odd == 16 and layer.dual and Pipeline.fast_dual and Pipeline.phases == 2
+        if self.peer_planes:
             assert self.peer_planes in ((1, 1), (2, 2), (3, 3), (4, 4), (3, 0), (0, 3))
         if self.triple_queue:
             assert self.triple_queue in (1, 2, 3) and self.lane_reuse == 96

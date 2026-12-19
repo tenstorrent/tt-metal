@@ -139,6 +139,20 @@ inline void receive(
     const auto n = p.hi - first_page < KEYS ? (p.hi - first_page) / 32 : PAGES;
     const auto start = first_page - p.origin(lane(p.id));
     const auto inbox = box(g);
+#ifdef NEMO_RESIDENT_APPEND
+    static_assert(PAGES == 8 && TILE == 2048 && KEYS == 256);
+    // The last page begins after at most 224 new hits per row.
+    // 3808 + 224 = 4032, still in the ordinary non-compacting path.
+    // Keep every 2048-key boundary and the terminal page on that path's
+    // original caller, even if no mask bit is set.
+    constexpr uint32_t limit = 4096 - KEYS - 32;
+    if (n == PAGES && start + KEYS < end && (start & 2047u) + KEYS < 2048 && sizes[0] <= limit && sizes[1] <= limit &&
+        sizes[2] <= limit && sizes[3] <= limit) {
+        mask_pairs::full_group<Half>(inbox, start, base, sizes, threshold);
+        cost.consume += stamp() - began;
+        return;
+    }
+#endif
     for (uint32_t j = 0; j < n; ++j) {
         const auto k = start + j * 32;
         const auto tile = inbox + TILE * j;

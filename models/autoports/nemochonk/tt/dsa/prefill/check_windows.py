@@ -140,6 +140,7 @@ def check(mesh, ckpt, args):
             pair.stage.resident_four = False
             pair.stage.resident_early = False
             pair.stage.resident_bins = False
+            pair.stage.resident_append = False
             pair.stage.tail_order = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
@@ -307,7 +308,10 @@ def check(mesh, ckpt, args):
     else:
         variants = [setup(piece, True), setup(rows, False, rolling=bool(args.roll_edges))]
     if args.paired_resident:
-        with patch.multiple(DSA, resident_four=False, resident_early=False, resident_bins=False):
+        with patch.multiple(DSA, resident_four=False, resident_early=False, resident_bins=False, resident_append=False):
+            sibling.append(setup(rows, False))
+    if args.paired_resident_append:
+        with patch.object(DSA, "resident_append", False):
             sibling.append(setup(rows, False))
     if args.paired_resident_bins:
         with patch.object(DSA, "resident_bins", False):
@@ -447,6 +451,7 @@ def check(mesh, ckpt, args):
                 or args.paired_chain
                 or args.paired_resident
                 or args.paired_resident_bins
+                or args.paired_resident_append
                 or args.paired_tail_order
                 or args.paired_fold
                 or args.paired_first
@@ -520,6 +525,7 @@ def check(mesh, ckpt, args):
                             or args.paired_chain
                             or args.paired_resident
                             or args.paired_resident_bins
+                            or args.paired_resident_append
                             or args.paired_tail_order
                             or args.paired_fold
                             or args.paired_first
@@ -580,6 +586,8 @@ def check(mesh, ckpt, args):
                 )
             elif args.paired_tail_order:
                 tests.append(("radix order after tail ranking", rows))
+            elif args.paired_resident_append:
+                tests.append(("resident with per-page selection", rows))
             elif args.paired_resident_bins:
                 tests.append(("resident without incremental bins", rows))
             elif args.paired_resident:
@@ -732,6 +740,7 @@ def main():
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
     p.add_argument("--paired-tail-order", action="store_true", help="Compare the same ranking with radix sorting")
+    p.add_argument("--paired-resident-append", action="store_true", help="Compare eight-page resident selection")
     p.add_argument("--paired-resident-bins", action="store_true", help="Compare resident histogram preparation")
     p.add_argument("--paired-resident", action="store_true", help="Compare four resident queries with the same relay")
     p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
@@ -803,6 +812,23 @@ def main():
         or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_tail_order")
     ):
         p.error("--paired-tail-order needs --tail-order on six-shard BF16 T4096 without other probes")
+    if args.paired_hits and DSA.resident_append:
+        p.error("Use --paired-resident-append to keep --hit-path enabled on both sides")
+    if args.paired_resident_append and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.resident_append
+        or DSA.long_shards != 6
+        or any(
+            value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_resident_append"
+        )
+    ):
+        p.error("--paired-resident-append needs --resident-append on six-shard BF16 T4096 without other probes")
     if args.paired_resident_bins and (
         args.compressed
         or args.parts

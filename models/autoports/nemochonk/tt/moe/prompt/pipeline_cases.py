@@ -201,6 +201,21 @@ def schedules():
             )
         },
         **{
+            f"window-{name}": (
+                dict(columns, half_transport=3, norm_prefix=64, selector_schedule=(9, 4, 1), **options),
+                2,
+                128,
+            )
+            for name, options in (
+                ("size", dict(gather_window=(1, 1))),
+                ("up", dict(gather_window=(2, 0))),
+                ("down", dict(gather_window=(0, 3))),
+                ("peer", dict(gather_window=(2, 2))),
+                ("latent", dict(gather_window=(2, 3))),
+                ("split", dict(gather_window=(2, 3), peer_planes=(1, 1))),
+            )
+        },
+        **{
             f"planes-{name}": (
                 dict(columns, half_transport=3, norm_prefix=64, selector_schedule=(9, 4, 1), peer_planes=modes),
                 2,

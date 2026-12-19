@@ -348,6 +348,25 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[name], value)
             self.assertEqual(value["half_transport"], 3)
 
+    def test_window_schedules(self):
+        from .read_channels import available, rank_schedules, window_schedules
+
+        cases = window_schedules()
+        base = rank_schedules()["rank_block_push"]
+        self.assertEqual(cases["rank_block_push"], base)
+        self.assertEqual(cases["window_repeat"], base)
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+        for name, modes in (
+            ("size", (1, 1)),
+            ("up", (2, 0)),
+            ("down", (0, 3)),
+            ("peer", (2, 2)),
+            ("latent", (2, 3)),
+        ):
+            self.assertEqual(cases["window_" + name], dict(base, gather_window=modes))
+        self.assertEqual(cases["window_split"], dict(cases["window_latent"], peer_planes=(1, 1)))
+
     def test_plane_schedules(self):
         from .read_channels import available, plane_schedules, rank_schedules
 

@@ -519,6 +519,21 @@ def team_schedules():
     }
 
 
+def window_schedules():
+    """Overlap two gathers on each 4096-row routed projection."""
+    base = rank_schedules()["rank_block_push"]
+    return {
+        "rank_block_push": base,
+        "window_size": dict(base, gather_window=(1, 1)),
+        "window_up": dict(base, gather_window=(2, 0)),
+        "window_down": dict(base, gather_window=(0, 3)),
+        "window_peer": dict(base, gather_window=(2, 2)),
+        "window_latent": dict(base, gather_window=(2, 3)),
+        "window_split": dict(base, gather_window=(2, 3), peer_planes=(1, 1)),
+        "window_repeat": base.copy(),
+    }
+
+
 def plane_schedules():
     """Separate expert plane credits while serving tagged activation reads."""
     base = rank_schedules()["rank_block_push"]
@@ -796,6 +811,7 @@ def available():
         **partial_schedules(),
         **rank_schedules(),
         **plane_schedules(),
+        **window_schedules(),
         **team_schedules(),
         **low_schedules(),
         **ready_schedules(),
