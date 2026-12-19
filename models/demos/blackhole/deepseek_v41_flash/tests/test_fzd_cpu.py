@@ -414,3 +414,32 @@ def test_guest_host_and_take(env):
     assert FZD.host_guest(md, ["c", "out"], full) == (["c", "out"], full)  # no free row
     assert FZD.take_guest(md, "conf") == "out0" and len(ran) == 1  # ran alone
     assert FZD.take_guest(md, "conf") is None
+
+
+def test_pack2(env):
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+    ran = []
+    env.setattr(ttnn, "generic_op", lambda io, prog: ran.append((list(io), prog)))
+
+    class R(FakeT):
+        def __init__(self, md, shape, pb):
+            super().__init__(md, shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            self.pb = pb
+
+        def buffer_page_size(self):
+            return self.pb
+
+        def buffer_aligned_page_size(self):
+            return max(64, self.pb)
+
+        def memory_config(self):
+            return ttnn.DRAM_MEMORY_CONFIG
+
+    d, q = R(md, [10, 1], 4), R(md, [1, 10], 40)
+    assert DF.pack2_ok(d, q) and not DF.pack2_ok(d, R(md, [1, 10], 64)) and not DF.pack2_ok(d, R(md, [1, 5], 20))
+    out = DF.pack2(d, q)
+    assert out.shape == [1, 20] and len(ran) == 1 and ran[0][0][-1] is out
+    (k,) = ran[0][1].kernels
+    assert list(k.compile_time_args)[:5] == [0, 10, 1, 64, 64]

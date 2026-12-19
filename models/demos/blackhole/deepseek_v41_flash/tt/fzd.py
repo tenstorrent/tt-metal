@@ -23,6 +23,8 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
   DSV41_FZD_CONF: the x half of the drafter's confidence head (xb @ conf_x: a one-core ttnn matmul of ~42 us after the markov chain)
       runs as xmm (the spill-path matmul bit for bit, as DSV41_XMM_CONF in the old tail) on free grid rows of the chain's first step
       program, i.e. beside it instead of after the chain; the chain does not read it.
+  DSV41_FZD_PACK: trace B2's read-back row [drafts | confidences] built by one single-core program instead of reshape (120 cores,
+      6-11 us) + concat (pure data movement: the same bytes).
   DSV41_FZD_GLUE: draft_full reuses the draft state built by write_main_full (it already holds the rows' frontier positions) instead of
       building the frontier rows again for nothing.
 """

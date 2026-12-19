@@ -1118,6 +1118,58 @@ def ctrl_split(ctrl, T):
     return tok, pos
 
 
+def pack2_ok(drafts, cq):
+    """True where ``pack2`` takes trace B2's drafts [N, 1] and conf_q [1, N] (uint32 row-major interleaved, conf_q one page)"""
+    try:
+        N = int(drafts.shape[0])
+        return (
+            drafts.dtype == ttnn.uint32
+            and cq.dtype == ttnn.uint32
+            and drafts.layout == ttnn.ROW_MAJOR_LAYOUT
+            and cq.layout == ttnn.ROW_MAJOR_LAYOUT
+            and len(drafts.shape) == 2
+            and int(drafts.shape[1]) == 1
+            and tuple(int(v) for v in cq.shape) == (1, N)
+            and int(cq.buffer_page_size()) == 4 * N
+            and not drafts.memory_config().is_sharded()
+            and not cq.memory_config().is_sharded()
+        )
+    except Exception:  # noqa: BLE001 (anything unexpected: the stock reshape + concat)
+        return False
+
+
+def pack2(drafts, cq):
+    """DSV41_FZD_PACK: concat([reshape(drafts, [1, N]), cq], dim=1) as ONE single-core program (draft_kernels/pack2.cpp) -> uint32 [1, 2N]
+    ROW_MAJOR DRAM, the bytes of the stock pair."""
+    mesh = drafts.device()
+    N = int(drafts.shape[0])
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 2 * N]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    _, epp = _rm_pages(drafts)
+    dslot = -(-int(drafts.buffer_aligned_page_size()) // 64) * 64
+    qslot = -(-int(cq.buffer_aligned_page_size()) // 64) * 64
+    nd = -(-N // epp)
+    core_set = _crs([(0, 0)])
+    ct = [0, N, epp, dslot, qslot]
+    io = [drafts, cq, out]
+    for t in io:
+        ct += _acc(t)
+    kern = _kernel(
+        f"{KDIR}/pack2.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.WriterConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    cbs = [_cb(core_set, 0, 1, nd * dslot + qslot + -(-8 * N // 64) * 64, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD1C, tuple(ct))
+    ttnn.generic_op(io, prog)
+    return out
+
+
 def b1_ok(a, ctrl, force, cap, U, n, t_keep=None, f_keep=None):
     """True where ``b1_glue`` takes the split tail's trace-B1 operands: accept_ok's a / force / cap, ctrl int32 ROW_MAJOR interleaved [>= U n, >= 2]
     with one row per page, and (when given) the persistent t_keep uint32 / f_keep int32 ROW_MAJOR [U,1]."""
