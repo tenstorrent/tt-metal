@@ -1039,27 +1039,39 @@ inline __attribute__((always_inline)) uint64_t noc_v3_cq_packed_mcast_base(uint3
     return noc_att::make_multicast_descriptor(x_start, y_start, x_end, y_end, 0);
 }
 
+// Resolve the remembered multicast descriptor through the map and write it to
+// the hardware: the first tile's address goes to DEST_ADDR and the rectangle
+// extents to DEST_COORD.
+// Kept out of line, with the resolver inlined into it, so the resolved
+// rectangle and the resolver's temporaries live in one frame that is gone when
+// this returns. Inlined, every write call site keeps its own copy of them in
+// its caller's frame for as long as that caller runs, and the command-queue
+// kernels have dozens of such sites (tenstorrent/tt-metal#69182).
+template <uint32_t cmd_buf, enum CQNocFlags flags, bool check_count = true>
+__attribute__((noinline, flatten)) void noc_v3_cq_program_mcast_dest(uint32_t size, uint32_t ndests) {
+    const uint64_t descriptor = noc_v3_cq_state[cmd_buf].dest_base | noc_v3_cq_state[cmd_buf].dest_local;
+    const noc_att::NocMulticastAddress target =
+        noc_att::resolve_worker_multicast<ACTIVE_ATT_MAP>(descriptor, size != 0 ? size : 1);
+    if (target.rectangle_count == 0) {
+        __builtin_trap();  // a corner outside the map; ASSERT does nothing outside checked builds
+    }
+    if constexpr (check_count) {
+        ASSERT(ndests == target.rectangle_count);
+    }
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, target.start_address);
+    if constexpr (flags & CQ_NOC_FLAG_NOC) {
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+            cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8, target.extent_xy);
+    }
+}
+
 // Write the remembered destination to the hardware. Unicast: one register,
-// base | local. Multicast: resolve the descriptor through the map; the first
-// tile's address goes to DEST_ADDR and the rectangle extents to DEST_COORD.
+// base | local. Multicast: noc_v3_cq_program_mcast_dest.
 template <uint32_t cmd_buf, enum CQNocFlags flags, bool check_count = true>
 inline __attribute__((always_inline)) void noc_v3_cq_program_dest(uint32_t size, uint32_t ndests) {
     if (noc_v3_cq_state[cmd_buf].dest_mcast) {
-        const uint64_t descriptor = noc_v3_cq_state[cmd_buf].dest_base | noc_v3_cq_state[cmd_buf].dest_local;
-        const noc_att::NocMulticastAddress target =
-            noc_att::resolve_worker_multicast<ACTIVE_ATT_MAP>(descriptor, size != 0 ? size : 1);
-        if (target.rectangle_count == 0) {
-            __builtin_trap();  // a corner outside the map; ASSERT does nothing outside checked builds
-        }
-        if constexpr (check_count) {
-            ASSERT(ndests == target.rectangle_count);
-        }
-        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-            cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, target.start_address);
-        if constexpr (flags & CQ_NOC_FLAG_NOC) {
-            __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-                cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8, target.extent_xy);
-        }
+        noc_v3_cq_program_mcast_dest<cmd_buf, flags, check_count>(size, ndests);
     } else {
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(
             cmd_buf,
