@@ -140,6 +140,10 @@ constexpr uint32_t s_qln = NAMED("s_qln");        // group: normalized indexer q
 constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (NB)
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
 constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
+// sel24: round 3's own count (NB; its data in round 1's slots). Not s_ch0's 2nd count: a dense user's up-front
+// increments would let round 1's phase go out before every user staged round 1, and with one increment round 3's never
+// went out (mqa_sel24: CCL core polling, b2 t=[20, 40])
+constexpr uint32_t s_ch2 = NAMED("s_ch2");
 constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows staged (9 NB)
 // switchable paths (decode.py NEMO_MQA_EXP): lscale default on (checked), mask opt-in until checked
 constexpr bool EXP_LSCALE = NAMED("EXP_LSCALE") != 0;  // core partials: O scaled by bf16(l) / l
@@ -974,6 +978,9 @@ void kernel_main() {
         if (ND > 1 && dense) {  // dense users skip the histogram rounds; keep the CCL phases moving
             noc_semaphore_inc(ccl_addr(get_semaphore(s_ch0)), 1);
             noc_semaphore_inc(ccl_addr(get_semaphore(s_ch1)), 1);
+            if constexpr (EXP_SEL24) {
+                noc_semaphore_inc(ccl_addr(get_semaphore(s_ch2)), 1);
+            }
         }
     }
     if constexpr (IN_LAND) {
@@ -1411,7 +1418,7 @@ void kernel_main() {
                 if (ND > 1) {
                     noc_async_write(merged, ccl_addr(carg(A_CH) + stg_slot(rnd)), two ? 2 * HB : HB);
                     noc_async_write_barrier();
-                    noc_semaphore_inc(ccl_addr(get_semaphore((rnd & 1) ? s_ch1 : s_ch0)), 1);
+                    noc_semaphore_inc(ccl_addr(get_semaphore(rnd == 2 ? s_ch2 : (rnd & 1) ? s_ch1 : s_ch0)), 1);
                     noc_async_atomic_barrier();
                     tr.mark(rmark(0x22, rnd));
                     volatile tt_l1_ptr uint32_t* gs = L1W(carg((rnd & 1) ? A_GH1 : A_GH0));

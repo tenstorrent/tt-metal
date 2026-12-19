@@ -356,6 +356,7 @@ class MQADecode:
         sems = {f"s_{n}": P.sem(pfx + n, cores)
                 for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln", "kln")}
         sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp", "entry", "entok")})
+        sems["s_ch2"] = P.sem(pfx + "ch2", [cc]) if self.sel24 else 0  # sel24: round 3's CCL phase count
         # nsplit: NCRISC's pass-1 half -> BRISC (score tiles done); unused (0) otherwise
         sems["s_nsp"] = P.sem(pfx + "nsp", cores) if "nsplit" in exp else 0
         # ---- landing mode: landings, their semaphores, the output landing
@@ -477,8 +478,8 @@ class MQADecode:
                 order = (((sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1), (sems["s_cq"], batch, None))
                          if self.land_mode else
                          ((sems["s_cq"], batch, None), (sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1)))
-                if self.sel24:  # round 3 in round 1's slots (s_ch0's 2nd count, GH0)
-                    order += ((sems["s_ch0"], 2 * batch, 0),)
+                if self.sel24:  # round 3 in round 1's slots (GH0), its own count
+                    order += ((sems["s_ch2"], batch, 0),)
                 for sem, cnt, rnd in order:
                     pk = []
                     if rng:
