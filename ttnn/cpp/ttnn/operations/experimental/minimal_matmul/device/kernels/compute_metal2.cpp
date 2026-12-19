@@ -21,6 +21,11 @@
 #include "api/dataflow/dfb_binding_token.h"
 #include "experimental/kernel_args.h"
 #include "swiglu_sfpu.hpp"
+#ifdef SWIGLU_OAI
+constexpr bool swiglu_oai = true;
+#else
+constexpr bool swiglu_oai = false;
+#endif
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 // Quasar: the packer's destination buffer descriptor (BFD) is baked in by the last PACK init;
@@ -119,10 +124,15 @@ void swiglu_block(
             copy_tile(in_dfb, gate_tile_id, GATE_DST);
             copy_tile(in_dfb, up_tile_id, UP_DST);
 #endif
-            silu_tile_init();
-            silu_tile(GATE_DST);
-            mul_binary_tile_init();
-            mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
+            if constexpr (swiglu_oai) {
+                MATH((minimal_matmul_swiglu_tile_init()));
+                MATH((minimal_matmul_swiglu_tile</*block_float_output=*/false, true>(GATE_DST, UP_DST, GATE_DST)));
+            } else {
+                silu_tile_init();
+                silu_tile(GATE_DST);
+                mul_binary_tile_init();
+                mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
+            }
             tile_regs_commit();
 
             tile_regs_wait();
@@ -528,7 +538,7 @@ void matmul_blocks_swiglu(
             for (uint32_t h = 0; h < subblock_h; h++) {
                 for (uint32_t w = 0; w < subblock_w; w += 2) {
                     const uint32_t gate = h * subblock_w + w;
-                    PACK((minimal_matmul_swiglu_tile<block_float_output>(gate, gate + 1, gate)));
+                    PACK((minimal_matmul_swiglu_tile<block_float_output, swiglu_oai>(gate, gate + 1, gate)));
                 }
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));

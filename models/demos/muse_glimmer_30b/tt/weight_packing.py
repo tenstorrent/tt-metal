@@ -70,7 +70,7 @@ def pack_gate_up(gate_w, up_w, tp: int, pad_to=None) -> torch.Tensor:
 
 
 def pack_gate_up_swiglu(gate_w, up_w, tp: int, pad_to=None) -> torch.Tensor:
-    """pack_gate_up with every rank block in the minimal_matmul(fuse_swiglu=True) layout: 32-column tiles
+    """pack_gate_up with every rank block in the minimal_matmul(swiglu_mode=Silu) layout: 32-column tiles
     interleaved as [gate_t0, up_t0, gate_t1, up_t1, ...]."""
     gu = pack_gate_up(gate_w, up_w, tp, pad_to)
     h = gu.shape[0]

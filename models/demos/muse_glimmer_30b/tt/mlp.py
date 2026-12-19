@@ -82,7 +82,7 @@ class MuseGlimmerMLP:
             h = ttnn.experimental.minimal_matmul(
                 x,
                 self.w_swiglu,
-                fuse_swiglu=True,
+                swiglu_mode=ttnn.experimental.SwigluMode.Silu,
                 config=self.w_gate_up._prefill_cfg(x.shape[-2]),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 dtype=ttnn.bfloat8_b if LOW_PRECISION else None,

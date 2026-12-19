@@ -458,7 +458,7 @@ class Qwen38Decoder(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             dtype=ttnn.bfloat16,
             fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU) if activation else None,
-            fuse_swiglu=fuse_swiglu,
+            swiglu_mode=ttnn.experimental.SwigluMode.Silu if fuse_swiglu else ttnn.experimental.SwigluMode.Off,
         )
 
     def _width_memory(self, cores, height, width):

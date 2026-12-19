@@ -2003,8 +2003,9 @@ def _ref_matmul(v):
 
 def _ref_minimal_matmul(v):
     a, w = v.first("input_tensor", "0"), v.first("weight_tensor", "1")
-    if a is None or w is None or v.kw("fuse_swiglu"):
-        return None  # fuse_swiglu: the gate / up column split is a kernel layout detail, not modelled
+    off = ttnn.experimental.SwigluMode.Off
+    if a is None or w is None or v.kw("swiglu_mode", off) != off:
+        return None  # swiglu_mode: the gate / up column split is a kernel layout detail, not modelled
     out = a @ w
     bias = v.first("bias_tensor", "bias")
     if bias is not None:
@@ -3681,6 +3682,8 @@ SPECIAL_RUNNERS = {"ttnn.dram_prefetcher": _run_dram_prefetcher}
 # Destination kwargs: when the record's spec equals argument 0 the model passed the same tensor (in place).
 _DESTINATION_KWARGS = {"output_tensor"}
 
+_SWIGLU_MODE_OPS = {"ttnn.experimental.minimal_matmul", "ttnn.experimental.minimal_matmul_split"}
+
 
 # Ops whose factory hard-codes a minimum compute grid (x, y).
 _REQUIRED_GRID = {
@@ -3717,6 +3720,10 @@ def _build_call(op_name, case, ctx, routed):
         value = _DROP if _notes_only_cfg(spec) else build_value(spec, ctx, name, routed)
         if value is not _DROP:
             kwargs[name] = value
+    if op_name in _SWIGLU_MODE_OPS and "fuse_swiglu" in kwargs:
+        # older records carry fuse_swiglu
+        mode = ttnn.experimental.SwigluMode
+        kwargs["swiglu_mode"] = mode.Silu if kwargs.pop("fuse_swiglu") else mode.Off
     _inject_required(op_name, ctx.args, kwargs, ctx)
     adapter = ARCH_ADAPTERS.get(op_name)
     if adapter is not None:
