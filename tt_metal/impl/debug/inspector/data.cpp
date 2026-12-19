@@ -510,8 +510,12 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
         const uint32_t word = binding.addr_crta_offset / sizeof(uint32_t);
         crta_names.at(word) = name;
         for (uint32_t i = 0; i < binding.num_runtime_field_crta_words; i++) {
-            crta_names.at(word + 1 + i) =
-                binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
+            if (binding.runtime_field_has_layout_flags && i == 0) {
+                crta_names.at(word + 1 + i) = name + ".layout_flags";
+            } else {
+                crta_names.at(word + 1 + i) =
+                    binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
+            }
         }
     }
     for (const auto& scratchpad : kernel->scratchpad_binding_handles()) {

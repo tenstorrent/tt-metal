@@ -166,6 +166,7 @@ struct TensorBindingHandle {
     // distinguish them with a boolean.
     // (We'll need to extend this to something more flexible if additional possibilities are added.)
     bool runtime_field_is_page_size = false;
+    bool runtime_field_has_layout_flags = false;
     LLKMetadata llk_metadata;
     // A per-node allocated tensor has its own base address on every node, so the address lives in each node's
     // RTA buffer at addr_rta_offset, and the binding takes no CRTA words (addr_crta_offset and

@@ -447,6 +447,24 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeRejectedForSharde
     }
 }
 
+// A sharded accessor does not yet support RuntimeIsDram; the host rejects it until RuntimeSharded lands.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimeIsDramRejectedForShardedBuffer) {
+    for (auto& mesh_device : devices_) {
+        auto buffer = create_nd_sharded_buffer(
+            *mesh_device,
+            RM_PAGE_SIZE,
+            RM_TOTAL_SIZE,
+            BufferType::DRAM,
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape2D(1, RM_NUM_COLS));
+        EXPECT_THAT(
+            [&]() { TensorAccessorArgs(*buffer, tensor_accessor::ArgConfig::RuntimeIsDram); },
+            ::testing::ThrowsMessage<std::runtime_error>(
+                ::testing::HasSubstr("RuntimeIsDram is not supported for a sharded buffer")));
+    }
+}
+
 // A kernel that passes the unaligned row size of a sharded ROW_MAJOR buffer reads each row from its page and moves only
 // the row.
 TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeNdShardedDramRowMajor) {
