@@ -262,6 +262,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 05:3xZ fp8 indexer DEFAULT (19de57a4792, decode + prefill, the checkpoint's indexer quantization). Prefill
+  (ovl_off/ovl_on): flag on is at least as close to the fp8 golden on every case past 2048 (selection overlap mean
+  0.993/0.988/0.984/0.977 on vs 0.989/0.981/0.975/0.963 off; gains 0.996/0.992/0.993/0.998 vs
+  0.995/0.990/0.990/0.996); decode (mqa_fp8a): overlap 0.996-1.0. Cost: decode +19.5 us per MQA layer at b1/32K,
+  +70 us at B=16/32K (qfast speed-up pending default); prefill +3-4 ms per MQA layer (fused SFPU qdq next). Remaining
+  known defect: prefill selects on bf16 scores (golden with bf16-rounded scores vs the fp8 golden: gain
+  0.996/0.992/0.993/0.993); exact fp32 select (SEL32) built, opt-in, under test. One row at 32768+1000 selects none
+  of the golden's keys in both modes: all its head weights are negative, so 2633 keys tie at score 0 and the
+  golden's pick among them is arbitrary; the device's tie handling (+0/-0) is being checked (lowov_t1).
 - 05:1xZ served_warm (9a7f8b040a6, three prefill compile flags + kring): not a clean pass. Warm-up 1421 s cold JIT,
   190 s warm. After warm-up: 91 new programs / 89 re-captures (cold run), 47 / 4 (warm run). Classes: (a) the first
   B=16 decode with live rows runs eager ops (reload_inputs, sampling reset) the all-inactive warm-up never runs: 37
