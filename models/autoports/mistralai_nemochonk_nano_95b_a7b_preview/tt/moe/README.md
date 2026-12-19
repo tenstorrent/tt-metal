@@ -343,7 +343,7 @@ loop is 6.3 and the epilogue 0.1, so ~18 us falls in the prologue (pack reconfig
 equals math's W1 time (19.1 us = the unpacker's weight wait 9.6 + its W1 10.3): the packer RISC issues its W1 packs
 (tile_regs_wait is a Tensix SEMWAIT, not a RISC stall) and blocks at the first RISC-visible sync after them, the
 reconfig's STALLWAIT, until math's W1 has committed. So the prologue time is the packer waiting for W1, not packer work,
-and is not a separate gap (moe_pk2 at a3969cc0c06 splits the three calls to confirm).
+and is not a separate gap. Confirmed by moe_pk2 (run inside job moe_final2): of the packer's 24.5 us in W2, pack_reconfig_data_format takes 16.2, init_short 0.1, l1_acc 0.1, against math's W1 18.7 us.
 
 Router finalize (`NEMO_MOE_FINAL2=1`, fb5c4590618; job moe_final2): the largest bounded MoE-owned item on a chain
 while DRAM is idle. Tournament merge of the TP x NSUB records (merge_tree.hpp: log2(16) = 4 node replays per pick
@@ -351,7 +351,20 @@ instead of 16 head compares; same picks, host check tests/host_merge_tree.cpp, 5
 two-phase route record: ids + n multicast first (the expert readers need only those), the softfloat weight
 normalisation after, in a second write that only the expert BRISC waits for (its weight tiles are needed after the
 first expert's weights arrive). Expected: experts go -1.9 us (merge -0.6, softfloat off the path -1.3), program
--1.9 us, -0.05 ms/step at B=1; bit-identical (routes, z, logits). Measured: pending (moe_final2).
+-1.9 us, -0.05 ms/step at B=1; bit-identical (routes, z, logits). Measured (moe_final2, fb5c4590618):
+- bit-identical: z sha1 equal at B=1 and B=16, whole-step logits sha equal (f19478f37d90802d, 16 steps);
+- router: merge 3.58 -> 2.00 us (tree merge, now without the softfloat); ids sent 0.71 us later; softfloat weights 1.65 us,
+  off the path; expert readers start 23.0 -> 21.6 us;
+- but the expert TRISC started later (23.1 -> 24.0 us): the expert BRISC pushes ctl {|U|} only after its route wait,
+  which now waited for the weights. Compute paces the experts phase (span 36.5 us for 10 experts), so reads done went
+  60.9 -> 62.3 and the program got slower in-step (span 80.9 -> 81.6); whole step 5.296 -> 5.304 ms (noise level);
+  test_moe_ffn B=1 83.92 -> 84.76, B=16 425.4 -> 419.8 us (replays differ).
+- Fix (28d8c845986): the expert BRISC builds the union and pushes ctl and x on the ids and waits for the weights only
+  before the weight tiles. Expected: compute start ~22.1 (-1.0 vs default), program -1..-1.4 us. moe_final3 queued.
+
+NCF_W2UP_STAGE=1 (framework flag, measured here): whole step B=1 5.304 -> 5.251 ms (-0.053 ms, ~-1.9 us/program;
+expected -1.8 from moe_w2gate4), logits sha identical.
+
 
 Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = ~0.3 ms/step), bounded before building:
 
@@ -362,7 +375,7 @@ Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = 
 | A.2 stateful NoC commands for the y slices | send 1.9 -> ~1.4 | -0.3..-0.5 (the coordinate changes per write, the two barriers stay) | 0.5 | not built (revised down from -1.0) |
 | A.1 weights pushed per unit (last expert's compute overlaps its second unit's read) | 1.7 -> ~1.0 | -0.5 | 0.5 | not built |
 | A.6 rn to the streamers | 1.7 -> ~0.8 | -0.5 | ? | not built |
-| A.7 NCF_W2UP_STAGE=1 (framework flag, W2s before rn) | w2up 2.9 -> ~1.1 | -1.8 (moe_w2gate4 standalone) | 0 | whole-step A/B in moe_final2 |
+| A.7 NCF_W2UP_STAGE=1 (framework flag, W2s before rn) | w2up 2.9 -> ~1.1 | -1.8 (moe_w2gate4 standalone) | 0 | measured -0.053 ms/step, logits identical (moe_final2) |
 | norm after up: z = rs * W_up(gamma * s), W_up in parallel with the stats | ~2 off the chain | -2 | 2 framework + 0.5 | not built (needs a streamer epilogue scale; not bit-identical) |
 | B: next GDP mixer's first blocks prefetched by the MoE readers into GDP's ring during the tail | DRAM idle 20 us | <= -9.8 us per GDP after a MoE (12 blocks x 32 cores x 13 KB), <= -0.27 ms/step, realistic ~-0.18 | 6-8 + a shared resident arena (~6) | not done: the 156 KB/core resident ring does not fit the L1 contract next to bucket 16 (30.6 KB static-CB margin at 1M); pf_moe placed nothing because the GDP streamer cores are the MoE's own expert and streamer cores |
 

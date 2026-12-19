@@ -43,6 +43,7 @@
 | B=16 in-step trace, touch/expert value record, compute vs DRAM floors at real routes, ring 4 L1 on paper + runs | 0.5 | 0.8 | EPB=4 bound -2.24 ms/step vs head merge <= 0.56 |
 | B=16 EPB=4 layout (streamers around the hub, router rectangle first, moe_fixed_cores), host layout probe (stub ttnn), moe_epb16 | 1.5 | 1.2 | in-step MoE 404.9 -> 372.9 us/program, step -1.086 ms; bit-identical |
 | relaunch after the 08:14Z session loss: B=1 gap by part re-read from moe_b1head / moe_pk traces (per-core mark differences, value records), packer W2 prologue explained as W1 wait | - | 0.9 | no device time |
-| router finalize, NEMO_MOE_FINAL2 (tournament merge, two-phase route record at B=1), host merge check, offline kernel compiles | 1.0 | 0.6 | expected -1.9 us/program at B=1 (-0.05 ms/step); moe_final2 queued behind rc_served3 |
+| router finalize, NEMO_MOE_FINAL2 (tournament merge, two-phase route record at B=1), host merge check, offline kernel compiles | 1.0 | 0.6 | expected -1.9 us/program at B=1 (-0.05 ms/step); measured: bit-identical, router -1.6 us, readers -1.4 us, but program +0.7 us (TRISC start gated by the weights wait); fix queued as moe_final3 |
 | B=1 tail options bounded (chain hops vs floors, MoE->GDP prefetch bound and L1 blocker) | 0.3 | 0.3 | README table "Tail options at B=1"; prefetch (B) not done: ~6-8 h + shared resident arena |
 | A.5 NEMO_MOE_RED2 (kt=24 row-sum matmul, rs in the norm passes, J tiles by NoC doubling copies), A.2 NEMO_MOE_NC1 knob, offline compiles | 1.5 | 0.5 | expected -0.8..-1.5 (RED2), -0.3 (NC1) us/program; moe_tail1 queued |
+| moe_final2 readout (pk2 confirms the prologue = W1 wait; W2UP_STAGE -0.053 ms/step), expert BRISC fix (start on ids) | 0.3 | 0.3 | moe_final3 queued |
