@@ -2133,7 +2133,8 @@ def test_moreh_clip_grad_norm_with_infinite_gradient_in_comparison_mode(device):
     inputs = [_to_device(torch_grad, device), _to_device(torch.rand(SINGLE_TILE, dtype=torch.bfloat16), device)]
 
     # An infinite gradient makes the total norm non-finite; comparison accepts matching non-finite totals.
-    with comparison_mode():
+    # moreh_clip_grad_norm is deprecated: this test stays until the op is removed.
+    with comparison_mode(), pytest.warns(FutureWarning, match="moreh_clip_grad_norm"):
         ttnn.moreh_clip_grad_norm(inputs, 1.0, 2.0, False)
 
 
