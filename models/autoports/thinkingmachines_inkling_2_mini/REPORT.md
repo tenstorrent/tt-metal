@@ -1,4 +1,4 @@
-Current item: verify the six-ordered path on every layer and independent branch | started 2026-12-19 05:09:12 UTC | next: estimate end-to-end SWE cost after direct ordered products | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: separate router sign effects from the 42-visit precision boundary | started 2026-12-19 05:11:32 UTC | next: review independent per-layer path errors and 32K replay evidence | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3198,7 +3198,7 @@ The SWE-100 checkpoint launcher passed eight offline tests. The new test checks 
 
 Device .0982 h. Free DRAM after capture was 492248064 bytes per chip. The 15 shared and 15 restored positions matched the solo controls. Three exact page comparisons passed in the teacher suffix. Mean KL .004054079, p95 .015786439 and top-1 96.79% at 436 positions reproduce the mixed12_first scores at 6b50464382d. This six-ordered schedule misses the accuracy target.
 
-Relative to 1ba3bf043c8 with the same paired geometry, signed router and all-folded first 36 visits, 32K prefill fell from 26.228 to 24.944 s. The 108-worker WO reduced the first 36 visits from ~1201 to ~525 ms. The first three and last bank QKV times decreased by ~1.02 s combined. Earlier ordered products raised the first six expert timings by .339 s. Experts remain the largest prefill cost at 12.307 s vs .604 s DRAM and .336 s FPU. At 128 rows the expert stage alone took 99.72 ms, consuming nearly the full .10 s TTFT target. At B1 32K attention with WO still cost 5.886 ms vs 1.252 ms useful DRAM. B16 cost 50.595 vs 14.889 ms in that stage. Keep the faster projection schedules. The isolated direct expert option is in the next integrated pilot.
+Relative to 1ba3bf043c8 with the same paired geometry, signed router and all-folded first 36 visits, 32K prefill fell from 26.227 to 24.944 s. The 108-worker WO reduced the first 36 visits from ~1201 to ~525 ms. The first three and last bank QKV times decreased by ~1.02 s combined. Earlier ordered products raised the first six expert timings by .339 s. Experts remain the largest prefill cost at 12.307 s vs .604 s DRAM and .336 s FPU. At 128 rows the expert stage alone took 99.72 ms, consuming nearly the full .10 s TTFT target. At B1 32K attention with WO still cost 5.886 ms vs 1.252 ms useful DRAM. B16 cost 50.595 vs 14.889 ms in that stage. Keep the faster projection schedules. The isolated direct expert option is in the next integrated pilot.
 
 With the recorded two-task waits, lengths and twelve widths, the projected wall hours at concurrency 1/2/4/8/16 are 23.37/17.04/14.92/12.74/10.99. At four the projected p90 trial is 2593 s. At eight 49 trials exceed the 3000 s limit and at sixteen all 100 exceed it. Keep four for the long evaluation for now. The time projection does not guarantee the same lengths across all 100 tasks.
 
@@ -3375,3 +3375,5 @@ Uninstrumented 1.714512 s, 2.578% useful FPU utilization. The second replay took
 | 42–47 | 384.342 | 276.398 | 93.214 | 73.842 | 61.144 | 585.846 | 77.873 | 178.242 | 1730.902 |
 
 </details>
+
+**Paired visit boundary.** At 0c106bf5a12 on the short sample there was no route mismatch before the switch to ordinary visits. From visit 35 to 36 the median output error rose from 4.631 to 510.858 ppm. The signed router and six ordered visits at 42 corrected visits reduced the number of short set changes to one in ae24f213a50. Hold the same router and early six, and check the long 36 and 30 paired schedules alongside c5c3def23c5 at 42. This distinguishes a sign change from the effect of shifting the precision boundary. The measured 32K elapsed difference between 30 and 36 corrected visits at 6b50464382d was 1.963 s. A 12-ordered signed run with 18 expanded visits already failed SWE agreement early, before the expanded boundary, so retain six for this comparison. The shorter paired schedules may stay only with sufficient agreement and the corresponding independent controls. Estimate .02 h setup, .12 device h.
