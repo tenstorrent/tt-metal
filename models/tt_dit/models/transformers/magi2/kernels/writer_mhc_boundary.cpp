@@ -14,6 +14,11 @@
 //   S(i - 3)  leader: the row sums of squares (CB_SS, column 0) broadcast over the columns into CB_RB; then rs
 //             (CB_RSOUT) into every group core's CB_RS ring slot (i - 3) % 3, their RS semaphore of that slot + 1.
 //   A(i - 4)  the chunk's normed tiles (CB_OUTN) to x (pages r CT + c).
+// MHC_B_SK (the Sinkhorn on the leaders, compute_mhc_boundary.cpp's stage K): in C the logits are not written but
+// handed back to the compute kernel as the Sinkhorn's two half token-tiles (writer_mhc_coef.cpp MHC_SK: rows 16 u ...
+// in face 0 of a CB_SK_IN_CP page, their row maxima in column 0 of a CB_SK_IN_MM page); at the end of iteration
+// m + A + 1 (A as there) the leader writes row m's h_res (the third output, unit u in faces 2 u, 2 u + 1) and its 4
+// compact tiles (hc' pages r (N + 1) + o, writer_mhc_sinkhorn.cpp SK_COMPACT) from CB_SK_OUT.
 // Every remote data write is flushed (write barrier) before its semaphore increment. The remote CB addresses are this
 // core's (the CBs are allocated alike on every core; this kernel never moves those CBs' pointers).
 
@@ -87,6 +92,12 @@ void kernel_main() {
     constexpr uint32_t cb_cmp = get_compile_time_arg_val(hc_args.next_compile_time_args_offset());
     constexpr uint32_t POST_OFF = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t U = 1 + WT;
+#ifdef MHC_B_SK
+    constexpr uint32_t cb_sk_in_mm = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 2);
+    constexpr uint32_t cb_sk_in_cp = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 3);
+    constexpr uint32_t cb_sk_out = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 4);
+    constexpr uint32_t FACE = 1024;  // fp32 face bytes
+#endif
 
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
@@ -95,7 +106,7 @@ void kernel_main() {
     const uint32_t out_page = get_local_cb_interface(cb_out2).fifo_page_size;
     const uint32_t part_page = get_local_cb_interface(cb_part).fifo_page_size;
     const uint32_t hp_page = get_local_cb_interface(cb_hp).fifo_page_size;
-    const uint32_t hr_page = get_local_cb_interface(cb_hr).fifo_page_size;
+    [[maybe_unused]] const uint32_t hr_page = get_local_cb_interface(cb_hr).fifo_page_size;
     const uint32_t x_page = get_local_cb_interface(cb_xsend).fifo_page_size;
     const uint32_t rs_page = get_local_cb_interface(cb_rsout).fifo_page_size;
     const uint32_t outn_page = get_local_cb_interface(cb_outn).fifo_page_size;
@@ -114,6 +125,26 @@ void kernel_main() {
     const uint32_t hpre_base = get_write_ptr(cb_hpre);
     const uint32_t gx_base = get_write_ptr(cb_gx);
     const uint32_t rs_base = get_write_ptr(cb_rs);
+#ifdef MHC_B_SK
+    CircularBuffer cbskmm(cb_sk_in_mm), cbskcp(cb_sk_in_cp), cbsko(cb_sk_out);
+    const uint32_t sk_half = get_local_cb_interface(cb_sk_out).fifo_page_size / 2;  // two bf16 faces
+    // the Sinkhorn input pages' other faces are zeroed once and never written again
+    cbskmm.reserve_back(2);
+    cbskcp.reserve_back(2);
+    {
+        volatile tt_l1_ptr uint32_t* za = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sk_in_mm));
+        volatile tt_l1_ptr uint32_t* zb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sk_in_cp));
+        for (uint32_t i = 0; i < 2 * FACE; ++i) {
+            za[i] = 0;
+            zb[i] = 0;
+        }
+    }
+    // the iteration after which row m's Sinkhorn is done (compute_mhc_boundary.cpp stage K)
+    auto sk_end = [rows](uint32_t m) { return m + (rows + 3 - m < NQ ? rows + 3 - m : NQ); };
+    const uint32_t iters = rows + 5;
+#else
+    const uint32_t iters = rows + 4;
+#endif
     const uint32_t sem_gp = get_semaphore(SEM_GP);
     const uint32_t sem_gx = get_semaphore(SEM_GX);
 
@@ -129,7 +160,7 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out2), cbp(cb_part), cbhp(cb_hp), cbhr(cb_hr), cbxs(cb_xsend), cbss(cb_ss), cbrb(cb_rb),
         cbro(cb_rsout), cbon(cb_outn);
-    for (uint32_t i = 0; i < rows + 4; ++i) {
+    for (uint32_t i = 0; i < iters; ++i) {
         DeviceZoneScopedN("MBW-IT");
         // ---- P(i)
         if (i < rows) {
@@ -173,7 +204,37 @@ void kernel_main() {
                 }
             }
             noc.async_write(cbhp, s_hp, hp_page, {.offset_bytes = 0}, {.page_id = r});
+#ifdef MHC_B_SK
+            {
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_hr));
+                for (uint32_t u = 0; u < 2; ++u) {
+                    cbskmm.reserve_back(1);
+                    cbskcp.reserve_back(1);
+                    volatile tt_l1_ptr uint32_t* src = t + (2 * u) * 256;
+                    auto* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sk_in_cp));
+                    auto* mx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sk_in_mm));
+                    for (uint32_t row = 0; row < 16; ++row) {
+                        // fp32 order on the bit patterns, negative values reversed (reader_mhc_sinkhorn.cpp)
+                        uint32_t best = src[row * 16], best_key = (best & 0x80000000u) ? ~best : (best | 0x80000000u);
+                        cp[row * 16] = best;
+                        for (uint32_t c = 1; c < 16; ++c) {
+                            const uint32_t b = src[row * 16 + c];
+                            cp[row * 16 + c] = b;
+                            const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                            if (key > best_key) {
+                                best_key = key;
+                                best = b;
+                            }
+                        }
+                        mx[row * 16] = best;
+                    }
+                    cbskmm.push_back(1);
+                    cbskcp.push_back(1);
+                }
+            }
+#else
             noc.async_write(cbhr, s_hr, hr_page, {.offset_bytes = 0}, {.page_id = r});
+#endif
             // compact h_pre (to the group) and h_post (tile N of the next boundary's hc row)
             compact_tile(get_read_ptr(cb_hp), cmp_base, 0);
             compact_tile(get_read_ptr(cb_hp), cmp_base + hp_page, POST_OFF);
@@ -242,6 +303,37 @@ void kernel_main() {
             noc_async_write_barrier();
             cbon.pop_front(CC);
         }
+#ifdef MHC_B_SK
+        // ---- K: h_res of the row whose Sinkhorn the compute kernel finished in iteration i - 1
+        for (uint32_t m = q; m < rows; m += NQ) {
+            if (sk_end(m) + 1 != i) {
+                continue;
+            }
+            const uint32_t r = j + m * J;
+            for (uint32_t u = 0; u < 2; ++u) {
+                cbsko.wait_front(1);
+                noc_async_write(get_read_ptr(cb_sk_out), s_hr.get_noc_addr(r, u * sk_half), sk_half);
+                // the 4 compact h_res tiles' rows 16 u ... (element (t, c) = h_res[t, 4 o + 2 (c / 16) + c % 2])
+                volatile tt_l1_ptr uint32_t* src =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_sk_out));
+                for (uint32_t o = 0; o < N; ++o) {
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cmp_base + o * sk_half);
+                    for (uint32_t t = 0; t < 16; ++t) {
+                        const uint32_t w0 = src[(t * 16 + 4 * o) >> 1], w1 = src[(t * 16 + 4 * o + 2) >> 1];
+#pragma GCC unroll 8
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            dst[t * 8 + w] = w0;
+                            dst[128 + t * 8 + w] = w1;
+                        }
+                    }
+                    noc_async_write(cmp_base + o * sk_half, s_hc.get_noc_addr(r * (N + 1) + o, u * sk_half), sk_half);
+                }
+                noc_async_write_barrier();
+                cbsko.pop_front(1);
+            }
+        }
+#endif
     }
     noc_async_atomic_barrier();
 }
