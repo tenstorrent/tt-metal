@@ -1,4 +1,4 @@
-STATUS: current item: decode b16 gap (P2 fused KV write at B > 4, then P4/P2 at b16), long evals moved to the end | started at: 2026-12-19T05:50Z | next item: prefill all-reduce overlap and program gaps, then final served validation and long evals from ~2026-12-20T03:00Z | latest decode DRAM util @ b1/32K: 80.4% (of floor; target 40%)
+STATUS: current item: prefill short chunks (minimal_matmul blocking at 256 rows, so short chunks can use the fused GeGLU weight and drop the separate gate/up copies) | started at: 2026-12-19T07:06Z | next item: long evals on the release build (tau2 3 domains, GPQA-198, swe-short) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,7 +12,7 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 029b2659655 (262144 rows: 6d7c75cce00, P4 ring 32 as served; columns ba572dbacc8 and older for comparison): P4's weight ring holds 35 blocks (32 served, known limits), and P1 reads
+How the steps got here (029b2659655; 262144 rows then measured at 6d7c75cce00, P4 ring 32 as served): P4's weight ring holds 35 blocks (32 served, known limits), and P1 reads
 the first 12 blocks of its own layer's P4 weights into it once P1's weights are in (DRAM idles in P1's head-norm /
 rope tail); at B <= 2 P2's 12 blocks follow them, so P4 starts with 24 of its 196 blocks in L1. Programs between P1
 and P4 keep off P4's 24 cores (P2 places its workers and buffers elsewhere; the per-user q/k/v buffers that the
@@ -30,16 +30,21 @@ on both NoCs, P1 head norms on the workers, LM top-64 split, rope tiles once per
 batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks),
 `DM_TEXT= DM_TIME=1:262144,4:262144`.
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | ba572dbacc8 | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 15.75 | 12.61 | 0.801 | 63.5 | 15.95 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 16.30 | 13.10 | 0.804 | 61.3 | 16.47 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | 20.72 | 17.00 | 0.820 | 48.3 | 20.73 | 22.88 | | | | |
-| 4 | 32768 | 18.71 | 15.30 | 0.818 | 213.8 | 19.02 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 35.46 | 30.89 | 0.871 | 112.8 | 35.82 | 37.71 | | | | |
-| 16 | 4096 | 20.96 | 16.27 | 0.776 | 763.5 | 21.35 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 29.47 | 24.07 | 0.817 | 543.0 | 29.87 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
-| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | | |
+Release build 6990f49266a (`logs/dm_g24.log`; P4 gather multicast on one NoC since 31a8c0ad66d, +0.10 to +0.24 ms per
+step against the two-NoC split of 029b2659655; P2 writes the new K/V rows up to B=8). Columns: 029b2659655 (two-NoC
+split, the best decode times measured), ba572dbacc8 and older.
+
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | 029b2659655 | ba572dbacc8 | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 15.99 | 12.61 | 0.789 | 62.5 | 15.75 | 15.95 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 16.54 | 13.10 | 0.792 | 60.5 | 16.30 | 16.47 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | 20.82 | 17.00 | 0.817 | 48.0 | 20.72 | 20.73 | 22.88 | | | | |
+| 4 | 32768 | 18.79 | 15.30 | 0.814 | 212.9 | 18.71 | 19.02 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 4 | 262144 (largest power-of-two batch that fits at 262144 in the served 14 GB pool: one user's KV is 2.4 GB per chip) | 35.53 | 30.89 | 0.869 | 112.6 | 35.46 | 35.82 | 37.71 | | | | |
+| 8 | 4096 | 18.22 | 14.32 | 0.786 | 439.1 | (18.34 with the stock KV update) | | | | | | |
+| 16 | 4096 | 21.10 | 16.27 | 0.771 | 758.1 | 20.96 | 21.35 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 29.70 | 24.07 | 0.810 | 538.7 | 29.47 | 29.87 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
+| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.6 GB DRAM | 86.46 | | | | | | | | | |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -98,7 +103,7 @@ timing` (4096-token chunks; `logs/pf_g23.log`, `logs/pf_concat.log`). Previous c
 | 4096 | | 0.477-0.483 s | 0.155 | - / 0.32 | 0.488 s (generator) |
 | 8192 | 1.061 s | 1.029 s | 0.317 | 0.299 / 0.308 | 1.080 s |
 | 32768 | 4.987 s | 4.72-4.88 s | 1.443 | 0.289 / 0.30 | 5.316 s |
-| 262144 | (served check pending) | 91.6 s (AICLK 1.08-1.19 GHz, `logs/pf262k.log`, dc014c59e05) | 24.5 | - / 0.267 | |
+| 262144 | 89.1 s at 252733 tokens (`logs/lctx_g24.log`) | 91.6 s (AICLK 1.08-1.19 GHz, `logs/pf262k.log`, dc014c59e05) | 24.5 | 0.27 (at 252733: floor 23.6 s) / 0.267 | |
 
 Per part at 4096, device profile of one eager chunk (`logs/prof_pf4k`, 31a8c0ad66d code; span 413 ms, kernels 382 ms):
 GeGLU 113 ms (2.35 ms per layer; FPU floor 1.59), down 45 (0.94; 0.79), qkv 36 (0.72 sliding; 0.42), o 17 (0.34; 0.21),
@@ -110,16 +115,18 @@ fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit 31a8c0ad66d (`logs/bench_g23.log`), scheduler step 4096 tokens. Columns: 6d7c75cce00
-(`logs/bench_g21.log`), ba572dbacc8 (`logs/bench_g20.log`).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | 6d7c75cce00: TTFT / ms per token / tok/s total | ba572dbacc8 |
+Latest: release build 6990f49266a (`logs/bench_g24.log`), served defaults (max_model_len 262144, KV pool 14 GB per
+chip, scheduler step 4096 tokens). Columns: 31a8c0ad66d (`logs/bench_g23.log`, max_model_len 65536), 6d7c75cce00
+(`logs/bench_g21.log`).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | 31a8c0ad66d: TTFT / ms per token / tok/s total | 6d7c75cce00 |
 |---|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 55.2 ms | 15.55 | 64.3 | 63.0 | 56.4 ms / 15.40 / 63.6 | 58.5 ms / 15.57 / 62.9 |
-| 4 users, 128/128 cold | 172 ms | 15.68 | 63.8 | 236.6 | 176 ms / 16.00 / 231.7 | 179 ms / 16.17 / 229.2 |
-| 16 users, 128/128 cold | 750 ms | 20.42 | 50.6 | 668.1 | 758 ms / 17.81 / 677.6 | 783 ms / 18.34 / 659.2 |
-| 1 user, 2048 in cold | 283 ms | 15.64 | 63.9 | | 284 ms / 16.31 | 297 ms / 15.70 |
-| 1 user, 8192 in cold | 1061 ms | 16.04 | 62.4 | | 1089 ms / 16.36 | 1063 ms / 15.88 |
-| 1 user, 32768 in cold | 4987 ms | 16.24 | 61.6 | | 5318 ms / 16.05 | 5268 ms / 16.34 |
+| 1 user, 128 in / 128 out, warm | 57.0 ms | 15.48 | 64.6 | 63.3 | 55.2 ms / 15.55 / 63.0 | 56.4 ms / 15.40 / 63.6 |
+| 4 users, 128/128 cold | 172 ms | 15.73 | 63.6 | 216.9 | 172 ms / 15.68 / 236.6 | 176 ms / 16.00 / 231.7 |
+| 16 users, 128/128 cold | 742 ms | 17.76 | 56.3 | 682.5 | 750 ms / 20.42 / 668.1 | 758 ms / 17.81 / 677.6 |
+| 1 user, 2048 in cold | 287 ms | 15.68 | 63.8 | | 283 ms / 15.64 | 284 ms / 16.31 |
+| 1 user, 8192 in cold | 1073 ms | 16.04 | 62.3 | | 1061 ms / 16.04 | 1089 ms / 16.36 |
+| 1 user, 32768 in cold | 4965 ms | 16.26 | 61.5 | | 4987 ms / 16.24 | 5318 ms / 16.05 |
+| 1 user, 252733 in cold (`serving/long_ctx.py`) | 89.1 s | | | | | |
 
 The 16-user cold point's ms/token per user depends on how the 16 prefills interleave with decode steps (17.8 to 20.4 ms
 across builds whose total tok/s differ by 1.3%); total tok/s is the stable number. The generator's b16 step is 21.11 ms
@@ -127,14 +134,14 @@ at 4K context (31a8c0ad66d).
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors (31a8c0ad66d): decode floor at ~256 context 12.42 ms -> 0.799 of floor (15.55
-ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.45 of
-floor (55.2 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
-chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.3 tok/s = 137% of ceiling
-(COMPLETE bar >= 50%); TTFT 55.2 ms = 1.30x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
+128/128 at 1 user against its floors (6990f49266a): decode floor at ~256 context 12.42 ms -> 0.802 of floor (15.48
+ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.44 of
+floor (57.0 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
+chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.6 tok/s = 138% of ceiling
+(COMPLETE bar >= 50%); TTFT 57.0 ms = 1.34x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
 convention; TTFT is the weaker of the two (0.44 of its floor).
 
-Served decode ms/token at 1 user (17.5-19.2) equals the generator's traced step: async decode leaves no host gap.
+Served decode ms/token at 1 user (15.5-16.3) equals the generator's traced step (15.99 / 16.54 at 4K / 32K): async decode leaves no host gap.
 
 ### 4. Accuracy on the served path vs fp32 (KL nats, top-1)
 Generator, teacher-forced decode through the traced step (gpqa golden, 869 tokens, before the exact embedding scale):
@@ -259,6 +266,7 @@ measured -2.73 ms.
 | 6d7c75cce00 (+ P1 -> P4 preload, P4 ring 32, q/k/v and attention-output buffers off the P4 workers) | 21/22 (`serving/api_results/6d7c75cce00_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g21.log`; batched == solo with 10 users runs the B=16 bucket: stock KV-update programs on the moved cores) | served accuracy identical on all five texts (`logs/v21_sa.log`); GPQA-10 80% (8/10) in 397 s, all replies end with an answer, no cap; bench (`logs/bench_g21.log`) 1x128 TTFT 56.4 ms, 15.40 ms/token; 16x128 677.6 tok/s |
 | 6eb2a4b1476 (prefill chunked SDPA single Q + K/V chains) | incomplete: the server hung during the suite (15 tests passed, 5 requests decoding, last step 03:50:4x; `serving/api_results/6eb2a4b1476_*`) | not run | **served hang, decode P4.** tt-triage (`logs/triage_g22*.out`): chip 1's gather hub G, NCRISC, stuck in `noc_cmd_buf_ready` inside the NOC0 half of the x1 multicast to the worker rectangle (still there on a second sample 10 min later), so chip 1's workers wait for x1 (p4_writer:243), its reducer for round-2 partials and its F for staged rows; chip 0 waits in round 2 for chip 1's partials (p4_writer:271, p4_hub:91). No worker NoC counter mismatch. That NOC0 half exists since 5743e9847c0 (P4 x1/h multicasts split over both NoCs, 2026-12-18 19:13Z); it ran ~460K served steps (~22M P4 programs) before this hang; the decode kernels are unchanged since 6d7c75cce00, which passed the same suite. Root cause of the stall not found (the only NOC0 multicast of the stage; F's small NOC0 semaphore multicast had completed). Fix d16a85decbd: the split is opt-in (`GEMMA4_P4_GSPLIT=1`), G multicasts each buffer whole from its BRISC on NOC1 as before 5743e9847c0: +0.10 ms per step at b1 and b16 (15.88 -> 15.98, 21.01 -> 21.11 back to back), decode teacher-forced KL identical (0.0206 / 0.0452 / 0.9804). Chips reset by hand (the server job exited 0). |
 | 31a8c0ad66d (P4 gather multicast on one NoC; chunked SDPA single Q + K/V chains; served accuracy not rerun: decode and prefill outputs bit-identical to 6eb2a4b1476) | 21/22 (`serving/api_results/31a8c0ad66d_*`): the same repetition_penalty case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g23.log`) | no hang through the suite, probe, bench and GPQA-10 (80%, 8/10, 503 s, no cap hits or missing answers); the scripts now check the server answers after each step (`logs/val23.sh`); bench `logs/bench_g23.log` |
+| 6990f49266a (release defaults: max_model_len 262144, KV pool 14 GB/chip; P2 KV write up to B=8; served accuracy not rerun: decode caches bit-identical at B=8, prefill unchanged since 31a8c0ad66d) | 21/22 (`serving/api_results/6990f49266a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g24.log`) | no hang; one 252,733-token request (TTFT 89.1 s) retrieved a fact planted at 10% depth (`logs/lctx_g24.log`); GPQA-10 70% (7/10, CI [39.7, 89.2], 467 s, no cap hits, reply scan clean); bench `logs/bench_g24.log` |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -296,9 +304,14 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   result can depend on its chunk; GEMMA4_BATCH_INVARIANT=1 turns that path off.
 - vLLM KV groups: vLLM 0.32 splits the 40 sliding layers into 5 groups by stride (group i = layers[i::5]); the
   adapter's `kv_cache.vllm_layer_groups` follows it (caught by the plugin's tensor_idx check).
-- KV pool: GEMMA4_KV_GB=12 per chip -> 3590 blocks of 64 (sliding 4 kv heads x 256 / global 1 x 512 per chip, bfp8);
-  served max_model_len 65536.
-- Max batch 16 (run spec upper bound): fits at 4K and 32K; at 262K one user's KV is 2.4 GB/chip so the pool holds ~5
+- KV pool: GEMMA4_KV_GB=14 per chip -> 4188 block ids (each holds 64 tokens of the 8 layers of a sliding group or 256
+  tokens of the 8 global layers; bfp8), 628K tokens in vLLM's hybrid accounting, 2.39 requests at the full 262144.
+  served max_model_len 262144 (the model's context; was 65536 until 6990f49266a). 16 GB per chip does not fit next to
+  the weights (out of DRAM at startup); 3 GB of it is the prefill's separate gate / up weights, kept for chunks of <= 256
+  rows (the fused GeGLU weight serves longer chunks).
+- Pool sizing: the adapter returns its budget to the plugin (before 6990f49266a it returned max(budget, max_model_len),
+  which at 262144 asked for 6160 blocks, 20.6 GB per chip, and failed to allocate).
+- Max batch 16 (run spec upper bound): fits at 4K and 32K; at 262K one user's KV is 2.4 GB/chip so the pool holds ~2
   users at full length.
 
 - Long evals started 05:32Z Dec 19 on snapshot 419d82ec779 and stopped by me at 05:47Z (tau2 airline 23/50 done, no hang,
@@ -315,7 +328,7 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 - P4's weight ring (32 blocks) is sized to the vLLM server's persistent L1 footprint (lowest buffer 1322688 on every core,
   16 KB above the ring's end): a serving setup that keeps more L1 (other trace sizes, more buckets) fails at warmup with
   a CB / L1 clash; `GEMMA4_P4_RING` lowers it (28 costs ~0.2 ms per step).
-- Max context served: 65536 (pool clamp of the plugin: max_num_blocks_per_req = min(max_model_len/64, num_blocks)).
+- Max context served: 262144, the model's (since 6990f49266a); at most ~2 requests at that length fit the pool at once.
 
 ## Not done yet (estimates, agent-hours)
 - Prefill fusion / speed (TTFT tier, FPU 0.20): 6-10 h. Decode: fused attention (KV update + SDPA + concat) ~3-4 h,
