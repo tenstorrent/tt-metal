@@ -5,6 +5,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 
@@ -290,6 +291,46 @@ ttnn::Tensor concat_native(
     // layout-normalization checks live in `concat_impl` so all callers enforce the same rule.
     if (sub_core_grids.has_value() && !first_tensor.is_sharded() &&
         (mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED)) {
+        // A tiled concat along dim -2 places each input's whole tiles, so tile padding on that dim lands inside the
+        // output. Without sub_core_grids the massaged path strips it; here, strip it on the caller's grid instead.
+        const auto tile_height = first_tensor.tensor_spec().tile().get_height();
+        const bool padded_on_concat_dim =
+            rank >= 2 && dim == rank - 2 &&
+            std::ranges::all_of(input_tensors, [](const Tensor& t) { return t.layout() == Layout::TILE; }) &&
+            std::ranges::any_of(
+                input_tensors, [dim](const Tensor& t) { return t.logical_shape()[dim] != t.padded_shape()[dim]; });
+        if (padded_on_concat_dim) {
+            const auto dtype = first_tensor.dtype();
+            std::vector<ttnn::Tensor> row_major_inputs;
+            row_major_inputs.reserve(input_tensors.size());
+            for (const auto& t : input_tensors) {
+                ttsl::SmallVector<uint32_t> end;
+                for (uint32_t i = 0; i < t.logical_shape().rank(); i++) {
+                    end.push_back(t.logical_shape()[i] - 1);
+                }
+                // Widen while tiled: the row-major typecast cannot run on sub_core_grids.
+                const auto input = dtype == DataType::UINT8
+                                       ? ttnn::typecast(t, DataType::UINT16, std::nullopt, std::nullopt, sub_core_grids)
+                                       : t;
+                row_major_inputs.push_back(
+                    ttnn::untilize_with_unpadding(input, ttnn::Shape(end), mem_config, true, sub_core_grids));
+            }
+            auto row_major_out =
+                ttnn::operations::data_movement::concat_impl(row_major_inputs, dim, groups, mem_config, sub_core_grids);
+            ttsl::SmallVector<uint32_t> padded(logical_output_shape.cbegin(), logical_output_shape.cend());
+            padded[rank - 2] = tt::round_up(padded[rank - 2], tile_height);
+            padded[rank - 1] = tt::round_up(padded[rank - 1], first_tensor.tensor_spec().tile().get_width());
+            auto tiled = ttnn::tilize_with_val_padding(
+                row_major_out,
+                padded,
+                ttnn::PadValue(0.0f),
+                mem_config,
+                dtype == DataType::UINT8 ? DataType::UINT16 : dtype,
+                true,
+                sub_core_grids);
+            return dtype == DataType::UINT8 ? ttnn::typecast(tiled, dtype, mem_config, std::nullopt, sub_core_grids)
+                                            : tiled;
+        }
         return ttnn::operations::data_movement::concat_impl(input_tensors, dim, groups, mem_config, sub_core_grids);
     }
 
