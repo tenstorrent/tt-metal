@@ -8,7 +8,8 @@ slab or a stale page from the previous group gives a WRONG output, not the same 
 layers (role r, helpers), one window layer (role n, helpers)], through the QKS path where it fits, else the two stock programs. The trace
 is replayed FZL_REPS times (non-blocking), every FZL_SYNC replays synchronised and the SDPA outputs of every call of the trace compared
 (torch.equal on byte views, every chip) with the outputs of the same calls run eagerly with both flags OFF before the capture.
-A hang shows as the dispatch timeout (TT_METAL_OPERATION_TIMEOUT_SECONDS).
+(The reference is the second flags-off pass: the first pass starts from the initial pool, every later pass from the state a whole pass
+leaves.) A hang shows as the dispatch timeout (TT_METAL_OPERATION_TIMEOUT_SECONDS).
 
 Env: FZL_OUT (json dir), FZL_T (8), FZL_N (4), FZL_NR (3), FZL_REPS (20000), FZL_SYNC (25), FZL_MESH (8,4), FZL_WL1 (1344544),
 FZL_POS0 (100000), FZL_RATIO (2). Prints FZL lines and FZL_DONE programs=<per chip> mismatches=<n>.
@@ -179,6 +180,12 @@ def test_fzs_kc_loop():
         def bits(t):
             return [ttnn.to_torch(x).contiguous().view(torch.uint8).clone() for x in ttnn.get_device_tensors(t)]
 
+        # the sequence writes ring / latent rows that its later calls overwrite (two position sets on the same rings), so a call sees the
+        # state the whole previous pass left: one warm pass first, the reference is the second (every pass after the first starts from the
+        # same state)
+        for role, ring, ratio, latx, pos, ids in seq:
+            call(role, ring, ratio, latx, pos, ids, False)
+        ttnn.synchronize_device(md)
         ref = []
         for role, ring, ratio, latx, pos, ids in seq:
             ref.append(bits(call(role, ring, ratio, latx, pos, ids, False)))
