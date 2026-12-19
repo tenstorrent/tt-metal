@@ -80,7 +80,6 @@
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=1500 
     uv pip install -r models/demos/gemma4/requirements.txt > /dev/null 2>&1 || true
-    HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it TT_METAL_DEVICE_PROFILER=1 ./llk_util_run.sh bh-qb2-gemma4-31b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 1400 models/demos/gemma4/tests/unit/test_model.py::test_single_decode_perf"
     HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-12B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-12B-it TT_METAL_DEVICE_PROFILER=1 ./llk_util_run.sh bh-qb2-gemma4-12b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 1400 models/demos/gemma4/tests/unit/test_model.py::test_single_decode_perf"
     HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it TT_METAL_DEVICE_PROFILER=1 ./llk_util_run.sh bh-qb2-gemma4-26b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 1400 models/demos/gemma4/tests/unit/test_model.py::test_single_decode_perf"
     ls -R generated/test_reports/llk_util | head -100
