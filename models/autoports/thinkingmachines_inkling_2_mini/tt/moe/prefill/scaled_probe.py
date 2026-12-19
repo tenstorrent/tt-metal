@@ -638,7 +638,7 @@ def main():
     ap.add_argument(
         "--compare-ordered-low",
         action="store_true",
-        help="Compare DIRECT_LOW and SEPARATE_LOW with the ordinary ordered contractions",
+        help="Compare SEPARATE_LOW, DIRECT_LOW and FIRST_LOW with ordinary ordered contractions",
     )
     ap.add_argument("--small-reserve", type=int, choices=(4096, 8192, 24576), default=24576)
     ap.add_argument(
@@ -803,12 +803,15 @@ def main():
             terms = [(False, False), (True, False)]
             if args.first_low:
                 terms.append((False, True))
-        forms = (False, True) if args.compare_ordered_low else (args.direct_low,)
-        for visit, (masked, first), signs, direct in itertools.product(
-            args.visits, terms, (False, True) if args.both_signs else (False,), forms
+        forms = ("separate", "direct", "first") if args.compare_ordered_low else (None,)
+        for form, visit, (masked, first), signs in itertools.product(
+            forms, args.visits, terms, (False, True) if args.both_signs else (False,)
         ):
+            direct = args.direct_low
             if args.compare_ordered_low:
-                print("ordered low", "direct" if direct else "separate", flush=True)
+                direct = form == "direct"
+                first = form == "first"
+                print("ordered low", form, flush=True)
             if args.both_signs:
                 print("TP signs", int(signs), flush=True)
             if args.both_terms:

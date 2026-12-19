@@ -474,6 +474,7 @@ def main():
                         "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD",
                         "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+SEPARATE_LOW",
                         "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+DIRECT_LOW",
+                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+SEPARATE_LOW+FIRST_LOW",
                     ],
                     precise_situ=True,
                     precise_norm=True,

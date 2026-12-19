@@ -157,6 +157,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:53 | W2 lane layout and double capture | 0.07 | 0.054 | 3b11dc806a passed 384 comparisons. Neither W2 option improved overall time. |
 | 03:57 | Defer W2 result reduction by one triple | 0.08 | 0.07 | Host emulation verified 3,919,560 ordered scatters and both ring lifetimes. Baseline machine words unchanged. |
 | 04:02 | Pair consecutive decoder W2 products | 0.07 | 0.06 | Ordered host checks passed for 1,320,547 additions under both schedules. Ordinary narrow and wide instruction streams unchanged. |
+| 04:06 | Add lane-zero control after ordered baselines | 0.03 | 0.02 | All 12 planned prefill cases bound to the expected low modes, plus narrow CLI validity. |
 
 ### Device results on 8f3296e606b
 
@@ -1024,3 +1025,7 @@ The paired-column path carries four pages through both rings, with only two outp
 The FOLD_JOIN diagnostic keeps consecutive W2 outputs in separate FP32 destinations until they can be packed as a pair. The last odd product uses only the first result. The optional FOLD_OVERLAP uses the same alternating ring protocol as prefill. CB53 and CB62 are both two-page FP32 buffers. The W13 restore has consumed the last CB62 tile before the down projection starts. Every wave drains its final W2 result before W13 starts again. All three processors obtain one common row table address at the start of each wave. PACK then reads the corresponding row codes directly during reduction.
 
 With eight live slots the original schedule issues eight captures and the new one issues four. Saving even 250 cycles per eliminated acknowledgement would recover 0.74 µs per wave. Target 1–3 µs with the reduction overlap. The matrix floor remains 72 tile products or 3.41 µs per W2 wave. A CPU emulation executed the actual queue and scatter control flow for every occupied slot count 1–128 across 80 random trials each. The direct and delayed paths matched all 1,320,547 expected additions per mode, including the tail and W2 retention controls. Rechecking the shared prefill queue maintained the same 3,919,560 ordered scatters. Disabling the experiments retained the five compiled instruction streams for both shapes.
+
+### Ordered lane-zero control
+
+The ordered comparison now appends FIRST_LOW to SEPARATE_LOW and DIRECT_LOW. The prefill comparison finishes both independent signs and both visits in each form. FIRST_LOW uses the original dense product for all low lanes and K class zero on the upper faces. The subsequent seven masked products keep their original order. It needs 32 prefill pages and permits the original paired W2 dispatch. This variant has an 8.2 ms prefill matrix floor at 2048, compared with 9.23 ms for nine products. All three variants still have to match the ordered decoder bit for bit.
