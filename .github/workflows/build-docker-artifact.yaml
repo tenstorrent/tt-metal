@@ -170,6 +170,9 @@ jobs:
               "Ubuntu 24.04")
                 VERSION="24.04"
                 ;;
+              "Ubuntu 26.04")
+                VERSION="26.04"
+                ;;
               "Ubuntu 22.04"|"")
                 VERSION="22.04"
                 ;;
