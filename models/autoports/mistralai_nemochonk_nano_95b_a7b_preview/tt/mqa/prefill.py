@@ -133,13 +133,33 @@ def _idx_keys(kI):
     return ttnn.typecast(kI, ttnn.bfloat8_b)
 
 
+def _ki32() -> bool:
+    return os.environ.get("NEMOCHONK_MQA_KI32", "0") != "0"
+
+
+def _ki_normed(w, h, lin=None):
+    """LayerNorm'd indexer keys [1,1,T,128] bf16 (before _idx_keys). Default: bf16 linear (hifi4) -> layer_norm.
+    NEMOCHONK_MQA_KI32=1 (opt-in): the projection stays fp32 into the layer_norm (the reference normalizes the fp32
+    projection, then rounds to bf16 before the fp8 qdq; decode's stage gets it in fp32 too), output typecast to bf16."""
+    if _ki32():
+        kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.float32)
+        kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"],
+                             compute_kernel_config=_hifi("hifi4"))
+        return ttnn.typecast(kI, ttnn.bfloat16)
+    if lin is None:
+        kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
+    else:
+        kI = lin(h, w["i_wk"], _hifi("hifi4"))
+    return ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+
+
 def prefill_index_keys(w: dict, h_rows):
     """Read-only (no cache writes): the indexer-key rows the prefill writes to the cache for these rows, by the same
-    ops as mqa_prefill / _st_keys: bf16 linear (hifi4) -> ttnn.layer_norm (hifi4) -> _idx_keys (C.IDX_FP8: fp8idx
+    ops as mqa_prefill / _st_keys (_ki_normed: bf16 linear (hifi4) -> ttnn.layer_norm (hifi4), or fp32 into the
+    layer_norm with NEMOCHONK_MQA_KI32=1) -> _idx_keys (C.IDX_FP8: fp8idx
     qdq_rows_tt, bf16 holding e4m3 values; else bfp8_b). h_rows: replicated bf16 TILE [1, 1, T, 3072] (T % 32 == 0),
     every row real. Returns TILE [1, 1, T, 128] in C.IDX_DTYPE (for decode-vs-prefill bit-identity tests)."""
-    kI = ttnn.linear(h_rows, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
-    kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    kI = _ki_normed(w, h_rows)
     return _idx_keys(kI)
 
 
@@ -245,8 +265,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
 
     # ---- K, V, indexer keys of every row (all chips); fill the caches with the n_valid real rows
     kv = ttnn.linear(hp, w["wkv"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,Tp,512]
-    kI = ttnn.linear(hp, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
-    kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    kI = _ki_normed(w, hp)
     if a:  # rows < a: the cached K|V and indexer keys of p0..start_pos-1 (where, not arithmetic: the rest of the
         # gathered tile may hold uninitialised memory)
         tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
@@ -502,8 +521,7 @@ def _st_keys(w, h, caches, pt, p0, a, nv, lin=None):
     if lin is None:
         lin = lambda x, wt, cfg: ttnn.linear(x, wt, compute_kernel_config=cfg, dtype=ttnn.bfloat16)  # noqa: E731
     kv = lin(h, w["wkv"], _hifi("hifi4"))
-    kI = lin(h, w["i_wk"], _hifi("hifi4"))
-    kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    kI = _ki_normed(w, h, lin)
     if a:
         B = caches.block_size
         o = p0 % B
