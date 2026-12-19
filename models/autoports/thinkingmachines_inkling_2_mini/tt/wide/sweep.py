@@ -55,6 +55,12 @@ for _base in ("mixed18", "mixed12", "split24"):
     TRANSITIONS[_base + "_ordered"] = (*TRANSITIONS[_base], "INK_ORDERED_EXPERTS_12")
 
 
+# Hold the early ordered visits, signed QKV and page layout constant
+# while changing the precision of the final two banks.
+TRANSITIONS["mixed12_project"] = (*TRANSITIONS["mixed12_ordered"], "INK_POST_CTRL", "INK_POST_WO")
+TRANSITIONS["mixed12_project30"] = (*TRANSITIONS["mixed12_project"], "INK_PLAIN_EXPERTS_30")
+
+
 def check(mesh, args, record=None):
     net = Backbone(
         mesh,
