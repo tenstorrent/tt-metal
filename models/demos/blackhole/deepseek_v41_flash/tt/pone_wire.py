@@ -1285,6 +1285,40 @@ class PoneBackend:
             self.done[u] = self._final(u, r, bool(want_logits))
         return ev
 
+    def epre_first(self, user, tokens, lo, hi, size) -> int:
+        """DSV41_PFINT_EEARLY=1 (pone_driver.PPrefill.run, right after a new request's bind): its first chunk [lo, hi) at ``size`` handed to
+        P's engram prepack now, so the hash / gather / pack run on the engram workers while the host binds, restores and builds the chunk.
+        The tail is the compressed ids of the request's own tokens [lo - 3, lo), what its history holds there once bound; the chunk's
+        fill_tp uses the bytes only for exactly these ids and tail (else recomputes). -> engram layers queued (0: not applicable)
+        """
+        from models.demos.deepseek_v41_flash_d_p.tt.engram import tail_from_history
+        from models.demos.deepseek_v41_flash_d_p.tt.settings import settings as SETTINGS
+        from pf_two_node.ids_from_request import natural_ids
+
+        r = self.req.get(int(user))
+        if r is None or r.chunks or int(lo) != r.pos:
+            return 0
+        pm = self._model_of(int(size))
+        if (
+            SETTINGS.get("ENGRAM_PREPACK") != "on"
+            or getattr(pm, "_engram_pool", None) is None
+            or not getattr(pm, "_host_hide", False)
+            or not getattr(pm, "engram", None)
+        ):
+            return 0
+        ids = self._ids(r, tokens)
+        toks = torch.from_numpy(natural_ids(ids, int(lo), int(hi), int(size)))
+        hist = torch.from_numpy(ids[: int(lo)])
+        epar = pm._epar() if hasattr(pm, "_epar") else {}
+        n = 0
+        for i, rows in pm.engram.items():
+            if i not in pm._engram_full or rows._packed is not None:
+                continue
+            tail = tail_from_history(hist, int(lo), rows.new_tail(), rows.hasher.token_map)
+            rows.prepack_submit(epar.get(int(i), pm._engram_pool), toks, tail, pm._hide_threads)
+            n += 1
+        return n
+
     def _prepack_next(self, r, ids, hi) -> int:
         """DSV41_PONE_ENGRAM_PREPACK=1: the request's next piece as the plugin cuts it (tail's piece_end on P's grid) handed to P's
         engram_prepack in P's host-id form (natural order, pad past its end: ids_from_request.natural_ids). A different next chunk (a

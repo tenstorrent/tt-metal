@@ -55,7 +55,7 @@ PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
 CPROF = os.environ.get("PF_CPROF", "0") == "1"  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
-# PF_AB=<env var> (a live switch the model reads per call): every request runs PF_AB_REPS times with the switch 0 then 1, each with device
+# PF_AB=<env var>[,<env var>...] (live switches the model reads per call, flipped together): every request runs PF_AB_REPS times with the switch 0 then 1, each with device
 # sampling (the served path: timing) and then with host logits (the first token's logits hashed: the exactness check)
 AB = os.environ.get("PF_AB", "")
 AB_REPS = int(os.environ.get("PF_AB_REPS", "2"))
@@ -261,7 +261,7 @@ class Driver:
             drain_ms=round(1e3 * (t2 - t1), 2) if sync else None,
             step=dict(getattr(pp, "last", {}) or {}),
             first=_first_of(first),
-            ab={AB: os.environ.get(AB, ""), "logits": LOGITS[0]} if AB else None,
+            ab={**{x: os.environ.get(x, "") for x in AB.split(",") if x}, "logits": LOGITS[0]} if AB else None,
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
@@ -280,15 +280,16 @@ class Driver:
         if not AB:
             return self._request(name, slot, ids, start, prof, pipe)
         out = None
+        names = [x for x in AB.split(",") if x]  # (several switches flip together)
         for rep in range(AB_REPS):
             for v in ("0", "1"):
-                os.environ[AB] = v
+                for x in names:
+                    os.environ[x] = v
                 for lg in (False, True):
                     LOGITS[0] = lg
-                    out = self._request(
-                        f"{name}[{AB}={v}{',logits' if lg else ''}]#{rep}", slot, ids, start, prof, pipe
-                    )
-        os.environ[AB] = "0"
+                    out = self._request(f"{name}[ab={v}{',logits' if lg else ''}]#{rep}", slot, ids, start, prof, pipe)
+        for x in names:
+            os.environ[x] = "0"
         LOGITS[0] = False
         return out
 

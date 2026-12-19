@@ -708,7 +708,22 @@ class PPrefill:
             if not final:
                 self._check_zone_cut(u, rid, st, e, total)
             busy = False
-            for k_ch, ch in enumerate(plan_chunks(st, e, self._sizes_for(u, rid, st, total, image=img), total=total)):
+            plan = list(plan_chunks(st, e, self._sizes_for(u, rid, st, total, image=img), total=total))
+            if life is None and not img and plan and os.environ.get("DSV41_PFINT_EEARLY", "0") == "1":
+                # (a new request's first chunk: its Engram host bytes start on the engram workers now, behind the bind, under the restore and
+                # the chunk's own host half; the chunk then only uploads them. Same bytes: used only for these exact ids and tail)
+                f = getattr(self.backend, "epre_first", None)
+                try:
+                    n = f(u, it.tokens, plan[0].lo, plan[0].hi, plan[0].size) if f is not None else 0
+                except Exception as e_:  # noqa: BLE001 - a prepack is a hint: the chunk computes its rows itself
+                    n = 0
+                    self.stats["epre_first_failed"] = self.stats.get("epre_first_failed", 0) + 1
+                    if self.stats["epre_first_failed"] == 1:
+                        self.log(
+                            f"pone: DSV41_PFINT_EEARLY prepack failed ({type(e_).__name__}: {e_}); chunks compute their own rows"
+                        )
+                self.stats["epre_first"] = self.stats.get("epre_first", 0) + int(bool(n))
+            for k_ch, ch in enumerate(plan):
                 self._throttle()
                 last = final and ch.hi == e
                 # (text: None; an image request: the chunk's VisChunk)
