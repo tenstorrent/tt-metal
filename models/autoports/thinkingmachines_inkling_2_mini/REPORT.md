@@ -1,4 +1,4 @@
-Current item: run FP32 and cache checks through the deployed adapter | started 2026-12-19 06:24:05 UTC | next: run all 22 HTTP parameter cases, speed sweep, concurrent controls and short evaluations | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: audit FP32 logit margins and disagreement changes as the six adapter fixtures run | started 2026-12-19 06:26:14 UTC | next: run the 22 TTI cases with cold speed, concurrent sessions and short tasks | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -1975,3 +1975,7 @@ The standalone agent diagnostic uses the serving weight loader on default invoca
 Estimate .08 agent h for launch, CPU checks, hooks and audit, ~.29 device h for the six adapter fixtures through 131K including independent cold and resumed controls. Start the 22-case API verifier on this exact commit after the offline controls are ready. The long CPU reference remains independent.
 
 The first in-tree CPU-only preflight caught an import of the hardware sampler package through its shape module. The device guard stopped before importing TTNN. Load just the same standalone geometry module for the unit test so the host check stays independent. The staged test directory lacked the sampler initializer.
+
+**Launch at 3d05333c791.** 116 of 116 guard-protected CPU checks passed, 2.638 s after formatting. The launch and hooks took .024 h. Test whether the first 32K bucket's changes occur at the same FP32 decision boundaries as the previous serving build. Compare the full unchanged masks, exact matched continuation masks and generated SWE populations. Record losses as well as recovered positions by FP32 margin. Estimate .05 h for the audit and comparison. Keep all wide-margin misses and all ties in the primary score.
+
+The [decision comparison](tools/decision_report.py) recomputed identical scores and zero lost or recovered positions in a self-comparison on the initial served build's 553 and 436 rows. Absolute gaps are in FP32 logit units. Tests cover ties, both bin edges, masked errors, changed choice, different vocabulary sizes and nonfinite scores in the final incomplete block. 118 CPU checks passed with device imports forbidden. The tool is offline only. The deployed source remains 3d05333c791.
