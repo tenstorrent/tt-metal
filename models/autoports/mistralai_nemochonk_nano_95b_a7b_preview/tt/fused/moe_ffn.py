@@ -46,42 +46,82 @@ def rect_of(free, n, grid, prefer_w=None):
     return None
 
 
-EXPERTS_PER_BANK = int(os.environ.get("NEMO_MOE_EPB", "2"))
+EXPERTS_PER_BANK = int(os.environ.get("NEMO_MOE_EPB", "2"))  # B <= 8
+# B > 8 (opt-in 4): the B=16 experts phase is paced by the expert TRISC's unpack (3.35 us per (expert, row tile) on
+# 2 workers per bank vs 3.26 us of DRAM per expert); 4 workers per bank halve it (moe_b16tr2, tt/moe/README.md)
+EXPERTS_PER_BANK_B16 = int(os.environ.get("NEMO_MOE_EPB16", "2"))
 
 
-def moe_bank_cores(mesh, per_bank=3, epb=None):
+def epb_for(B):
+    """Expert workers per DRAM bank of a B-row decode layout (NEMO_MOE_EPB for B <= 8, NEMO_MOE_EPB16 above)."""
+    return EXPERTS_PER_BANK if B is None or B <= 8 else EXPERTS_PER_BANK_B16
+
+
+def moe_bank_cores(mesh, per_bank=3, epb=None, avoid=(), B=None):
     """(experts, streamers) of the MoE FFN program, both [(bank, core)], banks interleaved: `epb` expert workers per
     DRAM bank (2 or 4) on the bank's first cores, then `per_bank` streamers per bank on the next cores of its row, or
-    (rows holding two banks) on the free cores nearest the bank's optimal core."""
-    epb = EXPERTS_PER_BANK if epb is None else epb
+    (rows holding two banks, or a row core in `avoid`) on the free cores nearest the bank's optimal core outside
+    `avoid` {(x, y)} (the hub: EPB=4 at B=16 leaves no hub rectangle clear of row-placed streamers). epb None:
+    epb_for(B)."""
+    epb = epb_for(B) if epb is None else epb
     experts = dram_bank_cores(mesh, epb)
+    avoid = set(avoid)
     try:
-        return experts, dram_bank_cores(mesh, per_bank, skip=epb)
+        st = dram_bank_cores(mesh, per_bank, skip=epb)
+        if not any((c.x, c.y) in avoid for _, c in st):
+            return experts, st
     except RuntimeError:
         pass
     grid = mesh.compute_with_storage_grid_size()
     opt = mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
-    taken = {(c.x, c.y) for _, c in experts}
+    taken = {(c.x, c.y) for _, c in experts} | avoid
     per = [[] for _ in opt]
     for i in range(per_bank):  # round-robin over banks so no bank's row is emptied by another bank first
         for b, o in enumerate(opt):
             cand = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
+            if not cand:
+                raise RuntimeError(f"no free core for MoE streamer {i} of bank {b}")
             x, y = min(cand, key=lambda p: (abs(p[1] - o.y) * 2 + abs(p[0] - o.x), p[1], p[0]))
             taken.add((x, y))
             per[b].append(ttnn.CoreCoord(x, y))
     return experts, [(b, per[b][i]) for i in range(per_bank) for b in range(len(opt))]
 
 
+def moe_fixed_cores(mesh, per_bank=3, epb=None, B=None):
+    """{(x, y)} of the MoE FFN program that do not depend on the hub, which every hub rectangle must avoid. B <= 8:
+    every expert and streamer core (moe_bank_cores). B > 8: the expert workers, plus the streamers when they fit on
+    their banks' rows (EPB=2); otherwise (EPB=4) moe_layout places the streamers around the hub and the routers."""
+    epb = epb_for(B) if epb is None else epb
+    if B is None or B <= 8:
+        return {(c.x, c.y) for _, c in sum(moe_bank_cores(mesh, per_bank, epb), [])}
+    fixed = {(c.x, c.y) for _, c in dram_bank_cores(mesh, epb)}
+    try:
+        fixed |= {(c.x, c.y) for _, c in dram_bank_cores(mesh, per_bank, skip=epb)}
+    except RuntimeError:
+        pass
+    return fixed
+
+
 def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24, epb=None):
-    """Cores of the MoE FFN program around fixed hub cores: experts (epb per bank, default NEMO_MOE_EPB = 2, next to
+    """Cores of the MoE FFN program around fixed hub cores: experts (epb per bank, default epb_for(B), next to
     the banks), streamers (per_bank per bank, moe_bank_cores), router rectangle (B cores), red, CCL, relay, combine
     (nc, fewer if the grid is short)."""
     grid = mesh.compute_with_storage_grid_size()
-    experts, streamers = moe_bank_cores(mesh, per_bank, epb)
-    taken = {(c.x, c.y) for _, c in experts + streamers} | {(c.x, c.y) for c in hub_cores}
-    free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
+    hub = {(c.x, c.y) for c in hub_cores}
+    allc = {(x, y) for y in range(grid.y) for x in range(grid.x)}
     nr = B * MR.router_split(B, int(mesh.shape[1]))  # router cores: NSUB sub-routers per token
-    run = rect_of(free, nr, grid)
+    epb = epb_for(B) if epb is None else epb
+    run = None
+    if B > 8 and len(moe_fixed_cores(mesh, per_bank, epb, B)) == len(dram_bank_cores(mesh, epb)):
+        # streamers around the hub (EPB=4 at B=16): the router rectangle first, so J_gate keeps one multicast
+        run = rect_of(allc - moe_fixed_cores(mesh, per_bank, epb, B) - hub, nr, grid)
+        experts, streamers = moe_bank_cores(mesh, per_bank, epb, avoid=hub | set(run or ()))
+    else:
+        experts, streamers = moe_bank_cores(mesh, per_bank, epb)
+    taken = {(c.x, c.y) for _, c in experts + streamers} | hub
+    free = allc - taken
+    if run is None:
+        run = rect_of(free, nr, grid)
     if run is None:  # several rectangles (J_gate multicasts one per rectangle: rect_dests)
         cols = sorted(free, key=lambda p: (p[0], p[1]))
         run = cols[:nr]

@@ -23,7 +23,7 @@ from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.ccl import second_ccl
 from .fused.hub import HubPlan, ResidualState, hub_count, rows_for
 from .fused.lm_head import LMHead
-from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
+from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_fixed_cores, moe_layout
 from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const, mqa_placement
 from .fused.program import FusedProgram
 from .fused.resident import Landings
@@ -60,7 +60,7 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa=Fa
     rows = tuple(_rows or ())
     st_cores = {(c.x, c.y) for _, c in stream}
     st_taken = st_cores | {(x, y) for y in rows for x in range(grid.x)}
-    moe_taken = {(c.x, c.y) for _, c in sum(moe_bank_cores(mesh, moe_per_bank), [])}
+    moe_taken = moe_fixed_cores(mesh, moe_per_bank, B=B)  # B=16 EPB=4: MoE streamers go around the hub
     cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
     for run in _rects(grid, H):
         if any(p in st_taken or p in moe_taken for p in run):

@@ -22,7 +22,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import m
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import gap_report
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import (
     D, NCHIP, HubPlan, ResidualState, from_rtiles, to_rtiles)
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_fixed_cores, moe_layout
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.resident import Landings
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import GAIN_TOL, gain, round_srcb
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_dense_ffn import (
@@ -95,7 +95,7 @@ def main():
         # hub: 3 / 12 cores in the free middle columns
         from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import dram_bank_cores
 
-        taken = {(c.x, c.y) for _, c in sum(moe_bank_cores(mesh, a.per_bank), [])}
+        taken = moe_fixed_cores(mesh, a.per_bank, B=B)  # B=16 EPB=4: the streamers go around the hub
         H = 3 if B <= 8 else 12
         from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import rect_of
 
