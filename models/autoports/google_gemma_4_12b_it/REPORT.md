@@ -12,7 +12,7 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 029b2659655 (columns ba572dbacc8 and older for comparison): P4's weight ring holds 35 blocks, and P1 reads
+Commit 029b2659655 (262144 rows: 6d7c75cce00, P4 ring 32 as served; columns ba572dbacc8 and older for comparison): P4's weight ring holds 35 blocks (32 served, known limits), and P1 reads
 the first 12 blocks of its own layer's P4 weights into it once P1's weights are in (DRAM idles in P1's head-norm /
 rope tail); at B <= 2 P2's 12 blocks follow them, so P4 starts with 24 of its 196 blocks in L1. Programs between P1
 and P4 keep off P4's 24 cores (P2 places its workers and buffers elsewhere; the per-user q/k/v buffers that the
@@ -34,9 +34,9 @@ batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups ho
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 1 | 4096 | 15.75 | 12.61 | 0.801 | 63.5 | 15.95 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
 | 1 | 32768 | 16.30 | 13.10 | 0.804 | 61.3 | 16.47 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | (val21) | 17.00 | | | 20.73 | 22.88 | | | | |
+| 1 | 262144 | 20.72 | 17.00 | 0.820 | 48.3 | 20.73 | 22.88 | | | | |
 | 4 | 32768 | 18.71 | 15.30 | 0.818 | 213.8 | 19.02 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (val21) | 30.89 | | | 35.82 | 37.71 | | | | |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 35.46 | 30.89 | 0.871 | 112.8 | 35.82 | 37.71 | | | | |
 | 16 | 4096 | 20.96 | 16.27 | 0.776 | 763.5 | 21.35 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
 | 16 | 32768 | 29.47 | 24.07 | 0.817 | 543.0 | 29.87 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
 | 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | | |

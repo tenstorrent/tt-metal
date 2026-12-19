@@ -55,6 +55,15 @@ MM1D_L1 = os.environ.get("GEMMA4_PREFILL_MM_L1", "1") == "1"
 # 1D down projection in0 block: 24 is ~0.6 ms faster per 256-row chunk but changes the K accumulation order and
 # measured slightly worse served KL on all four texts (gpqa 0.0175 -> 0.0198 mean); 8 keeps the bf16-exact results
 DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "8"))
+# row-parallel o / down projections of chunks with at least RS_O_MIN / RS_D_MIN rows: fused matmul + reduce-scatter over
+# rows (ttnn.experimental.matmul_reduce_scatter_prefill: the partials meet on the fabric and add in fp32) + all_gather,
+# instead of minimal_matmul + all_reduce. tests/probe_mmrs.py, ms (o M=512/1024/2048/3072/4096): 0.201 -> 0.176,
+# 0.365 -> 0.261, 0.703 -> 0.488, 0.971 -> 0.646, 1.274 -> 0.841; down M=512: 0.363 -> 0.369, 1024: 0.631 -> 0.522,
+# 2048: 1.270 -> 0.853, 3072: 1.687 -> 1.296, 4096: 1.877 -> 1.897 (kept for 4096 too: one summation order for every
+# chunk of 1024+ rows). Off in the batch-invariant mode (a row's result would depend on its chunk's size).
+PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0" if _INV else "1") == "1"
+RS_O_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_O_MIN", "512"))
+RS_D_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_D_MIN", "1024"))
 
 
 def geglu_interleave(wg, wu):
@@ -124,6 +133,9 @@ class PrefillModel:
         self.wdt = weight_dtype
         self.res_dt = ttnn.float32 if residual_fp32 else ttnn.bfloat16
         self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
+        self.rs_ck = ttnn.ComputeConfigDescriptor(
+            math_fidelity=mm_fidelity, fp32_dest_acc_en=True, math_approx_mode=False
+        )
         self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
         # fp32_dest_acc_en=False would select the streaming SDPA kernel (K range narrowed to the window, 4x faster on
         # sliding layers) but it doubled the logits KL vs fp32 on selfref_2000 (doc/PREFILL.md): keep fp32 dest.
@@ -388,6 +400,21 @@ class PrefillModel:
     def _allreduce(self, x):
         return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear)
 
+    def _mm_ar(self, x, w, min_rows):
+        """Row-parallel projection summed over the two chips: fused matmul + reduce-scatter + all_gather for chunks
+        of at least min_rows rows (PREFILL_RS), else matmul + all_reduce."""
+        if PREFILL_RS and x.shape[-2] >= min_rows:
+            r = ttnn.experimental.matmul_reduce_scatter_prefill(
+                x, w, cluster_axis=1, scatter_dim=-2, topology=ttnn.Topology.Linear, compute_kernel_config=self.rs_ck
+            )
+            o = ttnn.all_gather(r, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear)
+            ttnn.deallocate(r)
+            return o
+        y = self._mm(x, w)
+        o = self._allreduce(y)
+        ttnn.deallocate(y)
+        return o
+
     def _rms(self, x, w=None):
         return ttnn.rms_norm(x, epsilon=self.cfg.eps, weight=w, compute_kernel_config=self.norm_ck)
 
@@ -441,11 +468,9 @@ class PrefillModel:
         ttnn.deallocate(q)
         T.mark(f"{kind}.sdpa")
         attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        o = self._mm(attn, w["wo"])
+        o = self._mm_ar(attn, w["wo"], RS_O_MIN)
         ttnn.deallocate(attn)
-        T.mark(f"{kind}.o_mm")
-        o = self._allreduce(o)
-        T.mark(f"{kind}.allreduce")
+        T.mark(f"{kind}.o_mm+allreduce")
         pn = self.pn is not None and x.dtype == ttnn.bfloat16
         if pn:
             x2, h = self.pn("attn", o, x, w["pn_g_pa"], self._act(S), self._act(S))
@@ -479,11 +504,9 @@ class PrefillModel:
             ttnn.deallocate(g)
             ttnn.deallocate(u)
             T.mark("mlp.mul")
-        y = self._mm(m, w["wd"])
+        y = self._mm_ar(m, w["wd"], RS_D_MIN)
         ttnn.deallocate(m)
-        T.mark("mlp.down_mm")
-        y = self._allreduce(y)
-        T.mark("mlp.allreduce")
+        T.mark("mlp.down_mm+allreduce")
         if pn:
             out = self.pn("ff", y, x2, w["pn_g_pf"], self._act(S), scalar=w["layer_scalar"])
             ttnn.deallocate(y)
