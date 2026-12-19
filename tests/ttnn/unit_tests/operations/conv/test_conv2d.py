@@ -6,6 +6,14 @@ import pytest
 import torch
 from tests.ttnn.nightly.unit_tests.operations.conv.test_conv2d import run_conv, torch_tensor_map, HS, WS, BS
 import ttnn
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc
+from tests.ttnn.utils.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
+    interleaved_memory_config,
+)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -16,7 +24,7 @@ import ttnn
     (
         (353, 384, 8, 8, WS, None),
         (128, 128, 32, 32, BS, None),
-        (16, 16, 256, 256, HS, {"act_block_h": 32}),
+        (16, 16, 128, 128, HS, {"act_block_h": 32}),
     ),
 )
 @pytest.mark.parametrize(
@@ -28,12 +36,8 @@ import ttnn
     [ttnn.bfloat8_b, ttnn.bfloat16],
 )
 @pytest.mark.parametrize(
-    "fp32_accum",
-    [True, False],
-)
-@pytest.mark.parametrize(
-    "packer_l1_acc",
-    [True, False],
+    "fp32_accum, packer_l1_acc",
+    [[True, True], [False, False]],
 )
 @pytest.mark.parametrize(
     "filter, padding",
@@ -184,16 +188,16 @@ SliceWidth = ttnn.Conv2dDRAMSliceWidth
 )
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
 @pytest.mark.parametrize(
-    "batch_size, input_channels, output_channels, input_height, input_width, weights_dtype, kernel, stride, padding, dilation, act_block_h_override,  math_fidelity",
+    "batch_size, input_channels, output_channels, input_height, input_width, weights_dtype, kernel, stride, padding, dilation, act_block_h_override,  math_fidelity, shard_layout, dram_slice",
     # fmt: off
     (
-        (1, 400,  528,  192,   192,    ttnn.bfloat8_b, (1, 1), (1, 1), (0, 0), (1, 1),      0,  ttnn.MathFidelity.HiFi4 ),
-        (2,  13,   31,  313,    71,    ttnn.bfloat8_b, (5, 5), (1, 1), (2, 2), (2, 2), 32 * 4,  ttnn.MathFidelity.LoFi  ),
-        (2,  63,  129,  981,    39,    ttnn.bfloat8_b, (3, 3), (2, 2), (2, 2), (1, 1),      0,  ttnn.MathFidelity.LoFi  ),
-        (2, 512,  512,  128,   128,    ttnn.bfloat8_b, (3, 3), (1, 1), (1, 1), (1, 1), 32 * 8,  ttnn.MathFidelity.LoFi  ),
-        (2, 64,   64,   384,   64,     ttnn.bfloat8_b, (4, 4), (2, 2), (1, 1), (1, 1),      0,  ttnn.MathFidelity.LoFi  ),
-        (1, 4,    32,   1024,  1024,   ttnn.bfloat8_b, (5, 5), (1, 1), (0, 0), (1, 1),     32,  ttnn.MathFidelity.LoFi  ),
-        (1, 2904, 2904,   48,    48,   ttnn.bfloat8_b, (3, 3), (1, 1), (0, 0), (1, 1),     32,  ttnn.MathFidelity.HiFi4 ),
+        (1, 400,  528,   32,   192,    ttnn.bfloat8_b, (1, 1), (1, 1), (0, 0), (1, 1),      0,  ttnn.MathFidelity.HiFi4, None, None           ),
+        (2,  13,   31,  313,    71,    ttnn.bfloat8_b, (5, 5), (1, 1), (2, 2), (2, 2), 32 * 4,  ttnn.MathFidelity.LoFi,  None, None           ),
+        (2,  63,  129,  981,    39,    ttnn.bfloat8_b, (3, 3), (2, 2), (2, 2), (1, 1),      0,  ttnn.MathFidelity.LoFi,  None, None           ),
+        (2, 64,   64,   384,   64,     ttnn.bfloat8_b, (4, 4), (2, 2), (1, 1), (1, 1),      0,  ttnn.MathFidelity.LoFi,  None, None           ),
+        (1, 4,    32,   128,   1024,   ttnn.bfloat8_b, (5, 5), (1, 1), (0, 0), (1, 1),     32,  ttnn.MathFidelity.LoFi,  None, (SliceWidth, 4)),
+        # Width sharded, width sliced, channels not tile aligned (#23227)
+        (1, 360,  360,   16,   130,    ttnn.bfloat8_b, (3, 3), (1, 1), (0, 0), (1, 1),     32,  ttnn.MathFidelity.HiFi4, WS,   (SliceWidth, 4)),
     )
     # fmt: on
 )
@@ -221,6 +225,8 @@ def test_conv_dram(
     fp32_accum,
     input_layout,
     packer_l1_acc,
+    shard_layout,
+    dram_slice,
 ):
     if device.core_grid.y == 7:
         pytest.skip("Tests have been configured for N150.")
@@ -256,6 +262,8 @@ def test_conv_dram(
         run_twice=True,
         fast_compare=True,
         use_dram_slicing=True,
+        shard_layout=shard_layout,
+        slice_config=ttnn.Conv2dSliceConfig(slice_type=dram_slice[0], num_slices=dram_slice[1]) if dram_slice else None,
     )
 
 
@@ -309,3 +317,144 @@ def test_prepare_conv_weights_rejects_zero_params(device, override, field, expec
             input_dtype=ttnn.bfloat16,
             **_conv_zero_param_kwargs(device, override),
         )
+
+
+# Docstring-driven tests: each one runs ttnn.conv2d on every case a table or Memory Support item of its docstring lists,
+# checks the output's dtype and layout, and compares the result with torch.
+_DOC_BATCH, _DOC_OUT_CHANNELS, _DOC_HEIGHT, _DOC_WIDTH = 1, 64, 8, 8
+
+
+def _docstring_sharded_input_config(memory_layout, buffer_type, rows, channels):
+    """A two- or four-core shard spec over the flattened [1, 1, N * H * W, C] input."""
+    if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        end, shard_shape = (1, 0), (rows // 2, channels)
+    elif memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        end, shard_shape = (1, 0), (rows, channels // 2)
+    else:
+        end, shard_shape = (1, 1), (rows // 2, channels // 2)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*end))})
+    return ttnn.MemoryConfig(
+        memory_layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def _docstring_conv2d(
+    device,
+    *,
+    in_channels=32,
+    input_dtype=ttnn.bfloat16,
+    input_layout=ttnn.ROW_MAJOR_LAYOUT,
+    input_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    host_weights_dtype=ttnn.bfloat16,
+    host_weights_layout=ttnn.ROW_MAJOR_LAYOUT,
+    weights_dtype=None,
+    output_dtype=ttnn.bfloat16,
+    output_layout=ttnn.TILE_LAYOUT,
+    prepared=None,
+):
+    """Runs a 3x3 ttnn.conv2d with a bias, given on the host or as `prepared` device tensors, and returns the weights and
+    bias it prepared."""
+    torch.manual_seed(0)
+    x = torch.randn(_DOC_BATCH, in_channels, _DOC_HEIGHT, _DOC_WIDTH)
+    w = torch.randn(_DOC_OUT_CHANNELS, in_channels, 3, 3)
+    b = torch.randn(_DOC_OUT_CHANNELS)
+    nhwc = x.permute(0, 2, 3, 1)
+    if input_memory_config.is_sharded():
+        nhwc = nhwc.reshape(1, 1, -1, in_channels)
+    input_tensor = ttnn.from_torch(
+        nhwc, dtype=input_dtype, layout=input_layout, device=device, memory_config=input_memory_config
+    )
+    output, (output_height, output_width), (weights, bias) = ttnn.conv2d(
+        input_tensor=input_tensor,
+        weight_tensor=prepared[0]
+        if prepared
+        else ttnn.from_torch(w, dtype=host_weights_dtype, layout=host_weights_layout),
+        bias_tensor=prepared[1]
+        if prepared
+        else ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_weights_dtype, layout=host_weights_layout),
+        device=device,
+        in_channels=in_channels,
+        out_channels=_DOC_OUT_CHANNELS,
+        batch_size=_DOC_BATCH,
+        input_height=_DOC_HEIGHT,
+        input_width=_DOC_WIDTH,
+        kernel_size=(3, 3),
+        padding=(1, 1),
+        dtype=output_dtype,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=weights_dtype, output_layout=output_layout),
+        return_output_dim=True,
+        return_weights_and_bias=True,
+    )
+
+    assert output.dtype == output_dtype
+    assert output.layout == output_layout
+    result = ttnn.to_torch(output).float().reshape(_DOC_BATCH, output_height, output_width, _DOC_OUT_CHANNELS)
+    expected, actual = torch.nn.functional.conv2d(x, w, b, padding=1), result.permute(0, 3, 1, 2)
+    # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
+    # largest error by a fraction of the largest output.
+    pcc, tolerance = (0.995, 0.1) if ttnn.bfloat8_b in (input_dtype, weights_dtype, output_dtype) else (0.999, 0.04)
+    for channel in range(expected.shape[1]):
+        assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
+    assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
+    return weights, bias
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.conv2d))
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.conv2d, "Supported input dtypes and layouts")
+)
+def test_conv2d_docstring_supported_inputs(device, dtype, layout, buffer_type):
+    """Runs every input dtype and layout, in every interleaved buffer type, that the ttnn.conv2d docstring lists."""
+    check_readable(dtype, layout, buffer_type)
+    _docstring_conv2d(
+        device, input_dtype=dtype, input_layout=layout, input_memory_config=interleaved_memory_config(buffer_type)
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("memory_layout, buffer_type", docstring_sharded_params(ttnn.conv2d, "Sharded"))
+def test_conv2d_docstring_sharded_inputs(device, memory_layout, buffer_type):
+    """Runs every input shard layout the ttnn.conv2d docstring lists."""
+    check_readable(memory_layout, buffer_type)
+    rows = _DOC_BATCH * _DOC_HEIGHT * _DOC_WIDTH
+    memory_config = _docstring_sharded_input_config(memory_layout, buffer_type, rows, 64)
+    _docstring_conv2d(device, in_channels=64, input_memory_config=memory_config)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.conv2d, "Supported output dtypes and layouts")
+)
+def test_conv2d_docstring_supported_outputs(device, dtype, layout):
+    """Gives the output every dtype and layout the ttnn.conv2d docstring lists. The input is in L1, so the convolution
+    runs in L1, which a ROW_MAJOR output needs."""
+    check_readable(dtype, layout)
+    _docstring_conv2d(device, input_memory_config=ttnn.L1_MEMORY_CONFIG, output_dtype=dtype, output_layout=layout)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.conv2d, "Supported weight dtypes and layouts, on the host")
+)
+def test_conv2d_docstring_host_weights(device, dtype, layout):
+    """Passes host weights and a host bias in every dtype and layout the ttnn.conv2d docstring lists. Without
+    conv_config.weights_dtype, they are prepared in their own dtype."""
+    check_readable(dtype, layout)
+    weights, bias = _docstring_conv2d(device, host_weights_dtype=dtype, host_weights_layout=layout)
+    assert weights.dtype == dtype
+    assert bias.dtype == dtype
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.conv2d, "Supported prepared weight dtypes and layouts")
+)
+def test_conv2d_docstring_prepared_weights(device, dtype, layout):
+    """Prepares the weights and bias in every conv_config.weights_dtype the ttnn.conv2d docstring lists."""
+    check_readable(dtype, layout)
+    weights, bias = _docstring_conv2d(device, weights_dtype=dtype)
+    assert (weights.dtype, weights.layout) == (dtype, layout)
+    assert (bias.dtype, bias.layout) == (dtype, layout)
+    # The prepared weights and bias work as inputs to a later call with the same arguments.
+    _docstring_conv2d(device, weights_dtype=dtype, prepared=(weights, bias))

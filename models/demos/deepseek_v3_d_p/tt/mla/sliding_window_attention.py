@@ -12,7 +12,6 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RotaryEmbedding
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtCompressorUtils
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
@@ -132,7 +131,11 @@ class TtSWA(LightweightModule):
             "TtSWA expects a sliding-only reference layer (compressor is None); a layer with a "
             "compressor is HCA or CSA"
         )
-        rotary_emb = getattr(reference, "rotary_emb", None) or DeepseekV4RotaryEmbedding(config)
+        rotary_emb = getattr(reference, "rotary_emb", None)
+        if rotary_emb is None:
+            from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4RotaryEmbedding
+
+            rotary_emb = DeepseekV4RotaryEmbedding(config)
         return cls(
             device,
             q_a_proj_weight=reference.q_a_proj.weight,

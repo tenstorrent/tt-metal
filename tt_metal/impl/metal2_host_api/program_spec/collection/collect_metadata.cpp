@@ -65,6 +65,11 @@ void CollectNameLookups(const ProgramSpec& spec, CollectedSpecData& collected) {
         auto [it, inserted] = collected.prefetcher_pipe_by_name.try_emplace(pipe_parameter.unique_id, &pipe_parameter);
         TT_FATAL(inserted, "Duplicate PrefetcherPipeParameter name '{}'", pipe_parameter.unique_id);
     }
+
+    for (const auto& parameter : spec.advanced_options.mesh_socket_parameters) {
+        auto [it, inserted] = collected.mesh_socket_parameter_by_name.try_emplace(parameter.unique_id, &parameter);
+        TT_FATAL(inserted, "Duplicate MeshSocketParameter name '{}'", parameter.unique_id);
+    }
 }
 
 // Phase 2 -- "Resource -> Users lookups". Needs phase 1 (every reference is resolved against a *_by_name map).
@@ -181,6 +186,17 @@ void CollectResourceUsers(const ProgramSpec& spec, CollectedSpecData& collected)
                 kernel.unique_id,
                 binding.fabric_connections_spec_name);
             collected.fabric_connection_binders[binding.fabric_connections_spec_name].push_back(&kernel);
+        }
+        for (const auto& binding : kernel.advanced_options.mesh_socket_bindings) {
+            TT_FATAL(
+                collected.mesh_socket_parameter_by_name.contains(binding.mesh_socket_parameter_name),
+                "Kernel '{}' references unknown MeshSocketParameter '{}'",
+                kernel.unique_id,
+                binding.mesh_socket_parameter_name);
+            std::vector<const KernelSpec*>& binders = collected.mesh_socket_binders[binding.mesh_socket_parameter_name];
+            if (binders.empty() || binders.back() != &kernel) {
+                binders.push_back(&kernel);
+            }
         }
         for (const auto& binding : kernel.advanced_options.prefetcher_pipe_bindings) {
             for (const auto& pipe_name : binding.pipe_parameter_names) {

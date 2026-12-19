@@ -102,7 +102,7 @@ CASES = [
         "kwargs": {
             "batch_idx_tensor": {
                 "k": "t",
-                "shape": [8],
+                "shape": [1],
                 "dtype": "UINT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
