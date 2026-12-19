@@ -40,8 +40,10 @@
 //     max_d thr_d + PEN_EPS_Q8 (a column outside the candidates, which the merge never saw, may beat it) is written
 //     into the result's word 0 as block[0] | 1 << 31 | r << 20: the host re-runs the step on the penalised lanes.
 //   sampled rows (top_k > 1): the draws (plain, LEV_VERIFY, TREE_VERIFY) use the penalised keys: the penalised
-//     distribution restricted to the candidates (Leviathan's min(1, p / q) is exact for any proposal q). No flag. A
-//     tree block's row 3 (t0 b) counts b alone in-block.
+//     distribution restricted to the candidates (Leviathan's min(1, p / q) is exact for any proposal q). Flagged
+//     (any row, committed or not) when fewer than top_k allowed candidates score above max_d thr_d + PEN_EPS_Q8 (or
+//     at least max_d ub_d): a column outside the candidates may then belong to the row's top-k set. A tree block's
+//     row 3 (t0 b) counts b alone in-block.
 #ifndef SAMPLE
 #error "B1_PEN: the SAMPLE verify merge (the penalty slot is a SAMPLE parameter word)"
 #endif
@@ -58,8 +60,8 @@
 // Step 3 (greedy rows, top_k 1): the first committed row whose winner was lowered (the unmasked best was forbidden or
 // penalised) and lies below max thr + PEN_EPS (an allowed column outside the candidates may beat it), or that has no
 // allowed candidate, is flagged as with B1_PEN (bit 31, row in bits 20 .. 22). Sampled rows draw from the allowed
-// candidates (the masked distribution restricted to them) and are flagged only when a committed row has no allowed
-// candidate.
+// candidates (the masked distribution restricted to them) and are flagged, as with B1_PEN, when a row (any row) has
+// fewer than top_k allowed candidates above the bound of the allowed columns outside them.
 #ifndef B1_PEN
 #error "B1_MASK: with B1_PEN (the RS_SELECT merge's thresholds and the penalty tables' runtime args)"
 #endif
@@ -876,9 +878,10 @@ void kernel_main() {
                 ++k;
             }
             // greedy rows (top_k 1): the first committed row whose winner may not be the penalised argmax over the
-            // whole vocabulary (flag: the host re-runs the step). Sampled rows: no re-run (the draw is from the
-            // penalised distribution over the candidates).
-            const bool pgr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG))[2] == 1;
+            // whole vocabulary (flag: the host re-runs the step on the penalised lanes). Sampled rows: the first row
+            // whose top-k set may miss a column outside the candidates (below).
+            const uint32_t ptk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG))[2];
+            const bool pgr = ptk == 1;
             uint32_t f = rows;
 #ifdef B1_MASK
             for (uint32_t r = 0; r <= k && f == rows && mon; ++r) {
@@ -899,6 +902,28 @@ void kernel_main() {
                     }
                 }
                 if (wk < gub[r] && key_q8(wk) < key_q8(gthr[r]) + PEN_EPS_Q8) {
+                    f = r;
+                }
+            }
+            // sampled rows: a row draws from its top_k (ptk) candidates, which are its top_k over the whole vocabulary
+            // only when at least ptk allowed candidates outrank every column outside the candidates (each of those
+            // scores at most about max_d thr_d, and below max_d ub_d). Every row is checked, not only the committed
+            // ones, so the flag depends on the drafts and the state but not on the draws: re-running a flagged step
+            // on the penalised lanes keeps every committed token an exact draw.
+            for (uint32_t r = 0; r < rows && f == rows && !pgr; ++r) {
+                uint32_t n = 0;
+                for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+                    volatile tt_l1_ptr uint32_t* q =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes) + r * n_lists * 2;
+                    for (uint32_t c = 0; c < n_lists; ++c) {
+                        const int32_t key = static_cast<int32_t>(q[2 * c]);
+                        if (q[2 * c + 1] != 0xFFFFFFFFu &&
+                            (key >= gub[r] || key_q8(key) >= key_q8(gthr[r]) + PEN_EPS_Q8)) {
+                            ++n;
+                        }
+                    }
+                }
+                if (n < ptk) {
                     f = r;
                 }
             }

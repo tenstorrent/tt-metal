@@ -425,18 +425,6 @@ class _StepMixin:
             return False
         return not (self._pen is not None and any(self._pen.active(u) for u in list(rows) + list(ah["rows"] or ())))
 
-    def _m_bootable(self, u, tokens, start_pos, rows, reseed):
-        """(a sampled masked row's first step) row u has no usable proposal (decode_forward's bootstrap case) and
-        nothing else (a pending head, penalties) needs its masked re-run."""
-        p = self._props[u]
-        b = self._row(tokens, rows, u)
-        pos = self._row(start_pos, rows, u)[0]
-        if p is not None and not p.consumed and p.anchor_token == b[0] and p.anchor_position == pos and u not in reseed:
-            return False
-        if getattr(p, "split", None) is not None and not p.consumed:
-            return False
-        return not (self._pen is not None and self._pen.active(u))
-
     def _m_rows(self, live, valid, spec_mode, tokens, start_pos, rows, reseed=(), kwargs=None):
         """Rows a masked tail answers this step: those the step's mask constrains (at a column the row can commit),
         those whose proposal is a head's (split) and, when there are any, every row without a usable proposal (no
@@ -445,13 +433,14 @@ class _StepMixin:
         gm = gm.numpy() if gm is not None else None  # (host checks on a numpy view: no per-element torch indexing)
         out = set()
         self._msub = {}
-        self._mboot = set()
         for u in live:
             n = int(valid[u]) if spec_mode is not None and u < len(valid) else 0
             con = gm is not None and u < gm.shape[0] and bool((gm[u, : n + 1] != -1).any())
-            if con and n == 0 and not self._m_greedy(u) and self._m_bootable(u, tokens, start_pos, rows, reseed):
-                self._mmode[u] = False
-                self._mboot.add(u)  # (the bootstrap round answers; checked after it)
+            if con and not self._m_greedy(u):
+                # (sampled: the mask applies before top-k / top-p, so an unmasked draw the mask allows is not a draw
+                # from the masked distribution; the step's verify runs under the mask, and so do the next rounds)
+                self._mmode[u] = True
+                out.add(u)
                 continue
             p_ = self._props[u]
             if getattr(p_, "pen_flag", None) is not None and not p_.consumed and u not in reseed:
@@ -462,20 +451,12 @@ class _StepMixin:
                     self._mmode[u] = False
                 out.add(u)
                 continue
-            if con:
+            if con:  # (greedy: an unmasked argmax the mask allows is the masked one)
                 self._mmode[u] = False  # (the next rounds unmasked; this one split only when its tokens break the mask)
-                g_ = self._m_greedy(u)
-                r_ = self._m_opt_row(u, gm, n, tokens, start_pos, rows, reseed)
-                if r_ is None:
-                    self._lstat["m_opt" if g_ else "m_opt_s"] = self._lstat.get("m_opt" if g_ else "m_opt_s", 0) + 1
+                if self._m_opt_row(u, gm, n, tokens, start_pos, rows, reseed) is None:
+                    self._lstat["m_opt"] = self._lstat.get("m_opt", 0) + 1
                     continue
-                if g_:
-                    self._lstat["m_opt_miss"] = self._lstat.get("m_opt_miss", 0) + 1
-                else:  # (sampled) rows 0 .. r - 1 kept, row r on re-run (salted); r -1: no usable proposal
-                    h_ = self._lstat.setdefault("m_opt_smiss", [0] * 10)
-                    h_[min(r_ + 1, 9)] += 1
-                    if r_ >= 0:
-                        self._msub[u] = r_
+                self._lstat["m_opt_miss"] = self._lstat.get("m_opt_miss", 0) + 1
                 out.add(u)
                 continue
             self._mmode[u] = con
@@ -484,12 +465,6 @@ class _StepMixin:
         if out:
             for u in live:
                 if u in out:
-                    continue
-                if u in self._mboot:  # (no other round between a head and its tail: re-run masked with the rest)
-                    self._mboot.discard(u)
-                    if not self._m_greedy(u):
-                        self._msub[u] = 0
-                    out.add(u)
                     continue
                 p = self._props[u]
                 b = self._row(tokens, rows, u)
@@ -525,15 +500,23 @@ class _StepMixin:
             self._mstep = None
 
     def _round_reject(self, sampling, row, kwargs):
-        """Why a round cannot answer this row (None: it can): GptOssDFlashForCausalLM._not_greedy; with SAMPLE
-        the rounds draw temperature / top-k / top-p samples, so only a penalty, logprobs, a grammar or a host-sampled
-        step rule the row out."""
+        """Why a round cannot answer this row (None: it can): GptOssDFlashForCausalLM._not_greedy; with DFLASH_SAMPLE
+        the rounds draw temperature / top-k / top-p samples, and with the row's penalty state on device they apply its
+        penalties, so only logprobs, a grammar, a host-sampled step or a penalty without that state rule the row out."""
         why = self._not_greedy(sampling, row, kwargs)
-        if why is None or not (SAMPLE and why.startswith("temperature=")):
-            return why
-        for name, neutral in (("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0)):
+        names = (
+            ("temperature", 0.0),
+            ("presence_penalty", 0.0),
+            ("frequency_penalty", 0.0),
+            ("repetition_penalty", 1.0),
+        )
+        if why is None or why.split("=", 1)[0] not in dict(names):
+            return why  # (a host-sampled step, a grammar or logprobs: _not_greedy checks those first)
+        # (penalties: the rounds apply them once the row's device penalty state is written, _pen_update)
+        pen = self._pen is not None and self._pen.active(row) and bool(self._pen.ready[row])
+        for name, neutral in names:
             v = float(self._value(getattr(sampling, name, None), row, neutral))
-            if v != neutral:
+            if v != neutral and not (SAMPLE if name == "temperature" else pen):
                 return f"{name}={v}"
         return None
 

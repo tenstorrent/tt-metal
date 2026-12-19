@@ -3140,7 +3140,7 @@ class BatchedDFlashRunner:
     def _round_pass(self):
         """A whole round on the device: draft, the devices' argmax combined, the verify block [last token, 7 drafts]
         built from it, verify + context. Returns the draft and verify token ids ([1, 1, rows, 1] FLOAT32)."""
-        if getattr(self.lane, "tail_ok", False):
+        if getattr(self.lane, "tail_ok", False) and not self._pen_pass:  # (the fused tail applies no penalties)
             return self._round_pass_fused()
         self._unpack()
         pen = self.pen if self._pen_pass else None
@@ -3154,8 +3154,8 @@ class BatchedDFlashRunner:
         finally:
             self.draft.pen_args = None
         d_tok, v_tokens = self._draft_tail(d_out)
-        tree = getattr(self, "lane_tree", False)
-        if tree:  # (LANE_TREE: the verify rows at their logical positions, the tree's masks)
+        tree = self._tree_round()
+        if tree:  # (DFLASH_LANE_TREE: the verify rows at their logical positions, the tree's masks)
             for t in rot:
                 t.deallocate(True)
             rot = self.draft.rows_cos_sin(self.vpos_rows)
@@ -3205,6 +3205,11 @@ class BatchedDFlashRunner:
         self._next_inputs(d_tok, v_tok)
         return d_tok, v_tok
 
+    def _tree_round(self):
+        """(DFLASH_LANE_TREE) whether this round builds the draft tree. A penalised round does not: its in-block
+        penalty correction (kernels/pen_fix.cpp) counts each verify row's history as a chain."""
+        return getattr(self, "lane_tree", False) and not self._pen_pass
+
     def _draft_tail(self, d_out, free=True):
         """The drafter's per-device argmax (d_out; freed after the combine with free) -> d_tok [1, 1, rows, 1] FLOAT32
         (the drafts; host lookup drafts where written) and the verify token input [1, rows] UINT32 [last tokens,
@@ -3212,7 +3217,7 @@ class BatchedDFlashRunner:
         if self.draft.sampler is not None:  # (SAMPLE_LEV) the drafts drawn from the drafter's top-32
             dg = self.draft.sampler.gather(d_out)
             row0 = (self.users // TILE) * TILE  # (the drafter's LM head skips the first row tile)
-            tree = getattr(self, "lane_tree", False)
+            tree = self._tree_round()
             d_dr = self.draft.sampler.sample(dg, self.mesh, self.pos_rows, self.samp, self.users, rows=self.rows,
                                              row0=row0, salt=_LaneSample.DRAFT_SALT,
                                              tree="draft" if tree else None)  # fmt: skip

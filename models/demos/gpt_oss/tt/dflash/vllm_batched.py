@@ -181,7 +181,6 @@ class GptOssBatchedDFlashForCausalLM(
         self._pen = None  # (penalties) dflash.penalty.LanePenalties, attached to the lanes at warmup
         self._mmode = [False] * USERS  # (token masks) slot -> its rounds are split (a mask constrained its last verify)
         self._msub = {}  # (sampled masked rows) row -> the first committed row its step re-runs from (this step)
-        self._mboot = set()  # (sampled masked rows) rows of this step whose bootstrap round the mask checks
         self._mpay = None  # (token masks) the deferred verify not sampled yet
         self._mstep = None  # (token masks) the step being sampled: its token mask
         self._mhead = None  # (token masks) the head queued behind the latest tail (the next drafts)
@@ -639,22 +638,6 @@ class GptOssBatchedDFlashForCausalLM(
             if fl_:  # (B1_PEN: an uncertain penalised round: the lanes answer these rows)
                 self._lstat["pb1_miss"] = self._lstat.get("pb1_miss", 0) + len(fl_)
                 answers.update(self._m_verify(fl_, tokens, start_pos, rows, valid, spec_mode))
-            mb_ = [u for u in need if u in self._mboot] if CTL else []
-            if mb_:  # (sampled rows: the bootstrap token under the step's mask; a forbidden one re-runs masked)
-                gmb_ = self._mstep["mask"].numpy()
-                bad_ = set()
-                for u in mb_:
-                    t_ = int(answers[u].posterior[0])
-                    if not (int(gmb_[u, 0, t_ // 32]) >> (t_ % 32)) & 1:
-                        bad_.add(u)
-                        if not self._m_greedy(u):
-                            self._msub[u] = 0  # (an independent draw at the rejected position: salted)
-                        self._props[u] = None
-                self._lstat["m_boot"] = self._lstat.get("m_boot", 0) + len(mb_)
-                if bad_:
-                    self._lstat["m_boot_miss"] = self._lstat.get("m_boot_miss", 0) + len(bad_)
-                    answers.update(self._m_verify(bad_, tokens, start_pos, rows, valid, spec_mode))
-                    need = {u: rp for u, rp in need.items() if u not in bad_}
             if BOOT_AHEAD and self._ahead is None and len(need) == 1 and len(live) == 1:
                 (u_,) = need
                 wh_ = self._withheld[u_]
