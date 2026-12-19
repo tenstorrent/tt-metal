@@ -1,4 +1,4 @@
-Current item: Reduce duplicated work in the long attention pilot | Started 2026-12-19T13:46:31Z | Next: Test NoC paths for prompt experts | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
+Current item: Compare tagged NoC paths for prompt expert weights | Started 2026-12-19T13:50:46Z | Next: Test native RNE history and examine rank handoff timing | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2422,3 +2422,16 @@ Top predictions agree on all eight. reference.ingress_report reproduces every ex
 ### Convert the common pilot stripes once per shard
 
 Estimate .45–.80 agent h, .185 h CPU implementation plus .05–.10 h integration, .07 h per device leg. Sharing BF16 pages still converts them once per query. Let each reader fetch and convert fifteen pages to tiled layout into its existing table, then issue eight at once to consumers. Reuse the old pilot FIFO, preserve out-of-interval reads and pair boundaries. Avoiding the duplicate conversions could save a further .95–1.63 s per 1M, possible regression .84 s for congestion. Compared 2.53M shared pages and 481M histogram, mask and carry words in 150 simulations with 288 actors. All exact, 56 BH object checks including seven unchanged disabled cases. Verify the real cache and the combined rolling path on hardware.
+
+bdeb56ce097, 437+8 host tests. Integration through commit .068 h.
+
+- 1797688057 (.0092 h) B1 sorted IDs and cache verified on all 80 layer checks. With projection VC 11, W2 lead of 32 tiles and later 4096-byte packets gives 92.735→93.290 µs at 127, 97.738→95.310 at 4096, 122.340→114.174 at 32768 and 157.116→144.337 at 65536. Forecast .0653 ms saved across eight layers at 32K relative to VC11. Verify in the sampled trace.
+- 1797688090 (.0350 h), 245760 context and 983040 KV with extended-route both14. Prefix reuse matched fresh prefill bitwise on all 384/512/512 rows. Short KL .001265/.003938 at 98.87%, 32768 .002027/.004116 at 98.13%, agent .002291/.008177 at 99.02%. Passed the explicit reference comparison to 1797653163.
+- 1797688217 (.0070 h), B16 two-mover rank. 28 checks at 16/16 matching sets. Deep L5 mean of controls 525.713 µs, split 522.686, rank 9 and split 523.878. L66 416.620/415.712/415.537. Up to .055 ms on 28 layers. 1797688242 (.0062 h) T128 exact all 24 snapshots. Early issue L5/27 1477.34/860.14 vs 1544.02/928.48 µs dot-five-all. Additional flow-8 1459.38/866.80, flow-16 1456.18/879.39, mixed 1486.90/864.78. Check across layers before adoption.
+- Region 128 sampler repeats 1797688265/1797688300 (.0047 h combined). Four policies passed for each of B1/2/3/4/8/16. Card policy B1 17.342/17.454 µs vs .512 floor, B16 76.946/76.962 vs 8.192. 1797688274/1797688288 (.007 h combined) dense wide only / TP only, four layers, maximum relative output errors .002495/.002435. Mean B2/4/8/16 93.630/95.663/100.977/132.435 µs vs 98.852/101.103/106.407/130.142. Carry both to the six teachers.
+
+### Spread T4096 expert traffic across virtual channels and reader ports
+
+Estimate .42 agent h, implementation .19 h plus integration .05 h and .09 h board. Use fixed per-lane reader masks for both projections inside the fused layer. On 329 maps with four routing assumptions, predicted peak 443.4→351.4 KiB and eighth busiest link 359→301.1 KiB for unrestricted port choice. At wire speed 2.18 and 1.37 µs per group. Expect 3–7 ms per 4096-row prompt for 20–40% realization. Other links may get worse. Keep half_both, rank-peer and repeated controls. No change to bytes or arithmetic. 8640 simulated placements against an independent model, 1108 legacy snapshots, 32 identical per-port SFPI controls and eight negative checks. Host suite 438 + 8.
+
+1797688308 (.0494 h) score-first sampler with rotation at B16 32768. Region 128/64 took 20.1910/20.1817 ms vs 20.2245/20.2412, 67.80% best vs 13.6832 ms DRAM. Identical 4194304 logits, 5120 draws and 179200 route IDs. Marginal .0511 ms gain at 64. Include in serving comparison.

@@ -255,6 +255,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import cast_schedules
 
             p.expert_schedules = cast_schedules()
+        elif hidden == "paths":
+            from .read_channels import path_schedules
+
+            p.expert_schedules = path_schedules()
         elif hidden == "ready":
             from .read_channels import ready_schedules
 

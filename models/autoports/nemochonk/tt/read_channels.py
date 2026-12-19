@@ -436,6 +436,21 @@ def half_schedules():
     }
 
 
+def path_schedules():
+    """Balance T4096 weight traffic and activation reads across both dedicated NoCs."""
+    half = half_schedules()["half_both"]
+    rank = rank_schedules()["rank_peer"]
+    names = ("hops", "only", "up", "down", "any", "light", "mixed")
+    return {
+        "half_both": half,
+        **{f"paths_{name}": dict(half, peer_paths=name) for name in names},
+        "rank_peer": rank,
+        "paths_rank_light": dict(rank, peer_paths="light"),
+        "paths_rank_mixed": dict(rank, peer_paths="mixed"),
+        "paths_repeat": half.copy(),
+    }
+
+
 def ready_schedules():
     """Probe skew between the eight activation sources on each T4096 lane."""
     half = half_schedules()["half_both"]
@@ -630,6 +645,7 @@ def available():
         **partial_schedules(),
         **rank_schedules(),
         **ready_schedules(),
+        **path_schedules(),
         **triple_schedules(),
         **split_expansion_schedules(),
     }

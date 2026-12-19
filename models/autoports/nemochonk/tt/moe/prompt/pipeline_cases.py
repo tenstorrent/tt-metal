@@ -64,6 +64,57 @@ def short_schedules():
     }
 
 
+# Each six-bit bank mask moves complete weight readers to NoC1.
+# The low three bits select W1 lanes 0–2 and the high three select
+# W2. A worker's writer uses the opposite port. The other two rows
+# assign the eight source banks to each W1 and W2 reader, indexed by
+# 3 * bank + lane. Empty tuples retain the usual peer placement.
+#
+# Fixed alternatives from a directed traffic model over candidate
+# Blackhole worker maps and both DRAM endpoint families. "hops" keeps
+# the weight readers on NoC0. "only" tests the same port changes as
+# "any" with the normal peer lists. "up" and "down" move readers on
+# one stage. "light" gives the mean load more weight than peak load.
+# "mixed" moves two readers per bank.
+PEER_PATHS = {
+    "hops": (
+        (),
+        (81, 80, 84, 48, 80, 69, 192, 200, 100, 168, 32, 40, 21, 13, 25, 35, 7, 19, 200, 11, 14, 138, 11, 26),
+        (76, 13, 13, 7, 7, 7, 138, 14, 168, 35, 8, 35, 196, 196, 14, 16, 50, 208, 136, 196, 176, 42, 42, 11),
+    ),
+    "only": (
+        (2, 32, 4, 4, 32, 2, 8, 8),
+        (),
+        (),
+    ),
+    "up": (
+        (2, 4, 4, 1, 2, 2, 2, 2),
+        (80, 35, 64, 32, 0, 138, 0, 0, 19, 69, 32, 0, 17, 48, 19, 34, 112, 19, 200, 80, 26, 136, 208, 26),
+        (4, 13, 13, 7, 7, 14, 64, 13, 136, 34, 0, 35, 4, 14, 7, 2, 0, 208, 136, 4, 176, 8, 14, 138),
+    ),
+    "down": (
+        (8, 32, 32, 16, 32, 8, 32, 8),
+        (16, 0, 64, 32, 0, 100, 0, 0, 64, 0, 32, 0, 25, 13, 19, 35, 5, 19, 200, 13, 22, 138, 7, 26),
+        (49, 13, 13, 7, 7, 16, 64, 13, 84, 35, 208, 42, 196, 14, 144, 161, 2, 208, 136, 8, 13, 193, 14, 11),
+    ),
+    "any": (
+        (2, 32, 4, 4, 32, 2, 8, 8),
+        (16, 35, 64, 0, 0, 100, 0, 0, 145, 0, 32, 21, 25, 7, 19, 35, 208, 19, 200, 13, 26, 138, 7, 26),
+        (4, 13, 13, 7, 11, 16, 64, 13, 136, 34, 0, 42, 196, 14, 176, 20, 2, 208, 69, 12, 176, 193, 14, 42),
+    ),
+    "light": (
+        (8, 32, 4, 8, 32, 8, 8, 32),
+        (80, 208, 80, 48, 80, 100, 192, 200, 19, 168, 32, 40, 21, 13, 19, 35, 7, 19, 74, 11, 28, 138, 7, 26),
+        (48, 13, 13, 7, 7, 0, 138, 14, 168, 200, 8, 35, 196, 196, 176, 168, 50, 208, 69, 200, 176, 42, 42, 80),
+    ),
+    "mixed": (
+        (6, 48, 40, 12, 34, 10, 18, 40),
+        (80, 11, 138, 112, 16, 100, 64, 224, 64, 160, 32, 133, 25, 16, 21, 11, 80, 19, 74, 80, 21, 138, 35, 19),
+        (76, 13, 13, 7, 208, 0, 20, 14, 69, 200, 8, 35, 76, 196, 16, 168, 50, 208, 136, 49, 176, 193, 26, 0),
+    ),
+}
+
+
 def schedules():
     both = dict(packed_split=True, tilize_latent=True)
     all_three = dict(both, lane_reuse=96)
@@ -151,6 +202,35 @@ def schedules():
                 128,
             )
             for suffix, shift in (("", 0), ("-mix", 2))
+        },
+        **{
+            f"paths-{name}": (
+                dict(
+                    replica,
+                    early_odd=16,
+                    half_transport=3,
+                    norm_prefix=64,
+                    peer_paths=name if name != "base" else "",
+                ),
+                2,
+                128,
+            )
+            for name in ("base", *PEER_PATHS)
+        },
+        **{
+            f"paths-rank-{name}": (
+                dict(
+                    replica,
+                    early_odd=16,
+                    half_transport=3,
+                    norm_prefix=64,
+                    peer_paths=name,
+                    selector_schedule=(9, 1, 0),
+                ),
+                2,
+                128,
+            )
+            for name in ("light", "mixed")
         },
         "cast-control": (columns, 2, 128),
         **{
@@ -478,8 +558,8 @@ def schedules():
     }
 
 
-def peer_orders(producers, consumers, limit, guard=False):
-    """Divide the eight peer responses between NoC0 and NoC1 on each worker."""
+def peer_orders(producers, consumers, limit, guard=False, masks=()):
+    """Divide the eight peer responses between the reader and writer on each worker."""
     assert len(producers) == len(consumers) == 24 and limit in (2, 3, 4)
     # Logical worker coordinates estimate directed hops on the 17 x 12
     # torus. Harvesting can change the estimate. The packets still use
@@ -507,6 +587,11 @@ def peer_orders(producers, consumers, limit, guard=False):
         if len(offload[i]) < limit and degree[j] < limit + 1:
             offload[i].add(j // 3)
             degree[j] += 1
+
+    if masks:
+        assert not guard and limit == 3 and len(masks) == len(consumers)
+        assert all(0 <= mask < 256 and mask.bit_count() <= limit for mask in masks)
+        offload = [{bank for bank in range(8) if mask & (1 << bank)} for mask in masks]
 
     def encode(order):
         # Bank IDs in low-to-high three-bit fields with a stop bit.

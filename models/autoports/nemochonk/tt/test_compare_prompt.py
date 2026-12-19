@@ -279,6 +279,18 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(lane_order(experts, 96, slots=3), (list(range(6)), 3))
         self.assertEqual(lane_order(experts, 96, slots=2), (list(range(6)), 0))
 
+    def test_path_schedules(self):
+        from .read_channels import available, path_schedules
+
+        cases = path_schedules()
+        self.assertEqual(cases["half_both"], cases["paths_repeat"])
+        self.assertEqual(cases["paths_rank_light"], dict(cases["rank_peer"], peer_paths="light"))
+        self.assertEqual(cases["paths_rank_mixed"], dict(cases["rank_peer"], peer_paths="mixed"))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            self.assertEqual(value["peer_reads"], (3, 3, 2))
+            self.assertEqual(value["half_transport"], 3)
+
     def test_ready_schedules(self):
         from .read_channels import available, ready_schedules
 

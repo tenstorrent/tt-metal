@@ -13,6 +13,7 @@ from ...gdp.connection import Port
 from ...gdp.prefill_op import cb, compute_config
 from ...terminal.head import compute
 from .. import ranges
+from . import pipeline_cases
 from .grouped import Pipeline, expert_parts, group_placement, kernel, placement, raw
 
 
@@ -99,6 +100,7 @@ class Prompt:
     lane_drain = 0
     partial_rows = 0
     peer_reads = ()
+    peer_paths = ""
     peer_schedule = ()  # Ready-first stages and tagged read VC shift.
     stream_groups = ()
     triple_queue = 0
@@ -227,6 +229,7 @@ class Prompt:
             "partial_rows",
             "selector_schedule",
             "peer_reads",
+            "peer_paths",
             "peer_schedule",
             "stream_groups",
             "triple_queue",
@@ -339,6 +342,7 @@ class Prompt:
         self.short_eight = False
         self.short_planes = ()
         self.weight_noc1 = ()
+        self.peer_masks = ((), ())
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
@@ -659,6 +663,20 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.peer_paths:
+            assert self.peer_paths in pipeline_cases.PEER_PATHS
+            assert rows == 4096 and self.peer_reads == (3, 3, 2) and self.expert_channel == "late2"
+            assert self.lane_reuse == 96 and self.prefer_lane == 4 and self.half_transport == 3
+            assert self.front_replica == 1 and self.front_gate and not self.pair_columns
+            assert not (self.partial_rows or self.lane_tilers or self.cast_layout)
+            assert not (self.peer_guard or self.peer_schedule)
+            assert not (self.stream_groups or self.group_batch or self.triple_queue or self.push_w1 or self.short_reads)
+            assert not (self.reader_store or self.overlap_scatter or self.assist_input or self.projection_overlap)
+            ports, up_masks, down_masks = pipeline_cases.PEER_PATHS[self.peer_paths]
+            if ports:
+                assert len(ports) == 8 and all(0 <= mask < 64 for mask in ports)
+            self.weight_noc1 = ports
+            self.peer_masks = up_masks, down_masks
         if self.peer_schedule:
             assert len(self.peer_schedule) == 2
             assert rows == 4096 and self.lane_reuse == 96 and self.peer_reads == (3, 3, 2)

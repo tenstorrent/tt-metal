@@ -425,6 +425,7 @@ def main():
             "partial",
             "rank",
             "ready",
+            "paths",
             "columns",
             "cast",
         ),

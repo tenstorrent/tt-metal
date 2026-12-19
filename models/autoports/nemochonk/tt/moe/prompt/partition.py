@@ -426,7 +426,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if limit:
                 routed = [c for i, c in enumerate(up) if i % 4 < 3]
                 src, dst = (down, routed) if k == 24 else (routed, down)
-                split = peer_orders(src, dst, limit, full.peer_guard)
+                split = peer_orders(src, dst, limit, full.peer_guard, full.peer_masks[int(k == 32)])
         assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
         sources = coords(mesh, assembly)
         cm = ttnn.RuntimeArgs()

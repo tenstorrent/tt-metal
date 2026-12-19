@@ -319,7 +319,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                                 routed = [c for j, c in enumerate(up) if j % 4 < 3]
                                 src, dst = (down, routed) if label == "W1" else (routed, down)
                                 limit = prompt.peer_reads[int(label == "W2")]
-                                orders = pipeline_cases.peer_orders(src, dst, limit, prompt.peer_guard)
+                                masks = prompt.peer_masks[int(label == "W2")]
+                                orders = pipeline_cases.peer_orders(src, dst, limit, prompt.peer_guard, masks)
                                 active = torch.tensor([v[0] > 1 for v in orders[lane::3]])
                                 peer = w[:, :, 3:6] / w[:, :, 6:] / 1350
                                 assert ((peer[:, :, 1] > 0) == active).all()
