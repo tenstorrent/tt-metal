@@ -33,6 +33,10 @@ MESH = tuple(int(v) for v in os.environ.get("FZL_MESH", "8,4").split(","))
 WL1 = int(os.environ.get("FZL_WL1", "1344544"))
 POS0 = int(os.environ.get("FZL_POS0", "100000"))
 RATIO = int(os.environ.get("FZL_RATIO", "2"))
+USE_KC = (
+    os.environ.get("FZL_KC", "1") == "1"
+)  # (debug arms: the cache, the helpers, or neither = a flags-off determinism check)
+USE_KCH = os.environ.get("FZL_KCH", "1") == "1"
 NQ = {4: 4, 6: 6, 8: 4, 12: 6, 16: 4, 24: 6}
 SRC = {0: 0, 2: 128, 1: 192}
 NPAGES, RING = 64, 160
@@ -131,9 +135,9 @@ def test_fzs_kc_loop():
         def call(role, ring, ratio, latx, pos, ids, on):
             topk = P.WINDOW + (512 if ratio else 0)
             kc = None
-            if on and role in ("w", "r"):
-                kc = dict(role=role, buf=buf, helpers=role == "r")
-            elif on and role == "n":
+            if on and USE_KC and role in ("w", "r"):
+                kc = dict(role=role, buf=buf, helpers=USE_KCH and role == "r")
+            elif on and USE_KCH and role in ("r", "n"):
                 kc = dict(role="n", buf=None, helpers=True)
             d = QKF.Deferred(kvn, q, ch, sh, T)
             if (
