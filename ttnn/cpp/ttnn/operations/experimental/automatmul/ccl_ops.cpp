@@ -1096,8 +1096,9 @@ Tensor all_gather_matmul(
                                     std::to_string(prim::kMaxOutChunks) + ", no persistent output)");
     }
     // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
-    // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
-    // (debug hook SWIGLU_BIAS=0: refused, A / B)
+    // the gate / up fold): the 2D program fuses the bias before the fold, on the split path (matmul_io) and (F22b) in
+    // the fused AG's 2D program, the path priced as any other (the split path alone was 0.99-1.04 x tt at S 2048 on the
+    // Galaxy, 295601: its gather is not overlapped). Debug hook SWIGLU_BIAS=0: refused (A / B)
     const bool pair_bias = pair && o.bias.has_value() && prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (o.bias) {
         if (pair && !pair_bias) {
@@ -1132,9 +1133,6 @@ Tensor all_gather_matmul(
                                     (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x under CCL_MC") +
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
-    }
-    if (pair_bias && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: a bias with SwiGLU runs the split path only");
     }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
@@ -1198,7 +1196,7 @@ Tensor all_gather_matmul(
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
-        if (x32 || pair_bias) {  // (GCL4: an L1 weight is priced as any other: the fused AG reads it in place)
+        if (x32) {  // (GCL4: an L1 weight and F22b's SwiGLU bias are priced as any other call)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);

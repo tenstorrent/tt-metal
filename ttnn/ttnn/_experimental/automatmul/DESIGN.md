@@ -13952,7 +13952,14 @@ b + 8 j, the output permuted back), so the pair fold took two gates or two ups, 
 N' 2176 only, Nt % 8 != 0, read tile by tile). Fix (e1510366536): wrap_weight(natural=true) reads a SwiGLU weight in
 place tile by tile in natural column order; matmul() refuses a SwiGLU on permuted columns (TT_FATAL). F22 then serves
 the bias on that weight (a prepared paired weight keeps refusing a bias: its strip order gives the bias no visible
-pair order). Debug hook SWIGLU_BIAS=0: refused (A / B).
+pair order). Debug hook SWIGLU_BIAS=0: refused (A / B). F22b: on the split path alone the Galaxy's S 2048 call was
+0.99-1.04 x tt (295601: the gather is not overlapped), so the fused AG's 2D program serves it too (the same compute
+bias pass and epi_pack<2>; ccl plan_2d kw.bias with the pair) and the path is priced as any call.
+
+**AG fused_activation (GCL4, on NAT17's P2, DESIGN 2.81).** all_gather_matmul / tt-metal's AG signatures take any
+ttnn UnaryOpType / UnaryWithParam as the activation (tt-metal's fused_activation): fused into the 2D epilogue after the
+bias (KEY:UNARY) on both paths; LGAMMA runs after the call (one ttnn.unary_chain, as ttnn.linear; not with an
+output_tensor or an addcmul). The RS signatures already took P2 through their matmul (F21).
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS

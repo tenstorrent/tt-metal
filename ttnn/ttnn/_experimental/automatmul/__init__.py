@@ -1584,21 +1584,45 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     io)."""
     if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
         raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
+    act, after = _ccl_act(activation)
+    if after is not None and (output_tensor is not None or addcmul_input_tensor1 is not None):
+        raise ValueError(f"automatmul: activation {after} runs after the call (ttnn.unary_chain): no output_tensor or "
+                         "addcmul with it")
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
     if int(chunks or 1) > 1:
         if output_tensor is not None:
             raise ValueError("automatmul: chunks > 1 takes no output_tensor (the chunks are the outputs)")
-        return list(_op().automatmul_all_gather_matmul_chunks(
-            x, cw, int(chunks), activation=_act_arg(activation),
+        ys = list(_op().automatmul_all_gather_matmul_chunks(
+            x, cw, int(chunks), activation=act,
             path=path if path is not None else _debug.get("AG_PATH"), kernel_dir=KDIR, dtype=dtype,
             memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt,
             addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
             scalar=None if scalar is None else float(scalar)))
-    return _op().automatmul_all_gather_matmul(
-        x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
+        return [_ccl_after(t, after) for t in ys] if after is not None else ys
+    y = _op().automatmul_all_gather_matmul(
+        x, cw, activation=act, path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
         gather_buffer=gather_buffer, w_tensor=wt, addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
         scalar=None if scalar is None else float(scalar))
+    return _ccl_after(y, after) if after is not None else y
+
+
+def _ccl_act(activation):
+    """GCL4 (NAT17's P2, DESIGN 2.81): a collective's activation -> (the C++ op's argument, an op run after the call or
+    None). Every ttnn UnaryOpType / UnaryWithParam is fused into the 2D epilogue (KEY:UNARY, tt-metal's SFPU op on the
+    final Dst tiles, after the bias), as amm.matmul; LGAMMA runs after the call by one ttnn.unary_chain (as ttnn.linear)."""
+    act, trail = _split_act(activation)
+    if trail is None:
+        return _act_arg(act), None
+    if _unary_after(trail):
+        return None, trail
+    return _unary_key(trail), None
+
+
+def _ccl_after(y, after):
+    z = ttnn.unary_chain(y, [after])
+    ttnn.deallocate(y)
+    return z
 
 
 def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bias=None, output_tensor=None,

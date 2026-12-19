@@ -361,7 +361,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
-    kw.bias = epi.bias && !hw::is_pair(epi.act);
+    kw.bias = epi.bias && (!hw::is_pair(epi.act) || debug::get_or("SWIGLU_BIAS", "") != "0");  // GCL4 F22b
     kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
     if (epi.tern) {  // GCL5 (C9): the fused addcmul in the 2D program (FusedAG)
         kw.tern = epi.tern;
