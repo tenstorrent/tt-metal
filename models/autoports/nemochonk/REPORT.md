@@ -1,4 +1,4 @@
-Current item: Recover chronological order of sparse attention winners without a full sort | Started 2026-12-19T05:45:33Z | Next: Compare exact pilot exposure across eight captured layers and review SWE100 checks | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Prepare complete, per-task SWE fetch audit and verification | Started 2026-12-19T05:46:00Z | Next: Compare secondary pilot origins then measure near-window release headroom | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1562,3 +1562,5 @@ CPU proxy, .035 h vs .05 budgeted. Masked the BF16 significands using the non-Qu
 #### 05:45 UTC • Chronological winner order
 
 Before local trimming the score sources are already chronological. Detect repeated ranks and inversions and use the original sort if needed. Otherwise mark the winners in the dead score buffer and read back in sequence. Projected saving 59031 instructions per 3001-item list at cost of an 8 KiB copy, ~.5–1.1 s at 1M. Agent .17 h vs .12–.25 forecast, .82 h total for this sweep, .01 integration, .05 h board forecast. 10000 complete simulated merges and 3600 Blackhole interpreter cases, 1152 rank descriptors and eight synthetic builds. Require exact replay and paired-order windows.
+
+05:47 UTC. 321 + 7 tests after source-order. SWE100 77 Submitted, 2 context failures, 1750 captured replies as of 05:47. Verification pending, budget .3–.6 h depending on timeouts. Audit indexing .025 h vs .06 planned. Run serving.review JOB --details --chars 0 then serving.fetch_index DETAILS SUMMARY. This cross-checks all trajectory response IDs and all harness retrieval candidates, retains every tool command including extra HTTP turns, records result codes and indexes lines mentioning transfers. It never assigns verdicts. SWE-short 1797644933 verified 44 turns, 100 commands, no missing response IDs or candidates. Each terminal submission has no subsequent tool reply. The one output transfer flag was a requests docstring about downloading the response body, consistent with the prior audit.
