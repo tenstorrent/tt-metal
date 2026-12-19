@@ -1,4 +1,4 @@
-Current item: Account for replicated GDP columns and stage them in serving | Started 2026-12-19T07:53:39Z | Next: Check ordered scan and T4096 push trials | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest marked B1 sampled 74.699% at 6.2520 ms (1797666547)
+Current item: Share the long-prompt index pilot across sixteen scan readers | Started 2026-12-19T07:56:33Z | Next: Probe GDP sender synchronization and reuse headers | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest marked B1 sampled 74.699% at 6.2520 ms (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1951,3 +1951,9 @@ Short expert probes 1797666468/1797666521 at T128 (.009/.007 h). 20/22 matching 
 352 + 8 host checks f7939319c88. CPU diagnostic tool-control without residual rounding but with operand and activation casts plus head compression did worse with GDP compression (.004041/.021655 126/128) than without (.002506/.010883 125/128). .018/.020 h approximately. Testing these perturbations on all 720 normal-stop reply tokens as well, estimate .2 h. Actual FP32 prompt-state job pending.
 
 First host sweep rejected --no-stagger-input, propagating 100 failures. Corrected the flag to use the same BooleanOptionalAction as its peers. No accelerator job used that revision. 1797666717 over P811008, .040 h. All eight layers match full selection and direct outputs. Ordered winners cut .114 µs/query from scan and .331 from post-scan. Index, attention and return together saved .440. Readback-included wall grew 1.701 (σ 2.485), so check integrated windows.
+
+#### 07:56 UTC • Share long-prompt pilot reads
+
+e109e061528. Staggered B1 integration .043 h, 353 + 8 host checks passed. 1797666861 (.0314 h) all 14 pipeline snapshots and both dual controls exact. T4096 L5/L27 µs, prefix32 7788.605/7590.294, lag2 7783.510/7539.019, push7 8033.279/7867.146, push6 8033.910/7851.557, overlap 8052.278/7929.372, lag2 overlap 8092.161/7937.006. Drop all push modes.
+
+Pilot design .28 agent h vs 1.5–2.5 estimate. 1797652907 direct span 1.447 µs/query, pilot DRAM lower bound .768 at 8192 rows × 96 readers and 512 queries. For full windows from 262144 onward stage 240 of the 256 pages across the sixteen readers of each shard. Keep all original histogram contributions. Use storage at byte offset 131072 of CUTOFF until reduction completes, semaphores 8/9 separate loading and last use of these slots. Reader and multicast loader cores are disjoint. One-shot synchronization and no added L1. Interleave eight lane increments. Optional narrower exact cutoff histogram. Estimate .32–.56 µs/query for pilot, .4–.7 combined with band, .10 device h trial set. CPU 302186880 plans, 1080 reader simulations, 765001728 increments, 2160 half-reductions, 26 Blackhole builds. Retaining half the samples cost an estimated extra 1.67 µs/query in the stream, reject. Require eight real layers and seven paired windows before considering production.

@@ -142,6 +142,9 @@ def check(mesh, ckpt, args):
             pair.stage.mask_pairs = False
             pair.stage.hit_path = False
             pair.stage.idle_bins = False
+            pair.stage.pilot_pool = False
+            pair.stage.pilot_lanes = False
+            pair.stage.band_cutoff = False
             pair.stage.sparse_table = False
             pair.stage.team_refine = False
             pair.stage.rank_window = False
@@ -267,6 +270,9 @@ def check(mesh, ckpt, args):
     if args.paired_ahead:
         with patch.object(DSA, "score_ahead", 0):
             sibling.append(setup(rows, False))
+    if args.paired_pilot:
+        with patch.multiple(DSA, pilot_lanes=False, pilot_pool=False, band_cutoff=False):
+            sibling.append(setup(rows, False))
     if args.paired_bins:
         with patch.object(DSA, "idle_bins", False):
             sibling.append(setup(rows, False))
@@ -344,6 +350,7 @@ def check(mesh, ckpt, args):
                 or args.paired_digits
                 or args.paired_ahead
                 or args.paired_bins
+                or args.paired_pilot
                 or args.paired_kv_phase
                 or args.paired_depth
                 or args.paired_fold
@@ -400,6 +407,7 @@ def check(mesh, ckpt, args):
                             or args.paired_digits
                             or args.paired_ahead
                             or args.paired_bins
+                            or args.paired_pilot
                             or args.paired_kv_phase
                             or args.paired_depth
                             or args.paired_fold
@@ -465,6 +473,8 @@ def check(mesh, ckpt, args):
                 tests.append(("KV phase", rows))
             elif args.paired_ahead:
                 tests.append(("two-page lookahead", rows))
+            elif args.paired_pilot:
+                tests.append(("original pilot", rows))
             elif args.paired_bins:
                 tests.append(("checkpoint histograms", rows))
             elif args.paired_digits:
@@ -574,7 +584,22 @@ def main():
     p.add_argument(
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
     )
+    p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
     args = p.parse_args()
+    if args.paired_pilot and (
+        any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_pilot")
+        or args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not (DSA.pilot_lanes or DSA.pilot_pool or DSA.band_cutoff)
+        or not DSA.mask_pairs
+        or DSA.long_shards != 6
+    ):
+        p.error("--paired-pilot needs a pilot or cutoff change on six-shard BF16 T4096 without other probes")
     if args.paired_first and (
         any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_first")
         or args.time_pair

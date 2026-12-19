@@ -89,8 +89,11 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
 #ifdef NEMO_IDLE_BINS
 #include "idle_bins.hpp"
 #endif
-#ifdef LANE_CUTOFF
+#if defined(LANE_CUTOFF) || defined(NEMO_BAND_CUTOFF)
 #include "lane_histogram.hpp"
+#endif
+#ifdef NEMO_BAND_CUTOFF
+#include "band_cutoff.hpp"
 #endif
 
 template <uint32_t Half, bool Pilot, typename Peer>
@@ -216,7 +219,7 @@ inline void global_cutoff(
     auto events = words(get_read_ptr(INFO) + SCAN_EVENTS + (2 + Half) * 64);
     const auto start = stamp();
 #endif
-#ifdef LANE_CUTOFF
+#if defined(LANE_CUTOFF) || defined(NEMO_BAND_CUTOFF)
     if constexpr (!Pilot) {
         clear_cutoff_rows(hist);
     }
@@ -230,7 +233,9 @@ inline void global_cutoff(
         } else
 #endif
         {
-#ifdef LANE_CUTOFF
+#ifdef NEMO_BAND_CUTOFF
+            band_histogram(row, base + 32768 * r, sizes[r]);
+#elif defined(LANE_CUTOFF)
             lane_histogram(row, base + 32768 * r, sizes[r]);
 #elif defined(NEMO_IDLE_BINS)
             idle_bins::finish(row, base + 32768 * r, sizes[r], r, progress);

@@ -127,6 +127,9 @@ class DSA:
     mask_pairs = False
     hit_path = False
     idle_bins = False
+    pilot_lanes = False
+    pilot_pool = False
+    band_cutoff = False
     sparse_table = False
     team_refine = False
     rank_window = False
@@ -346,6 +349,9 @@ class DSA:
                     mask_pairs=self.mask_pairs,
                     hit_path=self.hit_path,
                     idle_bins=self.idle_bins,
+                    pilot_lanes=self.pilot_lanes,
+                    pilot_pool=self.pilot_pool,
+                    band_cutoff=self.band_cutoff,
                     sparse_table=self.sparse_table,
                     team_refine=self.team_refine,
                     rank_window=self.rank_window,

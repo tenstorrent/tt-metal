@@ -28,6 +28,9 @@
 #include "cutoff.hpp"
 #ifdef SAMPLE_THRESHOLD
 #include "pilot.hpp"
+#ifdef NEMO_PILOT_POOL
+#include "pilot_pool.hpp"
+#endif
 #endif
 #endif
 #endif
@@ -728,6 +731,8 @@ void kernel_main() {
                 }
             };
             pilot_bound<1>(id, end, nr, threshold, fetch_sample);
+#elif defined(NEMO_PILOT_POOL)
+            pilot_pool::run(id, start, live, end, nr, threshold, fetch_page);
 #else
             pilot_bound<1>(id, end, nr, threshold, fetch_page);
 #endif

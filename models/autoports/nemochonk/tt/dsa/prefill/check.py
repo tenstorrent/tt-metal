@@ -227,6 +227,9 @@ def run(
     mask_pairs,
     hit_path,
     idle_bins,
+    pilot_lanes,
+    pilot_pool,
+    band_cutoff,
     sparse_table,
     team_refine,
     rank_window,
@@ -500,6 +503,9 @@ def run(
         mask_pairs=mask_pairs,
         hit_path=hit_path,
         idle_bins=idle_bins,
+        pilot_lanes=pilot_lanes,
+        pilot_pool=pilot_pool,
+        band_cutoff=band_cutoff,
         sparse_table=sparse_table,
         team_refine=team_refine,
         rank_window=rank_window,
@@ -758,6 +764,9 @@ def run(
                     "relay_depth": 1,
                     "hit_path": False,
                     "idle_bins": False,
+                    "pilot_lanes": False,
+                    "pilot_pool": False,
+                    "band_cutoff": False,
                     "score_ahead": 0,
                     "pack_blend": False,
                     "fold_mask": False,
@@ -1082,6 +1091,9 @@ def check_case(mesh, args, ckpt, path):
                 a.mask_pairs,
                 a.hit_path,
                 a.idle_bins,
+                a.pilot_lanes,
+                a.pilot_pool,
+                a.band_cutoff,
                 a.sparse_table,
                 a.team_refine,
                 a.rank_window,
@@ -1218,6 +1230,9 @@ def main():
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
     parser.add_argument("--idle-bins", action="store_true")
+    parser.add_argument("--pilot-lanes", action="store_true")
+    parser.add_argument("--pilot-pool", action="store_true")
+    parser.add_argument("--band-cutoff", action="store_true")
     parser.add_argument("--hit-path", action="store_true")
     parser.add_argument("--sparse-table", action="store_true")
     parser.add_argument("--team-refine", action="store_true")

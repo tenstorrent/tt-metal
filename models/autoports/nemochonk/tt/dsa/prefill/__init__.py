@@ -182,6 +182,9 @@ def bind(
     mask_pairs=False,
     hit_path=False,
     idle_bins=False,
+    pilot_lanes=False,
+    pilot_pool=False,
+    band_cutoff=False,
     sparse_table=False,
     team_refine=False,
     rank_window=False,
@@ -290,6 +293,17 @@ def bind(
         assert relay_ring and window_stream and sample_threshold == 4
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert not (local_index or local_kv or relay_pilot or share_startup)
+    if pilot_pool:
+        assert not (pilot_burst or relay_pilot or share_startup or peer_index or local_index)
+        assert not (local_kv or retained_pairs or paired or cache.TILED_INDEX)
+        assert tokens == 512 and queries == 8 and shards == 6 and n == 96
+    if band_cutoff:
+        assert not idle_bins
+    if pilot_pool or pilot_lanes or band_cutoff:
+        assert mask_pairs and peer_signals and lookahead and prefetch_index
+        assert not (retained_pairs or relay_prefetch)
+        assert fast_cutoff and pilot_bins and sample_threshold == 4 and pilot_tail == 81920
+        assert not (lane_cutoff or fifth_cutoff or spaced_cutoff or pilot_histogram)
     if idle_bins:
         assert fast_cutoff and pilot_bins and sample_threshold == 4 and pilot_tail == 81920
         assert not (lane_cutoff or fifth_cutoff or spaced_cutoff or pilot_histogram)
@@ -1164,6 +1178,12 @@ def bind(
             defines.append(("NEMO_FUSED_WINDOW", "1"))
         if mask_pairs and name in ("read.cpp", "write.cpp"):
             defines.append(("MASK_PAIRS", "1"))
+            if pilot_pool and name == "read.cpp":
+                defines.append(("NEMO_PILOT_POOL", "1"))
+            if pilot_lanes:
+                defines.append(("NEMO_PILOT_LANES", "1"))
+            if band_cutoff:
+                defines.append(("NEMO_BAND_CUTOFF", "1"))
             if idle_bins:
                 defines.append(("NEMO_IDLE_BINS", "1"))
             if hit_path:

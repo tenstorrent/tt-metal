@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "cutoff.hpp"
+#ifdef NEMO_PILOT_LANES
+#include "pilot_lanes.hpp"
+#endif
 
 namespace pf {
 // A temporary recent-key sample establishes the first global cutoff.
@@ -35,7 +38,14 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     };
 #if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
     for (uint32_t r = 0; r < 4; ++r) {
+#ifdef NEMO_PILOT_LANES
+#pragma GCC unroll 16
+        for (uint32_t i = 0; i < 2048; ++i) {
+            words(hist + r * 8192)[i] = 0;
+        }
+#else
         clear(hist + r * 8192);
+#endif
     }
 #endif
     if constexpr (Half) {
@@ -60,6 +70,9 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
 #endif
         invalidate_l1_cache();
         auto scores = words(get_read_ptr(cb));
+#ifdef NEMO_PILOT_LANES
+        pilot_lanes::count<Half>(hist, scores);
+#else
         for (uint32_t r = 0; r < 4; ++r) {
 #if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
             const auto row = hist + r * 8192;
@@ -97,6 +110,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
             }
 #endif
         }
+#endif
         cb_pop_front(cb, 1);
         if constexpr (Half) {
             if (k + 64 < n) {
