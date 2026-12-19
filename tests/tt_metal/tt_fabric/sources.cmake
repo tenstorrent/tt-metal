@@ -68,6 +68,7 @@ set(UNIT_TESTS_FABRIC_SRC
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp
     inter_domain/test_inter_domain.cpp
+    inter_domain/test_inter_domain_cleanup.cpp
 )
 
 # The fabric visualizer's common code's tests: no device and no tt_metal.

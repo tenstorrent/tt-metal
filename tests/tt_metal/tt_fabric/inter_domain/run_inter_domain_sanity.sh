@@ -20,6 +20,10 @@
 #     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
 # PAYLOAD_A, PAYLOAD_B: a domain's packet payload in bytes (the fabric's default otherwise), e.g. PAYLOAD_B=1088 for
 # domain 0's packets split into domain 1's. FUSED=1: each packet's write fused with a semaphore increment.
+# TEST selects a case of InterDomain, or with its suite one of another, e.g. TEST=InterDomainCleanup.WorkerKeepsItsConnection.
+# Cleanup tests require one MPI rank per domain and number the domains 1 (A) and 2 (B).
+# TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
+# A successful run requires both domains to execute at least one test and pass every selected test.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -52,7 +56,11 @@ rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
-filter="InterDomain.$TEST"
+if [[ $TEST == *.* ]]; then
+    filter=$TEST
+else
+    filter="InterDomain.$TEST"
+fi
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"

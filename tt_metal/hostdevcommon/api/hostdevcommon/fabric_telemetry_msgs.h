@@ -126,8 +126,8 @@ struct InterDomainRouterControl {
     uint32_t connect_failures;
     uint32_t drained_packets;
     uint32_t connects;
-    uint32_t padding0;
-    uint32_t command_ack;  // The teardown master owns acknowledgments.
+    uint32_t sender_drained_packets;  // Forwarding- and worker-channel drops in DRAIN.
+    uint32_t command_ack;             // The teardown master owns acknowledgments.
     // The sender queue delivers a full marker line. A disconnect also sets the first word to the connection ID.
     uint32_t peer_marker;
     uint32_t peer_connection_id;

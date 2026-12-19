@@ -37,6 +37,10 @@ public:
     // Issue resume (RUN) command to all routers
     void resume_routers() const;
 
+    // Submission is asynchronous. Use read_router_state to observe the router's current state.
+    void issue_command_to_router(
+        const FabricNodeId& fabric_node_id, chan_id_t channel_id, RouterCommand router_command) const;
+
     // Check if all routers are in specified state
     bool all_routers_in_state(RouterState expected_state) const;
 
