@@ -17,11 +17,6 @@ targets_setup = {
         "hf_id": "stabilityai/stable-diffusion-3.5-large",
         "num_inference_steps": 28,
         "pipeline": StableDiffusion3Pipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 25000000,
-        },
         "accuracy": {
             "5000": {"fid_valid_range": [22.63592, 24.0361780112], "clip_valid_range": [30.38525, 32.264881565]},
             "500": {"fid_valid_range": [79.734, 84.66634524], "clip_valid_range": [30.423468, 32.30546373048]},

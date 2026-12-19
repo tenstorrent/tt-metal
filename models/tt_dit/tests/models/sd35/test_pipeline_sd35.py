@@ -11,13 +11,12 @@ from loguru import logger
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
-from ....parallel.config import DiTParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.stable_diffusion_35_large.pipeline_stable_diffusion_35_large import (
     StableDiffusion3Pipeline,
     StableDiffusion3PipelineConfig,
 )
-from ....utils.test import line_params_req_exact_devices
+from ....utils.test import REQ_EXACT, preset_row
 
 
 @pytest.mark.parametrize(
@@ -31,24 +30,17 @@ from ....utils.test import line_params_req_exact_devices
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, cfg, sp, tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), (2, 1), (2, 0), (2, 1), ttnn.Topology.Linear, 1],
-        [(2, 4), (2, 0), (1, 0), (4, 1), ttnn.Topology.Linear, 1],
-        [(4, 8), (2, 1), (4, 0), (4, 1), ttnn.Topology.Linear, 4],
+        preset_row(StableDiffusion3Pipeline, (2, 4), device=REQ_EXACT),
+        # CFG on mesh axis 0 and tensor parallel over the 4 columns, in place of the preset's split.
+        preset_row(
+            StableDiffusion3Pipeline, (2, 4), device=REQ_EXACT, config={"cfg": (2, 0), "sp": (1, 0), "tp": (4, 1)}
+        ),
+        preset_row(StableDiffusion3Pipeline, (4, 8), device=REQ_EXACT),
     ],
-    ids=[
-        "2x4cfg1sp0tp1",
-        "2x4cfg0sp0tp1",
-        "4x8cfg1sp0tp1",
-    ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
+    ids=["2x4cfg1sp0tp1", "2x4cfg0sp0tp1", "4x8cfg1sp0tp1"],
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("traced", [True, False], ids=["yes_traced", "no_traced"])
 def test_sd35_pipeline(
@@ -59,11 +51,7 @@ def test_sd35_pipeline(
     image_h,
     guidance_scale,
     num_inference_steps,
-    cfg,
-    sp,
-    tp,
-    topology,
-    num_links,
+    pipeline_config,
     no_prompt,
     model_location_generator,
     traced,
@@ -81,9 +69,7 @@ def test_sd35_pipeline(
         device=mesh_device,
         config=StableDiffusion3PipelineConfig.default(
             mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp),
-            topology=topology,
-            num_links=num_links,
+            **pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(model_version, model_subdir="StableDiffusion_35_Large"),

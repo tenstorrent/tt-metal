@@ -11,13 +11,12 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
-from ....parallel.config import DiTParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.stable_diffusion_35_large.pipeline_stable_diffusion_35_large import (
     StableDiffusion3Pipeline,
     StableDiffusion3PipelineConfig,
 )
-from ....utils.test import line_params_req_exact_devices
+from ....utils.test import REQ_EXACT, preset_row
 
 
 def get_expected_metrics(mesh_device):
@@ -50,29 +49,13 @@ def get_expected_metrics(mesh_device):
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, cfg, sp, tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     [
-        pytest.param(
-            (2, 4),
-            (2, 1),
-            (2, 0),
-            (2, 1),
-            ttnn.Topology.Linear,
-            1,
-        ),
-        [(4, 8), (2, 1), (4, 0), (4, 1), ttnn.Topology.Linear, 4],
+        preset_row(StableDiffusion3Pipeline, (2, 4), device=REQ_EXACT),
+        preset_row(StableDiffusion3Pipeline, (4, 8), device=REQ_EXACT),
     ],
-    ids=[
-        "2x4cfg1sp0tp1",
-        "4x8cfg1sp0tp1",
-    ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
+    ids=["2x4cfg1sp0tp1", "4x8cfg1sp0tp1"],
+    indirect=["mesh_device", "device_params"],
 )
 def test_sd35_new_pipeline_performance(
     *,
@@ -82,11 +65,7 @@ def test_sd35_new_pipeline_performance(
     image_h,
     guidance_scale,
     num_inference_steps,
-    cfg,
-    sp,
-    tp,
-    topology,
-    num_links,
+    pipeline_config,
     model_location_generator,
     is_ci_env,
     galaxy_type,
@@ -114,20 +93,16 @@ def test_sd35_new_pipeline_performance(
     logger.info(f"  Guidance scale: {guidance_scale}")
     logger.info(f"  Inference steps: {num_inference_steps}")
 
-    pipeline = StableDiffusion3Pipeline(
-        device=mesh_device,
-        config=StableDiffusion3PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp),
-            topology=topology,
-            num_links=num_links,
-            width=image_w,
-            height=image_h,
-            checkpoint_name=model_location_generator(
-                f"stabilityai/stable-diffusion-3.5-{model_name}", model_subdir="StableDiffusion_35_Large"
-            ),
+    config = StableDiffusion3PipelineConfig.default(
+        mesh_shape=mesh_device.shape,
+        **pipeline_config,
+        width=image_w,
+        height=image_h,
+        checkpoint_name=model_location_generator(
+            f"stabilityai/stable-diffusion-3.5-{model_name}", model_subdir="StableDiffusion_35_Large"
         ),
     )
+    pipeline = StableDiffusion3Pipeline(device=mesh_device, config=config)
 
     # Test prompts - diverse set for comprehensive performance testing
     prompts = [
@@ -224,7 +199,7 @@ def test_sd35_new_pipeline_performance(
     print(f"Configuration: cfg={cfg_factor}, sp={sp_factor}, tp={tp_factor}")
     print(f"T5 Text Encoder: {'Enabled' if enable_t5_text_encoder else 'Disabled'}")
     print(f"Mesh Shape: {mesh_device.shape}")
-    print(f"Topology: {topology}")
+    print(f"Topology: {config.topology}")
     print("-" * 80)
 
     def print_stats(name, times):
@@ -340,8 +315,8 @@ def test_sd35_new_pipeline_performance(
                 "num_steps": num_inference_steps,
                 "sp_factor": sp_factor,
                 "tp_factor": tp_factor,
-                "topology": str(topology),
-                "num_links": num_links,
+                "topology": str(config.topology),
+                "num_links": config.num_links,
                 "fsdp": False,
             },
         )
