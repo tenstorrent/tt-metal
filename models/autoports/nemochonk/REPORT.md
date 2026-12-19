@@ -1,4 +1,4 @@
-Current item: Combine verified prompt and decode changes in both conversation pools | Started 2026-12-19T10:20:15Z | Next: Compare captured attention costs and compact GDP rounding | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Verify sampler rotation across user counts and penalties | Started 2026-12-19T10:25:04Z | Next: Check compiled dense kernels at all five physical batches | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2360,3 +2360,17 @@ A separate trial aims to improve transmitted shared and dense partial sums witho
 1797675328 (.0608 h). PACK blend exact at every partial row count and every cache in the seven-prefix test but slower at all seven points (losses 247/54/279/297/246/1928/2122 µs per layer). Linear interpolation projects a loss of 2.1847 s from 32K to 1M despite gains on resident microbenchmarks. Do not enable this schedule.
 
 Combine dot-five-all, front_peer, retained attention weights, tiled and joined W1, dense pipeline 18, sparse48 + stagger50, tall batch projections, early routing and priming, return 15 and inline snapshots. Based on isolated savings, estimate ~.035 s less per 4K prompt (.021 s MoE, .004 s output, .007 s tiled input and .001–.003 s joined projection and dense). Aim .10 ms and .40 ms off sampled B1/16 steps. Estimates from independent changes can double-count. Verify original three fixed sessions at full lengths through the adapter on both 983040-token profiles before conversation HTTP. Require exact logits vs accepted 1797653163 as well as cold restoration and memory audits. Keep the 240K scan change separate. Estimate .11 h for both jobs, .02 h launcher preparation.
+
+#### 10:22 UTC • PACK on captured queries and dense activation budget
+
+1797675548 (.0383 h) compared with 1797663368. Paired across layers, PACK added .132 ± .059 µs/query to scan, .159 ± .070 µs to scan through output, .866 ± 1.247 µs to host, consistent with synthetic prefixes. Keep off.
+
+1797675208 (.034 h). Retaining the attention output weights gave T128/4096/32768 .050123/.416879/3.646269 s vs .046849/.419607/3.665403. 11 matched tensors vs 1797646190. Output timings 3.24/72.32/890.36 ms vs 3.20/76.19/922.21. Carry to joint serving tests.
+
+Estimate .20 agent h for dense activation plus .06 h hardware. Increase from seven to ten fraction bits in the four dense decode FFNs only, with identical weight traffic. Idealized CPU replay projects residual RMS .137062% → .111256%, or .06456% if also improving TP. A separate 128-byte tile for each row before W2 adds 6144 B per worker per user to the existing all-to-all. Incremental 6144 / 32 / 1350 = .142 µs injection time per worker per site per user at peak, .57/9.10 µs through B1/16 all sites, excluding contention. Expect under .02/.10 ms additional time. Test separately and combined with TP precision.
+
+#### 10:24 UTC • Rolling relay and TP sampler
+
+1797675710 (.0422 h) skew relay, exact at all incoming cache sizes and partial counts. Six rolling waves saved 1595/1040/1326/1629 µs per layer at 32768/262144/811008/1044480 vs non-rolling in this variant. Projection 2.545 s from 32K to 1M. The integrated trial includes skew and comparison with the carried controls.
+
+1797675862 (.0039 h). Eight groups of 16 at each of short, long, agent and tool-reply. Original and repeat 119.75/119.40, 112.86/111.48, 110.81/107.49, 100.62/99.90 µs. Rotating with region 128 took 76.38, 72.48, 71.55, 69.96 µs vs 8.192 µs data floor. Faster than both region 64 and score-first alone on all four. Exact token and position vs CPU on first and last iterations. Expect .03–.04 ms or ~.2% B16 integrated. Estimate .14 h for smaller buckets, penalties and 112 steps checked across schedules.
