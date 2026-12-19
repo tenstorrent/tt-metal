@@ -56,7 +56,7 @@ def main():
         groups = kvc.vllm_layer_groups(cfg)
         nglob = math.ceil(L / 256)
         per_user = 5 * RING + nglob
-        Nb = 1 + 2 * per_user
+        Nb = 1 + 3 * per_user
         specs = []
         for i in range(cfg.n_layers):
             shape = (Nb, 1, 256, 512) if cfg.is_global(i) else (Nb, 4, 64, 256)
@@ -88,11 +88,11 @@ def main():
                 per_group[g] = t
             return [per_group[groups[i][0]] for i in range(cfg.n_layers)]
 
-        def prefill(u, s, e):
+        def prefill(u, s, e, first=CH):
             out = None
             tok = ids[:e].reshape(1, -1)
-            for c in range(s, e, CH):
-                ce = min(e, c + CH)
+            cuts = [s] + list(range(s + first, e, CH)) + [e]
+            for c, ce in zip(cuts[:-1], cuts[1:]):
                 out = M.prefill_forward(
                     tok[:, :ce],
                     kv_cache=cache,
@@ -126,7 +126,11 @@ def main():
         la = prefill(0, hit, L)
         # B: cold prefill of all L
         lb = prefill(1, 0, L)
+        # C: cold prefill of all L with chunk boundaries shifted by 2048 (a prefill-vs-prefill control)
+        lcc = prefill(2, 0, L, first=2048)
+        pc = torch.log_softmax(lcc, -1)
         pa, pb = torch.log_softmax(la, -1), torch.log_softmax(lb, -1)
+        print(f"last row shifted-chunk cold C vs cold B: KL {(pb.exp() * (pb - pc)).sum().item():.5f}", flush=True)
         kl = (pb.exp() * (pb - pa)).sum().item()
         ta, tb = la.topk(2), lb.topk(2)
         print(
@@ -151,6 +155,24 @@ def main():
                     xb = full[:n][gblock(1, g, b)]
                     rows.append((b * bs, xa, xb))
                 buckets = {}
+                xc_rows = {b: full[:n][gblock(2, g, b)] for b in range(lo // bs, math.ceil(L / bs))}
+                big_ab, big_cb = [], []
+                for p0, xa, xb in rows:
+                    xc = xc_rows[p0 // bs]
+                    for r in range(bs):
+                        pos = p0 + r
+                        if pos >= L:
+                            break
+                        m = max(xb[:, r].abs().mean().item(), 1e-9)
+                        if (xa[:, r] - xb[:, r]).abs().mean().item() / m > 0.5:
+                            big_ab.append(pos)
+                        if (xc[:, r] - xb[:, r]).abs().mean().item() / m > 0.5:
+                            big_cb.append(pos)
+                print(
+                    f"layer {i} {name}: positions with rel diff > 0.5: A-B {len(big_ab)} {big_ab[:12]}; "
+                    f"C-B {len(big_cb)} {big_cb[:12]}",
+                    flush=True,
+                )
                 for p0, xa, xb in rows:
                     for r in range(bs):
                         pos = p0 + r
