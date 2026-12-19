@@ -558,6 +558,9 @@ FlatRoutedExpertPlan make_plan(
     p.pin = p.gate_up_weight_ring_blocks == 2 * (p.hidden_tiles / kKBlk) ? cfg.pin : 0;
     // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
     p.down_weight_ring_experts = p.pin ? kDownRingExpertsPinned : kDownRingExperts;
+    if (const char* e = std::getenv("FLAT_DRING"); e != nullptr && *e) {  // LAB: the down weight ring, in experts
+        p.down_weight_ring_experts = std::strtof(e, nullptr);
+    }
 
     // ---- layout ----
     p.bank_anchor_cores = opt;

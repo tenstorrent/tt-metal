@@ -30,7 +30,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 namespace {
-uint32_t lab_ww = 0, lab_wh = 0, lab_wo = 0, lab_wr = 0;  // (LAB: cycles waiting for weights / h / out space)
+uint32_t lab_ww = 0, lab_wh = 0, lab_wo = 0, lab_wr = 0, lab_tred = 0, lab_tall = 0;  // (LAB: cycles waiting for weights / h / out space)
 
 constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
@@ -322,8 +322,7 @@ void compute_schedule() {
         if constexpr (ksplit > 1 && flat_options::down_rs_owner) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
             pending_rows[done % 4] = rows;
             if (done + 1 >= flat_options::reduce_depth) {  // (reduce lags the matmul by depth - 1 sub-blocks)
-                reduce_sub_block(pending_rows[(done + 1 - flat_options::reduce_depth) % 4]);
-                restore_matmul();
+                LAB_WAIT(lab_tred, (reduce_sub_block(pending_rows[(done + 1 - flat_options::reduce_depth) % 4]), restore_matmul()));
             }
         }
         if (++sub_block == entry_sub_blocks) {
@@ -345,9 +344,11 @@ void compute_schedule() {
 }  // namespace
 
 void kernel_main() {
-    compute_schedule<flat_options::y_row_major>();
+    LAB_WAIT(lab_tall, compute_schedule<flat_options::y_row_major>());
     LAB_REPORT("DN_WAIT_W", lab_ww);
     LAB_REPORT("DN_WAIT_H", lab_wh);
     LAB_REPORT("DN_WAIT_O", lab_wo);
     LAB_REPORT("DN_WAIT_R", lab_wr);
+    LAB_REPORT("DN_T_RED", lab_tred);
+    LAB_REPORT("DN_T_ALL", lab_tall);
 }
