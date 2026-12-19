@@ -1,0 +1,8 @@
+# Blackhole QuietBox (4x p150, connected). One process opens a [1, 4] mesh and gives each model its own
+# [1, 1] submesh. The decodes run in parallel; the prefills and the host sampling take turns.
+max_seq_len: 8192  # KV cache length per model
+precision: accuracy  # accuracy | performance | rollout (the GRPO rollout preset)
+engines:  # one process each
+  - mesh_shape: [1, 4]
+    trace_region_size: 50000000  # bytes per chip; holds 1 decode trace
+    placement: {base: 0, sft40: 1, grpo300: 2, qwen3: 3}  # model id -> device index in this engine's mesh
