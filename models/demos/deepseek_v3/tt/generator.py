@@ -9,23 +9,6 @@ from typing import Iterable, List, NamedTuple, Tuple
 
 import torch
 from loguru import logger
-from tracy import signpost
-from transformers import AutoConfig
-
-import ttnn
-from models.common.model_capabilities import ModelCapabilitiesMixin
-from models.common.sampling.generator import (
-    SAMPLING_PARAM_FIELDS,
-    SamplingGenerator,
-    SamplingParams,
-    chunk_sampling_params,
-    format_sampling_params,
-)
-from models.common.warmup import WarmupForwardMixin
-from models.demos.deepseek_v3.tt.ccl import CCL
-from models.demos.deepseek_v3.tt.mla.mla2d import MLA2D
-from models.demos.deepseek_v3.tt.model.row_batched_model import RowBatchedModel
-from models.demos.deepseek_v3.tt.rope import RotarySetup
 from models.demos.deepseek_v3.utils.config_dataclass import KvCacheConfig
 from models.demos.deepseek_v3.utils.config_helpers import (
     DEFAULT_MAX_SEQ_LEN,
@@ -54,6 +37,24 @@ from models.demos.deepseek_v3.utils.signpost_names import (
 )
 from models.demos.deepseek_v3.utils.weight_config import get_weight_config
 from models.perf.benchmarking_utils import BenchmarkProfiler
+from tracy import signpost
+from transformers import AutoConfig
+
+import ttnn
+from models.common.incremental_detokenizer import IncrementalDetokenizer
+from models.common.model_capabilities import ModelCapabilitiesMixin
+from models.common.sampling.generator import (
+    SAMPLING_PARAM_FIELDS,
+    SamplingGenerator,
+    SamplingParams,
+    chunk_sampling_params,
+    format_sampling_params,
+)
+from models.common.warmup import WarmupForwardMixin
+from models.demos.deepseek_v3.tt.ccl import CCL
+from models.demos.deepseek_v3.tt.mla.mla2d import MLA2D
+from models.demos.deepseek_v3.tt.model.row_batched_model import RowBatchedModel
+from models.demos.deepseek_v3.tt.rope import RotarySetup
 
 
 def _build_verify_alias_page_table_host(
@@ -1896,6 +1897,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
         profiler: BenchmarkProfiler,
         token_trace: bool,
         early_print_first_user: bool,
+        first_user_detok: IncrementalDetokenizer,
     ) -> _MtpDecodeLoopResult:
         use_interleaved = prompt_user_ids is not None and spec_user_ids is not None
         verify_offset_default = self.batch_size_per_row // 2
@@ -2008,7 +2010,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     logger.info(f"TOKTRACE prompt={i} gen_idx={int(generated_counts[i].item())-1} token={next_value}")
                 if early_print_first_user and i == 0:
                     if self.tokenizer is not None:
-                        print(self.tokenizer.decode(next_value, skip_special_tokens=True), end="", flush=True)
+                        print(first_user_detok.push(next_value), end="", flush=True)
                     else:
                         print(f"{next_value} ", end="", flush=True)
 
@@ -2031,11 +2033,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                             )
                         if early_print_first_user and i == 0:
                             if self.tokenizer is not None:
-                                print(
-                                    self.tokenizer.decode(next_after_spec_value, skip_special_tokens=True),
-                                    end="",
-                                    flush=True,
-                                )
+                                print(first_user_detok.push(next_after_spec_value), end="", flush=True)
                             else:
                                 print(f"{next_after_spec_value} ", end="", flush=True)
                     if finished is None or not finished[i]:
@@ -2477,6 +2475,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 logger.info(f"Generating {max_new_tokens} tokens for {num_of_prompts} user(s)...")
                 if early_print_first_user:
                     logger.info("===== Generation for first user =====")
+                first_user_detok = IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
 
                 # First generated token comes from prefill's last-position logits,
                 # or from random IDs when profiling decode only.
@@ -2520,7 +2519,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                         logger.info(f"TOKTRACE prompt={i} gen_idx=0 token={token_value}")
                     if early_print_first_user and i == 0:
                         if self.tokenizer is not None:
-                            print(self.tokenizer.decode(token_value, skip_special_tokens=True), end="", flush=True)
+                            print(first_user_detok.push(token_value), end="", flush=True)
                         else:
                             print(f"{token_value} ", end="", flush=True)
 
@@ -2547,6 +2546,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                         profiler=profiler,
                         token_trace=token_trace,
                         early_print_first_user=early_print_first_user,
+                        first_user_detok=first_user_detok,
                     )
                     mtp_accept_rate = mtp_decode_result.mtp_accept_rate
                     mtp_accepts = mtp_decode_result.mtp_accepts
@@ -2609,9 +2609,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                                 )
                             if early_print_first_user and i == 0:
                                 if self.tokenizer is not None:
-                                    print(
-                                        self.tokenizer.decode(token_value, skip_special_tokens=True), end="", flush=True
-                                    )
+                                    print(first_user_detok.push(token_value), end="", flush=True)
                                 else:
                                     print(f"{token_value} ", end="", flush=True)
                         decode_step_active_masks.append(step_active_mask)
@@ -2623,6 +2621,8 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 decode_step_user_tokens_for_stats = decode_step_user_tokens
 
             if early_print_first_user:
+                if self.tokenizer is not None and max_new_tokens > 0:
+                    print(first_user_detok.flush(), end="", flush=True)
                 logger.info("\n===== Done =====")
 
         # Trace path: deallocate once after replay loop completes.
