@@ -10,7 +10,14 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import expanded_prefix, paired_cache, paired_visits, visit_schedule, wide_attention_options
+from ..decoder.variants import (
+    expanded_prefix,
+    expert_schedule,
+    paired_cache,
+    paired_visits,
+    visit_schedule,
+    wide_attention_options,
+)
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -33,6 +40,7 @@ class Workspace:
         if byte_workspace is not None and "INK_BYTE_WINDOW" not in variant:
             raise ValueError("Unexpected correction buffer")
         self.byte_workspace = byte_workspace
+        variant = expert_schedule(variant)
         if "INK_LOCAL_WO" in variant:
             variant = tuple(k for k in variant if k != "INK_WO_SUM")
         self.variant = variant
@@ -273,6 +281,7 @@ class Workspace:
             **({"route_signs": True} if "INK_ROUTE_SIGNS" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
+            **({"fold": True} if "INK_MOE_FOLD" in self.variant else {}),
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant

@@ -14,7 +14,7 @@ from ..moe.program import semaphores
 from ..rectangles import front_routes
 from ..roofline import VISITS
 from .planes import validate_qkv
-from .variants import float_history, paired_cache
+from .variants import expert_schedule, float_history, paired_cache
 
 
 def buffers(
@@ -30,6 +30,7 @@ def buffers(
     cache_heads=False,
     expert_planes=False,
     local_wo=False,
+    fold=False,
 ):
     if stripe:
         from ..stripe.program import buffers as front_buffers
@@ -65,6 +66,18 @@ def buffers(
     if tiny_heads:
         options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads)
     attention = attention_buffers(cores, fixed=fixed, **options)
+    if fold:
+        # SDPA releases CB31 after its four BF16 stripes have been
+        # gathered into WO inputs. Its two FP32 tiles then stage the
+        # folded W13 results, with an independent PACK-to-UNPACK CB.
+        attention[6] = ttnn.CBDescriptor(
+            total_size=8192,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=31, data_format=ttnn.bfloat16, page_size=2048),
+                ttnn.CBFormatDescriptor(buffer_index=62, data_format=ttnn.float32, page_size=4096),
+            ],
+        )
     if resident:
         if not stripe:
             raise ValueError("Resident projections require the striped input layout")
@@ -92,7 +105,7 @@ def buffers(
             for i in ((3, 60) if expert_planes else (3,))
         ],
     )
-    experts = moe_buffers(cores)
+    experts = moe_buffers(cores, fold=fold)
     # The complete QKV input retires before SDPA. Its next producer
     # waits for WO and the attention TP reduction before the MLP.
     inputs = buffer(cores, 0, ttnn.bfloat16, 72)
@@ -122,6 +135,8 @@ def buffers(
 def descriptor(
     fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None, variant=()
 ):
+    variant = expert_schedule(variant)
+    fold = "INK_MOE_FOLD" in variant
     index = VISITS[visit]
     ctrl = 18 <= visit < 42
     save = index % 6 == 0
@@ -168,9 +183,10 @@ def descriptor(
     coords, cores = workers(72)
     xy = [p.x | p.y << 8 for p in fabric.workers]
     routes = front_routes([(p.x, p.y) for p in fabric.workers])
+    copies = (*FP32_COPIES, 42) if "INK_MOE_GROUP" in variant else FP32_COPIES
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
-        unpack_to_dest_fp32=(*FP32_COPIES, 42) if "INK_MOE_GROUP" in variant else FP32_COPIES,
+        unpack_to_dest_fp32=(*copies, 62) if fold else copies,
         math_approx_mode=False,
     )
     compute.enable_trisc2_rvv = True
@@ -335,6 +351,10 @@ def descriptor(
         compute_flags.append(("INK_TINY_DOWN", "1"))
     if scaled and "INK_MOE_OUTER" not in variant:
         compute_flags.append(("INK_MOE_OUTER", "1"))
+    if fold:
+        compute_flags.append(("INK_MOE_FOLD_PAIR", "1"))
+        if batch > 1:
+            compute_flags.append(("INK_MOE_FOLD_ACT", "1"))
     if dual:
         compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
     flags = compute_flags.copy()
@@ -386,6 +406,7 @@ def descriptor(
             cache_heads="INK_HEAD_CACHE" in variant,
             expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
             local_wo=local_wo,
+            fold=fold,
         ),
         sem,
         extra_semaphores=semaphores(cores),

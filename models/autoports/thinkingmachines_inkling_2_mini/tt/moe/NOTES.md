@@ -128,6 +128,9 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:30 | Integrated folded decoder native replay | 0.075 | 0.049 | After fixing missing dual-read and precise-attention definitions in the replay, all five RISCs compiled at B1 and B16. The trial uses 132.6/132.1 kB of relocatable text vs 133.2 kB on separate low products. |
 | 01:34 | Four high rows per pass for 16-token tiles, optional sparse stores | 0.14 | 0.106 | 18,326 mixed row products matched the integer host reference. The first host check used an incorrect inverse tile permutation. All three new variants built offline, and all ten disabled instruction streams matched. |
 | 01:42 | Folded decode transfer diagnostics | 0.05 | 0.025 | Seven argument checks passed on CPU. Both early B1 and full-row B16 built for all five RISCs. |
+| 01:46 | Expose folded expert groups on the diagnostic graph | 0.065 | 0.043 | 32 CB layouts and 480 visit schedules passed. The flag retains the two-term XA inputs, the signed TP choice and packed prompts. |
+| 01:49 | 549454afd5, all low schedules on 2048-token prefixes | 0.09 | 0.0687 | 288 prefill traces and 3,168 optimized narrow calls passed. Both high-only schedules agreed exactly with input masks. |
+| 02:08 | 38e2df9c00, grouped decoder vs folded prefill at 1328 KiB | 0.035 | 0.0172 | 528 optimized decoder calls and 48 prefill traces matched all raw rank-local output bits. No route changes on the two 2048-token prefixes. |
 
 ### Device results on 8f3296e606b
 
@@ -770,3 +773,45 @@ Sparse stores are an independent experiment. Clear the 24-page mask ring once, t
 On B1, compare FOLD_PAIR with FOLD_PAIR+PUSH+FOLD_PUSH and the existing stripe splits. Each selected expert has just the first active token. Keep expert order in the sorted receive buffer, waiting at each of the two published prefix boundaries before any dependent W2 dot. A compact transfer reads 128 bytes per stripe in each of 72 receivers. It needs at least 0.21 µs per worker at 32 bytes/cycle. The intended improvement is to hide the wait for later producers.
 
 On larger batches, compare FOLD_PAIR+FOLD_ACT with and without ROWSEND, ROWCAST and RELAY. For ROWSEND and ROWCAST the isolated probe allocates CB55 to hold the two alternating 18 KiB stripe rows because the usual CB3 space is occupied by masks. Full-wave NoC payload to receive is 144 KiB per worker, a 3.41 µs endpoint floor. A reduction from 33 to 10 µs per full gather, as observed previously for dense activations, would save roughly 9 ms across 48 B16 visits.
+
+### Comparing masked and unmasked low products
+
+549454afd5 used eight disjoint classes on the high terms, eight router planes in four partial sums, corrected normalization and SiTU. The comparisons covered visits 0 and 5 of the 2048-token prefix. Each decoder schedule matched the corresponding input-mask reference on lengths 1, 3, 7, 15 and all 128 B16 slabs. Each grouped prefill schedule also matched those bits at 1, 17, 128, 512, 1024 and 2048 rows under direct launch and instrumented traces. Instrumented launches checked every route and scale. No selected set differed from FP32 on either prefix. Relative output error at 2048 rows was 4.918/3.318 ppm for both high-only schedules and 4.895/3.288 ppm for both-term masks.
+
+Times below are µs per visit for visits 0/5. Narrow times are medians over the 128 slabs. The 128 and 2048 columns use the direct prefill launcher.
+
+| Low term | Loads | Batch eight | B16 | 128 | 2048 |
+|---|---|---|---:|---:|---:|
+| Masked | One | No | 1648/1605 | 4886/5411 | 22494/22722 |
+| Masked | One | Yes | 1643/1616 | 4875/5415 | 22470/22694 |
+| Masked | Four | No | 1309/1257 | 3984/4372 | 18354/18547 |
+| Masked | Four | Yes | 1303/1266 | 3995/4377 | 18350/18546 |
+| Separate | One | No | 2289/2217 | 5868/6514 | 27019/27277 |
+| Separate | One | Yes | 2287/2217 | 5896/6506 | 27015/27273 |
+| Separate | Four | No | 1936/1885 | 4975/5489 | 22837/23018 |
+| Separate | Four | Yes | 1937/1887 | 4955/5507 | 22819/23035 |
+| First | One | No | 2496/2425 | 5983/6625 | 27910/28182 |
+| First | One | Yes | 2489/2408 | 5966/6634 | 27918/28167 |
+| First | Four | No | 2226/2165 | 5359/5924 | 25014/25227 |
+| First | Four | Yes | 2233/2160 | 5356/5955 | 25044/25244 |
+
+The first-lane variant saves 16 KiB at the cost of about 10% more prefill time than the separate product. In these measurements PACK costs more than the extra matrix step. The 40-page separate prefill ring ran here with worker_l1_size=1368 KiB. Full-graph tests must account for the smaller 1328 KiB allocation and its small L1 partition.
+
+### Folded expert groups on tight L1
+
+38e2df9c00 ran with 1328 KiB of worker L1, 24576 bytes of small L1, eight router planes and four partials, precise SiTU and normalization. Both ordinary and alternating signs across TP weights were checked on visits 0 and 5. Each optimized grouped decoder ran lengths 1/3/7/15 and 128 slabs of 16. All 528 calls matched the corresponding ordinary folded decoder. Both the direct launcher and instrumented prefill traced each of 1/17/128/512/1024/2048 valid rows and matched all four decoder partials bitwise. Every instrumented route record matched and padding was zero.
+
+| Visit | Signed TP | B1 µs | Median B16 µs | 128 µs | 512 µs | 2048 µs | FP32 rel ppm at 2048 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 0 | No | 104.05 | 886.02 | 3139 | 8551 | 28386 | 2.469 |
+| 0 | Yes | 104.52 | 887.11 | 3132 | 8553 | 28403 | 2.469 |
+| 5 | No | 104.03 | 856.95 | 3306 | 8296 | 28022 | 2.313 |
+| 5 | Yes | 103.88 | 855.51 | 3299 | 8297 | 28002 | 2.313 |
+
+Each high K class now has an independent dot. RVV reduces eight FP32 results in a balanced tree. W2 adds each expert's high and low dot before accumulating the ordered expert contributions. This changes the arithmetic compared with the single-accumulator separate-low path, which measured 4.918/3.318 ppm. Full-model comparisons are needed before changing any defaults. Visit 0 at 2048 rows took 2.00 ms through compact schedule publication, 14.82 ms in gate/up through the activation fence, and about 11.55 ms from the fence through output. This exceeds the 14–18 ms target. The 5.65 ms floor counts only matrix work on the busiest workers.
+
+### Fused diagnostic interface
+
+`INK_MOE_FOLD` requires the dual, early, trimmed two-term expert path with scaled weights, eight high planes, precise SiTU and precise normalization. It removes CACHE, AHEAD and compact push options that belong to other schedules. The precision transition also drops FOLD when it drops PLANES. W13 uses one shared copy per active pair. The narrow path sends folded activations to W2 above batch one. Prefill forces TMXACDO at every prompt length.
+
+The decoder reuses the retired CB31 storage for the two FP32 W13 results in CB62 and retired CB44 router scores for CB53 partials. Both have independent rotation counters. CB60 reuses CB3 as before. No additional L1 allocation was required across 32 checked combinations of tiny heads, paired cache, resident inputs, small controllers and local WO. The 480 dispatched visits include both precision transitions at visit 24, all decode widths, signed TP and packed prompts. The full-model and serving checks remain separate.

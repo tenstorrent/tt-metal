@@ -33,6 +33,7 @@ VARIANTS = (
     "INK_MOE_GROUP",
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
+    "INK_MOE_FOLD",
     "INK_MOE_FINE_A",
     "INK_MOE_MASK_LOW",
     "INK_MOE_WEIGHT_MASK",
@@ -238,8 +239,41 @@ def signed_scaled_front(variant):
     }.issubset(variant) and not {"INK_LIGHT_LATE", "INK_HALF_MLP"}.intersection(variant)
 
 
+def expert_schedule(variant):
+    """Folded expert groups occupy the sparse product scratch and supply both terms."""
+    if "INK_MOE_FOLD" not in variant:
+        return variant
+    required = {
+        "INK_MOE_PLANES",
+        "INK_MOE_LOW_X",
+        "INK_MOE_LOW_A",
+        "INK_MOE_OUTER",
+        "INK_MOE_DUAL",
+        "INK_MOE_EARLY",
+        "INK_MOE_TRIM",
+        "INK_MOE_SITU",
+        "INK_MOE_NORM",
+    }
+    conflicts = {
+        "INK_HALF_MLP",
+        "INK_MOE_MASK_LOW",
+        "INK_MOE_FINE_A",
+        "INK_MOE_SUM",
+        "INK_MOE_WEIGHT_MASK",
+        "INK_MOE_WIDE_LOAD",
+        "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_FIRST_LOW",
+        "INK_MOE_MASK_BATCH",
+    }
+    if not required.issubset(variant) or conflicts.intersection(variant):
+        raise ValueError("Folded experts require scaled, trimmed XA with dual reads and eight high lanes")
+    skip = {"INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_PUSH", "INK_MOE_SIX", "INK_MOE_SPLIT"}
+    return tuple(k for k in variant if k not in skip)
+
+
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    variant = expert_schedule(variant)
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
     if expansion and ("INK_FOLD_QKV" not in variant or len(expansion) > 1):
         raise ValueError("Select a single expansion for folded QKV")
@@ -492,6 +526,7 @@ def visit_schedule(variant, visit):
         "INK_WIDE_FLOAT_PIPE",
         "INK_WIDE_FLOAT_TILED",
         "INK_MOE_PLANES",
+        "INK_MOE_FOLD",
         "INK_MOE_CACHE",
         "INK_MOE_AHEAD",
         "INK_MOE_SUM",
