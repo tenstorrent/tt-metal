@@ -407,6 +407,17 @@ through cb_a. a(k+1) is packed only after y(k), so the unpacker waits at the end
 math waits on the unpacker. The bound for a faster y pack (for example one block pack per DEST half instead of 12
 pack_tile calls) is the reads phase over its floor: <= 26 us/program (213.7 vs 187.4), <= ~0.7 ms/step at B=16.
 
+Block y pack (`NEMO_MOE_YBLOCK=1`, d3b41e2fc30; job moe_yblock): bit-identical (z bits sha1 equal at B=16 and B=1),
+but about no gain, so it stays off. The bound above assumed the packer's W2 time was per-call pack overhead; it was
+not. Measured:
+- packer W2 127.1 -> 119.4 us and W1 41.2 -> 46.8 us (the pack MOP restore);
+- compute span 204.1 -> 204.0 us, reads phase 213.7 -> 213.4 us;
+- MoE in-step 350.7 -> 349.2 us/program; test_moe_ffn B=16 TIME 374.0 -> 371.0 us, B=1 83.9 -> 83.7 us.
+
+The packer's W2 time is not instruction issue. Per-call overhead is about 8 us of it; the rest is the L1-accumulating
+pack itself or waiting, which this probe does not separate. The compute span does not move, so the experts phase at
+EPB=4 is set by the weight stream (unpacker weight wait ~60 us) and the compute ordering, not by pack issue.
+
 ### B=16 head and tail by part (moe_epb16 in-step trace, EPB=4, ring 3; medians, us)
 
 Off the DRAM path the program spends ~65 us before the experts start and ~61 us after the last expert read; the DRAM
