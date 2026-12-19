@@ -331,13 +331,48 @@ void kernel_main() {
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true}, bytes);
                 }
             }
+#ifndef NEMO_GDP_DUPLEX
             fwd.wait_for_empty_write_slot();
             fwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
             fwd.send_payload_flush_non_blocking_from_address((uint32_t)pair[0], sizeof(PACKET_HEADER_TYPE));
             bwd.wait_for_empty_write_slot();
             bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
             bwd.send_payload_flush_non_blocking_from_address((uint32_t)pair[1], sizeof(PACKET_HEADER_TYPE));
+#endif
         }
+#ifdef NEMO_GDP_DUPLEX
+#if !defined(NEMO_GDP_HEADERS) || !defined(NEMO_LOCAL_W2) || !defined(NEMO_GDP_STREAM) || !defined(NEMO_ROW_READY)
+#error Duplex progress requires direct GDP batches with persistent headers
+#endif
+        static_assert(batch == 8 && NEMO_HEARTBEAT_LEAD == 8 && links == 2);
+        if (row + 1 == batch) {
+            // Separate cursors keep FIFO order on each connection. Do
+            // not hold up a ready direction for credits on its peer.
+            // A batch never spans CB15 wrap, a header period or a pulse.
+            constexpr uint32_t parts = (payload_bytes + chunk - 1) / chunk;
+            constexpr uint32_t count = batch * parts;
+            const uint32_t base_row = (i / links - row) % (workers * 16 / links);
+            const auto headers =
+                reinterpret_cast<volatile PACKET_HEADER_TYPE*>(get_write_ptr(4)) + 2 * base_row * parts;
+            const uint32_t data = src - row * payload_bytes;
+            auto issue = [&](auto& connection, uint32_t lane, uint32_t& next) {
+                if (next < count && connection.template edm_has_space_for_packet<1>()) {
+                    const uint32_t off = next % parts * chunk;
+                    const uint32_t len = payload_bytes - off < chunk ? payload_bytes - off : chunk;
+                    const uint32_t ptr = data + next / parts * payload_bytes + off;
+                    const uint32_t header = (uint32_t)(headers + 2 * next + lane);
+                    connection.send_payload_without_header_non_blocking_from_address(ptr, len);
+                    connection.send_payload_flush_non_blocking_from_address(header, sizeof(PACKET_HEADER_TYPE));
+                    ++next;
+                }
+            };
+            uint32_t forward = 0, backward = 0;
+            while (forward < count || backward < count) {
+                issue(fwd, 0, forward);
+                issue(bwd, 1, backward);
+            }
+        }
+#endif
 #ifdef NEMO_BATCH_PUBLISH
         if (row + 1 == batch) {
             // Even with W2 already in the receive slot, the fabric

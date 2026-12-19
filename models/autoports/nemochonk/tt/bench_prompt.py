@@ -79,6 +79,8 @@ class PairedPrefill(Prefill):
             assert self.rolling_gdp and n == 4096
             if self.paired_transport == "wave64":
                 assert self.tp_4096 == "direct8lead8"
+            elif self.paired_transport.startswith("wave64_lag_compact_x24_"):
+                assert self.tp_4096 == "wave64_lag_compact_x24" and self.paired_transport in self.wave64_trials
             elif self.paired_transport in self.wave64_trials:
                 assert self.tp_4096 == "wave64"
             else:

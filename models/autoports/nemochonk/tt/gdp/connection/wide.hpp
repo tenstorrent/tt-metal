@@ -129,8 +129,11 @@ ALWI void mix() {
 #if !defined(NEMO_FP32_IN) || !defined(NEMO_ACCUM_UPDATE)
 #error "Direct updates require FP32 residuals and sums"
 #endif
+#endif
+#if defined(NEMO_DIRECT_UPDATE) || defined(NEMO_GDP_FOLD_GAINS)
 #include "direct_update.hpp"
-#else
+#endif
+#ifndef NEMO_DIRECT_UPDATE
 template <bool routed = false>
 ALWI void combine() {
     constexpr uint32_t stride = routed ? 4 : 3;
@@ -196,6 +199,31 @@ ALWI void combine() {
         reconfig_data_format_srca(res);
 #endif
         copy_init(res);
+#ifdef NEMO_GDP_FOLD_GAINS
+        // Keep the packed update (BF16 or full FP32) in slot zero.
+        // Round both products separately, then add in the same order.
+        constexpr uint32_t first = 1;
+        for (uint32_t j = 0; j < 3; ++j) {
+            copy_tile(res, j * 3 + t, first + j);
+        }
+#ifdef NEMO_ACCUM_UPDATE
+        reconfig_data_format_srca(full);
+#endif
+        copy_init(full);
+        copy_tile(full, t, 0);
+        binop_with_scalar_tile_init();
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            direct_update_face,
+            0,
+            VectorMode::RC,
+            get_arg_val<uint32_t>(3),
+            get_arg_val<uint32_t>(4),
+            get_arg_val<uint32_t>(5),
+            get_arg_val<uint32_t>(6),
+            get_arg_val<uint32_t>(7),
+            get_arg_val<uint32_t>(8))));
+#else
+        constexpr uint32_t first = 0;
         for (uint32_t j = 0; j < 3; ++j) {
             copy_tile(res, j * 3 + t, j);
         }
@@ -209,10 +237,11 @@ ALWI void combine() {
         copy_init(full);
         copy_tile(full, t, 3);
         add_residual_gains();
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < 3; ++j) {
-            pack_tile<true>(j, out, j * 3 + t);
+            pack_tile<true>(first + j, out, j * 3 + t);
         }
         tile_regs_release();
     }

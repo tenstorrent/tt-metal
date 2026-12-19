@@ -787,6 +787,20 @@ class ProjectionPair:
                 return wide[0].scratch(tag, rows, width, pages, limit=WINDOW)
             return allocate(self.mesh, rows * pages, width)
 
+        # Independent T4096 trials for sender scheduling, normalization
+        # and the three residual gains. None changes the W1 input layout.
+        trial_flags = self.mode >> 80 & 7
+        if trial_flags and (
+            rows != 4096
+            or self.dsa
+            or wide is None
+            or not self.decode.shadow_v
+            or (self.mode >> 64 & 3) != 3
+            or self.mode & 8188 != 8184
+            or not self.mode & 65536
+            or self.tp_plan != "direct8lead8"
+        ):
+            raise ValueError("GDP sender and fold trials require T4096 streaming shadow wave64 and direct8lead8")
         wide_x = not self.dsa and projection_history.wide_input("prompt")
         if wide_x:
             # Packed callers pass a generic BF16 placeholder. Use the
@@ -795,7 +809,7 @@ class ProjectionPair:
             rolling = normal | (1 << 36) | (1 << 62)
             modes = (normal, rolling, rolling | (3 << 64)) if rows == 4096 else (normal,)
             if (
-                self.mode not in modes
+                (self.mode & ~(7 << 80)) not in modes
                 or wide is None
                 or rows not in (128, 256, 512, 1024, 2048, 4096)
                 or self.up_layout is None
@@ -1007,7 +1021,10 @@ class ProjectionPair:
                             edge.mix_between = bool(self.mode & (1 << 67))
                             edge.defer_direct = bool(self.mode & (1 << 68))
                             edge.causal_tp = bool(self.mode & (1 << 78))
-                            edge.tp_headers = bool(self.mode & (1 << 79))
+                            edge.tp_duplex = bool(trial_flags & 1)
+                            edge.tp_headers = edge.tp_duplex or bool(self.mode & (1 << 79))
+                            edge.fold_mix = bool(trial_flags & 2)
+                            edge.fold_gains = bool(trial_flags & 4)
                             # Split every 6144-byte normalized X run across
                             # two or three helpers. Only the two DM kernels
                             # need to know the resulting placement in CB52.

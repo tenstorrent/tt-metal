@@ -123,6 +123,9 @@ class Boundary:
         self.defer_direct = False
         self.causal_tp = False
         self.tp_headers = False
+        self.tp_duplex = False
+        self.fold_mix = False
+        self.fold_gains = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -256,6 +259,18 @@ class Boundary:
             assert self.pair_entry and self.pull_rows == self.publish_rows == 8
             assert self.heartbeat_lead in (8, 16, 24) and self.depth == 16
             assert not self.mix_between and not self.combine_pipeline and not self.sync.counters
+        if self.tp_duplex or self.fold_mix or self.fold_gains:
+            assert rows == 4096 and self.streaming and self.entry and self.exit and self.local_w2
+            assert self.pair_entry and self.pull_rows == self.publish_rows == 8 and self.heartbeat_lead == 8
+            assert not self.causal_tp and not self.mix_between and not self.combine_pipeline
+            assert not self.sync.counters and not self.short_lag
+            if self.tp_duplex:
+                assert self.tp_headers and b.chunk in (2048, 4096, 6144)
+            if self.fold_mix:
+                precision.append(("NEMO_FUSED_MIX", "2") if b.precise else ("NEMO_SHORT_FOLD", "1"))
+            if self.fold_gains and not (wide and b.direct_update):
+                # Direct FP32 already uses this six-product SFPU operation.
+                precision.append(("NEMO_GDP_FOLD_GAINS", "1"))
         if self.sync.x_stripes:
             assert self.sync.x_stripes in (2, 3) and rows == 4096 and self.streaming
             assert self.entry and self.exit and self.blocks and self.stateful_x and self.pair_entry
@@ -335,7 +350,7 @@ class Boundary:
                 + precision
                 + ([("NEMO_SHORT_W2", str(self.short_lag))] if self.short_lag else [])
                 + first_flags
-                + ([("NEMO_PROMPT_GAINS", "1")] if self.fused_gains else [])
+                + ([("NEMO_PROMPT_GAINS", "1")] if self.fused_gains or self.fold_gains else [])
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
             ),
@@ -456,6 +471,8 @@ class Boundary:
                 stream_flags.append(("NEMO_GDP_CAUSAL_TP", "1"))
             if self.tp_headers:
                 stream_flags.append(("NEMO_GDP_HEADERS", "1"))
+            if self.tp_duplex:
+                stream_flags.append(("NEMO_GDP_DUPLEX", "1"))
             destinations = coords(self.mesh, self.helpers)
             if self.local_w2:
                 stream_flags.append(("NEMO_LOCAL_W2", "1"))

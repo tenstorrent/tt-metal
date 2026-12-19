@@ -27,6 +27,7 @@ inline void direct_update_face(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t g
 }
 #endif
 
+#ifdef NEMO_DIRECT_UPDATE
 template <bool routed = false>
 ALWI void combine() {
     constexpr uint32_t stride = routed ? 4 : 3;
@@ -81,3 +82,4 @@ ALWI void combine() {
     cb_pop_front(res, 9);
     cb_pop_front(update, 3);
 }
+#endif

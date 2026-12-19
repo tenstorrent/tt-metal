@@ -89,6 +89,20 @@ class Prefill:
         "wave64_lag_compact_k2": 2116,
         "wave64_lag_compact_k2_x16": 2628,
         "wave64_lag_compact_k2_x24": 3140,
+        "wave64_duplex": 16384,
+        "wave64_fold": 32768,
+        "wave64_duplex_fold": 49152,
+        "wave64_gains": 65536,
+        "wave64_duplex_gains": 81920,
+        "wave64_fold_gains": 98304,
+        "wave64_duplex_fold_gains": 114688,
+        "wave64_lag_compact_x24_duplex": 17476,
+        "wave64_lag_compact_x24_fold": 33860,
+        "wave64_lag_compact_x24_duplex_fold": 50244,
+        "wave64_lag_compact_x24_gains": 66628,
+        "wave64_lag_compact_x24_duplex_gains": 83012,
+        "wave64_lag_compact_x24_fold_gains": 99396,
+        "wave64_lag_compact_x24_duplex_fold_gains": 115780,
     }
 
     def __init__(self, model, cache, sizes=None):
