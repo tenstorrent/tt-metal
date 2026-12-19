@@ -255,7 +255,20 @@ def check(mesh, ckpt, args):
         return src, dst, cache, run, (update, normalized)
 
     pair_probe = None
-    if args.paired_first:
+    if args.paired_adjacent:
+        from . import adjacent
+        from .time_adjacent import TimingAdjacent
+
+        pair_probe = TimingAdjacent(args.paired_adjacent, args.profile_adjacent)
+        variants = [setup(piece, True)]
+        with (
+            patch.object(DSA, "adjacent_schedule", args.paired_adjacent),
+            patch.object(adjacent, "bind", pair_probe.observe),
+        ):
+            variants.append(setup(rows, False))
+        sibling.append(setup(rows, False))
+        assert variants[1][3].overlaps == sibling[0][3].overlaps == 10
+    elif args.paired_first:
         from . import adjacent
         from .time_first import TimingFirst
 
@@ -412,6 +425,7 @@ def check(mesh, ckpt, args):
                 or args.paired_fold
                 or args.paired_first
                 or args.paired_tiles
+                or args.paired_adjacent
             ):
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
@@ -430,7 +444,7 @@ def check(mesh, ckpt, args):
             for op in [*variants[1][3].parts, probe.alone, sibling[0][3].parts[1]]:
                 traces.append(rt.capture(op))
         lengths = {0, 1, min(rows, 513), rows - 7, rows}
-        if args.paired_first or args.paired_tiles:
+        if args.paired_first or args.paired_tiles or args.paired_adjacent:
             lengths.update((255, 256, 640, 641, 3712, 3713))
         if args.roll_six:
             lengths.update((rows - WINDOW, rows - 128))
@@ -475,6 +489,7 @@ def check(mesh, ckpt, args):
                             or args.paired_fold
                             or args.paired_first
                             or args.paired_tiles
+                            or args.paired_adjacent
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
@@ -537,6 +552,8 @@ def check(mesh, ckpt, args):
                 tests.append(("ordinary loader", rows))
             elif args.paired_depth:
                 tests.append(("single-block credits", rows))
+            elif args.paired_adjacent:
+                tests.append(("ordinary adjacent", rows))
             elif args.paired_first:
                 tests.append(("serial first", rows))
             elif args.paired_tiles:
@@ -656,6 +673,8 @@ def main():
     p.add_argument("--paired-kv-phase", action="store_true", help="Compare ordinary and page-dependent BF16 KV banks")
     p.add_argument("--paired-bins", action="store_true", help="Time the cutoff with and without --idle-bins")
     p.add_argument("--paired-depth", action="store_true", help="Time three-block credits beside single-block credits")
+    p.add_argument("--paired-adjacent", choices=DSA.adjacent_choices, help="Compare against retained W2 and tiled W1")
+    p.add_argument("--profile-adjacent", action="store_true", help="Also sweep and profile isolated projection pairs")
     p.add_argument("--paired-tiles", action="store_true", help="Time ordinary W1 beside --tiled-up")
     p.add_argument(
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
@@ -756,6 +775,32 @@ def main():
         or DSA.long_shards != 6
     ):
         p.error("--paired-pilot needs a pilot or cutoff change on six-shard BF16 T4096 without other probes")
+    if args.profile_adjacent and not args.paired_adjacent:
+        p.error("--profile-adjacent needs --paired-adjacent")
+    if args.paired_adjacent and (
+        any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_adjacent")
+        or args.time_pair
+        or args.roll_six
+        or args.six_core
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or DSA.long_shards
+        or DSA.pull_rows != 8
+        or DSA.publish_rows != 1
+        or not (
+            DSA.four_scatter
+            and DSA.tiled_up
+            and DSA.join_first
+            and DSA.retain_down
+            and DSA.overlap_projections
+            and DSA.windows384
+        )
+    ):
+        p.error(
+            "--paired-adjacent requires standard BF16 T4096, --four-scatter --retain-down --tiled-up --join-first and 8-row pulls"
+        )
     if args.paired_first and (
         any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_first")
         or args.time_pair

@@ -84,6 +84,13 @@ void kernel_main() {
     const uint32_t alternate = get_semaphore(7);
 #endif
     for (uint32_t i = link; i < rows; i += links) {
+#ifdef DSA_STATIC_TP
+        // All 8 or 12 slots per DSA helper are disjoint. Register once
+        // before sending any data. The next launch cannot reach registration
+        // until every rank has sent data and thus cleared this barrier.
+        static_assert(workers == 32 && links == 2 && payload_pages == 3 && NEMO_DSA_PUBLISH == 8);
+        const uint32_t signal_row = i < links ? i : rows;
+#else
         // Every burst waits before its first row. Optionally send the next
         // heartbeat while the previous burst still has a few rows to send.
 #ifdef NEMO_HEARTBEAT_LEAD
@@ -97,6 +104,7 @@ void kernel_main() {
         const uint32_t signal_row = phase == 0 ? i : (phase == burst - lead ? i + lead * links : rows);
 #else
         const uint32_t signal_row = i;
+#endif
 #endif
         if (signal_row < rows && (signal_row / links) % burst == 0) {
 #ifdef NEMO_MOE_SENDER_STALLS
@@ -211,7 +219,11 @@ void kernel_main() {
 #else
             const uint32_t epoch = (i / links) / burst + 1;
             const uint32_t arrived = 3 * epoch;
+#ifdef DSA_STATIC_TP
+            constexpr bool last = true;
+#else
             const bool last = epoch * burst * links + link >= rows;
+#endif
 #endif
 #ifdef NEMO_MOE_SENDER_STALLS
             stamps.waiting(i);
@@ -292,12 +304,15 @@ void kernel_main() {
 #endif
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
-#if defined(NEMO_MOE_HEADERS) || defined(NEMO_GDP_HEADERS)
+#if defined(NEMO_MOE_HEADERS) || defined(NEMO_GDP_HEADERS) || defined(DSA_STATIC_TP)
             // On the two *senders*, CB4 mirrors the address of each helper's
             // receive ring. Only helpers receive payloads. Use the sender's
             // private storage for disjoint packet headers. Heartbeats keep
             // the two packet-pool entries and their blocking send.
-#ifdef NEMO_GDP_HEADERS
+#ifdef DSA_STATIC_TP
+            // A unique header per packet and direction for all 384 rows.
+            constexpr bool persistent = true;
+#elif defined(NEMO_GDP_HEADERS)
             static_assert(workers == 32 && links == 2 && NEMO_GDP_PUBLISH == 8 && payload_bytes == 6144);
             constexpr bool persistent = true;
 #else
@@ -306,9 +321,17 @@ void kernel_main() {
             constexpr bool persistent = NEMO_MOE_HEADERS == 2;
 #endif
             constexpr uint32_t parts = (payload_bytes + chunk - 1) / chunk;
+#ifdef DSA_STATIC_TP
+            constexpr uint32_t period = workers * 12;
+#else
             constexpr uint32_t period = persistent ? workers * 16 : batch * links;
+#endif
             static_assert(chunk >= 2048 && chunk % 2048 == 0);
+#ifdef DSA_STATIC_TP
+            static_assert(period / links * parts * 2 * sizeof(PACKET_HEADER_TYPE) <= 12 * 4 * payload_bytes);
+#else
             static_assert(period / links * parts * 2 * sizeof(PACKET_HEADER_TYPE) <= 16 * 4 * payload_bytes);
+#endif
             uint32_t packet = (i % period) / links * parts + offset / chunk;
             auto data = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(get_write_ptr(4)) + 2 * packet;
             volatile PACKET_HEADER_TYPE* pair[2] = {data, data + 1};

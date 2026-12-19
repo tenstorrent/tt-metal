@@ -35,6 +35,7 @@ class PairedPrefill(Prefill):
 
     paired_mode = None
     paired_transport = None
+    paired_adjacent = None
     paired_expert = None
     vc_readback = False
 
@@ -69,6 +70,28 @@ class PairedPrefill(Prefill):
         for role, value in sorted(self.exchange._scratch.items()):
             print("workspace", role, hex(value.buffer_address()), flush=True)
         primary = self.bindings[n].programs
+        if self.paired_adjacent:
+            from unittest.mock import patch
+
+            from .dsa.prefill.stage import DSA
+
+            assert (
+                n == 4096
+                and self.standard_dsa
+                and self.four_scatter
+                and self.retain_down
+                and self.tiled_up
+                and self.join_first
+            )
+            assert not (self.extended_scan or self.exchange.precise or DSA.adjacent_schedule)
+            with patch.object(DSA, "adjacent_schedule", self.paired_adjacent):
+                other = self.bind(model, cache, n).programs
+            self.alternate = tuple(
+                b if kind == "*" else a for a, b, kind in zip(primary, other, "I" + model.pattern, strict=True)
+            )
+            changed = [(a, b) for a, b in zip(primary, self.alternate, strict=True) if a is not b]
+            assert len(changed) == 8 and all(a.overlaps == b.overlaps == 10 for a, b in changed)
+            return
         if self.paired_expert:
             from .compare_prompt import paired_experts
             from .moe.prompt.front import Prompt
@@ -165,7 +188,15 @@ def parts(
                         round(1e6 * elapsed, 3),
                         flush=True,
                     )
-                if isinstance(p, PairedPrefill) and kind == "E":
+                if isinstance(p, PairedPrefill) and p.paired_adjacent and kind == "*":
+                    print(
+                        "DSA timing",
+                        idx - 1,
+                        p.paired_adjacent if alternate else "control",
+                        round(1e6 * elapsed, 3),
+                        flush=True,
+                    )
+                if isinstance(p, PairedPrefill) and not p.paired_adjacent and kind == "E":
                     mode = p.paired_mode if alternate else p.gdp_mode
                     if p.paired_expert:
                         mode = p.paired_expert if alternate else os.environ["NEMO_EXPERT_READ"]
@@ -280,7 +311,7 @@ def run(model, args, data):
                 record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
-        if args.paired_mode is not None or args.paired_transport or args.paired_expert:
+        if args.paired_mode is not None or args.paired_transport or args.paired_expert or args.paired_adjacent:
             expected = recurrent_snapshot(model)
             row["alternate_s"], other = parts(
                 model, data, table, length, args.progress, repeats=args.trials, alternate=True
@@ -290,7 +321,9 @@ def run(model, args, data):
             for key, values in expected.items():
                 assert torch.equal(candidate[key], values), ("recurrent state differs", key)
             print("paired GDP exact history and state bytes", sum(x.numel() for x in expected.values()), flush=True)
-            if args.paired_expert:
+            if args.paired_adjacent:
+                print("paired DSA identical logits", args.paired_adjacent, flush=True)
+            elif args.paired_expert:
                 print("paired expert identical logits", os.environ["NEMO_EXPERT_READ"], args.paired_expert, flush=True)
             else:
                 print(
@@ -299,7 +332,7 @@ def run(model, args, data):
                     args.paired_transport or args.paired_mode,
                     flush=True,
                 )
-            if args.paired_transport or args.paired_expert:
+            if args.paired_transport or args.paired_expert or args.paired_adjacent:
                 # Cold zero-origin inputs replace all recurrent state. Repeat in
                 # reverse order and reject any nonrepeatable state or output.
                 for alternate in (True, False):
@@ -383,6 +416,9 @@ def main():
     p.add_argument(
         "--paired-expert", choices=tuple(available()), help="Swap only the T4096 routed schedule for paired cold traces"
     )
+    from .dsa.prefill.stage import DSA
+
+    p.add_argument("--paired-adjacent", choices=DSA.adjacent_choices, help="Compare T4096 adjacent DSA projections")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
         "--paired-transport",
@@ -545,8 +581,22 @@ def main():
         PairedPrefill.paired_mode = a.paired_mode
         PairedPrefill.vc_readback = a.vc_readback
         model_module.Prefill = PairedPrefill
-    if a.cold_pairs and (not (a.paired_transport or a.paired_expert) or a.cold_pairs < 2 or a.cold_pairs % 2):
-        p.error("--cold-pairs needs a transport or expert pair and a positive even count")
+    if a.paired_adjacent and (
+        a.paired_transport
+        or a.paired_expert
+        or not a.cold_pairs
+        or not 32768 <= (a.context or max(a.lengths)) < 262144
+        or os.getenv("NEMO_EXTENDED_SCAN") == "1"
+        or os.getenv("NEMO_PROMPT_PRECISION", "standard") != "standard"
+        or any(os.getenv("NEMO_" + name) != "1" for name in ("FOUR_SCATTER", "RETAIN_DOWN", "TILED_UP", "JOIN_FIRST"))
+    ):
+        p.error(
+            "--paired-adjacent requires --cold-pairs with standard DSA, --four-scatter --retain-down --tiled-up --join-first"
+        )
+    if a.cold_pairs and (
+        not (a.paired_transport or a.paired_expert or a.paired_adjacent) or a.cold_pairs < 2 or a.cold_pairs % 2
+    ):
+        p.error("--cold-pairs needs a transport, expert or DSA pair and a positive even count")
     if a.paired_expert and (
         a.paired_transport
         or not a.cold_pairs
@@ -554,7 +604,7 @@ def main():
         or os.getenv("NEMO_LOCAL_PLANS") != "1"
     ):
         p.error("--paired-expert needs one --expert-read control, --local-plans and --cold-pairs")
-    if a.paired_transport or a.paired_expert:
+    if a.paired_transport or a.paired_expert or a.paired_adjacent:
         from . import model as model_module
 
         if not (
@@ -569,6 +619,7 @@ def main():
         ):
             p.error("Paired trace comparison requires unpaired --parts at T4096 with rolling GDP")
         PairedPrefill.paired_expert = a.paired_expert
+        PairedPrefill.paired_adjacent = a.paired_adjacent
         PairedPrefill.paired_transport = a.paired_transport
         model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)

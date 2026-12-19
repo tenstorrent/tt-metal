@@ -86,6 +86,8 @@ class DSA:
     stash_up = 0
     tiled_up = False
     join_first = False
+    adjacent_schedule = None
+    adjacent_choices = ("publish", "stage", "overlap", "split")
     row_max = False
     screen_bands = False
     early_stream = False

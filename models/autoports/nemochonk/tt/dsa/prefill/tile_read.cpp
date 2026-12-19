@@ -29,6 +29,7 @@ inline void slices() {
 }
 
 void kernel_main() {
+#ifndef DSA_STREAM_UP
     const auto base = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(0));
     const auto off = get_arg_val<uint32_t>(2);
     cb_reserve_back(1, 288);
@@ -42,6 +43,7 @@ void kernel_main() {
         }
     }
     cb_push_back(1, 288);
+#endif
     if (get_arg_val<uint32_t>(5) == 32) {
         slices<32>();
     } else {

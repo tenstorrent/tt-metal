@@ -53,32 +53,57 @@ def fragment(pair, args, helpers, norm, sync):
         for c in peers:
             sources[c.x, c.y] = [len(producers), *xy, *sync(c, consumer)]
 
-    rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for c, bank, r, vc in layout.assignments:
-        stripe = d.logical_stripe(3 * bank + r)
-        rd[c.x][c.y] = [d.weights.buffer_address(), bank, r * (288 + 128) * 2048, vc, stripe, *sources[c.x, c.y]]
-        wr[c.x][c.y] = [projected.buffer_address(), stripe]
+    stream = pair.stage.adjacent_schedule in ("overlap", "split")
+    groups = 2 if pair.stage.adjacent_schedule == "split" else 1
+    flags = [("DSA_STREAM_UP", "1")] if stream else []
+    for which in range(groups):
+        cores, rd, wr = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, bank, r, vc in layout.assignments:
+            stripe = d.logical_stripe(3 * bank + r)
+            if stripe % groups != which:
+                continue
+            cores.append(c)
+            weight = [d.weights.buffer_address(), bank, r * (288 + 128) * 2048, vc]
+            rd[c.x][c.y] = [*weight, stripe, *sources[c.x, c.y]]
+            wr[c.x][c.y] = [projected.buffer_address(), stripe] + (weight if stream else [])
+        readers = core_set(cores) if groups == 2 else grid
+        if stream:
+            # The BRISC fetches X. The NCRISC streams all weights first,
+            # then writes results. Stripe parity balances both X and IQ.
+            noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+            rd_config = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=noc[which])
+            wr_config = ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=noc[1 - which]
+            )
+        else:
+            rd_config = ttnn.ReaderConfigDescriptor()
+            wr_config = ttnn.WriterConfigDescriptor()
+        kernels.extend(
+            [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(here / "tile_read.cpp"),
+                    core_ranges=readers,
+                    runtime_args=rd,
+                    defines=[("NEMO_GDP_PANELS", "1"), *flags],
+                    config=rd_config,
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(here / "tile_write.cpp"),
+                    core_ranges=readers,
+                    runtime_args=wr,
+                    compile_time_args=ttnn.TensorAccessorArgs(projected).get_compile_time_args(),
+                    defines=flags,
+                    config=wr_config,
+                ),
+            ]
+        )
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False, dst_full_sync_en=True
     )
-    kernels.extend(
-        [
-            ttnn.KernelDescriptor(
-                kernel_source=str(here / "tile_read.cpp"),
-                core_ranges=grid,
-                runtime_args=rd,
-                defines=[("NEMO_GDP_PANELS", "1")],
-                config=ttnn.ReaderConfigDescriptor(),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=str(here / "tile_write.cpp"),
-                core_ranges=grid,
-                runtime_args=wr,
-                compile_time_args=ttnn.TensorAccessorArgs(projected).get_compile_time_args(),
-                config=ttnn.WriterConfigDescriptor(),
-            ),
-            ttnn.KernelDescriptor(kernel_source=str(here / "tile_compute.cpp"), core_ranges=grid, config=compute),
-        ]
+    kernels.append(
+        ttnn.KernelDescriptor(
+            kernel_source=str(here / "tile_compute.cpp"), core_ranges=grid, config=compute, defines=flags
+        )
     )
     # The shared 48-tile CB2 is allocated first by Boundary.
     return kernels, [cb(grid, [1], 288, BF16), cb(grid, [16], 12, BF16)], [], [d.weights]

@@ -117,6 +117,7 @@ class Boundary:
         self.next_entry = False
         self.dsa_tiled_up = None
         self.dsa_first256 = False
+        self.dsa_static_tp = False
         self.extra_lag = 0
         self.entry_ahead = False
         self.mix_between = False
@@ -301,6 +302,10 @@ class Boundary:
             if self.short_fold:
                 assert self.fused_gains and self.pair_entry
                 precision.append(("NEMO_FUSED_MIX", "2") if b.precise else ("NEMO_SHORT_FOLD", "1"))
+        elif self.dsa_tiled_up is not None and self.tp_profile:
+            assert self.profile is not None and self.next_entry and self.rowwise and self.panels
+            assert not (self.streaming or self.local_w2 or self.heartbeat_lead)
+            assert rows == 384 and len(self.senders) == 2 and n == 32
         elif self.heartbeat_lead or self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
             assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
             assert n == 32 and len(self.senders) == 2 and self.depth == 16 and rows % 128 == 0
@@ -406,7 +411,12 @@ class Boundary:
             # 64-row panel boundary, including when two links split a panel.
             assert self.pull_rows in (1, 4, 8, 16)
             if self.publish_rows != 1:
-                if self.short_lag:
+                if self.dsa_static_tp:
+                    assert self.next_entry and self.dsa_tiled_up is not None and not self.streaming
+                    assert rows == 384 and previous in (256, 384) and self.depth == 12 and n == 32
+                    assert self.pull_rows == self.publish_rows == 8 and self.rowwise and self.panels
+                    assert b.chunk in (2048, 4096, 6144) and not self.local_w2
+                elif self.short_lag:
                     assert rows == 128 and self.local_w2 and self.panels and self.rowwise and self.helper_down
                 else:
                     assert (self.streaming or not self.entry) and self.rowwise and self.panels
@@ -467,6 +477,8 @@ class Boundary:
             program = ttnn.MeshProgramDescriptor()
             if self.heartbeat_lead:
                 stream_flags.append(("NEMO_HEARTBEAT_LEAD", str(self.heartbeat_lead)))
+            if self.dsa_static_tp:
+                stream_flags.append(("DSA_STATIC_TP", "1"))
             if self.causal_tp:
                 stream_flags.append(("NEMO_GDP_CAUSAL_TP", "1"))
             if self.tp_headers:

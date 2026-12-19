@@ -30,7 +30,7 @@ def sequence(sizes, windows):
     return ops
 
 
-def bind(pair, args, wide, offset, *, diagnostic=None, first256=False):
+def bind(pair, args, wide, offset, *, diagnostic=None, first256=False, profile=None):
     """Return one traceable generic_op. No KV or attention data is recomputed."""
     exchange, res, update, out = wide
     x, projected, mixed, partial, rows = args
@@ -62,6 +62,11 @@ def bind(pair, args, wide, offset, *, diagnostic=None, first256=False):
 
     sync = Sync(mesh, counters=2)
     tiled = rows == 384 and stage.tiled_up
+    schedule = stage.adjacent_schedule
+    if schedule:
+        assert schedule in stage.adjacent_choices and stage.join_first and stage.retain_down
+        assert tiled and stage.pull_rows == 8 and len(exchange.senders) == 2
+        assert res.dtype == out.dtype == BF16 and not exchange.precise
     previous = 256 if first256 else rows
     if first256:
         assert tiled and stage.join_first and not offset and rows == 384
@@ -92,6 +97,9 @@ def bind(pair, args, wide, offset, *, diagnostic=None, first256=False):
     edge.dsa_first256 = first256
     edge.local_x = core_set(pair.workers + norm)
     edge.pull_rows, edge.publish_rows = stage.pull_rows, stage.publish_rows
+    if schedule:
+        edge.dsa_static_tp = True
+        edge.publish_rows = 8
     sync.pipeline("entry", edge.helpers, "qnorm")
     sync.pipeline("qnorm", norm, "up")
     sync.pipeline("down", down.workers, "publish")
@@ -114,11 +122,41 @@ def bind(pair, args, wide, offset, *, diagnostic=None, first256=False):
     if tiled:
         qreader = parts[0][0][0]
         qreader.defines = [*qreader.defines, ("DSA_TILED_UP", "1")]
+    if profile is not None:
+        assert tiled and not diagnostic and profile.shape[-1] == 16
+        edge.profile, edge.tp_profile = profile, True
+        parts[1][1].append(cb(pair.layout.cores, [51], 1, BF16))
+        for k in parts[1][0]:
+            if Path(k.kernel_source).name == "tile_write.cpp":
+                k.defines = [*k.defines, ("NEMO_PROFILE", str(profile.buffer_address()))]
+    if schedule and schedule != "publish":
+        stage_mixed(down, parts[2])
     if stage.stash_up:
         cache_stripes(pair, norm, rows, parts[1], stage.stash_up)
     if diagnostic is not None:
         diagnostic(parts[1][0], parts[2][0])
     return edge.bind(parts, [mixed, projected])
+
+
+def stage_mixed(down, part):
+    """Share each mixed row from one immutable copy on the W2 grid."""
+    kernels, buffers, sems, _ = part
+    _, writer, _ = kernels
+    assert Path(writer.kernel_source).name == "dsa_io.cpp"
+    assert ("DSA_RETAIN_DOWN", "1") in writer.defines
+    assert len(buffers) == 4 and buffers[0].format_descriptors[0].buffer_index == 0
+    grid = down.layout.cores
+    buffers[0] = cb(grid, [0], 128, BF16)
+    buffers.append(cb(grid, [32], 16, BF16))
+    sems.append(ttnn.SemaphoreDescriptor(id=3, core_ranges=grid, initial_value=0))
+    # Runtime argument zero is the logical output stripe. Use that
+    # permutation for the physical home of each four-row run as well.
+    owners = [None] * 24
+    for core, bank, lane, _ in down.layout.assignments:
+        owners[down.decode.logical_stripe(3 * bank + lane)] = core
+    assert all(c is not None for c in owners)
+    writer.kernel_source = str(Path(__file__).with_name("staged_down.cpp"))
+    writer.common_runtime_args = coords(down.mesh, owners)
 
 
 def cache_stripes(pair, helpers, rows, part, tiles):
