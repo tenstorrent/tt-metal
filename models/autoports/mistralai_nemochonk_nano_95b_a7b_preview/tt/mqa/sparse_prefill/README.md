@@ -96,6 +96,19 @@ the pass count (stable_rows). Measured:
   (indexer_score_dsa default HiFi2, topk_large_indices bf16 only); A/B mqa_fid2.
 - Sparse attention: tf32 truncation of the fp32 O / l accumulators in each FPU rescale lost ~3.5e-4 per update
   (gain 1.002-1.004 at 8192+1024, sp_t11); now rescaled exactly on the SFPU (sp_t12).
+- Past 2048 the sparse path (exact fp32 top-2048) does not reach the fp32-selection golden either (sp_acc2, hifi4):
+  5120+640 gain 0.99694 PCC 0.99706; 9000+700 0.99657 / 0.99648; 32768+1000 0.99555 / 0.99554 (dense, mqa_fid2:
+  0.994 / 0.9957 and 1.0009 / 0.9949). Cause: the indexer inputs (bf16 qI, bfp8 kI cache) vs the golden's fp32 qI /
+  kI; the selection is that sensitive (golden with bf16-rounded scores vs fp32 golden: gain 0.992-0.993, PCC
+  0.9972-0.9976). The checkpoint's config runs the indexer in fp8 e4m3 (reference act_quant, model.py:420-422):
+  the bound past 2048 is the golden with that indexer (lead), the fp32-selection golden stays printed.
+- tt-metal #61385 rejects a cached program whose per-core runtime-arg count changes: the per-core list width is the
+  named compile-time arg LISTW (sp_acc / sp_bench died on it before).
+
+## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
+Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
+chunk, attention 24-91, combine 9.6), dense 26 / 49 / 81 / 104. 32K in one call: sparse 530, dense 258. Sparse stays
+opt-in; the indexer is the item.
 
 ## Files
 - `sparse.py`: `Indexer` (5 programs + all-gathers), `Attention`, `combine`, `sparse_attention` (the entry).
