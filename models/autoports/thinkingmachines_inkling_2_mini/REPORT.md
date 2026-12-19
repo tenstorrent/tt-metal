@@ -1,4 +1,4 @@
-Current item: size additional prompt traces at 1M and compare resumed requests | started 2026-12-19 02:33:37 UTC | next: check attention arrival and packed correction timings | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: qualify folded expert projections against all routes and independent branches | started 2026-12-19 02:39:38 UTC | next: compare measured batch costs against asynchronous SWE deadlines | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3575,3 +3575,28 @@ This .1554 device h sweep uses the same physical projection and router weights f
 The 24-visit split slightly improves agreement on the long set over the fully paired control and gives the best mean KL here. Switching at 18 or 12 loses short and long accuracy. Dense24 saves a further .969 s on the long input, but has higher short and long error. Keep split24 as a comparison for the mixed and per-stage alternatives. These are decoder diagnostics. No API change.
 
 **Prompt widths.** With the 139 recorded SWE requests, replaying the uncached length distribution using the seven current powers of two calls 419 wide traces including 30 full chunks. The measured 128 and 2048 slope at c97e3aa884e gives .197 s of fixed cost per call. Extra widths of 96,192,384 reduce that count to 337, saving up to 16.16 s in this two-task sample before allowing for width-dependent efficiency. Adding 768 gives 322. A dynamic program over all exact sums of these widths gave the same counts as the largest-first policy. The 672 extra rows need roughly 120 MB at 718.8 MB for all seven existing widths plus decoder plans, within the 310 MB free before reserving the 32 MiB byte workspace. A fourth extra width doubles that allocation for just 15 launches. Start with three, preserving working space for vLLM. Compare full new and baseline logits on non-page-aligned suffixes and following single-token decode. Estimate .06 agent h and .07 device h. Carry experiment at 72e789bd457 passed the exhaustive host comparison over both signs, 31 exponents, 1024 high fractions and 256 bytes.
+
+#### Independent attention arrivals and direct placement
+
+404dc7a1991 completed in .0173 device h with exact cache, projection and output checks for all 18 replays. Times in microseconds per isolated attention visit.
+
+| Batch | History | Common barrier | Per-head counters | Counters and direct B1 placement |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 50.286 | 47.043 | 48.013 |
+| 1 | 2048 | 60.170 | 59.964 | 57.633 |
+| 1 | 32768 | 248.571 | 240.104 | 241.262 |
+| 2 | 4096 | 138.887 | 132.603 | 132.689 |
+| 2 | 2048 | 74.016 | 70.924 | 69.955 |
+| 16 | 4096 | 480.225 | 485.708 | 475.188 |
+
+Use direct placement in the next comparison for its improvement on the 40 local visits. The projected saving is .160 ms per step on B1 32K. At B16 the alternate synchronization does not execute. At a20171660a7 B2/4/8/16 folded expert transfers saved 48/80/121/208 µs per visit, projecting 1.15/1.92/2.90/4.99 ms respectively on 24 paired visits. Build-check the combined B1/2/4/8/16 images with the scaled QKV bank and two cache schedules. Estimate .03 h agent and .02 h CPU wall.
+
+**Capacity and time control.** The final 512-row standalone global visit at 1048064 used 8192 physical addresses at a1a38dfb1d5, representative repeated prefix. Expanded 403.54 ms vs packed with scratch 417.35 ms, exact cache and output. This is not a full prefill. The linear slope projects roughly 57 minutes over eight such visits and 512 chunks, before other stages. Both joint expert and head builds passed the native relocation check (10 images split, 15 mixed, .010 wall h).
+
+**Evaluation concurrency.** The synchronized workload estimate assumes all requests arrive together. Recovered tool waits independently from the timestamps on 64 and 75 assistant steps and non-streaming completion durations, without inspecting reply contents. Total waits after the first response were 60.71 and 220.01 s, median ~.3 s, longest 31.35 s. At B4 some slots will be vacant during those waits. Estimate .08 agent h and .006 CPU h for event-driven timing on those two workloads at candidate history costs. Evaluate time to the 3000 s cap separately from overall throughput. No change to the harness timeout or score.
+
+**Recorded timing simulation.** The queue_budget tool uses only length and time information, calibration to 4b7a2a12817 engine TTFT, output rate and wall time, and fixed 3000-second deadline accounting. With the two tasks in order, the solo control at 6b2e9b058ab recovered the observed 1465.22 s to within 1 µs. The per-turn tool gaps are nonnegative. Cumulative estimates below are for 50 repetitions of each task with their measured prefix hits. This tests throughput and deadline sensitivity, not performance on the actual 100 distinct issues. New arrivals wait for the current step, prefill serializes, active decode cost follows the longest request in the next power-of-two bucket. Setup and verifier overhead are outside agent time, charged equally to tasks. Runs exceeding the deadline continue in the timing model so the projected hours do not get an artificial benefit from failures.
+
+At c97e3aa884e measured step costs, 7 widths give B1/B2/B4 28.35/30.71/24.85 h with p90 agent times of 1072/2501/4420 s. The extra widths save .279/.310/.266 h. The B4 case exceeds 3000 seconds on half the simulated tasks. This older configuration cannot meet the B4 objective. Calibration and replay took ~1 s CPU per configuration. The final forecast will use the joint measurements and the new short eval.
+
+At a1a38dfb1d5 the standalone correction window run failed the optional native conversion comparison after passing physical pages. Native changed about 1.1% of outputs. Exclude it. The exact 32768+512 wide trials measured 13.721 ms baseline, 12.730 ms deferring softmax work, 12.802 ms using the shared base for PV, 12.215 ms with staging and both options. Retain only after full coverage.
