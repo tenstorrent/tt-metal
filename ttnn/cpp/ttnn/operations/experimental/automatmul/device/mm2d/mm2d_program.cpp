@@ -419,10 +419,21 @@ static Mm2dProgram build_sparse_program(
     using RT = std::map<Core, std::vector<uint32_t>>;
     RT rt0, rt1, rtr;
     Mm2dProgram out;
+    // SPM10 (DESIGN 2.93): one in0 kernel for the senders and the receivers (mm2d_in0_sender.cpp AMM_SP_ROLE, rt 9 the
+    // role), so the program is one kernel group: tt-metal sends each kernel group's binaries once per core range of the
+    // group, and with several groups a row the separate receiver kernel (amm_sp_in0r.cpp) split the cores into two groups
+    // of several rectangles each (2.4-2.6 k cycles later kernel start, Galaxy 297309). Debug hook SP_SPLIT_IN0=1: the
+    // separate receiver kernel (the A / B)
+    const bool role = mc && debug::get_or("SP_SPLIT_IN0", "0") != "1";
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s;
         const Core cc = cores[i];
-        if (mc && x > 0) {  // SPM2: a receiver: its group's sender (NoC coordinates), the mask, the group
+        if (mc && x > 0 && role) {  // SPM10: a receiver in the in0 kernel: rt 2 / 3 its sender, 7 / 8 the mask and group
+            const Core sc = cores[i - x];
+            const auto& v = w.co.at({sc.first, sc.second});
+            rt0[cc] = {0, 0, v[0], v[1], 0, 0, 0, io.sp_addr, g, 1};
+            out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
+        } else if (mc && x > 0) {  // SPM2: a receiver: its group's sender (NoC coordinates), the mask, the group
             const Core sc = cores[i - x];
             const auto& v = w.co.at({sc.first, sc.second});
             rtr[cc] = {v[0], v[1], io.sp_addr, g};
@@ -439,6 +450,9 @@ static Mm2dProgram build_sparse_program(
                 r[3] = vb[1];
             }
             rt0[cc] = {io.a_addr, 0, r[0], r[1], r[2], r[3], Mt, io.sp_addr, g};
+            if (role) {
+                rt0[cc].push_back(0);  // SPM10: the sender's role
+            }
             out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
             out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
         }
@@ -464,11 +478,14 @@ static Mm2dProgram build_sparse_program(
     {
         KernelDescriptor k;
         k.kernel_source = kdir + "/mm2d_in0_sender.cpp";
-        k.core_ranges = hw::rects_crs(snd_cores);
+        k.core_ranges = role ? all : hw::rects_crs(snd_cores);
         k.compile_time_args = in0_ct;
         k.runtime_args = to_rt(rt0);
         k.defines = {{"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
                      {"AMM_SPARSE", "1"}, {"AMM_SP_ACC_OFF", std::to_string(sp_acc_off)}, {"AMM_SP_RD_MAX", sp_rd}};
+        if (role) {
+            k.defines.emplace_back("AMM_SP_ROLE", "1");
+        }
         if (!mc) {
             k.defines.emplace(k.defines.begin(), "SKIP_MCAST", "1");
         }
@@ -589,7 +606,7 @@ static Mm2dProgram build_sparse_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    if (mc) {  // SPM2: the receivers (kernel 3): the item list, then tt-metal's in0 receiver handshake per block
+    if (mc && !role) {  // SPM2: the receivers (kernel 3): the item list, then tt-metal's in0 receiver handshake per block
         KernelDescriptor k;
         k.kernel_source = kdir + "/amm_sp_in0r.cpp";
         k.core_ranges = hw::rects_crs(rcv_cores);
@@ -607,6 +624,8 @@ static Mm2dProgram build_sparse_program(
         k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
         k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
+    }
+    if (mc) {
         for (uint32_t i = 0; i < 2; ++i) {  // SEM_IN0_S (0), SEM_IN0_R (1)
             SemaphoreDescriptor sd;
             sd.id = i;
