@@ -17,53 +17,47 @@ namespace ttnn::operations::data_movement::detail {
 void bind_gather_tosa_operation(nb::module_& mod) {
     const auto* doc =
         R"doc(
-        Generate a tensor for which each element in the output is a subtensor of the values tensor based on the indices.
-        N is the number of batches, W the number of indices in each batch, K the range of each index and C the number data channels for each index.
+        Gathers rows of `input` along its second dimension. For every batch ``n`` and index ``w``, the output row
+        ``output[n, w, :]`` is the input row ``input[n, index[n, w], :]``.
 
-        Parameters:
-            * `input` (Tensor) - Shape([N,K,C]): The source tensor from which values are gathered.
-            * `index` (Tensor) - Shape([N,W]): A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor.
+        Args:
+            input (ttnn.Tensor): the values, in ``[N, K, C]`` format, on device.
+            index (ttnn.Tensor): the indices, in ``[N, W]`` format, on device, with the input's N, layout and memory configuration. Each index value must be in ``[0, K)``.
 
-        Output:
-            * `output` (Tensor) - Shape([N,W,C]): The gathered tensor.
+        Keyword Args:
+            memory_config (ttnn.MemoryConfig, optional): Must be `None` or the input's memory configuration. Defaults to `None`.
 
-        Keyword Arguments:
-            * `memory_config` (MemoryConfig, optional): Specifies the memory configuration for the output tensor. Defaults to `None`.
+        Returns:
+            ttnn.Tensor: the gathered values, in ``[N, W, C]`` format, with the input's dtype, layout and memory configuration.
 
-        .. code-block:: python
+        Note:
+            Supported dtypes and layouts for input tensor values:
 
-        Logic:
-            for_each(0 <= n < N, 0 <= w < W, 0 <= c < C) {
-                index_t k = tensor_read<index_t>(indices, [N,W], [n,w]);
-                REQUIRE(0 <= k && k < K);
-                in_out_t value = tensor_read<in_out_t>(values, [N,K,C], [n,k,c]);
-                tensor_write<in_out_t>(output, [N,W,C], [n,w,c], value);
-            }
+            .. list-table::
+                :header-rows: 1
 
-        Example:
+                * - Dtypes
+                  - Layouts
+                * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16
+                  - TILE, ROW_MAJOR
+                * - UINT8
+                  - ROW_MAJOR
 
-        .. code-block:: python
+            Supported dtypes and layouts for index tensor values:
 
-            import ttnn
-            import torch
+            .. list-table::
+                :header-rows: 1
 
-            N, K, C = 2, 5, 3
-            W = 4
+                * - Dtypes
+                  - Layouts
+                * - UINT16, UINT32
+                  - TILE, ROW_MAJOR
 
-            # Create a 3D input tensor
-            input_tensor = torch.randn((N, K, C), dtype=torch.bfloat16)
+            ``BFLOAT16`` input values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``. Input and index
+            tensors in TILE layout must use 32x32 tiles. Not supported on Quasar.
 
-            # Create a 2D index tensor
-            indices = torch.randint(0, K, (N, W), dtype=torch.uint16)
-
-            # Convert tensors to ttnn format
-            input_tensor_ttnn = ttnn.from_torch(input_tensor, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
-            index_tensor_ttnn = ttnn.from_torch(index_tensor, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
-
-            # Perform the gather operation
-            gathered_tensor = ttnn.tosa_gather(input_tensor_ttnn, index_tensor_ttnn)
-
-            # Equivalent to PyTorch: gathered_tensor = torch.gather(input_tensor, dim=1, index=indices.unsqueeze(-1).expand(-1, -1, C))
+        Memory Support:
+            - Interleaved: DRAM and L1
     )doc";
 
     ttnn::bind_function<"tosa_gather">(

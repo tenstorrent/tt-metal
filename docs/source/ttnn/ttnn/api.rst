@@ -483,6 +483,7 @@ Data Movement
    ttnn.tilize
    ttnn.tilize_with_val_padding
    ttnn.tilize_with_zero_padding
+   ttnn.tosa_gather
    ttnn.transpose
    ttnn.unsqueeze
    ttnn.unsqueeze_to_4D
