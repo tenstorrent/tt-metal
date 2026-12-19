@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""fz_sdpa: the column-sharded indexer selection at long context on one mesh row (1x8, fabric ring), per stage, traced us per call.
+"""fz_sdpa: the column-sharded indexer selection at long context on the 4x8 mesh (fabric ring; every mesh row runs the same R rows over
+its 8 columns, as served), per stage, traced us per call.
 
 The served decode at ~100k context runs, per index layer, after the local scores: topk_large_indices (local top-512 of the column's slots)
 -> cs_cand_pk (pack values + global ids) -> idx_push (fabric push of the 8 candidate lists to every column) -> cs_sel3 (wait for the 8
@@ -23,7 +24,7 @@ import torch
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import _cs_consts
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer_colshard import cs_cand_pk, cs_merge_fast
-from models.demos.gpt_oss.config import mesh_1x8
+from models.demos.gpt_oss.config import mesh_4x8
 from models.demos.gpt_oss.tt.ccl import CCLManager
 
 TOPK = 512
@@ -66,7 +67,7 @@ def traced_us(md, fn):
     return statistics.median(ts)
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", DEV, indirect=True)
 @torch.no_grad()
 def test_fzs_idx_long(mesh_device):
@@ -74,7 +75,7 @@ def test_fzs_idx_long(mesh_device):
 
     md = mesh_device
     rows, cols = tuple(md.shape)
-    mc, ccl = mesh_1x8(), CCLManager(md, num_links=2, topology=ttnn.Topology.Ring)
+    mc, ccl = mesh_4x8(), CCLManager(md, num_links=2, topology=ttnn.Topology.Ring)
     csh = ttnn.ShardTensor2dMesh(md, dims=(None, 0), mesh_shape=(rows, cols))
     up = lambda t, dt: ttnn.from_torch(
         t, device=md, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=csh
@@ -90,7 +91,9 @@ def test_fzs_idx_long(mesh_device):
             n = max(1024, -(-(ctx // ratio) // (cols * 32)) * 32)
             ix = _Ix(md, n_alloc, ccl, mc)
             consts = _cs_consts(md, n_alloc)
-            x = (torch.randn(cols * R, 1, 1, n, generator=g) * 3 + 4).to(torch.bfloat16)
+            x = (torch.randn(cols * R, 1, 1, n, generator=g) * 3 + 4).to(
+                torch.bfloat16
+            )  # (column c: rows c*R..c*R+R-1)
             d = up(x, ttnn.bfloat16)
             vl = up(torch.full((cols, 1, 1, 1), n, dtype=torch.int32), ttnn.uint32)
             tag = f"ratio={ratio} ctx={ctx} n_local={n} R={R}"
