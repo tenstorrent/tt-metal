@@ -16,6 +16,16 @@
 
 #define ALWI inline __attribute__((always_inline))
 
+#ifndef LLK_WORK
+// LLK_NULL_WORK (set per kernel by TT_LLK_NULL, for perf analysis only) drops the unpack, math and pack work and keeps
+// the CB, dest and semaphore syncs marked *_SYNC, so the op runs as if its LLK work took no time.
+#ifdef LLK_NULL_WORK
+#define LLK_WORK(...) { if (false) { __VA_ARGS__; } }
+#else
+#define LLK_WORK(...) __VA_ARGS__
+#endif
+#endif
+
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
@@ -80,9 +90,11 @@
 #include "ckernel_sfpu_reduce.h"
 #include "ckernel_sfpu_max_pool_indices.h"
 #endif
-#define MATH(...) __VA_ARGS__
+#define MATH(...) LLK_WORK(__VA_ARGS__)
+#define MATH_SYNC(...) __VA_ARGS__
 #else
 #define MATH(...)
+#define MATH_SYNC(...)
 #endif
 
 #ifdef TRISC_PACK
@@ -96,9 +108,11 @@
 #include "ckernel_sfpu_sigmoid.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
-#define PACK(...) __VA_ARGS__
+#define PACK(...) LLK_WORK(__VA_ARGS__)
+#define PACK_SYNC(...) __VA_ARGS__
 #else
 #define PACK(...)
+#define PACK_SYNC(...)
 #endif
 
 // Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
@@ -117,9 +131,11 @@
 #include "llk_unpack_tilize_api.h"
 #endif
 #include "llk_io_unpack.h"
-#define UNPACK(...) __VA_ARGS__
+#define UNPACK(...) LLK_WORK(__VA_ARGS__)
+#define UNPACK_SYNC(...) __VA_ARGS__
 #else
 #define UNPACK(...)
+#define UNPACK_SYNC(...)
 #endif
 
 namespace ckernel {

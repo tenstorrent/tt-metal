@@ -83,7 +83,7 @@ inline uint16_t DataflowBuffer::get_consumer_stride_tiles() const { return 1; }
 
 inline void DataflowBuffer::reserve_back_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    PACK((llk_wait_for_free_tiles<false, false, false>(logical_dfb_id_, num_entries)));
+    PACK_SYNC((llk_wait_for_free_tiles<false, false, false>(logical_dfb_id_, num_entries)));
 #else
     cb_reserve_back(logical_dfb_id_, num_entries);
 #endif
@@ -91,7 +91,7 @@ inline void DataflowBuffer::reserve_back_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::push_back_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    PACK((llk_push_tiles<false, false>(logical_dfb_id_, num_entries)));
+    PACK_SYNC((llk_push_tiles<false, false>(logical_dfb_id_, num_entries)));
 #else
     cb_push_back(logical_dfb_id_, num_entries);
 #endif
@@ -99,7 +99,7 @@ inline void DataflowBuffer::push_back_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::wait_front_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    UNPACK((llk_wait_tiles(logical_dfb_id_, num_entries)));
+    UNPACK_SYNC((llk_wait_tiles(logical_dfb_id_, num_entries)));
 #else
     cb_wait_front(logical_dfb_id_, num_entries);
 #endif
@@ -107,7 +107,7 @@ inline void DataflowBuffer::wait_front_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::pop_front_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    UNPACK((llk_pop_tiles(logical_dfb_id_, num_entries)));
+    UNPACK_SYNC((llk_pop_tiles(logical_dfb_id_, num_entries)));
 #else
     cb_pop_front(logical_dfb_id_, num_entries);
 #endif

@@ -67,7 +67,7 @@ ALWI void triangle_solve_tile(
     MATH((llk_math_triangle_solve_sfpu_tile<L_FORMAT, L_NEGATED, L_CACHED>(l1_base, idst_in, idst_out)));
     // MATH loads L from L1 itself; UNPACK pops cb_l after this call. Problem: the pop can precede MATH's last load.
     // Solution: the MATH entry posts a release when its loads have returned; UNPACK consumes it before returning.
-    UNPACK((llk_unpack_triangle_solve_wait_l_released()));
+    UNPACK_SYNC((llk_unpack_triangle_solve_wait_l_released()));
 }
 
 /**

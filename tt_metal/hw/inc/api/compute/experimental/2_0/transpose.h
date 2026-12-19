@@ -69,7 +69,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE>()));
-        MATH((llk_math_transpose_dest_init<false, true>()));
+        MATH_SYNC((llk_math_transpose_dest_init<false, true>()));
     } else {
         // Non-unpack-to-dest path (default + 8-bit integer). Unpack init is identical for both; only the
         // datacopy init's is_int_fpu_en NTTP differs (true for 8-bit integer, false for default).

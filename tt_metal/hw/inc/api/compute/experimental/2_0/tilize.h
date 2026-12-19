@@ -101,8 +101,8 @@ ALWI void tilize_block(
     }
 
     for (std::uint32_t t = 0; t < block; t++) {
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
         MATH((llk_math_eltwise_unary_datacopy<
               LLKOperand<InFormat, InShape>::descriptor,
@@ -118,8 +118,8 @@ ALWI void tilize_block(
               true /*out_of_order*/,
               PackMode::Default>(0 /*tile index*/, detail::tile_address(out, output_tile_index + t))));
 
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 

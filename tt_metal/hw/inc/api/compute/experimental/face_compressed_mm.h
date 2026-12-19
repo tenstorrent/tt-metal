@@ -259,7 +259,7 @@ ALWI void face_compressed_mm_block_uninit(const std::uint32_t in0_cb_id, const s
  * | Function   | ocb  | The identifier of the output circular buffer (CB) | uint32_t | 0 to 31     | True     |
  */
 // clang-format on
-ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK((llk_pack_init_mutex_ADC(ocb))); }
+ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK_SYNC((llk_pack_init_mutex_ADC(ocb))); }
 
 // clang-format off
 /**
@@ -282,7 +282,7 @@ ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK((llk_pack_init_mutex_ADC
 // clang-format on
 template <bool out_of_order_output = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_tile_mutex_ADC(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t output_tile_index = 0) {
-    PACK((llk_pack_mutex_ADC<is_fp32_dest_acc_en, out_of_order_output>(ifrom_dst, icb, output_tile_index)));
+    PACK_SYNC((llk_pack_mutex_ADC<is_fp32_dest_acc_en, out_of_order_output>(ifrom_dst, icb, output_tile_index)));
 }
 
 #endif  // ARCH_BLACKHOLE

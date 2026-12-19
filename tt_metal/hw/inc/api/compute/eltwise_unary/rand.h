@@ -116,7 +116,7 @@ inline uint32_t keyed_fallback_tile_seed(uint32_t seed, uint32_t tile_index) {
 ALWI void rand_keyed_tile(uint32_t idst, uint32_t seed, uint32_t tile_index, uint32_t from, uint32_t scale) {
 #ifdef ARCH_QUASAR
     // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
-    MATH(tensix_sync());
+    MATH_SYNC(tensix_sync());
     rand_tile_init(detail::keyed_fallback_tile_seed(seed, tile_index));
     rand_tile(idst, from, scale);
 #else

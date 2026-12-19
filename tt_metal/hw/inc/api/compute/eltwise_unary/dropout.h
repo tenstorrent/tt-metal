@@ -83,7 +83,7 @@ ALWI void dropout_keyed_tile(
 #ifdef ARCH_QUASAR
     constexpr uint32_t stream_seed_multiplier = 0x9E3779B9U;
     // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
-    MATH(tensix_sync());
+    MATH_SYNC(tensix_sync());
     dropout_kernel_init(seed + tile_index * stream_seed_multiplier);
     dropout_tile(idst, probability < 0x7FFFFFFFu ? probability : 0x7FFFFFFFu, scale_factor);
 #else

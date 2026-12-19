@@ -54,7 +54,7 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
         UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             true, false, icb)));
         MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
-        MATH((llk_math_transpose_dest_init<false, true>()));
+        MATH_SYNC((llk_math_transpose_dest_init<false, true>()));
     } else if (is_8bit_int) {
         // 8-bit integer (Int8/UInt8) transpose needs the int-FPU (ELWADD) A2D reconstruct path,
         // selected here via is_int_fpu_en. Ideally the LLK layer would infer this path from the
@@ -83,7 +83,7 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(icb)));
-        MATH((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
+        MATH_SYNC((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
     } else {
         UNPACK((llk_unpack_A_init<
                 BroadcastType::NONE,

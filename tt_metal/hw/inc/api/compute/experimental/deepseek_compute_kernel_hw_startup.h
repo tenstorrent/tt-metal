@@ -30,8 +30,8 @@ constexpr std::uint32_t SFPU_FPU = semaphore::UNPACK_MATH_DONE;
  */
 template <bool enable_math_reconfig_remap = true>
 ALWI void deepseek_compute_kernel_init() {
-    MATH(ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 1));
-    PACK(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
+    MATH_SYNC(ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 1));
+    PACK_SYNC(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
     compute_kernel_hw_startup(0, 0, 0);
     if constexpr (enable_math_reconfig_remap) {
         MATH((llk_math_reconfig_remap(true)));
@@ -56,8 +56,8 @@ constexpr std::uint32_t deepseek_first_present_cb() {
 ALWI void deepseek_compute_kernel_init_present() {
     constexpr std::uint32_t seed = deepseek_first_present_cb();
     if constexpr (seed != DEEPSEEK_NO_PRESENT_CB) {
-        MATH(ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 1));
-        PACK(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
+        MATH_SYNC(ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 1));
+        PACK_SYNC(ckernel::t6_semaphore_init(ckernel::SFPU_FPU, 0, 1));
         compute_kernel_hw_startup(seed, seed, seed);
         MATH((llk_math_reconfig_remap(true)));
     }
@@ -72,10 +72,10 @@ template <bool fp32_dest_acc_en = false>
 ALWI void deepseek_compute_kernel_hw_startup(std::uint32_t icb0, std::uint32_t icb1, std::uint32_t ocb) {
     UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en>(icb0, icb1)));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
     MATH((llk_math_hw_configure<fp32_dest_acc_en>(icb0, icb1)));
 
     PACK((llk_pack_hw_configure<fp32_dest_acc_en>(ocb)));
     PACK((llk_pack_init<PackMode::Default>(ocb)));
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, PackMode::Default>(ocb)));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, PackMode::Default>(ocb)));
 }

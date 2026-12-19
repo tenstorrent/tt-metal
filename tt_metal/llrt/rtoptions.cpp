@@ -80,6 +80,8 @@ enum class EnvVarID {
     TT_METAL_CHECKPOINT,            // Enable debug checkpoints
     TT_METAL_NULL_KERNELS,          // Skip kernel execution (testing)
     TT_METAL_KERNELS_EARLY_RETURN,  // Kernels return early
+    TT_METAL_LLK_NULL,              // Drop the LLK work of matching compute kernels (perf analysis)
+    TT_METAL_LLK_NULL_SKIP,         // Kernels that TT_METAL_LLK_NULL leaves unchanged
 
     // ========================================
     // MEMORY INITIALIZATION
@@ -780,6 +782,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (kernels execute fully)
         // Usage: export TT_METAL_KERNELS_EARLY_RETURN=1
         case EnvVarID::TT_METAL_KERNELS_EARLY_RETURN: this->kernels_early_return = true; break;
+
+        // TT_METAL_LLK_NULL
+        // Compute kernels whose name matches this regex drop their unpack, math and pack work and keep their syncs,
+        // so a profiled op shows how much of its time the LLK work takes. The output is wrong. Perf analysis only.
+        // Default: unset (no kernel changes)
+        // Usage: export TT_METAL_LLK_NULL=. TT_METAL_LLK_NULL_SKIP="sdpa|topk"
+        case EnvVarID::TT_METAL_LLK_NULL: this->llk_null_regex = value; break;
+        case EnvVarID::TT_METAL_LLK_NULL_SKIP: this->llk_null_skip_regex = value; break;
 
         // ========================================
         // MEMORY INITIALIZATION

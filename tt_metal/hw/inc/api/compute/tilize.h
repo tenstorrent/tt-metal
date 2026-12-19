@@ -167,8 +167,8 @@ ALWI void tilize_block(
 
     for (uint32_t t = 0; t < block; t++) {
         // Acquire dst
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
         MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
         MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
@@ -184,8 +184,8 @@ ALWI void tilize_block(
         PACK((llk_pack<true /*out_of_order*/>(0 /*tile index*/, ocb, t + output_tile_index)));
 #endif
         // Release dest
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 
@@ -355,8 +355,8 @@ ALWI void fast_tilize_block(
             uint32_t remaining = block - tiles_done;
             uint32_t chunk = (remaining > 5) ? 4 : (remaining == 5) ? 2 : remaining;
 
-            MATH((llk_math_wait_for_dest_available()));
-            PACK((llk_packer_wait_for_math_done()));
+            MATH_SYNC((llk_math_wait_for_dest_available()));
+            PACK_SYNC((llk_packer_wait_for_math_done()));
 
             if (chunk != prev_chunk) {
                 UNPACK((llk_unpack_fast_tilize_reinit_xdim(chunk)));
@@ -367,8 +367,8 @@ ALWI void fast_tilize_block(
             MATH((llk_math_fast_tilize_block_<is_fp32_dest_acc_en>(0, icb, 4)));
             PACK((llk_pack_fast_tilize_row_chunk(0, ocb, chunk)));
 
-            MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-            PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+            MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+            PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
 
             tiles_done += chunk;
         }
@@ -392,8 +392,8 @@ ALWI void fast_tilize_block(
         UNPACK(uint32_t read_tile_index = input_tile_index + packed_tiles);
         PACK(uint32_t write_tile_index = output_tile_index + packed_tiles);
 
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
         if (remaining_tiles > 2 * dest_size) {
             // Three or more dests
@@ -440,8 +440,8 @@ ALWI void fast_tilize_block(
             remaining_tiles = 0;
         }
 
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 #endif
 }

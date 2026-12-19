@@ -73,7 +73,7 @@ template <bool fp32_dest_acc_en>
 ALWI void hadamard_h128_pack_init(const uint32_t out_cb_id) {
     PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
     PACK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
 }
 }  // namespace detail
 
@@ -107,7 +107,7 @@ ALWI void hadamard_h128_init(const uint32_t in_cb_id, const uint32_t h16_cb_id, 
     UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
     UNPACK((llk_unpack_hadamard_h128_init(h16_cb_id, in_cb_id, /*h16_tile_index=*/0)));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
     MATH((llk_math_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
 
