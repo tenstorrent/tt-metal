@@ -21,6 +21,9 @@ VARIANTS = (
     "INK_MOE_GROUP",
     "INK_MOE_PLANES",
     "INK_MOE_FINE_A",
+    "INK_MOE_MASK_LOW",
+    "INK_MOE_WEIGHT_MASK",
+    "INK_MOE_MASK_BATCH",
     "INK_MOE_CACHE",
     "INK_MOE_SUM",
     "INK_MOE_AHEAD",
@@ -182,13 +185,23 @@ VARIANTS = (
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_MOE_MASK_BATCH" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
+        raise ValueError("Batched masks require masking the expert weights")
+    if "INK_MOE_MASK_LOW" in variant and "INK_MOE_PLANES" not in variant:
+        raise ValueError("Masking the lower expert term requires eight planes")
+    if "INK_MOE_WEIGHT_MASK" in variant:
+        needed = {"INK_MOE_MASK_LOW", "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A"}
+        if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
+            raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
     skip = set()
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
         skip.add("INK_CTRL_TINY")
     if rows == 1:
-        skip.add("INK_MOE_ROWSEND")
+        # Only a single row needs the two operand terms. Masking two
+        # rows is cheaper than expanding every weight in this case.
+        skip.update(("INK_MOE_ROWSEND", "INK_MOE_WEIGHT_MASK", "INK_MOE_MASK_BATCH"))
     else:
         skip.add("INK_PREFETCH_LOCAL")
         skip.update(
@@ -270,6 +283,9 @@ def visit_schedule(variant, visit):
         "INK_MOE_AHEAD",
         "INK_MOE_SUM",
         "INK_MOE_FINE_A",
+        "INK_MOE_MASK_LOW",
+        "INK_MOE_WEIGHT_MASK",
+        "INK_MOE_MASK_BATCH",
         "INK_WIDE_GATE_PAIR",
         "INK_ROW_LOCAL",
     }

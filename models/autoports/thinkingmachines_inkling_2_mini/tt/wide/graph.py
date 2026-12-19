@@ -251,6 +251,9 @@ class Workspace:
             **({"mask_ahead": True} if "INK_MOE_AHEAD" in self.variant else {}),
             **({"paired_gate": True} if "INK_WIDE_GATE_PAIR" in self.variant else {}),
             **({"fine_a": True} if "INK_MOE_FINE_A" in self.variant else {}),
+            **({"mask_low": True} if "INK_MOE_MASK_LOW" in self.variant else {}),
+            **({"weight_mask": True} if "INK_MOE_WEIGHT_MASK" in self.variant else {}),
+            **({"mask_batch": True} if "INK_MOE_MASK_BATCH" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
             fast=(

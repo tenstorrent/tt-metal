@@ -1,4 +1,4 @@
-Current item: test parallel lane sums in spare decode rows | started 2026-12-19 00:03:56 UTC | next: profile the local-mask trace at 32K | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
+Current item: test matching expert arithmetic with sparse weight masks above one row | started 2026-12-19 00:08:56 UTC | next: compare signed and shorter-term projections on full prompts | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2741,3 +2741,114 @@ At the first 37 prefix visits a CPU router-only diagnostic took .039 h. On uncha
 #### Contraction lanes in the token dimension
 
 Estimate .075 agent h and .01 device h. One and two live tokens leave enough room in a 32-row tile to expand each token into two activation terms and eight disjoint K classes. A single multiply by the original matrix then yields the same eight independent sums per term as a wide kernel grouping by contraction index modulo eight. This changes summation order from the previous four K ranges. First require that row and destination groupings give identical sums with both BF16 and binary16, and check against the full FP64 product. The decoder projection FPU floor falls from 27.31 to 3.41 µs. With the same 20.16 µs DRAM floor the theoretical gap to the measured 83.1 µs is 62.94 µs per visit, or 3.02 ms across the model. The first probe uses prebuilt input tiles and measures the multiplication alone. Account for the row preparation and final reduction in the integrated test.
+
+At 4096 tokens, 9d4659e9c54 spent 3.536 ms in QKV vs a useful bandwidth bound of .930 ms. With other costs fixed, reaching that bound would shorten 22.51 ms to 19.90 ms. Compare b5544ebef7e with the pipelined attention control over all 1,572,864 prefix positions × visits followed by the original 32K teacher-forced and resumed tests, contingent on the short and independent decode checks. Estimate .02 h analysis and .06 h device.
+
+#### 786432 capacity and 32K timing at 9d4659e9c54
+
+The larger hybrid pool left 1,082,271,744 B free per rank after capture, within 0.25% of the forecast (0.0693 device h). This run filled only 34816 positions. The B1 logits matched the first of 16 independent branches. The last cold row at each boundary also matched sequential decode, including after prefill restored the partially overwritten page. This trial deliberately retained the earlier attention schedule to measure the other changes. At B1 32K vs 546afce8913, 27.6296 to 25.6714 ms saved 1.9582 ms. Attention and output projection together saved 1.765 ms and TP 0.382 ms. The mixes and QKV regressed 0.193 ms. That falls short of the anticipated 2.5 ms net. At 32K prefill the two mix stages dropped 12.289 to 11.661 s (5.1% vs a 27% ceiling), while WO cost an additional 13.6 ms. Prefill overall took 51.3124 s vs 53.1227 s.
+
+Below, stage triplets are measured, DRAM bound and excess in microseconds. Critical-path stage totals use unrounded times for arithmetic. Layers can overlap work internally. B1 32K spends 3.5361 ms on QKV, .3573 ms on clip, 7.5656 ms on attention and 1.2965 ms on WO.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 21.4364 | 5.0212 | 23.42% |
+| 1 | 4,096 | 22.5110 | 5.2913 | 23.51% |
+| 1 | 32,768 | 25.6714 | 6.2088 | 24.19% |
+| 16 | 128 | 131.0894 | 15.5929 | 11.89% |
+| 16 | 4,096 | 147.5717 | 19.7757 | 13.40% |
+| 16 | 32,768 | 185.7921 | 32.7995 | 17.65% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 8108 / 1157 / 6951 | 5026 / 367 / 4659 | 857 / 6 / 851 | 6694 / 3041 / 3652 | 752 / 450 / 302 |
+| 1 | 4,096 | 8106 / 1157 / 6949 | 6084 / 637 / 5447 | 853 / 6 / 847 | 6691 / 3041 / 3650 | 777 / 450 / 327 |
+| 1 | 32,768 | 8102 / 1157 / 6945 | 9219 / 1554 / 7665 | 866 / 6 / 860 | 6679 / 3041 / 3638 | 805 / 450 / 355 |
+| 16 | 128 | 13263 / 1157 / 12106 | 8234 / 735 / 7498 | 3642 / 92 / 3550 | 105035 / 13158 / 91877 | 916 / 450 / 465 |
+| 16 | 4,096 | 13296 / 1157 / 12140 | 25418 / 5058 / 20359 | 3526 / 92 / 3434 | 104238 / 13018 / 91220 | 1093 / 450 / 643 |
+| 16 | 32,768 | 13250 / 1157 / 12093 | 75360 / 19738 / 55622 | 3851 / 92 / 3759 | 92346 / 11362 / 80984 | 985 / 450 / 535 |
+
+### Tokens 0 + 128
+
+Uninstrumented 0.332169 s, 0.592% useful FPU utilization. The second replay took 0.330740 s, with 0.328488 s between stage clocks. Maximum marker 1.455 µs. Maximum rank spread 0.2681 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 231.8479 | 1.3107 | 34.3649 | 197.4830 |
+| front_qkv | 45.6830 | 0.4723 | 1.5787 | 44.1044 |
+| attention | 24.7038 | 0.0159 | 0.1111 | 24.5927 |
+| mlp_mix | 10.0798 | 0.0238 | 0.5551 | 9.5246 |
+| project | 7.7402 | 0.1430 | 0.3686 | 7.3715 |
+| mlp_tp_conv | 3.9455 | 0.0000 | 0.2246 | 3.7209 |
+| attn_tp_conv | 3.8003 | 0.0000 | 0.2062 | 3.5941 |
+| other | 0.6871 | 0.0015 | 0.4513 | 0.2358 |
+
+### Tokens 0 + 4,096
+
+Uninstrumented 5.261574 s, 1.273% useful FPU utilization. The second replay took 5.257267 s, with 5.231440 s between stage clocks. Maximum marker 1.448 µs. Maximum rank spread 0.9983 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 2448.8265 | 41.9430 | 83.2216 | 2365.6049 |
+| front_qkv | 1197.3442 | 15.1130 | 17.5343 | 1179.8099 |
+| attention | 970.8905 | 4.5763 | 3.6777 | 966.3141 |
+| mlp_mix | 259.7861 | 0.7626 | 16.0402 | 243.7459 |
+| project | 200.1656 | 4.5756 | 1.8432 | 195.5900 |
+| mlp_tp_conv | 77.1796 | 0.0000 | 7.0874 | 70.0922 |
+| attn_tp_conv | 75.0163 | 0.0000 | 6.4976 | 68.5188 |
+| other | 2.2309 | 0.0015 | 0.9372 | 1.2937 |
+
+### Tokens 4,096 + 2,048
+
+Uninstrumented 2.755214 s, 1.260% useful FPU utilization. The second replay took 2.752657 s, with 2.740861 s between stage clocks. Maximum marker 1.451 µs. Maximum rank spread 0.9717 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 1217.4648 | 20.9715 | 38.3566 | 1179.1082 |
+| attention | 616.9226 | 3.5166 | 2.0193 | 613.4060 |
+| front_qkv | 598.9040 | 7.5565 | 8.7671 | 590.1368 |
+| mlp_mix | 129.9877 | 0.3813 | 8.0201 | 121.9676 |
+| project | 100.0888 | 2.2878 | 0.9216 | 97.8010 |
+| mlp_tp_conv | 38.6687 | 0.0000 | 3.5450 | 35.1237 |
+| attn_tp_conv | 37.7088 | 0.0000 | 3.2501 | 34.4588 |
+| other | 1.1158 | 0.0015 | 0.4686 | 0.6472 |
+
+### Tokens 0 + 32,768
+
+Uninstrumented 51.312399 s, 1.198% useful FPU utilization. The second replay took 51.258371 s, with 51.061989 s between stage clocks. Maximum marker 1.496 µs. Maximum rank spread 1.3238 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 19422.6314 | 335.5443 | 604.7937 | 18817.8378 |
+| attention | 17141.1317 | 115.4947 | 37.9112 | 17025.6370 |
+| front_qkv | 9580.9074 | 120.9040 | 140.2741 | 9440.6332 |
+| mlp_mix | 2079.7232 | 6.1008 | 128.3213 | 1951.4019 |
+| project | 1601.4722 | 36.6048 | 14.7456 | 1564.8673 |
+| mlp_tp_conv | 612.5357 | 0.0000 | 56.7173 | 555.8184 |
+| attn_tp_conv | 605.7332 | 0.0000 | 51.9987 | 553.7345 |
+| other | 17.8542 | 0.0015 | 7.4978 | 10.3564 |
+
+### Tokens 32,768 + 2,048
+
+Uninstrumented 3.947683 s, 1.120% useful FPU utilization. The second replay took 3.935309 s, with 3.922969 s between stage clocks. Maximum marker 1.439 µs. Maximum rank spread 0.5541 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| attention | 1775.8564 | 13.0067 | 2.9368 | 1762.8497 |
+| experts | 1240.8107 | 20.9715 | 46.8168 | 1193.9939 |
+| front_qkv | 598.8805 | 7.5565 | 8.7671 | 590.1133 |
+| mlp_mix | 130.0501 | 0.3813 | 8.0201 | 122.0300 |
+| project | 100.1199 | 2.2878 | 0.9216 | 97.8321 |
+| mlp_tp_conv | 38.4774 | 0.0000 | 3.5450 | 34.9325 |
+| attn_tp_conv | 37.6573 | 0.0000 | 3.2501 | 34.4072 |
+| other | 1.1162 | 0.0015 | 0.4686 | 0.6476 |
+
+#### Full prefix comparison at 32K
+
+The CPU reference reproduced the saved suffix, prior K/V, hidden states and logits bit for bit, 2743.10 s (.762 h vs .75 forecast). On the same FP32 MLP inputs through all 48 visits and all 33229 positions, including the suffix, the double-precision router product changed 4 of 1,594,992 expert sets. Using BF16-paired inputs changed 10 and scaled binary16 pairs changed 4. Counts were unchanged when computing sigmoid in double and rounding before the bias. The final 11 visits took .011 h to check. These are independent counterfactuals. The reference remained FP32.
+
+The actual stored choices of ef449ab7507 and 80055fa6564, as unordered sets, diverged from FP32 in 310808 of 1572864 prompt rows × visits. A total of 32042 distinct positions changed at least once. At visits 5, 11, 17, 23, 29, 35, 41 and 47 respectively, 4, 504, 1740, 7201, 6462, 11302, 10334 and 10873 sets differed out of 32768. Arithmetic outside the final router and the propagation of early changes matter much more than casting the input at that final step.
+
+#### Expert masks on the weight side
+
+At b5f804934fe (.0176 device h) the two sides of fully masked multiplication gave identical narrow results at all five visits but large differences in throughput. Median B1 stage went from 139.72 to 242.65 µs. B16 went from 4572.93 to 1435.15 µs. Keep the activation masks on one row. Switch to weight masks at larger batches and on prefill. This is also an accuracy trial, as it masks the lower term at every shape, unlike earlier full-model runs. Compared with the prior partially masked B16 block at 3177 µs for 51 experts, 1635 µs for the same visit suggests a 74 ms saving over 48 visits before accounting for different expert populations. Estimate .04 h setup and .06 device h. No default change pending full validation.
