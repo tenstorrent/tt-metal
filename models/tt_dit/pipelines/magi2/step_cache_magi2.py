@@ -249,6 +249,9 @@ class PreviewStepCache:
 
         gate = ctx.gate(0)
         hidden, hidden_traced = layers(h, 0, fn)
+        if self._trace:
+            # the statistics the head left for layer Fn are its trace's scratch: the body computes its own
+            block.drop_pending_stats(fn)
         fn_res = ttnn.subtract(hidden, head_input(h)) if gate != "cache" else None
         free(h, False)
 
@@ -282,6 +285,8 @@ class PreviewStepCache:
             self._forecaster.end(out, step)
             ctx.add_computed_step(0)
         if end < self.num_layers:
+            if self._trace:
+                block.drop_pending_stats(end)
             tail, tail_traced = layers(out, end, self.num_layers)
             free(out, out_traced)
             out, out_traced = tail, tail_traced
