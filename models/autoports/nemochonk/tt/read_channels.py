@@ -133,6 +133,21 @@ def prefix_schedules():
     return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
 
 
+def replica_schedules():
+    base = prefix_schedules()["prefix32"]
+    shared = dict(base, front_half=True, front_gate=True, front_replica=1)
+    mixed = dict(shared, input_mix=2)
+    return {
+        "prefix32": base,
+        "front_pair": dict(shared, front_replica=2),
+        "front_mix": mixed,
+        "front_pair_mix": dict(mixed, front_replica=2),
+        "front_mix16": dict(mixed, early_odd=16),
+        "front_pair_mix16": dict(mixed, front_replica=2, early_odd=16),
+        "prefix_repeat": base.copy(),
+    }
+
+
 def odd_schedules():
     base = prefix_schedules()["prefix32"]
     return {
@@ -191,5 +206,6 @@ def available():
         **prefix_schedules(),
         **drain_schedules(),
         **odd_schedules(),
+        **replica_schedules(),
         **split_expansion_schedules(),
     }

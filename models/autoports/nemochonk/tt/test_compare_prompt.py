@@ -161,6 +161,24 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_replicas(self):
+        from .read_channels import available, replica_schedules
+
+        ref = available()["prefix32"]
+        cases = replica_schedules()
+        self.assertEqual(cases["prefix_repeat"], ref)
+        self.assertEqual(len(cases), 7)
+        for key, value in cases.items():
+            self.assertEqual(available()[key], value)
+            self.assertFalse(value.get("front_probe"))
+            if key.startswith("front_"):
+                expected = dict(ref, front_replica=2 if "pair" in key else 1, front_half=True, front_gate=True)
+                if "mix" in key:
+                    expected["input_mix"] = 2
+                if key.endswith("16"):
+                    expected["early_odd"] = 16
+                self.assertEqual(value, expected)
+
     def test_odd(self):
         from .read_channels import available, odd_schedules
 
