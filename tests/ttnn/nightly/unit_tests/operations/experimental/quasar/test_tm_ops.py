@@ -662,16 +662,26 @@ def test_quasar_fold_rejects_unsupported_row_major_dtype(device, dtype, expect_e
 
 
 @pytest.mark.parametrize(
-    "layout, c",
-    [(ttnn.ROW_MAJOR_LAYOUT, 8), (ttnn.ROW_MAJOR_LAYOUT, 24), (ttnn.ROW_MAJOR_LAYOUT, 32), (ttnn.TILE_LAYOUT, 32)],
-    ids=["RM_C8", "RM_C24", "RM_C32", "TILE_C32"],
+    "layout, c, stride",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, 8, (2, 2)),
+        (ttnn.ROW_MAJOR_LAYOUT, 24, (1, 2)),
+        (ttnn.ROW_MAJOR_LAYOUT, 32, (2, 2)),
+        (ttnn.TILE_LAYOUT, 32, (2, 2)),
+    ],
+    ids=["RM_C8", "RM_C24_s1x2", "RM_C32", "TILE_C32"],
 )
-def test_quasar_fold_dram_matches_torch(device, layout, c):
+def test_quasar_fold_dram_matches_torch(device, layout, c, stride):
     # A TILE input, and a row-major row that is not DRAM-aligned (C = 8, 24), each use a writer-only L1 scratch.
-    x = torch.randn(1, 8, 64, c).bfloat16()
-    expected = x.reshape(1, 4, 2, 32, 2, c).permute(0, 1, 3, 2, 4, 5).reshape(1, 4, 32, 4 * c)
+    # RM_C24_s1x2 packs a 96 B patch, which ends partway through a 64 B cache line.
+    sh, sw = stride
+    h, w = 8, 64
+    x = torch.randn(1, h, w, c).bfloat16()
+    expected = (
+        x.reshape(1, h // sh, sh, w // sw, sw, c).permute(0, 1, 3, 2, 4, 5).reshape(1, h // sh, w // sw, sh * sw * c)
+    )
     t = ttnn.from_torch(x, layout=layout, device=device)
-    out = ttnn.to_torch(ttnn.experimental.quasar.fold(t, 2, 2))
+    out = ttnn.to_torch(ttnn.experimental.quasar.fold(t, sh, sw))
     assert torch.equal(out, expected)
 
 
