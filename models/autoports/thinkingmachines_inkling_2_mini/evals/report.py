@@ -13,8 +13,16 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
+def iter_rows(path):
+    """Read one complete logged reply at a time, including its ID lists."""
+    if path.is_file():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                yield json.loads(line)
+
+
 def read_rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+    return list(iter_rows(path))
 
 
 def write_json(path, value):
@@ -243,12 +251,15 @@ def generate(root, audit=None):
     else:
         results = harbor_trials(root, tasks, suite)
     raw_passed = {task_id for task_id, row in results.items() if row["passed"]}
-    rows = read_rows(root / "replies.jsonl")
+    rows = []
     sessions = {
         result.get("trial_name") + "__agent": task_id for task_id, result in results.items() if result.get("trial_name")
     }
     flags = []
-    for row in rows:
+    for row in iter_rows(root / "replies.jsonl"):
+        # The full log is retained for trajectory replay. Accounting only
+        # needs these fields once we finish scanning a reply.
+        rows.append({key: row[key] for key in ("usage", "elapsed_s", "first_token_s") if key in row})
         if findings := scan_reply(row):
             flags.append(
                 {

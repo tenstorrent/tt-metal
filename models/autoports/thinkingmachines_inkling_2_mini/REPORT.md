@@ -1,4 +1,4 @@
-Current item: measure corrected late projections and 42 corrected visits with scaled weights | started 2026-12-19 04:51:19 UTC | next: check paired decode head latency then full mixed precision paths | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: measure paired attention loop and bias prefetch schedules | started 2026-12-19 04:54:30 UTC | next: run the 42-visit matrix and integrated history sweep | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3105,3 +3105,16 @@ The 24-visit choice changed more than twice as many SWE sets as the 36-visit alt
 **32K scale decision.** At 67a733cc382 the unscaled six-visit prefix measured 26.843 s versus 28.469 at 6b50464382d, with 95.18% versus 96.79% top-1. The campaigns differ also in the resident unpaired attention schedule (separately checked for equality). The unscaled change did not meet the accuracy goal. The first expert difference was at visit 0, position 11220, gap .5066 ppm. There were 244853 differences total, with seven in the first six visits vs none with scaling. Compiled 20 narrow variants of the unscaled schedule with the head loop and bias prefetch without link failures (.009 CPU h). This is not an acceptance test.
 
 **Full graph attention and precision.** Estimate .04 h setup and .20 h on the device to replay the scaled twelve-visit control, two late projection variants (36 and 30 corrected expert visits), and the six-ordered prefix with 42 corrected visits. The 32K+512 global and local measurements at 1622569a969 improved from 11.613 and 1.009 to 9.313 and .773 ms. The upper estimate at 32K is 16 chunks × (6 global × 4 × 2.30 plus 30 local × 4 × .236) ms, or 1.34 s. The early global chunks are shorter so expect less. Require the same suffix logits across continuation modes in addition to comparing the precision bounds. A single ordered projection pair after the boundary costs ~.2 s in exchange for .00270 rather than .00569 whole-request mean KL in the short 30-expert test. This sweep also tests the extra attention stages with full model cache allocation.
+
+**SWE evaluation memory bound.** The two-task smoke run logged 37 MiB of replies and approximately six million prompt IDs. At the same size per trial, 100 trials would produce ~1.8 GiB of JSON and 300 million integers. A list of 300 million Python integers and pointers can alone cost ~10 GiB. Replace whole-file splitting and decoding in the score path with a line-at-a-time scan and retain only usage and timings after flagging a reply. Do not alter the archived replies, scoring populations, audit rules or engine. Estimate .04 h. Compare the entire raw and audited JSON summaries on the existing run and measure peak resident memory.
+
+The streaming scorer returned an identical summary on all 139 logged replies, including raw and audited intervals, flags, task results and server metrics. In separate Python processes peak RSS fell from 236560 to 25088 KiB (89.4% less) and elapsed time from .6500 s to .4314 s. Seven offline tests passed, including invalid trailing JSON after a valid response containing a Unicode line separator. .011 h implementation and verification. This changes only evaluation postprocessing.
+
+#### Ordinary signed BF16 QKV on long inputs, 67a733cc382
+
+Device .0765 h. Both early expert choices matched cold and resumed suffix logits exactly. The twelve ordered visits improved top-1 by ten tokens over six. They still changed 213043 expert sets against CPU and raised mean KL from .002988 at 713dae6cc26 to .010283. Prefer scaled weights.
+
+| Schedule | 128 s | 4K s | 32K s | Mean KL | p95 | Top-1 % | 128-position buckets, matches / scored |
+|---|---:|---:|---:|---:|---:|---:|---|
+| mixed12_first | 0.1725 | 2.9720 | 26.8429 | 0.0100925 | 0.0248959 | 95.18 | 1/1, 115/128, 123/128, 125/127, 51/52 |
+| mixed12_ordered | 0.1834 | 3.0162 | 27.1877 | 0.0102828 | 0.0210238 | 97.48 | 1/1, 120/128, 126/128, 126/127, 52/52 |

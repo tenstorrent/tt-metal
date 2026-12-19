@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from reply_log import Reply, pin_request
-from report import generate, read_json, read_rows, score, write_json
+from report import generate, iter_rows, read_json, read_rows, score, write_json
 from run import HERE, gpqa_question
 
 
@@ -146,6 +146,17 @@ def write_gpqa_fixture(path):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_incremental_replies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "replies.jsonl"
+            self.assertEqual(read_rows(path), [])
+            first = {"content": "a\u2028b", "prompt_token_ids": [1, 2]}
+            path.write_text(json.dumps(first, ensure_ascii=False) + "\n{", encoding="utf-8")
+            replies = iter_rows(path)
+            self.assertEqual(next(replies), first)
+            with self.assertRaises(json.JSONDecodeError):
+                next(replies)
+
     def test_gpqa_stream_end_to_end(self):
         with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), MockChat) as server:
             root = Path(temp)
