@@ -105,8 +105,10 @@ def check(
         g = edge.reference(g, w, full, pages=edge_pages)
     length = start + valid
     ids = torch.arange(length) % len(g["q"])
-    if length > len(g["q"]):
-        # Use a repeated input to the layer only. Recompute all convolutions, causal masks and logits.
+    if length > len(g["q"]) or (tail and not {"rel", "sink"}.issubset(g)):
+        # Use a repeated input only when needed. The prefill fixture omits
+        # relative and sink projections used by the absolute suffix oracle.
+        # Recompute the full physical input, including convolution and masks.
         inputs = [g[k + "_input"][ids] for k in "qkv"]
         g = {}
         self_attention(inputs, w, SimpleNamespace(**checkpoint.config), not full, g)
