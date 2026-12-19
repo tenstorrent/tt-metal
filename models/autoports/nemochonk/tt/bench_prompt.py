@@ -322,7 +322,10 @@ def main():
         "--vc-readback", action="store_true", help="Inspect incoming and active expert read channels in paired runs"
     )
     p.add_argument(
-        "--short-depth", type=int, choices=(4, 8, 12), help="Check paired T128 GDP projections before capture"
+        "--short-depth",
+        type=int,
+        choices=(4, 8, 12, 32, 33, 34),
+        help="Check paired T128 GDP projections before capture",
     )
     p.add_argument("--compare-fourth", action="store_true", help="Pair the T128 projection with fourth-stream experts")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")

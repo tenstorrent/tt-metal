@@ -2129,10 +2129,20 @@ Try tail16-third in the next full release comparison.
 T128 GDP .40 h estimated. Of 361 µs for mixed (1797633297)
 W1 takes 99, another 42 until W2 starts. Two bank passes
 at peak 88.32 µs. Keeping all 384 low tiles, i.e. 417792 B
-in shared-format L1, saves 37.79 µs of bank time at peak
+in shared-format L1, saves 19.58 µs of bank time at peak
 but does not reduce the 72.8 µs math bound. Look for
 10–20 µs/layer including earlier prefetch across 64 rows.
 T4096 MoE sender diagnostics opt-in, .12 agent h to date
 including host tests, allow .04 h device. Measure which
 of heartbeat, credit and waiting for the next W2 rows can
 explain the gap before committing to scheduling changes.
+
+02:38 UTC. T128 GDP trial codes 32–34 reuse 32 low slices
+and prefetch 0–2 X slices. Enter the second panel only after
+32 helper arrivals in each of the first two bytes. Keep the
+8-slot reader on protected layers. Also probe bits 58 and 62
+from longer scan trials since the 42 µs first panel wait can
+absorb savings on W1. Expect up to 5 µs preparation gain given
+the prior 90.68 vs 96.51 µs scan window. Corrected bank saving
+to 3 × 384 × 1088 / 64000 = 19.58 µs. Implementation and
+analysis about .038 agent h, allow .05 h for the paired job.

@@ -491,7 +491,11 @@ void kernel_main() {
                 prefetched = 0;
                 for (uint32_t step = first_block; step < 8 + NEMO_WAVE_W1; ++step) {
                     if (step >= 8) {
-                        if (start + 64 >= rows || *entry_ready < start / 64 + 2) {
+                        // Two-panel launches count all helper arrivals per byte.
+                        // A single streaming leader instead sends one credit per panel.
+                        const uint32_t required =
+                            rows == 128 ? get_arg_val<uint32_t>(sync + 1) * 0x01010000u : start / 64 + 2;
+                        if (start + 64 >= rows || *entry_ready < required) {
                             break;
                         }
                         ++prefetched;

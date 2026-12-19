@@ -150,7 +150,9 @@ class ProjectionPair:
 
     dsa_mode = 3
     short_w1_depth = 0
-    short_w1_choices = (0, 4, 8, 12)
+    # Codes 32..34 keep all 32 low-precision slices through both
+    # panels and prefetch 0..2 next-panel activation slices.
+    short_w1_choices = (0, 4, 8, 12, 32, 33, 34)
     tp_plan = "control"
     tp_profile = False
     # Pull and publication group sizes, direct W2, heartbeat lead in sender rows.
@@ -275,6 +277,12 @@ class ProjectionPair:
         rolling_w1 = bool(wave_w1 and self.mode & (1 << 66))
         if rolling_w1:
             assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
+        if short_depth >= 32:
+            assert rows == 128 and dedicated and sync.direct_groups == 5 and sync.counters == 1
+            # The first, all-BF16 layer is too large to retain.
+            if shadow:
+                wave_w1 = short_depth - 31
+            short_depth = 8
         sliced = short_depth or wave_w1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144) and not wave_w1
         assert up_layout is None or cached or sliced
@@ -509,7 +517,11 @@ class ProjectionPair:
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 # Short W1 reuses the sliced activation reader in io.cpp.
                 + ([("NEMO_ORDERED_K", "1")] if ordered and not (sliced and name == "io") else [])
-                + ([("NEMO_SHORT_W1", str(short_depth))] if short_depth and name == "block_read" else [])
+                + (
+                    [("NEMO_SHORT_W1", str(short_depth))]
+                    if short_depth and not wave_w1 and name == "block_read"
+                    else []
+                )
                 + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
                 + ([("NEMO_ROLLING_W1", "38")] if rolling_w1 and name == "io" else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
@@ -921,8 +933,8 @@ class ProjectionPair:
                 overlap_prepare=bool(self.mode & (1 << 32)),
                 reuse_tail=bool(self.mode & (1 << 33)),
                 batch_masks=direct and bool(self.mode & (1 << 57)),
-                conv_sum=direct and bool(self.mode & (1 << 58)),
-                half_decay=direct and bool(self.mode & (1 << 62)),
+                conv_sum=(direct or bool(short_depth)) and bool(self.mode & (1 << 58)),
+                half_decay=(direct or bool(short_depth)) and bool(self.mode & (1 << 62)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=(streaming or bool(short_depth)) and bool(self.mode & (1 << 44)),
