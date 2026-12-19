@@ -57,13 +57,22 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--count", type=int, default=128)
+    parser.add_argument("--reply", type=Path, help="Use a validated served reply as the teacher input")
     args = parser.parse_args()
     torch.set_num_interop_threads(1)
     prompt = complete()
     if args.output is None:
         return
     ckpt = Checkpoint(snapshot_path())
-    ids = greedy(ckpt, prompt, args.count)
+    if args.reply:
+        entry = json.loads((args.reply / "reply.json").read_text())
+        if entry["prompt"] != prompt or entry["cold"]["tokens"] != entry["warm"]["tokens"]:
+            raise ValueError("Prompt mismatch or inconsistent greedy replay")
+        ids = entry["cold"]["tokens"]
+        if not ids:
+            raise ValueError("Empty reply")
+    else:
+        ids = greedy(ckpt, prompt, args.count)
     full = torch.tensor(prompt + ids[:-1])
     start = len(prompt) - 1
     data = dict(input_ids=full, score_mask=torch.arange(len(full)) >= start, targets=torch.tensor(ids))

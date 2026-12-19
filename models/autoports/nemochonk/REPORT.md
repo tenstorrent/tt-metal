@@ -1,4 +1,4 @@
-Current item: Establish matched all-BF16 GDP and output projection controls through the serving adapter | Started 2026-12-19T04:52:30Z | Next: Check switch amplification on a complete tool exchange | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check complete tool responses in CPU free decoding and the live API | Started 2026-12-19T04:54:02Z | Next: Test whether precision sensitivity persists with valid chat framing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3536,3 +3536,24 @@ Added --bf16-head only to the diagnostic teacher runner.
 Dry-run plans match required geometries and enable full
 GDP with a 192/112 MB trace respectively. 309+7 CPU checks
 passed. Implementation .012 h.
+
+04:54 UTC. The complete tool prompt gives an opportunity
+to test greedy API generation without forcing past EOS.
+Use its exact IDs twice with an empty and populated
+prefix cache. Match prompt, response IDs and cache counters.
+Keep this separate from the original 45 stagger cases,
+which deliberately ignore EOS and enforce exact lengths.
+Generate a fresh FP32 teacher on the unmodified API reply
+if it diverges. Estimate .1 h implementation, .035 h device,
+.025 h CPU.
+
+04:55 UTC. The CPU control generated 128 greedy tokens in
+.18 h including trace replay. All 128 target IDs agreed
+between sequential and one-pass FP32. The first BF16 cast
+perturbation took .008 h. L66 changed 61 of 324 sets. L70
+mean relative residual error .03911. Here the vocabulary
+distributions are much more stable than for the incomplete
+header, KL mean/p95 .0010875/.006626 and 127/128 match.
+The framed response describes the limits of the files read.
+Added a separate cold/warm HTTP check and --reply for
+teacher generation. 311+7 CPU checks pass, .022 h host.
