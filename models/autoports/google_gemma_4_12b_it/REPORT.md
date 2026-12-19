@@ -1,4 +1,4 @@
-Status: current item: served prefill program-cache misses (tau2: 2343 misses, 1025 s of trace recapture) + fp32 check of tau2 retail trajectories | started: 2026-12-18T22:00Z | next item: attention-stage b16 window (EAGER x STOP), then final sweep + served bench + API tests on the final commit | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.05 ms/step) | long evals: GPQA-198 and tau2 done; a 40-task tau2 retail rerun (served cache-miss check, ~20 min) is running
+Status: current item: attention-stage b16 tail (attention agent window: reader balance, reducer end) | started: 2026-12-19T00:05Z | next item: final measurement run on one frozen commit (decode sweep, prefill 128-262144, long accuracy, served bench + API tests, GPQA-10) at 01:30Z | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.03 ms/step) | long evals: GPQA-198 and tau2 done
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -370,5 +370,6 @@ next to this file.
 | One binary for sliding and full layer programs | sliding↔full program transitions still cost 44–70 µs each (16 per step, ~0.9 ms = 3% at b1); a larger kernel-config ring (worker_l1_size −32 KB) clashes with the M engine's static CBs (attempt 32), merged kernels do not fit 69 KB (A14) | 2–3 h: M-engine L1 plan from the live worker L1 size, ring −32 KB |
 | Binary identity of decode with prefill (bitwise, not just top-1) | different op paths (fused decode vs ttnn prefill); resume and decode_vs_prefill agree to rounding | not planned |
 | SDPA K/V multicast along the prefill chain | chained prefill SDPA is now K/V-hop bound (55 µs vs 34 µs per step); estimate 4096@28672 61 → ~40 ms per call | 3–4 h, high risk |
+| Deeper M-engine weight prefetch during attention (b16) | in-chain attention ends ~35 µs (sliding, b16 4K) after its last KV read, and during that tail DRAM idles because the M weight ring is full (~600 bfp8 tiles per core at TH 16 ≈ 20 µs of stream). A deeper prefetch needs L1 on the M cores, but L1 is allocated in lockstep and the range above the ring is the attention arena on every core (MBuffers.big) | ~1.4 ms at b16 4K; 3–5 h (M-only arena layout or per-core allocation), high risk |
 | SWE-100 | not required by the owner | — |
 | Tau2 with the card's user simulator | the card does not name it (tau2 default gpt-4.1); no external API may be used, so the user simulator is the local model | — |
