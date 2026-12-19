@@ -326,16 +326,13 @@ ttnn::device_operation::ProgramArtifacts NlpCreateHeadsDeviceOperation::Interlea
     // - writer will wait on k_out, instead of qv
     // Neither K buffer exists otherwise; the generic transpose_wh compute kernel binds the two of them.
     if (transpose_k_heads) {
-        // For FLOAT32 input, enable fp32 dest accumulation so the JIT data-format selection
-        // resolves the unpack-dst buffer to Tf32 (10-bit mantissa) instead of Float16_b (7-bit
-        // mantissa). Mirrors the per-dtype promotion in eltwise unary/binary primitives.
+        // For FLOAT32 input, unpack K straight to a 32-bit Dest (as ttnn.transpose does): through SrcA
+        // the values would lose their low 13 mantissa bits.
         const bool fp32_dest_acc_en = input_tensor.dtype() == tt_metal::DataType::FLOAT32;
 
         ComputeHardwareConfig compute_hw{.enable_32_bit_dest = fp32_dest_acc_en};
         if (fp32_dest_acc_en) {
-            // The legacy descriptor left unpack_to_dest_mode empty (unpack to SrcA/B).  With a 32-bit dest
-            // and a Float32 input buffer the mode has to be stated explicitly; this is the same mode.
-            compute_hw.unpack_modes.emplace(K_IN, UnpackMode::UnpackToSrc);
+            compute_hw.unpack_modes.emplace(K_IN, UnpackMode::UnpackToDest);
         }
 
         // One compute spec per work-split core group: the block count is a compile-time argument, so
