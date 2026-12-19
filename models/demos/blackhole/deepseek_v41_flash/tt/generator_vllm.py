@@ -60,6 +60,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 from models.demos.blackhole.deepseek_v41_flash.tt import specso as SO
+from models.demos.blackhole.deepseek_v41_flash.tt import srv292 as SRV
 from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
 from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import (
     cont_first_on,
@@ -2695,6 +2696,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                         temps[r], ks[r], ps[r], gens[r] = samp[0][i], samp[1][i], samp[2][i], self._gen_for(p)
                     cfg = dict(temperature=temps, top_k=ks, top_p=ps, gens=gens)
                     self.spec_stats["sampled_rows"] = self.spec_stats.get("sampled_rows", 0) + len(hot)
+            if cfg is None and rows and runner.split_tail and runner.samp is not None and SRV.gsplit_on():
+                cfg = SRV.greedy_cfg(self, B)  # (DSV41_SRV292_GSPLIT: the all-greedy round takes the split round)
+                self.spec_stats["gsplit_rounds"] = self.spec_stats.get("gsplit_rounds", 0) + 1
             if os.environ.get("DSV41_VLLM_SPEC_LOG_ROUNDS") == "1":
                 logger.info(
                     f"SPECROUND k={kv} n={n} bucket={runner.bucket_for(int(base.max()) + n + 1) if hasattr(runner, 'bucket_for') else None} "
@@ -2820,7 +2824,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             ss = self.spec_stats
             logger.info(
                 f"DSV4.1 spec stats over {st['n']} rounds: round {1e3 * st['t'] / st['n']:.1f} ms, between rounds {1e3 * st['g'] / st['n']:.1f} ms (adapter: verify pre {1e3 * st['pre'] / st['n']:.2f} + post {1e3 * st['post'] / st['n']:.2f}, propose {1e3 * st['prop'] / st['n']:.2f} ms per round; plugin: verify-return -> propose {1e3 * st['rp'] / st['n']:.2f}, propose-end -> next verify {1e3 * st['pv'] / st['n']:.2f} ms per round), "
-                f"{ss['accepted'] / max(ss['rows'], 1):.2f} accepted drafts per row-round, {ss.get('acc_verified', 0) / max(ss.get('rows_verified', 0), 1):.3f} per VERIFIED row-round ({ss.get('rows_verified', 0)} of {ss['rows']} row-rounds; the others are the forced single-token first round of a request) (k={K if self.spec_adapt is None else 'adaptive k rounds ' + str(dict(sorted(self.spec.k_hist.items(), key=lambda kv_: str(kv_[0])))) + ' chosen ' + str(dict(sorted(self.choose_hist.items(), key=lambda kv_: str(kv_[0]))))}; cumulative since start; rounds per bucket {dict(self.spec_bucket_calls)}; sampled rows {ss.get('sampled_rows', 0)}, masked (grammar) rounds {ss.get('masked_rounds', 0)})"
+                f"{ss['accepted'] / max(ss['rows'], 1):.2f} accepted drafts per row-round, {ss.get('acc_verified', 0) / max(ss.get('rows_verified', 0), 1):.3f} per VERIFIED row-round ({ss.get('rows_verified', 0)} of {ss['rows']} row-rounds; the others are the forced single-token first round of a request) (k={K if self.spec_adapt is None else 'adaptive k rounds ' + str(dict(sorted(self.spec.k_hist.items(), key=lambda kv_: str(kv_[0])))) + ' chosen ' + str(dict(sorted(self.choose_hist.items(), key=lambda kv_: str(kv_[0]))))}; cumulative since start; rounds per bucket {dict(self.spec_bucket_calls)}; sampled rows {ss.get('sampled_rows', 0)}, masked (grammar) rounds {ss.get('masked_rounds', 0)}"
+                + (f", greedy split rounds {ss['gsplit_rounds']}" if ss.get("gsplit_rounds") else "")
+                + ")"
             )
             if ss.get("tail_resolved"):
                 logger.info(
@@ -2959,6 +2965,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     temps[r], ks[r], ps[r], gens[r] = samp[0][i], samp[1][i], samp[2][i], self._gen_for(p)
                 cfg = dict(temperature=temps, top_k=ks, top_p=ps, gens=gens)
                 hot_n = len(hot)
+        if cfg is None and rows4 and runner.split_tail and runner.samp is not None and SRV.gsplit_on():
+            cfg = SRV.greedy_cfg(self, B)
         return dict(
             W=W, n=n, kv=kv, B=B, Ub=Ub, runner=runner, base_runner=base_runner, row_of=row_of, X=X, base=base, force=force,
             rows=rows4, nv_l=nv_l, trimmed=trimmed, nvr=nvr, cfg=cfg, hot=hot_n, tokens_n=tokens, lz_users=lz_users, lazy_kk=lazy_kk,
