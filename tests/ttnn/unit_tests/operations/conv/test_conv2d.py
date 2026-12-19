@@ -14,6 +14,7 @@ from tests.ttnn.utils.docstring_support import (
     docstring_sharded_params,
     interleaved_memory_config,
 )
+from tests.ttnn.unit_tests.operations.conv.conv_test_utils import docstring_sharded_input_config
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -324,20 +325,6 @@ def test_prepare_conv_weights_rejects_zero_params(device, override, field, expec
 _DOC_BATCH, _DOC_OUT_CHANNELS, _DOC_HEIGHT, _DOC_WIDTH = 1, 64, 8, 8
 
 
-def _docstring_sharded_input_config(memory_layout, buffer_type, rows, channels):
-    """A two- or four-core shard spec over the flattened [1, 1, N * H * W, C] input."""
-    if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        end, shard_shape = (1, 0), (rows // 2, channels)
-    elif memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        end, shard_shape = (1, 0), (rows, channels // 2)
-    else:
-        end, shard_shape = (1, 1), (rows // 2, channels // 2)
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*end))})
-    return ttnn.MemoryConfig(
-        memory_layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
-    )
-
-
 def _docstring_conv2d(
     device,
     *,
@@ -418,7 +405,7 @@ def test_conv2d_docstring_sharded_inputs(device, memory_layout, buffer_type):
     """Runs every input shard layout the ttnn.conv2d docstring lists."""
     check_readable(memory_layout, buffer_type)
     rows = _DOC_BATCH * _DOC_HEIGHT * _DOC_WIDTH
-    memory_config = _docstring_sharded_input_config(memory_layout, buffer_type, rows, 64)
+    memory_config = docstring_sharded_input_config(memory_layout, buffer_type, rows, 64)
     _docstring_conv2d(device, in_channels=64, input_memory_config=memory_config)
 
 
