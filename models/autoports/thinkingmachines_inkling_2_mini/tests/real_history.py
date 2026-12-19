@@ -245,7 +245,7 @@ def run(mesh, options):
 
     plans = {
         b: [Plan(net, cache, b, context, profile=profile, variant=variant(b), hybrid=True) for profile in (False, True)]
-        for b in (1, 16)
+        for b in ((1, 2, 4, 8, 16) if options.all_buckets else (1, 16))
     }
     seq = Sequence(net, cache, context, variant(16), hybrid=True, widths=(128, 2048))
     out = net.tail.allocate(1, LOCAL)
@@ -282,7 +282,8 @@ def run(mesh, options):
         results = []
         for b, (normal, profile) in plans.items():
             results.append(measure(profile, normal, tokens[:b], pos, table[:b], pool))
-        torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
+        for small in results[:-1]:
+            torch.testing.assert_close(small, results[-1][: len(small)], rtol=0, atol=0)
         print("shared row exact", pos, flush=True)
         if not options.last_row:
             return
@@ -304,7 +305,8 @@ def run(mesh, options):
             terminal(profile, normal, tokens[:b], pos, branches[:b], restore, pool)
             for b, (normal, profile) in plans.items()
         ]
-        torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
+        for small in results[:-1]:
+            torch.testing.assert_close(small, results[-1][: len(small)], rtol=0, atol=0)
         torch.testing.assert_close(last, results[0], rtol=0, atol=0)
         restored = seq.forward(ids, start, table, None, out)
         torch.testing.assert_close(restored, last, rtol=0, atol=0)
@@ -359,6 +361,7 @@ def run(mesh, options):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--all-buckets", action="store_true")
     parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--chunk-trace", action="store_true")
     limits = (65536, 131072, 262144, 524288, 786432, CONTEXT)
