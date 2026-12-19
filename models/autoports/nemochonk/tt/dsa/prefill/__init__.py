@@ -162,6 +162,7 @@ def bind(
     relay_ring=False,
     peer_signals=False,
     relay_prefetch=False,
+    mask_pairs=False,
     window_stream=False,
     pilot_bins=False,
     handoff_tail=False,
@@ -234,6 +235,9 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if mask_pairs:
+        assert relay_ring and pair_stream and window_stream and key_masks
+        assert screen_rows and probe is None and not (relay_prefetch or preload_scores or split_suffix)
     if relay_prefetch:
         assert relay_ring and peer_signals and lookahead and prefetch_index
     if peer_signals:
@@ -948,6 +952,8 @@ def bind(
 
     def kernel(name, args, config, grid=cores, extra=()):
         defines = cache_options + list(extra)
+        if mask_pairs and name in ("read.cpp", "write.cpp"):
+            defines.append(("MASK_PAIRS", "1"))
         if relay_prefetch and name == "read.cpp":
             defines.append(("RELAY_PREFETCH", "1"))
         if record is not None and name == "read.cpp":

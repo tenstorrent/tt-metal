@@ -25,6 +25,9 @@
 #endif
 #endif
 #endif
+#ifdef MASK_PAIRS
+#include "mask_pairs.hpp"
+#endif
 #include "../cache_io.hpp"
 #include "norm_input.hpp"
 
@@ -574,6 +577,9 @@ void kernel_main() {
 #endif
 #endif
             uint32_t next = lo;
+#ifdef MASK_PAIRS
+            const auto paired_end = lo + mask_pairs::limit(end, nr, start + i - lo + 4, hi - lo);
+#endif
 #endif
 #ifndef PEER_INDEX
 #ifdef INDEX_BURST
@@ -823,6 +829,39 @@ void kernel_main() {
 #ifdef PREFETCH_INDEX
                 // The preceding tile needs no more keys. Its compaction
                 // can run while the bank requests are in flight.
+#ifdef MASK_PAIRS
+                // Both scores are already backed by two published key pages.
+                // Skip the following ring tick only if it has no group DMA,
+                // credit or registration work, including shifted group starts.
+                static_assert(delay == 64 && step == 32 && ring::KEYS == 192);
+                if (from_ring && k + 64 <= end_shared && !((next - lo) & 32u) && next < paired_end &&
+                    (k - begin_shared + 32) % ring::KEYS != 0) {
+#ifdef SCAN_PROFILE
+                    const auto before = stamp();
+#endif
+                    cb_wait_front(SECOND_LOGITS, 2);
+#ifdef SCAN_PROFILE
+                    const auto ready = stamp();
+                    stall += ready - before;
+#endif
+                    const auto hist = get_read_ptr(CUTOFF) + 65536;
+                    mask_pairs::consume_pair<1>(
+                        next - lo, start + i - lo, hi - lo, hist + 65536, hist, sizes, threshold, counters);
+                    next += 64;
+                    k += 32;
+#ifdef SCAN_PROFILE
+                    const auto after = stamp();
+                    consume_time += after - ready;
+#endif
+                    if (!((next - lo) & 2047u)) {
+                        share_cutoff<1>(id, next - lo, end, nr, sizes, threshold);
+                    }
+#ifdef SCAN_PROFILE
+                    cutoff += stamp() - after;
+#endif
+                    continue;
+                }
+#endif
                 if (!s.early && k >= lo + delay) {
                     for (uint32_t j = 0; j < step; j += 32) {
                         ingest(next);

@@ -96,6 +96,7 @@ def main():
         "relay_ring",
         "peer_signals",
         "relay_prefetch",
+        "mask_pairs",
         "window_stream",
         "pilot_bins",
         "balance_tail",

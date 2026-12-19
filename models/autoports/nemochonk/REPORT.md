@@ -1,4 +1,4 @@
-Current item: Separate diagnostic timer allocations by MoE worker role | Started 2026-12-19T00:09:14Z | Next: Verify FP32 gates and full-scale normalization across buckets | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Test compact index masks on the 811K replay | Started 2026-12-19T00:11:28Z | Next: Compare four full-model normalization profiles | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1673,3 +1673,16 @@ B16 DSA unpack trial .04 h estimate, .024 h implementation. Normalized W1 math 2
 For non-gate RMS normalization the same ten-bit truncation affects the scalar bcast once per layer, up to ~.1% before BF16 rounding. Try the FP32 scalar path for all exact wide reads with the same mean and epsilon. Replaces one scalar broadcast and three binary tiles with a single word mailbox transfer and three scalar multiplies. If this saves even 100 cycles per decode boundary, ~5 µs total, or reduces end-to-end drift, compare on the server. Estimate .085 h implementation + .1 h device. Probe decode, prompt and combined, including the independent shortcut change.
 
 00:09 UTC, 19 December. 1797638836 4d3c08654b, 77 s. Calibrated 3-bit shortcut with the new scalar and no other normalization changes passes short (.001533/.004435, 98.96%) but fails 32K KL mean .0040044 and agent p95 .0101345. Do not select. Check full normalization, 7 bits and previous arithmetic. 1797638914 same commit (12 s) B2 passes both full and traced, then static audit stopped B4 before submission. Diagnostic CB28 covers a broad range and aliases 64 B of CB6 on (0,0) at offset 446208. Use per-role ranges as at B1. No change to the checker or shipping program. Estimate .015 h, actual .006 h plus replay.
+
+### 00:11 UTC • Gate residual and long attention
+
+The full-scale three-bit split recovers L5 P64 twice (1797638949).
+A seven-bit high part still selects 78 over 357 by 0.00000583
+(1797638958, 15/16). Reject it. The three-bit route alone on the
+149 KiB profile misses 32K mean KL (0.0040044) and agent p95 (0.0101345,
+1797638836). Test normalization at all stages, decode alone, and with
+additional recurrent protection on the compact profile (estimate 0.20 h).
+In parallel, the mask packing simulation found 27,064/155,470 pairs
+eligible for compaction. Even a 17% reduction in that traffic can only
+help the part of the 14.151 s replay limited by those loads. Budget
+0.15 h to measure it and check selection.

@@ -106,6 +106,7 @@ class DSA:
     relay_ring = False
     peer_signals = False
     relay_prefetch = False
+    mask_pairs = False
     window_stream = False
     pilot_bins = False
     balance_tail = False
@@ -302,6 +303,7 @@ class DSA:
                     relay_ring=self.relay_ring,
                     peer_signals=self.peer_signals,
                     relay_prefetch=self.relay_prefetch,
+                    mask_pairs=self.mask_pairs,
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,
                     balance_tail=self.balance_tail,

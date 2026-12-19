@@ -9,6 +9,9 @@
 #include "pilot.hpp"
 #endif
 #endif
+#ifdef MASK_PAIRS
+#include "mask_pairs.hpp"
+#endif
 #include "merge.hpp"
 #ifdef OWN_QUERIES
 #include "owner.hpp"
@@ -318,7 +321,21 @@ inline void index(
 #if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
         uint32_t wait = 0;
 #endif
+#ifdef MASK_PAIRS
+        const auto paired_end = mask_pairs::limit(origin + first + nr, nr, first, end);
+#endif
         for (uint32_t k = 0; k < end; k += 32) {
+#ifdef MASK_PAIRS
+            if (k < paired_end) {
+                cb_wait_front(LOGITS, 2);
+                mask_pairs::consume_pair<0>(k, first, end, data, hist, sizes, threshold, perf);
+                if (!((k + 64) & 2047u)) {
+                    share_cutoff<0>(id, k + 64, origin + first + nr, nr, sizes, threshold);
+                }
+                k += 32;
+                continue;
+            }
+#endif
 #if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
             const auto before = stamp();
 #endif

@@ -1193,3 +1193,51 @@ page on four ranks, with an independent host score and mask check.
 Estimated 0.2 h study plus 0.5–0.8 h implementation through production
 integration. Actual through this isolated CPU-tested probe was 0.11 h
 (23:55–00:02 UTC).
+
+1797638775 was exact on four ranks. The measured cost fell from
+695.53 to 650.17 cycles per page. The resulting 0.27 µs/query upper
+bound is smaller than the opportunity below, so this remains an
+isolated probe.
+
+## Consuming masked scores in pairs
+
+1797637109 put the slowest worker on the last shard in every captured
+layer. Its stream included 2.74 µs/query of score consumption and
+0.90 µs/query waiting for scores. The FP32 workload model from
+1797603235, sampling eight queries per 32 across eight layers, predicted
+no candidates on 94% of the four-row groups on shards 0–4 after key
+8192 and 66–78% on shard 5. It does not simulate exact SFPU rounding.
+A reduction of 110–210 cycles/page would free 0.66–1.26 µs/query on
+a 4160-page stream, of which the score unit may hide a substantial part.
+
+`--mask-pairs` requires the six-shard relay with masked scores,
+paired TRISC, and zero-lag checkpoints. Each mover waits for two
+adjacent complete score tiles and checks the eight mask halfwords for
+its four rows. It still appends keys in page and bit order using the
+exact scalar threshold. At most 32 records can arrive on one page.
+If occupancy exceeds 4032, the original consumer performs that page
+and any necessary compaction. This preserves both the compaction and
+cutoff boundaries. No pair includes the final or causally masked page.
+The pilot uses an even number of pages. A pair starts at an even
+offset in the four-slot score queue, so its second page cannot wrap.
+
+BRISC handles complete pairs from the start. NCRISC keeps the original
+two-page lookahead and only pairs reads inside the shared interval.
+It never skips a six-page request, a release, or the transition to a
+private page. Both consumers enter every 2048-key checkpoint in the
+original order. No table, cache or L1 allocation changes.
+
+CPU comparison against the original selector covered 155470 pairs,
+including 27064 calls close to compaction. Sizes and thresholds agreed
+after every pair, and 1698 checks compared the entire candidate and
+scratch allocation. This used both address and undefined behavior
+sanitizers. The scheduler model completed 182918144 score pages with
+84690765 BRISC and 72060542 NCRISC pairs, including 166212 checkpoint
+checks. The descriptor mock checked 256 rank programs with both
+BF16 and compact caches, with and without handoff. Only the two
+data mover defines changed. Test on the board using the previous
+relay prefetch command with `--mask-pairs` replacing `--relay-prefetch`.
+Require the original output, ID, cache and event validations.
+
+Estimated 0.30–0.45 h for the paired selector. Actual CPU work
+including diagnosis, wiring and checks was 0.14 h (00:02–00:10 UTC).
