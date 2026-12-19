@@ -1,4 +1,4 @@
-Current item: review SWE trials 25 onward with FP32 512K now ready | started 2026-12-19 15:43:46 UTC | next: measure four-worker throughput and check all new reply flags | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: audit SWE trial 34 onward and investigate reply flags | started 2026-12-19 16:54:38 UTC | next: verify the next batch of solves and failed tests | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,24 +111,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 15:43:46 UTC
+## Run cost at 2026-12-19 16:54:38 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,373.2916 API-equivalent · 2,585,644,925 tokens
+$1,373.5519 API-equivalent · 2,586,076,599 tokens
 
-24.3543 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+25.5355 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2571412881 | 2551358582 | 0 | 4775152 | 2576188033 | 1371.9839 | 108.8345 |
+| gpt-6.3-astra | 2571843165 | 2551784583 | 0 | 4776542 | 2576619707 | 1372.2442 | 110.0157 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
+| Total (elapsed) | 2581248400 | 2560975087 | 0 | 4828199 | 2586076599 | 1373.5519 | 25.5355 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1082802090 | 1074853899 | 0 | 1826180 | 1084628270 | 566.5743 | 24.3543 |
+| main | 1083232374 | 1075279900 | 0 | 1827570 | 1085059944 | 566.8346 | 25.5355 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 545567304 | 540946882 | 0 | 1064281 | 546631585 | 295.9134 | 23.6883 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -137,7 +137,7 @@ $1,373.2916 API-equivalent · 2,585,644,925 tokens
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.7637 |
-| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
+| Total (elapsed) | 2581248400 | 2560975087 | 0 | 4828199 | 2586076599 | 1373.5519 | 25.5355 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -594,8 +594,9 @@ $1,373.2916 API-equivalent · 2,585,644,925 tokens
 | audit SWE-100 first ten and bound the next B1 decode improvements | 26642924 | 26332960 | 0 | 70849 | 26713773 | 15.5685 | 0.5708 |
 | audit long trials and stage the next exact single-user probes | 1230950 | 1190838 | 0 | 5712 | 1236662 | 0.7921 | 1.6660 |
 | reconcile SWE-10 timing and verifier outcomes | 644574 | 631788 | 0 | 3060 | 647634 | 0.4774 | 0.1219 |
-| audit SWE tasks 11 to 20 and monitor four-worker throughput | 30673750 | 30120587 | 0 | 77322 | 30751072 | 19.5664 | 1.9512 |
-| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
+| audit SWE tasks 11 to 20 and monitor four-worker throughput | 30673750 | 30120587 | 0 | 77322 | 30751072 | 19.5664 | 1.9513 |
+| review SWE trials 25 onward with FP32 512K now ready | 430284 | 426001 | 0 | 1390 | 431674 | 0.2603 | 1.1811 |
+| Total (elapsed) | 2581248400 | 2560975087 | 0 | 4828199 | 2586076599 | 1373.5519 | 25.5355 |
 
 <!-- /measured-costs -->
 
@@ -2557,3 +2558,5 @@ The CPU reference at 524,749 tokens completed all 48 visits in 74,344.04 s (20.6
 
 - An offline review of the 32K top-1 deficit found that inactive QK clipping scales by .99999994. Restoring unity and the active epsilon in a simulation reduced the affected signal's median error .113 to .061 ppm. A larger candidate is W2, where direct ordered visits accumulate across experts inside the matrix engine. Per-expert independent FP32 accumulation reduced isolated error from 2.823 to .611 ppm in earlier Blackhole tests. A new W2-only probe keeps W13 and dot ordering unchanged. Linked 82 offline images. The simulation still has a ~2 ppm split operand floor and no guarantee of four more top-1 matches. Actual .27 agent h. Estimate .1 h for first on-device measurement.
 - The 24 folded prefill visits need at least 3.125 ms saved each per 2,048 rows to gain 1.2 s at 32K. Pack 15 rows per partition when possible, combine W2 triples into nine bursts, stagger independent router reads, expand the next W13 triple early. Modeled 32K savings .63/1.03/1.28 s under constrained/central/favorable assumptions, no 128 change. 100 offline builds, disabled path byte-identical and no CB size change. Actual .36 agent h including .14 h for bounds. Estimate .15 h for first isolated device measurement. Neither proposal changed serving.
+
+**Review through trial 33.** 24 raw solves, 19 clean after excluding 5 fetched fixes. 5 agent timeouts, counted by verifier outcome. django-13551 and django-13121 used upstream changes. The latter adapted an upstream patch by hand after git apply failed. django-12143 passed all 53 checks despite timeout. This accounted for the third incomplete stream. Overall known output 58.66 tokens/s at 5.49 h.
