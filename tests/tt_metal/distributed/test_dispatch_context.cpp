@@ -1702,8 +1702,10 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
     Finish(mesh_device_->mesh_command_queue(0));
 
     constexpr uint32_t kDoneValue = 0xd0e0d0e0;
-    // About a second on BH, longer than bringing up the dispatch firmware.
-    constexpr uint32_t kDelayCycles = 1'500'000'000;
+    // About a second on BH. The simulator advances one cycle per host poll, so it gets a million: still many times a
+    // whole SD -> FD -> SD round trip there (about 15k cycles). Either way the check before the transition below
+    // fails if the delay was too short to keep the workload in flight.
+    const uint32_t kDelayCycles = rt_options.get_simulator_enabled() ? 1'000'000 : 1'500'000'000;
 
     Program program = CreateProgram();
     auto kernel = CreateKernel(
@@ -1717,6 +1719,17 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
 
     experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(mesh_device_.get());
     EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    // The workload must still be running when the transition starts, or this test checks nothing.
+    for (IDevice* device : mesh_device_->get_devices()) {
+        uint32_t marker = 0;
+        cluster.read_core(
+            &marker,
+            sizeof(marker),
+            tt_cxy_pair(device->id(), device->worker_core_from_logical_core(core)),
+            marker_addr);
+        ASSERT_NE(marker, kDoneValue) << "SD workload finished before the transition on device " << device->id()
+                                      << "; the delay is too short to test the drain";
+    }
     experimental::DispatchContext::get().initialize_fast_dispatch(mesh_device_.get());
 
     // Read straight from L1 so the check does not depend on the FD queues working.
@@ -1789,8 +1802,11 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
     Finish(busy_mesh->mesh_command_queue(0));
 
     constexpr uint32_t kDoneValue = 0xd0e0d0e0;
-    // About a second on BH, longer than bringing up the dispatch firmware.
-    constexpr uint32_t kDelayCycles = 1'500'000'000;
+    // About a second on BH. The simulator advances one cycle per host poll, so it gets a million: still many times a
+    // whole SD -> FD -> SD round trip there (about 15k cycles). Either way the check before the transition below
+    // fails if the delay was too short to keep the workload in flight.
+    const uint32_t kDelayCycles =
+        MetalContext::instance().rtoptions().get_simulator_enabled() ? 1'000'000 : 1'500'000'000;
     auto make_workload = [&](const std::string& kernel_path, const std::vector<uint32_t>& rt_args) {
         Program program = CreateProgram();
         auto kernel = CreateKernel(
@@ -1809,13 +1825,17 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
 
     experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(busy_mesh.get());
     EnqueueMeshWorkload(busy_mesh->mesh_command_queue(0), delayed, false);
-    experimental::DispatchContext::get().initialize_fast_dispatch(session_mesh.get());
-
     // Read straight from L1, since B's queues are not the ones that were drained.
     IDevice* busy_device = busy_mesh->get_devices()[0];
+    const tt_cxy_pair busy_core(busy_device->id(), busy_device->worker_core_from_logical_core(core));
     uint32_t marker = 0;
-    cluster.read_core(
-        &marker, sizeof(marker), tt_cxy_pair(busy_device->id(), busy_device->worker_core_from_logical_core(core)), marker_addr);
+    // B's workload must still be running when the transition starts, or this test checks nothing.
+    cluster.read_core(&marker, sizeof(marker), busy_core, marker_addr);
+    ASSERT_NE(marker, kDoneValue) << "submesh B's SD workload finished before the transition; the delay is too short "
+                                     "to test the wait";
+    experimental::DispatchContext::get().initialize_fast_dispatch(session_mesh.get());
+
+    cluster.read_core(&marker, sizeof(marker), busy_core, marker_addr);
     EXPECT_EQ(marker, kDoneValue) << "submesh B's SD workload was still running when FD came up from submesh A";
 
     experimental::DispatchContext::get().terminate_fast_dispatch(session_mesh.get());
