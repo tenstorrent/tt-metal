@@ -309,7 +309,8 @@ Tensor create_tt_tensor_from_host_data(
                 const HostBuffer unread =
                     *HostTensor::allocate_for_overwrite(spec).buffer().get_shard(distributed::MeshCoordinate(0, 0));
                 return Tensor(host_tensor_from_buffer_with_topology(
-                                  mapped.host_tensor().buffer().transform([&](const HostBuffer&) { return unread; }),
+                                  mapped.host_tensor().buffer().transform(
+                                      [&](const HostBuffer&) { return HostBuffer(unread); }),
                                   spec,
                                   mapped.tensor_topology()))
                     .to_device(device, spec.memory_config(), cq_id);
