@@ -400,6 +400,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   B=16 decode at 2800-7000 tokens: 16.66 vs interim 19.60 ms/step (rc_decode3). To opt out: NEMO_MQA_EXP=noqlnx
   (fused without qlnx) or NEMO_DECODE_MQA=interim. The next served run (API + swe100 at the L1_SMALL fix) is its first
   served run.
+- 15:29Z Host memory pressure reached 47 % again during moe_final3, even with the drop at job start. Cause, measured:
+  1.15M file refaults and 1.0M direct-reclaim pages per 10 s. The job loads the whole model several times in a row, and
+  each load streams 117.6 GB through an inactive file LRU of ~105 GB, so it evicts its own pages before the next load.
+  Fixes:
+  - 45665b94bbd: every weight-cache file is evicted from the page cache right after it is loaded (common.cached, MoE
+    expert rows, MQA prefill weights). Weights live on the device; the host copy is read once per process.
+  - For jobs at older commits, my watcher drops the weight cache whenever pressure passes 15 %. At 15:30:54 it took
+    the pressure from 33 % to 5 % within 20 s.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
