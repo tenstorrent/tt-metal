@@ -4,6 +4,9 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "multi.hpp"
+#ifdef NEMO_SHARED_BUS
+#include "multi_pull.hpp"
+#endif
 #ifdef NEMO_EARLY_TP
 #include "../batch/early_tp.hpp"
 #endif
@@ -11,6 +14,14 @@ constexpr uint32_t row_arg = 8;
 constexpr uint32_t peer_arg = 8 + batch;
 uint64_t addr(uint32_t xy, uint32_t address) { return get_noc_addr(xy >> 16, xy & 65535, address); }
 uint64_t row(uint32_t u, uint32_t offset) { return addr(get_arg_val<uint32_t>(row_arg + u), offset); }
+#ifdef NEMO_DISTRIBUTE_ACTS
+// For each term the row permutation is bijective, so a fast producer
+// cannot overwrite another user's activation, even across both halves.
+constexpr uint32_t owner(uint32_t u, uint32_t e) {
+    static_assert(batch == 16 && routers == 1 && NEMO_MOE_PIPELINE);
+    return (u + 3 * e) % batch;
+}
+#endif
 void wait(uint32_t id, uint32_t n) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)), n);
 }
@@ -267,6 +278,26 @@ void kernel_main() {
         tape.mark(1);
     }
     if constexpr (role == shared) {
+#ifdef NEMO_SHARED_BUS
+        // X has arrived. Fill complete W2 or expansion queues over NoC0
+        // while the NoC1 reader finishes W1. All three W2 columns fit
+        // before the shared activation exchange can release the consumer.
+        static_assert(batch == 16 && role == shared && NEMO_SHARED_BUS <= 3);
+        const auto base = get_arg_val<uint32_t>(peer_arg + 32);
+        const auto stripe = get_noc_addr_from_bank_id<true>(slot / 4, base) + (slot % 4) * 264 * 2048;
+#if NEMO_SHARED_BUS & 1
+        for (uint32_t c = 0; c < 3; ++c) {
+            pull<3, 32, 2048>(stripe + (96 + 32 * c) * 2048);
+            tape.mark(7 + c);
+        }
+#endif
+#if NEMO_SHARED_BUS & 2
+        for (uint32_t c = 0; c < 3; ++c) {
+            pull<5, 24, 2048>(stripe + (192 + 24 * c) * 2048);
+            tape.mark(10 + c);
+        }
+#endif
+#endif
         cb_reserve_back(2, 32 * batch);
         cb_wait_front(16, batch);
         tape.mark(2);
@@ -481,7 +512,12 @@ void kernel_main() {
                 ckernel::mailbox_write(target, weights[u * 16 + e]);
                 cb_wait_front(17, 1);
 #endif
-                noc_async_write(get_read_ptr(17), row(u, acts + e * 2048 + slot * 64), 64);
+#ifdef NEMO_DISTRIBUTE_ACTS
+                const auto dest = owner(u, e);
+#else
+                const auto dest = u;
+#endif
+                noc_async_write(get_read_ptr(17), row(dest, acts + e * 2048 + slot * 64), 64);
 #if NEMO_PUBLISH & 4
                 if (!last) {
                     noc_async_writes_flushed();
@@ -499,6 +535,16 @@ void kernel_main() {
                 }
 #endif
             }
+#if NEMO_HALF_ROW && defined(NEMO_DISTRIBUTE_ACTS) && defined(NEMO_SKIP_INACTIVE)
+            // Masked rows omit at least terms 4 and 9. Retain both
+            // counter contributions after any dummy term has drained.
+            if (idle & (1u << u)) {
+                for (uint32_t group = u * 2; group < u * 2 + 2; ++group) {
+                    noc_semaphore_inc(
+                        addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(1 + group / 5)), 1u << (6 * (group % 5)));
+                }
+            }
+#endif
             tape.mark(4 + u / 2);
 #if NEMO_MOE_PIPELINE
 #if !NEMO_HALF_ROW
@@ -562,7 +608,30 @@ void kernel_main() {
                 wait(5, u * parts + i + 1);
 #endif
                 cb_reserve_back(2, tiles);
-#if NEMO_BATCH_IDLE && defined(NEMO_EARLY_TP)
+#ifdef NEMO_DISTRIBUTE_ACTS
+                // Rotate request order across readers, preserving the term
+                // order in CB2. Only term zero can be live on a masked lane.
+                constexpr uint32_t terms = 10 / parts;
+                const auto dst = get_write_ptr(2);
+#ifdef NEMO_SKIP_INACTIVE
+                const bool masked = idle & (1u << u);
+                if (masked) {
+#if NEMO_BATCH_IDLE != 2
+                    if (!i) {
+                        noc_async_read_one_packet(row(owner(u, 0), acts), dst, 2048);
+                    }
+#endif
+                } else
+#endif
+                {
+                    for (uint32_t j = 0; j < terms; ++j) {
+                        const auto offset = (slot + j) % terms;
+                        const auto e = i * terms + offset;
+                        noc_async_read_one_packet(row(owner(u, e), acts + e * 2048), dst + offset * 2048, 2048);
+                    }
+                }
+                noc_async_read_barrier();
+#elif NEMO_BATCH_IDLE && defined(NEMO_EARLY_TP)
                 // The ordinary masked path consumes only the first product.
                 // Full bypass consumes no activation, but the two-row FIFO
                 // and every readiness notification still advance a whole row.

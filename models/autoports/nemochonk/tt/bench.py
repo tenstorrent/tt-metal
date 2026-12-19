@@ -595,6 +595,7 @@ def main():
             "batch_idle_unmarked",
             "batch_startup_unmarked",
             "batch_front_unmarked",
+            "batch_transfer_unmarked",
             "gdp_sender_unmarked",
         )
         and a.dsa_timing

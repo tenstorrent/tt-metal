@@ -207,6 +207,8 @@ class Compare(unittest.TestCase):
             ("batch_startup", 16, 32768),
             ("batch_startup_unmarked", 16, 32768),
             ("batch_front_unmarked", 16, 32768),
+            ("batch_transfer", 16, 32768),
+            ("batch_transfer_unmarked", 16, 32768),
             ("gdp_sender", 16, 32768),
             ("gdp_sender_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
@@ -273,6 +275,7 @@ class Compare(unittest.TestCase):
                     shared_depth=1,
                     batch_idle=0,
                     batch_startup=0,
+                    batch_transfer=0,
                     early_tp=0,
                     split_expansion=0,
                     cache_level=None,
@@ -324,6 +327,7 @@ class Compare(unittest.TestCase):
                     "batch_idle_unmarked",
                     "batch_startup_unmarked",
                     "batch_front_unmarked",
+                    "batch_transfer_unmarked",
                     "gdp_sender_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
@@ -365,6 +369,17 @@ class Compare(unittest.TestCase):
                 schedules.plan(mode, 16, [32768]),
                 [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
             )
+
+    def test_batch_transfer(self):
+        for mode in ("batch_transfer", "batch_transfer_unmarked"):
+            for batch, context in ((1, 4096), (8, 32768), (16, 245761)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [context])
+            cases = schedules.plan(mode, 16, [32768])
+            self.assertEqual([v["E.batch_transfer"] for _, v in cases], [0, 1, 2, 4, 8, 12, 6, 10, 14, 0])
+            control = dict(schedules.plan("batch_front_unmarked", 16, [32768]))["norm_joined"]
+            for _, settings in cases:
+                self.assertEqual({k: v for k, v in settings.items() if k != "E.batch_transfer"}, control)
 
     def test_batch_front(self):
         for batch, context in ((1, 4096), (8, 32768), (16, 245761)):

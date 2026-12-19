@@ -91,6 +91,7 @@ class Group:
         else:
             config, scalars, ct, route_args = compute(), [], [], []
         peers = self.peers if role == SHARED else routers
+        shared_bus = layer.batch_transfer >> 2 if role == SHARED and rows == 16 else 0
         native = role == SHARED and getattr(layer, "batch_native_w1", False)
         extra = layer.up if up else layer.down if role == LATENT else []
         if native:
@@ -131,6 +132,7 @@ class Group:
                 *peers,
                 *(self.peers if striped else []),
                 *route_args,
+                *([main] if shared_bus else []),
             ]
 
         if role not in (GATE, LATENT):
@@ -231,6 +233,7 @@ class Group:
                 + ([("NEMO_PUBLISH", str(publish))] if publish and name in ("compute", "traffic") else [])
                 + ([("NEMO_FFN_TP", "1")] if role == SHARED and layer.shared_tp and name == "compute" else [])
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
+                + ([("NEMO_SHARED_BUS", str(shared_bus))] if shared_bus and name != "compute" else [])
                 + ([("NEMO_WIDE_SHARED", "1")] if wide_shared and name in ("traffic", "compute") else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (
@@ -536,6 +539,12 @@ def bind_moe(
     staged=None,
 ):
     parallel = layer.parallel_shortcut and batch >= 8
+    transfer = layer.batch_transfer if batch == 16 else 0
+    if transfer:
+        assert 0 < transfer < 16 and transfer & 3 != 3
+        assert parallel and layer.dual and striped and reuse and pipeline
+        assert layer.batch_networks == 14 and layer.shared_depth == 3
+        assert not (layer.half_row or layer.first_stripe or layer.publish_activation)
     if positions is not None:
         assert parallel and reuse and tuple(positions.shape) == (1, 32)
     mode = layer.reader_mode if layer.reader_mode is not None else (5 if batch == 16 else 0)
@@ -614,6 +623,15 @@ def bind_moe(
                         ("NEMO_ROUTE_STAGE", str(stage.mode)),
                         ("NEMO_STAGE_ADDR", str(stage.buf.buffer_address())),
                     ]
+        if transfer & 3:
+            # Use the coordinator's existing 32-group counter protocol only
+            # for two releases. Either layout uses the same row scratch.
+            for desc in kernels:
+                traffic = desc.kernel_source == str(HERE / "multi_traffic.cpp") and desc.compile_time_args[0] != SHARED
+                if traffic:
+                    desc.defines = [*desc.defines, ("NEMO_DISTRIBUTE_ACTS", "1")]
+                if transfer & 2 and (traffic or desc.kernel_source == str(HERE / "multi_route.cpp")):
+                    desc.defines = [*desc.defines, ("NEMO_HALF_ROW", "1")]
         if batch == 16 and layer.batch_startup:
             assert layer.batch_startup in (1, 2, 3)
             assert parallel and layer.dual and striped and reuse and pipeline and not layer.half_row

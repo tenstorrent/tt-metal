@@ -6,17 +6,8 @@
 #include "reuse.hpp"
 #endif
 
-template <uint32_t cb, uint32_t tiles, uint32_t bytes>
-void pull(uint64_t src) {
-    constexpr uint32_t bytes_per_packet = 4 * bytes;
-    cb_reserve_back(cb, tiles);
-    uint32_t dst = get_write_ptr(cb);
-    for (uint32_t i = 0; i < tiles * bytes; i += bytes_per_packet) {
-        noc_async_read_one_packet(src + i, dst + i, bytes_per_packet);
-    }
-    noc_async_read_barrier();
-    cb_push_back(cb, tiles);
-}
+#include "multi_pull.hpp"
+
 void kernel_main() {
     Timeline<28, role> tape;
     tape.mark(0);
@@ -41,14 +32,18 @@ void kernel_main() {
 #endif
         tape.mark(1);
         if constexpr (role == shared) {
+#if !(NEMO_SHARED_BUS & 1)
             for (uint32_t c = 0; c < 3; ++c) {
                 pull<3, 32, 2048>(addr + (96 + 32 * c) * 2048);
                 tape.mark(2 + c);
             }
+#endif
+#if !(NEMO_SHARED_BUS & 2)
             for (uint32_t c = 0; c < 3; ++c) {
                 pull<5, 24, 2048>(addr + (192 + 24 * c) * 2048);
                 tape.mark(5 + c);
             }
+#endif
         }
     }
     if constexpr (role != shared) {

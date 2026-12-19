@@ -254,6 +254,7 @@ def main():
     p.add_argument(
         "--idle-sweep", type=int, choices=range(4), help="Bracket both B16 idle-row trials at a fixed startup mask"
     )
+    p.add_argument("--transfer-sweep", action="store_true", help="Compare B16 activation delivery and shared reads")
     p.add_argument("--startup-sweep", action="store_true", help="Overlap B16 top-k and cache setup")
     p.add_argument("--scale-sweep", action="store_true", help="Compare either exponent source on release B16")
     a = p.parse_args()
@@ -264,7 +265,19 @@ def main():
         not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep or a.startup_sweep or a.first_stripe != [0]
     ):
         p.error("--idle-sweep needs --release-shared --shared-depth 1 3 without other sweeps or first stripe")
-    if (a.startup_sweep or a.idle_sweep is not None) and (
+    if a.transfer_sweep and (
+        not a.release_shared
+        or a.shared_depth != [1, 3]
+        or a.scale_sweep
+        or a.startup_sweep
+        or a.idle_sweep is not None
+        or a.first_stripe != [0]
+        or a.publish_activation != [0]
+    ):
+        p.error(
+            "--transfer-sweep requires --release-shared --shared-depth 1 3 without other sweeps or schedule overrides"
+        )
+    if (a.transfer_sweep or a.startup_sweep or a.idle_sweep is not None) and (
         a.evict != [1]
         or a.tagged_reads != [0]
         or a.plane_reads != [0]
@@ -284,6 +297,14 @@ def main():
     if a.startup_sweep:
         initial, release, deep = plans
         plans = [(*initial, 0), (*release, 0), *((*deep, mask) for mask in (0, 1, 2, 3, 0))]
+    else:
+        plans = [(*plan, 0) for plan in plans]
+    if a.transfer_sweep:
+        initial, release, deep = plans
+        # Retain the ordinary exact control. Warm and repeat the full
+        # startup setting at depth three, varying one path at a time.
+        transfers = (0, 1, 2, 4, 8, 12, 5, 6, 9, 10, 13, 14, 0)
+        plans = [(*initial, 0), (*release, 0), *((*deep[:-1], 3, move) for move in transfers)]
     else:
         plans = [(*plan, 0) for plan in plans]
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
@@ -379,7 +400,13 @@ def main():
                         fast_dual,
                         phases,
                         plane_reads,
-                        ((networks, early_tp, route_input, split, shared_depth), share_scale, trial_tags, startup),
+                        (
+                            (networks, early_tp, route_input, split, shared_depth),
+                            share_scale,
+                            trial_tags,
+                            startup,
+                            transfer,
+                        ),
                         steady_up,
                         publish,
                         native_w1,
@@ -408,7 +435,10 @@ def main():
                         a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
                     ):
-                        if a.startup_sweep:
+                        if a.transfer_sweep:
+                            model.batch_transfer = transfer
+                            print("transfer", transfer, flush=True)
+                        if a.startup_sweep or a.transfer_sweep:
                             model.batch_startup = startup
                             print("startup", startup, flush=True)
                         model.batch_native_w1 = native_w1
@@ -583,7 +613,7 @@ def main():
                                     idle=True,
                                 )
                             model.batch_startup = 0
-                        if a.startup_sweep and shared_depth == 3:
+                        if (a.startup_sweep or a.transfer_sweep) and shared_depth == 3:
                             padded_check(
                                 model,
                                 b,

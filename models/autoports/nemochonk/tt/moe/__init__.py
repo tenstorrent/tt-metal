@@ -387,6 +387,9 @@ class MoE:
     # The native W1 experiment uses a separately timed gate schedule.
     schedule = 103882759 if BFP8_W1 else 129040391 | (1 << 31)
     batch_routing = 0
+    # B16 trials. Low bits choose full or half-row striped activations.
+    # Bits 2/3 move shared W2 and expansion reads to the other NoC.
+    batch_transfer = 0
     batch_idle = 0  # B16 trial. 1 shortens idle W2 reads, 2 omits both routed products.
     batch_startup = 0  # B16 only. Bit 0 overlaps selection, bit 1 primes the expert cache.
     profile_workers = False
