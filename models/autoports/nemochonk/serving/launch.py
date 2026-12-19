@@ -214,6 +214,18 @@ def interleave_options(parser):
         help="Split sparse expert reads by column with this many pages in the first wave",
     )
     parser.add_argument(
+        "--b1-tail",
+        type=int,
+        choices=(94, 96, 98, 100),
+        help="Run expert residuals on three idle B1 workers and stage GDP input at this many thousand cycles",
+    )
+    parser.add_argument(
+        "--b1-input",
+        type=int,
+        choices=(1, 2, 3),
+        help="B1 input preparation, 1 for scaler fill, 2 for folded mix, 3 to add register RMS",
+    )
+    parser.add_argument(
         "--stagger-input",
         action=argparse.BooleanOptionalAction,
         help="Use bank-seven GDP replicas with staggered B1 input windows and a 50k-cycle gate lead",
@@ -578,6 +590,10 @@ def options(argv=None):
         parser.error("--index-overlap requires --dual --stripe-decode and a 4K to 128K BF16 context")
     if args.sparse_waves and args.sparse_experts != 48:
         parser.error("--sparse-waves needs --sparse-experts 48")
+    if (args.b1_tail or args.b1_input) and not (
+        args.stagger_input and args.dual and args.gate_fraction == 3 and not args.shared_tp
+    ):
+        parser.error("--b1-tail and --b1-input need --stagger-input --dual --gate-fraction 3 without --shared-tp")
     if args.stagger_input and not (args.stage_input == 6 and args.sparse_experts == 48 and not args.protect_gdp):
         parser.error("--stagger-input needs --stage-input 6 --sparse-experts 48 and standard GDP precision")
     if args.stage_input and not (args.early_experts and args.row_decode):
@@ -864,6 +880,8 @@ def weight_environment(args):
         NEMO_GDP_GAINS=str(getattr(args, "gdp_gains", None) or 0),
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),
         **({"NEMO_STAGE_INPUT": str(args.stage_input)} if getattr(args, "stage_input", None) else {}),
+        NEMO_B1_TAIL=str(getattr(args, "b1_tail", None) or 0),
+        NEMO_B1_INPUT=str(getattr(args, "b1_input", None) or 0),
         NEMO_STAGGER_INPUT="1" if getattr(args, "stagger_input", False) else "0",
         NEMO_INDEX_OVERLAP=getattr(args, "index_overlap", None) or "",
         NEMO_SPARSE_WAVES=str(getattr(args, "sparse_waves", None) or 0),

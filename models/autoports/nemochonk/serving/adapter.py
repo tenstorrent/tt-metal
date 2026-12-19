@@ -115,6 +115,7 @@ def configure_weights():
             from ..tt.dense import Wide
 
             shadow.overlap(GDP, Wide, Attention)
+            Wide.b1_input = int(os.getenv("NEMO_B1_INPUT", "0"))
             if os.getenv("NEMO_ROW_DECODE") == "1":
                 GDP.single_row = True
                 GDP.single_state_vc = 5
@@ -205,6 +206,16 @@ def configure_weights():
             raise ValueError("Unexpected sparse expert wave configuration")
         MoE.sparse_waves = (wave, True) if wave else None
         Model.stagger_input = os.getenv("NEMO_STAGGER_INPUT") == "1"
+        MoE.parallel_tail = int(os.getenv("NEMO_B1_TAIL", "0"))
+        if MoE.parallel_tail or int(os.getenv("NEMO_B1_INPUT", "0")):
+            if not (
+                Model.stagger_input
+                and MoE.gate_fraction == 3
+                and not MoE.shared_tp
+                and MoE.parallel_tail in (0, 94, 96, 98, 100)
+                and int(os.getenv("NEMO_B1_INPUT", "0")) in range(4)
+            ):
+                raise ValueError("Unexpected B1 expert residual or input schedule")
         if Model.stagger_input:
             if delay != 48 or MoE.next_input != (100000, 6, "tail"):
                 raise ValueError("Unexpected staggered GDP staging configuration")

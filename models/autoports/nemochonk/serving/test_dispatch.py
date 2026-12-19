@@ -213,6 +213,22 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, *extra.split()])
 
+    def test_b1_worker_schedule(self):
+        base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6 --stagger-input --sparse-experts 48 --gate-fraction 3".split()
+        for users in (1, 16):
+            for tail, mix in ((94, 1), (96, 2), (98, 3), (100, 1)):
+                cfg = options([*base, "--users", str(users), "--b1-tail", str(tail), "--b1-input", str(mix)])
+                parsed = options(flags(cfg))
+                self.assertEqual((parsed.b1_tail, parsed.b1_input), (tail, mix))
+                with TemporaryDirectory() as tmp:
+                    env, _ = command(cfg, tmp)
+                self.assertEqual((env["NEMO_B1_TAIL"], env["NEMO_B1_INPUT"]), (str(tail), str(mix)))
+        for extra in ("--no-stagger-input", "--shared-tp", "--b1-tail 92", "--b1-input 4"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--b1-tail", "96", *extra.split()])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options([*base[:-2], "--b1-input", "1"])
+
     def test_stagger_input(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6 --stagger-input".split()
         for users in (1, 16):
@@ -696,6 +712,23 @@ class TestDispatch(unittest.TestCase):
                 ), patch.object(modules[tt + ".dense"], "Wide", SimpleNamespace(), create=True):
                     adapter.configure_weights()
                     self.assertEqual(gdp.parallel_gains, ports)
+            with patch.dict(
+                os.environ,
+                NEMO_OVERLAP_DECODE="1",
+                NEMO_EARLY_EXPERTS="1",
+                NEMO_ROW_DECODE="1",
+                NEMO_STAGE_INPUT="6",
+                NEMO_SPARSE_EXPERTS="48",
+                NEMO_STAGGER_INPUT="1",
+                NEMO_B1_TAIL="96",
+                NEMO_B1_INPUT="2",
+                NEMO_SHARED_TP="0",
+                NEMO_GATE_FRACTION="3",
+            ), patch.object(modules[tt + ".dense"], "Wide", SimpleNamespace(), create=True), patch.object(
+                modules[tt + ".moe"], "LATENT", 2, create=True
+            ):
+                adapter.configure_weights()
+                self.assertEqual((moe.parallel_tail, modules[tt + ".dense"].Wide.b1_input), (96, 2))
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
             self.assertEqual((moe.stripe_unpack, attention.projection_vc), (3, 11))
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)
