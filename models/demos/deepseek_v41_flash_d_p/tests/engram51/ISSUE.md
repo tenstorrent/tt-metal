@@ -4,7 +4,6 @@ One Blackhole Galaxy has 32 chips. In SP32 × TP1 each chip owns 160 tokens and 
 
 A token ID is the integer identifying an input token. A hash selects a row for a group of neighboring tokens. The owner is the chip storing that row. The [split implementation](FLOW.md) shares token IDs, computes hashes and groups row requests by owner. One processor reads the requested rows from device memory while another sends packets of up to 13 rows. A receiver packs incoming rows into the tiled layout used by matrix multiplication. A **trace** records device commands for replay. The [packet experiment](STALLS.md) measured the penalty for *adding* packets. Here we keep the packet count fixed and reduce the work to submit each one.
 
-
 **Both native comparisons finished below 180 µs per traced lookup.** The new version saved 10.21–12.02 µs (5.4–6.4%) versus the split version on the same run. These are operator results for this prompt. The full model, service concurrency and other prompts have separate costs.
 
 ## How to enable it
@@ -56,6 +55,21 @@ The [gate](results/issue_gate.json) ran 14 checks per version at position zero, 
 
 The projection kernels are unchanged. Their cost dilutes the relative lookup benefit. For a single fast lookup trace replay saved 308.1 µs versus eager submission. For queued combined work, eager was 13.5 µs faster than replay in this run. The combined test runs the two matrix multiplications back to back after lookup. A complete decoder would have other layers between them.
 
+The runtime warned that eager allocations during the lifetime of a trace could alias its buffers. We excluded an interrupted tracker invocation that lost its wrapper verdict during teardown. The first recovery wrapper also exited before testing. The subsequent automatic recovery validated all links. A [post-recovery comparison](results/issue_recovered.json) using addressed pages measured 228.70 → 220.44 µs per queued lookup. That run omitted the intended stage probes, so it provides only caller timings.
+
+The [reverse-order allocation tracker run](results/issue_tracker.json) passed without reporting corruption. Using addressed pages, it measured 285.87 → 277.74 µs single and 228.47 → 220.90 µs queued. With projections, the corresponding medians were 1,419.54 → 1,415.87 µs and 1,354.41 → 1,345.29 µs. The full-table, post-recovery and allocation tracker runs each verified 32 output sets across eager execution and replay. The warning still applies if tensor lifetimes change.
+
+## Where the time went
+
+The [stage timing run](results/issue_finalprobe.json) added clock reads to the coordinator and barriers for attribution. Each row gives means on the slowest chip per replay, after four warm-ups and over 12 samples. The exchange includes requests and both waves of replies. Packing overlaps the exchange. The tail starts at final reply receipt and includes the last wakeup.
+
+| Path | ID exchange (µs) | Hash and plan (µs) | Request and reply exchange (µs) | Packing tail (µs) |
+|---|---:|---:|---:|---:|
+| Split | 20.24 | 42.66 | 94.23 | 30.78 |
+| Fast | 20.53 | 37.00 | 94.58 | 27.65 |
+
+Planning and exposed packing improved. The exchange still takes about 95 µs. Of that, 13.14 µs precedes the end of request collection. The 62.99 µs ideal link time is about 77% of the remaining 81.44 µs window. The ratio uses a modeled busiest link and the coordinator's clock, so it cannot identify where a packet waited. To distinguish on-chip queues from inter-chip congestion, the next test should vary routing while holding the rows, packet count, packing and worker placement fixed.
+
 ## How we chose the changes
 
 A **probe** adds clock reads and synchronization to the kernel. These results are for screening. Each entry is the median longest local coordinator duration over 12 traced calls after four warm-ups. For each configuration the harness checked both layers against the CPU before capture and after replay. The prompt, row payload and owners stayed fixed. Only the 64-token first wave experiment changed how rows split across packets.
@@ -98,4 +112,4 @@ python "$T/trace_report.py" full.log tracker.log finalprobe.log >summary.json
 
 To reproduce a screen, use the revision embedded in its JSON file and set `ENGRAM51_METHOD=direct_flow`, `ENGRAM51_PAGES=1`, `ENGRAM51_TRACE=1`, `ENGRAM51_PROBE=1` and `ENGRAM51_TUNE` to the ordered comma-separated mode names in its runs array. Use the same wrapper, then run `stall_report.py` with the log path. The temporary source substitutions were removed after selection.
 
-The build resumed after an interrupted process. It emitted forwarding-header, dependency and profiler warnings. Runtime warnings included unused kernel variables and four Ethernet channels with two routing planes on some edges. Both paths used two links. The profiler used 1,350 MHz. Startup also logged 1,343 MHz, which would increase absolute durations by 0.52% if sustained. The import hook found existing imports in `test_expert_x_pieces.py` and `test_moe_block_models.py` outside this change. Only that hook was skipped for commits.
+Only results or documentation changed between the selected implementation and the later runs at `9bd7a989441`. The build resumed after an interrupted process. It emitted forwarding-header, dependency and profiler warnings. Runtime warnings included unused kernel variables and four Ethernet channels with two routing planes on some edges. Both paths used two links. The profiler used 1,350 MHz. Startup also logged 1,343 MHz, which would increase absolute durations by 0.52% if sustained. The import hook found existing imports in `test_expert_x_pieces.py` and `test_moe_block_models.py` outside this change. Only that hook was skipped for commits.
