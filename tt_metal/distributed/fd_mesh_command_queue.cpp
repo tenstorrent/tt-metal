@@ -1199,10 +1199,8 @@ void FDMeshCommandQueue::submit_memcpy_request(
     std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
     bool blocking,
     std::vector<MemoryPin> memory_pins) {
-    // A mock or emulated device runs no completion reader (read_completion_queue returns at once): nothing would take
-    // the descriptor off the queue, and once its 8192 slots are full the next read waits for ever.
-    const auto target = this->get_target_device_type();
-    if (target == tt::TargetDevice::Mock || target == tt::TargetDevice::Emule) {
+    // Without dispatch firmware no completion reader drains these descriptors. Fast-dispatch Emule does run one.
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
