@@ -6,23 +6,32 @@
 The cache (tt/kv_cache.py allocates it; the device model runs on it) per chip of the [SP, TP] = [8, 4] mesh:
 
     DSA layer   key / value [slots, 1, rows, 256] bfp8, index_key [slots, 1, rows, 128] bf16; TILE, ND-sharded
-                [1, 1, 32, width] ROUND_ROBIN_1D over the DRAM banks, replicated over TP. rows = max_seq / SP; SP row r's
-                local row l holds position (l / blk) chunk + r blk + l % blk (blk = chunk / SP). The record of position
-                p: SP row r = (p / blk) % SP, l = (p / chunk) blk + p % blk, shard s = slot rows / 32 + l / 32 in bank
-                s % banks at offset (s / banks) x record bytes.
+                [1, 1, 32, width] ROUND_ROBIN_1D over the DRAM banks, replicated over TP. rows = ceil(extent / chunk)
+                blk (the engine's cache: extent = kv_extent, decode's context, 131200 rows; the device model alone:
+                max_seq, 7040 rows); SP row r's local row l holds position (l / blk) chunk + r blk + l % blk
+                (blk = chunk / SP). The record of position p:
+                SP row r = (p / blk) % SP, l = (p / chunk) blk + p % blk, shard s = slot rows / 32 + l / 32 in bank
+                s % banks at offset (s / banks) x record bytes. A key / value record is 8 bfp8 32x32 tiles in
+                tile-column order (1088 B each).
     GDP layer   per slot, TP-sharded (by value head / by conv channel), replicated over SP:
                 gdp_state   [nh, dk, dv] fp32 TILE (the device state, the op's [key, value] layout)
                 conv_state  [1, 3, conv_w] bf16 ROW_MAJOR (the last three pre-conv q|k|v rows, oldest first)
-                gdp_export  [nh, dk, dv] bf16 TILE, DRAM-interleaved: the snapshot (gdp_state_export_dtype bf16)
-                conv_export [conv_w / 64, 3 x 64] bf16 ROW_MAJOR, DRAM-interleaved: page p = the three rows of local
-                            channels [64 p, 64 p + 64)
+                and its snapshot exports, two identical copies (decode double-buffers the state and its snapshot
+                covers both), DRAM-interleaved ROW_MAJOR bf16, one page per segment:
+                gdp_export  [nh, 1, dv x dk]: page h = local head h's S as the reference holds it ([dv, dk] = [64, 128]
+                            row-major, bf16-rounded), 16384 B
+                conv_export [conv_w / 64, 3 x 64]: page p = the three rows (oldest first) of local channels
+                            [64 p, 64 p + 64) in chip order, 384 B; each page is one checkpoint channel group
                 An interleaved page p sits in bank p % banks at offset (p / banks) x page bytes.
 
-The table (config order, so entry 0 is layer 0's):
-    0 gdp_state   Snapshot, 32-token synthetic segments: segment G = column x 80 + tile page (2048 B), extent 320 x 32
-    1 conv_state  Snapshot, segment G = column x 110 + page (384 B), extent 440 x 32
-    2 key, 3 value, 4 index   Kv, 32-token records (8704 / 8704 / 8192 B), max_seq positions
-A DSA record's device group is its SP row's TP chips; a GDP segment's is its TP column's SP chips.
+The table: decode's P/D table (agentic-models #514), 19 configs over the model's layers, each covering only its own:
+    0-7   key tile column j (00_k_b0 .. 07_k_b7)     Kv, 32 tokens, 1088 B = record address + 1088 j, kv_extent
+    8-15  value tile column j (08_v_b0 .. 15_v_b7)   Kv, 32 tokens, 1088 B, kv_extent
+    16    index_key (16_index_k)                    Kv, 32 tokens, 8192 B, kv_extent
+    17    gdp_state (17_gdp_s)       Snapshot, 352 tokens, 16384 B: segment c x 40 + h = copy c of head h, 80 segments
+    18    conv_state (18_gdp_conv)   Snapshot, 32 tokens, 384 B: segment c x 440 + g = copy c of checkpoint channels
+                                     [64 g, 64 g + 64), 880 segments
+A Kv record's device group is its SP row's TP chips; a Snapshot segment's is its TP column's SP chips.
 """
 
 from __future__ import annotations
@@ -33,11 +42,26 @@ RECORD = 32  # tokens per KV record (one DRAM bank)
 CONV_HISTORY = 3  # kernel 4: three preceding pre-conv rows
 CONV_PAGE = 64  # conv channels per snapshot page
 TILE = 32
+TILE_COLS = 8  # bfp8 tiles of one 32-token key / value record (one config each)
 BFP8_TILE_BYTES = 1088
 BF16_TILE_BYTES = 2048
-CONFIGS = ("gdp_state", "conv_state", "key", "value", "index")  # table config order
+GDP_COPIES = 2  # decode's double-buffered GDP state: the prefill writes its one state into both
+GDP_S_TOKENS = 352  # 17_gdp_s's synthetic tokens per segment (decode's table: 80 x 352 = 28160)
 SNAPSHOT = ("gdp_state", "conv_state")
 KV_NAMES = {"key": "key", "value": "value", "index": "index_key"}  # config kind -> state name
+
+# (table name, kind, tile column) in config order
+CONFIGS = (
+    tuple((f"{j:02d}_k_b{j}", "key", j) for j in range(TILE_COLS))
+    + tuple((f"{TILE_COLS + j:02d}_v_b{j}", "value", j) for j in range(TILE_COLS))
+    + (("16_index_k", "index", None), ("17_gdp_s", "gdp_state", None), ("18_gdp_conv", "conv_state", None))
+)
+KINDS = tuple(k for _, k, _ in CONFIGS)
+
+
+def config_ids(kind: str) -> list:
+    """The config ids of ``kind`` (key / value: the 8 tile columns in order)."""
+    return [c for c, k in enumerate(KINDS) if k == kind]
 
 
 class GdpGeometry:
@@ -73,15 +97,29 @@ class GdpGeometry:
     def gate_cols(self, c: int) -> torch.Tensor:
         return torch.arange(self.gw) + c * self.gw
 
-    # snapshot segments of one TP column
-    @property
-    def gdp_pages(self) -> int:
-        return self.nh * (self.dk // TILE) * (self.dv // TILE)
-
+    # snapshot pages of one TP column
     @property
     def conv_pages(self) -> int:
         assert self.conv_w % CONV_PAGE == 0
         return self.conv_w // CONV_PAGE
+
+    @property
+    def conv_groups(self) -> int:
+        """Checkpoint channel groups of 64 (28160 / 64 = 440)."""
+        return self.tp * self.conv_pages
+
+    def conv_group_places(self) -> list:
+        """[(TP column, page)] of checkpoint channel group g = channels [64 g, 64 g + 64): every chip page holds one
+        whole group, its channels ascending (dk and dv are multiples of 64)."""
+        out = [None] * self.conv_groups
+        for c in range(self.tp):
+            ch = self.channels(c).reshape(self.conv_pages, CONV_PAGE)
+            for p in range(self.conv_pages):
+                g = int(ch[p, 0]) // CONV_PAGE
+                assert int(ch[p, 0]) % CONV_PAGE == 0 and torch.equal(ch[p], ch[p, 0] + torch.arange(CONV_PAGE))
+                out[g] = (c, p)
+        assert all(x is not None for x in out)
+        return out
 
 
 def is_dsa(cfg: dict, layer: int) -> bool:
@@ -89,60 +127,84 @@ def is_dsa(cfg: dict, layer: int) -> bool:
 
 
 class KvLayout:
-    """The served cache's geometry for ``layers`` (global ids, 0 .. L-1 on this rank) of a model config ``cfg``."""
+    """The served cache's geometry for ``layers`` (global ids, 0 .. L-1 on this rank) of a model config ``cfg``;
+    ``extent``: the Kv configs' positions (the cache holds extent / SP rows per chip), default ``max_seq``."""
 
-    def __init__(self, cfg: dict, mesh_shape, layers, chunk: int, max_seq: int, slots: int, banks: int = 8):
+    def __init__(
+        self, cfg: dict, mesh_shape, layers, chunk: int, max_seq: int, slots: int, banks: int = 8, extent=None
+    ):
         self.sp, self.tp = (int(x) for x in mesh_shape)
         self.layers = list(layers)
         self.chunk, self.max_seq, self.slots, self.banks = chunk, max_seq, slots, banks
+        self.kv_extent = int(extent or max_seq)
         self.blk = chunk // self.sp
-        self.rows = max_seq // self.sp
+        # every position below the extent has a row on its SP row: a partial last chunk still takes blk rows there
+        # (1048576 = 204.8 chunks of 5120 -> 205 x 640 = 131200 rows)
+        self.rows = -(-self.kv_extent // chunk) * self.blk
         assert self.blk * self.sp == chunk and self.blk % RECORD == 0 and max_seq % chunk == 0
+        assert self.kv_extent >= max_seq and self.kv_extent % RECORD == 0
         self.dsa = [i for i in self.layers if is_dsa(cfg, i)]
         self.gdp = [i for i in self.layers if not is_dsa(cfg, i)]
         self.geo = GdpGeometry(cfg, self.tp)
+        self.conv_places = self.geo.conv_group_places()
         self.width = {"key": cfg["head_dim"], "value": cfg.get("v_head_dim") or cfg["head_dim"]}
         self.width["index_key"] = cfg["index_head_dim"]
+        assert self.width["key"] == self.width["value"] == TILE_COLS * TILE, "8 tile-column K / V configs"
 
-    # ---------------------------------------------------------------- record bytes and extents
-    def record_bytes(self, kind: str) -> int:
+    # ---------------------------------------------------------------- per config
+    def record_bytes(self, cid: int) -> int:
+        """Bytes of one record (one table entry) of config ``cid``."""
+        kind = KINDS[cid]
         if kind == "gdp_state":
-            return BF16_TILE_BYTES
+            return self.geo.dk * self.geo.dv * 2
         if kind == "conv_state":
             return CONV_HISTORY * CONV_PAGE * 2
-        name = KV_NAMES[kind]
-        tiles = self.width[name] // TILE
-        return tiles * (BF16_TILE_BYTES if name == "index_key" else BFP8_TILE_BYTES)
+        if kind == "index":
+            return self.run_bytes("index_key")
+        return BFP8_TILE_BYTES
 
-    def segments(self, kind: str) -> int:
-        """Records of one (slot, layer): Snapshot segments over every TP column, or a Kv config's positions / 32."""
+    def run_bytes(self, name: str) -> int:
+        """Bytes of one 32-token row-block of the DSA cache ``name`` (one ND shard)."""
+        tile = BF16_TILE_BYTES if name == "index_key" else BFP8_TILE_BYTES
+        return self.width[name] // TILE * tile
+
+    def tokens(self, cid: int) -> int:
+        return GDP_S_TOKENS if KINDS[cid] == "gdp_state" else RECORD
+
+    def segments(self, cid: int) -> int:
+        """Records of one (slot, layer): a Snapshot config's segments (both copies), a Kv config's extent / 32."""
+        kind = KINDS[cid]
         if kind == "gdp_state":
-            return self.tp * self.geo.gdp_pages
+            return GDP_COPIES * self.geo.nh_all
         if kind == "conv_state":
-            return self.tp * self.geo.conv_pages
-        return self.max_seq // RECORD
+            return GDP_COPIES * self.geo.conv_groups
+        return self.kv_extent // RECORD
 
-    def extent(self, kind: str) -> int:
-        """The config's max_sequence_length: max_seq for a Kv config, segments x 32 for a Snapshot one."""
-        return self.segments(kind) * RECORD
+    def extent(self, cid: int) -> int:
+        """The config's max_sequence_length: kv_extent for a Kv config, segments x tokens for a Snapshot one."""
+        return self.segments(cid) * self.tokens(cid)
 
-    def config_layers(self, kind: str) -> list:
-        return self.gdp if kind in SNAPSHOT else self.dsa
+    def config_layers(self, cid: int) -> list:
+        return self.gdp if KINDS[cid] in SNAPSHOT else self.dsa
 
     # ---------------------------------------------------------------- record places
     def kv_record(self, slot: int, pos: int) -> tuple:
-        """(SP row, bank, byte offset from the cache's base) of the 32-token record holding ``pos``."""
-        assert pos % RECORD == 0 and 0 <= pos < self.max_seq
+        """(SP row, bank, shard index in its bank) of the 32-token record holding ``pos``."""
+        assert pos % RECORD == 0 and 0 <= pos < self.kv_extent
         r = (pos // self.blk) % self.sp
         local = (pos // self.chunk) * self.blk + pos % self.blk
         s = slot * (self.rows // RECORD) + local // RECORD
-        return r, s % self.banks, (s // self.banks)
+        return r, s % self.banks, s // self.banks
 
-    def snapshot_record(self, kind: str, segment: int) -> tuple:
-        """(TP column, bank, page index in its bank) of snapshot ``segment`` of one (slot, layer)."""
-        per = self.geo.gdp_pages if kind == "gdp_state" else self.geo.conv_pages
-        c, p = divmod(segment, per)
-        return c, p % self.banks, p // self.banks
+    def snapshot_record(self, cid: int, segment: int) -> tuple:
+        """(copy, TP column, bank, page index in its bank) of snapshot ``segment`` of one (slot, layer)."""
+        per = self.segments(cid) // GDP_COPIES
+        copy, i = divmod(segment, per)
+        if KINDS[cid] == "gdp_state":
+            c, p = divmod(i, self.geo.nh)
+        else:
+            c, p = self.conv_places[i]
+        return copy, c, p % self.banks, p // self.banks
 
 
 # ---------------------------------------------------------------- host decoders (one record's bytes -> values)
@@ -153,31 +215,21 @@ def untile(raw: bytes, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
 
 
 def decode_gdp_state(geo: GdpGeometry, read) -> torch.Tensor:
-    """read(segment) -> bytes of one gdp_state segment; -> the reference's gdp_state [heads, dv, dk] bf16."""
-    kt, vt = geo.dk // TILE, geo.dv // TILE
-    st = torch.zeros(geo.nh_all, geo.dk, geo.dv)
-    for c in range(geo.tp):
-        for p in range(geo.gdp_pages):
-            h, rest = divmod(p, kt * vt)
-            i, j = divmod(rest, vt)
-            st[c * geo.nh + h, i * TILE : (i + 1) * TILE, j * TILE : (j + 1) * TILE] = untile(
-                read(c * geo.gdp_pages + p)[:BF16_TILE_BYTES]
-            )
-    return st.transpose(-1, -2).contiguous().to(torch.bfloat16)
+    """read(head) -> bytes of head h's gdp_state segment; -> the reference's gdp_state [heads, dv, dk] bf16."""
+    n = geo.dv * geo.dk * 2
+    heads = [torch.frombuffer(bytearray(read(h)[:n]), dtype=torch.bfloat16) for h in range(geo.nh_all)]
+    return torch.stack(heads).reshape(geo.nh_all, geo.dv, geo.dk)
 
 
 def decode_conv_state(geo: GdpGeometry, read) -> torch.Tensor:
-    """read(segment) -> bytes of one conv_state segment; -> the reference's conv_state [channels, 3] bf16 (oldest
-    first)."""
+    """read(group) -> bytes of checkpoint channel group g's conv_state segment; -> the reference's conv_state
+    [channels, 3] bf16 (oldest first)."""
     nbytes = CONV_HISTORY * CONV_PAGE * 2
-    out = torch.zeros(geo.tp * geo.conv_w, CONV_HISTORY)
-    for c in range(geo.tp):
-        chip = torch.zeros(geo.conv_w, CONV_HISTORY)
-        for p in range(geo.conv_pages):
-            rows = torch.frombuffer(bytearray(read(c * geo.conv_pages + p)[:nbytes]), dtype=torch.bfloat16)
-            chip[p * CONV_PAGE : (p + 1) * CONV_PAGE] = rows.float().reshape(CONV_HISTORY, CONV_PAGE).t()
-        out[geo.channels(c)] = chip
-    return out.to(torch.bfloat16)
+    out = torch.zeros(geo.conv_groups * CONV_PAGE, CONV_HISTORY, dtype=torch.bfloat16)
+    for g in range(geo.conv_groups):
+        rows = torch.frombuffer(bytearray(read(g)[:nbytes]), dtype=torch.bfloat16)
+        out[g * CONV_PAGE : (g + 1) * CONV_PAGE] = rows.reshape(CONV_HISTORY, CONV_PAGE).t()
+    return out
 
 
 def decode_kv_record(raw: bytes, width: int, bf16: bool) -> torch.Tensor:

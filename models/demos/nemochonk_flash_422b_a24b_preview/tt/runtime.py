@@ -7,8 +7,10 @@ the all-device model (tt/model.py) on the engine-owned cache (tt/kv_cache.py), s
     prefill_chunk   the engine's input [SP, 1, chunk / SP] uint32 (the SP row's positions, PAD_ID past actual_end) ->
                     embed -> every served layer on the slot's state; after each layer, once its cache writes are in
                     DRAM (a device sync), one completion sink.layers_completed(layer, layer + 1, slot, start, end)
-    table           build_kv_chunk_table: every record of the cache (tt/kv_layout.py), Snapshot configs for the GDP
-                    state, Kv configs for the DSA rows; the migration base address is entry 0
+    table           build_kv_chunk_table: every record of the cache as decode's P/D table publishes it (tt/kv_layout.py:
+                    16 key / value tile-column configs and index_key, Kv, over kv_extent; gdp_state and conv_state,
+                    Snapshot, both decode copies); the migration base address is config 0's entry at its first
+                    layer (the first DSA layer), position 0, slot 0
 
 A slot's GDP state stands at the end of the last chunk it ran (the model keeps that position); a request starts at 0
 (the state restarts from zero) or at that position. Pulled-back chunks are refused (the server sends none with prefix
@@ -129,11 +131,10 @@ class NemoChonkPrefillRuntime:
         from models.demos.common.prefill.runners.migration import KvCacheStage
 
         lay = kv.layout
-        out = []
-        for kind in CONFIGS:
-            layer = lay.config_layers(kind)[0]
-            out.append(KvCacheStage(int(kv.tensor(kind, layer, 0).buffer_address()), 0, len(lay.layers)))
-        return out
+        return [
+            KvCacheStage(kv.config_base(cid, lay.config_layers(cid)[0]), 0, len(lay.layers))
+            for cid in range(len(CONFIGS))
+        ]
 
     def kv_migration_base_address(self, kv) -> int:
         return base_address(kv)

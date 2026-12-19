@@ -110,6 +110,13 @@ TABLE = {
         "rows each local expert's extract / FFN runs over (a multiple of 32); 0: the worst case SP x the SP row's "
         "tokens (5120 at chunk 5120), never drops a token. Smaller is faster and drops an expert's rows past it",
     ),
+    "KV_EXTENT": Setting(
+        1048576,
+        None,
+        "K.1 2026-12-19, the kv_extent answer (decode's P/D table, agentic-models #514): the max_sequence_length of the "
+        "served table's K / V / index configs (the KV Manager migrates only between equal extents); the prefill "
+        "adapter's cache holds KV_EXTENT / SP rows per chip per slot and DSA layer, of which max_seq / SP are written",
+    ),
 }
 
 MAX_PRECISION = {

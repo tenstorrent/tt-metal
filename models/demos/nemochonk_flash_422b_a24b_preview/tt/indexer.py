@@ -128,13 +128,14 @@ class TtDsaIndexer:
             )
         self.cfg = compute_config(mesh, settings.get("INDEXER_FIDELITY"), settings.get("INDEXER_FP32_ACC"))
         self.cache_mc = cache_memory_config(mesh, self.dim)
-        self.pos = block_cyclic_positions(sp, self.local, self.blk)
         self.offsets = RowOffsets(mesh, chunk, sp_axis)
-        # the served index_key cache: the engine's (tt/kv_cache.py, never reallocated), else the module's own
+        # the served index_key cache: the engine's (tt/kv_cache.py, never reallocated; its rows per chip cover the
+        # table's extent, >= max_seq / sp), else the module's own
         self.cache = cache
         if cache is not None:
-            self.slots = int(cache.shape[0])
-        else:
+            self.slots, self.local = int(cache.shape[0]), int(cache.shape[2])
+        self.pos = block_cyclic_positions(sp, self.local, self.blk)
+        if cache is None:
             self.reset()
 
     # ---------------------------------------------------------------- state (harness boundary / runtime setup)
@@ -168,7 +169,7 @@ class TtDsaIndexer:
             self.cache, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=self.shape, dims=(2, 3))
         )
         t = t[self.slot, 0].float().reshape(self.sp, self.local, self.tp, self.dim)[:, :, 0]
-        out = torch.zeros(self.max_seq, self.dim)
+        out = torch.zeros(int(self.pos.max()) + 1, self.dim)
         out[self.pos.flatten()] = t.reshape(-1, self.dim)
         return out[:length]
 

@@ -5,10 +5,13 @@
 registered in ADAPTER_PATHS). Import-light: no device, reference or checkpoint import at module load.
 
     allocate_kv_cache   the served cache (tt/kv_cache.py): DSA key / value bfp8, index_key bf16, ND-sharded 32-token
-                        records; GDP state fp32 / conv bf16 per slot with their bf16 snapshot exports
+                        records, KV_EXTENT / SP rows per chip (decode's context); GDP state fp32 / conv bf16 per slot
+                        with two identical bf16 snapshot exports (decode's two copies)
     build_runtime       tt/runtime.py: one chunk at a time, one ack per served layer, the KV address table
-    cache_kind          config 0 gdp_state, 1 conv_state (Snapshot), 2 key, 3 value, 4 index (Kv)
-    snapshot_state      host-only decoder of one slot's GDP state from its Snapshot records
+    cache_kind          decode's P/D table (agentic-models #514): configs 0-7 key, 8-15 value (tile column
+                        config_id % 8), 16 index, 17 gdp_state, 18 conv_state (tt/kv_layout.py)
+    snapshot_state      host-only decoder of one slot's GDP state from its Snapshot records (the first copy; the
+                        second must be byte-identical)
     read_slot_kv_and_check_pcc   the producer's read-back of the DSA records vs a golden's kv_cache/ (its hook)
 """
 
@@ -20,7 +23,18 @@ from types import SimpleNamespace
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
 
-from .kv_layout import CONFIGS, KV_NAMES, RECORD, GdpGeometry, decode_conv_state, decode_gdp_state, decode_kv_record
+from .kv_layout import (
+    BFP8_TILE_BYTES,
+    GDP_COPIES,
+    KINDS,
+    KV_NAMES,
+    RECORD,
+    GdpGeometry,
+    config_ids,
+    decode_conv_state,
+    decode_gdp_state,
+    decode_kv_record,
+)
 
 
 class NemoChonkServiceConfig:
@@ -51,7 +65,7 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
         return None
 
     def cache_kind(self, config_id: int) -> str:
-        return CONFIGS[config_id]
+        return KINDS[config_id]
 
     def _check(self, mesh_device, params) -> None:
         if tuple(params.mesh_shape) != tuple(mesh_device.shape) or params.sp_axis != 0:
@@ -62,6 +76,7 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
     def allocate_kv_cache(self, *, mesh_device, hf_config, params):
         self._check(mesh_device, params)
         from .kv_cache import allocate
+        from .settings import settings
 
         return allocate(
             mesh_device,
@@ -70,6 +85,7 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
             params.chunk_size,
             params.max_seq_len,
             params.num_users,
+            extent=int(settings.get("KV_EXTENT")),
         )
 
     def build_runtime(self, *, mesh_device, hf_config, params):
@@ -80,48 +96,64 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
 
     # ---------------------------------------------------------------- host-side readers of the published table
     def snapshot_state(self, table, read, slot: int, layer: int) -> dict:
-        """{gdp_state [40, 64, 128], conv_state [28160, 3]} bf16 of (slot, layer) from its Snapshot records;
-        read(config_id, position) -> the record's bytes."""
-        cfg = self.load_hf_config().raw
-        ids = {k: CONFIGS.index(k) for k in ("gdp_state", "conv_state")}
-        n = int(table.config(ids["conv_state"]).max_sequence_length) // RECORD
-        tp = len({int(table.lookup(layer, s * RECORD, slot, ids["conv_state"]).device_group_index) for s in range(n)})
-        geo = GdpGeometry(cfg, tp)
-        return {
-            "gdp_state": decode_gdp_state(geo, lambda s: read(ids["gdp_state"], s * RECORD)),
-            "conv_state": decode_conv_state(geo, lambda s: read(ids["conv_state"], s * RECORD)),
-        }
+        """{gdp_state [40, 64, 128], conv_state [28160, 3]} bf16 of (slot, layer) from its Snapshot records (the first
+        decode copy; the second must hold the same bytes); read(config_id, position) -> the record's bytes."""
+        out = {}
+        geo = None
+        for kind in ("gdp_state", "conv_state"):
+            (cid,) = config_ids(kind)
+            cfg = table.config(cid)
+            step = int(cfg.chunk_n_tokens)
+            half = int(cfg.max_sequence_length) // step // GDP_COPIES
+            if geo is None:
+                groups = {int(table.lookup(layer, i * step, slot, cid).device_group_index) for i in range(half)}
+                geo = GdpGeometry(self.load_hf_config().raw, len(groups))
+            first = [read(cid, i * step) for i in range(half)]
+            diff = [i for i in range(half) if read(cid, (half + i) * step) != first[i]]
+            assert not diff, f"slot {slot} layer {layer} {kind}: segments {diff[:4]} differ between the two copies"
+            decode = decode_gdp_state if kind == "gdp_state" else decode_conv_state
+            out[kind] = decode(geo, lambda i, _f=first: _f[i])
+        return out
 
     def read_slot_kv_and_check_pcc(self, table, device_map, slot_id, real_len, trace_dir, num_layers=None) -> dict:
         """The producer's read-back (its adapter hook): every DSA record of slot ``slot_id`` over [0, real_len), read
-        over UMD through the table, vs the golden ``trace_dir``/kv_cache/layer_<i>.safetensors (``<name>_cache_layer_
-        <i>``); {key, value, index_key: min PCC over the layers}."""
+        over UMD through the table (key / value: the 8 tile-column configs side by side), vs the golden
+        ``trace_dir``/kv_cache/layer_<i>.safetensors (``<name>_cache_layer_<i>``); {key, value, index_key: min PCC
+        over the layers}."""
         import torch
         from safetensors import safe_open
 
         import ttnn
 
         D = ttnn.experimental.disaggregation
-        layers = range(num_layers if num_layers is not None else int(table.config(0).num_layers))
+        (first,) = config_ids("index")
+        layers = range(num_layers if num_layers is not None else int(table.config(first).num_layers))
+
+        def raw(layer, pos, cid):
+            loc = table.lookup(layer, pos, slot_id, cid)
+            uid = None
+            for node in table.get_device_group(loc.device_group_index).fabric_node_ids:
+                uid = device_map.get((int(node.mesh_id), int(node.chip_id)), uid)
+            if uid is None:
+                raise KeyError(f"layer {layer} pos {pos}: no chip of its device group in the device map")
+            return bytes(D.read_dram_umd(uid, loc.noc_addr, loc.size_bytes))
+
         mins = {}
         for kind, name in KV_NAMES.items():
-            cid = CONFIGS.index(kind)
-            cfg = table.config(cid)
+            ids = config_ids(kind)
             bf16 = name == "index_key"
             for layer in layers:
-                if not int(table.lookup(layer, 0, slot_id, cid).size_bytes):
+                if not int(table.lookup(layer, 0, slot_id, ids[0]).size_bytes):
                     continue  # not a DSA layer
                 rows = []
                 for pos in range(0, -(-real_len // RECORD) * RECORD, RECORD):
-                    loc = table.lookup(layer, pos, slot_id, cid)
-                    uid = None
-                    for node in table.get_device_group(loc.device_group_index).fabric_node_ids:
-                        uid = device_map.get((int(node.mesh_id), int(node.chip_id)), uid)
-                    if uid is None:
-                        raise KeyError(f"layer {layer} pos {pos}: no chip of its device group in the device map")
-                    raw = bytes(D.read_dram_umd(uid, loc.noc_addr, loc.size_bytes))
-                    width = int(cfg.chunk_size_bytes) // (2048 if bf16 else 1088) * 32
-                    rows.append(decode_kv_record(raw, width, bf16))
+                    if bf16:
+                        rec = raw(layer, pos, ids[0])
+                        rows.append(decode_kv_record(rec, len(rec) // 2048 * 32, True))
+                    else:
+                        tiles = [raw(layer, pos, c) for c in ids]
+                        rows.append(decode_kv_record(b"".join(tiles), len(ids) * 32, False))
+                        assert all(len(t) == BFP8_TILE_BYTES for t in tiles)
                 dev = torch.cat(rows)[:real_len]
                 with safe_open(str(Path(trace_dir) / "kv_cache" / f"layer_{layer}.safetensors"), framework="pt") as f:
                     gold = f.get_tensor(f"{name}_cache_layer_{layer}").float().reshape(-1, dev.shape[-1])[:real_len]

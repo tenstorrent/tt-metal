@@ -94,13 +94,14 @@ class TtDsaAttention:
         )
         self.cfg = compute_config(mesh, settings.get("DSA_FIDELITY"), settings.get("DSA_FP32_ACC"))
         self.k_mc, self.v_mc = cache_memory_config(mesh, self.dim), cache_memory_config(mesh, self.vdim)
-        self.pos = block_cyclic_positions(sp, self.local, self.blk)
         self.offsets = RowOffsets(mesh, chunk, sp_axis)
-        # the served key / value caches: the engine's (tt/kv_cache.py, never reallocated), else the module's own
+        # the served key / value caches: the engine's (tt/kv_cache.py, never reallocated; its rows per chip cover the
+        # table's extent, >= max_seq / sp), else the module's own
         self.key, self.value = key, value
         if key is not None:
-            self.slots = int(key.shape[0])
-        else:
+            self.slots, self.local = int(key.shape[0]), int(key.shape[2])
+        self.pos = block_cyclic_positions(sp, self.local, self.blk)
+        if key is None:
             self.reset()
 
     # ---------------------------------------------------------------- state (harness boundary / runtime setup)
@@ -145,7 +146,7 @@ class TtDsaAttention:
         t = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=self.shape, dims=(2, 3)))
         width = t.shape[-1] // self.tp
         t = t[self.slot, 0].float().reshape(self.sp, self.local, self.tp, width)[:, :, 0]
-        out = torch.zeros(self.max_seq, width)
+        out = torch.zeros(int(self.pos.max()) + 1, width)
         out[self.pos.flatten()] = t.reshape(-1, width)
         return out[:length]
 

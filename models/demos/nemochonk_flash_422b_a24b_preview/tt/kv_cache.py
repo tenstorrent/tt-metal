@@ -16,7 +16,18 @@ import torch
 import ttnn
 from models.demos.common.prefill.adapter import KvCaches
 
-from .kv_layout import CONFIGS, CONV_HISTORY, CONV_PAGE, KV_NAMES, RECORD, SNAPSHOT, GdpGeometry, KvLayout
+from .kv_layout import (
+    CONFIGS,
+    CONV_HISTORY,
+    CONV_PAGE,
+    GDP_COPIES,
+    KINDS,
+    KV_NAMES,
+    RECORD,
+    SNAPSHOT,
+    GdpGeometry,
+    KvLayout,
+)
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -44,13 +55,14 @@ def gdp_to_host(geo: GdpGeometry, tensors: dict | None) -> tuple:
 
 class TtGdpState:
     """One sequence slot's GDP state on the device: gdp [nh, dk, dv] fp32 TILE, conv [1, 3, conv_w] bf16 ROW_MAJOR
-    per chip (TP-sharded, replicated over the SP rows). A served slot also has its snapshot exports (gdp_x bf16 TILE,
-    conv_x [conv_w / 64, 3 x 64] bf16 ROW_MAJOR, DRAM-interleaved, what the table publishes), rewritten whenever the
-    state is."""
+    per chip (TP-sharded, replicated over the SP rows). A served slot also has its snapshot exports, GDP_COPIES
+    identical copies of each (gdp_x [nh, 1, dv x dk] bf16: one head's S per page; conv_x [conv_w / 64, 3 x 64] bf16:
+    one channel group per page; ROW_MAJOR, DRAM-interleaved, what the table publishes), rewritten whenever the state
+    is."""
 
-    def __init__(self, mesh, geo: GdpGeometry, gdp, conv, gdp_x=None, conv_x=None):
+    def __init__(self, mesh, geo: GdpGeometry, gdp, conv, gdp_x=(), conv_x=()):
         self.mesh, self.geo = mesh, geo
-        self.gdp, self.conv, self.gdp_x, self.conv_x = gdp, conv, gdp_x, conv_x
+        self.gdp, self.conv, self.gdp_x, self.conv_x = gdp, conv, list(gdp_x), list(conv_x)
 
     @staticmethod
     def _host(mesh, geo, tensors, device):
@@ -68,27 +80,25 @@ class TtGdpState:
         )
         return gdp, conv
 
-    @classmethod
-    def from_torch(cls, mesh, geo: GdpGeometry, tensors: dict | None, exports: bool = False) -> "TtGdpState":
-        gdp, conv = cls._host(mesh, geo, tensors, device=True)
-        if not exports:
-            return cls(mesh, geo, gdp, conv)
-        gdp_x = ttnn.from_torch(
-            torch.zeros(geo.nh_all, geo.dk, geo.dv, dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=_mapper(mesh, (None, 0)),
-        )
-        conv_x = ttnn.from_torch(
-            torch.zeros(geo.tp * geo.conv_pages, CONV_HISTORY * CONV_PAGE, dtype=torch.bfloat16),
+    @staticmethod
+    def _export_tensor(mesh, rows: int, width: int) -> ttnn.Tensor:
+        """A zero [rows, 1, width] bf16 ROW_MAJOR DRAM-interleaved tensor sharded over TP by rows: one page per row."""
+        return ttnn.from_torch(
+            torch.zeros(rows, 1, width, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
             memory_config=DRAM,
             mesh_mapper=_mapper(mesh, (None, 0)),
         )
+
+    @classmethod
+    def from_torch(cls, mesh, geo: GdpGeometry, tensors: dict | None, exports: bool = False) -> "TtGdpState":
+        gdp, conv = cls._host(mesh, geo, tensors, device=True)
+        if not exports:
+            return cls(mesh, geo, gdp, conv)
+        gdp_x = [cls._export_tensor(mesh, geo.nh_all, geo.dv * geo.dk) for _ in range(GDP_COPIES)]
+        conv_x = [cls._export_tensor(mesh, geo.conv_groups, CONV_HISTORY * CONV_PAGE) for _ in range(GDP_COPIES)]
         st = cls(mesh, geo, gdp, conv, gdp_x, conv_x)
         st.export()
         return st
@@ -107,15 +117,28 @@ class TtGdpState:
         self.export()
 
     def export(self) -> None:
-        if self.gdp_x is None:
+        """The snapshot exports from the state: S per head as the reference holds it ([dv, dk], bf16-rounded) and the
+        conv tail per 64-channel page, each into every copy."""
+        if not self.gdp_x:
             return
         g = self.geo
-        ttnn.typecast(self.gdp, ttnn.bfloat16, output_tensor=self.gdp_x)
+        st = ttnn.transpose(self.gdp, 1, 2, memory_config=DRAM)  # [nh, dv, dk] fp32
+        sb = ttnn.typecast(st, ttnn.bfloat16, memory_config=DRAM)
+        ttnn.deallocate(st)
+        rm = ttnn.to_layout(sb, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+        ttnn.deallocate(sb)
+        flat = ttnn.reshape(rm, (g.nh, 1, g.dv * g.dk))
+        for x in self.gdp_x:
+            ttnn.copy(flat, x)
+        _free_copy(flat, rm)
+        ttnn.deallocate(rm)
+
         rows = ttnn.reshape(self.conv, (CONV_HISTORY, g.conv_pages, CONV_PAGE))
         pages = ttnn.permute(rows, (1, 0, 2), memory_config=DRAM)
         _free_copy(rows, self.conv)
-        flat = ttnn.reshape(pages, (g.conv_pages, CONV_HISTORY * CONV_PAGE))
-        ttnn.copy(flat, self.conv_x)
+        flat = ttnn.reshape(pages, (g.conv_pages, 1, CONV_HISTORY * CONV_PAGE))
+        for x in self.conv_x:
+            ttnn.copy(flat, x)
         _free_copy(flat, pages)
         ttnn.deallocate(pages)
 
@@ -131,24 +154,21 @@ class TtGdpState:
             conv[geo.channels(c)] = h[:, c].t()
         return {"gdp_state": g.contiguous(), "conv_state": conv}
 
-    def export_to_torch(self) -> dict:
-        """The snapshot exports (what the table publishes) in the reference layout, SP row 0's chips."""
+    def export_to_torch(self, copy: int = 0) -> dict:
+        """Snapshot export ``copy`` (what the table publishes) in the reference layout, SP row 0's chips."""
         geo, tp, shape = self.geo, self.geo.tp, tuple(self.mesh.shape)
-        g = ttnn.to_torch(self.gdp_x, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(1, 0)))
-        g = g[:, : geo.dk, :].transpose(-1, -2).float()
-        h = ttnn.to_torch(
-            self.conv_x, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(1, 0))
-        )
-        h = h[:, : CONV_HISTORY * CONV_PAGE].float().reshape(tp, geo.conv_pages, CONV_HISTORY, CONV_PAGE)
+        comp = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(1, 0))
+        g = ttnn.to_torch(self.gdp_x[copy], mesh_composer=comp)[:, 0].float().reshape(geo.nh_all, geo.dv, geo.dk)
+        h = ttnn.to_torch(self.conv_x[copy], mesh_composer=comp)[:, 0].float()
+        h = h.reshape(tp, geo.conv_pages, CONV_HISTORY, CONV_PAGE)
         conv = torch.zeros(tp * geo.conv_w, CONV_HISTORY)
         for c in range(tp):
             conv[geo.channels(c)] = h[c].permute(0, 2, 1).reshape(geo.conv_w, CONV_HISTORY)
         return {"gdp_state": g.contiguous(), "conv_state": conv}
 
     def free(self) -> None:
-        for t in (self.gdp, self.conv, self.gdp_x, self.conv_x):
-            if t is not None:
-                ttnn.deallocate(t)
+        for t in [self.gdp, self.conv, *self.gdp_x, *self.conv_x]:
+            ttnn.deallocate(t)
 
 
 class NemoChonkKvCaches(KvCaches):
@@ -158,51 +178,54 @@ class NemoChonkKvCaches(KvCaches):
     def __init__(self, layout: KvLayout, dsa: dict, gdp: dict):
         self.layout, self.dsa, self.gdp = layout, dsa, gdp
 
-    def tensor(self, kind: str, layer: int, slot: int) -> ttnn.Tensor:
-        """The tensor that holds config ``kind``'s records of (layer, slot)."""
+    def tensor(self, cid: int, layer: int, slot: int, copy: int = 0) -> ttnn.Tensor:
+        """The tensor that holds config ``cid``'s records of (layer, slot) (a snapshot config: export ``copy``)."""
+        kind = KINDS[cid]
         if kind == "gdp_state":
-            return self.gdp[layer][slot].gdp_x
+            return self.gdp[layer][slot].gdp_x[copy]
         if kind == "conv_state":
-            return self.gdp[layer][slot].conv_x
+            return self.gdp[layer][slot].conv_x[copy]
         return self.dsa[layer][KV_NAMES[kind]]
 
+    def config_base(self, cid: int, layer: int, slot: int = 0) -> int:
+        """Config ``cid``'s base address in (layer, slot)'s tensor (a key / value tile column: + its 1088-byte offset
+        inside each record)."""
+        col = CONFIGS[cid][2]
+        return int(self.tensor(cid, layer, slot).buffer_address()) + (col or 0) * self.layout.record_bytes(cid)
 
-def dsa_cache(mesh, host: torch.Tensor, dtype) -> ttnn.Tensor:
-    """host [slots, 1, SP x rows, width] (SP row r's rows at [r rows, (r + 1) rows)) -> the ND-sharded cache."""
+
+def dsa_cache(mesh, slots: int, rows: int, width: int, dtype) -> ttnn.Tensor:
+    """A zero [slots, 1, rows, width] per-chip cache, ND-sharded [1, 1, 32, width] ROUND_ROBIN_1D, with the topology of
+    ShardTensor2dMesh dims=(2, None) (SP row r holds rows [r rows, (r + 1) rows) of the global cache). Zeroed on the
+    device (DeepSeek's init_kvpe_cache): a kv_extent-sized cache is far too large to pack on the host."""
+    from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill.op import DRAMZeroFill
+
     from .indexer import cache_memory_config
 
-    return ttnn.from_torch(
-        host.to(torch.bfloat16) if dtype == ttnn.bfloat16 else host.float(),
-        dtype=dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh,
-        memory_config=cache_memory_config(mesh, host.shape[-1]),
-        mesh_mapper=_mapper(mesh, (2, None)),
+    t = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([slots, 1, rows, width]), dtype, ttnn.TILE_LAYOUT, mesh, cache_memory_config(mesh, width)
     )
+    DRAMZeroFill.op(t)
+    shape = ttnn.MeshShape(*tuple(mesh.shape))
+    coords = [ttnn.MeshCoordinate([c[i] for i in range(c.dims())]) for c in ttnn.MeshCoordinateRange(shape)]
+    t.update_tensor_topology(ttnn.TensorTopology(shape, [ttnn.PlacementShard(2), ttnn.PlacementReplicate()], coords))
+    return t
 
 
-def allocate(mesh, cfg: dict, layers, chunk: int, max_seq: int, slots: int) -> NemoChonkKvCaches:
+def allocate(mesh, cfg: dict, layers, chunk: int, max_seq: int, slots: int, extent=None) -> NemoChonkKvCaches:
     """Every served layer's cache, zeroed: DSA key / value bfp8 and index_key bf16 (the kv_dtype / index_key_dtype
-    answers), GDP state fp32 / conv bf16 with their bf16 exports."""
-    lay = KvLayout(cfg, tuple(mesh.shape), layers, chunk, max_seq, slots, mesh.dram_grid_size().x)
-    dsa = {}
-    for i in lay.dsa:
-        zeros = {n: torch.zeros(slots, 1, lay.sp * lay.rows, w) for n, w in lay.width.items()}
-        dsa[i] = {
-            "key": dsa_cache(mesh, zeros["key"], ttnn.bfloat8_b),
-            "value": dsa_cache(mesh, zeros["value"], ttnn.bfloat8_b),
-            "index_key": dsa_cache(mesh, zeros["index_key"], ttnn.bfloat16),
-        }
+    answers) with extent / SP rows per chip (extent: the table's Kv positions, default max_seq), GDP state fp32 /
+    conv bf16 with their bf16 exports."""
+    lay = KvLayout(cfg, tuple(mesh.shape), layers, chunk, max_seq, slots, mesh.dram_grid_size().x, extent)
+    dtypes = {"key": ttnn.bfloat8_b, "value": ttnn.bfloat8_b, "index_key": ttnn.bfloat16}
+    dsa = {i: {n: dsa_cache(mesh, slots, lay.rows, lay.width[n], dt) for n, dt in dtypes.items()} for i in lay.dsa}
     gdp = {i: [TtGdpState.from_torch(mesh, lay.geo, None, exports=True) for _ in range(slots)] for i in lay.gdp}
     return NemoChonkKvCaches(lay, dsa, gdp)
 
 
 def base_address(kv: NemoChonkKvCaches) -> int:
-    """The table entry of (layer 0, position 0, slot 0, config 0)."""
-    lay = kv.layout
-    kind = CONFIGS[0]
-    first = lay.layers[0]
-    return int(kv.tensor(kind, first, 0).buffer_address()) if first in lay.config_layers(kind) else 0
+    """The table entry of config 0 (00_k_b0) at its first covered layer, position 0, slot 0."""
+    return kv.config_base(0, kv.layout.config_layers(0)[0])
 
 
 def build_table(kv: NemoChonkKvCaches, mesh, path: str) -> str:
@@ -213,17 +236,19 @@ def build_table(kv: NemoChonkKvCaches, mesh, path: str) -> str:
     lay = kv.layout
     assert lay.layers == list(range(len(lay.layers))), f"the table's layer axis starts at 0, served {lay.layers}"
     configs = {}
-    for cid, kind in enumerate(CONFIGS):
+    for cid, (name, kind, _) in enumerate(CONFIGS):
         c = D.KvChunkAddressTableConfig()
         c.num_layers = len(lay.layers)
-        c.max_sequence_length = lay.extent(kind)
+        c.max_sequence_length = lay.extent(cid)
         c.num_slots = lay.slots
-        c.chunk_n_tokens = RECORD
-        c.chunk_size_bytes = lay.record_bytes(kind)
+        c.chunk_n_tokens = lay.tokens(cid)
+        c.chunk_size_bytes = lay.record_bytes(cid)
         if kind in SNAPSHOT:
             c.tensor_type = D.KvChunkTensorType.Snapshot
-        configs[f"{cid:02d}"] = c
+        configs[name] = c
     table = D.KvChunkAddressTable(configs)
+    ids = [table.config_id_of(name) for name, _, _ in CONFIGS]
+    assert ids == list(range(len(CONFIGS))), f"config ids {ids} not in table order"
     host = socket.gethostname()
     fid = {(r, c): mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c)) for r in range(lay.sp) for c in range(lay.tp)}
     row_group = [table.add_device_group([fid[(r, c)] for c in range(lay.tp)]) for r in range(lay.sp)]
@@ -231,27 +256,32 @@ def build_table(kv: NemoChonkKvCaches, mesh, path: str) -> str:
     for f in fid.values():
         table.set_fabric_node_host(f, host_name=host)
 
-    for cid, kind in enumerate(CONFIGS):
-        size = lay.record_bytes(kind)
-        config_id = table.config_id_of(f"{cid:02d}")
-        for layer in lay.config_layers(kind):
+    def put(layer, pos, slot, cid, noc_addr, group):
+        loc = D.KvCacheLocation()
+        loc.noc_addr, loc.size_bytes, loc.device_group_index = noc_addr, lay.record_bytes(cid), group
+        table.set(layer, pos, slot, loc, cid)
+
+    # Snapshot configs: every segment of both decode copies (whole window)
+    for cid in (c for c, k in enumerate(KINDS) if k in SNAPSHOT):
+        step = lay.tokens(cid)
+        for layer in lay.config_layers(cid):
             for slot in range(lay.slots):
-                t = kv.tensor(kind, layer, slot)
-                base = int(t.buffer_address())
-                if kind in SNAPSHOT:
-                    page = int(t.buffer_aligned_page_size())
-                    assert page == size, f"{kind}: {page}-byte pages, {size}-byte segments"
-                    for seg in range(lay.segments(kind)):
-                        col, bank, idx = lay.snapshot_record(kind, seg)
-                        loc = D.KvCacheLocation()
-                        loc.noc_addr = (bank << 32) | (base + idx * page)
-                        loc.size_bytes, loc.device_group_index = size, col_group[col]
-                        table.set(layer, seg * RECORD, slot, loc, config_id)
-                    continue
-                for pos in range(0, lay.max_seq, RECORD):
-                    row, bank, idx = lay.kv_record(slot, pos)
-                    loc = D.KvCacheLocation()
-                    loc.noc_addr = (bank << 32) | (base + idx * size)
-                    loc.size_bytes, loc.device_group_index = size, row_group[row]
-                    table.set(layer, pos, slot, loc, config_id)
+                ts = [kv.tensor(cid, layer, slot, copy) for copy in range(GDP_COPIES)]
+                pages = [int(t.buffer_aligned_page_size()) for t in ts]
+                assert set(pages) == {lay.record_bytes(cid)}, f"{CONFIGS[cid][0]}: pages {pages}"
+                bases = [int(t.buffer_address()) for t in ts]
+                for seg in range(lay.segments(cid)):
+                    copy, col, bank, idx = lay.snapshot_record(cid, seg)
+                    put(layer, seg * step, slot, cid, (bank << 32) | (bases[copy] + idx * pages[copy]), col_group[col])
+
+    # Kv configs: every 32-token record of the extent; key / value tile column j at the record + 1088 j
+    kv_ids = [c for c, k in enumerate(KINDS) if k not in SNAPSHOT]
+    for layer in lay.dsa:
+        for slot in range(lay.slots):
+            bases = {cid: kv.config_base(cid, layer, slot) for cid in kv_ids}
+            runs = {cid: lay.run_bytes(KV_NAMES[KINDS[cid]]) for cid in kv_ids}
+            for pos in range(0, lay.kv_extent, RECORD):
+                row, bank, idx = lay.kv_record(slot, pos)
+                for cid in kv_ids:
+                    put(layer, pos, slot, cid, (bank << 32) | (bases[cid] + idx * runs[cid]), row_group[row])
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

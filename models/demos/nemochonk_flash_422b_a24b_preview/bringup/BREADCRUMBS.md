@@ -355,3 +355,42 @@
   0.99993 / index_key 0.99999; contract state >= 0.99983. Runner test (tt-d-gen engine feeder): KV >= 0.99994, GDP
   state >= 0.99978, replicas equal, byte-identical over [0, 5088).
 - Re-run: `bfw job check --task K.1 --gate-only`.
+
+## K.1 rerun (decode's P/D table, agentic-models #514)
+- Table = decode's 19 configs (`tt/kv_layout.py` CONFIGS): 00_k_b0..07_k_b7 / 08_v_b0..15_v_b7 (Kv, 1088 B: tile
+  column j of the 8704 B record, address = record + 1088 j), 16_index_k (8192 B), all over kv_extent 1048576 on the
+  DSA layers; 17_gdp_s (Snapshot, 352 tokens, 16384 B, 80 segments = 2 copies x 40 heads) and 18_gdp_conv (Snapshot,
+  32 tokens, 384 B, 880 segments = 2 copies x 440 checkpoint channel groups) on the GDP layers.
+- Served cache: DSA regions hold ceil(kv_extent / chunk) x 640 = 131200 rows per chip per slot (kv_extent / 8 =
+  131072 misses SP rows 0..5 of the partial last chunk); setting KV_EXTENT; allocated with
+  allocate_tensor_on_device + DRAMZeroFill (+ the ShardTensor2dMesh (2, None) topology). The device model alone keeps
+  max_seq / 8 = 7040 rows. DSA modules take the row count from the cache they are given.
+- GDP exports: two identical copies each; gdp_x [nh, 1, 64 x 128] bf16 RM (page = head h's S as the reference holds it,
+  [dv, dk] row-major, bf16-rounded), conv_x [110, 1, 192] bf16 RM (page = one checkpoint channel group, 3 rows oldest
+  first). `snapshot_state` reads copy 0 and asserts copy 1 byte-identical.
+- Runner contract test (tt-d-gen engine feeder) PASS: KV PCC >= 0.99994, GDP state >= 0.99978, replicas and copies equal.
+- Earlier gates of this rerun stopped in the framework's adapter test (32-token config stride in
+  records_from_table and the ack sink's early reads; base address taken from lookup(0, 0, 0, 0) while layer 0 is
+  GDP) and then at a stale freeze. The overseer fixed the framework (per-config stride and extent, base from the first
+  layer that covers config 0) and re-froze K.1. The model code did not change.
+- Gate after the framework fixes: PASS. Both frozen tests pass: test_contract.py and test_runner_contract.py (tt-d-gen
+  engine feeder @ 50af33e3acd). contract_checks_failed 0, acks_early 0, layout_failures 0. Producer KV PCC: key 0.99988,
+  value 0.99993, index_key 0.99999. Runner: KV >= 0.999936, GDP state >= 0.999775, conv >= 0.999994, byte-identical
+  across slots over [0, 5088).
+- Re-run: `bfw job check --task K.1 --gate-only`; runner test alone: `scripts/run_safe_pytest.sh --run-all
+  models/demos/nemochonk_flash_422b_a24b_preview/tests/bringup/contract/test_runner_contract.py`.
+- The runner's regression check of L.last refuses it: frozen 2026-12-18T20:42, before the framework fixes, so the
+  binding is stale and it needs render-tests. Its frozen test run directly on this change: PASS (worst layer PCC
+  0.999952, state 0.999856, 5/5 layers).
+- Attempt 3 (2026-12-19), no code change: state.json now has L.last at FAIL (stale freeze), so the K.1 gate stops at
+  `deps not PASS or DEFERRED: ['L.last']` before running any test. L.last still needs render-tests.
+
+## K.1 job-attempt 4 (contract)
+- No code change. The K.1 gate is still BLOCKED by dep L.last, whose check refuses with "frozen under another framework or thresholds: re-run render-tests" (L.last frozen.at 2026-12-18T20:42:29). L.last needs a re-freeze, then re-run: `bfw job check --task K.1 --gate-only`.
+
+## K.1 job-attempt 5 (contract)
+- L.last was re-frozen (2026-12-19T17:36:46); its stale FAIL in state.json cleared after its gate ran again
+  (`bfw job check --task L.last --gate-only` → PASS, worst layer PCC 0.999952, state 0.999856).
+- The workspace started clean at 07f54ac0. On that tree the K.1 gate failed with "table: 5 configs, want 19". I
+  re-applied `$BRINGUP_DIR/jobs/K.1/attempt-4.patch` with no code changes (same code as attempt 2).
+- `bfw job check --task K.1 --gate-only` → PASS (220 s). L.last with the patch → PASS.
