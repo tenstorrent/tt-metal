@@ -24,6 +24,8 @@ import os
 import time
 from collections import OrderedDict
 
+from models.demos.blackhole.deepseek_v41_flash.tt import srv292 as SRV
+
 pc = time.perf_counter
 
 
@@ -161,7 +163,7 @@ class ShadowQueue:
     def note_wait(self, spent_ms, wait_ms):
         """after the round's wait: the device time that was left after the shadow work sets the next pass's budget"""
         self.stats["wait_ms"] += wait_ms
-        self.budget = max(0.0, min(self.cap, spent_ms + wait_ms - self.guard))
+        self.budget = max(0.0, min(SRV.admit_cap(self.cap), spent_ms + wait_ms - self.guard))
 
     def flush_must(self, sync=None):
         """run every queued must item now (a forward that has no round shadow before the work is needed) -> how many ran.
