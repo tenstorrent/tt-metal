@@ -121,6 +121,18 @@ def program(
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if "FOLD_BURST" in diagnostic:
+        if not {"FOLD", "FOLD_PAIR"}.issubset(diagnostic):
+            raise ValueError("Each folded weight burst needs a paired gate and up projection")
+        scratch.append(
+            ttnn.CBDescriptor(
+                total_size=32 * 2048,
+                core_ranges=cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (56, 57)
+                ],
+            )
+        )
     if "FOLD" in diagnostic:
         scratch.append(buffer(cores, 62, ttnn.float32, 2))
     if capture:

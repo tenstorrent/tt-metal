@@ -145,7 +145,7 @@ inline void reader(
                 ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
 #else
 #ifdef INK_MOE_FOLD_PAIR
-                stream_pair<1>(pair, (expert * 9 + worker % 9) * 144);
+                stream_pair<1>(pair, (expert * 9 + worker % 9) * 144, worker);
 #else
                 ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif

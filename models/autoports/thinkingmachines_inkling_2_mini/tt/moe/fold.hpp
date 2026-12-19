@@ -226,15 +226,22 @@ template <unsigned W>
 inline void narrow_gate(unsigned code) {
     DataflowBuffer(62).reserve_back(2);
     const auto addr = DataflowBuffer(0).get_tile_address(0);
-    DataflowBuffer weights(W);
-    reconfig_data_format<SrcOrder::Reverse>(60, W);
+#ifdef INK_MOE_FOLD_BURST
+    constexpr unsigned src = W == 1 ? 56 : 57;
+    constexpr unsigned step = 8;
+#else
+    constexpr unsigned src = W;
+    [[maybe_unused]] constexpr unsigned step = 4;
+#endif
+    DataflowBuffer weights(src);
+    reconfig_data_format<SrcOrder::Reverse>(60, src);
 #ifdef INK_MOE_FOLD_PAIR
-    matmul_block_init<true>(60, W, 0, 2, 1, 4);
+    matmul_block_init<true>(60, src, 0, 2, 1, step);
     tile_regs_acquire();
-    for (unsigned k = 0; k < 72; k += 4) {
-        weights.wait_front(8);
-        product<false, 4, 2, W>(addr + 2048 * k, code, 0, 0);
-        weights.pop_front(8);
+    for (unsigned k = 0; k < 72; k += step) {
+        weights.wait_front(step * 2);
+        product<false, step, 2, src>(addr + 2048 * k, code, 0, 0);
+        weights.pop_front(step * 2);
     }
 #else
     matmul_block_init<true>(60, W, 0, 1, 1, 8);

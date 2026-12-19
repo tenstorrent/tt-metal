@@ -418,7 +418,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
 #ifdef INK_MOE_FOLD_PAIR
-                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144);
+                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
 #else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif
@@ -457,7 +457,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
 #ifdef INK_MOE_FOLD_PAIR
-                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144);
+                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
 #else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif

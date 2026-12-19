@@ -286,6 +286,12 @@ def main():
         if {"FOLD_PAIR", "FOLD_ACT"}.intersection(flags) and not args.fold:
             ap.error("FOLD_PAIR and FOLD_ACT require --fold")
         allowed = {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}
+        if "FOLD_BURST" in flags and not (args.fold and "FOLD_PAIR" in flags):
+            ap.error("FOLD_BURST needs --fold and FOLD_PAIR")
+        if "FOLD_ROLL" in flags and "FOLD_BURST" not in flags:
+            ap.error("FOLD_ROLL needs FOLD_BURST")
+        if "FOLD_PAIR" in flags:
+            allowed.update({"FOLD_BURST", "FOLD_ROLL", "W2"})
         if "FOLD_PUSH" in flags:
             if (
                 not args.fold
@@ -346,6 +352,8 @@ def main():
                 "FOLD_PAIR",
                 "FOLD_ACT",
                 "FOLD_PUSH",
+                "FOLD_BURST",
+                "FOLD_ROLL",
                 "SEPARATE_LOW",
                 "FIRST_LOW",
             }
