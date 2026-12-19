@@ -117,7 +117,7 @@ def program(
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     if "FOLD" in diagnostic:
-        scratch.extend(buffer(cores, i, ttnn.float32, 2) for i in (61, 62))
+        scratch.append(buffer(cores, 62, ttnn.float32, 2))
     if capture:
         if (
             planes != 8
@@ -181,7 +181,7 @@ def program(
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 16),
             buffer(cores, 16, ttnn.float32, 1),
-            *buffers(cores, gate_scratch=expert_sum >= 2),
+            *buffers(cores, gate_scratch=expert_sum >= 2, fold="FOLD" in diagnostic),
             *scratch,
         ],
         semaphores=semaphores(cores),

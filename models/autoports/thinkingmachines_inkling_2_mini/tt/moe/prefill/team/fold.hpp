@@ -85,7 +85,7 @@ inline void folded_down(
                     fold::accumulate(values + 1024, dest + 1024, offset, t);
                 }
 #endif
-                DataflowBuffer(61).pop_front(2);
+                DataflowBuffer(fold::products).pop_front(2);
             }
             load = (retire & (1u << j)) != 0;
             if (load) {

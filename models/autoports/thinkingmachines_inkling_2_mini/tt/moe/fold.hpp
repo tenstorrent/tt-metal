@@ -5,6 +5,14 @@
 // Three selected tokens, each with eight high K-lanes and one
 // unmasked low term. A single 32x32 matmul forms all 27 partials.
 namespace ink::moe::fold {
+// CB61 holds local WO weights in a decoder visit. Reuse the
+// retired router score storage via a distinct PACK-to-UNPACK CB.
+// Prefill uses CB53 for the timing records.
+#ifdef INK_MOE_RESIDENT
+constexpr unsigned products = 61;
+#else
+constexpr unsigned products = 53;
+#endif
 inline unsigned length(unsigned code) { return code >> 10 ? 3 : code >> 5 ? 2 : 1; }
 inline unsigned row(unsigned code, unsigned i) { return ((code >> (5 * i)) & 31) - 1; }
 
@@ -114,13 +122,13 @@ inline void product(uint32_t addr, unsigned code, unsigned weight, unsigned dst)
 // The caller retires the scratch after the RVV reads.
 template <unsigned Pages>
 inline uint32_t capture() {
-    DataflowBuffer tmp(61);
+    DataflowBuffer tmp(products);
     tile_regs_commit();
     tmp.reserve_back(Pages);
     tile_regs_wait();
-    pack_reconfig_data_format(61);
+    pack_reconfig_data_format(products);
     for (unsigned i = 0; i < Pages; ++i) {
-        pack_tile(i, 61);
+        pack_tile(i, products);
     }
     tile_regs_release();
     tmp.push_back(Pages);
@@ -139,7 +147,7 @@ inline void gate_ready(unsigned code, unsigned first) {
     (void)code;
     (void)first;
 #endif
-    DataflowBuffer(61).pop_front(2);
+    DataflowBuffer(products).pop_front(2);
 }
 inline void restore() {
     DataflowBuffer ready(62);
@@ -247,7 +255,7 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
                 t);
         }
 #endif
-        DataflowBuffer(61).pop_front(1);
+        DataflowBuffer(products).pop_front(1);
     }
     if (wave + 1 == waves) {
         out.push_back(1);

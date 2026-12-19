@@ -244,6 +244,8 @@ def check(
     signed_w13=False,
     fold=False,
     compare_decode=False,
+    signs=False,
+    group=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -261,6 +263,8 @@ def check(
         values = torch.cat([p[c] for p in packed])
         if signed_w13 and c == 2:
             sign_w13(values)
+        if signs and c == 3:
+            values.view(4, -1)[1::2].neg_()
         weights.append(upload(mesh, values, shard=True))
     weights.append(upload(mesh, factor_tile(factors)))
     del packed
@@ -291,8 +295,10 @@ def check(
         if compare_decode:
             for batched, wide in mask_schedules:
                 schedule = ("ROUTE", "SINGLE", "BLOCK")
+                if group:
+                    schedule += ("GROUP",)
                 if fold:
-                    schedule += ("FOLD_PAIR", "FOLD_ACT")
+                    schedule += ("FOLD_PAIR",)
                 else:
                     schedule += ("PUSH", "CACHE", "AHEAD", "WEIGHT_MASK")
                     if separate_low:
@@ -319,7 +325,7 @@ def check(
                         mask_low,
                         signed_w13,
                         fold,
-                        schedule,
+                        (*schedule, "FOLD_ACT") if fold and length > 1 else schedule,
                     )
                     assert torch.equal(record, reference[:, :length])
                     torch.testing.assert_close(alt, expected[:, :length], rtol=0, atol=0)
@@ -462,7 +468,10 @@ def check(
                 assert not torch.count_nonzero(partials[:, rows:])
                 data = partials[:, :rows]
                 changes = (actual[0, :, :8].sort(1).values != g["router_ids"][select].sort(1).values).any(1)
-                result = (data[0] + data[1]) + (data[2] + data[3])
+                if signs:
+                    result = (data[0] - data[1]) + (data[2] - data[3])
+                else:
+                    result = (data[0] + data[1]) + (data[2] + data[3])
                 err, gain = stats(result, g["moe"][select])
                 aligned = stats(result[~changes], g["moe"][select][~changes])[0]
                 delta = float((data - expected[:, select]).abs().max())
@@ -527,6 +536,8 @@ def main():
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
+    ap.add_argument("--both-signs", action="store_true", help="Compare both ordinary and signed TP weights")
     ap.add_argument(
         "--compare-decode",
         action="store_true",
@@ -540,6 +551,8 @@ def main():
     args = ap.parse_args()
     if args.compare_decode and not (args.fold or (args.weight_mask and (args.mask_low != args.separate_low))):
         ap.error("--compare-decode needs either folded rows or sparse masked weights")
+    if args.group and not (args.compare_decode and args.route_sum and args.route_planes == 8):
+        ap.error("--group requires --compare-decode --route-sum --route-planes 8")
     if args.first_low and not args.separate_low:
         ap.error("--first-low requires --separate-low")
     if args.both_terms and (not args.weight_mask or not args.separate_low or args.mask_low):
@@ -564,7 +577,11 @@ def main():
             terms = [(False, False), (True, False)]
             if args.first_low:
                 terms.append((False, True))
-        for visit, (masked, first) in itertools.product(args.visits, terms):
+        for visit, (masked, first), signs in itertools.product(
+            args.visits, terms, (False, True) if args.both_signs else (False,)
+        ):
+            if args.both_signs:
+                print("TP signs", int(signs), flush=True)
             if args.both_terms:
                 print("low product", "masked" if masked else "first" if first else "separate", flush=True)
             check(
@@ -601,6 +618,8 @@ def main():
                 args.signed_w13,
                 args.fold,
                 args.compare_decode,
+                signs,
+                args.group,
             )
     finally:
         ttnn.close_mesh_device(mesh)

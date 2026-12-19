@@ -122,6 +122,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:06 | Validate narrow buckets against the same 2048-token prefill reference | 0.05 | 0.022 | Argument binding and Python compilation passed. |
 | 01:15 | Carry the first high lane in the low product | 0.07 | 0.037 | 6,000 ring slots and 1,024 integer partial sums passed. Narrow and paired prefill build with either dispatch. Disabled builds match ten native instruction streams. |
 | 01:26 | Include lane-zero prefill and decode comparisons in the same test | 0.01 | 0.006 | Validated argument binding and two- and three-schedule dispatch. |
+| 01:26 | c97e3aa884 folded decode and paired transfers | 0.025 | 0.0150 | All 100 executions passed. The best B1/B16 medians were 120.75/872.65 µs per visit. |
+| 01:29 | Preserve local WO and test folded projections with signed TP | 0.055 | 0.022 | Five native RISC builds passed in each shape, including a grouped narrow router. |
 
 ### Device results on 8f3296e606b
 
@@ -731,3 +733,22 @@ WIDE_LOAD alone improved the ordinary B16 median by 20.5%. The two issue modes w
 Use FIRST_LOW with SEPARATE_LOW in the narrow comparison, or --first-low with --separate-low in grouped prefill. The first matrix input combines only K multiples of eight from the high term with every low coefficient. The other seven products use sparse weight masks and the full high term. Paired prefill can place both inputs in the first two unused mask slots, reducing the ring from 40 to 32 pages. Use the column count to select that layout because the common header instantiates narrow helpers even for a grouped program.
 
 The nominal matrix floors return to 81.92 µs for a full decode wave and about 8.2 ms at 2048. The extra 1024-byte write of the first masked face pair is partly offset by omitting 256 bytes per weight tile. Relative to SEPARATE_LOW that adds 166 kB per worker per decode wave and 5.50 MB per worker per 2048-row visit, at least 3.84 µs and 0.127 ms of write service.
+
+### Folded decoder
+
+The same five visits on four batch sizes agreed on every selected ID, scale and output bit across variants and repeated inputs. The timing rows are stage medians in µs. The accuracy rows are means in ppm of reference RMS. The paired input version at B1 keeps the compact activation transfer. At every other tested size the full pre-expanded activation was faster.
+
+| Schedule / metric | B1 | B3 | B7 | B16 |
+|---|---:|---:|---:|---:|
+| Folded | 142.50 | 332.30 | 605.65 | 1109.71 |
+| ROUTE, SINGLE, BLOCK | 123.51 | 333.22 | 596.65 | 1092.74 |
+| + FOLD_PAIR | 120.75 | 311.87 | 558.32 | 1060.69 |
+| + FOLD_ACT | 143.63 | 288.04 | 515.07 | 927.39 |
+| + both | 145.34 | 287.25 | 494.16 | 872.65 |
+| Relative error | 2.61 | 2.65 | 2.84 | 2.97 |
+| Signed mean error | +0.009 | +0.040 | +0.047 | +0.036 |
+| Relative error, device routes | 2.21 | 2.16 | 2.08 | 1.89 |
+
+At B16 the best time is 1.71 times the estimated read floor after grouping triples. The precision and additive bias improvements reflect independent K-lane sums and per-expert down reductions. They do not establish whole-model route or accuracy equivalence.
+
+The integrated decoder reserves CB61 for local WO operands. The folded narrow check now assigns its product scratch to CB53, sharing the two retired CB44 score pages, and keeps CB62 as the restoration pair. Wide checks still use CB61 for products and reserve CB53 for timing. With --both-signs repeat the comparisons after negating all W2 weights on odd ranks and subtract those ranks at TP summation. With --group, the optimized decode comparison uses the grouped router.
