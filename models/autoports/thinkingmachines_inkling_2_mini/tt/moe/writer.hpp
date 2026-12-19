@@ -151,16 +151,15 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     // Credit 16 distinguishes these messages from at most four
     // concurrent score deliveries on semaphore 5.
     if (worker < 16) {
-        DataflowBuffer partial(49);
-        partial.wait_front(1);
+        scores.wait_front(2);
         noc.async_write(
-            partial,
+            scores,
             UnicastEndpoint{},
             4096,
             {},
             {.noc_x = x0 + column(worker % 4), .noc_y = y0, .addr = base + 4096 * (1 + worker / 4)});
         noc.async_write_barrier();
-        partial.pop_front(1);
+        scores.pop_front(2);
         stripe_count.up(noc, x0 + column(worker % 4), y0, 16);
         if (worker < 4) {
             scratch.reserve_back(6);

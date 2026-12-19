@@ -143,7 +143,18 @@ inline void compute(uint32_t worker) {
         tile_regs_acquire();
         project_into<0, 48, 24>(0);
         project_into<0, 48, 24>(0);
-        store_tiles<49>();
+        // Only the writer consumes CB44. Keep CB49 on the PACK to
+        // UNPACK path for accumulation across multiple expert waves.
+        // Send a whole rotation so the score pair still starts at zero.
+        DataflowBuffer scores(44);
+        tile_regs_commit();
+        scores.reserve_back(2);
+        tile_regs_wait();
+        pack_reconfig_data_format(44);
+        pack_tile(0, 44);
+        pack_tile(0, 44);
+        tile_regs_release();
+        scores.push_back(2);
     }
     if (worker < 4) {
         // The index of each term is its old accumulator index.
