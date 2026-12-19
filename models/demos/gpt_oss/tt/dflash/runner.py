@@ -19,6 +19,9 @@ import ttnn
 
 from .capture import TargetCapture
 
+# the 4-row verify of batch-1 drafter rounds (vllm_batched_config.B1_V4); the drafter's weights in BFP4
+VERIFY4 = True
+DRAFT_DTYPE = ttnn.bfloat4_b
 PROMPT_CHUNK = 256  # prompt-context rows per drafter call (the verify pass's persistent L1 buffers limit the matmul)
 
 
@@ -34,17 +37,16 @@ class DFlashRunner:
         self.V = model.vocab_size
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.verify = FusedVerify(model, page_table, kv, rows=draft.block, capture_layers=draft.target_layer_ids)
-        _dt = {"bfp4": ttnn.bfloat4_b}.get(__import__("os").environ.get("DFLASH_DRAFT_DTYPE", "bfp4"), ttnn.bfloat8_b)
-        self.fused = FusedDraft(draft, self.verify, dtype=_dt)
+        self.fused = FusedDraft(draft, self.verify, dtype=DRAFT_DTYPE)
         self.verify.set_context_buffer(self.fused.ctx_buf, self.fused.ctx_split)
         # the verify pass's argmax merge computes the acceptance and writes the next round's inputs
         self.verify.set_accept(
             draft.mask_token_id,
             [self.verify.pos, draft.t_toks, draft.t_pos, draft.t_rot, draft.t_bound, draft.t_cpos, draft.t_crot],
         )
-        self.verify4 = None  # (img_b1k DFLASH_B1_V4) the 4-row verify of drafter rounds: [last, d1 .. d3]
+        self.verify4 = None  # (VERIFY4) the 4-row verify of drafter rounds: [last, d1 .. d3]
         self.look4_trace = self.round4_trace = None
-        if __import__("os").environ.get("DFLASH_B1_V4", "1") == "1":
+        if VERIFY4:
             self.verify4 = FusedVerify(
                 model,
                 page_table,

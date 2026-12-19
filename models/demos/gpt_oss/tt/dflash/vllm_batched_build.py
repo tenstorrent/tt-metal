@@ -30,6 +30,9 @@ from .vllm_batched_config import (
 )
 
 
+B1_DEAD = True  # the batch-1 / two-user runners' L1 buffers in the resident buffers' dead space (deadspace.py)
+
+
 class _BuildMixin:
     """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: construction, warmup and trace capture."""
 
@@ -228,8 +231,7 @@ class _BuildMixin:
                                       f"{model.mesh_device.lowest_occupied_compute_l1_address() or 0}")  # fmt: skip
         from .. import model as _model_mod
 
-        share = os.environ.get("DFLASH_B1_SHARE", "1") == "1"  # one embedding table, no unused batch-1 copies
-        _model_mod.SHARED_EMBEDDING = model.embedding_weight if share else None
+        _model_mod.SHARED_EMBEDDING = model.embedding_weight  # one embedding table, no unused batch-1 copies
         try:
             _, m1, _, _ = create_tt_model(mesh_device=model.mesh_device, max_batch_size=1,
                                           max_seq_len=int(args.max_seq_len), dtype=ttnn.bfloat8_b, state_dict=None,
@@ -249,12 +251,12 @@ class _BuildMixin:
         for pair in own:
             for c in pair:
                 c.deallocate(True)
-        # (DFLASH_B1_DEAD, default off) the batch-1 runner's (and two-user runner's) L1-sharded buffers go to dead space
+        # the batch-1 runner's (and two-user runner's) L1-sharded buffers go to dead space
         # of the resident buffers before them (deadspace.py), so they do not lower the resident L1
         # floor that the prefill ops' circular buffers must end below (the routed experts' K-blocks, SDPA chunks).
         # Prefill then gets more L1 (wider expert K blocks): its numerics change.
         self._b1_dead = None
-        if os.environ.get("DFLASH_B1_DEAD", "1") == "1":
+        if B1_DEAD:
             from .deadspace import DeadSpace
 
             self._b1_dead = DeadSpace(model.mesh_device)
@@ -264,26 +266,26 @@ class _BuildMixin:
             self._b1_dead_cm.__enter__()
         self._b1 = DFlashRunner(self, m1, torch.zeros(1, self._dflash_pt_width, dtype=torch.int32), kv, d)
         low("the batch-1 runner (fused verify, fused draft)")
-        if share:  # the fused verify reads its balanced down copy (down_bal); the batch-1 model never prefills
-            freed = 0
-            for L in m1.layers:
-                dw = L.mlp.experts.decode_weights
-                ts = [dw.down_stream] if dw is not None else []
-                rp = L.mlp.routed_prefill
-                if rp is not None:
-                    for name in ("down_biases", "up_biases", "gate_biases"):
-                        x = getattr(rp, name, None)
-                        ts += (
-                            list(x.values() if isinstance(x, dict) else x) if isinstance(x, (list, tuple, dict)) else []
-                        )
-                for t in ts:
-                    if isinstance(t, ttnn.Tensor) and t.is_allocated():
-                        freed += 1
-                        t.deallocate(True)
-            ttnn.synchronize_device(model.mesh_device)
-            logger.info(
-                f"gpt-oss batched DFlash: freed {freed} unused batch-1 model tensors (down streams, prefill biases)"
-            )
+        # the fused verify reads its balanced down copy (down_bal); the batch-1 model never prefills: free the rest
+        freed = 0
+        for L in m1.layers:
+            dw = L.mlp.experts.decode_weights
+            ts = [dw.down_stream] if dw is not None else []
+            rp = L.mlp.routed_prefill
+            if rp is not None:
+                for name in ("down_biases", "up_biases", "gate_biases"):
+                    x = getattr(rp, name, None)
+                    ts += (
+                        list(x.values() if isinstance(x, dict) else x) if isinstance(x, (list, tuple, dict)) else []
+                    )
+            for t in ts:
+                if isinstance(t, ttnn.Tensor) and t.is_allocated():
+                    freed += 1
+                    t.deallocate(True)
+        ttnn.synchronize_device(model.mesh_device)
+        logger.info(
+            f"gpt-oss batched DFlash: freed {freed} unused batch-1 model tensors (down streams, prefill biases)"
+        )
         self._b1.set_draft_window(DRAFT_WINDOW)
         if B1TAB:  # (before any capture: a later allocation could sit where a trace's intermediates replay)
             self._b1tab_alloc()

@@ -23,10 +23,10 @@ RING = int(
 # between the two runners without moving data. Its resident L1 (a batch-1 model's fused decode buffers, the fused verify)
 # leaves the prefill ops ~913 KB of L1: the prefill norms then stream their rows (RMSNorm.set_small) and prefill SDPA
 # takes smaller chunks.
-B1 = os.environ.get("DFLASH_B1", "1") == "1"
+B1 = True
 LANES = tuple(int(x) for x in os.environ.get("DFLASH_LANES", "4,8,12,16,32").split(","))
 MAX_USERS = max(LANES)
-B1_ROWS = int(os.environ.get("DFLASH_B1_ROWS", "3"))  # most live rows whose rounds run on the batch-1 runner
+B1_ROWS = 3  # most live rows whose rounds run on the batch-1 runner
 # A prompt longer than the window: its drafter window (DRAFT_WINDOW + a block of positions from the window's first
 # block) is gathered from each tapped layer's output by row index (ttnn.embedding: exact, one program per tensor
 # shape, the rows picked are data) and the drafter's RoPE rows likewise, so the prompt adds no programme that depends
@@ -35,24 +35,24 @@ B1_ROWS = int(os.environ.get("DFLASH_B1_ROWS", "3"))  # most live rows whose rou
 SEL = os.environ.get("DFLASH_TAP_SEL", "1") == "1"
 SEL_WARM = int(os.environ.get("DFLASH_SEL_WARM", "16384"))
 # batch-1 rounds from the inputs the previous round's verify pass wrote on the device skip the host writes of them
-B1_DEVIN = os.environ.get("DFLASH_B1_DEVIN", "1") == "1"
+B1_DEVIN = True
 # exactly 2 live requests: one round advances both (dflash/two_user.py: both users' drafts, then one 8-row verify pass of
-# their [last, 3 drafts] blocks) instead of alternating them on the batch-1 runner. Off by default
-B2 = os.environ.get("DFLASH_B2", "1") == "1"
-# (r1x, with DFLASH_B2) a 2-row step runs the two-user round only when neither row has a lookup draft this round (the
+# their [last, 3 drafts] blocks) instead of alternating them on the batch-1 runner
+B2 = True
+# (with B2) a 2-row step runs the two-user round only when neither row has a lookup draft this round (the
 # two-user round has no lookup path); otherwise the batch-1 rounds (each row's lookup result is reused, not recomputed)
-B2_GATE = os.environ.get("DFLASH_B2_GATE", "1") == "1"
-# (r1x, with DFLASH_B2) a 3-row step: one two-user round of 2 rows without a lookup draft, then the third row's
+B2_GATE = True
+# (with B2) a 3-row step: one two-user round of 2 rows without a lookup draft, then the third row's
 # batch-1 round, instead of three batch-1 rounds
-B2_3 = os.environ.get("DFLASH_B2_3", "1") == "1"
+B2_3 = True
 # (with B2 and LOOKUP) a 2-row step where a row has a lookup draft still runs the two-user round: that
 # row verifies [anchor, its first 3 lookup tokens] and skips its draft pass (dflash/two_user.py round_pass_look),
 # instead of two batch-1 rounds. Greedy-verified like every lookup round
 B2_LOOK = True
-# (r1x, with DFLASH_B2) a two-user round whose users and (token, position) are the previous two-user round's
+# (with B2) a two-user round whose users and (token, position) are the previous two-user round's
 # device-written next inputs (its verify pass's accept wrote them into the users' drafter inputs and its positions)
 # skips the 9 host writes of set_round. Invalidated by any other launch, a prefill, a reseed, a dropped round
-B2_DEVIN = os.environ.get("DFLASH_B2_DEVIN", "1") == "1"
+B2_DEVIN = True
 # lane rounds: when the round queued ahead ends, queue the round after it at once from the inputs its acceptance
 # wrote on the device (each user's accepted drafts capped at its last allocated KV position, batched.py LANE_KCAP,
 # as the host's commit is), then read and decode the result; the host checks the guess afterwards. The early round
@@ -73,20 +73,20 @@ KVX = os.environ.get("DFLASH_KVX", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
 LOOKUP = True
-# (lv) DFLASH_B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
+# B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
 # which queue behind a running round and hold the host (the batch-1 table writes are counted / timed).
-B1TAB = os.environ.get("DFLASH_B1TAB", "1") == "1"
+B1TAB = True
 # SAMPLE: temperature / top-k / top-p DFlash. Each request's (seed, temperature, top_k, top_p) (the step's
 # sampling_params; seed: the request's, else a random one drawn at its prefill) is loaded into the batch-1 / two-user
 # verify's merge parameters before its round (dflash/argmax.py sample; kernels/argmax_merge.cpp SAMPLE)
 SAMPLE = True
 PSEED = True  # per-request seed = hash of the prompt
 TABSTAT = B1TAB
-# (lv EARLY) batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
+# EARLY: batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
-EARLY = os.environ.get("DFLASH_EARLY", "1") == "1"
-EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "1") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
+EARLY = True
+EARLY_B2 = True  # (EARLY) relaunch a finished two-user pair as a pair
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
@@ -129,12 +129,12 @@ def _install_fastadd():
 LANE_LOOK = True  # lookup drafts in batched (lane) rounds too
 LANE4_LOOK = True  # lookup drafts in the 4-row-block lanes too
 KQ = K  # vLLM's draft length (the verify call's width - 1)
-# (img_b1k) DFLASH_B1_V4=1: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when
-# the row's drafter acceptance EMA (_dema, tokens per round) < DFLASH_B1_V4_T (default 2.5; 99: every drafter round);
-# lookup rounds keep 8 rows. A 4-row round that accepts all 3 drafts updates _dema with DFLASH_B1_V4_FULL (default 5).
-B1_V4 = os.environ.get("DFLASH_B1_V4", "1") == "1"
-B1_V4_T = float(os.environ.get("DFLASH_B1_V4_T", "99"))
-B1_V4_FULL = float(os.environ.get("DFLASH_B1_V4_FULL", "5"))
+# B1_V4: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when the row's drafter
+# acceptance EMA (_dema, tokens per round) < B1_V4_T (99: every drafter round); lookup rounds keep 8 rows. A 4-row round
+# that accepts all 3 drafts updates _dema with B1_V4_FULL.
+B1_V4 = True
+B1_V4_T = 99.0
+B1_V4_FULL = 5.0
 # (diagnosis, host counters) lookup distance buckets: how far back the copied text sits (L - best in _lookup)
 DIST_EDGES = (256, 1024, 2048, 4096, 8192, 16384, 65536)
 DIST_NAMES = ("<256", "256-1K", "1-2K", "2-4K", "4-8K", "8-16K", "16-64K", ">64K")

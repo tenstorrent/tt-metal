@@ -235,9 +235,8 @@ class FusedVerify:
         ba_taken = taken | set(BA_EXCLUDE)
         per_slice = BlockAttention.cores_needed(self.nkv, M, 1, False)
         S = min(BA_SLICES, (grid.x * grid.y - len(ba_taken)) // per_slice)
-        # (img_b1att) DFLASH_B1ATT=1: the 4-row verify's (DFLASH_B1_V4) block attention on 32 slices, capped by the
-        # free cores
-        b1att = M == 4 and users == 1 and os.environ.get("DFLASH_B1ATT", "1") == "1"
+        # the batch-1 4-row verify's block attention on 32 slices, capped by the free cores
+        b1att = M == 4 and users == 1
         if b1att:
             S = min(32, (grid.x * grid.y - len(ba_taken)) // per_slice)
         from loguru import logger as _lg
