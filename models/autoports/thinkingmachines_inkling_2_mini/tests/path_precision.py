@@ -182,6 +182,7 @@ def exercise(net, cache, opts, fixture):
                     paired_visits=plan.paired_visits,
                     float_ring=plan.float_ring,
                     byte_kv=plan.byte_kv,
+                    expanded_prefix=plan.expanded_prefix,
                 )
                 print("useful floor ms", round(sum(floor.values()) / GBPS / 1e6, 4), flush=True)
             print("decoder", plan.rows, at, step, "ms", flush=True)

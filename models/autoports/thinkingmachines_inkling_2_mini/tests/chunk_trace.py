@@ -120,6 +120,7 @@ class ChunkTrace:
             paired_visits=self.decoder.paired_visits,
             float_ring=self.decoder.float_ring,
             byte_kv=self.decoder.byte_kv,
+            expanded_prefix=self.decoder.expanded_prefix,
             low_wo="INKLING_LOW_WO" in variant,
             low_x="INK_MOE_LOW_X" in variant,
             fused_output="project_tp_conv" in parts,

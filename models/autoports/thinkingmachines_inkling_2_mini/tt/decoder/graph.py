@@ -14,7 +14,7 @@ from ..hybrid_layout import GROUPS
 from ..roofline import VISITS
 from ..tail import LOCAL, Tail
 from .program import descriptor
-from .variants import cache_planes, float_history, paired_visits, visit_schedule
+from .variants import cache_planes, expanded_prefix, float_history, paired_visits, visit_schedule
 from .weights import load
 
 log = logging.getLogger(__name__)
@@ -63,6 +63,7 @@ class Plan:
         self.backbone = backbone
         self.paired_visits = paired_visits(variant)
         self.float_ring = float_history(variant)
+        self.expanded_prefix = expanded_prefix(variant)
         self.byte_kv = "INK_BYTE_KV" in variant
         self.mesh = backbone.mesh
         self.fabric = Fabric(self.mesh, rows)

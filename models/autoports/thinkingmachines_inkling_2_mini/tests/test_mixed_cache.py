@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check allocation, both schedule transitions and the floor against physical bytes."""
+
+import unittest
+from types import SimpleNamespace
+
+from ..tt.decoder.variants import cache_planes, expanded_prefix, paired_cache, paired_visits, visit_schedule
+from ..tt.roofline import decode
+
+
+class MixedCache(unittest.TestCase):
+    base = (
+        "INKLING_FIXED_SPLITS",
+        "INKLING_FP16_KV",
+        "INK_FLOAT_ATTN",
+        "INK_BYTE_KV",
+        "INK_MIXED_CACHE",
+        "INK_OFFSET_KV",
+        "INK_NINTH_BIT",
+        "INK_QKV_SIGNS",
+        "INK_LANE_QKV",
+        "INK_LOCAL_QKV",
+        "INK_LOW_QKV",
+    )
+
+    def test_transitions(self):
+        for n, mode in enumerate(("FIVE", "SIX", "SEVEN"), 5):
+            flags = (*self.base, "INK_PAIR_" + mode)
+            self.assertEqual(expanded_prefix(flags), 6 * (8 - n))
+            self.assertEqual(paired_visits(flags), 6 * n)
+            physical = [8] * (8 - n) + [6] * (2 * n - 8) + [4] * (8 - n)
+            self.assertEqual(sum(physical), 48)
+            for i in range(48):
+                planes = physical[i // 6]
+                use = visit_schedule(flags, i)
+                self.assertEqual(cache_planes(flags, i), planes)
+                self.assertEqual(cache_planes(use, i), planes)
+                self.assertEqual("INK_BYTE_KV" in use, planes == 6)
+                self.assertEqual("INK_FLOAT_ATTN" in use, planes > 4)
+                self.assertIn("INK_QKV_SIGNS", use)
+                raw = SimpleNamespace(shape=(120, 128))
+                page = SimpleNamespace(shape=(planes * 10, 128, 128))
+                self.assertEqual(paired_cache(use, i, raw, page), planes > 4)
+                if planes > 4:
+                    page.shape = (140 - planes * 10, 128, 128)
+                    with self.assertRaises(ValueError):
+                        paired_cache(use, i, raw, page)
+            floor = decode(1, 32768, paired_visits=6 * n, byte_kv=True, expanded_prefix=expanded_prefix(flags))
+            self.assertEqual(floor, decode(1, 32768, paired_visits=24))
+
+    def test_configuration(self):
+        for option in ("INK_PAIR_ALL", "INK_PAIR_FOUR"):
+            with self.assertRaises(ValueError):
+                expanded_prefix((*self.base, option))
+        with self.assertRaises(ValueError):
+            visit_schedule((*self.base, "INK_PAIR_SIX", "INK_LIGHT_POST"), 35)
+        with self.assertRaises(ValueError):
+            decode(1, 32768, paired_visits=36, byte_kv=True, expanded_prefix=42)
+
+
+if __name__ == "__main__":
+    unittest.main()

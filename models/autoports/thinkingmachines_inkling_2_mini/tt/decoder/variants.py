@@ -12,6 +12,8 @@ VARIANTS = (
     "INK_PAIR_FOUR",
     "INK_PAIR_FIVE",
     "INK_PAIR_SIX",
+    "INK_PAIR_SEVEN",
+    "INK_MIXED_CACHE",
     "INK_LIGHT_LATE",
     "INK_LIGHT_POST",
     "INK_PAIR_ALL",
@@ -342,6 +344,7 @@ def paired_visits(variant):
         "INK_PAIR_FOUR": 24,
         "INK_PAIR_FIVE": 30,
         "INK_PAIR_SIX": 36,
+        "INK_PAIR_SEVEN": 42,
         "INK_PAIR_ALL": 48,
     }
     selected = [count for key, count in lengths.items() if key in variant]
@@ -374,14 +377,26 @@ def paired_visits(variant):
             raise ValueError("Small attention operands must be disabled with unpaired KV pages")
     elif "INK_HEAD_CACHE" in variant or "INK_DENSE_HEADS" in variant:
         raise ValueError("Cached and dense 8-row schedules require small attention operands")
+    if "INK_MIXED_CACHE" in variant:
+        if selected not in ([30], [36], [42]) or "INK_BYTE_KV" not in variant:
+            raise ValueError("Mixed cache needs five to seven paired banks and byte corrections")
+        if {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_HALF_QKV"}.intersection(variant):
+            raise ValueError("Mixed cache selects its own signed late schedule")
     return selected[0] if selected else 0
+
+
+def expanded_prefix(variant):
+    """Number of visits with expanded corrections before the first compact page."""
+    # Trade one eight-plane bank and one four-plane bank for two
+    # six-plane banks, preserving exactly 48 planes per physical ID.
+    return 48 - paired_visits(variant) if "INK_MIXED_CACHE" in variant else 0
 
 
 def cache_planes(variant, visit):
     """Physical 128 × 128 matrices per page on one chip."""
     if visit >= paired_visits(variant):
         return 4
-    return 6 if "INK_BYTE_KV" in variant else 8
+    return 6 if "INK_BYTE_KV" in variant and visit >= expanded_prefix(variant) else 8
 
 
 def visit_schedule(variant, visit):
@@ -391,6 +406,12 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
+    if "INK_MIXED_CACHE" in variant:
+        if expanded_prefix(variant) <= visit < paired_visits(variant):
+            return variant
+        # Both outer segments use standard paired and unpaired kernels.
+        compact = {"INK_MIXED_CACHE", "INK_BYTE_KV", "INK_BYTE_WINDOW", *BYTE_OPTIONS}
+        variant = (*(k for k in variant if k not in compact), "INK_LIGHT_POST")
     retain = "INK_LIGHT_POST" in variant
     if not retain and "INK_LIGHT_LATE" not in variant:
         return variant

@@ -151,6 +151,7 @@ def suffix(plan, start, elapsed, result, decoder, records):
         paired_visits=decoder.paired_visits,
         float_ring=decoder.float_ring,
         byte_kv=decoder.byte_kv,
+        expanded_prefix=decoder.expanded_prefix,
     )
     unions = [layer.unique().numel() for layer in routes]
     read = counts.total() / GBPS / 1e9

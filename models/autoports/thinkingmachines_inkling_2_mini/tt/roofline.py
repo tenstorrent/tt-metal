@@ -33,10 +33,21 @@ def weights(index, messages, expert_count, expert_bytes=2):
 
 
 def decode(
-    batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_visits=0, float_ring=False, byte_kv=False
+    batch,
+    context,
+    routes=None,
+    expert_bytes=2,
+    *,
+    scaled=False,
+    paired_visits=0,
+    float_ring=False,
+    byte_kv=False,
+    expanded_prefix=0,
 ):
     if batch < 1 or context < 0:
         raise ValueError("Invalid decode shape")
+    if not 0 <= expanded_prefix <= paired_visits or (expanded_prefix and not byte_kv):
+        raise ValueError("An expanded prefix must fit within the paired cache")
     if routes is None and batch != 1:
         raise ValueError("Supply measured routes for batched decode")
     if routes is not None and tuple(routes.shape) != (len(VISITS), batch, 8):
@@ -52,12 +63,12 @@ def decode(
         cached = context if full else min(1023, context)
         counts["global_kv" if full else "local_kv"] += batch * cached * 2 * K * 2
         if visit < paired_visits:
-            counts["low_kv"] += batch * cached * 2 * K * (1 if byte_kv else 2)
+            counts["low_kv"] += batch * cached * 2 * K * (1 if byte_kv and visit >= expanded_prefix else 2)
         counts["conv_history"] += batch * min(3, context) * (2 * K * (4 if float_ring else 2) + 2 * H * 4)
     return counts
 
 
-def suffix_bytes(routes, start, *, scaled=False, paired_visits=0, float_ring=False, byte_kv=False):
+def suffix_bytes(routes, start, *, scaled=False, paired_visits=0, float_ring=False, byte_kv=False, expanded_prefix=0):
     """One prefix read, one entry per prompt token and one copy per active expert.
 
     A sequence of rows in the same request shares the preceding KV, unlike
@@ -68,7 +79,15 @@ def suffix_bytes(routes, start, *, scaled=False, paired_visits=0, float_ring=Fal
     rows = routes.shape[1]
     if rows < 1 or routes.min() < 0 or routes.max() >= 128 or (routes.sort().values.diff(dim=-1) == 0).any():
         raise ValueError("Invalid suffix routes")
-    count = decode(1, start, scaled=scaled, paired_visits=paired_visits, float_ring=float_ring, byte_kv=byte_kv)
+    count = decode(
+        1,
+        start,
+        scaled=scaled,
+        paired_visits=paired_visits,
+        float_ring=float_ring,
+        byte_kv=byte_kv,
+        expanded_prefix=expanded_prefix,
+    )
     count["embed"] += (rows - 1) * H * 2
     extra = sum(layer.unique().numel() - 8 for layer in routes)
     count["gate_up"] += extra * H * FF * 4

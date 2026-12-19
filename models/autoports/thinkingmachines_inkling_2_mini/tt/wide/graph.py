@@ -10,7 +10,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import paired_cache, paired_visits, visit_schedule, wide_attention_options
+from ..decoder.variants import expanded_prefix, paired_cache, paired_visits, visit_schedule, wide_attention_options
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -320,7 +320,12 @@ class Prompt:
             byte_workspace = correction_buffer(backbone.mesh)
         self.workspace = Workspace(backbone.mesh, rows, variant, byte_workspace=byte_workspace)
         self.boundary = len(VISITS)
-        if "INK_LIGHT_LATE" in variant or "INK_LIGHT_POST" in variant:
+        self.first_compact = expanded_prefix(variant)
+        if self.first_compact:
+            self.early = copy(self.workspace)
+            self.early.variant = visit_schedule(self.workspace.variant, 0)
+            self.early.byte_workspace = None
+        if "INK_LIGHT_LATE" in variant or "INK_LIGHT_POST" in variant or self.first_compact:
             self.boundary = paired_visits(variant)
             # Identical activation buffers, fabric and page tables.
             # Only the per-kernel descriptors change across this visit.
@@ -407,6 +412,8 @@ class Prompt:
                 live.add(id(entry[0]))
             out = next(t for t in self.states if id(t) not in live)
             plan = self.workspace if visit < self.boundary else self.late
+            if visit < self.first_compact:
+                plan = self.early
             plan.layer(
                 visit,
                 self.net.weights[index],

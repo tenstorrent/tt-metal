@@ -36,6 +36,7 @@ def telemetry(plan, batch, context, variant=()):
         paired_visits=plan.paired_visits,
         float_ring=plan.float_ring,
         byte_kv=plan.byte_kv,
+        expanded_prefix=plan.expanded_prefix,
     )
     stamps = data[:, :, 640:654]
     zero = stamps[:, :1, :1]
