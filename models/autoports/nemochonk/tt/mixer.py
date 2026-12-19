@@ -118,7 +118,7 @@ class GDP:
             4, dim=1
         )
 
-    def fragment(self, excluded, projected, mixed):
+    def fragment(self, excluded, projected, mixed, wide=False):
         tensors = [self.packed, self.history, self.state]
         return (
             *gdp.stage(
@@ -131,6 +131,7 @@ class GDP:
                 short_rows=self.short_compact and self.early_gate,
                 routing=self.routing,
                 early_qk=self.early_qk,
+                wide=wide,
             ),
             [*tensors, *self.routing],
         )
@@ -449,7 +450,10 @@ class Mixer(stream._BankStreamOp):
         # Either an index reader loads its own expert stripe or it
         # notifies a relay when index and KV bandwidth becomes available.
         participate = getattr(ahead, "direct", None) is not None or getattr(ahead, "waves", None) is not None
-        extra_args = (x, self.peers, ahead if participate else None) if indexer else ()
+        # The existing 2048-byte L1 scratch page fits 384 FP32 lanes.
+        wide = not indexer and self.stage.compact and gdp.wide_gate("decode")
+        wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
+        extra_args = (x, self.peers, ahead if participate else None) if indexer else (wide,)
         fragment, mem, signals, state = self.stage.fragment(peers, projected, mixed, *extra_args)
         depth = self.stage.weight_queue[0] if indexer else (self.stage.single_depth or self.stage.depth)
         assert 3 <= depth <= 15
@@ -488,7 +492,7 @@ class Mixer(stream._BankStreamOp):
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
-                cb(2, BF16, 64, down_k, tiny=True),
+                cb(2, ttnn.float32 if wide else BF16, 128 if wide else 64, down_k, tiny=True),
                 cb(16, BF16, 64, self.cols, tiny=True),
                 cb(17, BF16, 64, down_cols, tiny=True),
             ]
@@ -498,14 +502,16 @@ class Mixer(stream._BankStreamOp):
                 compile_time_args=[self.cols, down_cols, down_k],
                 runtime_args=wt,
                 defines=(
-                    [("INDEXER", "1")] if indexer else divide + ([("NEMO_BANK_TIMER", "1")] if bank_profile else [])
+                    [("INDEXER", "1")]
+                    if indexer
+                    else divide + wide_flags + ([("NEMO_BANK_TIMER", "1")] if bank_profile else [])
                 ),
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
                 kernel_source=str(
                     gdp.HERE.parent / "batch/project.cpp"
-                    if self.bfp8 or early is not None
+                    if self.bfp8 or early is not None or wide
                     else KERNELS / "mixer_compute.cpp"
                 ),
                 core_ranges=layout.cores,
@@ -513,6 +519,7 @@ class Mixer(stream._BankStreamOp):
                 defines=self.projection_defines
                 + divide
                 + ring_flags
+                + wide_flags
                 + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
                 runtime_args=self.projection_args(layout, split=split, rebalance=rebalance),
                 config=ttnn.ComputeConfigDescriptor(

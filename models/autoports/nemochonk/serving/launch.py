@@ -159,6 +159,11 @@ def interleave_options(parser):
         help="Round GDP sources to nearest before unpacking to ten fraction bits",
     )
     parser.add_argument(
+        "--gdp-wide-gate",
+        choices=("off", "decode", "prompt", "both"),
+        help="Keep GDP gated activations at ten fraction bits through fused W2",
+    )
+    parser.add_argument(
         "--gdp-transport",
         choices=("lead8", "direct8", "direct8lead8", "wave64"),
         help="4096-row GDP output transfer and next input release schedule",
@@ -645,6 +650,7 @@ def weight_environment(args):
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
+        NEMO_GDP_WIDE_GATE=getattr(args, "gdp_wide_gate", None) or "off",
         NEMO_GDP_PACK_ROUND=getattr(args, "gdp_pack_round", None) or "off",
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_EXPERT_READ_1024=getattr(args, "expert_read_1024", None) or "",

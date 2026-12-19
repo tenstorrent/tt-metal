@@ -213,18 +213,38 @@ void kernel_main() {
             } else
 #elif defined(NEMO_L1_GATE)
             if (pass) {
+#ifdef NEMO_GDP_WIDE_GATE
+                static_assert(input == 15 && first == 1);
+                constexpr uint32_t page_bytes = 8192;
+#else
+                constexpr uint32_t page_bytes = 4096;
                 cb_reserve_back(input, m * k_down);
+#endif
                 for (uint32_t i = 0; i < m && start + i * 32 < rows; ++i) {
+#ifdef NEMO_GDP_WIDE_GATE
+                    // Reuse the original 48 KiB W2 input space for one
+                    // FP32 tile row. CB17 still holds both output rows.
+                    cb_reserve_back(input, k_down);
+                    const uint32_t offset = 0;
+#else
+                    const uint32_t offset = i * 6;
+#endif
                     for (uint32_t j = 0; j < 6; ++j) {
                         uint32_t h = (j + index) % 6;
                         uint32_t xy = get_arg_val<uint32_t>(scan_xy + h);
-                        uint32_t off = get_write_ptr(52) + ((start / 32 + i) % 24) * 4096;
+                        uint32_t off = get_write_ptr(52) + ((start / 32 + i) % 24) * page_bytes;
                         auto addr = get_noc_addr(xy >> 16, xy & 65535, off);
-                        noc_async_read(addr, get_write_ptr(input) + (i * 6 + h) * 4096, 4096);
+                        noc_async_read(addr, get_write_ptr(input) + (offset + h) * page_bytes, page_bytes);
                     }
+#ifdef NEMO_GDP_WIDE_GATE
+                    noc_async_read_barrier();
+                    cb_push_back(input, k_down);
+#endif
                 }
+#ifndef NEMO_GDP_WIDE_GATE
                 noc_async_read_barrier();
                 cb_push_back(input, m * k_down);
+#endif
             } else
 #endif
 #ifdef NEMO_GDP_K_BLOCK

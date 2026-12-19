@@ -55,7 +55,11 @@ void kernel_main() {
         }
 #endif
         stamps.mark(2 + 5 * pass);
+#ifdef NEMO_GDP_WIDE_GATE
+        noc_async_read(get_noc_addr(bx, by, src), get_write_ptr(input), (pass ? 128 : 64) * k_tiles);
+#else
         noc_async_read(get_noc_addr(bx, by, src), get_write_ptr(input), 64 * k_tiles);
+#endif
         noc_async_read_barrier();
         cb_push_back(input, k_tiles);
         stamps.mark(3 + 5 * pass);

@@ -1,4 +1,4 @@
-Current item: Compare attention candidate ordering and refresh the measured checkpoint | Started 2026-12-19T09:54:06Z | Next: Check stage accounting on staggered decode | B1 32768 decode DRAM utilization: 74.626% sampled unmarked at 6.2582 ms (1797673855), 74.699% marked (1797666547). Release control 73.353% (1797647431)
+Current item: Widen gated activations before GDP output projection | Started 2026-12-19T09:57:43Z | Next: Validate unmarked stage timings and narrow expert plans | B1 32768 decode DRAM utilization: 74.626% sampled unmarked at 6.2582 ms (1797673855), 74.699% marked (1797666547). Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2294,3 +2294,11 @@ Parallel estimate 2–4 agent h to target .05–.15 ms/step inside single-user s
 ed98f656c2f, 385 + 8 host checks. 1797673855 (.0497 h) at B1 C32768, ten unmarked schedules. Feedback controls 6.3143/6.3139, stagger50 6.2582 ms (74.626%), gain 55.90 µs vs marked prediction 56.55. Forward controls 6.3026/6.3001, stagger50 6.2500, gain 51.35 µs. Ring48 costs 285 µs on feedback. All trials matched tokens, logits and route IDs. Include stagger50 in the combined candidate.
 
 Estimated .05 h to verify timing signs and interpolate synthetic deltas only over the covered interval. Use report_windows.py on paired check_windows logs, requiring each partial-row, full-row and cache assertion. At eight layers per 4096-row chunk, integrating 1797670555 gives +7.1090 s for the KV layout, 1797673028 −.0050 s for sparse hits above 32K, 1797671948 +.0489 s for prompt W1 and 1797672005 +.0102 s for the joined projection on the first 32K. These are separate estimates with different controls. A change of plan within a sampling interval can bias interpolation. Check empirical results before enabling.
+
+#### 09:57 UTC • GDP gate precision
+
+840ac09328b, 388 + 8 CPU checks. 1797674034 (.0575 h) outputs exact at 35 row counts and seven prefixes including all caches. Reuse source order instead of a full chronological sort. At P32768/81920/196608/200704 changes +17/−72/−14/−72 µs. At P262144/811008/1044480 gains 1325/1412/1126 µs. Estimated saving +2.113 s after P32768, mostly in the longest traces, consistent with live P811008. Check compatibility with final scan choice.
+
+GPQA length sensitivity, .006 h vs .03 h estimate. Use project_eval.calibrated_steps on 1797648519, gpqa() on 512 shuffles (Python seed 20261219) preserving every uncapped length and extending every capped reply. With 16 slots, medians at cap 65536/94208/122880/196608/237568 are 1.183/1.348/1.520/1.951/2.178 h, peak tokens 461K/597K/772K/1364K/1761K, over 983040 on 0/0/9/512/512 shuffles. This excludes recomputations and startup. Use conversation at 122880 for a longer test.
+
+Widen only GDP gate to W2 with ten fraction bits. No extra DRAM or persistent history. Offline CPU .388 h through validation vs 1.42 h budget. Five layers and four histories show relative residual RMS .2525%→.2379%, versus .1772% for full W1 precision already queued. Frozen-history router margin RMS improves 6–7% across three corpora but mismatches 585→592 of 37600. No evidence yet of improved KL. 228 synthetic compiles, 57 byte-identical controls, 696 descriptors. Estimate .04 h integration and .10 h paired measurements plus teacher.

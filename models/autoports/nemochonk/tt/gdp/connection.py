@@ -95,6 +95,7 @@ class Boundary:
         self.blocks = False
         self.rowwise = False
         self.helper_down = False
+        self.wide_gate = False
         self.short_lag = 0
         self.short_fold = False
         self.lagged_output = False
@@ -318,6 +319,7 @@ class Boundary:
                 runtime_args=wts,
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
+                + ([("NEMO_GDP_WIDE_GATE", "1")] if self.wide_gate else [])
                 + precision
                 + ([("NEMO_SHORT_W2", str(self.short_lag))] if self.short_lag else [])
                 + first_flags

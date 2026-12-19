@@ -161,7 +161,12 @@ ALWI void normalize_gate(bool dump, uint32_t gamma_offset) {
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     mul_binary_tile(1, 3, 1);
+#ifdef NEMO_GDP_WIDE_GATE
+    static_assert(dest == 52);
+    emit<false, true>(dest, 2);
+#else
     emit(dest, 2);
+#endif
     cb_push_back(dest, 2);
     cb_pop_front(source, 2);
     cb_pop_front(statistic, 1);
@@ -245,7 +250,10 @@ void kernel_main() {
     cb_pop_front(original, 8);
 #endif
     cb_pop_front(scaler, 1);
-#if defined(NEMO_GDP_PACK_ROUND) && NEMO_REMOTE_GATE == 1
+#ifdef NEMO_GDP_WIDE_GATE
+    // The final normalized readout also uses ten fraction bits.
+    pack_reconfig_data_format(52);
+#elif defined(NEMO_GDP_PACK_ROUND) && NEMO_REMOTE_GATE == 1
     // Only this scanner ends on an intermediate, the gated readout.
     // Drain it before restoring the normal FP32 packer for the next program.
     pack_reconfig_data_format(gated);

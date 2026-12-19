@@ -24,6 +24,8 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
+    wide = striped and gdp.wide_gate("decode")
+    wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
     gather = sparse and stage.batch_mode >= 1
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
@@ -156,6 +158,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             mixed,
             rows=batch,
             compact=True,
+            wide=wide,
             head_waves=waves,
             both_gates=both_gates,
             paired_conv=both_gates and paired_conv,
@@ -303,7 +306,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             reader.defines = [*reader.defines, *reset_vc]
         if defer_w2 or pace:
             reader.defines = [*reader.defines, ("NEMO_BANK_SEM", "7")]
-        down_input = activation(2, dk)
+        down_input = (
+            workers._cb(2, ttnn.float32, 128 * projection_rows, dk * groups, tiny=True, rows=projection_rows)
+            if wide
+            else activation(2, dk)
+        )
         cbs = [
             *([down_input] if scatter else []),
             activation(0, 96),
@@ -326,7 +333,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             cbs.insert(0, cb(recurring, [57], 1, BF16))
         elif tiled:
             # Match the remote write address on recurrent and projection workers.
-            cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, BF16))
+            cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, ttnn.float32 if wide else BF16))
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
         if timing:
@@ -350,6 +357,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
                 + direct
                 + divide
                 + readout
+                + wide_flags
                 + prefix
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
@@ -373,6 +381,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             + flush
             + divide
             + grouped
+            + wide_flags
             + ring
             + prefix
             + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack else []),

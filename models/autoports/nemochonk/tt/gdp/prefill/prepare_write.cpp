@@ -44,7 +44,11 @@ void kernel_main() {
 #ifdef NEMO_DIRECT_CACHE
         // On the scanner, CB20 follows the local-gate ring (CB52).
         // CB56 is the first allocation here, sharing CB52's base.
+#ifdef NEMO_GDP_WIDE_GATE
+        const uint32_t target = get_write_ptr(56) + 48 * 4096;
+#else
         const uint32_t target = get_write_ptr(56) + 48 * 2048;
+#endif
 #else
         const uint32_t target = get_write_ptr(20);
 #endif

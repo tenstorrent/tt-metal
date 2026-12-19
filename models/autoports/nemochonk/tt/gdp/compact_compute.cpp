@@ -50,13 +50,16 @@ constexpr uint32_t innovations = delta;
 #endif
 constexpr uint32_t squares = 34, statistic = 35, scaler = 36, gated = 37, output = 38, vectors = 39;
 
-template <bool source = false>
+template <bool source = false, bool wide = false>
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(dest);
     if constexpr (source) {
         round_pack_source();
+    }
+    if constexpr (wide) {
+        round_pack_mantissa();
     }
     for (uint32_t i = 0; i < count; ++i) {
         pack_tile(first + i, dest);
@@ -585,7 +588,11 @@ ALWI void finish() {
     mul_binary_tile_init();
     row_mul(0, 2, 0);
     row_mul(1, 3, 1);
+#ifdef NEMO_GDP_WIDE_GATE
+    emit<false, true>(output, 2);
+#else
     emit(output, 2);
+#endif
     cb_push_back(output, 2);
 #if NEMO_READOUT_MODE & 2
     mask_innovations();

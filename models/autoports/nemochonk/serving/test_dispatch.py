@@ -243,6 +243,16 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.gdp_pack_round, mode)
             self.assertEqual(weight_environment(cfg)["NEMO_GDP_PACK_ROUND"], mode)
 
+    def test_gdp_wide_gate(self):
+        from .launch import weight_environment
+
+        with patch.dict(os.environ, NEMO_GDP_WIDE_GATE="both"):
+            self.assertEqual(weight_environment(options([]))["NEMO_GDP_WIDE_GATE"], "off")
+        for mode in ("off", "decode", "prompt", "both"):
+            cfg = options(flags(options(["--gdp-wide-gate", mode])))
+            self.assertEqual(cfg.gdp_wide_gate, mode)
+            self.assertEqual(weight_environment(cfg)["NEMO_GDP_WIDE_GATE"], mode)
+
     def test_gdp_transport(self):
         flags0 = "--prefill-4096 --dual --shadow-v --rolling-gdp".split()
         for name in ("lead8", "direct8", "direct8lead8", "wave64"):

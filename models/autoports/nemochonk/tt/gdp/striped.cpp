@@ -49,7 +49,14 @@ void kernel_main() {
         const uint32_t src = get_arg_val<uint32_t>(1 + pass * 2);
         const uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
         const uint32_t count = pass ? 1 : down;
-        const uint32_t part = count * 64;
+#ifdef NEMO_GDP_WIDE_GATE
+        // W1 inputs and all projection outputs remain BF16.
+        const uint32_t face_row = pass ? 64 : 32;
+#else
+        constexpr uint32_t face_row = 32;
+#endif
+        const uint32_t tile_row = face_row * 2;
+        const uint32_t part = count * tile_row;
         cb_reserve_back(x, kt * groups);
 #ifdef NEMO_PREFIX_TILES
         static_assert(users == 16 && rows == 8 && peers == 32 && down == 3 && NEMO_PAIRED_STRIPES == 32);
@@ -80,8 +87,9 @@ void kernel_main() {
             for (uint32_t i = 0; i < dk; ++i) {
                 const uint32_t tile = (i + slot) % dk;
                 for (uint32_t g = 0; g < groups; ++g) {
-                    const uint32_t p = get_write_ptr(x) + (g * dk + tile) * rows * 64;
-                    noc_async_read_one_packet(remote(first + tile, get_write_ptr(57) + g * rows * 64), p, rows * 64);
+                    const uint32_t p = get_write_ptr(x) + (g * dk + tile) * rows * tile_row;
+                    noc_async_read_one_packet(
+                        remote(first + tile, get_write_ptr(57) + g * rows * tile_row), p, rows * tile_row);
                 }
             }
             noc_async_read_barrier();
@@ -105,18 +113,20 @@ void kernel_main() {
                 // Offset the users to spread concurrent requests over all rows.
                 for (uint32_t j = 0; j < users; ++j) {
                     const uint32_t u = (j + slot) % users;
-                    const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + slot * part);
-                    const uint32_t off = (u / rows * kt + slot * count) * rows * 64;
-                    const uint32_t p = get_write_ptr(x) + off + (u % rows) * 32;
+                    const auto addr =
+                        pass ? remote(7, src + (u * dk + slot) * tile_row) : remote(7 + u, src + slot * part);
+                    const uint32_t off = (u / rows * kt + slot * count) * rows * tile_row;
+                    const uint32_t p = get_write_ptr(x) + off + (u % rows) * face_row;
                     for (uint32_t f = 0; f < count * 2; ++f) {
-                        noc_async_read_one_packet(addr + f * 32, p + f * rows * 32, 32);
+                        noc_async_read_one_packet(addr + f * face_row, p + f * rows * face_row, face_row);
                     }
                 }
                 noc_async_read_barrier();
 #else
                 const uint32_t local = get_write_ptr(18);
                 for (uint32_t u = 0; u < users; ++u) {
-                    const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + stripe * part);
+                    const auto addr =
+                        pass ? remote(7, src + (u * dk + slot) * tile_row) : remote(7 + u, src + stripe * part);
                     noc_async_read(addr, local + u * part, part);
                 }
                 noc_async_read_barrier();
@@ -124,13 +134,14 @@ void kernel_main() {
 #ifdef NEMO_PREFIX_TILES
                     const uint32_t page =
                         pass ? u / rows * kt + slot : stripe / 4 * 24 + u / rows * 12 + stripe % 4 * down;
-                    const uint32_t off = page * rows * 64;
+                    const uint32_t off = page * rows * tile_row;
 #else
-                    const uint32_t off = (u / rows * kt + slot * count) * rows * 64;
+                    const uint32_t off = (u / rows * kt + slot * count) * rows * tile_row;
 #endif
-                    const uint32_t p = get_write_ptr(x) + off + (u % rows) * 32;
+                    const uint32_t p = get_write_ptr(x) + off + (u % rows) * face_row;
                     for (uint32_t f = 0; f < count * 2; ++f) {
-                        noc_async_write(local + u * part + f * 32, get_noc_addr(p + f * rows * 32), 32);
+                        noc_async_write(
+                            local + u * part + f * face_row, get_noc_addr(p + f * rows * face_row), face_row);
                     }
                 }
                 noc_async_write_barrier();
@@ -216,13 +227,14 @@ void kernel_main() {
 #endif
                 };
                 for (uint32_t g = 0; g < groups; ++g) {
-                    uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * 64;
+                    uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * tile_row;
                     for (uint32_t i = 0; i < peers; ++i) {
                         const uint32_t dest = destination(i);
 #ifdef NEMO_TILED_READOUT
                         if (pass) {
                             // Include a local copy into CB2 alongside peer writes.
-                            noc_async_write(get_write_ptr(57) + g * rows * 64, remote(first + dest, p), part * rows);
+                            noc_async_write(
+                                get_write_ptr(57) + g * rows * tile_row, remote(first + dest, p), part * rows);
                             continue;
                         }
 #endif

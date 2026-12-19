@@ -100,6 +100,7 @@ def stage(
     conv_sum=False,
     half_decay=False,
     active_prep=False,
+    wide_gate=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -192,6 +193,13 @@ def stage(
         cb(sg, [35], 7),
     ]
 
+    if wide_gate:
+        assert batch_gate and not remote_gate and sync is not None and len(down_workers) == 32
+        assert rows % 64 == 0 and (sync.streaming or rows <= 512)
+        # First on the scan workers. Its base matches the helpers' BF16 CB52.
+        # Keep the same page count and the same wrap and credit protocol.
+        depth = 16 if sync.streaming else rows // 32
+        cbs.insert(0, cb(sg, [52], 3 * depth))
     if reuse_tail:
         cbs.append(cb(pg, [58], 2))
     if direct:
@@ -351,6 +359,8 @@ def stage(
             flags.append(("NEMO_BATCH_MASKS", "1"))
         if round_sources and name == "prepare":
             flags.append(("NEMO_ROUND_SOURCES", "1"))
+        if wide_gate and name in ("scan", "prepare_write"):
+            flags.append(("NEMO_GDP_WIDE_GATE", "1"))
         if name in ("prepare", "scan"):
             flags.extend(pack_round)
         if grouped_state and name == "scan":

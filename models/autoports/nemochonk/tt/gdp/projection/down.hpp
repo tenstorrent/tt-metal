@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Both placements consume the same 64-row BF16 panels from the six scans.
+// Both placements consume the same panels from the six scans.
 template <uint32_t input, uint32_t down, uint32_t chunk>
 ALWI void project_down(uint32_t rows, bool last = true) {
-#ifdef NEMO_SHORT_W2
+#if defined(NEMO_SHORT_W2) || defined(NEMO_GDP_WIDE_GATE)
     // The packed loop already computes each tile row independently.
     static_assert(input == 15 && down == 3 && chunk == 12);
     constexpr uint32_t n = 1;

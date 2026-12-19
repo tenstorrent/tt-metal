@@ -55,6 +55,14 @@ def source_rounding(path, round_sources):
     return [("NEMO_GDP_PACK_ROUND", "1")]
 
 
+def wide_gate(path):
+    """Extra precision only between the gated readout and the fused output projection."""
+    mode = os.environ.get("NEMO_GDP_WIDE_GATE", "off")
+    if mode not in ("off", "decode", "prompt", "both"):
+        raise ValueError("NEMO_GDP_WIDE_GATE must be off, decode, prompt or both")
+    return mode in (path, "both")
+
+
 def stage(
     mesh,
     packed,
@@ -76,9 +84,12 @@ def stage(
     collectors=(),
     reverse_noc=False,
     early_qk=0,
+    wide=False,
 ):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
+    if wide:
+        assert compact
     if early_qk:
         assert rows == 1 and compact and not (head_waves or both_gates or paired_conv or collectors)
     workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
@@ -122,7 +133,7 @@ def stage(
         cb([35], 1),
         cb([36], 1, BF16),
         cb([37], 4 if compact else 2),
-        cb([38], 2, BF16),
+        cb([38], 2, FP32 if wide else BF16),
     ]
 
     if both_gates:
@@ -161,6 +172,7 @@ def stage(
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
             + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
             + (source_rounding("decode", round_sources) if name == "compact_compute" else [])
+            + ([("NEMO_GDP_WIDE_GATE", "1")] if wide and name != "compact_reader" else [])
             + ([("NEMO_SHORT_ROWS", "1")] if short_rows and name == "compact_compute" else [])
             + ([("NEMO_BOTH_GATES", "1")] if both_gates else [])
             + ([("NEMO_PAIRED_CONV", "1")] if paired_conv else []),

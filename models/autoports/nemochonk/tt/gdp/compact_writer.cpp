@@ -4,6 +4,11 @@
 #include "markers.hpp"
 
 void kernel_main() {
+#ifdef NEMO_GDP_WIDE_GATE
+    constexpr uint32_t face_row = 64;
+#else
+    constexpr uint32_t face_row = 32;
+#endif
     Markers stamps;
     stamps.mark(0);
     const uint32_t rows = get_arg_val<uint32_t>(6);
@@ -58,24 +63,24 @@ void kernel_main() {
         }
         stamps.mark(1 + u * 2);
         for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t src = get_read_ptr(38) + query * 32 + (i / 2) * 2048 + (i % 2) * 512;
+            const uint32_t src = get_read_ptr(38) + (query + (i / 2) * 64 + (i % 2) * 16) * face_row;
 #ifdef NEMO_TILED_READOUT
             // A worker contributes two consecutive users of the same head.
             const uint32_t row = item / 6;
 #ifdef NEMO_SCATTER_READOUT
             const uint32_t tile = row / m * 12 + head * 2 + i / 2;
-            const uint32_t dest = get_write_ptr(57) + tile * m * 64 + ((i % 2) * m + row % m) * 32;
+            const uint32_t dest = get_write_ptr(57) + (tile * m * 2 + (i % 2) * m + row % m) * face_row;
             // Rotate the first receiver so simultaneous writers use
             // different NoC destinations.
             for (uint32_t j = 0; j < 32; ++j) {
-                noc_async_write_one_packet(src, collector((item / 12 * 6 + head + j) % 32, dest), 32);
+                noc_async_write_one_packet(src, collector((item / 12 * 6 + head + j) % 32, dest), face_row);
             }
 #else
-            const uint32_t off = (row / m) * m * 64 + ((i % 2) * m + row % m) * 32;
-            noc_async_write(src, collector(i / 2, get_write_ptr(57) + off), 32);
+            const uint32_t off = ((row / m) * m * 2 + (i % 2) * m + row % m) * face_row;
+            noc_async_write(src, collector(i / 2, get_write_ptr(57) + off), face_row);
 #endif
 #else
-            noc_async_write(src, result + item * 128 + i * 32, 32);
+            noc_async_write(src, result + item * (4 * face_row) + i * face_row, face_row);
 #endif
         }
         noc_async_write_barrier();

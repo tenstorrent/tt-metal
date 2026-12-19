@@ -12,7 +12,7 @@ from ..dsa.prefill.paired_up import PairedUp
 from ..dsa.prefill.stage import DSA
 from ..dsa.prefill.strips import Strips
 from . import prefill_op
-from .op import HERE
+from .op import HERE, wide_gate
 from .prefill_op import cb, core_set
 
 WINDOW = 512
@@ -248,6 +248,7 @@ class ProjectionPair:
         up_layout=None,
         short_depth=0,
         local_w2=False,
+        wide=False,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -349,7 +350,11 @@ class ProjectionPair:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
             # The reader and compute kernel already serve the normalization
             # and TP reduction. Use the helper's spare writer for down I/O.
-            cbs = [cb(grid, [i], n, BF16) for i, n in [(15, 24), (17, 6), (19, 36)]]
+            cbs = [
+                cb(grid, [15], 12 if wide else 24, ttnn.float32 if wide else BF16),
+                cb(grid, [17], 6, BF16),
+                cb(grid, [19], 36, BF16),
+            ]
         elif wave_w1:
             # Each worker reads one weight format only. The low stream fits
             # exactly in L1. The same bytes give a 17-slot BF16 ring.
@@ -615,6 +620,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
+                + ([("NEMO_GDP_WIDE_GATE", "1")] if wide and name == "io" else [])
                 + ([("NEMO_SHORT_W2", "1")] if helper_outputs and sync.short_w2 else [])
                 + ([("NEMO_LOCAL_W2", "1")] if local_w2 else [])
                 + (
@@ -992,6 +998,10 @@ class ProjectionPair:
             remote_gate = (
                 (self.mode >> 73) & 3 if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64) else 0
             )
+            batch_gate = local_gate is not None and panels and bool(self.mode & 16384)
+            use_wide_gate = (
+                wide_gate("prompt") and bool(helper_outputs) and batch_gate and not remote_gate and rows % 64 == 0
+            )
             body = prefill_op.stage(
                 self.mesh,
                 *state,
@@ -1005,7 +1015,8 @@ class ProjectionPair:
                 workers=up_workers,
                 down_workers=helper_outputs,
                 remote_gate=remote_gate,
-                batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
+                batch_gate=batch_gate,
+                wide_gate=use_wide_gate,
                 round_sources=bool(self.mode & 67108864),
                 direct=direct or bool(short_depth),
                 cache_weights=streaming and bool(self.mode & 2147483648),
@@ -1032,7 +1043,9 @@ class ProjectionPair:
                 state.append(metadata)
             if local_gate:
                 edge.blocks = bool(self.mode & 512) and edge.panels
-                edge.local_x = edge.local_x.merge(core_set(local_gate))
+                edge.wide_gate = use_wide_gate
+                if not use_wide_gate:
+                    edge.local_x = edge.local_x.merge(core_set(local_gate))
                 if remote_gate:
                     # Put CB52 first on all gate workers so each scanner
                     # can address their input ring immediately after it.
@@ -1056,7 +1069,14 @@ class ProjectionPair:
             if helper_outputs:
                 parts.append(
                     self.fragment(
-                        *args, 1, 2, sync, local_gate=local_gate, helper_outputs=helper_outputs, local_w2=edge.local_w2
+                        *args,
+                        1,
+                        2,
+                        sync,
+                        local_gate=local_gate,
+                        helper_outputs=helper_outputs,
+                        local_w2=edge.local_w2,
+                        wide=use_wide_gate,
                     )
                 )
             run = (

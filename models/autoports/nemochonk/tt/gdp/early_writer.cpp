@@ -32,7 +32,11 @@ void kernel_main() {
         auto dst = get_noc_addr(x, y, get_arg_val<uint32_t>(3 + 2 * pass));
         cb_reserve_back(input, k);
         noc_semaphore_wait(ready, pass + 1);
+#ifdef NEMO_GDP_WIDE_GATE
+        noc_async_read(src, get_write_ptr(input), k * (pass ? 128 : 64));
+#else
         noc_async_read(src, get_write_ptr(input), k * 64);
+#endif
 #if NEMO_PROJECTION_RELEASE == 1 || NEMO_PROJECTION_RELEASE == 2 || NEMO_PROJECTION_RELEASE == 4
         // Each first reader wakes three peers during its own input read.
         // Its phase word cannot change before all W1 outputs are sent.

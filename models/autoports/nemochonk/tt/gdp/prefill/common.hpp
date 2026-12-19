@@ -21,13 +21,16 @@ using namespace ckernel;
 
 #include "../round_source.hpp"
 
-template <bool source = false>
+template <bool source = false, bool wide = false>
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(dest);
     if constexpr (source) {
         round_pack_source();
+    }
+    if constexpr (wide) {
+        round_pack_mantissa();
     }
     for (uint32_t i = 0; i < count; ++i) {
         pack_tile(first + i, dest);

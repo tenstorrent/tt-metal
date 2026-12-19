@@ -36,6 +36,11 @@ def main():
         "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
     )
     parser.add_argument(
+        "--wide-gate",
+        choices=("off", "decode", "prompt", "both"),
+        help="Keep GDP gated activations at ten fraction bits through fused W2",
+    )
+    parser.add_argument(
         "--pack-round",
         choices=("off", "decode", "prompt", "both"),
         help="Round GDP packer sources to ten fraction bits on selected paths",
@@ -64,6 +69,9 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.wide_gate is not None:
+        os.environ["NEMO_GDP_WIDE_GATE"] = args.wide_gate
+        print("GDP wide gate", args.wide_gate, flush=True)
     if args.pack_round is not None:
         os.environ["NEMO_GDP_PACK_ROUND"] = args.pack_round
         print("GDP source pack rounding", args.pack_round, flush=True)
