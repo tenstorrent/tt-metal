@@ -52,7 +52,12 @@ def check(mesh, args, record=None):
 
         configure_half(net, Checkpoint(CHECKPOINT))
     split_qkv(
-        net, Checkpoint(CHECKPOINT), args.qkv_planes, full_depth=args.full_depth, half="INK_HALF_QKV" in args.variant
+        net,
+        Checkpoint(CHECKPOINT),
+        args.qkv_planes,
+        full_depth=args.full_depth,
+        half="INK_HALF_QKV" in args.variant,
+        signs="INK_QKV_SIGNS" in args.variant,
     )
     if args.dense_planes > 1:
         from ..controller.planes import configure as configure_dense

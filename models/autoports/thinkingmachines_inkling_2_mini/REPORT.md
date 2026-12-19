@@ -1,4 +1,4 @@
-Current item: scale W13 and router products and isolate TRISC address loads | started 2026-12-19 00:24:40 UTC | next: measure paired inputs on the full stack | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: cancel QKV bias across contraction lanes | started 2026-12-19 00:26:51 UTC | next: compare the signed 32K history against FP32 | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,7 +25,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 342 completed jobs through 2026-12-19 00:13:28 UTC. Total 7.9565 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 349 completed jobs through 2026-12-19 00:26:31 UTC. Total 8.1443 device hours.
 
 <!-- measured-costs -->
 
@@ -2899,3 +2899,9 @@ Estimate .05 h and .01 h CPU for descriptors and tests. With six instead of eigh
 The CPU scan over all 24 physical layers completed in 75.46 s. Inner W13 tiles round trip exactly through normal binary16 with exponent shifts 0 on layers 0–19 and 8 on 20–23. Router matrices admit shift 16. Use the same paired six-bit high and ten-bit residual activations as QKV, undo the shifts in the existing two-term merge and compensate W13's weight shift in its outer scale. Two additional multiplies per vector in 3 tiles per active wave should cost under 0.1 ms over 48 batch-one visits. The v10 p149 FP32 sensitivity check predicts removal of about 0.30 millionths of margin error from MLP input rounding. Estimate 0.24 h including a full model comparison.
 
 The integrated weight-mask trial aa1f9fe30e5 reached a loader assertion before producing a score. Disassembly of TRISC1 shows an unpaired HI20 for the residual callback at 0xe4a0 on a branch to 0xcecc. Keep the small SFPU wrapper out of line for weight masks to avoid sharing a low address instruction across branches. Expected cost under 10 µs over the model at batch one. Estimate 0.05 h, verify with the integrated job.
+
+#### Signed QKV partials
+
+273546c8633 passed six offline builds for the scaled expert inputs. The job before that needed the 180 s idle watchdog after the address relocation failure and took .0731 device h before recovery. The next probe 8e592ac8f53 (.0011 h) exited on CLI ordering before opening the mesh.
+
+In ten visits on restored FP32 inputs, Q/K/V projection biases averaged 1.016, .977 and .893 ppm relative to output RMS (overall errors 2.375, 2.148, 1.997). The sink bias is 1.265 ppm out of 1.644. Even with no other improvement, cancelling this component would lower these errors by 10–37%. Estimate .06 h implementation and .04 device h. Negate the odd contraction indices in the stored weights, then subtract the two corresponding partials in the existing tree. Four lane groups, same bandwidth, no extra additions. Estimate under .05 ms additional SFPU initialization time B1 over the model, zero change in the folded reduction cost. Check odd and even signs by reconstructing the original product exactly with FP64 inputs.

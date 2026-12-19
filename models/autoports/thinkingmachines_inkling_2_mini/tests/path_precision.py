@@ -201,7 +201,14 @@ def run(mesh, args):
     net = Backbone(
         mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in args.variant, signs="INK_TP_SIGNS" in args.variant
     )
-    split_qkv(net, ckpt, args.qkv_planes, full_depth=True, half="INK_HALF_QKV" in args.variant)
+    split_qkv(
+        net,
+        ckpt,
+        args.qkv_planes,
+        full_depth=True,
+        half="INK_HALF_QKV" in args.variant,
+        signs="INK_QKV_SIGNS" in args.variant,
+    )
     routers(net, ckpt, args.route_planes)
     if "INK_HALF_MLP" in args.variant:
         from ..tt.moe.input_format import configure as configure_half

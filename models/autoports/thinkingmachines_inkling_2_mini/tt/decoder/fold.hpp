@@ -52,6 +52,14 @@ inline rv::Vec reduce_rows(const float* bank) {
     using namespace rv;
     return add(add(read(bank), read(bank + 16)), add(read(bank + 32), read(bank + 48)));
 }
+inline rv::Vec reduce_qkv(const float* bank) {
+#ifdef INK_QKV_SIGNS
+    using namespace rv;
+    return add(sub(read(bank), read(bank + 16)), sub(read(bank + 32), read(bank + 48)));
+#else
+    return reduce_rows(bank);
+#endif
+}
 #endif
 
 inline void folded_input() {

@@ -33,7 +33,20 @@ def validate_qkv(w, visit, split):
     return n
 
 
+def signed_projection(packed):
+    """The four accumulators index K modulo four, so odd groups are subtracted."""
+    if packed.shape[-2:] != (2304, 32):
+        raise ValueError("Expected column-tiled projection")
+    result = packed.clone()
+    result[..., 1::2, :].neg_()
+    return result
+
+
 def validate_half(w, variant):
+    if w.get("qkv_signs", False) != ("INK_QKV_SIGNS" in variant):
+        raise ValueError("The QKV weights and accumulator signs disagree")
+    if "INK_QKV_SIGNS" in variant and not {"INK_LOCAL_QKV", "INK_LANE_QKV"}.issubset(variant):
+        raise ValueError("Alternating signs require local QKV and four lane groups")
     if w.get("half_qkv", False) != ("INK_HALF_QKV" in variant):
         raise ValueError("The QKV weights and operand formats disagree")
     if "INK_HALF_QKV" in variant and not {"INK_LOCAL_QKV", "INK_LOW_QKV", "INK_STRIPE"}.issubset(variant):
@@ -51,19 +64,24 @@ def half_weights(packed):
     return words.view(torch.bfloat16)
 
 
-def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False):
+def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False, signs=False):
     """Expand the first six or all 24 physical matrices, retaining controllers."""
-    if planes == 1 and not half:
+    if planes == 1 and not (half or signs):
         return
-    if half and planes != 1:
-        raise ValueError("Half weights are unexpanded")
+    if (half or signs) and planes != 1:
+        raise ValueError("Signed and binary16 weights use unexpanded storage")
     import ttnn
 
     from .weights import put
 
-    for i, w in enumerate(net.weights if full_depth or half else net.weights[:6]):
+    for i, w in enumerate(net.weights if full_depth or half or signs else net.weights[:6]):
         params = checkpoint.layer(i, experts=None)
-        if half:
+        if signs:
+            qkv = [signed_projection(projection(params, r)) for r in range(4)]
+            w["qkv_signs"] = True
+            if half:
+                qkv = [half_weights(x) for x in qkv]
+        elif half:
             qkv = [half_weights(projection(params, r)) for r in range(4)]
         else:
             qkv = [expand_projection(projection(params, r), planes) for r in range(4)]
@@ -72,6 +90,7 @@ def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False):
             w["controllers"] = w["qkv"]
         if half:
             w["half_qkv"] = True
+        if signs or half:
             ttnn.synchronize_device(net.mesh)
             continue
         if full_depth:

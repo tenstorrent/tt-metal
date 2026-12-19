@@ -46,8 +46,12 @@ def run(mesh, args):
     bias = ckpt.tensor(f"layers.{target}.mlp.gate.bias")
     signs = "INK_TP_SIGNS" in args.variant
     net = Backbone(mesh, ckpt, scaled=True, direct=True, paired=True, signs=signs)
-    split_qkv(net, ckpt, 1, full_depth=True, half="INK_HALF_QKV" in args.variant)
+    split_qkv(net, ckpt, 1, full_depth=True, half="INK_HALF_QKV" in args.variant, signs="INK_QKV_SIGNS" in args.variant)
     routers(net, ckpt, 8)
+    if "INK_HALF_MLP" in args.variant:
+        from ..tt.moe.input_format import configure as configure_half
+
+        configure_half(net, ckpt)
     dense(net, ckpt, 1 if "INK_LOCAL_WO" in args.variant else 8)
     chunks = (n + 127) // 128
     table = (
@@ -62,8 +66,13 @@ def run(mesh, args):
     records = allocate_records(mesh, rows)
     ws = prompt.workspace
 
+    def interpret(x, t):
+        if "INK_HALF_MLP" in args.variant and (t is ws.router or t is ws.low_x):
+            return x.view(torch.half).float() / (64 if t is ws.router else 8192)
+        return x.float()
+
     def host(t):
-        x = ttnn.to_torch(ttnn.get_device_tensors(t)[0])[:n].float().clone()
+        x = interpret(ttnn.to_torch(ttnn.get_device_tensors(t)[0])[:n], t).clone()
         assert torch.isfinite(x).all()
         return x
 
@@ -73,14 +82,14 @@ def run(mesh, args):
             y, dtype=t.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
         )
         ttnn.copy_host_to_device_tensor(h, t)
-        torch.testing.assert_close(host(t), x.float(), rtol=0, atol=0)
+        torch.testing.assert_close(host(t), interpret(x, t), rtol=0, atol=0)
 
     if args.details:
         args.details.mkdir(exist_ok=False)
 
     def save_stage(v, name, *tensors):
         def gather(t):
-            copies = [ttnn.to_torch(r).float()[:n].clone() for r in ttnn.get_device_tensors(t)]
+            copies = [interpret(ttnn.to_torch(r)[:n], t).clone() for r in ttnn.get_device_tensors(t)]
             assert len(copies) == 4 and all(torch.isfinite(a).all() for a in copies)
             if signs and name in ("project", "experts"):
                 # Undo the odd-rank sign before the offline TP tree.
@@ -128,9 +137,19 @@ def run(mesh, args):
             elif name == "mlp_mix":
                 h = g["mlp_input"]
                 if mode == 3:
-                    hi = h.bfloat16()
-                    upload(hi, ws.router)
-                    upload((h - hi.float()).bfloat16(), ws.low_x)
+                    if "INK_HALF_MLP" in args.variant:
+                        # Mirror the single six-fraction-bit RNE step in save_projection.
+                        bits = h.contiguous().view(torch.int32)
+                        hi = ((bits + 65535 + ((bits >> 17) & 1)) & -131072).view(torch.float32)
+                        hi = hi.masked_fill(h.abs() < 2**-20, 0)
+                        lo = h - hi
+                        lo = lo.masked_fill(lo.abs() < 2**-27, 0)
+                        upload((hi * 64).half().view(torch.bfloat16), ws.router)
+                        upload((lo * 8192).half().view(torch.bfloat16), ws.low_x)
+                    else:
+                        hi = h.bfloat16()
+                        upload(hi, ws.router)
+                        upload((h - hi.float()).bfloat16(), ws.low_x)
                 if v == target:
                     x = host(ws.router) + host(ws.low_x)
                     total[v] = influence(x - h, grad[v]["mlp_input"])

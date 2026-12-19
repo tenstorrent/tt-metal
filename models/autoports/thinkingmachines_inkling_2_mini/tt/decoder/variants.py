@@ -32,6 +32,7 @@ VARIANTS = (
     "INK_LOCAL_QKV",
     "INK_HALF_QKV",
     "INK_SIX_QKV",
+    "INK_QKV_SIGNS",
     "INK_HALF_MLP",
     "INK_LANE_QKV",
     "INK_FOLD_QKV",
@@ -194,6 +195,10 @@ VARIANTS = (
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_QKV_SIGNS" in variant:
+        required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
+        if not required.issubset(variant) or "INK_LIGHT_LATE" in variant:
+            raise ValueError("Signed QKV requires lane partials across all visits")
     if "INK_HALF_MLP" in variant:
         required = {
             "INK_SIX_QKV",

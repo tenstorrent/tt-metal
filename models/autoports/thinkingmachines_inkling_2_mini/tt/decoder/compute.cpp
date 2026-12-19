@@ -126,8 +126,8 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
             unsigned off = j * 256 + i * 16;
 #ifdef INK_FOLD_QKV
             if (qkv) {
-                auto high = local::reduce_rows(src + off);
-                auto low = local::reduce_rows(src + off + 512);
+                auto high = local::reduce_qkv(src + off);
+                auto low = local::reduce_qkv(src + off + 512);
 #ifdef INK_HALF_QKV
                 high = mul(high, splat(0x1p-21f));
 #ifdef INK_SIX_QKV

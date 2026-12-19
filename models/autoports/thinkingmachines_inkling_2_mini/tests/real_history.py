@@ -191,16 +191,25 @@ def run(mesh, options):
         paired="INK_LOW_REL" in options.variant,
         signs="INK_TP_SIGNS" in options.variant,
     )
-    if options.qkv_planes > 1 or "INK_HALF_QKV" in options.variant:
+    if options.qkv_planes > 1 or "INK_HALF_QKV" in options.variant or "INK_QKV_SIGNS" in options.variant:
         from ..tt.decoder.planes import split_qkv
 
         split_qkv(
-            net, Checkpoint(CHECKPOINT), options.qkv_planes, full_depth=True, half="INK_HALF_QKV" in options.variant
+            net,
+            Checkpoint(CHECKPOINT),
+            options.qkv_planes,
+            full_depth=True,
+            half="INK_HALF_QKV" in options.variant,
+            signs="INK_QKV_SIGNS" in options.variant,
         )
     if options.route_planes > 1:
         from ..tt.moe.planes import configure
 
         configure(net, Checkpoint(CHECKPOINT), options.route_planes)
+    if "INK_HALF_MLP" in options.variant:
+        from ..tt.moe.input_format import configure as configure_half
+
+        configure_half(net, Checkpoint(CHECKPOINT))
     if options.dense_planes > 1:
         from ..tt.controller.planes import configure as configure_dense
 

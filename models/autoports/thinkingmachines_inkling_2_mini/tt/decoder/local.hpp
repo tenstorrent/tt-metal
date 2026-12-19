@@ -65,9 +65,16 @@ inline void product(uint32_t src, uint32_t k, bool init) {
 }
 
 inline void finish(unsigned start, unsigned out) {
+#ifdef INK_QKV_SIGNS
+    sub_binary_tile_init();
+    sub_binary_tile(start, start + 1, start);
+    sub_binary_tile(start + 2, start + 3, start + 2);
+    add_binary_tile_init();
+#else
     add_binary_tile_init();
     add_binary_tile(start, start + 1, start);
     add_binary_tile(start + 2, start + 3, start + 2);
+#endif
     add_binary_tile(start, start + 2, out);
 }
 
