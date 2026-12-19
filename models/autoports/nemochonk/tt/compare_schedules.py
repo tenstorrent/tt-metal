@@ -42,6 +42,7 @@ MODES = (
     "row_tall",
     "joint",
     "batched_ahead",
+    "route_stage",
     "batch_residual",
     "instrumentation",
 )
@@ -177,6 +178,10 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Mixed GDP projections require B16")
         return [(name, {"B.mixed_w1": name}) for name in TRIALS]
+    if mode == "route_stage":
+        if batch != 16:
+            raise ValueError("GDP router staging requires B16")
+        return [("control", {}), ("norm", {"E.route_stage": 1}), ("tile", {"E.route_stage": 2}), ("repeat", {})]
     if mode == "batched_ahead":
         if batch not in (2, 4, 8, 16) or not 4096 <= max(contexts) <= 73728:
             raise ValueError("Batched leads require two or more standard users")

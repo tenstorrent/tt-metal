@@ -107,7 +107,7 @@ void reused() {
 #endif
 
 void kernel_main() {
-#ifdef NEMO_PARALLEL_SHORTCUT
+#if defined(NEMO_PARALLEL_SHORTCUT) && !defined(NEMO_ROUTE_STAGE)
     static_assert(role == expert);
     if (get_arg_val<uint32_t>(3) < batch) {
         normalize_residual<1, false, 0, false, 32>();

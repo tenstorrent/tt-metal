@@ -321,6 +321,11 @@ class Model:
                         from .moe.batch_ahead import BatchAhead
 
                         ahead = BatchAhead(b, self.early_weights, self.layers[i + 1], batch)
+                    if batch == 16 and self.pattern[i : i + 2] == "ME" and self.layers[i + 1].route_stage:
+                        from .moe.route_stage import RouteStage
+
+                        assert ahead is None
+                        ahead = RouteStage(b, self.early_weights, self.layers[i + 1], src)
                 run, _, _ = bind_mixer(layer, b, site, src, dst, batch, ahead=ahead)
             ops.append(run)
         project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch, boundary=b)

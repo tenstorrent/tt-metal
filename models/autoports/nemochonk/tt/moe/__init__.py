@@ -370,6 +370,7 @@ class MoE:
     prior = None
     ahead = None
     batch_ahead = None
+    route_stage = 0
     sparse_ahead = None
     next_input = None
     single_readers = 31

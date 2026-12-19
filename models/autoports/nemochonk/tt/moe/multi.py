@@ -499,6 +499,9 @@ def bind_moe(
     if positions is not None:
         assert parallel and reuse and tuple(positions.shape) == (1, 32)
     mode = layer.reader_mode if layer.reader_mode is not None else (5 if batch == 16 else 0)
+    stage = ahead if getattr(ahead, "mode", 0) else None
+    if stage is not None:
+        assert batch == 16 and parallel and old is stage.old and layer is stage.layer
     assignments, routers = placement(b, 1 if parallel else min(batch, 4), mode)
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
@@ -540,9 +543,30 @@ def bind_moe(
         for group in groups:
             add(
                 group.fragment(
-                    layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped, positions, ahead
+                    layer,
+                    b,
+                    batch,
+                    router.peers,
+                    storage,
+                    depth,
+                    pipeline,
+                    reuse,
+                    striped,
+                    positions,
+                    None if stage else ahead,
                 )
             )
+        if stage is not None:
+            for group in (gate, down):
+                assert group.peers == stage.peers[group.role]
+            assert stage.out is (storage[0] if stage.mode == 1 else stage.buf)
+            for desc in kernels:
+                if desc.kernel_source in (str(HERE / "multi_traffic.cpp"), str(HERE / "multi_compute.cpp")):
+                    desc.defines = [
+                        *desc.defines,
+                        ("NEMO_ROUTE_STAGE", str(stage.mode)),
+                        ("NEMO_STAGE_ADDR", str(stage.buf.buffer_address())),
+                    ]
         if layer.batch_routing:
             for desc in kernels:
                 if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):

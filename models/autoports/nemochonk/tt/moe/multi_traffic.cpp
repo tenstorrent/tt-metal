@@ -48,6 +48,15 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
     const uint32_t dst = get_write_ptr(0);
     cb_reserve_back(0, groups * reader_tiles);
     for (uint32_t pass = 0; pass < passes; ++pass) {
+#if NEMO_ROUTE_STAGE == 2
+        static_assert(passes == 2);
+        for (uint32_t j = 0; j < peers; ++j) {
+            uint32_t i = (j + slot) % peers;
+            auto from = addr(get_arg_val<uint32_t>(first + i), NEMO_STAGE_ADDR + pass * stripe);
+            noc_async_read(from, dst + pass * span + i * stripe, stripe);
+        }
+        noc_async_read_barrier();
+#else
         const uint32_t start = pass * m;
         const uint32_t stop = start + batch / passes;
         [[maybe_unused]] const uint32_t base = get_write_ptr(10);
@@ -90,6 +99,7 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
         }
         noc_async_atomic_barrier();
         wait(sem, peers);
+#endif
         cb_push_back(0, groups * reader_tiles / passes);
     }
 #else
@@ -162,16 +172,19 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     const auto coord = get_arg_val<uint32_t>(peer_arg);
     constexpr auto g = TensorAccessorArgs<3>();
     constexpr auto b = TensorAccessorArgs<g.next_compile_time_args_offset()>();
-    const auto gamma = TensorAccessor(g, get_arg_val<uint32_t>(peer_arg + 2), 6144);
     const auto bias = TensorAccessor(b, get_arg_val<uint32_t>(peer_arg + 3), 2048);
-    constexpr auto res = 35u, norm = 37u, scale = 38u, x = 42u, tmp = 46u;
+    constexpr auto tmp = 46u;
+    cb_reserve_back(tmp, 3);
+    const auto buf = get_write_ptr(tmp);
+#ifndef NEMO_ROUTE_STAGE
+    const auto gamma = TensorAccessor(g, get_arg_val<uint32_t>(peer_arg + 2), 6144);
+    constexpr auto res = 35u, norm = 37u, scale = 38u, x = 42u;
     cb_reserve_back(res, 9);
     cb_reserve_back(norm, 3);
     cb_reserve_back(scale, 1);
-    cb_reserve_back(tmp, 3);
-    const auto buf = get_write_ptr(tmp);
     noc_async_read(row(u, get_arg_val<uint32_t>(peer_arg + 1)), get_write_ptr(res), 36864);
     noc_async_read(gamma.get_noc_addr(0), get_write_ptr(norm), 6144);
+#endif
     noc_async_read(bias.get_noc_addr(0), buf, 2048);
 #ifdef NEMO_PADDED_ROUTE
     constexpr auto p = TensorAccessorArgs<b.next_compile_time_args_offset()>();
@@ -180,6 +193,9 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     // 128 B route record. The next two cache lines are private to us.
     noc_async_read(positions.get_noc_addr(0), buf + 4224, 128);
 #endif
+#ifdef NEMO_ROUTE_STAGE
+    noc_async_read_barrier();
+#else
     auto scaler = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scale));
     for (uint32_t i = 0; i < 512; ++i) {
         scaler[i] = i % 128 < 8 ? 0x3f803f80 : 0;
@@ -197,6 +213,7 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     noc_async_write(get_read_ptr(x), row(u, src), pages * 2048);
     noc_async_write_barrier();
     cb_pop_front(x, pages);
+#endif
     signal(coord, 1);
     noc_async_atomic_barrier();
     wait(2, 1);

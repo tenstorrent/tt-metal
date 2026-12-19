@@ -1,4 +1,4 @@
-Current item: Prototype lossless 832-byte expert tile reads at B16 | Started 2026-12-19T03:12:47Z | Next: Verify tagged issue and retirement against CPU cache traces | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Stage B16 gate and latent inputs in the preceding GDP program | Started 2026-12-19T03:19:18Z | Next: Queue exact paired feedback, then inspect four-consumer DSA patch | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2518,3 +2518,28 @@ investigation .135 h including 4096 randomized layouts,
 agent .39 h total, serialized destination floor 619 µs vs
 874 original source, revised target .10–.20 ms through
 planner. Timing notes in .work/moe-front4096/STUDY.md.
+
+### GDP workers prepare B16 router rows
+
+Study 03:17:58–03:19:08 UTC (0.12 h estimated, 0.020 h used).
+In 1797640534 the last route timeline shows 21.77 µs to normalized
+shortcuts, 55.63 to both projections, 73.01 to selection. Gate traffic
+finishes the two input stripes at 45.55. Over the 20 GDP→expert edges,
+hiding normalization alone bounds a 0.435 ms gain. Hiding also the
+transposes could save up to 0.911 ms before the remaining reads. Gate
+activation pulls of 192 KiB/worker need at least 4.55 µs per 43.2 GB/s
+endpoint. DRAM contention from ahead-of-time weights slowed B16 in
+1797637751. Try only L1 activation preparation plus 8 × 6 KiB gamma
+per edge (<0.1 µs peak DRAM). Eight otherwise unused workers handle two
+rows each. For the tiled case each issues 1,152 short writes. Even at
+40 cycles/issue this adds 34 µs to two ~22 µs normalizations, within the
+~100 µs predecessor. Estimate 0.5 h development, 0.2–0.5 ms net per
+step if peer traffic leaves GDP and shared FFN timing intact. Require
+paired route and sampled ID equality and count the predecessor cost.
+
+Development 03:19:08–03:20:54 UTC (0.030 h actual). Host replay
+checked all 9,216 unique 32-byte writes, then 196,608 bytes on each of
+16 gate destinations and 98,304 on each of 24 latent destinations in
+exact legacy face order. CPU suites 297 + 7 pass. The experiment
+preserves the original bias and inactive-row handling, router join,
+top-ten, and split streams. Awaiting paired device replay.
