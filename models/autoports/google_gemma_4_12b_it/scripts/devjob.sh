@@ -2,7 +2,7 @@
 # Device job runner for the p300 target (chips 0,1 of one card).
 # Usage: devjob.sh <timeout_s> <hang_s> <logfile> -- <command...>
 #  - one device job at a time (flock on $LOCK, waits for it)
-#  - per-job timeout, hang watchdog (no log growth for hang_s seconds -> kill)
+#  - per-job timeout, hang watchdog (no log growth for hang_s seconds -> kill); 0 turns either off
 #  - on unclean exit (signal / timeout / nonzero with TT_THROW|TT_FATAL in the log) resets OUR card only and waits 60 s
 #  - one line per job in $JOBLOG (command, start, end, rc, commit)
 set -u
@@ -25,8 +25,8 @@ while kill -0 $PID 2>/dev/null; do
   sleep 5
   NOW=$(date +%s); SZ=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
   if [ "$SZ" != "$LASTSZ" ]; then LAST=$NOW; LASTSZ=$SZ; fi
-  if [ $((NOW-T0)) -gt "$TO" ]; then KILLED=timeout; fi
-  if [ $((NOW-LAST)) -gt "$HANG" ]; then KILLED=hang; fi
+  if [ "$TO" -gt 0 ] && [ $((NOW-T0)) -gt "$TO" ]; then KILLED=timeout; fi
+  if [ "$HANG" -gt 0 ] && [ $((NOW-LAST)) -gt "$HANG" ]; then KILLED=hang; fi
   if [ -n "$KILLED" ]; then
     echo "[devjob] $KILLED after $((NOW-T0))s, killing" >>"$LOG"
     kill -TERM -$PID 2>/dev/null; sleep 10; kill -KILL -$PID 2>/dev/null

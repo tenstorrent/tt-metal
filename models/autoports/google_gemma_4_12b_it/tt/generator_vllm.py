@@ -114,10 +114,11 @@ class Gemma4ForCausalLM:
     def get_max_tokens_all_users(
         cls, model_name=None, num_devices=2, tt_data_parallel=1, max_model_len=65536, max_num_seqs=16, **kwargs
     ):
-        """Token budget of the KV pool from a per-chip DRAM budget (GEMMA4_KV_GB, default 12 GB per chip) at
+        """Token budget of the KV pool from a per-chip DRAM budget (GEMMA4_KV_GB, default 14 GB per chip: the most
+        that fits next to the decode and prefill weights; 16 runs out of DRAM at startup) at
         BLOCK_BYTES_PER_DEVICE per 64-token block; the plugin adds its per-user output and sliding headroom on top,
         which is subtracted here so the resulting pool stays inside the budget."""
-        gb = float(os.environ.get("GEMMA4_KV_GB", "12"))
+        gb = float(os.environ.get("GEMMA4_KV_GB", "14"))
         blocks = int(gb * 1e9 / BLOCK_BYTES_PER_DEVICE)
         tokens = blocks * SLIDING_BLOCK
         tokens -= SLIDING_BLOCK * max_num_seqs + 1024 * max_num_seqs * 8
