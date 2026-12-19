@@ -1,4 +1,4 @@
-STATUS: current item: served hang in P4 found by val22 (fixed: gather multicast back on one NoC; val23 validating 31a8c0ad66d) | started at: 2026-12-19T04:05Z | next item: prefill short-chunk and decode b16 gaps, then final served validation and long evals | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
+STATUS: current item: long evals on snapshot 419d82ec779 (tau2 3 domains, GPQA-198, swe-short; model = 31a8c0ad66d, validated by val23) | started at: 2026-12-19T05:32Z | next item: decode b16 / prefill gaps after the evals, then final served check | latest decode DRAM util @ b1/32K: 0.80 (80% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -87,49 +87,51 @@ P2 at b1 is latency, not bytes: q arrives ~6 µs in, the 32 / 4 split partials t
 
 ### 2. Prefill (served TTFT, cold, and generator; FPU utilization = FPU floor / measured)
 FPU floor: tile matmuls of the busiest chip x 32 cycles/tile (HiFi2) / (110 cores x 1.35 GHz), attention included.
-Commit f328ed13f5a, served with the scheduler step 4096 tokens (`logs/bench_g16b.log`; prefill 1D matmul outputs in L1
-for chunks <= 256 rows). Generator timing: `tests/test_prefill.py timing` (4096-token chunks, commit 7ae833eb828;
-the 256-row traced chunk at 42edf7aa051). Previous column: 7ae833eb828 served with step 2048 (bench_g14).
+Commit 31a8c0ad66d served with the scheduler step 4096 tokens (`logs/bench_g23.log`). Generator: `tests/test_prefill.py
+timing` (4096-token chunks; `logs/pf_g23.log`, `logs/pf_concat.log`). Previous column: f328ed13f5a served (bench_g16b).
+32K runs at 1.0-1.25 GHz AICLK on these chips (power/thermal throttling; 1.35 at 4K), which the floor does not include.
 
-| prompt | served TTFT (cold) | generator | FPU floor s | FPU util (served / generator) | 7ae833eb828 served (step 2048) |
+| prompt | served TTFT (cold) | generator | FPU floor s | FPU util (served / generator) | f328ed13f5a served |
 |---|---|---|---|---|---|
-| 128 | 57.4 ms (warm; incl. first token) | 49.2 ms traced 256-row chunk | 0.005 (weight read 12.4 ms dominates) | 0.22 vs the weight-read floor | 60.1 ms |
-| 2048 | 0.281 s | | 0.076 | 0.270 | 0.298 s |
-| 4096 | | 0.488 s | 0.155 | 0.317 | 0.552 s (generator, before PN/PQ/GeGLU) |
-| 8192 | 1.080 s | | 0.317 | 0.294 | 1.233 s |
-| 32768 | 5.316 s | 5.050 s | 1.443 | 0.271 / 0.286 | 5.927 s |
+| 128 | 55.2 ms (warm; incl. first token) | | 0.005 (weight read 12.4 ms dominates) | 0.22 vs the weight-read floor | 57.4 ms |
+| 2048 | 0.283 s | 0.280 s | 0.076 | 0.269 / 0.272 | 0.281 s |
+| 4096 | | 0.477-0.483 s | 0.155 | - / 0.32 | 0.488 s (generator) |
+| 8192 | 1.061 s | 1.029 s | 0.317 | 0.299 / 0.308 | 1.080 s |
+| 32768 | 4.987 s | 4.72-4.88 s | 1.443 | 0.289 / 0.30 | 5.316 s |
 | 262144 | not run (served max_model_len 65536, see limits) | | 24.5 | | |
 
-Per part at 4096 (`tests/test_prefill.py timing --lens 4096 --parts`, synchronized at part boundaries, 0.547 s):
-gate/up (GeGLU) 129 ms (FPU floor 76), down 54 (38), all-reduces 88 (2 per layer, 31.5 MB each at 41 GB/s over both
-Ethernet links: `tests/probe_ar.py`, 1 link 28.6 GB/s, no third link), norms + residual + head norms 86, sliding SDPA 50,
-qkv 43, o 27, head split 33, global SDPA 23, cache fill 10. 256-row traced chunk (49.2 ms, device profile
+Per part at 4096, device profile of one eager chunk (`logs/prof_pf4k`, 31a8c0ad66d code; span 413 ms, kernels 382 ms):
+GeGLU 113 ms (2.35 ms per layer; FPU floor 1.59), down 45 (0.94; 0.79), qkv 36 (0.72 sliding; 0.42), o 17 (0.34; 0.21),
+all-reduces ~85 (reduce-scatter ~0.40 + all-gather ~0.37 ms, 2 per layer: 31.5 MB each at ~41 GB/s over both Ethernet
+links, `tests/probe_ar.py`, 1 link 28.6 GB/s, no third link), PN + PQ 49, sliding SDPA 33 (0.82 ms), global SDPA 14,
+K/V fill + typecasts 4, nlp_concat_heads 3.5; ~31 ms between programs. 256-row traced chunk (49.2 ms, device profile
 `logs/prof_pf256`): matmuls ~19 ms (weight-read floor 11.3), all-reduces ~9 ms (~97 µs each, latency-bound),
 fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit 6d7c75cce00 (`logs/bench_g21.log`), scheduler step 4096 tokens. Columns: ba572dbacc8
-(`logs/bench_g20.log`), f328ed13f5a (`logs/bench_g16b.log`).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | ba572dbacc8: TTFT / ms per token / tok/s total | f328ed13f5a |
+Latest: commit 31a8c0ad66d (`logs/bench_g23.log`), scheduler step 4096 tokens. Columns: 6d7c75cce00
+(`logs/bench_g21.log`), ba572dbacc8 (`logs/bench_g20.log`).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | 6d7c75cce00: TTFT / ms per token / tok/s total | ba572dbacc8 |
 |---|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 56.4 ms | 15.40 | 64.9 | 63.6 | 58.5 ms / 15.57 / 62.9 | 57.4 ms / 17.53 / 56.0 |
-| 4 users, 128/128 cold | 176 ms | 16.00 | 62.5 | 231.7 | 179 ms / 16.17 / 229.2 | 174 ms / 18.51 / 202.8 |
-| 16 users, 128/128 cold | 758 ms | 17.81 | 56.2 | 677.6 | 783 ms / 18.34 / 659.2 | 794 ms / 19.07 / 635.7 |
-| 1 user, 2048 in cold | 284 ms | 16.31 | 61.5 | | 297 ms / 15.70 | 281 ms / 18.03 |
-| 1 user, 8192 in cold | 1089 ms | 16.36 | 61.2 | | 1063 ms / 15.88 | 1080 ms / 18.20 |
-| 1 user, 32768 in cold | 5318 ms | 16.05 | 62.3 | | 5268 ms / 16.34 | 5316 ms / 19.24 |
+| 1 user, 128 in / 128 out, warm | 55.2 ms | 15.55 | 64.3 | 63.0 | 56.4 ms / 15.40 / 63.6 | 58.5 ms / 15.57 / 62.9 |
+| 4 users, 128/128 cold | 172 ms | 15.68 | 63.8 | 236.6 | 176 ms / 16.00 / 231.7 | 179 ms / 16.17 / 229.2 |
+| 16 users, 128/128 cold | 750 ms | 20.42 | 50.6 | 668.1 | 758 ms / 17.81 / 677.6 | 783 ms / 18.34 / 659.2 |
+| 1 user, 2048 in cold | 283 ms | 15.64 | 63.9 | | 284 ms / 16.31 | 297 ms / 15.70 |
+| 1 user, 8192 in cold | 1061 ms | 16.04 | 62.4 | | 1089 ms / 16.36 | 1063 ms / 15.88 |
+| 1 user, 32768 in cold | 4987 ms | 16.24 | 61.6 | | 5318 ms / 16.05 | 5268 ms / 16.34 |
 
-The 16-user point's ms/token moves by ~0.4 between runs of the same build (requests join and leave at different
-steps); the generator's b16 step is 21.35 ms at 4K context.
+The 16-user cold point's ms/token per user depends on how the 16 prefills interleave with decode steps (17.8 to 20.4 ms
+across builds whose total tok/s differ by 1.3%); total tok/s is the stable number. The generator's b16 step is 21.11 ms
+at 4K context (31a8c0ad66d).
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors (6d7c75cce00): decode floor at ~256 context 12.42 ms -> 0.806 of floor (15.40
-ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.44 of
-floor (56.4 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
-chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.9 tok/s = 138% of ceiling
-(COMPLETE bar >= 50%); TTFT 56.4 ms = 1.32x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
+128/128 at 1 user against its floors (31a8c0ad66d): decode floor at ~256 context 12.42 ms -> 0.799 of floor (15.55
+ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.45 of
+floor (55.2 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
+chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.3 tok/s = 137% of ceiling
+(COMPLETE bar >= 50%); TTFT 55.2 ms = 1.30x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
 convention; TTFT is the weaker of the two (0.44 of its floor).
 
 Served decode ms/token at 1 user (17.5-19.2) equals the generator's traced step: async decode leaves no host gap.
@@ -256,6 +258,7 @@ measured -2.73 ms.
 | ba572dbacc8 (+ P2 -> P4 ring preload at B <= 2) | 21/22 (`serving/api_results/ba572dbacc8_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g20.log`) | served accuracy identical on all five texts (`logs/v20_sa.log`); GPQA-10 70% (7/10) in 578 s, one reply at the 32768 cap without an answer (coherent unfinished reasoning on isotope sums, no loop); bench (`logs/bench_g20.log`) 1x128 TTFT 58.5 ms, 15.57 ms/token; 16x128 659.2 tok/s |
 | 6d7c75cce00 (+ P1 -> P4 preload, P4 ring 32, q/k/v and attention-output buffers off the P4 workers) | 21/22 (`serving/api_results/6d7c75cce00_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g21.log`; batched == solo with 10 users runs the B=16 bucket: stock KV-update programs on the moved cores) | served accuracy identical on all five texts (`logs/v21_sa.log`); GPQA-10 80% (8/10) in 397 s, all replies end with an answer, no cap; bench (`logs/bench_g21.log`) 1x128 TTFT 56.4 ms, 15.40 ms/token; 16x128 677.6 tok/s |
 | 6eb2a4b1476 (prefill chunked SDPA single Q + K/V chains) | incomplete: the server hung during the suite (15 tests passed, 5 requests decoding, last step 03:50:4x; `serving/api_results/6eb2a4b1476_*`) | not run | **served hang, decode P4.** tt-triage (`logs/triage_g22*.out`): chip 1's gather hub G, NCRISC, stuck in `noc_cmd_buf_ready` inside the NOC0 half of the x1 multicast to the worker rectangle (still there on a second sample 10 min later), so chip 1's workers wait for x1 (p4_writer:243), its reducer for round-2 partials and its F for staged rows; chip 0 waits in round 2 for chip 1's partials (p4_writer:271, p4_hub:91). No worker NoC counter mismatch. That NOC0 half exists since 5743e9847c0 (P4 x1/h multicasts split over both NoCs, 2026-12-18 19:13Z); it ran ~460K served steps (~22M P4 programs) before this hang; the decode kernels are unchanged since 6d7c75cce00, which passed the same suite. Root cause of the stall not found (the only NOC0 multicast of the stage; F's small NOC0 semaphore multicast had completed). Fix d16a85decbd: the split is opt-in (`GEMMA4_P4_GSPLIT=1`), G multicasts each buffer whole from its BRISC on NOC1 as before 5743e9847c0: +0.10 ms per step at b1 and b16 (15.88 -> 15.98, 21.01 -> 21.11 back to back), decode teacher-forced KL identical (0.0206 / 0.0452 / 0.9804). Chips reset by hand (the server job exited 0). |
+| 31a8c0ad66d (P4 gather multicast on one NoC; chunked SDPA single Q + K/V chains; served accuracy not rerun: decode and prefill outputs bit-identical to 6eb2a4b1476) | 21/22 (`serving/api_results/31a8c0ad66d_*`): the same repetition_penalty case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g23.log`) | no hang through the suite, probe, bench and GPQA-10 (80%, 8/10, 503 s, no cap hits or missing answers); the scripts now check the server answers after each step (`logs/val23.sh`); bench `logs/bench_g23.log` |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -352,7 +355,7 @@ tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.
 tt-inference-server test suite 560d03fc50f8.
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $159 API-equivalent over 17.9 h wall at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
+`python3 bringup/run_cost.py` (latest: $226 API-equivalent over 28.1 h wall at 05:40Z Dec 19; earlier: $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
@@ -411,3 +414,6 @@ tt-inference-server test suite 560d03fc50f8.
 | decode P2 at B=1, global layers: splits x chunk (S:CK) 32:8 (current) / 32:4 / 64:4 / 64:2 / 16:8 | 0.3 | 0.3 | µs at 4K: 63.7 / 60.4 / 70.8 / 68.9 / 59.4; at 32K: 132.8 / 139.7 / 140.5 / 143.4 / 167.9: no setting better at both; kept 32:8 |
 | prefill: chunked SDPA writes heads side by side (`output_concat_heads`, no `nlp_concat_heads`; expected -6.6 ms per 256-row chunk from the profile's ~137 µs per layer) | 0.5 | 0.6 | logits bit-identical, chunked check unchanged; time unchanged (0.080 vs 0.079 s at 256 rows, 0.143 vs 0.147 at 1024, 0.482 both at 4096): reverted, op change removed |
 | served hang in P4 (val22): triage, stop, reset, cause isolated to the NOC0 half of G's multicast, split made opt-in, A/B timing | 0.5 | 0.8 | fixed by configuration (see served checks); +0.10 ms per step |
+| prefill sliding SDPA on the streaming kernel (fp32 DEST off; `--sdpa-acc sliding=0,global=1`) | 0.2 | 0.2 | dropped: 4096 0.482 -> 0.475 s, 32K 4.72-4.86 -> 4.71 s (throttled), but logits gpqa KL 0.0076 -> 0.0207, top-1 0.985 -> 0.980, code 0.0032 -> 0.0048 |
+| prefill device profile of one 4096-row chunk (`logs/prof_pf4k`, eager, per op): span 413 ms, kernels 382: minimal_matmul 210 (qkv 0.72, o 0.34, GeGLU 2.35, down 0.94 ms per sliding layer; FPU util 0.59 / 0.63 / 0.68 / 0.84), all-reduces ~85 (RS ~0.40 + AG ~0.37 ms, 2 per layer), PN/PQ 49 (0.31-0.57 ms each), SDPA 47 (sliding 0.82 ms), nlp_concat_heads 3.5 | 0.3 | 0.3 | host-synced `--parts` overstates small parts (norms ~1 ms per call there, 0.34 on device) |
+| prefill minimal_matmul block sizes per weight shape (`tests/probe_mm_cfg.py`: default 8x8x8 / 2x2 vs sweeps; interleaved rounds, median at 4096 rows: GeGLU 2.71 -> 2.46 ms, qkv 0.77 -> 0.63, o 0.37 -> 0.32; expected -21 ms at 4096) | 0.7 | 1.3 | dropped (`GEMMA4_PREFILL_MMCFG`, off): in the model 4096 rows 0.477 vs 0.477 s, 32K -1.5% at throttled clocks, logits gpqa KL 0.0076 -> 0.0103 (top-1 0.985 -> 0.986); the probe's wall-clock on random data ran slower than the model's kernels (GeGLU 2.7 vs 2.35 ms device), so its gains did not carry over. GeGLU 4:20:16 also needs 1.42 MB of CBs, over the served L1 limit |
