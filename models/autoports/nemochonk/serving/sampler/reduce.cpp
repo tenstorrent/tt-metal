@@ -26,15 +26,35 @@ void kernel_main() {
         auto local = at(payload + round * line);
         for (uint32_t r = 0; r < batch; ++r) {
             uint32_t best = 0, winner = 0xffffffffU;
+            // Visit logical blocks in token order for first-ID tie breaking.
+#ifdef NEMO_SAMPLE_ROTATE
+            for (uint32_t group = 0; group < workers; group += 8) {
+                const uint32_t base = page_owner(group, r) * line + 8 * r;
+                for (uint32_t j = 0; j < 8; j += 4) {
+                    const auto list = at(base + j * line);
+                    const uint32_t a = list[0], b = list[line / 4], c = list[line / 2], d = list[3 * line / 4];
+                    auto consider = [&](uint32_t score, uint32_t lane) {
+                        if (__builtin_expect(score > best, false)) {
+                            best = score;
+                            winner = list[lane * line / 4 + 1];
+                        }
+                    };
+                    consider(a, 0);
+                    consider(b, 1);
+                    consider(c, 2);
+                    consider(d, 3);
+                }
+            }
+#else
             for (uint32_t w = 0; w < workers; ++w) {
                 const auto item = at(w * line + 8 * r);
                 const uint32_t score = item[0];
-                // Lists are in token order, so the earliest equal score wins.
                 if (score > best) {
                     best = score;
                     winner = item[1];
                 }
             }
+#endif
             local[2 * r] = best;
             local[2 * r + 1] = winner;
         }

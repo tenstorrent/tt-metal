@@ -83,11 +83,21 @@ int main(){
     def test_peak_words(self):
         runner = r"""
 #include "peak.hpp"
+#include <type_traits>
+#define NEMO_SAMPLE_ROTATE
+#include "layout.hpp"
 #include <cstdio>
 using namespace sample;
 int main() {
     for (uint32_t batch = 1; batch <= 16; ++batch) {
         uint32_t visits[16] = {};
+        for (uint32_t r = 0; r < batch; ++r) {
+            for (uint32_t w = 0; w < workers; ++w) {
+                const uint32_t block = page_owner(w, r);
+                if (block >= workers || page_owner(block, r) != w || (w % 8 != block % 8)) return 11;
+                if (page_owner(w & ~7U, r) + w % 8 != block) return 12;
+            }
+        }
         auto apply = [&](auto split) {
             for (uint32_t r = split.first; r < batch; r += split.step) ++visits[r];
         };
@@ -128,6 +138,17 @@ int main() {
         uint32_t bounds[16];
         const auto segmented = region_peak<n,64>(row, first, bounds);
         if (segmented.score != expected.score || segmented.id != expected.id) return 9;
+        auto compare = [&](auto width) {
+            constexpr uint32_t size = decltype(width)::value;
+            uint32_t old[16] = {}, trial[16] = {};
+            const auto a = region_peak<n,size>(row, first, old);
+            const auto b = score_first_peak<n,size>(row, first, trial);
+            if (a.score != b.score || a.id != b.id) return false;
+            for (int i = 0; i < 16; ++i) if (old[i] != trial[i]) return false;
+            return true;
+        };
+        if (!compare(std::integral_constant<int,64>{}) || !compare(std::integral_constant<int,128>{}) ||
+            !compare(std::integral_constant<int,256>{}) || !compare(std::integral_constant<int,1024>{})) return 13;
         if (k < 128) continue; // Arbitrary NaN payloads exercised the raw-key ordering.
         uint32_t thresholds[] = {key(0xff800000U), key(0xbf800000U), key(0U), key(1U),
                                  key(0x41000000U), got.score, got.score + 1};

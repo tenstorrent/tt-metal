@@ -1,4 +1,4 @@
-Current item: Test ten-bit source rounding for recurrent GDP updates | Started 2026-12-19T08:08:34Z | Next: Check real B16 stochastic sampler timing and decode accuracy | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest marked B1 sampled 74.699% at 6.2520 ms (1797666547)
+Current item: Validate faster full-vocabulary sampling on saved logits | Started 2026-12-19T08:10:09Z | Next: Compare rolling projections and select medium attention trials | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest marked B1 sampled 74.699% at 6.2520 ms (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1987,3 +1987,9 @@ PACK blending. Resident sample 1797660531, 694.78 cycles per page for MATH vs 50
 #### 08:08 UTC • GDP source precision
 
 GDP precision study took .122 agent h including .056 h CPU sensitivity, estimated 1–3 h. Use Blackhole packer's rounding to ten fraction bits on intermediate sources. Keep full state and carry. Compact V shares its activation tile with Q, K and gate, so V would also round before innovation. For the 32 GDP layers with protected V, tool-control/stagger-0/tool-reply CPU estimates for update RMS .005494/.005634/.005435 to .005184/.005333/.005110. 31/31/32 layers improve respectively. Estimated .28–2.84 µs step cost for 12 pack updates per compact head. CPU mocks 145 descriptors, 4 negative tests, 17 C++ configurations × three builds and 3043 packs per build. Estimate .02 h to test on layers 0, 32 and 70 at positions 0, 17, 235 and 511, comparing FP32, B1, B16 and T512 with BF16 weights. Test different serving paths only if it has a measured effect. Off by default.
+
+1797667633 (45278a9a1dc) .0345 h confirmed the Unicode fix over the API. Tool mode both buffered and streamed matched the exact 51 sampled IDs, 52 streaming events. The text was x∈I∩J ⋊ C y⁶ and all 102 decode steps sampled on device.
+
+#### 08:10 UTC • B16 sampling costs
+
+c1f99e3bd57 host 354 + 8 passed. Sample decode is already entirely on device during both large evaluations. GPQA198 187257 physical B16 steps, SWE100 r1 168347. B16 single-logit-read lower bound 8.192 µs vs 88.96 greedy, 106.11 stochastic fixture and 186.93 on frozen benchmark logits at temperature .8. Compute region score first and recover the first tied ID only in the winning region. Rotate pages per pair of rows with an XOR permutation. Preserve page order at reduction and exact seed, transformed score, min-p mask and vocabulary order. Estimate 20–35 µs reduction per physical B16 step, 7–12 s in aggregate in the two large runs. Host simulation covered B1/2/3/7/16 and penalties. First live run .01–.02 h estimate, four corpora at T=1 and min-p .005, eight groups each. Compare smaller batches, penalties and actual B16 trace if beneficial. Budget .1–.13 h for the trace. Use the unmarked setting inside the sweep while preserving the launcher's paired profile check.

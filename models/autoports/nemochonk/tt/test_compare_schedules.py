@@ -395,6 +395,18 @@ class Compare(unittest.TestCase):
             {(u, n, d) for u in (2, 3) for n in (0, 14) for d in (4, 6)},
         )
 
+    def test_sampler(self):
+        sampler = SimpleNamespace(region=256, score_first=False, rotate=True)
+        cases = schedules.plan("sampler", 16, [32768])
+        seen = []
+        for _, fields in cases:
+            with self.assertRaises(ValueError), schedules.apply(None, fields):
+                pass
+            with schedules.apply(None, fields, sampler=sampler):
+                seen.append((sampler.region, sampler.score_first, sampler.rotate))
+            self.assertEqual((sampler.region, sampler.score_first, sampler.rotate), (256, False, True))
+        self.assertEqual(seen, [(128, False, False), (128, True, True), (64, True, True), (128, False, False)])
+
     def test_instrumentation(self):
         seen = []
 

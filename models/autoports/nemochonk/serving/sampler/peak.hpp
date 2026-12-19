@@ -73,6 +73,69 @@ inline Peak filtered(
     return result;
 }
 
+// Preserve the existing signed-word order without updating an ID on
+// every comparison. Blackhole has single-instruction signed min and max.
+// Neither extremum distinguishes which zero wins. Recover the first ID
+// from the winning region in vocabulary order, folding both zero signs.
+template <uint32_t n, typename Row>
+inline uint32_t region_score(Row row) {
+    static_assert(n % 8 == 0);
+    int32_t low = INT32_MAX, high = INT32_MIN;
+    auto add = [&](int32_t word) {
+        low = word < low ? word : low;
+        high = word > high ? word : high;
+    };
+    for (uint32_t i = 0; i < n; i += 8) {
+        const int32_t a = row[i], b = row[i + 1], c = row[i + 2], d = row[i + 3];
+        const int32_t e = row[i + 4], f = row[i + 5], g = row[i + 6], h = row[i + 7];
+        add(a);
+        add(b);
+        add(c);
+        add(d);
+        add(e);
+        add(f);
+        add(g);
+        add(h);
+    }
+    return key(high < 0 ? low : high);
+}
+
+template <uint32_t n, uint32_t region, typename Row, typename Bounds>
+inline Peak score_first_peak(Row row, uint32_t first, Bounds bounds) {
+    static_assert(n % region == 0);
+    uint32_t best = 0, start = 0;
+    for (uint32_t i = 0; i < n; i += region) {
+        const uint32_t score = region_score<region>(row + i);
+        if constexpr (n != region) {
+            bounds[i / region] = score;
+        }
+        if (score > best) {
+            best = score;
+            start = i;
+        }
+    }
+    if (best) {
+        const uint32_t word = (best >> 31) ? best ^ 0x80000000U : ~best;
+        const uint32_t mask = word ? 0xffffffffU : 0x7fffffffU;
+        for (uint32_t j = start; j < start + region; j += 4) {
+            const uint32_t a = row[j], b = row[j + 1], c = row[j + 2], d = row[j + 3];
+            if ((a & mask) == word) {
+                return {best, first + j};
+            }
+            if ((b & mask) == word) {
+                return {best, first + j + 1};
+            }
+            if ((c & mask) == word) {
+                return {best, first + j + 2};
+            }
+            if ((d & mask) == word) {
+                return {best, first + j + 3};
+            }
+        }
+    }
+    return {0, 0xffffffffU};
+}
+
 // One ordered maximum per region lets the second pass skip contiguous
 // parts of a row. Compare in ascending token order to preserve exact ties.
 template <uint32_t n, uint32_t region, typename Row, typename Bounds>

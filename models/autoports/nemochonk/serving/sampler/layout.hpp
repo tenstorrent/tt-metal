@@ -14,4 +14,16 @@ constexpr uint32_t control = policy + rows * 16;
 constexpr uint32_t control_size = rows * 20;
 static_assert(control + control_size <= 16384);
 constexpr uint32_t lists_sem = 0, payload_sem = 1, control_sem = 2;
+
+// Spread low vocabulary IDs across the grid when several rows share a
+// processor. XOR is its own inverse. Groups of eight contiguous blocks
+// retain their order, and the physical DRAM bank of every read is unchanged.
+constexpr uint32_t page_owner(uint32_t index, uint32_t row) {
+#ifdef NEMO_SAMPLE_ROTATE
+    static_assert(workers == 64 && rows <= 16);
+    return index ^ ((row / 2) * 8);
+#else
+    return index;
+#endif
+}
 }  // namespace sample

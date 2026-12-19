@@ -68,6 +68,7 @@ MODES = (
     "route_stage",
     "batch_residual",
     "instrumentation",
+    "sampler",
 )
 
 
@@ -77,6 +78,15 @@ def plan(mode, batch, contexts):
         return [
             (name, {key.replace("M.", "EM."): value for key, value in fields.items()})
             for name, fields in plan(base, batch, contexts)
+        ]
+    if mode == "sampler":
+        control = {"S.score_first": False, "S.rotate": False, "S.region": 128}
+        both = {"S.score_first": True, "S.rotate": True, "S.region": 128}
+        return [
+            ("control", control),
+            ("region128", both),
+            ("region64", {**both, "S.region": 64}),
+            ("repeat", control),
         ]
     if mode == "instrumentation":
         return [("unmarked", {}), ("profiled", {})]
@@ -553,11 +563,17 @@ def plan(mode, batch, contexts):
 
 
 @contextmanager
-def apply(model, changes):
+def apply(model, changes, *, sampler=None):
     old = []
     try:
         for key, value in changes.items():
             symbol, field = key.split(".")
+            if symbol == "S":
+                if sampler is None or field not in ("score_first", "rotate", "region"):
+                    raise ValueError(key)
+                old.append((sampler, field, getattr(sampler, field)))
+                setattr(sampler, field, value)
+                continue
             if symbol == "EM":
                 if field not in ("single_release", "single_notify"):
                     raise ValueError(key)
@@ -660,7 +676,7 @@ def check_spares(model):
         raise ValueError("Replica staging needs all 28 protected EM edges with --row-decode and --stage-input 6")
 
 
-def run(model, args, replay):
+def run(model, args, replay, *, sampler=None):
     if args.compare_schedules is None:
         replay(model, args, None)
         return
@@ -688,7 +704,12 @@ def run(model, args, replay):
     for name, changes in cases:
         directory = Path.cwd() / name
         directory.mkdir()
-        with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
+        with (
+            apply(model, changes, sampler=sampler),
+            chdir(directory),
+            Path("output.log").open("x") as log,
+            redirect_stdout(Mirror(log)),
+        ):
             print("schedule", name, changes, flush=True)
             case = copy(args)
             if args.compare_schedules in (
@@ -704,6 +725,7 @@ def run(model, args, replay):
                 "batch_idle_unmarked",
                 "batch_startup_unmarked",
                 "gdp_spare_unmarked",
+                "sampler",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)

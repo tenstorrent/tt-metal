@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// One worker owns one contiguous TP shard page (1024 columns) per row.
+// Each worker owns one contiguous TP shard page (1024 columns) per row.
 // Logits stay in L1 between the unperturbed and filtered Gumbel maxima.
 #include "api/dataflow/dataflow_api.h"
 #include "layout.hpp"
@@ -9,7 +9,7 @@
 // The reducer overwrites tokens only after every scan participant reports
 // the local maximum. Count the current input now, exactly once per step.
 template <uint32_t begin, bool dump, typename Split, typename Logits>
-void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t block, const Logits& logits) {
+void update_history(uint32_t base, uint32_t local, uint32_t rank, uint32_t worker, const Logits& logits) {
     using namespace sample;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     constexpr uint32_t page = get_compile_time_arg_val(1);
@@ -27,6 +27,7 @@ void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t bloc
     noc_async_read_barrier();
     for (uint32_t r = Split::first; r < batch; r += Split::step) {
         if (policy_rows[4 * r + 2] != 0.f) {
+            const uint32_t block = page_owner(worker, r);
             noc_async_read(history.get_noc_addr(r * workers + block), local + r * columns * 4, columns * 4);
         }
     }
@@ -40,6 +41,8 @@ void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t bloc
         const uint32_t address = local + r * columns * 4;
         auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
         auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
+        const uint32_t block = page_owner(worker, r);
+        const uint32_t first = (rank * workers + block) * columns;
         const uint32_t index = ids[r] - first;
         if (index < columns) {
             counts[index] = counts[index] + 1;
@@ -78,7 +81,7 @@ void kernel_main() {
     const uint32_t rank = get_arg_val<uint32_t>(3);
     const uint32_t block = get_arg_val<uint32_t>(4);
     const uint32_t x = get_arg_val<uint32_t>(5), y = get_arg_val<uint32_t>(6);
-    const uint32_t first = (rank * workers + block) * columns;
+    const uint32_t page_base = (rank * workers + block) * columns;
     // A single page of shared scratch, never pushed. The two processors
     // read disjoint logit rows and use separate penalty metadata buffers.
     if constexpr (!Split::helper) {
@@ -89,13 +92,13 @@ void kernel_main() {
     auto result = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);
     auto ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + line);
     for (uint32_t r = Split::first; r < batch; r += Split::step) {
-        const uint32_t offset = (r * workers + block) * columns;
+        const uint32_t offset = (r * workers + page_owner(block, r)) * columns;
         noc_async_read(logits.get_noc_addr(offset / page) + (offset % page) * 4, base + r * 4 * columns, 4 * columns);
     }
     noc_async_read_barrier();
     if constexpr (get_compile_time_arg_val(2)) {
         update_history<args.next_compile_time_args_offset(), get_compile_time_arg_val(3) != 0, Split>(
-            base, out + line + control_size + scratch, first, block, logits);
+            base, out + line + control_size + scratch, rank, block, logits);
     }
     // Semaphores 0 and 1 are otherwise used only on the reducer core.
     // The helper cannot signal completion of round two until the primary
@@ -116,12 +119,17 @@ void kernel_main() {
             }
         }
         for (uint32_t r = Split::first; r < batch; r += Split::step) {
+            const uint32_t first = page_owner(page_base / columns, r) * columns;
             const auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
             auto bounds = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + line + control_size) + r * records;
             Peak choice{0, 0xffffffffU};
             if (!round) {
                 if constexpr (fast) {
+#ifdef NEMO_SAMPLE_SCORE_FIRST
+                    choice = score_first_peak<columns, region>(row, first, bounds);
+#else
                     choice = region_peak<columns, region>(row, first, bounds);
+#endif
                 } else {
                     for (uint32_t j = 0; j < columns; ++j) {
                         const uint32_t score = key(row[j]);

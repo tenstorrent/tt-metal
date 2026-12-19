@@ -164,7 +164,7 @@ def run(mesh, args):
             model, args, verify, mesh, rt, cache, ckpt, pages, expert_bytes, bfp8_gdp_columns, bfp8_vocab, native_w1
         )
 
-    compare_schedules.run(model, args, replay)
+    compare_schedules.run(model, args, replay, sampler=rt.sampler)
 
 
 def measure_model(
@@ -245,6 +245,7 @@ def measure_model(
         # Re-run all programs with intervening readbacks only in this untimed
         # pass. The same selection buffer is reused by the next MoE layer.
         result = []
+        trajectory = []
         for _ in range(args.trials * args.steps):
             rows = []
             for which, op in zip("I" + model.pattern + "O", step.programs, strict=True):
@@ -254,6 +255,14 @@ def measure_model(
             result.append(torch.stack(rows))
             if feedback:
                 sample()
+                if args.compare_schedules == "sampler":
+                    trajectory.append(
+                        torch.stack(
+                            [ttnn.to_torch(t).view(torch.int32).clone() for t in ttnn.get_device_tensors(tokens)]
+                        )
+                    )
+        if trajectory:
+            verify.check(f"feedback_b{batch}_c{p}_all_ids", [torch.stack(trajectory)])
         assert torch.equal(read(tokens), expected)
         return torch.stack(result)
 
@@ -575,6 +584,7 @@ def main():
             "sparse_unmarked",
             "dsa_unmarked",
             "gdp_spare_unmarked",
+            "sampler",
             "shared_unmarked",
             "batch_idle_unmarked",
             "batch_startup_unmarked",

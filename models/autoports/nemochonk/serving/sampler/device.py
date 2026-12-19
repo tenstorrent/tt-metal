@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 WORKERS = 64
 
 
-def _kernel(name, cores, compile_args, args, sender=False):
+def _kernel(name, cores, compile_args, args, sender=False, defines=()):
     rt = ttnn.RuntimeArgs()
     for core, values in args:
         rt[core.x][core.y] = values
@@ -24,6 +24,7 @@ def _kernel(name, cores, compile_args, args, sender=False):
         core_ranges=cores,
         compile_time_args=compile_args,
         runtime_args=rt,
+        defines=list(defines),
         config=ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1 if sender else ttnn.DataMovementProcessor.RISCV_0,
             noc=ttnn.NOC.NOC_1 if sender else ttnn.NOC.NOC_0,
@@ -37,6 +38,8 @@ class Sampler:
     fast_scan = True
     dual_scan = True
     region = 128
+    score_first = False
+    rotate = False
 
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
@@ -157,6 +160,8 @@ class Sampler:
         size = 4096 * batch + 128 + 320 + (4096 * batch + 384 * (1 + dual) if enabled else 0)
         if self.region < 1024:
             size += ((batch * 4 * (1024 // self.region) + 127) // 128) * 128
+        rotate = [("NEMO_SAMPLE_ROTATE", "1")] if self.rotate and batch > 2 else []
+        flags = rotate + ([("NEMO_SAMPLE_SCORE_FIRST", "1")] if self.score_first else [])
         for rank in range(4):
             coord = ttnn.MeshCoordinate(0, rank)
             scan_args = [
@@ -166,9 +171,20 @@ class Sampler:
                 )
                 for block, core in enumerate(self.blocks)
             ]
-            scan = _kernel("scan.cpp", self.workers, [*scan_ct, int(dual), self.region, *access], scan_args)
+            scan = _kernel(
+                "scan.cpp", self.workers, [*scan_ct, int(dual), self.region, *access], scan_args, defines=flags
+            )
             helper = (
-                [_kernel("scan.cpp", self.workers, [*scan_ct, 2, self.region, *access], scan_args, sender=True)]
+                [
+                    _kernel(
+                        "scan.cpp",
+                        self.workers,
+                        [*scan_ct, 2, self.region, *access],
+                        scan_args,
+                        sender=True,
+                        defines=flags,
+                    )
+                ]
                 if dual
                 else []
             )
@@ -189,6 +205,7 @@ class Sampler:
                         ],
                     )
                 ],
+                defines=rotate,
             )
             sender = _kernel("send.cpp", self.root, [], [(self.reducer, [work, rank, *self.xy, *sems])], sender=True)
             program = ttnn.ProgramDescriptor(
