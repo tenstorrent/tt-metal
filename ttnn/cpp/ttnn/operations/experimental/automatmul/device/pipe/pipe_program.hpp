@@ -96,7 +96,7 @@ struct PipePlan {
     uint32_t in0_direct = 0, in0_win = 0;
     uint32_t in0_mcg = 1;  // GCB6 MCAST: blocks per multicast after block 0 (pipe_in0 IN0_MC_G)
     uint32_t in0_gmc = 0;  // GCB6 GMC: gather_in0 K order, one sender multicasts the shards (gcb_in0 AMM_IN0_GMC)
-    // GCB7 (DESIGN.md 2.96): the paced gather (gcb_in0 AMM_IN0_PACE): 0 = the burst; P > 0 = shard j is read once this
+    // GCB7 (DESIGN.md 2.95): the paced gather (gcb_in0 AMM_IN0_PACE): 0 = the burst; P > 0 = shard j is read once this
     // core's pipe has landed block j - P (ring order: the direct reads; K order: GMC's sender)
     uint32_t in0_pace = 0;
     // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so

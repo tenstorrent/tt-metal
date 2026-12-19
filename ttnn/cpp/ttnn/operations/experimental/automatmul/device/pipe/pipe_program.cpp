@@ -208,7 +208,7 @@ PipePlan plan_pipe(const PipeShape& s) {
                 res_cyc = gm_res;
             }
         }
-        // GCB7 (DESIGN.md 2.96, section 4 GCB7-1): the paced gather. When the weight stream bounds the layer, the gather
+        // GCB7 (DESIGN.md 2.95, section 4 GCB7-1): the paced gather. When the weight stream bounds the layer, the gather
         // need not run ahead of it: read shard j (one read at a time, in compute's order) only once this core's pipe
         // has landed block j - P. Measured (Galaxy 297599, the producer probe): the direct gather's start-of-call burst
         // (every ring core 23 shards in and out at once) slows the dram_prefetcher's writes into the same cores and

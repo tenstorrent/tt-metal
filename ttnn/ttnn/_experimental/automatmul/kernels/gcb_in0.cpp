@@ -14,7 +14,7 @@
 // the CB holds the shards in this core's read order instead (slot j = shard (i + j) % R), each pushed as it lands, so
 // compute walks K blocks i, i + 1, ... as the pipe delivers them. The same kernel serves the Metal 2.0 pipe programs
 // (positional ct / rt varargs; cb_in0 = the in0 DFB's id).
-// AMM_IN0_PACE=P (host define, GCB7, DESIGN.md 2.96; with AMM_IN0_ROT or with AMM_IN0_GMC's sender): the paced gather.
+// AMM_IN0_PACE=P (host define, GCB7, DESIGN.md 2.95; with AMM_IN0_ROT or with AMM_IN0_GMC's sender): the paced gather.
 // One shard read at a time, in compute's order, and read j is issued only once this core's pipe has landed block j - P
 // (pipe_in1.cpp sets semaphore "pace" to the landed count; reads 0 .. P go at once): the gather follows the weight
 // stream through the layer instead of loading every ring core at the call's start, when the producer's writes into

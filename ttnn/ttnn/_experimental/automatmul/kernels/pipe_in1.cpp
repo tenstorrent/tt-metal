@@ -86,7 +86,7 @@ void kernel_main() {
     auto relay = pipe.bind_relay();
     uint32_t acked = 0;
 #ifdef AMM_IN0_PACE
-    // GCB7 (DESIGN.md 2.96): the paced gather (gcb_in0.cpp, RISCV_1 of this core) reads its next shard behind this
+    // GCB7 (DESIGN.md 2.95): the paced gather (gcb_in0.cpp, RISCV_1 of this core) reads its next shard behind this
     // core's landed blocks: the count of landed entries in a program semaphore of this core (0 at every launch), a
     // local L1 store, no NoC
     Semaphore<> pace(sem::pace);
