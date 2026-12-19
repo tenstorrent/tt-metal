@@ -185,7 +185,8 @@ std::pair<TrayID, ASICLocation> get_asic_position(
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>>& pcie_devices_per_tray,
     std::unordered_map<uint32_t, ASICLocation>& pcie_id_to_asic_location) {
     if (cluster_desc.get_board_type(chip_id) == BoardType::UBB_WORMHOLE ||
-        cluster_desc.get_board_type(chip_id) == BoardType::UBB_BLACKHOLE) {
+        cluster_desc.get_board_type(chip_id) == BoardType::UBB_BLACKHOLE ||
+        cluster_desc.get_board_type(chip_id) == BoardType::UBB_BLACKHOLE_CF) {
         auto ubb_id = tt::tt_fabric::get_ubb_id(cluster_desc, chip_id);
         auto pcie_id = cluster_desc.get_chips_with_mmio().at(chip_id);
         pcie_devices_per_tray[ubb_id.tray_id].insert(pcie_id);
@@ -676,6 +677,11 @@ void exchange_metadata(
 }
 
 bool is_bh_galaxy_rev_c(tt::umd::ClusterDescriptor& cluster_desc) {
+    // HACK: every UBB_BLACKHOLE_CF Galaxy is rev C, but its board ID does not carry rev C
+    // revision bits (bits [35:32] read 1), so key off the board type instead.
+    if (cluster_desc.get_board_type(0) == BoardType::UBB_BLACKHOLE_CF) {
+        return true;
+    }
     if (cluster_desc.get_board_type(0) != BoardType::UBB_BLACKHOLE) {
         return false;
     }
