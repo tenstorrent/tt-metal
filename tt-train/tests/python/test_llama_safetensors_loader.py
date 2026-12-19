@@ -2705,7 +2705,9 @@ class TestWrite:
         )
         (ckpt / "index.json").write_text(
             json.dumps(
-                dcp.Index(checkpoint_id="t", world={}, files=[], entries={"model/a": entry}, scalars={}).to_json()
+                dcp.Index(
+                    checkpoint_id="t", world={"group_size": 1}, files=[], entries={"model/a": entry}, scalars={}
+                ).to_json()
             )
         )
         monkeypatch.setattr(
@@ -2923,7 +2925,7 @@ class TestExportFromCheckpointValidation:
     @staticmethod
     def _write_fake_index(ckpt_dir, entries: dict) -> None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        index = dcp.Index(checkpoint_id="test", world={}, files=[], entries=entries, scalars={})
+        index = dcp.Index(checkpoint_id="test", world={"group_size": 1}, files=[], entries=entries, scalars={})
         (ckpt_dir / "index.json").write_text(json.dumps(index.to_json()))
 
     @staticmethod
