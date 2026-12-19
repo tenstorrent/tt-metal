@@ -9,8 +9,8 @@ and the 4-row one (DFLASH_B1_V4), on a repetitive prompt. Host reference: the ve
 3. penalties (presence, frequency, repetition): every committed row up to the first flagged one: argmax == the argmax
    of vLLM's penalties (penalty.reference) on the full host logits (near ties aside); a flagged round continues from
    the host reference token (the serve re-runs it on a lane round).
-Needs the serve's DFlash env (DFLASH_SAMPLE=1 DFLASH_SAMPLE_LEV=1 DFLASH_B1_V4=1, HF_MODEL, TT_CACHE_PATH,
-DFLASH_DRAFT_PATH).
+Needs the model paths (HF_MODEL, TT_CACHE_PATH, DFLASH_DRAFT_PATH); DFLASH_SAMPLE, DFLASH_SAMPLE_LEV and
+DFLASH_B1_V4 stay at their defaults (on).
 
     pytest models/demos/gpt_oss/tests/unit/test_b1_pen_rounds.py -s
 """
@@ -88,7 +88,7 @@ def _ok(ref, got):
 @parametrize_dflash_mesh()
 @pytest.mark.timeout(7200)
 def test_b1_pen_rounds(mesh_device, device_params):
-    assert os.environ.get("DFLASH_SAMPLE") == "1" and os.environ.get("DFLASH_B1_V4") == "1"
+    assert os.environ.get("DFLASH_SAMPLE", "1") == "1" and os.environ.get("DFLASH_B1_V4", "1") == "1"
     mesh = mesh_device
     runner, tok = build_dflash(mesh, 4096)
     v, v4, draft = runner.verify, runner.verify4, runner.draft

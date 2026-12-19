@@ -137,7 +137,7 @@ class ArgmaxGather:
         self.noc_xy = (phys.x, phys.y)
 
     PEN_EPS = 2.0  # (logits; the flag margin)
-    PEN_SCR_BYTES = 64 + 384 + 64 * 8 + 2 * 12 * 64  # (kernels/argmax_merge.cpp B1_PEN L1, n_lists <= 12, RING 64)
+    PEN_SCR_BYTES = 64 + 384 + 64 * 8  # (kernels/argmax_merge.cpp B1_PEN L1, RING 64; + 2 rows x n_lists x 64 B)
 
     def attach_pen(self, pen):
         """(B1_PEN) apply pen's penalties (the slot in params word 4) in this batch-1 verify merge: kind 1,
@@ -145,7 +145,7 @@ class ArgmaxGather:
         (RS_THR)."""
         from .penalty import RING
 
-        assert self.kind == 1 and self.sample and self.rows <= 8 and 4 <= self.n_lists <= 12 and RING == 64
+        assert self.kind == 1 and self.sample and self.rows <= 8 and 4 <= self.n_lists <= 32 and RING == 64
         assert pen.W == self.vd, f"B1_PEN: penalty shards of {pen.W} columns, the merge's {self.vd}"
         self.pen = pen
 
@@ -314,7 +314,7 @@ class ArgmaxGather:
                     defines += [("B1_PREMASK", "1")]
             sample_rt = sample_rt + [t.buffer_address() for t in pts]
             io += pts
-            scratch += self.PEN_SCR_BYTES
+            scratch += self.PEN_SCR_BYTES + 2 * self.n_lists * 64
         fwd_hops = self.ring // 2
         bwd_hops = self.ring - 1 - fwd_hops
         sem_addr = ttnn.get_global_semaphore_address(self.recv_sem)

@@ -24,8 +24,10 @@ import torch
 
 import ttnn
 from models.demos.gpt_oss.tests.test_lane_lev import _pick, _u, _weights
-from models.demos.gpt_oss.tests.test_lane_sample import _key_q8, mesh  # noqa: F401 (the fixture)
+from models.demos.gpt_oss.tests.test_lane_sample import mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tests.unit.test_b1_pen import (
+    _key_q8,
+    _samp_flag,
     EPS_Q8,
     MASK,
     V,
@@ -133,6 +135,9 @@ def _mirror_s(cand, thr, block, rows, cnt, prm, allowed, w, start):
     while k + 1 < rows and block[1 + k] == best[k]:
         k += 1
     flag = next((r for r in range(k + 1) if best[r] is None), None)
+    if flag is None:  # (then any row with fewer than top_k allowed candidates above the outside bound)
+        per_row = [_row_keys(cand, thr, block, r, cnt, prm, allowed) for r in range(rows)]
+        flag = _samp_flag([(keys, th, ub) for keys, _, th, ub in per_row], w[2])
     return best, flag, k
 
 
@@ -269,7 +274,7 @@ def test_b1_mask_sample(mesh, pen_on):
             assert best[r] is None or bool(allowed[r, best[r]]), (it, r)
         n_rows += k + 1
         n_flag += flag is not None
-    print(f"pen {pen_on}: {n_rows} committed sampled rows, {n_flag} flagged (no allowed candidate)")
+    print(f"pen {pen_on}: {n_rows} committed sampled rows, {n_flag} flagged")
     assert n_flag > 0
 
 

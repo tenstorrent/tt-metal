@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""B1_PREMASK: the batch-1 verify's rescore chooses each row's candidates under the merge's token mask
-(kernels/lm_rescore_reader.cpp RS_MASK, kernels/argmax_merge.cpp B1_PREMASK) on a 1 x 4 mesh with synthetic stage-1
-lists, a synthetic BF8 column stream and random rows of x:
-1. mask word 0: the stage-2 lists bit-identical to the rescore without RS_MASK;
+"""B1_PREMASK: the batch-1 sampled verify's per-row merge (kernels/lm_rescore_reader.cpp RS_SELECT) chooses each
+row's candidates under the merge's token mask (RS_MASK, kernels/argmax_merge.cpp B1_PREMASK) on a 1 x 4 mesh with
+synthetic stage-1 lists:
+1. mask word 0: the merged lists bit-identical to the merge without RS_MASK;
 2. mask word 1: each row's candidate columns == a host mirror (the K best allowed stage-1 entries, then the best
    forbidden ones; ties to the lower column), the threshold key == max(the K-th entry when allowed, every core's K-th
    key), entry 1's high half == the best stage-1 key when its column is forbidden (else -32768); every candidate's
-   rescored key == its key in a mask-off run whose lists put that column first (the same BF8 logit);
+   key == its stage-1 key;
 3. the merge with B1_PREMASK: mask word 0 bit-identical to the B1_MASK merge; mask word 1 flags == the B1_MASK mirror
    with the row's unpenalised best raised to entry 1's key.
 
@@ -20,19 +20,16 @@ import random
 import torch
 
 import ttnn
-from models.demos.gpt_oss.tests.test_lane_sample import _key_q8, mesh  # noqa: F401 (the fixture)
+from models.demos.gpt_oss.tests.test_lane_sample import mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tests.unit.test_b1_mask import _MMerge, _pack
-from models.demos.gpt_oss.tests.unit.test_b1_pen import EPS_Q8, NL, V, VD, _read
+from models.demos.gpt_oss.tests.unit.test_b1_pen import EPS_Q8, NL, V, VD, _key_q8, _read
 from models.demos.gpt_oss.tt.dflash.argmax import ArgmaxGather
 from models.demos.gpt_oss.tt.dflash.lm_rescore import LMRescore
 from models.demos.gpt_oss.tt.dflash.penalty import LanePenalties
 from models.demos.gpt_oss.tt.dflash.verify import split_flag
-from models.demos.gpt_oss.tt.fused_decode.stream import BFP8_TILE_BYTES
 
 ROWS, K, N1, H = 8, NL, 24, 2880
-NT = 96  # (column tiles of the synthetic BF8 stream: the stage-1 columns are < NT * 32)
-KT = H // 32 + 1
-COL_BYTES = KT * BFP8_TILE_BYTES
+NT = 96  # (the stage-1 columns are < NT * 32)
 
 
 def _rep(mesh, t, dtype, mc):
@@ -42,27 +39,6 @@ def _rep(mesh, t, dtype, mc):
 
 def _s32(t):
     return ((t.to(torch.int64) + (1 << 31)) % (1 << 32) - (1 << 31)).to(torch.int32)
-
-
-def _w8(g):
-    """a BF8 column stream: NT column tiles of KT tiles (exponent bytes 127 - 4, random sign / mantissa bytes)"""
-    b = torch.randint(0, 256, (NT, KT, BFP8_TILE_BYTES), generator=g, dtype=torch.int64)
-    b[:, :, :64] = 123
-    b = b.reshape(NT, COL_BYTES // 4, 4)
-    w = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16) | (b[..., 3] << 24)
-    return _s32(w)
-
-
-def _x(g):
-    """[ROWS, 32] row tiles of BF16 (kx of them) in 2 KB pages"""
-    kx = H // 32
-    v = (torch.randn(kx, 2, ROWS, 16, generator=g) * 0.05).bfloat16().view(torch.int16).to(torch.int64) & 0xFFFF
-    v = v.reshape(-1)
-    w = v[0::2] | (v[1::2] << 16)
-    pages = -(-w.numel() // 512)
-    out = torch.zeros(pages * 512, dtype=torch.int64)
-    out[: w.numel()] = w
-    return _s32(out.reshape(pages, 512))
 
 
 def _stage1(g, rows=ROWS):
@@ -120,20 +96,18 @@ def _decode(l2, r):
     return out
 
 
-def test_b1_premask_rescore(mesh):
+def test_b1_premask_select(mesh):
     g = torch.Generator().manual_seed(5)
     random.seed(5)
     pen = LanePenalties(mesh, V // 4)
     ag = ArgmaxGather(mesh, ROWS, NL, VD, kind=1, sample=True, lev=True)
     ag.attach_pen(pen)
     ag.attach_mask()
-    L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
-    w8 = _rep(mesh, _w8(g), ttnn.uint32, DRAM)
-    x = _rep(mesh, _x(g), ttnn.uint32, DRAM)
+    L1 = ttnn.L1_MEMORY_CONFIG
     l2 = _rep(mesh, torch.zeros(1, K * ROWS * 2, dtype=torch.int32), ttnn.uint32, L1)
-    plain = LMRescore(mesh, ROWS, K, N1, H)
+    plain = LMRescore(mesh, ROWS, K, N1, H, select=True)
     plain.thr = True
-    pm = LMRescore(mesh, ROWS, K, N1, H)
+    pm = LMRescore(mesh, ROWS, K, N1, H, select=True)
     pm.thr = True
     pm.attach_mask(ag.mask, ag.MASK_WORDS * 4, ag.params, ag.noc_xy)
     rep = ttnn.ReplicateTensorToMesh(mesh)
@@ -146,7 +120,7 @@ def test_b1_premask_rescore(mesh):
 
     def run(op, lists_host):
         l1 = _rep(mesh, lists_host, ttnn.uint32, L1)
-        op(l1, x, w8, l2)
+        op(l1, None, None, l2)
         out = _read(l2)
         l1.deallocate(True)
         return out
@@ -159,7 +133,7 @@ def test_b1_premask_rescore(mesh):
         word5(0)
         a = run(plain, lh)
         b = run(pm, lh)
-        assert a == b, f"it {it}: mask word 0 differs from the rescore without RS_MASK"
+        assert a == b, f"it {it}: mask word 0 differs from the merge without RS_MASK"
         # 2. masks: tight sets (some listed, some not), loose sets, all allowed, none listed
         allowed = torch.ones(ROWS, V, dtype=torch.bool)
         sets = []
@@ -194,20 +168,12 @@ def test_b1_premask_rescore(mesh):
             n_rows += 1
             n_small += int(len(sets[r]) < 10)
             n_u1 += int(exp_u1 != -32768)
-        # rescored keys: each candidate's key == a mask-off run with that column first in core 0's list of every row
-        word5(0)
+        # each candidate's key == its stage-1 key
+        k1 = {(r, int(cols[i, r, j])): int(keys[i, r, j]) for i in range(N1) for r in range(ROWS) for j in range(K)}
         for r in range(ROWS):
-            got = _decode(c, r)
-            for j0 in range(0, K, 4):
-                k2, c2 = keys.clone(), cols.clone()
-                for rr in range(ROWS):
-                    c2[0, rr, :4] = torch.tensor([got[j0 + q][1] for q in range(4)])
-                    k2[0, rr, :4] = 20000 + torch.arange(4, 0, -1)
-                d = run(plain, _lists1(k2, c2))
-                ref = {e[1]: e[0] for e in _decode(d, r)}
-                for q in range(4):
-                    assert ref[got[j0 + q][1]] == got[j0 + q][0], f"it {it} row {r}: key of column {got[j0 + q][1]}"
-    print(f"premask rescore: {n_rows} rows ({n_small} tight, {n_u1} with a forbidden best) as the mirror")
+            for j, (kk, cc, _) in enumerate(_decode(c, r)):
+                assert kk == k1[(r, cc)], f"it {it} row {r}: key of column {cc}"
+    print(f"premask select: {n_rows} rows ({n_small} tight, {n_u1} with a forbidden best) as the mirror")
 
 
 def test_b1_premask_merge(mesh):

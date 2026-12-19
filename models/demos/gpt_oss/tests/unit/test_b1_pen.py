@@ -29,12 +29,12 @@ import torch
 
 import ttnn
 from models.demos.gpt_oss.tests.test_lane_lev import _pick, _u, _weights
-from models.demos.gpt_oss.tests.test_lane_sample import _bf16_key, _key_q8, mesh  # noqa: F401 (the fixture)
+from models.demos.gpt_oss.tests.test_lane_sample import _bf16_key, mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tt.dflash.argmax import ArgmaxGather
 from models.demos.gpt_oss.tt.dflash.penalty import LanePenalties, reference
 from models.demos.gpt_oss.tt.dflash.verify import split_flag
 
-VD, NL, MASK = 50272, 12, 200000
+VD, NL, MASK = 50272, 32, 200000  # (NL: the sampled verify keeps each device's exact top 32)
 V = 4 * VD
 EPS_Q8 = 512
 
@@ -242,6 +242,27 @@ def test_b1_pen_merge(mesh, rows):
     print(f"rows {rows}: {n_rows} committed rows, {n_flag} flagged rounds of 40, {n_full} rows == full-vocab argmax")
 
 
+def _key_q8(key):
+    """kernels/argmax_merge.cpp key_q8: a signed 16-bit BF16 order key -> its value in Q8 fixed point"""
+    b = (key ^ 0x7FFF if key < 0 else key) & 0xFFFF
+    e = (b >> 7) & 0xFF
+    if e == 0:
+        return 0
+    m = (b & 0x7F) | 0x80
+    sh = e - 126
+    v = m << min(sh, 22) if sh >= 0 else (0 if sh < -8 else m >> -sh)
+    return -v if b & 0x8000 else v
+
+
+def _samp_flag(per_row, top_k):
+    """the sampled rows' flag (kernels/argmax_merge.cpp B1_PEN): the first row (any row) with fewer than top_k
+    candidates above every column outside the candidates; per_row: [(candidate keys, max thr, max ub)]"""
+    for r, (keys, th, ub) in enumerate(per_row):
+        if sum(1 for k in keys if k >= ub or _key_q8(k) >= _key_q8(th) + EPS_Q8) < top_k:
+            return r
+    return None
+
+
 def _pen_keys(cand, thr, block, r, cnt, prm):
     """row r's penalised candidate keys / ids over the 4 devices (the merge's arithmetic), max threshold, max key"""
     pres, freq, rep = prm
@@ -296,7 +317,7 @@ def test_b1_pen_sample(mesh, rows):
     slot = 9
     params = [(0.5, 0.5, 1.1), (0.0, 1.5, 1.0), (2.0, 0.0, 1.0), (0.0, 0.0, 2.0), (1.0, 0.3, 1.3)]
     samps = [(77, 1.0, 0, 1.0), (991, 0.7, 20, 1.0), (5, 1.0, 0, 0.9), (31337, 1.3, 32, 0.95)]
-    n_rows = n_lowered = 0
+    n_rows = n_lowered = n_flag = 0
     for it in range(40):
         prm = params[it % len(params)]
         samp = samps[it % len(samps)]
@@ -317,9 +338,11 @@ def test_b1_pen_sample(mesh, rows):
             block[i] = b_[i - 1] if i <= acc else random.choice(out[-6:] + [b_[i - 1]])
         best, k = _mirror_samp(cand, thr, block, rows, cnt, prm, w, start)
         raw, _ = m.run(host, block, start, slot + 1, samp)
-        assert not (raw[0] >> 31) & 1, (it, "a sampled row must not be flagged for a re-run")
         res, fl = split_flag(raw)
-        assert fl is None
+        per_row = [_pen_keys(cand, thr, block, r, cnt, prm) for r in range(rows)]
+        exp = _samp_flag([(keys, th, ub) for keys, _, th, ub in per_row], w[2])
+        assert fl == exp, (it, prm, samp, fl, exp)
+        n_flag += fl is not None
         assert res[:rows] == block[:rows], (it, res[:rows], block[:rows])
         assert res[rows : 2 * rows] == best, (it, prm, samp, res[rows:], best)
         n_rows += k + 1
@@ -341,7 +364,7 @@ def test_b1_pen_sample(mesh, rows):
             keys, _, _, _ = _pen_keys(cand, thr, block, r, cnt, prm)
             if sorted(keys)[-1] != sorted(keys)[-2]:
                 assert r_c[rows + r] == r_g[rows + r], (it, r, r_c[rows + r], r_g[rows + r])
-    print(f"rows {rows}: {n_rows} committed sampled rows, " f"{n_lowered} rows with a lowered top")
+    print(f"rows {rows}: {n_rows} committed sampled rows, {n_lowered} rows with a lowered top, {n_flag} flagged rounds")
 
 
 def test_b1_pen_sample_dist(mesh):
@@ -429,8 +452,7 @@ def test_b1_pen_tree(mesh):
         d, tree, rec2 = tb._ref_draft(s.cd, s.words, start)
         assert blk[1:] == d[1:], (it, blk, d)
         s.verify()
-        res, fl = split_flag(s.read(s.result))
-        assert fl is None
+        res, _ = split_flag(s.read(s.result))  # (a flag re-runs the step on the lanes; the result is still written)
         if not tree:
             continue
         ntree += 1
