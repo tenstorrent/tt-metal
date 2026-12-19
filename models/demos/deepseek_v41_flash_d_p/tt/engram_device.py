@@ -56,6 +56,7 @@ ROW = 272  # packed bfloat8_b table row
 ROWS_PER_PAGE = 64
 PAGE = ROW * ROWS_PER_PAGE  # 17408 B
 PAGE_WORDS = PAGE // 4
+SLOT_PADDING = 128
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
 HASH_CORES = 32
@@ -1766,7 +1767,7 @@ class EngramLookup:
                 if self.split_sender:
                     # Two pairs of group slots, each aligned with room for count, payload and alignment.
                     sender_set = _crs(send_cores[: len(dirs)])
-                    for index, size, depth in ((2, 96 * STAGE + 128, 4), (3, max_peers * 4 * 704 + 64, 1)):
+                    for index, size, depth in ((2, 96 * STAGE + SLOT_PADDING, 4), (3, max_peers * 4 * 704 + 64, 1)):
                         cbs.append(
                             ttnn.CBDescriptor(
                                 total_size=size * depth,

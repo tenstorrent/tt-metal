@@ -165,10 +165,45 @@ def pack(c, flags):
     return c
 
 
+def contiguous(patch):
+    # The header must be adjacent to the payload, whose start retains 64-byte
+    # alignment. Eight packets of up to 13 rows fit in each first-wave slot.
+    patch.setattr(ed, "SLOT_PADDING", 128 + 8 * 128)
+    r = patch_once(ed._READER, "(96 * STAGE_BYTES + 128)", "(96 * STAGE_BYTES + 128 + 8 * 128)")
+    r = patch_once(r, "head + 64 + j * STAGE_BYTES", "head + 64 + (1 + j / 13) * 128 + j * STAGE_BYTES")
+    patch.setattr(ed, "_READER", r)
+    s = patch_once(
+        ed._SEND,
+        "const uint32_t src = head + 64 + j * STAGE_BYTES;",
+        "const uint32_t src = head + 64 + (1 + j/RPP)*128 + j*STAGE_BYTES;",
+    )
+    i = s.index("            if constexpr (FABRIC) {\n                for (uint32_t h = 0; h < NH;")
+    j = s.index("#if SPLIT", i)
+    s = s[:i] + s[j:]
+    i = s.index("                        const uint32_t index = (j / RPP) % NH;")
+    j = s.index("                        packet->", i)
+    s = (
+        s[:i]
+        + """                        static_assert(sizeof(PACKET_HEADER_TYPE)<=128);
+                        const uint32_t addr = src - sizeof(PACKET_HEADER_TYPE);
+                        auto packet=reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
+                        route_to(packet,get_arg_val<uint32_t>(nodes+cur));
+"""
+        + s[j:]
+    )
+    s = patch_once(
+        s,
+        "conn.send_current_slot_stateful_non_blocking(src, n * STAGE_BYTES, reinterpret_cast<uint32_t>(packet));",
+        "conn.send_current_slot_stateful_non_blocking_from_address(addr,n*STAGE_BYTES+sizeof(PACKET_HEADER_TYPE));",
+    )
+    patch.setattr(ed, "_SEND", s)
+
+
 def tune(name, patch):
     flags = set(name.split("+"))
     assert flags <= {
         "flow",
+        "inline",
         "state",
         "credit",
         "address",
@@ -186,3 +221,7 @@ def tune(name, patch):
     if "unroll" in flags:
         key = "                for (uint32_t j = 0; j < count;"
         patch.setattr(ed, "_READER", patch_once(ed._READER, key, "                #pragma GCC unroll 4\n" + key))
+
+    if "inline" in flags:
+        assert "state" in flags
+        contiguous(patch)
