@@ -127,6 +127,25 @@ on:
         type: string
         default: ""
         description: "Workflow run ID to download artifacts from (skips build)"
+      # Artifacts already uploaded earlier in THIS run (skips build, nothing is re-uploaded).
+      # use-artifacts-from-run can't do this: it re-uploads under the same names, which only
+      # works across runs. A caller that builds once and tests several times in one run
+      # (sanity-tests-debug) passes the first build's output names here instead.
+      prebuilt-build-artifact-name:
+        required: false
+        type: string
+        default: ""
+        description: "Build artifact already uploaded in this run; when set, the build is skipped"
+      prebuilt-wheel-artifact-name:
+        required: false
+        type: string
+        default: ""
+        description: "Wheel artifact already uploaded in this run (with prebuilt-build-artifact-name)"
+      prebuilt-packages-artifact-name:
+        required: false
+        type: string
+        default: ""
+        description: "Packages artifact already uploaded in this run (with prebuilt-build-artifact-name)"
       # Pre-built Docker image tags (optional - if provided, skips docker build)
       ci-build-docker-image:
         required: false
@@ -193,14 +212,16 @@ on:
           ${{ jobs.build-artifact.result == 'success' &&
               jobs.build-artifact.outputs.packages-artifact-name ||
               (jobs.download-artifacts.result == 'success' &&
-               jobs.download-artifacts.outputs.packages-artifact-name || '') }}
+               jobs.download-artifacts.outputs.packages-artifact-name || '') ||
+              inputs.prebuilt-packages-artifact-name }}
       build-artifact-name:
         description: "Name of the published build artifact"
         value: >-
           ${{ jobs.build-artifact.result == 'success' &&
               jobs.build-artifact.outputs.build_artifact_name ||
               (jobs.download-artifacts.result == 'success' &&
-               jobs.download-artifacts.outputs.build_artifact_name || '') }}
+               jobs.download-artifacts.outputs.build_artifact_name || '') ||
+              inputs.prebuilt-build-artifact-name }}
       wheel-artifact-name:
         description: "Name of the published wheel artifact"
         value: >-
@@ -209,7 +230,8 @@ on:
               (jobs.build-artifact.result == 'success' &&
                jobs.build-artifact.outputs.inplace_wheel_artifact_name) ||
               (jobs.download-artifacts.result == 'success' &&
-               jobs.download-artifacts.outputs.wheel_artifact_name) || '' }}
+               jobs.download-artifacts.outputs.wheel_artifact_name) ||
+              inputs.prebuilt-wheel-artifact-name || '' }}
       ttnn-import-artifact-id:
         description: "ID of the lean artifact (build/lib *.so + runtime) for importing ttnn in-place without a wheel"
         value: >-
@@ -418,7 +440,7 @@ jobs:
           retention-days: 1
   build-artifact:
     # Use always() so this job runs even when build-docker-image is skipped (pre-built tags provided)
-    if: ${{ always() && !failure() && !cancelled() && inputs.use-artifacts-from-run == '' }}
+    if: ${{ always() && !failure() && !cancelled() && inputs.use-artifacts-from-run == '' && inputs.prebuilt-build-artifact-name == '' }}
     name: >-
       🛠️ Build ${{ inputs.build-type }}
       ${{ needs.parse-platform.outputs.distro }}
@@ -947,7 +969,7 @@ jobs:
 
   build-wheel:
     # Use always() so this job runs even when build-docker-image is skipped (pre-built tags provided)
-    if: ${{ always() && !failure() && !cancelled() && inputs.build-wheel && inputs.use-artifacts-from-run == '' }}
+    if: ${{ always() && !failure() && !cancelled() && inputs.build-wheel && inputs.use-artifacts-from-run == '' && inputs.prebuilt-build-artifact-name == '' }}
     name: 🐍 Build wheel (Python ${{ needs.parse-platform.outputs.python-version }})
     uses: ./.github/workflows/wheels.yaml
     needs: [parse-platform, build-docker-image]
