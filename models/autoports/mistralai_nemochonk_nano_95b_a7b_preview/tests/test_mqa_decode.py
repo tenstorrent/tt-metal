@@ -390,7 +390,13 @@ def main_correct():
                  (16, [i * 523 + 11 for i in range(16)], "rows", "land"),
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64),
                  # B = 8 in the fused rows (G = 4, as the b16 grid case whose t = 5 user is 0.3% low)
-                 (8, [i * 977 + 5 for i in range(8)], "rows"), (8, [i * 977 + 5 for i in range(8)], "rows", "land")]
+                 (8, [i * 977 + 5 for i in range(8)], "rows"), (8, [i * 977 + 5 for i in range(8)], "rows", "land"),
+                 # CCL phase counts (hang checks): every user dense (t + 1 <= 2048, no radix rounds), none dense, and
+                 # dense and radix users in one step (the dense boundary 2047 / 2048 / 2049, an inactive row, 32K)
+                 (16, [i * 127 + 5 for i in range(16)], "rows", "land"),
+                 (16, [i * 997 + 2048 for i in range(16)], "rows", "land"),
+                 (16, [20, 1000, 2047, 2048, 2049, 5000, 32767, 7, 300, 2046, 4096, 10000, -1, 15, 2050, 9000], "rows",
+                  "land")]
         if os.environ.get("MQA_CASES"):  # explicit cases (a python list literal of the tuples above)
             import ast
 
