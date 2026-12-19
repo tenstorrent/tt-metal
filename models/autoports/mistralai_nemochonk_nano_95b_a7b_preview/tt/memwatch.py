@@ -56,13 +56,18 @@ class Peak:
                 f"({time.perf_counter() - self.t:.1f} s)")
 
     def __enter__(self):
+        # post-op hooks run only on the slow Operation path: with enable_fast_runtime_mode (the default) FastOperation
+        # skips them and every peak read "0 ops, max alloc 0.0" (served_mem 08:24Z). Slow mode inside the phase only.
         self.reset()
+        self._fast = ttnn.CONFIG.enable_fast_runtime_mode
+        ttnn.CONFIG.enable_fast_runtime_mode = False
         self._cm = ttnn.register_post_operation_hook(self.hook)
         self._cm.__enter__()
         return self
 
     def __exit__(self, *exc):
         self._cm.__exit__(*exc)
+        ttnn.CONFIG.enable_fast_runtime_mode = self._fast
         print(self.line() + (" [raised]" if exc[0] is not None else ""), flush=True)
         return False
 
