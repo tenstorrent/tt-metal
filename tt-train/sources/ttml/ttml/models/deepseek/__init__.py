@@ -14,6 +14,7 @@ Implements the DeepSeek-V3 architecture:
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -32,6 +33,16 @@ from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, Li
 from .. import RunnerType, memory_efficient_runner
 from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .transformer import RMSNormLayer, DeepSeekBlock
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
+
+
+def _positive_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return float(value)
 
 
 @dataclass
@@ -103,7 +114,9 @@ class DeepSeekConfig:
         if isinstance(hf_config, (str, os.PathLike)):
             path = Path(hf_config)
             cfg_path = path / "config.json" if path.is_dir() else path
-            raw_cfg: Mapping[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_cfg: Mapping[str, Any] = json.loads(
+                cfg_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+            )
         elif isinstance(hf_config, Mapping):
             raw_cfg = hf_config
         elif hasattr(hf_config, "to_dict") and callable(hf_config.to_dict):
@@ -112,6 +125,10 @@ class DeepSeekConfig:
             raise TypeError(f"hf_config must be a path, mapping, or PreTrainedConfig, got {type(hf_config).__name__}")
         if not isinstance(raw_cfg, Mapping):
             raise ValueError(f"config.json must contain a JSON object, got {type(raw_cfg).__name__}")
+
+        def _opt(key: str, default: Any) -> Any:
+            val = raw_cfg.get(key)
+            return default if val is None else val
 
         model_type = raw_cfg.get("model_type", "deepseek_v3")
         if model_type != "deepseek_v3":
@@ -129,15 +146,16 @@ class DeepSeekConfig:
             raise ValueError(f"scoring_func {scoring_func!r} is not supported, only 'sigmoid'")
         if (topk_method := raw_cfg.get("topk_method", "noaux_tc")) != "noaux_tc":
             raise ValueError(f"topk_method {topk_method!r} is not supported, only 'noaux_tc'")
-        if (moe_layer_freq := raw_cfg.get("moe_layer_freq", 1)) != 1:
+        moe_layer_freq = raw_cfg.get("moe_layer_freq", 1)
+        if isinstance(moe_layer_freq, bool) or moe_layer_freq != 1:
             raise ValueError(f"moe_layer_freq={moe_layer_freq!r} is not supported, only 1")
-        if raw_cfg.get("norm_topk_prob", True) is False:
+        if not raw_cfg.get("norm_topk_prob", True):
             raise ValueError("norm_topk_prob=false is not supported by TTML DeepSeek")
         if raw_cfg.get("tie_word_embeddings", False):
             raise ValueError("tie_word_embeddings=true is not supported by TTML DeepSeek")
 
         n_heads = raw_cfg["num_attention_heads"]
-        if (n_kv_heads := raw_cfg.get("num_key_value_heads", n_heads)) != n_heads:
+        if (n_kv_heads := _opt("num_key_value_heads", n_heads)) != n_heads:
             raise ValueError(f"num_key_value_heads ({n_kv_heads}) must equal num_attention_heads ({n_heads}) for MLA")
 
         raw_rope_scaling = raw_cfg.get("rope_scaling")
@@ -145,8 +163,8 @@ class DeepSeekConfig:
         for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
             if val is not None and not isinstance(val, Mapping):
                 raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
-        # transformers v5 prefers dict rope_scaling over rope_parameters.
-        rope_dict: Mapping[str, Any] = raw_rope_scaling if raw_rope_scaling is not None else (raw_rope_params or {})
+        # transformers v5 prefers a non-empty rope_scaling dict over rope_parameters.
+        rope_dict: Mapping[str, Any] = raw_rope_scaling or raw_rope_params or {}
         raw_rope_type = rope_dict.get("rope_type")
         if raw_rope_type is None:
             raw_rope_type = rope_dict.get("type")
@@ -154,43 +172,40 @@ class DeepSeekConfig:
             raise ValueError(
                 f"rope scaling {raw_rope_type!r} is not supported by TTML DeepSeek (only unscaled 'default' RoPE)"
             )
-        if (
-            raw_rope_scaling is not None
-            and raw_rope_type is None
-            and any(k not in ("rope_theta",) for k in raw_rope_scaling)
-        ):
-            raise ValueError(f"unrecognized rope_scaling {dict(raw_rope_scaling)!r} is not supported by TTML DeepSeek")
+        if raw_rope_type is None and any(k not in ("rope_theta", "rope_type", "type") for k in rope_dict):
+            raise ValueError(f"unrecognized rope scaling config {dict(rope_dict)!r} is not supported by TTML DeepSeek")
 
         raw_theta = rope_dict.get("rope_theta")
-        if raw_theta is None and raw_rope_params is not None:
-            raw_theta = raw_rope_params.get("rope_theta")
         if raw_theta is None:
-            raw_theta = raw_cfg.get("rope_theta", 10000.0)
+            raw_theta = _opt("rope_theta", 10000.0)
 
-        raw_q_lora = raw_cfg.get("q_lora_rank")
+        # Match HF DeepseekV3Config defaults when optional keys are omitted, while mapping explicit null to 0.
+        raw_q_lora = raw_cfg.get("q_lora_rank", 1536)
+        raw_shared = raw_cfg.get("n_shared_experts", 1)
+        raw_dense = raw_cfg.get("first_k_dense_replace", 3)
         architecture: dict[str, Any] = dict(
             vocab_size=raw_cfg["vocab_size"],
             dim=raw_cfg["hidden_size"],
             inter_dim=raw_cfg["intermediate_size"],
             moe_inter_dim=raw_cfg["moe_intermediate_size"],
             n_layers=raw_cfg["num_hidden_layers"],
-            n_dense_layers=raw_cfg.get("first_k_dense_replace", 0),
+            n_dense_layers=0 if raw_dense is None else raw_dense,
             n_heads=n_heads,
-            n_routed_experts=raw_cfg.get("n_routed_experts", 256),
-            n_shared_experts=raw_cfg.get("n_shared_experts") or 0,
-            n_activated_experts=raw_cfg.get("num_experts_per_tok", 8),
-            n_expert_groups=raw_cfg.get("n_group", 8),
-            n_limited_groups=raw_cfg.get("topk_group", 4),
+            n_routed_experts=_opt("n_routed_experts", 256),
+            n_shared_experts=0 if raw_shared is None else raw_shared,
+            n_activated_experts=_opt("num_experts_per_tok", 8),
+            n_expert_groups=_opt("n_group", 8),
+            n_limited_groups=_opt("topk_group", 4),
             score_func="sigmoid",
-            route_scale=float(raw_cfg.get("routed_scaling_factor", 2.5)),
+            route_scale=_positive_finite_float(_opt("routed_scaling_factor", 2.5), "routed_scaling_factor"),
             q_lora_rank=0 if raw_q_lora is None else raw_q_lora,
             kv_lora_rank=raw_cfg["kv_lora_rank"],
             qk_nope_head_dim=raw_cfg["qk_nope_head_dim"],
             qk_rope_head_dim=raw_cfg["qk_rope_head_dim"],
             v_head_dim=raw_cfg["v_head_dim"],
-            max_seq_len=raw_cfg.get("max_position_embeddings", 4096) if max_seq_len is None else max_seq_len,
-            rope_theta=float(raw_theta),
-            rms_norm_eps=float(raw_cfg.get("rms_norm_eps", 1e-6)),
+            max_seq_len=_opt("max_position_embeddings", 4096) if max_seq_len is None else max_seq_len,
+            rope_theta=_positive_finite_float(raw_theta, "rope_theta"),
+            rms_norm_eps=_positive_finite_float(_opt("rms_norm_eps", 1e-6), "rms_norm_eps"),
         )
         return cls(**{**architecture, **overrides})
 

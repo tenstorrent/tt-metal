@@ -84,11 +84,13 @@ def create_qwen3_config_from_hf(
     for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
         if val is not None and not isinstance(val, Mapping):
             raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
-    # transformers v5 prefers a dict rope_scaling over rope_parameters when both are present.
-    rope_params: Mapping = raw_rope_scaling if raw_rope_scaling is not None else (raw_rope_params or {})
+    # transformers v5 prefers a non-empty rope_scaling dict over rope_parameters when both are present.
+    rope_params: Mapping = raw_rope_scaling or raw_rope_params or {}
     raw_rope_type = rope_params.get("rope_type")
     if raw_rope_type is None:
         raw_rope_type = rope_params.get("type")
+    if raw_rope_type is None and any(k not in ("rope_theta", "rope_type", "type") for k in rope_params):
+        raise ValueError(f"unrecognized rope scaling config {dict(rope_params)!r} is not supported")
     rope_type = "default" if raw_rope_type is None else raw_rope_type
     if rope_type == "llama3":
         factor = rope_params.get("factor")
@@ -126,8 +128,6 @@ def create_qwen3_config_from_hf(
     else:
         raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
     raw_theta = rope_params.get("rope_theta")
-    if raw_theta is None and raw_rope_params is not None:
-        raw_theta = raw_rope_params.get("rope_theta")
     if raw_theta is None:
         raw_theta = getattr(hf_config, "rope_theta", None)
     rope_theta = 1000000.0 if raw_theta is None else raw_theta

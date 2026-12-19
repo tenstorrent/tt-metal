@@ -291,6 +291,40 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
             ),
             SEQ,
         )
+    # Empty rope_scaling={} does not mask YaRN in rope_parameters; typeless scaling dicts are rejected;
+    # non-empty rope_scaling without rope_theta falls back to top-level rope_theta (matching transformers v5).
+    with expect_error(ValueError, "rope type 'yarn' is not supported"):
+        create_qwen3_config_from_hf(
+            SimpleNamespace(
+                **{
+                    **v4_default.__dict__,
+                    "rope_scaling": {},
+                    "rope_parameters": {"rope_type": "yarn", "rope_theta": 1_000_000.0, "factor": 4.0},
+                }
+            ),
+            SEQ,
+        )
+    for bad_rope in (
+        {"rope_scaling": {"factor": 4.0}},
+        {"rope_parameters": {"factor": 4.0}},
+        {"rope_parameters": {"full_attention": {"rope_type": "yarn", "factor": 4.0}}},
+    ):
+        with expect_error(ValueError, "unrecognized rope scaling config"):
+            create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, **bad_rope}), SEQ)
+    assert (
+        create_qwen3_config_from_hf(
+            SimpleNamespace(
+                **{
+                    **v4_default.__dict__,
+                    "rope_theta": 500000.0,
+                    "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+                    "rope_scaling": {"rope_type": "default"},
+                }
+            ),
+            SEQ,
+        ).rope_theta
+        == 500000.0
+    )
     with expect_error(TypeError, "rope_parameters must be a mapping or None"):
         create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "rope_parameters": "yarn"}), SEQ)
     with expect_error(ValueError, "sliding-window attention is not supported"):

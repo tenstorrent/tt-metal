@@ -681,3 +681,28 @@ def test_hf_load_multirank_mapped_buffers_and_coverage_failure(tmp_path, monkeyp
     assert set(err) == {0, 1} and all(isinstance(e, dcp.CheckpointError) for e in err.values()), err
     assert "M/extra" in str(err[0]), err[0]
     assert not m_cov[0].placed and not m_cov[1].placed
+
+    # 5. Subset ranks=[1, 2] (of 3) with mapped buffers enforces require_whole_meshes before any write.
+    from ttml.distributed_checkpointing._coordinator import Group
+
+    m_sub_ok = [_FakeModel(), _FakeModel()]
+    monkeypatch.setattr(canon_mod, "mesh_holding", lambda: (0, 2, 1))
+
+    def _run_subset(models, holding):
+        monkeypatch.setattr(canon_mod, "mesh_holding", lambda: holding)
+
+        def _body(group, _fake):
+            tls.group = Group(group.transport, (1, 2), 3)
+            tls.model = models[group.rank]
+            return hf.load(models[group.rank], ckpt_dir, spec=spec, ranks=[1, 2])
+
+        return run_ranks(2, _body)
+
+    sub_res, sub_err = _run_subset(m_sub_ok, (0, 2, 1))
+    assert not sub_err and all(sub_res[r].loaded == ("M/w", "M/buf") for r in range(2)), (sub_res, sub_err)
+    m_sub_partial = [_FakeModel(), _FakeModel()]
+    _, partial_err = _run_subset(m_sub_partial, (0, 4, 1))
+    assert set(partial_err) == {0, 1} and all(
+        isinstance(e, dcp.CheckpointError) and "hold only part of their meshes" in str(e) for e in partial_err.values()
+    ), partial_err
+    assert not m_sub_partial[0].placed and not m_sub_partial[1].placed

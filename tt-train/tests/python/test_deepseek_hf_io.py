@@ -308,12 +308,21 @@ def test_deepseek_config_from_hf(tmp_path, expect_error):
         ({"scoring_func": "softmax"}, "scoring_func 'softmax'"),
         ({"topk_method": "greedy"}, "topk_method 'greedy'"),
         ({"moe_layer_freq": 2}, "moe_layer_freq=2"),
+        ({"moe_layer_freq": True}, "moe_layer_freq=True"),
         ({"norm_topk_prob": False}, "norm_topk_prob=false"),
+        ({"norm_topk_prob": 0}, "norm_topk_prob=false"),
         ({"tie_word_embeddings": True}, "tie_word_embeddings=true"),
         ({"num_key_value_heads": 2}, "must equal num_attention_heads"),
         ({"rope_scaling": {"rope_type": "yarn", "factor": 40.0}}, "rope scaling 'yarn'"),
         ({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 40.0}}, "rope scaling 'yarn'"),
-        ({"rope_scaling": {"factor": 40.0}}, "unrecognized rope_scaling"),
+        (
+            {"rope_scaling": {}, "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 40.0}},
+            "rope scaling 'yarn'",
+        ),
+        ({"rope_scaling": {"factor": 40.0}}, "unrecognized rope scaling config"),
+        ({"rope_parameters": {"factor": 40.0}}, "unrecognized rope scaling config"),
+        ({"rope_parameters": {"rope_type": "default", "rope_theta": float("nan")}}, "positive finite number"),
+        ({"rope_parameters": {"rope_type": "default", "rope_theta": True}}, "positive finite number"),
     ):
         with expect_error(ValueError, pattern):
             DeepSeekConfig.from_hf({**base_dict, **bad_fields}, max_seq_len=SEQ)
@@ -321,6 +330,54 @@ def test_deepseek_config_from_hf(tmp_path, expect_error):
         DeepSeekConfig.from_hf({**base_dict, "rope_scaling": "yarn"}, max_seq_len=SEQ)
     with expect_error(TypeError, "hf_config must be a path, mapping, or PreTrainedConfig"):
         DeepSeekConfig.from_hf(123)  # type: ignore[arg-type]
+
+    # Explicit JSON nulls fall back to HF defaults instead of crashing, and omitted keys match HF DeepseekV3Config defaults.
+    null_fields = {
+        **base_dict,
+        "num_key_value_heads": None,
+        "rope_theta": None,
+        "rope_parameters": None,
+        "rope_scaling": None,
+        "rms_norm_eps": None,
+        "routed_scaling_factor": None,
+        "n_routed_experts": None,
+        "first_k_dense_replace": None,
+    }
+    parsed_nulls = DeepSeekConfig.from_hf(null_fields, max_seq_len=SEQ)
+    assert parsed_nulls.rope_theta == 10000.0 and parsed_nulls.rms_norm_eps == 1e-6
+    assert parsed_nulls.route_scale == 2.5 and parsed_nulls.n_routed_experts == 256 and parsed_nulls.n_dense_layers == 0
+
+    minimal_dict = {
+        k: base_dict[k]
+        for k in (
+            "vocab_size",
+            "hidden_size",
+            "intermediate_size",
+            "moe_intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "kv_lora_rank",
+            "qk_nope_head_dim",
+            "qk_rope_head_dim",
+            "v_head_dim",
+        )
+    }
+    parsed_min = DeepSeekConfig.from_hf(minimal_dict, max_seq_len=SEQ)
+    assert parsed_min.q_lora_rank == 1536 and parsed_min.n_shared_experts == 1 and parsed_min.n_dense_layers == 3
+
+    # Dual-key rope_scaling without rope_theta falls back to top-level rope_theta (matching transformers v5).
+    dual_theta = {
+        **base_dict,
+        "rope_theta": 500000.0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "rope_scaling": {"rope_type": "default"},
+    }
+    assert DeepSeekConfig.from_hf(dual_theta, max_seq_len=SEQ).rope_theta == 500000.0
+
+    bad_json = tmp_path / "nan_config.json"
+    bad_json.write_text('{"rope_theta": NaN}', encoding="utf-8")
+    with expect_error(ValueError, "non-standard JSON constant"):
+        DeepSeekConfig.from_hf(bad_json, max_seq_len=SEQ)
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +399,8 @@ def test_logits_match_transformers(tmp_path, moe_type, q_lora_rank, expert_bias_
     cfg = DeepSeekConfig.from_hf(tmp_path, max_seq_len=SEQ, moe_type=moe_type)
     model = DeepSeek(cfg)
 
-    # Verify rms_norm_eps reached block/final norms while MLA latent norms keep HF's fixed eps=1e-6.
+    # Verify rms_norm_eps reached block/final norms while MLA latent norms keep HF's fixed eps=1e-6
+    # (also check a non-default rms_norm_eps=1e-5 so the assertion distinguishes 1e-6 from cfg.rms_norm_eps).
     assert model.norm.epsilon == cfg.rms_norm_eps
     for block in model.blocks:
         assert block.attn_norm.epsilon == cfg.rms_norm_eps
@@ -350,6 +408,10 @@ def test_logits_match_transformers(tmp_path, moe_type, q_lora_rank, expert_bias_
         assert block.attn.kv_norm.epsilon == 1e-6
         if q_lora_rank > 0:
             assert block.attn.q_norm.epsilon == 1e-6
+    if moe_type == "dense" and q_lora_rank > 0:
+        eps_model = DeepSeek(DeepSeekConfig(**{**cfg.__dict__, "rms_norm_eps": 1e-5}))
+        assert eps_model.norm.epsilon == 1e-5 and eps_model.blocks[0].attn_norm.epsilon == 1e-5
+        assert eps_model.blocks[0].attn.kv_norm.epsilon == 1e-6 and eps_model.blocks[0].attn.q_norm.epsilon == 1e-6
 
     result = load_from_safetensors(model, tmp_path)
     assert result.left_at_init == ()
