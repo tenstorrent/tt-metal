@@ -609,6 +609,20 @@ def stable_row_cap(Lb: int, max_rows_per_chip: int = 1024) -> int:
     return min(max_rows_per_chip, max(32, e // Lb // 32 * 32))
 
 
+def kchunk_len(Lb: int) -> int:
+    """NEMOCHONK_MQA_ST_KCHUNK = L (0 / unset: off): key buckets Lb > L run the key-chunked stable path
+    (_st_attn_kchunk: no [Lb, *] gather, peak independent of Lb). -> the key chunk Kc (the largest power of 2
+    dividing Lb, <= 8192), or 0 for the whole-Lb path."""
+    lim = int(os.environ.get("NEMOCHONK_MQA_ST_KCHUNK", "0"))
+    if lim <= 0 or Lb <= lim:
+        return 0
+    kc = 8192
+    while Lb % kc:
+        kc //= 2
+    assert kc > 2 * TOPK, (Lb, kc)
+    return kc
+
+
 def stable_plan(T: int, nd: int, p0: int, B: int, max_rows_per_chip: int = 1024):
     """(R, Tp, Lb) of the shape-stable path for T rows from the aligned start p0: Lb = the key bucket of p0 + Tp
     (rounded to the block size B), R at most stable_row_cap(Lb). Smallest Lb from key_bucket(p0 + T) up whose R gives
@@ -620,7 +634,7 @@ def stable_plan(T: int, nd: int, p0: int, B: int, max_rows_per_chip: int = 1024)
 
     L = bk(p0 + T)
     while True:
-        R, Tp = stable_rows(T, nd, stable_row_cap(L, max_rows_per_chip))
+        R, Tp = stable_rows(T, nd, stable_row_cap(kchunk_len(L) or L, max_rows_per_chip))
         Lt = bk(p0 + Tp)
         if Lt <= L:
             return R, Tp, L
@@ -632,6 +646,130 @@ def _free(*ts):
     for t in ts:
         if t is not None:
             ttnn.deallocate(t)
+
+
+def _topk_vals(x, W: int):
+    """x TILE bf16 [1,1,R,W] (W > TOPK) -> its TOPK largest values, descending, bf16 TILE [1,1,R,TOPK] (-inf where
+    topk_large_indices returns its sentinel: fewer finite values than TOPK)."""
+    xr = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    idx = ttnn.experimental.topk_large_indices(xr, k=TOPK)
+    _free(xr)
+    idf = ttnn.typecast(ttnn.to_layout(idx, ttnn.TILE_LAYOUT), ttnn.float32)
+    _free(idx)
+    sent = ttnn.gt(idf, float(W - 1))
+    idu = ttnn.typecast(ttnn.minimum(idf, float(W - 1)), ttnn.uint32)
+    _free(idf)
+    v = ttnn.gather(x, -1, idu)
+    _free(idu)
+    out = ttnn.where(sent, NEG_INF, v)
+    _free(sent, v)
+    return out
+
+
+def _st_scores_chunk(mesh, caches, pt, qI, wt, k0, Kc, valid, rowpos):
+    """Indexer scores of the pass rows against keys [k0, k0 + Kc) (bf16 TILE [1,1,R,Kc], -inf on keys past each row:
+    future = k0 + col > rowpos). The op gets Kc + 32 keys (a zero tile appended) and chunk_start_idx = Kc, so its
+    own causal mask hides none of the Kc keys; causality comes from rowpos (positions of chip c row i)."""
+    from .sparse_prefill import sel32 as SEL
+    from .sparse_prefill import stable
+
+    B = caches.block_size
+    kI = ttnn.reshape(stable._gather(mesh, caches, pt, Kc // B, valid, False, boff=k0 // B), [1, 1, Kc, I_D])
+    kIp = ttnn.pad(kI, [(0, 0), (0, 0), (0, 32), (0, 0)], 0.0)
+    _free(kI)
+    sc = ttnn.experimental.indexer_score_dsa(qI, kIp, wt, chunk_start_idx=Kc, compute_kernel_config=_idx_cfg())
+    _free(kIp)
+    R = int(qI.shape[2])
+    st = ttnn.to_layout(ttnn.slice(sc, [0, 0, 0, 0], [1, 1, R, Kc]), ttnn.TILE_LAYOUT)
+    _free(sc)
+    thr = ttnn.subtract(rowpos, float(k0))
+    fut = ttnn.gt(SEL._colidx(mesh, Kc), thr)
+    _free(thr)
+    out = ttnn.where(fut, NEG_INF, st)
+    _free(fut, st)
+    return out
+
+
+def _st_attn_kchunk(mesh, caches, pt, q, qI, wI, Lb, Kc, pos0, valid):
+    """Key-chunked attention of one pass (NEMOCHONK_MQA_ST_KCHUNK): the dense path's ties-kept selection
+    (keep = finite & sc >= tau, tau = the 2048th largest score of the row over all keys) and masked SDPA, with K / V /
+    kI read per key chunk from the paged caches. Pass 1: running top-2048 over the chunks (merge = top-2048 of
+    [R, 4096]) -> tau. Pass 2: per chunk keep -> additive mask (-1e30: a row with no key in the chunk gets weight 0,
+    not NaN), SDPA with stats (LSE = scale M + ln L), online combine in fp32. Chunks past the pass's last row skipped.
+    q [1,16,R,256] bf16, qI [1,4,R,128], wI [1,1,R,4]; pos0 = position of chip 0 row 0. -> o [1,16,R,256] bf16."""
+    from .sparse_prefill import sel32 as SEL
+
+    R = int(q.shape[2])
+    nd = mesh.shape[1]
+    B = caches.block_size
+    last = pos0 + nd * R - 1
+    chunks = [k0 for k0 in range(0, Lb, Kc) if k0 <= last]
+    rowpos = ttnn.add(SEL._rowoff(mesh, R), float(pos0))  # fp32 [1,1,R,1] per chip
+    wt = ttnn.to_layout(wI, ttnn.TILE_LAYOUT)
+    run = None
+    for k0 in chunks:  # pass 1: tau
+        sc = _st_scores_chunk(mesh, caches, pt, qI, wt, k0, Kc, valid, rowpos)
+        v = _topk_vals(sc, Kc)
+        _free(sc)
+        if run is None:
+            run = v
+        else:
+            cat = ttnn.concat([run, v], dim=-1)
+            _free(run, v)
+            run = _topk_vals(cat, 2 * TOPK)
+            _free(cat)
+    tau = ttnn.slice(run, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
+    _free(run)
+    scale = A_D**-0.5
+    cfg = _hifi(_fid("SDPA"))
+    O = lse = None
+    for k0 in chunks:  # pass 2: masked SDPA per chunk, online combine
+        sc = _st_scores_chunk(mesh, caches, pt, qI, wt, k0, Kc, valid, rowpos)
+        fin = ttnn.gt(sc, -1e30)
+        ge = ttnn.ge(sc, tau)
+        _free(sc)
+        keep = ttnn.logical_and(fin, ge)
+        _free(fin, ge)
+        m0 = ttnn.where(keep, 0.0, -1e30)
+        _free(keep)
+        mask = ttnn.typecast(m0, ttnn.bfloat16)
+        if mask.buffer_address() != m0.buffer_address():
+            _free(m0)
+        from .sparse_prefill import stable
+
+        kv = ttnn.reshape(stable._gather(mesh, caches, pt, Kc // B, valid, True, boff=k0 // B), [1, 1, Kc, 2 * A_D])
+        kv = ttnn.to_layout(kv, ttnn.TILE_LAYOUT)
+        K = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, Kc, A_D])
+        V = ttnn.slice(kv, [0, 0, 0, A_D], [1, 1, Kc, 2 * A_D])
+        _free(kv)
+        oc, st = ttnn.transformer.scaled_dot_product_attention_with_stats(
+            q, K, V, attn_mask=mask, is_causal=False, scale=scale, program_config=_sdpa_cfg(mesh, R, Kc),
+            compute_kernel_config=cfg)  # [1,16,R,256], stats fp32 [1,16,R,64]
+        _free(mask, K, V)
+        mx = ttnn.slice(st, [0, 0, 0, 0], [1, A_H, R, 1])
+        ls = ttnn.slice(st, [0, 0, 0, 32], [1, A_H, R, 33])
+        _free(st)
+        lc = ttnn.add(ttnn.multiply(mx, scale), ttnn.log(ls))
+        _free(mx, ls)
+        oc32 = ttnn.typecast(oc, ttnn.float32)
+        _free(oc)
+        if O is None:
+            O, lse = oc32, lc
+            continue
+        m = ttnn.maximum(lse, lc)
+        a = ttnn.exp(ttnn.subtract(lse, m))
+        b = ttnn.exp(ttnn.subtract(lc, m))
+        _free(lse, lc)
+        ab = ttnn.add(a, b)
+        On = ttnn.multiply(ttnn.add(ttnn.multiply(O, a), ttnn.multiply(oc32, b)), ttnn.reciprocal(ab))
+        _free(O, oc32, a, b)
+        O = On
+        lse = ttnn.add(m, ttnn.log(ab))
+        _free(m, ab)
+    _free(lse, rowpos, wt, tau)
+    o = ttnn.typecast(O, ttnn.bfloat16)
+    _free(O)
+    return o
 
 
 def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False,
@@ -661,12 +799,17 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     kv, kI8 = _st_keys(w, hp, caches, pt, p0, a, nv)
     ttnn.deallocate(kv)
     ttnn.deallocate(kI8)
-    kv_all = ttnn.to_layout(ttnn.reshape(stable.gather_kv(mesh, caches, pt, Lb, p0 + nv), [1, 1, Lb, 512]),
-                            ttnn.TILE_LAYOUT)
-    kI_all = stable.gather_idx(mesh, caches, pt, Lb, p0 + nv)
-    K = ttnn.slice(kv_all, [0, 0, 0, 0], [1, 1, Lb, A_D])
-    V = ttnn.slice(kv_all, [0, 0, 0, A_D], [1, 1, Lb, 2 * A_D])
-    ttnn.deallocate(kv_all)
+    Kc = kchunk_len(Lb)
+    if Kc:  # key-chunked: K / V / kI read per chunk in _st_attn_kchunk
+        assert not _sel32(), "NEMOCHONK_MQA_SEL32 has no key-chunked path"
+        K = V = kI_all = None
+    else:
+        kv_all = ttnn.to_layout(ttnn.reshape(stable.gather_kv(mesh, caches, pt, Lb, p0 + nv), [1, 1, Lb, 512]),
+                                ttnn.TILE_LAYOUT)
+        kI_all = stable.gather_idx(mesh, caches, pt, Lb, p0 + nv)
+        K = ttnn.slice(kv_all, [0, 0, 0, 0], [1, 1, Lb, A_D])
+        V = ttnn.slice(kv_all, [0, 0, 0, A_D], [1, 1, Lb, 2 * A_D])
+        ttnn.deallocate(kv_all)
 
     outs = []
     for s0 in range(0, Tp, S4):
@@ -682,7 +825,10 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
         qI = _idx_q(ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3]))  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
-        if _sel32():
+        if Kc:
+            o = _st_attn_kchunk(mesh, caches, pt, q, qI, wI, Lb, Kc, p0 + s0, p0 + nv)
+            _free(q, qI, wI)
+        elif _sel32():
             keep = _sel32_keep(w, hq, qI, kI_all, p0 + s0)
         else:
             sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
@@ -709,17 +855,18 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
             else:
                 _free(sc)
                 keep = finite
-        if DEBUG_KEEP is not None:
-            _debug_keep(keep, p0 + s0, R)
-        m0 = ttnn.where(keep, 0.0, NEG_INF)
-        _free(keep)
-        mask = ttnn.typecast(m0, ttnn.bfloat16)
-        if mask.buffer_address() != m0.buffer_address():
-            _free(m0)
-        o = ttnn.transformer.scaled_dot_product_attention(
-            q, K, V, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
-            program_config=_sdpa_cfg(mesh, R, Lb), compute_kernel_config=_hifi(_fid("SDPA")))  # [1,16,R,256]
-        _free(mask, q)
+        if not Kc:
+            if DEBUG_KEEP is not None:
+                _debug_keep(keep, p0 + s0, R)
+            m0 = ttnn.where(keep, 0.0, NEG_INF)
+            _free(keep)
+            mask = ttnn.typecast(m0, ttnn.bfloat16)
+            if mask.buffer_address() != m0.buffer_address():
+                _free(m0)
+            o = ttnn.transformer.scaled_dot_product_attention(
+                q, K, V, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
+                program_config=_sdpa_cfg(mesh, R, Lb), compute_kernel_config=_hifi(_fid("SDPA")))  # [1,16,R,256]
+            _free(mask, q)
         o = ttnn.reshape(ttnn.permute(o, [0, 2, 1, 3]), [1, 1, R, A_H * A_D])
         y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,3072]
         if reduced:
@@ -728,8 +875,7 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
             y = ttnn.multiply(ttnn.concat([y] * nd, dim=2), _rowmask(mesh, R))
         outs.append(y)
     y = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
-    for t in (K, V, kI_all):
-        ttnn.deallocate(t)
+    _free(K, V, kI_all)
     if a:
         y = _st_shift_out(y, a, T0)
     elif Tp != T0:
