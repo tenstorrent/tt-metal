@@ -158,6 +158,10 @@ class NemoChonkForCausalLM:
             from . import step_log
 
             step_log.install(self)
+        if os.environ.get("NEMOCHONK_MEM_LOG"):  # opt-in DRAM accounting (allocator view + per-phase peaks)
+            from . import memwatch
+
+            memwatch.install(self)
 
     # ------------------------------------------------------------------ KV
     def allocate_kv_cache(self, shape, dtype, num_layers):
