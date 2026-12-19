@@ -10,36 +10,43 @@ from loguru import logger
 
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from models.tt_dit.pipelines.events import profiler_event_callback
-from models.tt_dit.pipelines.motif.pipeline_motif import MotifPipeline, MotifPipelineConfig
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.pipelines.motif.pipeline_motif import MotifPipeline
+from models.tt_dit.utils.test import REQ_EXACT, preset_row
 
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
-)
 @pytest.mark.parametrize(("width", "height", "num_inference_steps"), [(1024, 1024, 20)])
 @pytest.mark.parametrize(
-    ("mesh_device", "cfg", "sp", "tp", "encoder_tp", "vae_tp", "topology", "num_links", "mesh_test_id"),
+    "mesh_device, device_params, pipeline_config, mesh_test_id",
     [
-        [(2, 4), (2, 0), (1, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, "2x4cfg0sp0tp1"],
-        [(2, 4), (2, 1), (2, 0), (2, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, "2x4cfg1sp0tp1"],
-        [(4, 8), (2, 1), (4, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 4, "4x8cfg1sp0tp1"],
+        preset_row(
+            MotifPipeline,
+            (2, 4),
+            id="2x4cfg0sp0tp1-line",
+            device=REQ_EXACT,
+            extra=("2x4cfg0sp0tp1",),
+        ),
+        preset_row(
+            MotifPipeline,
+            (2, 4),
+            id="2x4cfg1sp0tp1-line",
+            device=REQ_EXACT,
+            config={"cfg": (2, 1), "sp": (2, 0), "tp": (2, 1)},
+            extra=("2x4cfg1sp0tp1",),
+        ),
+        preset_row(
+            MotifPipeline,
+            (4, 8),
+            id="4x8cfg1sp0tp1-line",
+            device=REQ_EXACT,
+            extra=("4x8cfg1sp0tp1",),
+        ),
     ],
-    ids=[
-        "2x4cfg0sp0tp1",
-        "2x4cfg1sp0tp1",
-        "4x8cfg1sp0tp1",
-    ],
-    indirect=["mesh_device"],
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
     ("enable_t5_text_encoder", "use_torch_t5_text_encoder", "use_torch_clip_text_encoder"),
@@ -68,13 +75,7 @@ def test_motif_pipeline(
     width: int,
     height: int,
     num_inference_steps: int,
-    cfg: tuple[int, int],
-    sp: tuple[int, int],
-    tp: tuple[int, int],
-    encoder_tp: tuple[int, int],
-    vae_tp: tuple[int, int],
-    topology: ttnn.Topology,
-    num_links: int,
+    pipeline_config: dict,
     no_prompt: bool,
     enable_t5_text_encoder: bool,
     use_torch_t5_text_encoder: bool,
@@ -86,18 +87,12 @@ def test_motif_pipeline(
     model_location_generator,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pipeline = MotifPipeline(
-        device=mesh_device,
-        config=MotifPipelineConfig.default(
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
-            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
-            num_links=num_links,
-            topology=topology,
-            height=height,
-            width=width,
-            checkpoint_name=model_location_generator("Motif-Technologies/Motif-Image-6B-Preview"),
-        ),
+    pipeline = MotifPipeline.create_pipeline(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
+        height=height,
+        width=width,
+        checkpoint_name=model_location_generator("Motif-Technologies/Motif-Image-6B-Preview"),
     )
 
     # Setup CI environment
