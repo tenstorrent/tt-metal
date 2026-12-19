@@ -55,6 +55,11 @@ PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
 CPROF = os.environ.get("PF_CPROF", "0") == "1"  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
+# PF_AB=<env var> (a live switch the model reads per call): every request runs PF_AB_REPS times with the switch 0 then 1, each with device
+# sampling (the served path: timing) and then with host logits (the first token's logits hashed: the exactness check)
+AB = os.environ.get("PF_AB", "")
+AB_REPS = int(os.environ.get("PF_AB_REPS", "2"))
+LOGITS = [False]
 
 
 def _params():
@@ -164,6 +169,19 @@ class Book:
 BOOK = Book()
 
 
+def _first_of(out):
+    """the first token (device sampling) or (argmax, sha1 of the fp32 logits' bytes) (host logits)"""
+    import hashlib
+
+    if out is None:
+        return None
+    t = torch.as_tensor(out)
+    if t.dim() >= 2 and t.shape[-1] > 1:
+        v = t.reshape(-1).float().contiguous()
+        return [int(v.argmax()), hashlib.sha1(v.numpy().tobytes()).hexdigest()]
+    return int(t.reshape(-1)[0])
+
+
 def _ids(n, seed):
     g = torch.Generator().manual_seed(seed)
     return torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64).tolist()
@@ -213,7 +231,7 @@ class Driver:
             prompt_lens=[hi],
             empty_slots=[slot],
             enable_trace=True,
-            sampling_params=SL.Sim.sp(1),
+            sampling_params=None if LOGITS[0] else SL.Sim.sp(1),
             start_pos=torch.tensor([lo], dtype=torch.int64),
             prefill_final=[hi >= total],
             prefill_total=[total],
@@ -242,7 +260,8 @@ class Driver:
             call_ms=round(1e3 * (t1 - t0), 2),
             drain_ms=round(1e3 * (t2 - t1), 2) if sync else None,
             step=dict(getattr(pp, "last", {}) or {}),
-            first=int(first[0]) if hasattr(first, "__getitem__") else None,
+            first=_first_of(first),
+            ab={AB: os.environ.get(AB, ""), "logits": LOGITS[0]} if AB else None,
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
@@ -258,6 +277,22 @@ class Driver:
         return s
 
     def request(self, name, slot, ids, start=0, prof=None, pipe=False):
+        if not AB:
+            return self._request(name, slot, ids, start, prof, pipe)
+        out = None
+        for rep in range(AB_REPS):
+            for v in ("0", "1"):
+                os.environ[AB] = v
+                for lg in (False, True):
+                    LOGITS[0] = lg
+                    out = self._request(
+                        f"{name}[{AB}={v}{',logits' if lg else ''}]#{rep}", slot, ids, start, prof, pipe
+                    )
+        os.environ[AB] = "0"
+        LOGITS[0] = False
+        return out
+
+    def _request(self, name, slot, ids, start=0, prof=None, pipe=False):
         """every piece of [start, len(ids)) as the plugin cuts them (pone_wire.piece_ends); ``prof``: the piece starts to profile ('final' =
         the final piece); ``pipe``: no sync between non-final pieces (a second, unprofiled pass)"""
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
