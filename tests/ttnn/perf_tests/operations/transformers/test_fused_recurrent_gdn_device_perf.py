@@ -57,8 +57,8 @@ class Row:
 # The served decode shapes: single-token decode at the served head counts and batch widths, and the verify path at
 # HV 12 (T = 1 + draft tokens). Every row runs the geometry the op picks, except the two that pin the slices of a
 # head: at B 1 and HV 12 the op picks four, and the nv1 and nv2 rows are the whole head and two slices of it.
-# b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one unit per core) and is skipped until
-# it does, so the table keeps its shape.
+# b16_hv12_t1 and b32_hv12_t1 have more heads than the grid has cores (192 and 384): their units are looped per core,
+# and their time is the state traffic to DRAM.
 # The rows take fp32 inputs with q and k normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs
 # as the layer has them.
 ROWS = {
@@ -67,6 +67,7 @@ ROWS = {
     "b1_hv12_t1_nv1": Row("qwen27b_tp4", 1, 1, num_slices=1),
     "b1_hv12_t1_nv2": Row("qwen27b_tp4", 1, 1, num_slices=2),
     "b8_hv12_t1": Row("qwen27b_tp4", 8, 1),
+    "b16_hv12_t1": Row("qwen27b_tp4", 16, 1),
     "b32_hv12_t1": Row("qwen27b_tp4", 32, 1),
     "b1_hv6_t1": Row("qwen27b_tp8", 1, 1),
     "b1_hv32_t1": Row("qwen9b_tp1", 1, 1),
@@ -84,14 +85,16 @@ class Expected:
 
 
 # Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-04 (run 47314993444),
-# with the geometry the op picks (V-slices, one unit per core). On a P100 several rows are outside the margin, so the
-# times are checked on a P150 only.
+# with the geometry the op picks (V-slices, units looped per core beyond the grid); the b16 and b32 rows on 2026-12-03.
+# On a P100 several rows are outside the margin, so the times are checked on a P150 only.
 EXPECTED_BLACKHOLE = {
     "b1_hv12_t1": Expected(program_us=13.67, ops_per_call=1),
     "b1_hv12_t1_bf16_norm": Expected(program_us=14.45, ops_per_call=1),
     "b1_hv12_t1_nv1": Expected(program_us=18.27, ops_per_call=1),
     "b1_hv12_t1_nv2": Expected(program_us=14.84, ops_per_call=1),
     "b8_hv12_t1": Expected(program_us=39.10, ops_per_call=1),
+    "b16_hv12_t1": Expected(program_us=69.92, ops_per_call=1),
+    "b32_hv12_t1": Expected(program_us=134.16, ops_per_call=1),
     "b1_hv6_t1": Expected(program_us=11.27, ops_per_call=1),
     "b1_hv32_t1": Expected(program_us=24.11, ops_per_call=1),
     "b1_hv24_t1": Expected(program_us=19.29, ops_per_call=1),
@@ -109,17 +112,16 @@ def _config(row):
     return None if row.num_slices is None else Config(num_slices=row.num_slices)
 
 
-def _fits(device, row):
-    """Whether the row's units run one per core on this grid."""
-    geometry = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry(
+def _geometry(device, row):
+    return ttnn.transformer.fused_recurrent_gated_delta_rule_geometry(
         batch_size=row.B,
         num_value_heads=SHAPES[row.shape].num_value_heads,
         value_dim=V,
+        key_dim=K,
         grid_size=device.compute_with_storage_grid_size(),
         num_tokens=row.T,
         program_config=_config(row),
     )
-    return geometry.units_per_core == 1
 
 
 def _stage(device, row, seed):
@@ -154,9 +156,11 @@ def test_run_fused_recurrent_gdn(device):
     if not is_blackhole():
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     for name, row in ROWS.items():
-        if not _fits(device, row):
-            logger.info(f"{name}: not runnable today (its units exceed the grid, one unit per core); skipped")
-            continue
+        geometry = _geometry(device, row)
+        logger.info(
+            f"{name}: {geometry.num_units} units ({geometry.num_slices} per head) on {geometry.num_cores} cores, up "
+            f"to {geometry.units_per_core} per core; the cost model estimates {geometry.predicted_time_ns / 1000:.2f} us"
+        )
         inputs = _stage(device, row, seed=zlib.crc32(name.encode()))
         o, state = _call(inputs, row)  # warm-up: JIT and program cache
         ttnn.deallocate(o)
@@ -249,7 +253,8 @@ def _board():
 
 @pytest.mark.models_device_performance_bare_metal
 def test_device_perf_fused_recurrent_gdn():
-    """Runs the target under the device profiler and gates every row against EXPECTED."""
+    """Runs the target under the device profiler and gates every row against EXPECTED. The target logs each row's
+    geometry and the cost model's estimate of its time."""
     if not is_blackhole():
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     expected_rows = EXPECTED_BLACKHOLE

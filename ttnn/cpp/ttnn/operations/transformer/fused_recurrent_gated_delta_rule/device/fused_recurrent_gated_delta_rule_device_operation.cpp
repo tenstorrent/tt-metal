@@ -58,9 +58,9 @@ void FusedRecurrentGatedDeltaRuleDeviceOperation::validate_on_program_cache_miss
         attrs.units_per_core,
         grid_size.x * grid_size.y);
 
-    // Tensor contract: fp32 TILE interleaved (DRAM or L1), all on q's device, exact logical shapes. The
-    // reader/writer index pages as [BH*T,1,K] / [BH*T,1,V] / [BH*T,1,1] / [BH,K,V]; a mismatch
-    // would read past the buffer instead of failing, so every dim is checked here.
+    // Tensor contract: TILE, interleaved (DRAM or L1), all on q's device, exact logical shapes; q, k, v, g and beta
+    // bf16 or fp32, the state fp32. The reader and the writer find pages from these dims ([B,T,H,K], [B,T,HV,V],
+    // [B,T,HV], [Bs,HV,K,V]); a mismatch would read past the buffer instead of failing, so every dim is checked here.
     auto* device = in.q.device();
 
     // The recurrent state is carried across tokens in DST (see rank1_update in the compute
