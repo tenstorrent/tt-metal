@@ -1041,7 +1041,7 @@ def test_refiner_uncond_layouts(mesh_device):
         pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
         logger.info(f"UNCOND LAYOUT {n} tokens: uncond velocity own vs cond layout: PCC {pcc:.7f}, max diff "
                     f"{(a - b).abs().max():.3g}, equal {torch.equal(a, b)}")  # fmt: skip
-    pipe.refiner_config.equal_layouts = True
+    pipe.refiner_config.equal_layouts = False
 
 
 @MESH_PRODUCTION

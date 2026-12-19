@@ -150,8 +150,8 @@ class Magi2RefinerConfig:
     shift: float = 5.0
     # where the prompt gives the cond sequence larger shards than the negative prompt's (past 2,048 tokens): the uncond
     # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
-    # per-shape buffers; else (False) each forward's buffers are freed after it (a device sync between them)
-    equal_layouts: bool = True
+    # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
+    equal_layouts: bool = False
 
 
 def zero_snr_sigmas(
