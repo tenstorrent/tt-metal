@@ -169,6 +169,7 @@ def run(
     pilot_carry,
     pilot_tail,
     fast_cutoff,
+    lane_cutoff,
     fifth_cutoff,
     spaced_cutoff,
     adaptive_compact,
@@ -405,6 +406,7 @@ def run(
         pilot_carry=pilot_carry,
         pilot_tail=pilot_tail,
         fast_cutoff=fast_cutoff,
+        lane_cutoff=lane_cutoff,
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
         adaptive_compact=adaptive_compact,
@@ -700,6 +702,7 @@ def run(
                     "four_head_refine": False,
                     "sparse_table": False,
                     "team_refine": False,
+                    "lane_cutoff": False,
                     "rank_window": False,
                 },
             )
@@ -944,6 +947,7 @@ def check_case(mesh, args, ckpt, path):
                 a.pilot_carry,
                 a.pilot_tail,
                 fast_cutoff and global_cutoff,
+                a.lane_cutoff,
                 a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
                 adaptive_compact,
@@ -1030,6 +1034,7 @@ def main():
     parser.add_argument("--pilot-tail", type=int, default=0)
     parser.add_argument("--pilot-carry", action="store_true")
     parser.add_argument("--fast-cutoff", action="store_true")
+    parser.add_argument("--lane-cutoff", action="store_true")
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")
     parser.add_argument("--adaptive-compact", action="store_true")

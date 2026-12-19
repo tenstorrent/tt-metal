@@ -1,4 +1,4 @@
-Current item: Balance million-token attention stripes on the measured NoC schedule | Started 2026-12-19T02:58:27Z | Next: Study the remaining DSA prefill gap during GPQA | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Count long-attention scores in independent lanes with exact saturation fallback | Started 2026-12-19T03:03:07Z | Next: Integrate the rolling million-token projection checks | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2328,3 +2328,41 @@ indices per mode including ties, concentrated winners and
 partial pages. 294+7 unit checks pass. CPU investigation
 .18 h against .55 planned including short contexts, another
 .01 h for integration against .025 h, board estimate .02 h.
+
+### Long attention cutoffs, 02:59–03:05 UTC
+
+Estimate .08 h for modelling and .15 h for implementation,
+actual .067 and .043 h. 1797647042 spent 9.339 µs/query
+through the index, 1.156 applying attention and .248 returning
+it. Last scan worker charged .697 to cutoff, with additional
+skew appearing as ring waits on other workers. Approximate
+FP32 scoring on 128 queries per layer in 1797603235 estimates
+2089/2465/8751 scores on the busiest mover at 8192, 32768
+and 81920 keys. The .work/cutquant event model charges
+695 cycles per page, 21 cycles per key and a 24500 cycle
+histogram setup per mover. Dropping those exchanges costs
+.123/.231/1.255 µs/query due to extra candidates. Moving to
+one early exchange at 12288 costs .222. Omitting final
+contributions from shard five or both four and five costs
+.364/1.104. All six options lose across two score speeds
+and three candidate service rates. Offloading the last
+shard's four histograms to the four reducers at the final
+checkpoint saves .067–.116 before synchronization variance
+and conflicts with remote readout. Keep all three exchanges.
+
+Instead use two counters per bin in the upper half of each
+row. Clear the scratch by local NoC. Fold each sign into
+512 buckets and expand into the original 2048 fine and
+32 coarse counts. Any score outside the two intervals forces
+a full recount with the original saturating code. The pilot
+and the number, order and payloads of exchanges stay fixed.
+Blackhole assembly for four entries drops from 58 to 54
+instructions, avoiding four range branches and separating
+loads from dependent increments. At 2–6 cycles per entry
+plus 1–2k cycles of reduced clear work per row, estimate
+.06–.15 µs/query if not hidden. Board allowance .03 h
+for eight layers. 32768 histograms with 74575869 scores
+matched byte for byte including saturation under ASan and
+UBSan. Six simulated cooperating workers retained all
+thresholds, score lists and selected indices across 110 cases,
+3003520 pages. 294+7 CPU tests passed.

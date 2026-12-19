@@ -86,6 +86,10 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     histogram_summary<false>(row);
 }
 
+#ifdef LANE_CUTOFF
+#include "lane_histogram.hpp"
+#endif
+
 template <uint32_t Half, bool Pilot, typename Peer>
 inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer, [[maybe_unused]] uint32_t disjoint) {
     uint32_t width = SUMMARY_BYTES;
@@ -206,6 +210,11 @@ inline void global_cutoff(
     auto events = words(get_read_ptr(INFO) + SCAN_EVENTS + (2 + Half) * 64);
     const auto start = stamp();
 #endif
+#ifdef LANE_CUTOFF
+    if constexpr (!Pilot) {
+        clear_cutoff_rows(hist);
+    }
+#endif
     for (uint32_t r = 0; r < 4; ++r) {
         const auto row = hist + r * 8192;
 #ifdef FAST_CUTOFF
@@ -215,7 +224,11 @@ inline void global_cutoff(
         } else
 #endif
         {
+#ifdef LANE_CUTOFF
+            lane_histogram(row, base + 32768 * r, sizes[r]);
+#else
             packed_histogram(row, base + 32768 * r, sizes[r]);
+#endif
         }
 #else
         const auto keys = words(base + r * 32768);

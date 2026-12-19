@@ -124,6 +124,7 @@ def bind(
     pilot_carry=False,
     pilot_tail=0,
     fast_cutoff=False,
+    lane_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
     adaptive_compact=False,
@@ -798,6 +799,9 @@ def bind(
         assert pilot_carry and not (fifth_cutoff or spaced_cutoff)
         assert pilot_tail in (65536, 81920, 90112, 94208, 98304, 114688)
         cache_options.append(("PILOT_TAIL", str(pilot_tail)))
+    if lane_cutoff:
+        assert pilot_bins and handoff_tail and fast_cutoff and key_masks and not defer_tail
+        cache_options.append(("LANE_CUTOFF", "1"))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))
