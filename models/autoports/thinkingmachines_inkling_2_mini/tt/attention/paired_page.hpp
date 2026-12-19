@@ -37,7 +37,7 @@ __attribute__((noinline)) inline void delayed_statistics(unsigned step, unsigned
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
 inline void paired_probabilities(
-    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing = 0) {
+    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing, Meter& meter) {
     const unsigned stripe = step % 32;
     const bool fresh = step < 32;
     DataflowBuffer scales(max_a), pr(masks), totals(acc_b);
@@ -48,6 +48,7 @@ inline void paired_probabilities(
     // tile 5 holds broadcasts. The first nine pages may use tiles 4..7
     // for their learned distance offsets before peak reduction.
     matmul_four<query, keys, acc_b, 4, true, true>();
+    meter.stage(0);
     if (!fresh) {
         scales.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -87,6 +88,7 @@ inline void paired_probabilities(
         }
     }
 #endif
+    meter.stage(1);
     binop_with_scalar_tile_init();
 #ifdef INK_ROW_SCALE
     // Pages after the first 32 are outside the learned horizon.
@@ -107,6 +109,7 @@ inline void paired_probabilities(
         binop_with_scalar_tile_init();
     }
 #endif
+    meter.stage(2);
     if (fresh) {
         ink_row_peak_tile<true>();
     } else {
@@ -128,10 +131,12 @@ inline void paired_probabilities(
     ink_accumulate_probability_tile<3>();
 #endif
 #endif
+    meter.stage(3);
     tile_regs_commit();
     pr.reserve_back(vector_tiles);
     totals.reserve_back(5);
     tile_regs_wait();
+    meter.stage(4);
     for (unsigned j = 0; j < 5; ++j) {
         pack_tile(j, acc_b);
     }
@@ -139,6 +144,7 @@ inline void paired_probabilities(
     totals.push_back(5);
     totals.wait_front(5);
     [[maybe_unused]] auto base = totals.get_tile_address(0);
+    meter.stage(5);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     [[maybe_unused]] auto output = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
     [[maybe_unused]] auto raw = reinterpret_cast<const uint32_t*>(base);
@@ -181,9 +187,11 @@ inline void paired_probabilities(
 #if !defined(INK_SPLIT_PV) && !defined(INK_DEFER_STATS)
     totals.pop_front(5);
 #endif
+    meter.stage(6);
 }
 
-inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing) {
+inline void paired_values(
+    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing, Meter& meter) {
     DataflowBuffer pr(masks), scales(max_a);
     const unsigned start = step % 32 * 4;
 #ifdef INK_KEEP_STRIPE
@@ -196,9 +204,11 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[ma
     // Queue all PV terms. While MATH finishes the weighted values, PACK
     // reduces the 32 page denominators and writes the rescaling column.
     matmul_four<masks, values, 24, 4, false, true>();
+    meter.stage(7);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     delayed_statistics(step, address, crossing);
 #endif
+    meter.stage(8);
     if (step >= 32) {
 #else
     if (step < 32) {
@@ -246,8 +256,10 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[ma
     }
     {
 #endif
+        meter.stage(9);
         tile_regs_commit();
         tile_regs_wait();
+        meter.stage(10);
 #ifdef INK_KEEP_STRIPE
         if (keep) {
             pack_reconfig_l1_acc(1);
@@ -267,5 +279,6 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[ma
     DataflowBuffer(acc_b).pop_front(5);
 #endif
     pr.pop_front(vector_tiles);
+    meter.stage(11);
 }
 }  // namespace ink::attn::wide

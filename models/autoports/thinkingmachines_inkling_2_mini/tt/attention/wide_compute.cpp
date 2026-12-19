@@ -226,9 +226,10 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #ifdef INK_TILE_FLOAT
         if (same_page && (initial_pages || step >= 9)) {
             q.wait_front(vector_tiles);
-            paired_probabilities(step, storage.get_write_ptr() << 4, crossing);
+            meter.begin();
+            paired_probabilities(step, storage.get_write_ptr() << 4, crossing, meter);
             meter.lap(6);
-            paired_values(step, storage.get_write_ptr() << 4, crossing);
+            paired_values(step, storage.get_write_ptr() << 4, crossing, meter);
             meter.lap(7);
             continue;
         }

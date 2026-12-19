@@ -279,6 +279,32 @@ def check(
         totals = by_worker.sum(2)
         slowest = by_worker.reshape(-1, 10)[totals.argmax()]
         print("pack wall ticks", int(totals.max()), dict(zip(labels, slowest.tolist(), strict=True)), flush=True)
+        if "clocks" in float_options:
+            labels = (
+                "qk",
+                "prev",
+                "scale",
+                "exp",
+                "qkwait",
+                "qkpack",
+                "split",
+                "pv",
+                "stats",
+                "update",
+                "pvwait",
+                "pvpack",
+            )
+            for risc, offset in zip(("unpack", "math", "pack"), (4, 8, 12), strict=True):
+                packed = (
+                    slots[:, :, :12, :, 2, offset : offset + 4].transpose(2, 3).bfloat16().view(torch.int16).long()
+                    - 0x3F00
+                )
+                assert packed.min() >= 0 and packed.max() <= 255
+                raw = (packed << (torch.arange(4) * 8)).sum(-1)
+                by_worker = torch.zeros(4, 96, 12, dtype=torch.long)
+                by_worker.index_add_(1, torch.arange(6 * blocks) % 96, raw[:, order].reshape(4, -1, 12))
+                slowest = by_worker.reshape(-1, 12)[totals.argmax()]
+                print("inner", risc, int(slowest.sum()), dict(zip(labels, slowest.tolist(), strict=True)), flush=True)
     if audit:
         stats = output[:, rows:].reshape(4, rows // 32, 32, 6, 4, 32).permute(1, 2, 0, 3, 4, 5).reshape(rows, 24, 4, 32)
         for row in range(0, valid, 32):
