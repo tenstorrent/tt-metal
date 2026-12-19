@@ -238,6 +238,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 02:3xZ ar_l1s2 (a67cb07e919): the stock all_reduce leaves 256 B of L1 per bank per new shape (4 semaphores) on
+  its ring reduce_scatter; the fixed one leaves 0. Bit-identical at T >= 128; at T = 32 not, because small inputs
+  (<= 512 KB per device) take reduce_scatter's direct program, which use_l1_small_for_semaphores turns off -
+  fixed in 800c1e7bc20 (stock call kept there; its semaphores are already in L1_SMALL), check ar_l1s3. With the
+  semaphores gone, the served decode build at 1M with one bucket (16) clashes with the B=16 residents themselves
+  (1353472 vs CB end 1431424): the 1M MQA CB growth, not the buckets - kring is the fix (MQA decode agent).
 - 02:0xZ fp8 indexer on device (mqa_fp8a at 62723867426): selection overlap with the fp8-indexer golden 0.996-1.0 in
   86/91 cases (bfp8 path: 0.95-0.99); 44/91 meet |gain-1| < 1e-3, misses mostly 1-3e-3 (worst 4.4e-3 at overlap
   >= 0.99). Attention over the device's own selection is within 7.9e-4 everywhere; CPU emulation shows the 16-bit
