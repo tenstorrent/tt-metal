@@ -1,4 +1,4 @@
-STATUS: current item: final REPORT pass (hours, cost, versions, README) | started at: 2026-12-19T14:30Z | next item: remaining budget: prefill GeGLU / all-reduce study if a bounded gain shows | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: long evals on the release build 027c884b645 (GPQA-198, tau2 thinking kept) | started at: 2026-12-19T17:30Z | next item: final REPORT pass with their scores (eval table, served accounting) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -517,7 +517,7 @@ tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.
 tt-inference-server test suite 560d03fc50f8.
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $242 API-equivalent over 29.9 h wall at 07:25Z Dec 19; earlier: $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
+`python3 bringup/run_cost.py` (latest: $268 API-equivalent over 40.0 h wall at 17:35Z Dec 19; earlier: $242 over 29.9 h at 07:25Z; $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
