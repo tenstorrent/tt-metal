@@ -315,7 +315,9 @@ void kernel_main() {
         noc.async_read_barrier();
         asm volatile("fence" ::: "memory");
         if (ahead) {
-            cbrows.push_back(kq * NB * DB);
+            for (uint32_t k = 0; k < kq * NB; ++k) {  // a push wraps only when it ends at the CB's end
+                cbrows.push_back(DB);
+            }
         }
     }
 }
