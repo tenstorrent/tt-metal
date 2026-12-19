@@ -135,6 +135,12 @@ constexpr bool transpose_dest_issue_from_risc_mode()
 // Set by init when the 32-bit face transpose is issued from the RISC (4-row arch only).
 inline bool transpose_dest_issue_from_risc = false;
 
+// Set by init when the 8-row 32-bit faces-No transpose is issued from the RISC as two passes of its recording instead of the MOP.
+inline bool transpose_dest_replay_from_risc = false;
+
+// Replay slots of the 32-bit faces-No recording: two face reads and two face writes.
+constexpr std::uint32_t TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN = 4 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
+
 /**
  * @brief Sets up mop config for transpose dest operations.
  *
@@ -185,9 +191,18 @@ inline void _llk_math_transpose_dest_mop_config_()
                 _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
             });
 
-        ckernel_template temp(1, 2, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
-        temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
-        temp.program_bank0_sw_cntl(instrn_buffer);
+        static_assert(replay_buf_len == TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN);
+        if constexpr (ELTWISE_MATH_ROWS == 4)
+        {
+            ckernel_template temp(1, 2, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
+            temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
+            temp.program_bank0_sw_cntl(instrn_buffer);
+        }
+        else
+        {
+            // _llk_math_transpose_dest_ issues this recording from the RISC: the init keeps the MOP drain and skips the MOP config stores.
+            mop_sync();
+        }
     }
     else if constexpr (transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
@@ -251,6 +266,10 @@ inline void _llk_math_transpose_dest_init_()
     {
         transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     }
+    else
+    {
+        transpose_dest_replay_from_risc = EN_32BIT_DEST && !TRANSPOSE_OF_FACES;
+    }
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
@@ -288,6 +307,18 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
                     TTI_REPLAY(0, TRANSPOSE_DEST_SWAP_REPLAY_LEN, 0, 0, 0, 0);
                 }
             }
+            TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+            _reset_counters_<p_setrwc::SET_ABD_F>();
+            return;
+        }
+    }
+    else
+    {
+        if (transpose_dest_replay_from_risc)
+        {
+            // The two passes and the SrcB valid clear of the 32-bit faces-No MOP.
+            TTI_REPLAY(0, TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN, 0, 0, 0, 0);
+            TTI_REPLAY(0, TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN, 0, 0, 0, 0);
             TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
             _reset_counters_<p_setrwc::SET_ABD_F>();
             return;
