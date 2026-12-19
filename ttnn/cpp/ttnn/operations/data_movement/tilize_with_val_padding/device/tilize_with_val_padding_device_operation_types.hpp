@@ -16,6 +16,9 @@ struct TilizeWithValPaddingParams {
     bool use_multicore{};
     bool enough_space_height{};
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
+    // Opts into one program for every shape; see
+    // tilize_with_val_padding_interleaved_is_shape_free.
+    bool runtime_rows = false;
 };
 
 }  // namespace ttnn::prim
