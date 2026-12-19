@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 
-from ..tt.cache_size import CacheSize, conversation_pool
+from ..tt.cache_size import CacheSize, ExtendedConversationPool, conversation_pool
 
 
 @dataclass(frozen=True)
@@ -62,7 +62,7 @@ class Profile:
         args += ["--gate-fraction", "3", "--rms-scale", "both"]
         if self.users == 16:
             args += [
-                "--batch-route",
+                "--extended-route" if self.name == "extended" else "--batch-route",
                 "both14",
                 "--route-input",
                 "2",
@@ -114,5 +114,6 @@ class Profile:
 DECODE_AUX = {f"decode-b{n}": n for n in (2, 4, 8)}
 STANDARD = Profile("standard", 16, 73728, 589312)
 CONVERSATION = Profile("conversation", 16, 131072, 983040, 32)
+EXTENDED = Profile("extended", 16, ExtendedConversationPool.length, ExtendedConversationPool.token_count, 32)
 MILLION = Profile("million", 1, 1048576, 1048576)
 PROFILES = {p.name: p for p in (STANDARD, CONVERSATION, MILLION)}

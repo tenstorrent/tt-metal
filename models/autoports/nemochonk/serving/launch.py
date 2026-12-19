@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from ..tt import dispatch, million_scan, read_channels
-from ..tt.cache_size import prefix_features, service_pool
+from ..tt.cache_size import ExtendedConversationPool, prefix_features, service_pool
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
 
@@ -47,7 +47,7 @@ def interleave_options(parser):
     parser.add_argument(
         "--conversation-pool",
         action=argparse.BooleanOptionalAction,
-        help="Reserve a larger BF16 KV pool for 16 concurrent 131072-token sessions with split experts",
+        help="Reserve a larger BF16 KV pool for 16 concurrent sessions with split experts",
     )
     parser.add_argument(
         "--row-decode",
@@ -170,6 +170,11 @@ def interleave_options(parser):
         "--short-projection",
         action=argparse.BooleanOptionalAction,
         help="Use 38 GDP readers and eight W1 tiles per ring on the 128-row prompt trace",
+    )
+    parser.add_argument(
+        "--extended-route",
+        choices=("both14",),
+        help="Keep both expert unpack stripes and switched networks on the 240K conversation profile",
     )
     parser.add_argument(
         "--batch-route",
@@ -365,6 +370,31 @@ def options(argv=None):
         parser.error("--expert-read requires --local-plans")
     if args.short_read and (not args.dual or args.short_fourth):
         parser.error("--short-read requires split weights with three streams at T128")
+    if args.batch_route and not (
+        args.users == 16
+        and args.batch_unpack
+        and args.overlap_decode
+        and 4096 <= args.context <= 131072
+        and not service_pool(args).compact
+    ):
+        parser.error(
+            "--batch-route requires --batch-unpack --overlap-decode on a 16-user BF16 server with 4K to 128K context"
+        )
+    if args.extended_route:
+        if not (
+            args.batch_route is None
+            and args.conversation_pool
+            and args.users == 16
+            and args.context == ExtendedConversationPool.length
+            and args.kv_tokens == ExtendedConversationPool.token_count
+            and args.batch_unpack
+            and args.overlap_decode
+            and args.four_scatter
+        ):
+            parser.error(
+                "--extended-route requires the 240K conversation pool, --four-scatter, --batch-unpack and --overlap-decode, without --batch-route"
+            )
+        args.batch_route = args.extended_route
     if (args.route_input or args.early_tp) and not args.batch_route:
         parser.error("--route-input and --early-tp need --batch-route")
     if args.split_expansion and not (args.users == 16 and args.batch_route and args.early_tp and args.early_tp & 1):
@@ -377,16 +407,6 @@ def options(argv=None):
         parser.error("--four-scatter needs --dual --shadow-v and a standard 32K to <256K context")
     if args.short_projection and not (args.dual and args.shadow_v):
         parser.error("--short-projection needs --dual --shadow-v")
-    if args.batch_route and not (
-        args.users == 16
-        and args.batch_unpack
-        and args.overlap_decode
-        and 4096 <= args.context <= 131072
-        and not service_pool(args).compact
-    ):
-        parser.error(
-            "--batch-route requires --batch-unpack --overlap-decode on a 16-user BF16 server with 4K to 128K context"
-        )
     if args.batch_unpack and not args.dual:
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:

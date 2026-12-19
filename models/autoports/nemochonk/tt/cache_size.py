@@ -162,7 +162,19 @@ class LargeConversationPool(ConversationPool):
     token_count = 983040
 
 
+class ExtendedConversationPool(LargeConversationPool):
+    """Same physical arena. Keep the logical tables below the 256K TP scan switch."""
+
+    length = 240 * 1024
+
+    def __post_init__(self):
+        if (self.requested, self.users, self.context) != (self.token_count, 16, self.length):
+            raise ValueError(f"Extended sessions require {self.token_count} KV tokens, B16 and {self.length} context")
+
+
 def conversation_pool(requested, users, context):
+    if context == ExtendedConversationPool.length:
+        return ExtendedConversationPool(requested, users, context)
     layout = LargeConversationPool if requested == LargeConversationPool.token_count else ConversationPool
     return layout(requested, users, context)
 

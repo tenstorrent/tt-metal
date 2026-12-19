@@ -92,7 +92,9 @@ def flags(args):
             result.extend(["--" + name.replace("_", "-"), getattr(args, name)])
     if getattr(args, "gate_fraction", None):
         result.extend(["--gate-fraction", str(args.gate_fraction)])
-    if getattr(args, "batch_route", None):
+    if getattr(args, "extended_route", None):
+        result.extend(["--extended-route", args.extended_route])
+    elif getattr(args, "batch_route", None):
         result.extend(["--batch-route", args.batch_route])
     if getattr(args, "tp_history", None) is not None:
         result.extend(["--tp-history", str(args.tp_history)])
@@ -368,6 +370,7 @@ def run(base, args, stats, ids):
                 "short_projection",
                 "four_scatter",
                 "batch_route",
+                "extended_route",
                 "gate_fraction",
                 "rms_scale",
                 "batch_projection",

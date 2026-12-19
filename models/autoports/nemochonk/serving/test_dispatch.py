@@ -254,6 +254,44 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags + invalid.split())
 
+    def test_extended_conversation(self):
+        from ..tt.cache_size import ExtendedConversationPool, LargeConversationPool, conversation_pool
+        from .profiles import EXTENDED
+
+        opt = options(EXTENDED.server())
+        self.assertEqual((opt.extended_route, opt.batch_route), ("both14", "both14"))
+        again = options(flags(opt) + EXTENDED.scheduler())
+        self.assertEqual((again.extended_route, again.context), ("both14", 245760))
+        with TemporaryDirectory() as tmp:
+            env, _ = command(again, tmp)
+            self.assertEqual((env["NEMO_BATCH_ROUTE"], env["NEMO_CONVERSATION_POOL"]), ("both14", "1"))
+        pool = EXTENDED.arena
+        self.assertIsInstance(pool, ExtendedConversationPool)
+        self.assertFalse(pool.compact)
+        self.assertEqual(pool.kv_bytes, LargeConversationPool(983040, 16, 131072).kv_bytes)
+        for length in (131072, 245728, 245792, 262144):
+            with self.assertRaises(ValueError):
+                ExtendedConversationPool(983040, 16, length)
+        with self.assertRaises(ValueError):
+            LargeConversationPool(983040, 16, 245760)
+        for count, users in ((884736, 16), (983040, 8), (983072, 16)):
+            with self.assertRaises(ValueError):
+                conversation_pool(count, users, 245760)
+        for suffix in (
+            "--context 131072",
+            "--no-batch-unpack",
+            "--no-overlap-decode",
+            "--no-four-scatter",
+            "--no-conversation-pool",
+            "--batch-route both14",
+            "--prefix-slots 31",
+            "--chunk 2048",
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(EXTENDED.server() + suffix.split())
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options(["--batch-route" if v == "--extended-route" else v for v in EXTENDED.server()])
+
     def test_candidate_routes(self):
         from . import shadow, sweep
 

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 import ttnn
 
 from . import dsa
+from .cache_size import ExtendedConversationPool
 from .dense import BF16, coords, flat
 from .probe import KERNELS
 
@@ -142,6 +143,7 @@ class Attention:
         capacity = table.shape[-1] * block
         long_table = block % 32 == 0 and capacity >= 262144
         groups = self.index_groups if batch >= 4 and capacity <= 262144 else 1
+        extended = self.compact_bins and block == 32 and capacity == ExtendedConversationPool.length
         if mode is None:
             if batch == 1 and long_table:
                 if block == 32 and capacity <= 1049600:
@@ -150,6 +152,10 @@ class Attention:
                     mode = "tp_digits" if capacity <= 1048576 else "tp_filter_dual"
             elif batch == 1 and block % 32 == 0 and 2048 <= capacity <= 131072:
                 mode = "all_digits" if kv.shape[-1] == 512 and not dsa.cache.TILED_INDEX else "dual_prefix"
+            elif extended and batch == 1:
+                # Keep exactly the same 64 stripes and winner ordering
+                # as B2-B16. The TP scan would reorder the final merge.
+                mode = "dual_group"
             elif groups == 4 and block % 32 == 0 and capacity >= 4096:
                 if batch == 16:
                     mode = "heads_bins" if kv.shape[-1] == 512 else "owners"
@@ -189,7 +195,9 @@ class Attention:
             projection_peers=peers,
             direct=direct,
             kv_pipeline=7 if overlap else self.kv_pipeline,
-            batch_digits=1 if compact else self.batch_digits,
+            # Retain the B16 lookup table beyond 128K. Use ordinary
+            # histogram barriers there instead of compact phase tags.
+            batch_digits=1 if compact or (extended and overlap) else self.batch_digits,
             log_key_vc=self.log_key_vc,
             norm=lanes,
             chronological=self.chronological or long_table,

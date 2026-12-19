@@ -1,4 +1,4 @@
-Current item: Save the last whole prefix page inside the fused GDP prompt program | Started 2026-12-19T04:58:37Z | Next: Validate all 31 suffix lengths and cache reuse on real turns | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Bound a longer SWE conversation profile on 16 lanes | Started 2026-12-19T05:08:28Z | Next: Check selector and prefill L1 plus logits, then fit concurrency | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3611,3 +3611,24 @@ configurations and control/treatment build cleanly. The
 bitwise and both checkpoint tensors on 4 ranks × 32 layers
 for all suffix lengths across all five traces. Require exact
 matches and served turn/profile replays before selection.
+
+05:03 UTC. Revisit 12 vs 16 active eval users before fixing
+the release concurrency. In 1797648519 steady intervals of the
+16-row trace, filling 9, 12, 14, 16 rows took 17.836, 18.806,
+19.542, 20.156 ms respectively (mean maximum contexts 56891,
+49319, 47416, 45278). In 1797655417 with 12 active, mean
+maximum context 86085, measured 19.303 ms. At 21 ms full
+the gain bound is 22.6% decode throughput or ~15% less total
+wall if decode is 80%. Account for partial occupancy, larger
+histories and KV pressure before selecting. Estimate .18 h
+model and validation, .06 h full task projections once
+replies complete.
+
+#### 05:08 UTC • Conversation length and concurrency
+
+- First SWE100 1797655417 includes a context failure on sphinx-doc__sphinx-9229 after 33 replies. The server received 134734 input tokens on the 131072 profile. Keep this in the denominator. A longer conversation pool could recover at most one point from this case and protect later tasks. Estimate 0.30 h CPU design and tests, 0.20 h hardware. Target the same 16 lanes and unchanged pool charge. Keep the original profile available for comparisons.
+- Interim calibration on a live sample (0.04 h). The held-out decode intervals total 273.818 s against 275.083 s modeled. Assigning the dispatch interval up to the following decode to prefill, less a 19 ms decode, gives 92.442 vs 92.665 s with a 37 ms mean absolute timing error. Refit after all replies. The small T128 sample needs a separate anchor.
+
+The 240 Ki-token experimental geometry leaves 16384 positions before the TP scan switch. The B16 stripe grows from 8192 to 15360 keys (8 B each in CB43) and one page table grows from 16 to 30 KiB (CB37). Total extra 70 KiB vs the previous conversation geometry. Prefill TEMP grows at most 14 KiB. B1 uses replicated dual_group to preserve 64-stripe winner order. B16 retains lookup digits and uses regular histogram barriers. Expert scheduling remains both14 via a distinct, guarded --extended-route. The 128 Ki-token route and original memory checks remain in place. The physical KV charge is unchanged at 10,071,572,480 B per chip including output guards. CPU work to first queue 0.06 h, tests 315 + 7. Compare cold and warm with 1797653163.
+
+A separate FP32 stream requested at 05:11 for 245248 + 512 tokens (5 idle-priority threads, 16384-row chunks). Estimate 3.1 h after the 96 GiB headroom gate, from 1M costs with linear and quadratic terms. Preserve all tool masks. The final rows of a truncated 1M repository excerpt are masked tool output, so this shorter context uses its own full question suffix.
