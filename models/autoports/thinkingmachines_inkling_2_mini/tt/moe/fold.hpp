@@ -286,6 +286,34 @@ inline void restore() {
 }
 
 #ifndef INK_MOE_RESIDENT
+#ifdef INK_MOE_FOLD_BOTH
+inline void narrow_both(unsigned code, unsigned worker) {
+    DataflowBuffer(62).reserve_back(2);
+    const auto addr = DataflowBuffer(0).get_tile_address(0);
+    DataflowBuffer left(51), right(48);
+    reconfig_data_format<SrcOrder::Reverse>(60, 51);
+    matmul_block_init<true>(60, 51, 0, 2, 1, 4);
+    tile_regs_acquire();
+    for (unsigned k = 0; k < 72; k += 4) {
+#ifdef INK_MOE_FOLD_BLEND
+        const bool shared = worker >= 9 * INK_MOE_WRITER_ROWS;
+#else
+        constexpr bool shared = true;
+#endif
+        if (shared && ((worker ^ k / 4) & 1)) {
+            right.wait_front(8);
+            product<false, 4, 2, 48>(addr + 2048 * k, code, 0, 0);
+            right.pop_front(8);
+        } else {
+            left.wait_front(8);
+            product<false, 4, 2, 51>(addr + 2048 * k, code, 0, 0);
+            left.pop_front(8);
+        }
+    }
+    gate_ready(code, 0);
+    restore();
+}
+#endif
 template <unsigned W>
 inline void narrow_gate(unsigned code) {
     DataflowBuffer(62).reserve_back(2);

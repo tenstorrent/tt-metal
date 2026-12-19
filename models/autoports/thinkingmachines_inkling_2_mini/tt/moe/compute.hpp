@@ -252,11 +252,15 @@ inline void compute(uint32_t worker) {
 #error "Folded decode needs trimmed ordered stripes with both activation terms"
 #endif
             const unsigned code = count.read_tile_value<uint32_t>(0, 64 + wave * 8 + worker / 9);
+#ifdef INK_MOE_FOLD_BOTH
+            fold::narrow_both(code, worker);
+#else
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 fold::narrow_gate<51>(code);
             } else {
                 fold::narrow_gate<1>(code);
             }
+#endif
 #else
 #ifdef INK_MOE_WRITER_ROWS
         if (worker < 9 * INK_MOE_WRITER_ROWS) {

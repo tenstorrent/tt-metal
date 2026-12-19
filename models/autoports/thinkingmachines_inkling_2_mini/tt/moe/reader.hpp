@@ -123,7 +123,9 @@ inline void reader(
         constexpr uint32_t live = 8;
 #endif
         const uint32_t expert = slots[expert_row];
-#ifdef INK_MOE_WRITER_ROWS
+#ifdef INK_MOE_FOLD_BOTH
+        if (paired_fetch(worker) && worker < 9 * live)
+#elif defined(INK_MOE_WRITER_ROWS)
         if (worker >= 9 * INK_MOE_WRITER_ROWS && worker < 9 * live)
 #elif defined(INK_MOE_TRIM)
         if (worker < 9 * live)

@@ -81,6 +81,14 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if "FOLD_BLEND" in diagnostic and "FOLD_BOTH" not in diagnostic:
+        raise ValueError("Blended rows need shared gate and up streams")
+    if "FOLD_BOTH" in diagnostic and (
+        not early
+        or not {"FOLD", "FOLD_PAIR"}.issubset(diagnostic)
+        or {"FOLD_BURST", "FOLD_PUSH"}.intersection(diagnostic)
+    ):
+        raise ValueError("Shared pairs require early folded reads without compact push or long bursts")
     if {"FOLD_SLOT", "FOLD_FAN"}.intersection(diagnostic) and "FOLD_LINE" not in diagnostic:
         raise ValueError("Full compact stripes and direct publication both need face lines")
     if "FOLD_FAN" in diagnostic and (not early or {"PUSH", "ROWSEND"}.intersection(diagnostic)):

@@ -446,15 +446,25 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #endif
 #ifdef INK_MOE_EARLY
 #ifdef INK_MOE_WRITER_ROWS
+#ifdef INK_MOE_FOLD_BOTH
+            {
+#else
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
+#endif
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
+#ifndef INK_MOE_FOLD_BOTH
                 mark(64 + 3 * wave);
+#endif
 #ifdef INK_MOE_FOLD_PAIR
                 stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
 #else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif
+#ifdef INK_MOE_FOLD_BOTH
+                mark(paired_fetch(worker) ? 128 + wave : 65 + 3 * wave);
+#else
                 mark(65 + 3 * wave);
+#endif
             }
 #if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
             if (split_w13(worker)) {
@@ -494,7 +504,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #ifdef INK_MOE_WRITER_ROWS
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
+#ifndef INK_MOE_FOLD_BOTH
                 mark(64 + 3 * wave);
+#endif
 #ifdef INK_MOE_FOLD_PAIR
                 stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
 #else

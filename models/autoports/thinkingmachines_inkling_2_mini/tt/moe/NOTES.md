@@ -146,6 +146,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:10 | Integrate optional INK_WIDE_FOLD_DOWN | 0.035 | 0.019 | Graph and launcher signatures passed host validation. All 3,360 visit schedules passed including late and compact expert drops. |
 | 03:15 | Compact decoder face reads and four-row folded gate diagnostics | 0.095 | 0.073 | Seven native variants built, all five control instruction streams and 92 common sigmoid and tanh operations matched. Host emulation verified 1,797,120 pairs of 32-bit activation words. |
 | 03:21 | Direct compact row publication and contiguous W2 projections | 0.065 | 0.056 | All six native builds passed, five control streams matched. Host checks simulated 3,264 wave handoffs and all trimmed ring rotations. |
+| 03:24 | Fetch gate and up weights from both NoCs on each active worker | 0.060 | 0.043 | Five native variants passed. The five disabled streams matched. Simulation exercised 2,304 interleavings across all worker roles, trimmed tails, grouped and individual down reads. |
 
 ### Device results on 8f3296e606b
 
@@ -928,3 +929,9 @@ FOLD_SHORT enables the four-row SiTU for every folded decoder slot and initializ
 With FOLD_LINE, a full wave needs at most 72 × 384 bytes per worker. The FOLD_FAN experiment uses alternating 36-page halves of the full 72-page CB47. Each producer unicasts the compact activation to all 72 workers immediately after SiTU. The publication fence proves that every previous wave reservation has completed. This retires all references to the next half before writing starts. The logically full CB advances by 72 pages throughout. No additional storage or zero fills are required.
 
 FOLD_SLOT expands all nine W2 tiles of a compact expert at once. Reserve 12 pages for each slot except the final odd slot, which reserves 24. The three smaller products without FOLD_SLOT each reserve four pages or eight on the final odd slot. Both variants restore the 24-page mask ring to the same boundary on every wave. For a full wave, removing 16 handoffs at 100 cycles each is worth about 1.2 µs before any extra overlap. These options require FOLD_LINE. FOLD_FAN is exclusive to direct activation delivery.
+
+### Interleaving gate and up reads on both NoCs
+
+FOLD_BOTH alternates the ownership of four consecutive K tiles between local data movers. Each burst carries both gate and up tiles for those K indices. The first owner changes with worker parity, distributing the initial requests over all eight DRAM banks. One 72-page rotation on CB48 from NCRISC precedes its ordered W2 stream. BRISC uses the existing 16-page CB51. FOLD_BLEND keeps rows 0 through 2 on BRISC alone and uses alternating owners for the remaining rows.
+
+At eight active slots the three writer rows issued 7.96 MB on BRISC against 23.89 MB on NCRISC. Shared reads change this to 10.62 and 21.23 MB, while blended reads change it to 14.60 and 17.25 MB. The DRAM floor is unchanged at 62.2 µs. The target is a 3–6 µs improvement per full wave on the first-arrival imbalance. No new addresses or buffers are needed. Probe timing includes the last arrival of both streams.

@@ -42,6 +42,9 @@ def phase_times(timing, flags):
         parts = delta[:, 27:split_end, [128, 65, 6, 66]].amax(1).median(0).values
         print(f"split us gate {parts[0]:.2f} up {parts[1]:.2f} SiTU {parts[2]:.2f} W2 {parts[3]:.2f}", flush=True)
         last[65] = max(parts[0], last[65])
+    if "FOLD_BOTH" in flags:
+        first = 27 if "FOLD_BLEND" in flags else 0
+        last[65] = torch.maximum(delta[:, :, 65].amax(1), delta[:, first:, 128].amax(1)).median()
     if "PUSH" in flags:
         dispatched = [0, 1, 2, 6, 7, 5] if "SIX" in flags else [0, 1, 2, 6, 7]
         workers = [i for i in range(72) if i // 9 in dispatched]
@@ -71,6 +74,10 @@ def wave_times(timing, selected, flags):
         if active > 27 and {"TANDEM", "TWIN"}.intersection(flags):
             split_end = min(active, 45 if "TWIN" in flags else 36)
             gate = torch.maximum(gate, delta[:, 27:split_end, 128 + i].amax(1))
+        if "FOLD_BOTH" in flags:
+            first = 27 if "FOLD_BLEND" in flags else 0
+            if active > first:
+                gate = torch.maximum(gate, delta[:, first:active, 128 + i].amax(1))
         ready = delta[:, :, 6 + 3 * i].amax(1)
         barrier = delta[:, :, 7 + 3 * i].amax(1)
         done = delta[:, :, 8 + 3 * i].amax(1)
@@ -286,6 +293,12 @@ def main():
         if {"FOLD_PAIR", "FOLD_ACT"}.intersection(flags) and not args.fold:
             ap.error("FOLD_PAIR and FOLD_ACT require --fold")
         allowed = {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}
+        if "FOLD_BOTH" in flags:
+            if not (args.fold and "FOLD_PAIR" in flags) or {"FOLD_BURST", "FOLD_PUSH"}.intersection(flags):
+                ap.error("FOLD_BOTH requires folded pairs without FOLD_BURST or FOLD_PUSH")
+            allowed.update({"FOLD_BOTH", "FOLD_BLEND"})
+        if "FOLD_BLEND" in flags and "FOLD_BOTH" not in flags:
+            ap.error("FOLD_BLEND requires FOLD_BOTH")
         if "FOLD_SHORT" in flags:
             if not (args.fold and args.precise_situ and "SINGLE" in flags):
                 ap.error("FOLD_SHORT requires --fold, SINGLE and --precise-situ")
@@ -377,6 +390,8 @@ def main():
                 "FOLD_PUSH",
                 "FOLD_BURST",
                 "FOLD_ROLL",
+                "FOLD_BOTH",
+                "FOLD_BLEND",
                 "FOLD_LINE",
                 "FOLD_FAN",
                 "FOLD_SLOT",
