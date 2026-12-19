@@ -133,6 +133,35 @@ class InspectorRpcController(InspectorData):
 
         return method
 
+    programs_log_directory: str | None = None
+
+    def getPrograms(self, *args, **kwargs):
+        """getPrograms over RPC; when that fails (a served process: the reply carries every kernel's runtime args,
+        8.69M words in pbatch_rt2, over capnp's 8M-word single-message limit on the server's side, which refuses to
+        send it), the live programs from the inspector logs. dispatcher_data needs the list only as a fallback for
+        getKernel, which is small and still goes over RPC; an empty list is better than None (no callstacks at all)."""
+        try:
+            result = self.__getattr__("getPrograms")(*args, **kwargs)
+        except InspectorException as e:
+            print(f"inspector_data: RPC getPrograms failed: {e}", file=sys.stderr, flush=True)
+            result = None
+        if result is not None:
+            return result
+        from collections import namedtuple
+
+        programs = []
+        d = self.programs_log_directory
+        if d and os.path.exists(os.path.join(d, "programs_log.yaml")):
+            try:
+                from parse_inspector_logs import InspectorLogsData
+
+                programs = InspectorLogsData(d).getPrograms().programs
+            except Exception as e:
+                print(f"inspector_data: programs from logs at {d} failed: {e}", file=sys.stderr, flush=True)
+        print(f"inspector_data: getPrograms from the inspector logs ({len(programs)} live programs, {d})",
+              file=sys.stderr, flush=True)
+        return namedtuple("GetProgramsResults", ["programs"])(programs=programs)
+
     async def __async_stop(self):
         await self.queue.put(None)
 
@@ -196,23 +225,24 @@ def run(args, context) -> InspectorData:
         if rank is not None:
             rpc_port = int(rpc_port) + rank
         rpc = InspectorRpcController(rpc_host, rpc_port)
-        # a connection is not an answer: a failed getPrograms used to come back as None and fail dispatcher_data
-        # ('NoneType' object has no attribute 'programs'); probe it and fall back to the logs instead
-        if rpc.getPrograms() is not None:
-            return rpc
-        print("inspector_data: RPC getPrograms() failed; falling back to the inspector logs", file=sys.stderr, flush=True)
-        rpc.stop()
     except Exception:
-        pass
+        rpc = None
 
-    # Check for Inspector log directory: explicit, TT_METAL_LOGS_PATH, else the runtime's default
-    # (<root>/generated/inspector of the job's checkout: $SNAP for snapshot jobs, else TT_METAL_HOME), else /tmp
+    # Inspector log directory: explicit, TT_METAL_LOGS_PATH, else the runtime's default (<root>/generated/inspector
+    # of the job's checkout: $SNAP for snapshot jobs, else TT_METAL_HOME), else /tmp
     if not log_directory and "TT_METAL_LOGS_PATH" not in os.environ:
         for root in (os.environ.get("SNAP"), os.environ.get("TT_METAL_HOME")):
             cand = os.path.join(root, "generated", "inspector") if root else None
             if cand and os.path.exists(cand):
                 log_directory = cand
                 break
+    if rpc is not None:
+        # keep the live RPC even if one call fails (every other check needs it; pbatch_rt2: falling back to the logs
+        # wholesale lost configuration_provider and with it run_checks / check_cb_inactive); only getPrograms
+        # falls back to the logs, and failed calls print their reason
+        d = get_log_directory(log_directory)
+        rpc.programs_log_directory = os.path.join(d, f"_rank_{rank}") if rank is not None else d
+        return rpc
     log_directory = get_log_directory(log_directory)
     if rank is not None:
         log_directory = os.path.join(log_directory, f"_rank_{rank}")
@@ -224,17 +254,10 @@ def run(args, context) -> InspectorData:
             f"\n\tor defining TT_METAL_LOGS_PATH environment variable."
         )
 
-    # Try to load serialized RPC data, else parse the logs (programs_log.yaml, kernels.yaml, ...)
+    # Try to load serialized RPC data
     try:
         return InspectorRpcSerialized(log_directory)
     except:
-        pass
-    try:
-        from parse_inspector_logs import InspectorLogsData
-
-        if os.path.exists(os.path.join(log_directory, "programs_log.yaml")):
-            return InspectorLogsData(log_directory)  # type: ignore[return-value]
-    except Exception:
         pass
     raise InspectorException(
         f"Inspector unavailable (no live RPC at {rpc_host}:{rpc_port}, no serialized logs at {log_directory}). "
