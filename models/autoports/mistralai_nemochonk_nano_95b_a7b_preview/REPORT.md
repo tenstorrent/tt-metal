@@ -238,6 +238,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 03:3xZ served B=16 gap (served_prof3 at 9fb3ce75b93): bench B=16/128 23.09 ms/token (served_b16: 25.13); steady
+  served step = device step (median 21.17 ms in a wave without re-capture); adapter 0.17 ms/step, overlapped. Gap
+  over the generator ~1.9 ms/token: prefill admission 1.06-1.08 ms/token (two 8-row prefills of ~0.73 s inside
+  the decode window), the first decode after each prefill 104-130 ms (50-53 ms re-capture + reloads,
+  0.6-0.85 ms/token), chunk merges 0.03-0.1. B=1/128: 14.04 ms/token, steady 13.62. Next: served_warm (all served
+  shapes warmed: 0 re-captures target) and a bound on the admission cost by scheduler settings.
 - 03:1xZ TTFT-with-buckets is not a bucket defect (l1ctx matrix, B=16, 9 prefills per process): a first-time prefill
   shape costs its compile (87 / 36 new programs at len 21 / 127; 0.26-0.35 s warm JIT cache, 28 s cold) and one
   decode-trace re-capture (48 ms with one bucket, 78-92 ms with two); seen shapes: TTFT 0.080-0.092 s, 0 new
