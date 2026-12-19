@@ -1,4 +1,4 @@
-Current item: integrate tiled long prefill and the ninth correction bit | started 2026-12-19 00:48:30 UTC | next: compare all 32K route sets with the untiled schedule | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: fix FP16 tie rounding across the precision transition at visit 24 | started 2026-12-19 00:53:15 UTC | next: repeat full-pool and all-logit checks after the fix | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2979,3 +2979,15 @@ The expansion probe d3f0c39c41f (.0021 device h before recovery) had one result 
 #### Tiled wide attention and compact expansion options
 
 Estimate .04 h integration and .06 h device. The 0a1c1d43ddc block check measured 55.869 ms with final 32K + 2048 tiled prefill at a global visit. Eight global visits in the last 2048-token chunk at that length plus forty local visits at 3.908 ms each would spend about .603 s in attention. Compare this with the prior measured stage and require identical routes and logits with the corresponding full-history control. Propagate both the offset and ninth bit options to writers and readers, guarantee six physical matrices per page on every hybrid group using either flag, and reject incompatible partial schedules.
+
+#### Real-history stage check on folded projection arithmetic
+
+The first path test at 40ccc1a3e16 passed all rank and all-logit checks (.031 h). 579 / 1066 prompts took .69047 and 1.11609 s. B1 / B16 at 512 took 18.2725 / 79.8477 ms (B1 forecast 18.01), at 1024 18.3168 / 85.1099 ms. Short 553 had .00019076/.00014981/100% and 215 changed sets from the same (20,485) as 326955009f8. SWE 1066 .140229/.496520/90.62%, 6784 changed sets from (10,149), substantially worse. The new expert schedule changes arithmetic by masking the low term as well as the high. Strict branch and chunk equivalence removes dependence on how this request is batched but does not guarantee agreement with FP32.
+
+On 32K, measure the 326955009f8 arithmetic again with schedule-only changes (grouped router, distributed front, aligned attention, tiled prefill). Leave out the low term mask for this run. Estimated .075 h device with 786432 allocated. Expect 25.67 − 1.88 − .85 − 2.02 = 20.92 ms B1 vs 6.21 ms DRAM. Use the same 32K tokens, cache forks and last-row checks as 9d4659e9c54. The earlier SUM probe d3f0c39c41f (.0064 h) captured a correct individual expert dot within 1.36 ppm but incorrect first accumulation on two ranks. Keep off pending a repaired, fully checked sum.
+
+#### Split-schedule rounding defect
+
+The second 40ccc1a3e16 run (.0255 device h) scored .001172/.003582/99.64% on 553 short positions with 525 changed sets and .50243 s at 579. It then failed the exact chunk check on 3200717 of 3200928 logits of the first 16 tokens, peak .0247802, despite all expert sets matching. Do not use this result as a passing configuration. The 1M feedback benchmark waits on this defect.
+
+Found a concrete schedule error. At visit 24 the split discarded the alignment flag but kept the native conversion. This selected exactly the shifts that missed 148/146 even ties per chip at cf0381d4da4 while the wide path uses the explicit conversion. Keep both flags together on paired visits and drop both on the late ordinary schedule. Also fix the fallback when only a subset of cache banks is compact. Require both or neither for integrated plans. Estimate .025 h patch and .036 h device for a direct rerun.

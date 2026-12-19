@@ -154,6 +154,7 @@ def descriptor(
                 "INK_TYPED_PLANES",
                 "INK_HEAD_PLANES",
                 "INK_HEAD_VECTOR",
+                "INK_HALF_RNE",
                 "INK_ALIGNED_HALF_RNE",
             )
         )

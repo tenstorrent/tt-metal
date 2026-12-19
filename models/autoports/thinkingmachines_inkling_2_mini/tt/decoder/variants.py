@@ -323,6 +323,10 @@ def paired_visits(variant):
         raise ValueError("Alternate transfer layouts do not accept compact corrections")
     if "INK_WIDE_FLOAT_TILED" in variant and not {"INK_WIDE_FLOAT_PIPE", "INK_PRECISE_TAU"}.issubset(variant):
         raise ValueError("Tiled scores require the full pipeline and Q28 tau")
+    # The native 13/14-bit shifts round even ties upwards on Blackhole.
+    # Use the verified 16-bit aligned pair or the explicit conversion.
+    if ("INK_HALF_RNE" in variant) != ("INK_ALIGNED_HALF_RNE" in variant):
+        raise ValueError("FP16 round-to-even needs alignment to the BF16 shift")
     if "INK_TINY_HEADS" in variant and "INK_TYPED_PLANES" in variant:
         raise ValueError("The matrix row MOP requires 32 by 32 tiles")
     return selected[0] if selected else 0
@@ -365,6 +369,7 @@ def visit_schedule(variant, visit):
         "INK_HEAD_PLANES",
         "INK_HEAD_VECTOR",
         "INK_TYPED_PLANES",
+        "INK_HALF_RNE",
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",
         "INK_WIDE_FLOAT_TILED",

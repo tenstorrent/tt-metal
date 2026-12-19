@@ -57,6 +57,17 @@ class TestPairedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visit_schedule(fixed + keys, 0)
 
+    def test_split_does_not_leave_an_unaligned_half_round(self):
+        base = self.base + ("INK_PAIR_FOUR", "INK_LIGHT_LATE")
+        rounding = ("INK_HALF_RNE", "INK_ALIGNED_HALF_RNE")
+        for flag in rounding:
+            with self.assertRaises(ValueError):
+                paired_visits(base + (flag,))
+        for v in range(48):
+            actual = visit_schedule(base + rounding, v)
+            self.assertEqual(actual, base + rounding if v < 24 else base)
+            self.assertEqual(paired_visits(actual), 24)
+
     def test_compact_schedule(self):
         base = self.base + ("INK_FLOAT_ATTN", "INK_PAIR_ALL")
         opts = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES")
