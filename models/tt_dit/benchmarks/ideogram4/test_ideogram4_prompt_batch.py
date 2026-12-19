@@ -50,7 +50,7 @@ import ttnn
 
 from ...pipelines.events import SectionTimer
 from ...pipelines.ideogram4.pipeline_ideogram4 import MAX_TEXT_TOKENS, Ideogram4Pipeline
-from .test_perf_ideogram4_gpu_bench import _RING_PIPE, _git_rev
+from .test_perf_ideogram4_gpu_bench import _RING_ROW, _git_rev
 
 _REQUIRED = ("IDEOGRAM4_WEIGHTS", "IDEOGRAM_BATCH_CAPTIONS", "IDEOGRAM_BATCH_LATENTS")
 _NEEDS_INPUTS = pytest.mark.skipif(
@@ -89,9 +89,9 @@ def _done(manifest: Path) -> set[tuple[str, str, str]]:
 
 @_NEEDS_INPUTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _RING_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"), [_RING_ROW], indirect=["mesh_device", "device_params"]
 )
-def test_prompt_batch(*, mesh_device) -> None:
+def test_prompt_batch(*, mesh_device, pipeline_config) -> None:
     caption_root = Path(os.environ["IDEOGRAM_BATCH_CAPTIONS"])
     latents_path = Path(os.environ["IDEOGRAM_BATCH_LATENTS"])
     presets = os.environ.get("IDEOGRAM_BATCH_PRESETS", "V4_QUALITY_48,V4_DEFAULT_20").split(",")
@@ -118,7 +118,9 @@ def test_prompt_batch(*, mesh_device) -> None:
     )
 
     t0 = time.perf_counter()
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=height, width=width, run_warmup=False)
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=height, width=width, pipeline_config=pipeline_config, run_warmup=False
+    )
     load_s = time.perf_counter() - t0
     if traced:
         pipe.warmup(sizes=[(width, height)])

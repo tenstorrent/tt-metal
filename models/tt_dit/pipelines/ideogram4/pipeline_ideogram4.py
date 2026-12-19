@@ -133,7 +133,7 @@ from ...reference.ideogram4.constants import IMAGE_POSITION_OFFSET, QWEN3_VL_ACT
 from ...reference.ideogram4.dequant import dequant_fp8_state_dict
 from ..cfg import create_submeshes
 from ..events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from . import policy
 
 # Opt-out switch for the bf16 dequant cache (default on). Dequantizing the fp8
@@ -224,19 +224,16 @@ _PRESETS: dict[tuple[int, ...], dict] = {
     # BH loudbox 2x4 (mesh-shape convention shared with the other BH pipelines): SP4 (axis 1) x
     # TP2 (axis 0). SP takes the size-4 axis since Ideogram is SP-heavy (full-mesh sequential CFG).
     # The trace region its default resolutions need is unmeasured.
-    (2, 4): {"tp": (2, 0), "sp": (4, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (2, 4): dict(tp=(2, 0), sp=(4, 1), num_links=2, topology=ttnn.Topology.Linear),
     # BH Galaxy 4x8, 2D torus Ring: TP4 (axis 0) x SP8 (axis 1). The four kept step traces of its
     # default resolutions (the four 2K serving sizes) allocate 10.9 MB in each of the 8 DRAM banks
     # (87 MB), which filled 87% of a 100 MB region (12.5 MB per bank; jobs 179862, 180015).
     # trace_region_size is what the mesh must be opened with for them: 128 MB (16 MB per bank, 68% used).
-    (4, 8): {
-        "tp": (4, 0),
-        "sp": (8, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Ring,
-        "trace_region_size": 128_000_000,
-    },
+    (4, 8): dict(tp=(4, 0), sp=(8, 1), num_links=2, topology=ttnn.Topology.Ring),
 }
+
+# The measured trace_region_size per shape (see _PRESETS); a device param, so not in the pipeline config.
+_TRACE_REGION_SIZES: dict[tuple[int, ...], int] = {(4, 8): 128_000_000}
 
 
 def _preset(mesh_shape) -> dict:
@@ -249,7 +246,8 @@ def _preset(mesh_shape) -> dict:
 def required_trace_region_size(mesh_shape) -> int:
     """The ``trace_region_size`` (bytes) to open a mesh of this shape with, so that the step traces of
     its default resolutions fit; 0 when unmeasured."""
-    return _preset(mesh_shape).get("trace_region_size", 0)
+    _preset(mesh_shape)
+    return _TRACE_REGION_SIZES.get(tuple(mesh_shape), 0)
 
 
 def _check_trace_region(mesh_device: ttnn.MeshDevice, mesh_shape, sizes: Sequence[tuple[int, int]]) -> None:
@@ -295,29 +293,29 @@ class Ideogram4PipelineConfig:
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
         height: int | None = None,
         width: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         weights_dir: str = _DEFAULT_WEIGHTS_DIR,
         qwen_repo: str = _DEFAULT_QWEN_REPO,
     ) -> Ideogram4PipelineConfig:
-        """The preset for ``mesh_shape``. ``resolutions`` are the (width, height) sizes the pipeline
-        warms at load; by default ``policy.served_resolutions(mesh_shape)``.
+        """The config for a ``mesh_shape`` mesh with these settings. ``resolutions`` are the (width,
+        height) sizes the pipeline warms at load; by default ``policy.served_resolutions(mesh_shape)``.
         ``height`` and ``width`` are the size of a call that names none: by default the first
         resolution, as in Wan, or 512x512 when there are no resolutions."""
-        preset = _preset(mesh_shape)
         if resolutions is None:
             resolutions = policy.served_resolutions(mesh_shape)
         if height is None and width is None and resolutions:
             width, height = resolutions[0]
         height = 512 if height is None else height
         width = 512 if width is None else width
-        tp, sp = preset["tp"], preset["sp"]
         return cls(
-            topology=topology if topology is not None else preset["topology"],
-            num_links=num_links if num_links is not None else preset["num_links"],
+            topology=topology,
+            num_links=num_links,
             # cfg-parallel factor 1: never split cond/uncond across submeshes (asymmetric nets).
             dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
             encoder_parallel_config=EncoderParallelConfig.from_tuple(tp),
@@ -365,6 +363,23 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     the cfg-parallel Flux/QwenImage pipelines — both stay resident on the full mesh and run
     sequentially, and CFG is blended on-device (cfg_blend) rather than across submeshes.
     """
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        return {**_preset(mesh_shape), **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # The Galaxy preset runs Ring, the loudbox Linear.
+        topology = ttnn.Topology.Ring if tuple(mesh_shape) == (4, 8) else ttnn.Topology.Linear
+        params = {
+            # Only the VAE conv draws from L1_SMALL; 64 KB made the SP4 x TP2 ring buffers clash with the matmul CBs.
+            "l1_small_size": 32768,
+            # The trace region the step traces of the shape's default resolutions need.
+            "trace_region_size": required_trace_region_size(mesh_shape),
+            **fabric_params(mesh_shape, topology),
+        }
+        return with_device_overrides(params, overrides)
 
     def __init__(self, *, device: ttnn.MeshDevice, config: Ideogram4PipelineConfig, run_warmup: bool = True) -> None:
         if run_warmup and config.resolutions:
@@ -534,8 +549,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         width: int | None = None,
         weights_dir: str = _DEFAULT_WEIGHTS_DIR,
         qwen_repo: str = _DEFAULT_QWEN_REPO,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
+        pipeline_config: dict | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         run_warmup: bool = True,
     ) -> Ideogram4Pipeline:
@@ -548,8 +562,11 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         Galaxy (4x8) they need a mesh opened with ``trace_region_size`` >=
         ``required_trace_region_size(mesh_shape)`` (128 MB). A call that names no size runs at
         ``height`` x ``width``, by default the first resolution (512x512 without resolutions). ``run_warmup=False`` skips the warmup: then call ``warmup``
-        yourself before traced requests, or run untraced at any size.
+        yourself before traced requests, or run untraced at any size. ``pipeline_config`` is
+        ``get_pipeline_config(mesh_device.shape)`` unless given.
         """
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = Ideogram4PipelineConfig.default(
             mesh_shape=mesh_device.shape,
             height=height,
@@ -557,8 +574,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             resolutions=resolutions,
             weights_dir=weights_dir,
             qwen_repo=qwen_repo,
-            topology=topology,
-            num_links=num_links,
+            **pipeline_config,
         )
         return cls(device=mesh_device, config=config, run_warmup=run_warmup)
 
@@ -576,8 +592,16 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         """Back-compat factory. Prefer create_pipeline; the tp_axis/num_links/topology now come
         from the mesh-shape preset (tp_axis is ignored, preset is authoritative). Like
         create_pipeline, it warms the configured resolutions unless ``run_warmup=False``."""
+        overrides = {}
+        if num_links is not None:
+            overrides["num_links"] = num_links
+        if topology is not None:
+            overrides["topology"] = topology
         return cls.create_pipeline(
-            mesh_device=mesh_device, weights_dir=weights_dir, num_links=num_links, topology=topology, **kw
+            mesh_device=mesh_device,
+            weights_dir=weights_dir,
+            pipeline_config=cls.get_pipeline_config(mesh_device.shape, **overrides),
+            **kw,
         )
 
     def _tokenize(self, prompt: str):
