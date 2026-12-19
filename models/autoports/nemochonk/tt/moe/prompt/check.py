@@ -531,6 +531,12 @@ def main():
         choices=pipeline_cases.short_schedules(),
         help="Compare T128 input, gather and split DMA schedules against the three-lane control",
     )
+    p.add_argument(
+        "--medium-pipeline",
+        nargs="+",
+        choices=read_channels.medium_schedules(),
+        help="Compare T1024 or T2048 local schedules against the ordinary medium path",
+    )
     p.add_argument("--late-vc", nargs="+", choices=read_channels.CHANNELS)
     p.add_argument(
         "--expert-pipeline",
@@ -542,6 +548,38 @@ def main():
     a = p.parse_args()
     if a.sender_stalls and not (a.expert_pipeline and a.profile and a.stalls):
         p.error("--sender-stalls requires --expert-pipeline with --profile --stalls")
+    if a.medium_pipeline:
+        # Require a clean baseline. controls() inserts the inherited
+        # four-phase pass before the two-phase comparison.
+        options = {
+            "folder",
+            "cache",
+            "rows",
+            "layers",
+            "dual",
+            "phases",
+            "balance",
+            "fast_dual",
+            "expert_vc",
+            "medium_pipeline",
+            "profile",
+            "stalls",
+            "precise_scale",
+        }
+        if not (
+            a.dual
+            and a.rows in ([1024], [2048])
+            and a.phases == [2]
+            and a.balance == [0]
+            and a.fast_dual == [1]
+            and a.expert_vc == ["one"]
+            and (a.profile or not a.stalls)
+            and all(v == p.get_default(k) for k, v in vars(a).items() if k not in options)
+        ):
+            p.error(
+                "Use --medium-pipeline with --dual --rows 1024 or 2048 "
+                "--phases 2 --balance 0 --fast-dual 1 --expert-vc one"
+            )
     if a.short_pipeline and not (
         a.dual
         and a.rows == [128]
@@ -958,19 +996,26 @@ def main():
                         if a.dual or a.input_groups:
                             mode = "dual" if a.dual else "input groups"
                             print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
-                    if a.expert_pipeline and tail_plan == 0:
+                    medium = a.medium_pipeline and phases == 2
+                    if (a.expert_pipeline and tail_plan == 0) or medium:
                         assert phases == 2 and expert_vc == "one"
                         base = read_channels.channel_schedules()["all_late2"]
-                        for name in a.expert_pipeline:
-                            options, pack, first = pipeline_cases.schedules()[name]
-                            settings = dict(
-                                local_reads={**base, **options},
-                                first_norm_rows=first,
-                                normalize_half=first < 128,
-                                profile_sender=a.sender_stalls,
-                            )
+                        for name in a.medium_pipeline or a.expert_pipeline:
+                            if medium:
+                                assert n in (1024, 2048) and tail_plan is None and not a.expert_pipeline
+                                settings = dict(local_plans=True, medium_reads=name)
+                                pack, first = 0, 128
+                            else:
+                                options, pack, first = pipeline_cases.schedules()[name]
+                                settings = dict(
+                                    local_reads={**base, **options},
+                                    first_norm_rows=first,
+                                    normalize_half=first < 128,
+                                    profile_sender=a.sender_stalls,
+                                )
                             with patch.multiple(Prompt, **settings), patch.object(Pipeline, "pack_activation", pack):
-                                print("expert pipeline", name, Prompt.local_reads, pack, first, flush=True)
+                                reads = read_channels.medium_schedules()[name] if medium else Prompt.local_reads
+                                print("expert pipeline", name, reads, pack, first, flush=True)
                                 candidate = run(
                                     mesh,
                                     layer,

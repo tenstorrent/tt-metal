@@ -48,7 +48,7 @@ constexpr uint32_t latent_ring = tile_bytes / (3 * MOE_GROUP * 64);
 #ifdef NEMO_SHORT_LIST
 static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && latent_ring == 32 && ring == 24 && lead == 8);
 #else
-static_assert(latent_ring == 32 && ring == 24 && lead == 8 && rows == 4096);
+static_assert(latent_ring == 32 && ring == 24 && lead == 8 && rows == prompt_rows::local);
 #endif
 static_assert(NEMO_LANE_PLAN == 3 && !MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH);
 #else
@@ -62,6 +62,9 @@ static_assert(k == 32 && (NEMO_DRAM_REORDER == 2 || NEMO_DRAM_REORDER == 3));
 #else
 static_assert(k == 24);
 #endif
+#elif defined(NEMO_MEDIUM_PLAN)
+static_assert(rows == prompt_rows::local && capacity == prompt_rows::groups && MOE_LANES == 3 && MOE_GROUP == 32);
+static_assert(NEMO_LANE_PLAN == 3 && NEMO_PREFER_LANE == 4 && NEMO_LANE_REUSE == 96 && NEMO_TILIZE_LATENT);
 #else
 static_assert(rows > 2048 && rows <= 4096);
 #endif
@@ -96,7 +99,7 @@ static_assert(NEMO_TILIZE_LATENT && NEMO_LANE_REUSE && ring == 24 && latent_ring
 #endif
 #ifdef NEMO_PEER_READS
 #include "peer_reads.hpp"
-static_assert(NEMO_TILIZE_LATENT && lane_reuse::slots == 592 && tile_bytes == 196608);
+static_assert(NEMO_TILIZE_LATENT && lane_reuse::slots == prompt_rows::slots && tile_bytes == 196608);
 #endif
 #ifdef NEMO_LANE_TILER
 #include "lane_tiler.hpp"
@@ -318,7 +321,7 @@ void kernel_main() {
 #endif
     const uint32_t groups = assignment::size(stream, records[0]);
 #ifdef NEMO_LANE_REUSE
-    static_assert(NEMO_LANE_PLAN == 3 && rows == 4096 && sum_panels::rows == 128 && MOE_GROUP == 32);
+    static_assert(NEMO_LANE_PLAN == 3 && rows == prompt_rows::local && sum_panels::rows == 128 && MOE_GROUP == 32);
     auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
 #ifndef NEMO_LANE_DRAIN
 #define NEMO_LANE_DRAIN 0

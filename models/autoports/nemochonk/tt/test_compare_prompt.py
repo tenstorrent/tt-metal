@@ -206,6 +206,23 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[key], case)
             self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
 
+    def test_medium_schedules(self):
+        from .read_channels import available, medium_schedules, prefix_schedules
+
+        cases = medium_schedules()
+        self.assertTrue(cases.keys().isdisjoint(available()))
+        self.assertEqual(cases["medium_plan"], prefix_schedules()["prefix32"])
+        self.assertEqual(cases["medium_peer"], dict(cases["medium_plan"], peer_reads=(3, 3, 2)))
+        self.assertEqual(cases["medium_mix"], dict(cases["medium_peer"], input_mix=2))
+        base = cases["medium_replica"]
+        self.assertEqual(base, dict(cases["medium_mix"], front_replica=1))
+        self.assertEqual(cases["medium_gate"], dict(base, front_gate=True))
+        self.assertEqual(cases["medium_lead"], dict(base, early_odd=16))
+        self.assertEqual(cases["medium_stream"], dict(base, stream_groups=(2, 2, 0)))
+        self.assertEqual(cases["medium_after"], dict(base, stream_groups=(0, 0, 1)))
+        self.assertEqual(cases["medium_full"], dict(base, stream_groups=(2, 2, 1)))
+        self.assertTrue(all(not case.get("front_half") for case in cases.values()))
+
     def test_triple_queue(self):
         from pathlib import Path
         from runpy import run_path

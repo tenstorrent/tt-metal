@@ -59,7 +59,7 @@ void kernel_main() {
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
     uint32_t groups = 0;
 #ifdef NEMO_PREFER_LANE
-    static_assert(NEMO_PLANNER == 4 && MOE_GROUP == 32 && rows == 4096);
+    static_assert(NEMO_PLANNER == 4 && MOE_GROUP == 32 && rows == lane_plan::rows);
     lane_plan::Affinity local;
 #elif defined(NEMO_LANE_PLAN)
     lane_plan::Cursor local;
@@ -222,7 +222,7 @@ void kernel_main() {
 #endif
             if ((i + 1) % width == 0 || i + 1 == rows) {
 #ifdef NEMO_PREFER_LANE
-                static_assert(sum_panels::rows == 128 && lane_plan::marks == 33);
+                static_assert(sum_panels::rows == 128 && lane_plan::marks == 1 + rows / 128);
                 local.mark(records, 1 + i / width);
 #else
                 records[sum_panels::mark(rows) + i / width] = groups;

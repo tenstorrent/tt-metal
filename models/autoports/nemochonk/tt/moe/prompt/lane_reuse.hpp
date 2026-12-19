@@ -10,7 +10,7 @@
 namespace lane_reuse {
 constexpr uint32_t slots = lane_plan::words / lane_plan::stride - lane_plan::header;
 constexpr uint32_t panels = lane_plan::marks - 1;
-static_assert(lane_plan::rows == 4096 && lane_plan::header == 1 && assignment::lanes == 3);
+static_assert(lane_plan::rows == prompt_rows::local && lane_plan::header == 1 && assignment::lanes == 3);
 static_assert((2 * slots + 512) * sizeof(uint32_t) <= 8192);
 
 // 'order' contains halfword offsets relative to the start of the local

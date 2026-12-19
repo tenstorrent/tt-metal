@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "prompt_rows.hpp"
 
 // Split the activation reads between the two dedicated NoCs. The writer
 // remains the sole producer of CB0. It lends the weight reader a subset
@@ -13,7 +14,7 @@ constexpr uint32_t stripe = width / 8 * 2048;
 constexpr uint32_t slots = 196608 / stripe;
 static_assert(noc_mode == DM_DEDICATED_NOC && MOE_LANES == 3 && MOE_GROUP == 32 && MOE_AHEAD == 8);
 static_assert(MOE_PAYLOAD && NEMO_LANE_REUSE && NEMO_LANE_PLAN == 3 && NEMO_PREFER_LANE == 4);
-static_assert(get_compile_time_arg_val(1) == 1776 && get_compile_time_arg_val(2) == 4096);
+static_assert(get_compile_time_arg_val(1) == prompt_rows::groups && get_compile_time_arg_val(2) == prompt_rows::local);
 static_assert((width == 24 && slots == 32) || (width == 32 && slots == 24));
 static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && !MOE_DEFER_SCATTER && !NEMO_TIMING_MASK);
 

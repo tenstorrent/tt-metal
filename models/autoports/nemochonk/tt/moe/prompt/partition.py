@@ -94,7 +94,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         assert full.expert_channel in ("one", "late2") and vc_mode in ("inherit", "one")
         vc_mode = full.expert_channel
     elif full is not None and full.expert_channel is not None:
-        assert full.local_plans and rows == 4096 and vc_mode == "one"
+        assert full.local_plans and (full.medium or rows == 4096) and vc_mode == "one"
         assert full.expert_channel in read_channels.CHANNELS
         vc_mode = full.expert_channel
     readback = getattr(full.b, "vc_readback", None) if full is not None else None
@@ -133,7 +133,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     grid = all_workers.merge(plan)
     capacity = min(10 * rows, (10 * rows + (m - 1) * 512) // m)
     size = (capacity + 1) * 32 * ((m + 17) // 16)
-    large = full is not None and rows > 2048
+    large = full is not None and (rows > 2048 or full.medium)
     subpanels = large and full.subpanels
     if large:
         # Each record holds an expert ID, a count and up to 32 row IDs.
@@ -145,25 +145,26 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert m == 32 and layer.dual and full.planner == 4 and lane_plan == 3 and full.route_rows == 448
             assert full.dram_reorder in (2, 3) and full.local_plans and not Pipeline.read_mode
         else:
-            assert rows == 4096 and m == 32 and layer.dual and full.planner >= 2
+            assert (full.medium or rows == 4096) and m == 32 and layer.dual and full.planner >= 2
         assert not (
             subpanels or full.slot_reuse or full.feed or full.fourth_start or full.reader_store or full.row_gather
         )
         assert not (Pipeline.stages or Pipeline.defer_scatter or Pipeline.w1_lag or Pipeline.balance)
-        assert (
-            lanes == 3
-            and capacity == (3056 if rows == 8192 else 1776)
-            and Pipeline.balance == 0
-            and lane_plan in (1, 2, 3)
-        )
-        # A common header and up to 592 records. Keep CB20 the first
+        expected_groups, expected_bytes = {
+            1024: (816, 18624),
+            2048: (1136, 25856),
+            4096: (1776, 40384),
+            8192: (3056, 69440),
+        }[rows]
+        assert lanes == 3 and capacity == expected_groups and Pipeline.balance == 0 and lane_plan in (1, 2, 3)
+        # A header and one lane of records. Keep CB20 the first
         # allocation on all cores so workers can address the planner.
         header = 2 if rows == 8192 else 1
         lane_size = (((capacity + lanes - 1) // lanes + header) * 68 + 63) // 64 * 64
-        assert lane_size == (69440 if rows == 8192 else 40384)
+        assert lane_size == expected_bytes
         plan_flags = [("NEMO_LANE_PLAN", str(lane_plan))]
         if full.prefer_lane:
-            assert rows == 4096 and lane_plan == 3 and not full.lane_bias
+            assert (full.medium or rows == 4096) and lane_plan == 3 and not full.lane_bias
             plan_flags.append(("NEMO_PREFER_LANE", str(full.prefer_lane)))
         if full.lane_bias:
             assert rows == 4096 and full.local_plans and lane_plan == 3
@@ -299,7 +300,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     # No immutable column in the tilized path. Leave
                     # 16 tiles for CB28 then CB25, and reserve 256 rows
                     # of one stripe in each of CB23 and high CB0.
-                    assert slots == 2 and full.tilize_latent and full.dram_reorder == 3 and rows == 4096
+                    assert slots == 2 and full.tilize_latent and full.dram_reorder == 3
+                    assert full.medium or rows == 4096
                     columns = [(32768, [25, 28]), (98304, [23])]
                 if full.triple_queue:
                     # Three CB0 inputs equal the two 256-row replicas.
@@ -529,7 +531,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     for op in kernels[-2:]:
                         op.defines = [*op.defines, ("NEMO_LANE_TILER", str(full.lane_tilers[0]))]
                 if full.stream_groups:
-                    assert rows == 4096 and split and lane_plan == 3 and len(movers) == 1
+                    assert (full.medium or rows == 4096) and split and lane_plan == 3 and len(movers) == 1
                     up_lead, down_lead, scatter = full.stream_groups
                     lead_mode = up_lead if k == 24 else down_lead
                     if lead_mode:

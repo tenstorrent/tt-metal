@@ -7,6 +7,7 @@ from pathlib import Path
 
 import ttnn
 
+from ... import read_channels
 from ...dense import BF16, args, coords
 from ...gdp.connection import Port
 from ...gdp.prefill_op import cb, compute_config
@@ -88,6 +89,7 @@ class Prompt:
     local_plans = False
     local_reads = None
     short_reads = None
+    medium_reads = None
     plane_issue = 0
     expert_channel = None
     lane_bias = 0
@@ -178,12 +180,22 @@ class Prompt:
             self.dram_reorder = self.dram_reorder or 2
         else:
             assert 1 <= rows <= 4096
-        if self.local_plans and rows in (4096, 8192):
+        self.medium = rows in (1024, 2048) and self.medium_reads is not None
+        reads = self.local_reads if rows == 4096 else None
+        if self.medium:
+            schedules = read_channels.medium_schedules()
+            assert self.local_plans and self.medium_reads in schedules
+            assert layer.dual and Pipeline.phases == 2 and Pipeline.fast_dual and Pipeline.group_rows == 32
+            assert Pipeline.prompt_activation == 1 and Pipeline.channel_mode(rows, 32, True) == "one"
+            assert self.route_rows is None and not (Pipeline.pack_activation or self.profile_sender)
+            reads = schedules[self.medium_reads]
+            self.route_rows = 280 if reads.get("front_gate") else 112
+        if self.local_plans and (rows in (4096, 8192) or self.medium):
             assert layer.dual and Pipeline.balance == 0
-            if rows == 4096 and self.local_reads:
-                self.dram_reorder = self.local_reads.get("dram_reorder", 0)
-                self.lane_bias = self.local_reads.get("lane_bias", 0)
-                self.expert_channel = self.local_reads.get("expert_channel")
+            if reads:
+                self.dram_reorder = reads.get("dram_reorder", 0)
+                self.lane_bias = reads.get("lane_bias", 0)
+                self.expert_channel = reads.get("expert_channel")
             self.lane_plan, self.planner, self.shared_ahead = 3, 4, 1
             self.w2_quarters, self.publish_rows = True, 4
         if self.gate_readers is None:
@@ -198,8 +210,8 @@ class Prompt:
         assert old.dtype == res.dtype == out.dtype and res.dtype in (BF16, ttnn.float32)
         self.fp32_residual = res.dtype == ttnn.float32
         assert not self.fp32_residual or b.precise
-        # These schedules use the 4096-row activation and plan aliases.
-        # Leave every smaller bucket and the wide plan on its own path.
+        # Medium buckets select just the validated combinations by name.
+        # Neither the 4096-row controls nor their class overrides opt them in.
         for name in (
             "lane_reuse",
             "lane_drain",
@@ -241,8 +253,11 @@ class Prompt:
             "register_rms",
             "local_pack",
         ):
-            value = (self.local_reads or {}).get(name, getattr(self, name))
-            setattr(self, name, value if rows == 4096 else 0)
+            if self.medium:
+                setattr(self, name, reads.get(name, 0))
+            else:
+                value = (reads or {}).get(name, getattr(self, name))
+                setattr(self, name, value if rows == 4096 else 0)
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]
         if self.projection_lead:
@@ -390,9 +405,8 @@ class Prompt:
             assert not (self.reader_store or self.row_gather or self.fourth_start)
         if self.expand_rows is None:
             early = self.paired_shared and self.overlap_sum and self.stream_tail and self.parallel
-            self.expand_rows = (
-                64 if early and rows in (2048, 4096, 8192) and self.window == 128 and not self.pair_tail else 0
-            )
+            full_windows = self.medium or rows in (2048, 4096, 8192)
+            self.expand_rows = 64 if early and full_windows and self.window == 128 and not self.pair_tail else 0
         if rows == 128 and self.short_fourth:
             assert self.short_fourth in (3, 24, 48, 96) and self.paired_shared == 1
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -415,7 +429,7 @@ class Prompt:
         # consume the previous panel. CB3 already holds two full rows
         # for the residual combine, so overlap reads during normalization too.
         overlap = (
-            rows in (512, 2048, 4096, 8192)
+            (self.medium or rows in (512, 2048, 4096, 8192))
             and self.paired_shared == 2
             and self.stage_mix == 4
             and self.l1
@@ -439,7 +453,7 @@ class Prompt:
             overlap
             and self.stage_shared
             and self.pipeline_input
-            and rows in (2048, 4096, 8192)
+            and (self.medium or rows in (2048, 4096, 8192))
             and Pipeline.prompt_activation
             and self.packed_shared is None
             and self.w1_pieces is None
@@ -532,9 +546,10 @@ class Prompt:
             or self.assist_input
         ):
             assert self.front_replica in (0, 1, 2)
-            assert rows == 4096 and self.expanded_l1 and self.hidden_reader and self.tilize_latent
+            assert (self.medium or rows == 4096) and self.expanded_l1 and self.hidden_reader and self.tilize_latent
             assert self.packed_split and self.lane_reuse and self.gate_readers == 2
-            assert self.l1 and self.gate_panels and self.stream_plan and self.route_rows == 280
+            assert self.l1 and self.gate_panels and self.stream_plan
+            assert self.route_rows == (112 if self.medium and not self.front_gate else 280)
             assert not (self.projection_lead or self.prefetch or self.tagged_input or self.short_panel)
             assert not (self.early_column or self.feed or self.diagonals or self.subpanels)
             assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.bank_networks or Pipeline.asymmetric)
@@ -590,13 +605,13 @@ class Prompt:
             assert not (self.tagged_input or self.input_mix)
             assert not (self.projection_lead or Pipeline.async_notify)
         if self.peer_reads or self.group_batch or self.push_w1:
-            assert rows == 4096 and self.tilize_latent and self.lane_reuse and self.gate_readers == 2
+            assert (self.medium or rows == 4096) and self.tilize_latent and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.prefer_lane == 4 and self.expanded_l1
             assert not (self.plane_issue or self.row_gather or self.feed or self.prefetch or self.early_column)
             assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.bank_networks or Pipeline.asymmetric)
             assert not (Pipeline.defer_scatter or Pipeline.w1_lag or Pipeline.stages)
         if self.lane_reuse or self.tilize_latent or self.packed_split:
-            assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
+            assert (self.medium or rows == 4096) and self.local_plans and self.lane_plan == 3 and self.planner == 4
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0
             assert self.dram_reorder == 3 and self.lane_reuse in (0, 64, 96, 128)
             assert Pipeline.ahead == 8 and Pipeline.packed(32) and Pipeline.prompt_activation == 1
@@ -1119,7 +1134,7 @@ class Prompt:
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
         for grid, k in [(self.up, 24), (self.down, 32)]:
             # Large W2 windows reuse CB23 for both projection buffers.
-            if k != 32 or self.rows <= 2048:
+            if k != 32 or (self.rows <= 2048 and not self.medium):
                 cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1, self.projection_overlap & 1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
@@ -1204,7 +1219,7 @@ class Prompt:
                             if capture_routed and role(k) == "wide_io.cpp":
                                 k.defines = [*k.defines, ("NEMO_CAPTURE_ROUTED", "1")]
         if self.w2_quarters:
-            assert self.rows in (2048, 4096, 8192) and self.stream_tail and self.panels
+            assert (self.medium or self.rows in (2048, 4096, 8192)) and self.stream_tail and self.panels
             assert self.stage_shared and self.packed_shared and not self.split_shared
             assert self.paired_shared == 2 and self.h == 16
             for k in ks:
@@ -1380,15 +1395,17 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_FOURTH_START", str(self.fourth_start))]
                 if "NEMO_FOURTH_START" in dict(k.defines):
                     k.defines = [*k.defines, ("NEMO_FOURTH_128", "1")]
-        if self.rows > 2048:
-            # The 4096-row path uses sixteen 256-row gathers, twenty
-            # routing counters, and 32 independently signalled reductions.
+        if self.medium:
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_MEDIUM_PLAN", str(self.rows))]
+        if self.rows > 2048 or self.medium:
+            # Compact planner records and eight independent reductions
+            # per semaphore. Medium plans retain 128-row input panels.
             assert self.partitioned and self.overlap_sum and self.stream_tail and not self.half_sum
-            assert (
-                self.route_rows == (448 if self.rows == 8192 else 280)
-                and self.gate_panels
-                and self.projection_ahead == 4
-            )
+            expected = 448 if self.rows == 8192 else 280
+            if self.medium and not self.front_gate:
+                expected = 112
+            assert self.route_rows == expected and self.gate_panels and self.projection_ahead == 4
             assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
@@ -1595,7 +1612,7 @@ class Prompt:
                 if self.half_credit:
                     sender.defines = [*sender.defines, ("NEMO_HALF_CREDIT", "1")]
                 if self.publish_rows > 1:
-                    assert self.rows in (2048, 4096, 8192) and self.links == 2 and window == 128
+                    assert (self.medium or self.rows in (2048, 4096, 8192)) and self.links == 2 and window == 128
                     assert self.publish_rows in (2, 4, 8) and self.pull_rows % self.publish_rows == 0
                     sender.defines = [*sender.defines, ("NEMO_MOE_PUBLISH", str(self.publish_rows))]
                 if pair_tail:

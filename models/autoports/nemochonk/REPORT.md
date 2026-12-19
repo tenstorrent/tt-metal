@@ -1,4 +1,4 @@
-Current item: Find the first expert mismatch for each high-KL prediction | Started 2026-12-19T09:31:28Z | Next: Run 1024- and 2048-row expert schedules on FP32 fixtures | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Benchmark fused medium prompt expert schedules against per-layer FP32 | Started 2026-12-19T09:33:48Z | Next: Qualify the full 16-user KV pool and long-prefix hits | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2233,3 +2233,7 @@ e4e3a3bc2e6, 381 + 8 host tests and launch wiring .037 h. 1797672542 .0436 h. Ne
 | Truncated tool result | .240306/1.483885/89.30 | .198332/.971924/89.88 | 28, 26, 19, 26 | 72/0/2 |
 
 All 1362 cold rows exactly reproduced under instrumentation. At each observed row use FP32 gate calculations starting from either the true residual or the measured one, then substitute normalized shortcut, then actual scores. The changes column counts transitions at each substitution over 4 × 28 expert decisions. For the shared inputs 255 and 258 the layer residual feeding the first different expert set already differs by 3.496% and 3.989% respectively. At the expert output this grows to 8.289% and 9.040%. First changed routes remained at layers 35 and 37 even with one-token prefill. The earliest large errors usually predate the local switch and can include other positions through recurrence. Higher precision for the gate alone cannot fix this. Analysis .026 h after first complete capture.
+
+#### 09:34 UTC • Intermediate prompt experts
+
+CPU route alignment and negative tests passed (382 + 8 checks). The intermediate projection and planner work ran .31 agent h against 1–2 estimated. T1024/2048 routed matrix FPU floors .891/1.366 ms per layer, routed weights 1.568/2.409 ms or 1.449/1.900 ms after same-parity reuse. Predicted useful layer totals across the 28 expert calls 84–94/119–131 ms, giving 24–36 ms expected saving at T2048 vs the 155 ms estimate. Try nine opt-in schedules using ordered group records with 18624/25856-byte plans on the same 32-row panels as T4096. Explicit capacity 816/1136 groups, assigned to three lanes, rounded up independently. CPU results include 124 planner cases, 999 existing descriptor controls, 94 data movement and 42 compute builds. Estimate .04 h integration and .08 h device trials.

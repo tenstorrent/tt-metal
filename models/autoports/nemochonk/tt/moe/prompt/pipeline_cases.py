@@ -453,14 +453,15 @@ def lane_order(experts, lookahead, drain=0, slots=2):
     return order, hits
 
 
-def preferred_lanes(groups, skew):
+def preferred_lanes(groups, skew, slots=592):
     """Keep an expert on its previous lane within the prefix imbalance budget."""
     lanes = [[], [], []]
     previous = {}
+    assert slots in (272, 379, 592) and len(groups) <= 3 * slots
     for i, e in enumerate(groups):
         lane = min(range(3), key=lambda j: len(lanes[j]))
         prior = previous.get(e, lane)
-        if len(lanes[prior]) < min(592, len(lanes[lane]) + skew):
+        if len(lanes[prior]) < min(slots, len(lanes[lane]) + skew):
             lane = prior
         previous[e] = lane
         lanes[lane].append(i)
@@ -477,7 +478,8 @@ def reuse_hits(ids, lookahead, bias, skew=0, drain=0, slots=2):
             groups.append(e)
         counts[e] += 1
     if skew:
-        lanes = [[groups[j] for j in lane] for lane in preferred_lanes(groups, skew)]
+        capacity = {10240: 272, 20480: 379}.get(len(ids), 592)
+        lanes = [[groups[j] for j in lane] for lane in preferred_lanes(groups, skew, capacity)]
     else:
         for i, e in enumerate(groups):
             phase = i % (3 * bias + 1) if bias else i

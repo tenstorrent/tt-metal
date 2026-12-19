@@ -274,7 +274,7 @@ def run(model, args, data):
                 args.progress,
                 suffix,
                 args.trials,
-                experts=args.compare_experts or args.compare_short,
+                experts=args.compare_experts or args.compare_short or args.compare_medium,
                 record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
@@ -432,6 +432,7 @@ def main():
         choices=("all", "channels", "panels", "active"),
         help="Compare T128 planner, W1 lag, PACK and response channels",
     )
+    p.add_argument("--compare-medium", action="store_true", help="Compare T1024 or T2048 split expert programs")
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
@@ -475,6 +476,19 @@ def main():
         p.error("--compare-pipeline needs --compare-experts and --local-plans without --compare-channels")
     if a.compare_channels and not (a.compare_experts and os.getenv("NEMO_LOCAL_PLANS") == "1"):
         p.error("--compare-channels needs --compare-experts and --local-plans")
+    if a.compare_medium and not (
+        a.parts
+        and not (a.compare_experts or a.compare_short or a.suffix or a.record_dsa or a.short_depth)
+        and a.paired_mode is None
+        and not (a.paired_transport or a.paired_expert)
+        and a.lengths in ([1024], [2048])
+        and a.lengths[0] in a.sizes
+        and max(a.sizes) == 4096
+        and a.trials >= 2
+        and os.getenv("NEMO_DUAL") == os.getenv("NEMO_LOCAL_PLANS") == "1"
+        and not os.getenv("NEMO_EXPERT_READ")
+    ):
+        p.error("--compare-medium needs --parts at T1024 or T2048, --dual, --local-plans and two or more trials")
     if a.compare_short and not (
         a.parts
         and not (a.compare_experts or a.suffix or a.record_dsa or a.short_depth)
@@ -583,7 +597,7 @@ def main():
                     fourth=a.compare_fourth,
                     pipeline=a.short_pipeline,
                 )
-            if a.compare_experts or a.compare_short:
+            if a.compare_experts or a.compare_short or a.compare_medium:
                 from .compare_prompt import prepare_experts
 
                 prepare_experts(
@@ -592,6 +606,7 @@ def main():
                     channels=a.compare_channels,
                     pipeline=a.compare_pipeline,
                     short=a.compare_short,
+                    medium=a.lengths[0] if a.compare_medium else 0,
                     hidden=a.compare_hidden,
                 )
             adapter.generator.runtime.sync()
@@ -602,7 +617,11 @@ def main():
             a.context,
             a.cache,
             pool=pool,
-            before_capture=prepare if a.suffix or a.compare_experts or a.compare_short or a.short_depth else None,
+            before_capture=(
+                prepare
+                if a.suffix or a.compare_experts or a.compare_short or a.compare_medium or a.short_depth
+                else None
+            ),
         )
         try:
             if a.layer_check:

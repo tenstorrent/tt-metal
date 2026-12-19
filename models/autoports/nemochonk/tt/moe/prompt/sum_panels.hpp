@@ -14,7 +14,7 @@ constexpr uint32_t rows = 128;
 #endif
 #if NEMO_QUARTER_SUM >= 2
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (32 / rows); }
-#elif defined(NEMO_MOE_LARGE)
+#elif defined(NEMO_MOE_LARGE) && !defined(NEMO_MEDIUM_PLAN)
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (256 / rows); }
 #else
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (128 / rows); }

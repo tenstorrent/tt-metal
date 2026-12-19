@@ -22,7 +22,7 @@ int main() {
     while (std::cin >> count >> lane >> window) {
 #ifdef NEMO_PREFER_LANE
         volatile uint16_t lists[lane_plan::words * 3] = {};
-        uint32_t marks[32], prior[512] = {};
+        uint32_t marks[lane_reuse::panels], prior[512] = {};
         for (auto &m : marks) std::cin >> m;
         lane_plan::Affinity cursor;
         for (uint32_t j = 0, p = 0; j < count; ++j) {
@@ -32,7 +32,7 @@ int main() {
             prior[expert] = off;
             lists[off] = expert;
             lists[off + 1] = j;
-            while (p < 32 && marks[p] == j + 1) cursor.mark(lists, ++p);
+            while (p < lane_reuse::panels && marks[p] == j + 1) cursor.mark(lists, ++p);
         }
         cursor.mark(lists, 0);
         auto records = lists + lane * lane_plan::words;
@@ -67,7 +67,7 @@ int main() {
             default: assert(false);
         }
         assert(records[0] == stored);
-        for (uint32_t j = 1; j <= 32; ++j) std::cout << records[j] << ' ';
+        for (uint32_t j = 1; j <= lane_reuse::panels; ++j) std::cout << records[j] << ' ';
         for (uint32_t j = 0; j < groups; ++j) std::cout << order[j] << ' ';
         std::cout << '\n';
     }
@@ -75,12 +75,16 @@ int main() {
 """
 
 
-def verify(cases, bias, skew=0, drain=0):
+def verify(cases, bias, skew=0, drain=0, rows=4096):
+    assert rows in (1024, 2048, 4096)
+    assert rows == 4096 or (skew == 4 and not (bias or drain))
+    capacity = (rows * 10 + 31 * 512) // 32
     requests, expected = [], []
     for groups, marks in cases:
-        assert len(groups) <= 1776 and len(marks) == 32 and marks[-1] == len(groups)
+        assert len(groups) <= capacity and len(marks) == rows // 128 and marks[-1] == len(groups)
         if skew:
-            lanes = preferred_lanes(groups, skew)
+            lanes = preferred_lanes(groups, skew, (capacity + 2) // 3)
+            assert max(map(len, lanes)) <= (capacity + 2) // 3
             assert max(map(len, lanes)) - min(map(len, lanes)) <= skew
             assert sorted(sum(lanes, [])) == list(range(len(groups)))
         else:
@@ -127,6 +131,8 @@ def verify(cases, bias, skew=0, drain=0):
             "-o",
             str(binary),
         ]
+        if rows < 4096:
+            compiler.append(f"-DNEMO_MEDIUM_PLAN={rows}")
         if bias:
             compiler.append(f"-DNEMO_LANE_BIAS={bias}")
         if skew:
@@ -138,7 +144,7 @@ def verify(cases, bias, skew=0, drain=0):
     assert len(output) == len(expected)
     for row, want, args in zip(output, expected, requests):
         assert list(map(int, row.split())) == want, (bias, skew, args[:3])
-    print(f"Bias {bias}, previous lane budget {skew} passed {len(output)} lane schedules", flush=True)
+    print(f"T{rows} bias {bias}, previous lane budget {skew} passed {len(output)} lane schedules", flush=True)
 
 
 def synthetic():
@@ -149,7 +155,18 @@ def synthetic():
             yield [rng.randrange(choices) for _ in range(count)], marks
 
 
+def medium_cases(rows):
+    rng = random.Random(rows)
+    capacity = {1024: 816, 2048: 1136}[rows]
+    for count in (0, 40, 191, 192, 193, capacity - 3, capacity - 2, capacity - 1, capacity):
+        marks = sorted(rng.randint(min(count, 40), count) for _ in range(rows // 128 - 1)) + [count]
+        for choices in (1, 7, 512):
+            yield [rng.randrange(choices) for _ in range(count)], marks
+
+
 if __name__ == "__main__":
+    for rows in (1024, 2048):
+        verify(medium_cases(rows), 0, 4, rows=rows)
     for bias in (0, *range(7, 17)):
         verify(synthetic(), bias)
     for drain in (4, 5, 6):

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "prompt_rows.hpp"
 #include <cstdint>
 
 namespace lane_plan {
@@ -9,7 +10,7 @@ constexpr uint32_t rows = 8192;
 static_assert(NEMO_SHORT_LIST == 1 || NEMO_SHORT_LIST == 2);
 constexpr uint32_t rows = 128;
 #else
-constexpr uint32_t rows = 4096;
+constexpr uint32_t rows = prompt_rows::local;
 #endif
 constexpr uint32_t capacity = (rows * 10 + 31 * 512) / 32, lanes = 3, stride = 34;
 #ifdef NEMO_SHORT_LIST
@@ -77,7 +78,7 @@ inline void save_prefix(Records records, uint32_t groups) {
 }
 #endif
 #else
-static_assert(words * 2 == (rows == 4096 ? 40384 : 69440));
+static_assert(words * 2 == (rows == 1024 ? 18624 : rows == 2048 ? 25856 : rows == 4096 ? 40384 : 69440));
 #endif
 #endif
 static_assert(lanes * words < (1u << 17));
@@ -130,7 +131,8 @@ struct Cursor {
 // every step so no prefix puts all the work on a single lane.
 struct Affinity {
     static constexpr uint32_t slots = words / stride - header;
-    static_assert(rows == 4096 && slots * lanes == capacity && NEMO_PREFER_LANE > 0);
+    static_assert(rows == prompt_rows::local && slots == prompt_rows::slots && NEMO_PREFER_LANE > 0);
+    static_assert(slots * lanes >= capacity && (slots - 1) * lanes < capacity);
     uint32_t used[lanes] = {};
 
     inline uint32_t take(uint32_t previous) {

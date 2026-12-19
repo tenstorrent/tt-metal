@@ -125,11 +125,11 @@ def bind_schedule(prompt, p, layer, index, settings, rows=4096):
         return op
 
 
-def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hidden=False):
+def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hidden=False, medium=0):
     from .moe.prompt.front import Prompt
     from .moe.prompt.grouped import Pipeline
 
-    rows = 128 if short else 4096
+    rows = medium or (128 if short else 4096)
     if rows not in p.sizes or p.sizes[-1] != 4096:
         raise ValueError("Comparisons require T4096")
     # Populate every additional program cache entry before the first
@@ -138,6 +138,12 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
     # Slot reuse uses the original global plan and is incompatible
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
+    if medium:
+        from .read_channels import medium_schedules
+
+        assert medium in (1024, 2048) and not (pipeline or channels or short or hidden)
+        assert Prompt.local_plans and Prompt.medium_reads is None and Pipeline.expert_vc == "one"
+        p.expert_schedules = {k: dict(medium_reads=k) for k in medium_schedules()}
     if short:
         from .read_channels import active_schedules, short_panels, short_schedules
 

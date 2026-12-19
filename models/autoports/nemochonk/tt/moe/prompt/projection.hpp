@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "prompt_rows.hpp"
 #include "api/compute/tilize.h"
 #include "shared_width.hpp"
 #include "activation.hpp"
@@ -119,7 +120,7 @@ void run() {
 #if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
             // The first two W1 panels are ready. Stage p+2 before
             // consuming the tiles of panel p produced by W1.
-            static_assert(kind == 0 && batch == 4096 && blocks == 1);
+            static_assert(kind == 0 && batch == prompt_rows::local && blocks == 1);
             if (pass == 1 && row % hidden_l1::panel == 0 && row + hidden_l1::inputs * hidden_l1::panel < batch) {
                 pack_reconfig_data_format(24);
                 fast_tilize_init_with_dt<true>(input, 6, 24);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt_rows.hpp"
 #include "../../terminal/prompt_residual.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "shared_width.hpp"
@@ -261,7 +262,7 @@ void kernel_main() {
 #ifdef NEMO_NORM_L1
     // Every helper has the same eight-page CB15 base. Send it once,
     // before any expansion worker receives the first normalized panel.
-    static_assert(helpers == 16 && shared_workers == 16 && NEMO_MOE_WINDOW == 128 && rows == 4096);
+    static_assert(helpers == 16 && shared_workers == 16 && NEMO_MOE_WINDOW == 128 && rows == prompt_rows::local);
     if (!first) {
         notify_expansion(2, get_read_ptr(15));
 #ifdef NEMO_EXPANDED_L1
@@ -395,7 +396,7 @@ void kernel_main() {
             // Semaphore 5 on W1 covers only the first two or four
             // pages from each helper. Semaphore 6 still covers all
             // eight pages, and 7 remains the CB14 base address.
-            static_assert(rows == 4096 && panel == 128 && helpers == 16 && shared_workers == 16);
+            static_assert(rows == prompt_rows::local && panel == 128 && helpers == 16 && shared_workers == 16);
             static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
             if (row == base + NEMO_NORM_PREFIX - helpers + first) {
                 notify_expansion(5);
@@ -466,7 +467,7 @@ void kernel_main() {
             // All 16 producers have drained both writes for every
             // stripe in this half. No producer can enter the next panel
             // until all helpers complete this combine and normalize again.
-            static_assert(panel == 128 && release == 64 && rows == 4096);
+            static_assert(panel == 128 && release == 64 && rows == prompt_rows::local);
 #ifdef NEMO_CAPTURE_ROUTED
             // Preserve the checked intermediate from the actual CB14
             // input to combine. The timed program omits this copy.

@@ -204,6 +204,25 @@ def prefix_schedules():
     return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
 
 
+def medium_schedules():
+    """T1024 and T2048 use native 128-row projection panels and shorter lane lists."""
+    plan = prefix_schedules()["prefix32"]
+    peer = dict(plan, peer_reads=(3, 3, 2))
+    mix = dict(peer, input_mix=2)
+    replica = dict(mix, front_replica=1)
+    return {
+        "medium_plan": plan,
+        "medium_peer": peer,
+        "medium_mix": mix,
+        "medium_replica": replica,
+        "medium_gate": dict(replica, front_gate=True),
+        "medium_lead": dict(replica, early_odd=16),
+        "medium_stream": dict(replica, stream_groups=(2, 2, 0)),
+        "medium_after": dict(replica, stream_groups=(0, 0, 1)),
+        "medium_full": dict(replica, stream_groups=(2, 2, 1)),
+    }
+
+
 def replica_schedules():
     base = prefix_schedules()["prefix32"]
     shared = dict(base, front_half=True, front_gate=True, front_replica=1)

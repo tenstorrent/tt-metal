@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "prompt_rows.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "route_slice.hpp"
 #include "shared_width.hpp"
@@ -97,7 +98,7 @@ inline void stamp_input(uint32_t end) {
 }
 #endif
 #ifdef NEMO_FRONT_REPLICA
-static_assert(batch == 4096 && shared_workers == 16 && NEMO_PROJECTION_PIECES == 4);
+static_assert(batch == prompt_rows::local && shared_workers == 16 && NEMO_PROJECTION_PIECES == 4);
 static_assert(input_panel == 128 || input_panel == 256);
 static_assert(NEMO_FRONT_REPLICA == 1 || NEMO_FRONT_REPLICA == 2);
 // On every W2 core CB23 holds one half of a 512-row replica. The
@@ -534,7 +535,7 @@ void run() {
             static_assert(NEMO_SHARED_AHEAD == 1 && NEMO_SPLIT_SHARED == 1 && NEMO_NORM_L1 == 24);
 #endif
             static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
-            static_assert(norm_rows == 128 && batch == 4096 && blocks == 1 && helpers == 16);
+            static_assert(norm_rows == 128 && batch == prompt_rows::local && blocks == 1 && helpers == 16);
             const bool second = norm_start % norm_rows == NEMO_NORM_PREFIX;
 #else
             constexpr bool second = false;
