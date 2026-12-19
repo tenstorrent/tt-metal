@@ -57,12 +57,18 @@ class Expert(AbstractModuleBase):
         self.w2 = LinearLayer(hidden_dim, dim, has_bias=False)
 
     def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
-        return ttml.ops.swiglu.swiglu(
-            x,
-            self.w1.weight.tensor,
-            self.w2.weight.tensor,
-            self.w3.weight.tensor,
-        )
+        projections = (self.w1, self.w3, self.w2)
+        if all(type(p) is LinearLayer for p in projections):
+            # The fused op reads the weights directly, so it is used only while no projection is wrapped.
+            return ttml.ops.swiglu.swiglu(
+                x,
+                self.w1.weight.tensor,
+                self.w2.weight.tensor,
+                self.w3.weight.tensor,
+            )
+        # A projection is wrapped (a LoRA layer, say): run each one's own forward, or the wrapper would be skipped.
+        gate = ttml.ops.unary.silu(self.w1(x))
+        return self.w2(ttml.ops.binary.mul(gate, self.w3(x)))
 
 
 class _GatherTopK(ttml.autograd.Function):

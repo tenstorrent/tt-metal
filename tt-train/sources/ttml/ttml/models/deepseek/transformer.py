@@ -56,17 +56,40 @@ class DeepSeekMLP(AbstractModuleBase):
             self.w3 = LinearLayer(dim, inter_dim, has_bias=False)
             self.w2 = LinearLayer(inter_dim, dim, has_bias=False)
 
+    def _is_unwrapped(self) -> bool:
+        if self._tp_axis is not None:
+            return (
+                type(self.w1) is ColumnParallelLinear
+                and type(self.w3) is ColumnParallelLinear
+                and type(self.w2) is RowParallelLinear
+            )
+        return type(self.w1) is LinearLayer and type(self.w3) is LinearLayer and type(self.w2) is LinearLayer
+
+    def _composite_forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        gate = ttml.ops.unary.silu(self.w1(x))
+        return self.w2(ttml.ops.binary.mul(gate, self.w3(x)))
+
     def partial_forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
         """The SwiGLU on this rank's slice of the MLP, without the tensor-parallel collectives: across the tp axis its
         output is a partial sum still to be added up, and the gradient it sends ``x`` is partial too."""
-        return ttml.ops.swiglu.swiglu(
-            x,
-            self.w1.weight.tensor,
-            self.w2.weight.tensor,
-            self.w3.weight.tensor,
-        )
+        if self._is_unwrapped():
+            return ttml.ops.swiglu.swiglu(
+                x,
+                self.w1.weight.tensor,
+                self.w2.weight.tensor,
+                self.w3.weight.tensor,
+            )
+        if self._tp_axis is not None:
+            raise NotImplementedError(
+                "DeepSeekMLP.partial_forward cannot run wrapped projections (such as LoRA) across a TP/EP axis; "
+                "use DeepSeekMLP.forward() or disable EP sharding on shared_experts"
+            )
+        return self._composite_forward(x)
 
     def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        if not self._is_unwrapped():
+            # A projection is wrapped (a LoRA layer, say): run each one's own forward, which handles TP collectives.
+            return self._composite_forward(x)
         if self._tp_axis is not None:
             x = replicate_for_tp(x, self._tp_axis, sequence_parallel=False)
         out = self.partial_forward(x)
