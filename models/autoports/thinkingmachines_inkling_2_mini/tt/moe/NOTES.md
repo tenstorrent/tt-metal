@@ -148,6 +148,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:21 | Direct compact row publication and contiguous W2 projections | 0.065 | 0.056 | All six native builds passed, five control streams matched. Host checks simulated 3,264 wave handoffs and all trimmed ring rotations. |
 | 03:24 | Fetch gate and up weights from both NoCs on each active worker | 0.060 | 0.043 | Five native variants passed. The five disabled streams matched. Simulation exercised 2,304 interleavings across all worker roles, trimmed tails, grouped and individual down reads. |
 | 03:27 | Record PACK subtotals in the folded prefill diagnostic | 0.035 | 0.024 | Host timing layout passed at 116 waves. Native builds covered ordinary and paired down stages and all disabled instructions matched. |
+| 03:29 | Cooperative W13 device test and opt-in graph | 0.07 | 0.10 | Device 0.054 h. 384 exact comparisons. Two local processors shortened 2048 rows from 21.60 to 18.69 ms. |
 
 ### Device results on 8f3296e606b
 
@@ -940,3 +941,18 @@ At eight active slots the three writer rows issued 7.96 MB on BRISC against 23.8
 ### Folded stage timing
 
 The optional `--fold-clocks` argument measures PACK time in input conversion, W13 issue, capture and balanced reduction, destination restore, activation, W2 setup, issue, capture and scatter. It reuses the 11 counters at offset 720 in the existing per-worker record page, beyond the 696 W13 samples beginning at word 16. The direct fast launch stays uninstrumented. The reported values include time waiting for UNPACK, MATH and the data movers. Three additional counter updates per W2 product at 20 cycles each would add 0.094 ms to the profiled 2048-row visit.
+
+### Cooperative W13 measurements
+
+At 6ca534ccf9, visits 0 and 5, positive and signed TP, all 384 comparisons against the folded decoder produced identical rank partials and expert sets. This covers both direct and instrumented launches at 1328 KiB per worker with 24 KiB reserved. Median direct time per visit in milliseconds follows.
+
+| Variant | 1 | 17 | 64 | 128 | 256 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Shared W2 | .187 | .811 | 1.392 | 2.227 | 3.872 | 6.398 | 11.470 | 21.599 |
+| Local PACK | .195 | .843 | 1.387 | 2.251 | 3.917 | 6.460 | 11.566 | 21.708 |
+| PACK and BRISC | .195 | .795 | 1.349 | 2.005 | 3.340 | 5.535 | 9.967 | 18.688 |
+| Three processors | .197 | .837 | 1.349 | 2.152 | 3.688 | 6.087 | 10.892 | 20.391 |
+| Remote writes | .195 | .776 | 1.363 | 2.256 | 3.587 | 6.438 | 12.176 | 23.996 |
+| Multicast | .196 | .809 | 1.424 | 2.405 | 3.820 | 7.024 | 13.911 | 26.843 |
+
+At 2048 rows cooperation brought the measured W13 phase from 14.606 to 11.654 ms and held W2 at 5.044 ms. The visit 0 matrix floors are 3.84 and 1.81 ms. Enabling `INK_WIDE_FOLD_DUO` alongside `INK_WIDE_FOLD_DOWN` and `INK_MOE_FOLD` selects PACK and BRISC for chunks padded to 64 rows or more. Ordered, unmasked and ordinary visits retain their original schedules. The CPU selection check covered 4320 combinations of visit, mixed KV, light post, ordered and batch settings plus launch argument binding for five padded widths.

@@ -43,6 +43,7 @@ VARIANTS = (
     "INK_ORDERED_EXPERTS_12",
     "INK_MOE_FOLD",
     "INK_WIDE_FOLD_DOWN",
+    "INK_WIDE_FOLD_DUO",
     "INK_MOE_ALL_ACT",
     "INK_MOE_FINE_A",
     "INK_MOE_MASK_LOW",
@@ -259,6 +260,8 @@ def signed_scaled_front(variant):
 
 def expert_schedule(variant):
     """Folded expert groups occupy the sparse product scratch and supply both terms."""
+    if "INK_WIDE_FOLD_DUO" in variant and "INK_WIDE_FOLD_DOWN" not in variant:
+        raise ValueError("Cooperative W13 scheduling requires the shared W2 schedule")
     if "INK_MOE_FOLD" not in variant:
         if "INK_WIDE_FOLD_DOWN" in variant:
             raise ValueError("Sharing expanded W2 tiles requires folded expert products")
@@ -524,6 +527,7 @@ EXPERT_MASKS = frozenset(
         "INK_MOE_PLANES",
         "INK_MOE_FOLD",
         "INK_WIDE_FOLD_DOWN",
+        "INK_WIDE_FOLD_DUO",
         "INK_MOE_ALL_ACT",
         "INK_MOE_CACHE",
         "INK_MOE_AHEAD",
@@ -558,7 +562,9 @@ def visit_schedule(variant, visit):
         drop = {"INK_ORDERED_EXPERTS_12"}
         restore = ()
         if visit < 12:
-            drop.update(("INK_MOE_FOLD", "INK_WIDE_FOLD_DOWN", "INK_MOE_ROWSEND", "INK_MOE_ALL_ACT"))
+            drop.update(
+                ("INK_MOE_FOLD", "INK_WIDE_FOLD_DOWN", "INK_WIDE_FOLD_DUO", "INK_MOE_ROWSEND", "INK_MOE_ALL_ACT")
+            )
             restore = ("INK_MOE_CACHE", "INK_MOE_AHEAD")
             if "INK_MOE_SINGLE" not in variant:
                 restore += ("INK_MOE_WEIGHT_MASK", "INK_MOE_SEPARATE_LOW", "INK_MOE_WIDE_LOAD")

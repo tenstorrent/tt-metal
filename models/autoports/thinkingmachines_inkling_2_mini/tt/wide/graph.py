@@ -291,6 +291,7 @@ class Workspace:
                 if "INK_WIDE_FOLD_DOWN" in self.variant
                 else {}
             ),
+            **({"fold_grid": True, "fold_coop": 2} if "INK_WIDE_FOLD_DUO" in self.variant and self.rows >= 64 else {}),
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant
