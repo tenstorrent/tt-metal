@@ -91,6 +91,60 @@ def check_gpqa(job, action):
         raise ValueError("GPQA would be context limited")
 
 
+def check_swe(job, action):
+    import hashlib
+
+    from ..eval.common import SAMPLING, TASKS
+    from ..eval.swe_images import REPAIRED, REPAIRED_SHA, STOCK
+
+    run = job / action.action
+    manifest = json.loads((run / "manifest.json").read_text())
+    server = json.loads((job / "server.json").read_text())
+    compare(server, json.loads(manifest["server_config"]), "saved SWE server")
+    compare(launch.NAME, server["model"], "served model")
+    compare(SAMPLING, server["sampling"], "SWE sampling")
+    subset = "short" if action.action == "swe-short" else action.action
+    compare(action.action, manifest["task_set"], "SWE task set")
+    compare(TASKS["swe"][subset], manifest["tasks"], "SWE task order")
+    compare(TASKS["swe"]["revision"], manifest["dataset_revision"], "SWE revision")
+    compare({"swebench": "4.1.0", "mini-swe-agent": "2.4.6"}, manifest["versions"], "SWE harness")
+    compare(2, manifest["model_attempts"], "SWE retry policy")
+    workers = release.PROFILES[action.profile].users
+    if subset == "swe100":
+        workers = 13 if action.profile == "extended" else 12
+        compare(REPAIRED, manifest["image_tag"], "SWE image tag")
+        evidence = manifest["image_evidence"]
+        canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+        compare(REPAIRED_SHA, hashlib.sha256(canonical).hexdigest(), "SWE image inventory")
+        compare(evidence["parquet_sha256"], manifest["parquet_sha256"], "SWE parquet")
+    else:
+        compare(STOCK, manifest["image_tag"], "SWE image tag")
+        compare(None, manifest.get("image_evidence"), "SWE stock images")
+    compare(workers, manifest["workers"], "SWE concurrency")
+
+    config = json.loads((run / "agent.yaml").read_text())
+    compare(config, manifest["agent_config"], "SWE agent file")
+    model = "openai/" + launch.NAME
+    compare(model, manifest["model"], "SWE endpoint model")
+    compare(model, config["model"]["model_name"], "SWE agent model")
+    compare("swe_model.LoggedModel", config["model"]["model_class"], "SWE agent logger")
+    compare({"step_limit": 250, "cost_limit": 0}, config["agent"], "SWE limits")
+    compare(
+        {"run_args": ["--rm", "--network", "bridge"], "container_timeout": "2h"}, config["environment"], "SWE network"
+    )
+    expected = {
+        "temperature": SAMPLING["temperature"],
+        "top_p": SAMPLING["top_p"],
+        "extra_body": {key: SAMPLING[key] for key in ("min_p", "reasoning_effort")},
+        "max_tokens": 16384,
+        "timeout": 1800,
+        "api_base": server["base"] + "/v1",
+        "drop_params": False,
+        "parallel_tool_calls": True,
+    }
+    compare(expected, config["model"]["model_kwargs"], "SWE generation")
+
+
 def check(job, plugin):
     job = job.resolve()
     rev, cmd = invocation(job)
@@ -125,6 +179,8 @@ def check(job, plugin):
     compare(worker(env), worker(actual), "model settings")
     if action.action in release.GPQA:
         check_gpqa(job, action)
+    if action.action in release.SWE:
+        check_swe(job, action)
     return (job.name, rev, action.profile, action.action, len(worker(actual)))
 
 

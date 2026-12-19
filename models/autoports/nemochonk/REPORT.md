@@ -1,4 +1,4 @@
-Current item: Compare B1 sparse overlap with staged and two-wave transfers | Started 2026-12-19T14:24:30Z | Next: Check long expert pipeline and SWE release settings | B1 32768 decode DRAM utilization: 74.789% repeat (1797689449), best unmarked 75.522% at 6.1839 ms (1797688972, 30 steps), best marked 75.585% (1797683699)
+Current item: Check T128 folded GDP, carry and split vocabulary on the full pool | Started 2026-12-19T14:29:20Z | Next: Evaluate grouped query scans at the longest prefixes | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2574,3 +2574,11 @@ Activation and route study .80 agent h total vs 2.4 estimated. 43 comparisons, 2
 | Isolated sampling | 0.000000 | 0.186926 | +0.186926 | — |
 | Unassigned difference | 0.000000 | 0.163308 | +0.163308 | — |
 | Uninterrupted | 13.455909 | 20.129100 | +6.673191 | 66.85% |
+
+1797690233 (.0294 board h). Sparse waves 32 and early index reads compared on a 112-step B1 32768 replay, unmarked. Control 6.1832/6.1800 ms (75.530/75.570%), late16 6.2407, early0 6.2392, early32 6.2357, early64 6.2418. Identical 31360 route IDs per comparison. Two waves saved .0592 ms vs mean unmodified 1797689332 controls across commits. Under either expert schedule the isolated index win did not survive full decode. Retain waves in C6 and the original index read order.
+
+SWE audit estimate .05 agent h. Ensure the release audit checks both harnesses against the actual worker and the saved generation policy. In particular reject an r1 job offered as r2 even with unchanged weights, and require the actual task order, bridge network, server URL, prompt tool settings, generation cap, retry count and agent steps.
+
+SWE release audit .025 h implementation, all 442+8 CPU checks pass. Accepted saved launch policy for 1797644933. Correctly rejected 1797655417 as an r2 job due to its r1 image tag. The report retains the actual r1 score.
+
+1797690339 (.0570 board h), T4096 four-worker multicast on all 28 expert layers with unchanged output bytes. Controls 192.318 and 193.402 ms. Layout alone 198.967 and 200.834 ms, neither won on any layer vs the bracketing mean. Best actual multicast 219.332 ms, worst 231.676. Reject all. Follow-up structural worker study estimate 1.5–3 agent h, aim for 5 ms total versus half_both's 189.76 ms (1797685073) by overlapping the routed stream, shared and TP phases. Standard DSA projection study revised target 365–400 µs per pair, 5.2–8 ms off T4096 subject to validation.

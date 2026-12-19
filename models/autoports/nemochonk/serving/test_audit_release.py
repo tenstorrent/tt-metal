@@ -99,6 +99,61 @@ class RecordedRun(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, r"(model settings|vLLM arguments) differs"):
                             self.run_check()
 
+    def test_swe_policy(self):
+        from ..eval.common import SAMPLING, TASKS
+        from ..eval.swe_images import REPAIRED, STOCK
+
+        dest = self.job / "swe-short"
+        dest.mkdir()
+        server = json.dumps(dict(model=launch.NAME, base="http://localhost", sampling=SAMPLING))
+        (self.job / "server.json").write_text(server)
+        model = "openai/" + launch.NAME
+        generation = dict(
+            temperature=1.0,
+            top_p=1.0,
+            extra_body=dict(min_p=0.005, reasoning_effort="max"),
+            max_tokens=16384,
+            timeout=1800,
+            drop_params=False,
+            api_base="http://localhost/v1",
+            parallel_tool_calls=True,
+        )
+        config = dict(
+            agent=dict(step_limit=250, cost_limit=0),
+            environment=dict(run_args=["--rm", "--network", "bridge"], container_timeout="2h"),
+            model=dict(model_name=model, model_class="swe_model.LoggedModel", model_kwargs=generation),
+        )
+        record = dict(
+            model=model,
+            server_config=server,
+            task_set="swe-short",
+            tasks=TASKS["swe"]["short"],
+            dataset_revision=TASKS["swe"]["revision"],
+            versions={"swebench": "4.1.0", "mini-swe-agent": "2.4.6"},
+            model_attempts=2,
+            workers=16,
+            image_tag=STOCK,
+            agent_config=config,
+        )
+
+        def check(**overrides):
+            (dest / "manifest.json").write_text(json.dumps({**record, **overrides}))
+            (dest / "agent.yaml").write_text(json.dumps(config))
+            audit.check_swe(self.job, release.options([dest.name]))
+
+        check()
+        with self.assertRaisesRegex(ValueError, "task order"):
+            check(tasks=record["tasks"][::-1])
+        with self.assertRaisesRegex(ValueError, "concurrency"):
+            check(workers=8)
+        generation["max_tokens"] -= 1
+        with self.assertRaisesRegex(ValueError, "generation"):
+            check()
+        dest = self.job / "swe100"
+        dest.mkdir()
+        with self.assertRaisesRegex(ValueError, "image inventory"):
+            check(task_set=dest.name, tasks=TASKS["swe"][dest.name], image_tag=REPAIRED, image_evidence={})
+
     def test_view(self):
         def plan(model, tokenizer, port, pages=32):
             return audit.command_line(
