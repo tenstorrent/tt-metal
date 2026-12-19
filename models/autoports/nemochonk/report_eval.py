@@ -4,7 +4,9 @@
 import argparse
 from pathlib import Path
 
-from .serving.analyze import analyze, benchmark, read
+from .eval.common import interval
+from .eval.common import score as task_score
+from .serving.analyze import analyze, benchmark, lines, read
 from .serving.review import review
 from .serving.scan import scan
 
@@ -36,6 +38,51 @@ def device_table(jobs):
         control = job / "unmarked"
         logs.append((control if control.is_dir() else job) / "output.log")
     return benchmark(logs) if logs else {}
+
+
+def gpqa_details(rows, manifest, summary):
+    """Disjoint miss classes, with every capped answer retained in the score."""
+    ids = [row["id"] for row in rows]
+    if not ids or len(set(ids)) != len(ids) or sorted(ids) != sorted(manifest["task_ids"]):
+        raise ValueError("GPQA tasks differ from the manifest")
+    cap = manifest["max_tokens"]
+    groups = {"All": []}
+    for row in rows:
+        if row["domain"] == "All" or not row["domain"]:
+            raise ValueError("Expected a GPQA domain")
+        if row["correct"] != (row["prediction"] == row["gold"] and row["error"] is None):
+            raise ValueError("GPQA answer and recorded score disagree")
+        n = (row["usage"] or {}).get("completion_tokens", 0)
+        length = row["finish_reason"] == "length"
+        if not 0 <= n <= cap or (row["error"] is None and length and n != cap):
+            raise ValueError("GPQA length disagrees with the configured output budget")
+        miss = None
+        if not row["correct"]:
+            if row["error"] is not None:
+                miss = "request"
+            elif length:
+                miss = "length"
+            elif row["prediction"] is None:
+                miss = "format"
+            else:
+                miss = "choice"
+        result = dict(correct=row["correct"], output=n, length=length, miss=miss)
+        groups["All"].append(result)
+        groups.setdefault(row["domain"], []).append(result)
+    if any(value != summary[field] for field, value in task_score(rows).items()):
+        raise ValueError("GPQA task scores disagree with summary")
+    if sum(r["output"] for r in groups["All"]) != summary["output_tokens"]:
+        raise ValueError("GPQA usage disagrees with summary")
+    for domain, group in sorted(groups.items()):
+        yield dict(
+            domain=domain,
+            cap=cap,
+            grade=interval(group, "correct"),
+            output=sum(r["output"] for r in group),
+            limited=sum(r["length"] for r in group),
+            spent=sum(r["output"] for r in group if r["length"]),
+            misses=[sum(r["miss"] == name for r in group) for name in ("length", "format", "choice", "request")],
+        )
 
 
 def measurements(root, table=None):
@@ -87,6 +134,9 @@ def measurements(root, table=None):
         verify=verification,
         flags=flags["flag_counts"],
         report=report,
+        domains=[]
+        if swe
+        else list(gpqa_details(list(lines(root / task / "tasks.jsonl")), read(root / task / "manifest.json"), data)),
     )
 
 
@@ -116,6 +166,25 @@ def render(items):
                 line += f" {grade['correct']}/{grade['n']} | {low:.2%}–{high:.2%} |"
             yield line + " — |"
     yield ""
+    if any(row["domains"] for row in items):
+        yield "| GPQA run | Domain | Score | 95% Wilson | Cap | Hit cap | Output | At cap | Misses by cause |"
+        yield "|---|---|---:|---:|---:|---:|---:|---:|---|"
+        for row in items:
+            for d in row["domains"]:
+                grade = d["grade"]
+                lo, hi = grade["wilson_95"]
+                counts = " / ".join(map(str, d["misses"]))
+                yield (
+                    f"| {row['task']} {row['name']} | {d['domain']} | {grade['correct']}/{grade['n']} | {lo:.2%}–{hi:.2%} | "
+                    f"{d['cap']} | {d['limited']} | {d['output']} | {d['spent']} | {counts} |"
+                )
+        yield ""
+        yield (
+            "At cap counts all tokens from length-limited responses. Misses list capped replies, "
+            "other unparsed answers, wrong letters and request errors in that order. "
+            "Request errors take precedence. All responses remain in the denominator."
+        )
+        yield ""
     yield "No matching card scores were found for these tasks. See [evaluation setup](eval/notes.md)."
     yield ""
     yield "| Run | Workers | Prompt | Cached | Recomputed beyond misses | Preemptions | Outside HTTP (s) | Reply flags |"

@@ -1,4 +1,4 @@
-Current item: Fuse final index remapping with both chronological histograms | Started 2026-12-19T03:49:59Z | Next: Check ties, duplicate IDs and 1M windows before timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Account for GPQA misses and generation budget per domain | Started 2026-12-19T03:52:29Z | Next: Verify eval reconciliation on the completed short checkpoint | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -593,31 +593,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 03:09:57 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1424 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1424 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 03:51:24 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1424 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1424 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,365.0574 API-equivalent · 4,367,435,265 tokens
+$2,437.6484 API-equivalent · 4,496,979,410 tokens
 
-25.9695 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+26.6605 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4356645725 | 4317425304 | 0 | 8093201 | 4364738926 | 2364.4615 | 130.5341 |
+| gpt-6.3-astra | 4485912295 | 4445404840 | 0 | 8370776 | 4494283071 | 2437.0526 | 133.9751 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4359323284 | 4320029036 | 0 | 8111981 | 4367435265 | 2365.0574 | 25.9695 |
+| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1821320787 | 1806265426 | 0 | 2736288 | 1824057075 | 952.4006 | 25.9695 |
+| main | 1872094920 | 1856604543 | 0 | 2815407 | 1874910327 | 979.1811 | 26.6605 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 981484591 | 972419934 | 0 | 2095463 | 983580054 | 545.3037 | 25.8196 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 1016449883 | 1007092074 | 0 | 2174256 | 1018624139 | 564.6695 | 26.4958 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 143430237 | 141804003 | 0 | 357518 | 143787755 | 84.0322 | 3.9044 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 103490809 | 102095573 | 0 | 283805 | 103774614 | 63.3523 | 3.5002 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 25.9395 |
-| Total (elapsed) | 4359323284 | 4320029036 | 0 | 8111981 | 4367435265 | 2365.0574 | 25.9695 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 164923238 | 162997362 | 0 | 419987 | 165343225 | 97.4054 | 4.6004 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 125524953 | 123870493 | 0 | 340999 | 125865952 | 76.4238 | 4.1929 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 26.6248 |
+| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1385,8 +1385,32 @@ $2,365.0574 API-equivalent · 4,367,435,265 tokens
 | Replay rolling projections against matched million-token attention | 2352793 | 2334153 | 0 | 5531 | 2358324 | 1.3040 | 0.0109 |
 | Start DSA projections in spare GDP readers at B1 32768 | 2947455 | 2919650 | 0 | 9072 | 2956527 | 1.7532 | 0.0115 |
 | Review GPQA replies, timeout headroom and streaming telemetry | 6826901 | 6769183 | 0 | 18686 | 6845587 | 3.9169 | 0.0345 |
-| Stage shortcut replicas across latent and gate workers at T4096 | 1296956 | 1284027 | 0 | 4544 | 1301500 | 0.7988 | 0.0062 |
-| Total (elapsed) | 4359323284 | 4320029036 | 0 | 8111981 | 4367435265 | 2365.0574 | 25.9695 |
+| Stage shortcut replicas across latent and gate workers at T4096 | 2773098 | 2746740 | 0 | 11310 | 2784408 | 1.7620 | 0.0150 |
+| Quantify lossless expert exponent compression and reader occupancy | 6861289 | 6813184 | 0 | 11759 | 6873048 | 3.5805 | 0.0203 |
+| Check shared profile clocks and alias handoff in paired DSA preloads | 4287656 | 4261152 | 0 | 9934 | 4297590 | 2.3139 | 0.0181 |
+| Prototype lossless 832-byte expert tile reads at B16 | 23511013 | 23342896 | 0 | 44851 | 23555864 | 12.4761 | 0.0878 |
+| Bound B16 router preparation on spare GDP workers | 1779377 | 1732873 | 0 | 6237 | 1785614 | 1.3147 | 0.0210 |
+| Stage B16 gate and latent inputs in the preceding GDP program | 4236864 | 4082949 | 0 | 17694 | 4254558 | 3.5723 | 0.0341 |
+| Validate T384 DSA four-way score consumption and FIFO credits | 1378682 | 1347124 | 0 | 4539 | 1383221 | 0.9729 | 0.0122 |
+| Audit GPQA cap misses and bound the 32K prefill gap | 4853592 | 4742957 | 0 | 17860 | 4871452 | 3.4967 | 0.0343 |
+| Replay T4096 expert orders against observed panel deadlines | 3768584 | 3713792 | 0 | 14884 | 3783468 | 2.5192 | 0.0253 |
+| Bound lookahead near W2 panel deadlines and verify all 28 layers | 4343985 | 4295889 | 0 | 11640 | 4355625 | 2.5687 | 0.0213 |
+| Stage historical KV on twelve unused DSA cores | 3415226 | 3387940 | 0 | 6503 | 3421729 | 1.8336 | 0.0130 |
+| Bound the 1M DSA selection and KV gather gaps from late windows | 12203488 | 12103309 | 0 | 28153 | 12231641 | 6.7689 | 0.0516 |
+| Interleave exact paired SFPU mask reductions in long DSA | 9820650 | 9759233 | 0 | 21091 | 9841741 | 5.2387 | 0.0417 |
+| Overlap T384 gather mapping and skip unused sparse softmax rows | 2531944 | 2517405 | 0 | 3632 | 2535576 | 1.2686 | 0.0105 |
+| Load B1 expert columns directly on DSA workers after the W1 join | 2679629 | 2669528 | 0 | 2763 | 2682392 | 1.2591 | 0.0135 |
+| Shrink T128 route lists and overlap W2 face reads | 1798263 | 1793632 | 0 | 3905 | 1802168 | 0.9107 | 0.0129 |
+| Model GPQA output-length headroom and simultaneous KV occupancy | 4556223 | 4531138 | 0 | 6481 | 4562704 | 2.2724 | 0.0241 |
+| Pin and audit the extended GPQA cohort on the conversation server | 4923177 | 4905877 | 0 | 7131 | 4930308 | 2.3860 | 0.0254 |
+| Measure remaining B1 GDP critical path from the release markers | 8147358 | 8071586 | 0 | 11920 | 8159278 | 4.3116 | 0.0687 |
+| Release each B1 recurrent head from its own W1 producers | 339739 | 330873 | 0 | 3099 | 342838 | 0.3272 | 0.0244 |
+| Check W1 write ordering and head consumer counts on all 32 workers | 617500 | 605047 | 0 | 2397 | 619897 | 0.4375 | 0.0139 |
+| Check zero-cutoff shortcut against native and all-tied sparse attention | 568941 | 561862 | 0 | 1707 | 570648 | 0.3497 | 0.0150 |
+| Reduce serial W2 release among GDP projection workers | 5982231 | 5912124 | 0 | 9379 | 5991610 | 3.3009 | 0.0443 |
+| Bound million-token DSA selection after the index scan | 9081137 | 8979976 | 0 | 12667 | 9093804 | 4.9080 | 0.0250 |
+| Fuse final index remapping with both chronological histograms | 6103880 | 6054477 | 0 | 10583 | 6114463 | 3.2403 | 0.0236 |
+| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -2822,3 +2846,28 @@ partial last bins, preservation of original candidate IDs
 and scratch canaries. All 303 + 7 CPU tests pass. 0.016 h
 implementation after the study. Compare to the paired
 mask, skew, team-refine and rank-window trace unchanged.
+
+#### Evaluation coverage, Dec 19 03:52 UTC
+
+Reviewed 187 responses in 1797648519, .013 h of .03 h
+estimated so far, plus ledger refresh including 1424 completed
+device jobs. Two more repeat flags in completed solutions
+(recnTTKdBzfuoZ7w7, recwW1A85nfyQpReG) both reproduce prompt
+material, have 489 distinct 24-word spans in their final 512
+words and score correctly. New caps reck4G4xxv3YnpbtQ and
+recl1UtgTVKishAq4 have no final answers. The former has no
+triply repeated 24-word span, the latter revisits the prompt
+and ends with 489 distinct spans. No evidence of looping.
+Estimate .05 h to add per-domain accounting and verify task
+IDs, score reconciliation, cap hits and missing answer counts
+before comparing two budgets. No changes to grading.
+
+03:53 UTC. Added report_eval GPQA rows per subject and
+in total with 95% intervals, output totals, tokens spent
+on capped responses and disjoint miss counts. The report
+verifies task list, recorded answer, token budget, output
+totals and overall and difficulty results before printing.
+Six independent corruption tests and correct capped and
+request-error precedence cases pass. Reproduced 137,647
+outputs in 1797644400 and regenerated its comparison with
+1797644933. 304 + 7 CPU tests pass. Actual .015 h.
