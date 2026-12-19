@@ -1,4 +1,4 @@
-Current item: Check higher-precision shared FFNs over six fixed teachers | Started 2026-12-19T15:27:00Z | Next: Compare GDP gains against the staggered reader control | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
+Current item: Compare distributed expert selection at B16 C32768 | Started 2026-12-19T15:33:35Z | Next: Check T128 gate scheduling and sampling diagnostics | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1934,3 +1934,23 @@ T4096 GDP follow-up estimate 1.6–2.5 agent h, started 15:18, .02–.05 h layer
 Horizon-tail release command, host .04 h estimate and .031 actual. Extract last 130 prediction rows of the original reference in memory. Require original contiguous positions and mask counts and leave the existing full command intact. Independent comparison against the saved capacity_245630 fixture matched all 245760 tokens and mask entries, 130 positions and 136314880 bytes of logits. 453+8 CPU checks. Added the reproduction commands in README. Archived the experiment record from 09:34 to 15:00 with an exact check on all 821 lines.
 
 1797693845 (.0447 h), rotating 16 rows under pooled pilot and pilot lanes at 1M. Compared to the same pilot without rotation, savings in µs per layer at P32768/81920/196608/200704/262144/811008/1044480 of 1772/1762/1505/1451/911/1608/1565. All 49 residual and activation cases exact, all seven cache checks exact. Project 2.7757 s through the last 248 chunks. This comparison shares launch savings with other rolling designs, so use the absolute paired timing when comparing across variants. Host .006 h.
+
+### Shared branch precision
+
+1797694006, 1a774b0df47, .0356 h on device, .006 h review. Wide shared projections, all 2770 restored logit vectors reproduced cold. Strict six-teacher command failed on the three tool cases. KL mean/p95, top 1 in % follow in the same order as the gate study. Short .0009913/.0038142, 98.305. C32768 .0028745/.0057897, 98.340. Agent .0022613/.0090645, 99.414. Tool control .0052498/.0279546, 98.438. Tool reply .0019044/.0104323, 98.472. Clipped .2012956/.7932747, 89.494. Leave this independent change off.
+
+1797694135 (.01945 board h), instrumented B1 C32768 3×10. Control 6.2445/6.2458 ms, one port 6.1994, two ports 50/49/48 kcycles 6.1972/6.2024/6.2133. Midpoint gain .04795 ms vs .0465 measured unmarked in 1797689449. GDP 1.8603→1.8127 ms, attention 1.07985→1.0784, MoE 2.38565→2.3876, dense .3635→.3636. 8400 feedback routes, 262144 logits and both token entries exact. 75.360% at 6.1972 using 4.6702 ms floor, different staging from the pure sparse-waves optimum. Review .008 h.
+
+1797694205 (.0036 h), T384 direct index ties. Exact ordered IDs and heads at P32385/32768/48768/48769/49152. Stress timings with readback 5.6014/5.6699/8.0796/8.0795/6.4793 ms. Ordinary data 1797688022 at those positions 1.6491/1.6539/2.0596/3.1094/3.3513. Keep normal timings separate from adversarial ties.
+
+Estimated .08 host h to centralize the C9 and million C8r schedules behind one release validation flag. Keep all baseline and first candidate checks, extend action coverage, compare settings independently against the queued commands. B16 transfer forecast .33 ms, B1 two-port gains .047 ms, concurrent effects still under test. No release default decision from this wiring change.
+
+### Combined launch and long-cache controls
+
+1797694219 (.0212 h), marked B1 using explicit attention events, no stagger and no sparse expert staging. 30 steps, 4.6702 ms floor. Control 6.4327/6.4289, late16 6.3827, early0/32/64 6.3907/6.3788/6.3822 ms. Attention time .9234→.8525 ms, GDP 2.00575→2.0309. Early32 saves .0520 ms on this baseline, 73.214%. Tokens, 262144 logits and 8400 routes matched. Retain the two sparse waves instead since 1797690233 shows a .0541 ms penalty when both are active on the faster baseline.
+
+1797694295 (.0242 h), paired pilot lanes with three relay slots. Eight exact ranked selections and heads at P811008. Compared with 1797692335, host 12.570→12.406 µs/query, mesh index 8.741→8.381, direct 1.450→1.114 and tail 5.783→5.758. The four-group resident control (1797690784) remains faster at this prefix, 11.032 µs/query. Host review .010 h.
+
+The --tuned launcher resolves each worker using one profile across all measurements. 454+8 CPU checks. Compared the worker environment with the previously composed C9 standard command, C8r million and C9 conversation/extended settings. The first comparison attempted to create two views with the same temporary name and stopped at an existing tekken link. Created independent views, verified all 100/96/98/98 model fields respectively including each view's burst marker. The C8r session commands lack the new transfer mask by design, the two C9 sessions include mask 10. Host integration .035 h. Approval of defaults still depends on served and precision comparisons.
+
+In a separate GDP study, an agent's git apply --check under a scratch path returned invalid path with parent directory components. Another inspection was aborted before dispatch around context rollover. Neither was retried. No recorded automatic approval rejection on these two operations.

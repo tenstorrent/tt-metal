@@ -29,7 +29,14 @@ class Profile:
             return ["--prefix-slots", str(self.snapshots), "--prefix-consumed"]
         return []
 
-    def model(self, *, candidate=False):
+    def model(self, *, candidate=False, tuned=False):
+        if candidate and tuned:
+            raise ValueError("Choose one schedule")
+        optimized = candidate or tuned
+        expert, short = ("front_peer", "dot-five-all") if candidate else ("prefix32", "full64_late2")
+        if tuned:
+            expert, short = "half_both", "carry-low"
+
         # Use native checkpoint exponent groups for routed experts, BF16
         # for shared FFN, and retain the sensitive GDP value projections.
         args = [
@@ -45,14 +52,14 @@ class Profile:
             "4096",
             "--local-plans",
             "--expert-read",
-            "front_peer" if candidate else "prefix32",
+            expert,
             "--short-read",
-            "dot-five-all" if candidate else "full64_late2",
+            short,
             "--ring-kib",
             "149",
             "--rolling-gdp",
             "--gdp-transport",
-            "wave64_lag_compact_x24" if candidate else "wave64",
+            "wave64_lag_compact_x24" if optimized else "wave64",
             "--short-projection",
             "--row-decode",
             "--early-experts",
@@ -75,7 +82,7 @@ class Profile:
                 "--retain-batch",
                 "--reuse-mixed",
                 "--batch-projection",
-                "row12_tall" if candidate else "row12",
+                "row12_tall" if optimized else "row12",
             ]
         if self.name == "million":
             args += [
@@ -85,7 +92,7 @@ class Profile:
                 "--page-order",
                 "xor",
                 "--million-scan",
-                "fused_buffered_adjacent" if candidate else "paired_adjacent",
+                "fused_twin_adjacent" if tuned else ("fused_buffered_adjacent" if candidate else "paired_adjacent"),
                 "--protect-gdp",
                 "half",
             ]
@@ -105,7 +112,7 @@ class Profile:
                 "--coalesce-ms",
                 "12",
             ]
-        if candidate:
+        if optimized:
             args += ["--gdp-short", "fold", "--dense-pipeline", "18", "--vocab-stream", "split"]
             if self.name == "million":
                 args += ["--tp-packets"]
@@ -133,10 +140,22 @@ class Profile:
                     args += ["--prefix-inline", "--prefix-reserve"]
                 else:
                     args += ["--finish-burst", "--cohort-decode", "--cold-finish"]
+        if tuned:
+            args += ["--expert-read-2048", "medium_replica", "--gdp-gains", "2", "--sample-region", "64"]
+            if self.name == "million":
+                args.append("--kv-phase")
+            else:
+                args += ["--sparse-waves", "32"]
+            if self.users == 16:
+                args += ["--batch-transfer", "10"]
+                if self.snapshots:
+                    args += ["--expert-read-1024", "medium_lead"]
+                else:
+                    args.append("--pack-join")
         return args
 
-    def server(self, *, candidate=False):
-        return self.geometry() + self.scheduler() + self.model(candidate=candidate)
+    def server(self, *, candidate=False, tuned=False):
+        return self.geometry() + self.scheduler() + self.model(candidate=candidate, tuned=tuned)
 
 
 POOL_REPLAYS = {"pool-b1": 1, "pool-b16": 16}

@@ -161,6 +161,7 @@ def check(job, plugin):
         serve = release.options(["serve", "--profile", action.profile, "--root", str(action.root)])
         serve.cache = action.cache
         serve.candidate = action.candidate
+        serve.tuned = action.tuned
         options = launch.options(release.command(serve)[1])
         options.stats = job / "steps.jsonl"
         options.log_replies = module in ("evaluate", "check_api")

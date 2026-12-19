@@ -501,13 +501,39 @@ class Release(unittest.TestCase):
                         bool(opt.cold_finish and opt.cohort_decode and opt.finish_burst), name == "standard"
                     )
 
-    def check_commands(self, candidate):
+    def test_tuned_commands(self):
+        self.check_commands(False, tuned=True)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            release.options(["--candidate", "--tuned"])
+        for name, p in PROFILES.items():
+            _, argv = release.command(release.options(["--profile", name, "--tuned"]))
+            switches = [s for s in argv if s.startswith("--")]
+            self.assertEqual(len(switches), len(set(switches)))
+            opt = launch.options(argv)
+            self.assertEqual(
+                (opt.expert_read, opt.short_read, opt.expert_read_2048), ("half_both", "carry-low", "medium_replica")
+            )
+            self.assertEqual((opt.sample_region, opt.gdp_gains), (64, 2))
+            self.assertEqual(bool(opt.pack_join), name == "standard")
+            self.assertEqual(opt.expert_read_1024, "medium_lead" if p.snapshots else None)
+            self.assertEqual(opt.batch_transfer, 10 if p.users == 16 else None)
+            self.assertEqual(opt.sparse_waves, 32 if name != "million" else None)
+            self.assertEqual(bool(opt.kv_phase), name == "million")
+            self.assertEqual(opt.million_scan, "fused_twin_adjacent" if name == "million" else None)
+        _, argv = release.command(release.options(["decode-one", "--tuned"]))
+        solo, _ = offline.resolve(argv)
+        self.assertEqual((solo.sparse_waves, solo.gdp_gains), (32, 2))
+        self.assertFalse(solo.pack_join or solo.batch_transfer)
+
+    def check_commands(self, candidate, tuned=False):
         for action, profiles in release.ACTIONS.items():
             for name in profiles:
                 with self.subTest(action=action, profile=name):
                     argv = [action, "--profile", name]
                     if candidate:
                         argv.append("--candidate")
+                    if tuned:
+                        argv.append("--tuned")
                     if name in ("conversation", "extended") and action in ("stagger", "turns", "accuracy"):
                         argv.extend(["--load-log", "/example"])
                     mod, command = release.command(release.options(argv))
@@ -548,7 +574,7 @@ class Release(unittest.TestCase):
                     if action == "decode-one":
                         self.assertEqual((opt.users, opt.pack_prefill), (1, 0))
                         continue
-                    expected = launch.options(PROFILES[name].server(candidate=candidate))
+                    expected = launch.options(PROFILES[name].server(candidate=candidate, tuned=tuned))
                     ignored = {"cache", "path"}
 
                     def settings(args):

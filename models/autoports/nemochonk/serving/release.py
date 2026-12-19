@@ -58,9 +58,9 @@ def options(argv=None):
     p.add_argument("--load-log", type=Path, help="Saved SWE job for trajectory and teacher session replay")
     p.add_argument("--concurrent", type=Path, help="For standard accuracy, compare 16 users against this solo job")
     p.add_argument("--task-id", default="pydata__xarray-3993")
-    p.add_argument(
-        "--candidate", action="store_true", help="Run the combined schedule under validation on the same pool"
-    )
+    schedules = p.add_mutually_exclusive_group()
+    schedules.add_argument("--candidate", action="store_true", help="Replay the first combined schedule")
+    schedules.add_argument("--tuned", action="store_true", help="Validate the updated schedules at each physical size")
     p.add_argument("--dry-run", action="store_true", help="Show resolved arguments without importing the device stack")
     a = p.parse_args(argv)
     allowed = ACTIONS[a.action]
@@ -83,6 +83,7 @@ def options(argv=None):
 
 def command(a):
     action, profile = a.action, PROFILES[a.profile]
+    schedule = dict(candidate=a.candidate, tuned=a.tuned)
     root = a.root.resolve()
     cache = ["--cache", str((a.cache or root / ".work/cache").resolve())]
     gold = root / "reference/_local"
@@ -91,9 +92,7 @@ def command(a):
     if a.load_log:
         replay = ["--load-log", str(a.load_log.resolve()), "--task-id", a.task_id, "--turn-count", "5"]
     if action == "serve":
-        return "launch", profile.server(candidate=a.candidate) + cache + (
-            ["--port", str(a.port)] if a.port is not None else []
-        )
+        return "launch", profile.server(**schedule) + cache + (["--port", str(a.port)] if a.port is not None else [])
     if action == "http":
         return "spec_sweep", [
             str(gold / "short"),
@@ -102,18 +101,18 @@ def command(a):
             "--release-pool",
             "--record-routes",
             *(["--verify-ids"] if a.verify_ids else []),
-            *profile.model(candidate=a.candidate),
+            *profile.model(**schedule),
             *cache,
         ]
     if action == "api":
-        return "check_api", [str(harness), *profile.server(candidate=a.candidate), *cache, "--diagnostics"]
+        return "check_api", [str(harness), *profile.server(**schedule), *cache, "--diagnostics"]
     if action in ("turns", "stagger"):
-        tests = [*profile.server(candidate=a.candidate), *cache, *replay]
+        tests = [*profile.server(**schedule), *cache, *replay]
         if action == "turns":
             return "check_turns", [*tests, "--generate", "48"]
         return "check_long", [str(gold / "long_32768"), *tests]
     if action in ("probe", *SWE, *GPQA):
-        args = [action, *profile.server(candidate=a.candidate), *cache]
+        args = [action, *profile.server(**schedule), *cache]
         if action in SWE:
             args += ["--swe-python", str(harness / "swe-venv/bin/python")]
             if action == "swe100":
@@ -182,7 +181,7 @@ def command(a):
         measurement = [str(gold / name) for name in ("short", "long_32768", "agent_33811")] + replay
     if a.concurrent:
         measurement.extend(["--concurrent", str(a.concurrent.resolve())])
-    return "offline", [kind, *profile.server(candidate=a.candidate), *cache, "--", *measurement]
+    return "offline", [kind, *profile.server(**schedule), *cache, "--", *measurement]
 
 
 def main():
