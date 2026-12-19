@@ -124,6 +124,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:26 | Include lane-zero prefill and decode comparisons in the same test | 0.01 | 0.006 | Validated argument binding and two- and three-schedule dispatch. |
 | 01:26 | c97e3aa884 folded decode and paired transfers | 0.025 | 0.0150 | All 100 executions passed. The best B1/B16 medians were 120.75/872.65 µs per visit. |
 | 01:29 | Preserve local WO and test folded projections with signed TP | 0.055 | 0.022 | Five native RISC builds passed in each shape, including a grouped narrow router. |
+| 01:36 | Expose FIRST_LOW for tight full-graph L1 | 0.025 | 0.010 | Parent reported insufficient L1 for 40-page prefill at 1328 KiB. 768 checks on host dispatch and visit 24 transition passed with 32 pages. |
 
 ### Device results on 8f3296e606b
 

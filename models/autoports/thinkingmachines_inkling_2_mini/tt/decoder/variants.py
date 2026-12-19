@@ -37,6 +37,7 @@ VARIANTS = (
     "INK_MOE_WEIGHT_MASK",
     "INK_MOE_WIDE_LOAD",
     "INK_MOE_SEPARATE_LOW",
+    "INK_MOE_FIRST_LOW",
     "INK_MOE_MASK_BATCH",
     "INK_MOE_CACHE",
     "INK_MOE_SUM",
@@ -251,6 +252,8 @@ def schedule(variant, rows):
             raise ValueError("Half expert inputs need paired, separately summed W13 and router products")
     if "INK_MOE_WIDE_LOAD" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
         raise ValueError("Four-row loads require masking the expert weights")
+    if "INK_MOE_FIRST_LOW" in variant and "INK_MOE_SEPARATE_LOW" not in variant:
+        raise ValueError("The first high lane requires separate low products")
     if "INK_MOE_SEPARATE_LOW" in variant and ("INK_MOE_WEIGHT_MASK" not in variant or "INK_MOE_MASK_LOW" in variant):
         raise ValueError("Separate low faces require high-only weight masks")
     if "INK_MOE_MASK_BATCH" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
@@ -278,6 +281,7 @@ def schedule(variant, rows):
                 "INK_MOE_WEIGHT_MASK",
                 "INK_MOE_MASK_BATCH",
                 "INK_MOE_SEPARATE_LOW",
+                "INK_MOE_FIRST_LOW",
                 "INK_MOE_WIDE_LOAD",
             )
         )
@@ -451,6 +455,7 @@ def visit_schedule(variant, visit):
         "INK_MOE_MASK_LOW",
         "INK_MOE_WEIGHT_MASK",
         "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_FIRST_LOW",
         "INK_MOE_WIDE_LOAD",
         "INK_MOE_MASK_BATCH",
         "INK_WIDE_GATE_PAIR",
@@ -484,3 +489,9 @@ def paired_cache(variant, visit, raw, kv):
 def worker_l1_bytes(variant):
     """The six-tile controller scratch on the extended history path releases text space."""
     return (1328 if float_history(variant) else 1368) * 1024
+
+
+def small_l1_bytes(variant):
+    """The forty-page wide mask ring uses eight extra ordinary BF16 pages."""
+    separate = "INK_MOE_SEPARATE_LOW" in variant and "INK_MOE_FIRST_LOW" not in variant
+    return 8192 if separate and float_history(variant) else 24576
