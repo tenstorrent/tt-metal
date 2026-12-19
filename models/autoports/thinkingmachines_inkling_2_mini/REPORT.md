@@ -1,4 +1,4 @@
-Current item: verify every layer and decode fork on the faster 12-expanded schedule | started 2026-12-19 04:37:57 UTC | next: compare signed BF16 and scaled projections at 32K | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: test the longest corrected KV schedule that fits 9232 pages | started 2026-12-19 04:39:48 UTC | next: score the three late expert cutoffs and the two QKV formats | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3026,3 +3026,17 @@ Ordinary signed router weights outperformed the extra sign transformation on the
 **Long prefix check.** At 6b50464382d the first configuration with 18 expanded visits and 12 ordered expert visits scored 97.02% on the masked 436 positions (mean KL .004356, p95 .014732) in 26.864 s of prompt execution. Its first change from 2d10ce94aef split24 on the 32K prefix was visit 14, position 290. Of 1,572,864 expert sets, 171072 differed from CPU and 104533 from split24. Binned comparison of the three scheduled cases follows when all have completed. The additional CPU analysis is estimated .05 h.
 
 **Prompt and decode agreement.** Repeat tests.path_precision with the six-ordered 12/24/12 cache schedule of 3b861876e8d. The projection grid, compact B2/4 layout, new ordered prefix, narrow reducer and shared expert input need verification in combination. Estimate .05 device h, .02 h setup. Require independent solo histories, batch branches, resumed logits and all expert sets to match the full-width path. Retained serial prompt execution for diagnostics without packed outputs in the temporary adapter draft. The revised draft passed all 240 visit/bucket combinations and ten hybrid adapter tests.
+
+#### Ordered prefix at 6b50464382d
+
+Device time .1115 h, route and score analysis .028 h. Signed scaled QKV, measured with expert ID recording on a 32K prefix. Every case matched cold and resumed logits at the end of the teacher-forced suffix. These bucket counts begin with the final prompt logit. There are 436 masked predictions overall.
+
+| Schedule | 128 s | 4K s | 32K s | Mean KL | p95 | Top-1 % | 128-position buckets, matches / scored |
+|---|---:|---:|---:|---:|---:|---:|---|
+| mixed18_ordered | 0.1807 | 2.9307 | 26.8635 | 0.00435639 | 0.0147322 | 97.02 | 1/1, 121/128, 125/128, 125/127, 51/52 |
+| mixed18_first | 0.1699 | 2.8827 | 26.5061 | 0.00429079 | 0.0157546 | 96.79 | 1/1, 118/128, 126/128, 126/127, 51/52 |
+| mixed12_first | 0.1803 | 3.0830 | 28.4691 | 0.00405408 | 0.0157864 | 96.79 | 1/1, 120/128, 125/128, 125/127, 51/52 |
+
+The six-visit ordered schedules with 18 and 12 expanded visits had 132331 and 133546 changed sets versus CPU. Both first diverged from the 24-visit ordered split baseline at visit 7, position 23963. Fewer differences cumulatively than the twelve-visit variant did not translate to better top-1. All three are below the 98% target. Agreement in the first 128-token bucket accounts for most of the deficit.
+
+**Long test with 42 paired visits.** Keeping corrections on six more visits costs about 1.8 s at 32K, potentially recovering the early suffix misses associated with late residual error. Test a 6/36/6 layout on the 32K input, signed BF16 QKV, six ordered visits, the exact 108-worker projection grid and resident ordinary attention. Estimate .02 h setup, .07 device h. Cross-check with the short matrix before accepting any long improvement.
