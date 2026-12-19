@@ -40,7 +40,11 @@ constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
 // All the projected columns are in DRAM. CB16 on W2 can therefore
 // use the entire former CB27 region for a rolling three-tile output.
 constexpr uint32_t latent_ring = tile_bytes / (3 * MOE_GROUP * 64);
+#ifdef NEMO_SHORT_LIST
+static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && latent_ring == 32 && ring == 24 && lead == 8);
+#else
 static_assert(latent_ring == 32 && ring == 24 && lead == 8 && rows == 4096);
+#endif
 static_assert(NEMO_LANE_PLAN == 3 && !MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH);
 #else
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
@@ -64,7 +68,7 @@ constexpr uint32_t ring = 2 * lead, readers = MOE_LANES, latent_ring = ring;
 #endif
 static_assert(lead < ring && lead < latent_ring);
 constexpr uint32_t bytes = MOE_GROUP * 64;
-#ifdef NEMO_MOE_LARGE
+#if defined(NEMO_MOE_LARGE) || defined(NEMO_SHORT_LIST)
 constexpr uint32_t stride = 34;
 #else
 constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
@@ -132,7 +136,19 @@ void kernel_main() {
 #endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
-#ifdef NEMO_EARLY_COLUMN
+#ifdef NEMO_SHORT_FACES
+    // This worker just drained the final stores to its own 64-byte
+    // column. Its projection no longer uses CB27, alias of CB16.
+    // Fill the immutable tail of CB16 while the planner is still busy.
+    static_assert(NEMO_SHORT_FACES == 1 || NEMO_SHORT_FACES == 2);
+    static_assert(k == 32 && rows == 128 && readers == 3 && NEMO_SHORT_LIST == 2);
+    static_assert(latent_ring == 10 && lead == 8 && MOE_GROUP == 32 && 65536 + rows * 64 <= tile_bytes);
+    static_assert(!MOE_PAIRS && !MOE_ASSEMBLE_UP && !MOE_LATENT_PUSH && !MOE_READ_MODE);
+    for (uint32_t r = 0; r < rows; ++r) {
+        noc_async_read_one_packet(latent.get_noc_addr(r) + slot * 64, tiles + 65536 + 64 * r, 64);
+    }
+    noc_async_read_barrier();
+#elif defined(NEMO_EARLY_COLUMN)
     // Projection Y has 24 independent 64-byte writers, one per W2
     // worker. Our own stores have drained. CB27 (alias of CB16) and
     // CB25/28 (aliases of CB23) are retired on this worker. The route
@@ -147,7 +163,12 @@ void kernel_main() {
     }
     noc_async_read_barrier();
 #endif
+#if NEMO_SHORT_LIST == 2
+    auto release = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    noc_semaphore_wait_min(release, 1);
+#else
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+#endif
     events::stamp(2);
     if (lane == MOE_LANES) {
 #ifdef NEMO_OVERLAP_SUM
@@ -212,7 +233,13 @@ void kernel_main() {
     static_assert(capacity == lane_plan::capacity && stride == lane_plan::stride && MOE_BALANCE == 0 && !MOE_PAIRS);
     static_assert(list_bytes <= 2 * lane_plan::lanes * lane_plan::words);
     const auto bytes_per_lane = 2 * lane_plan::words;
+#if NEMO_SHORT_LIST == 2
+    static_assert(rows == 128 && NEMO_LANE_PLAN == 3 && MOE_LANES == 3 && MOE_GROUP == 32);
+    const auto needed = lane_plan::bytes_for(assignment::size(lane, *release - 1));
+    noc_async_read(remote(planner, list + lane * bytes_per_lane), list, needed);
+#else
     noc_async_read(remote(planner, list + lane * bytes_per_lane), list, bytes_per_lane);
+#endif
 #else
     noc_async_read(remote(planner, list), list, list_bytes);
 #endif
@@ -319,14 +346,15 @@ void kernel_main() {
     static_assert(lead <= 3 && !MOE_ASSEMBLE_UP && MOE_GROUP == 32);
 #endif
 #ifdef NEMO_TILIZE_LATENT
-#if defined(NEMO_DRAM_REORDER)
+#ifdef NEMO_SHORT_LIST
+    static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && (k == 24 || k == 32));
+#elif defined(NEMO_DRAM_REORDER)
     static_assert(k == 32 && NEMO_DRAM_REORDER == 3);
 #else
     static_assert(k == 24);
 #endif
-    // The projection is over. Its former output space (CB28) is now
-    // the input CB25. A 64-page ring uses four pages per transaction
-    // with three live pages. Every DRAM packet begins on a 64-byte line.
+    // Projection is over. CB25 uses four pages per transaction with
+    // three live pages. Every DRAM packet begins on a 64-byte line.
     auto issue_latent = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = entry[1];
@@ -501,6 +529,13 @@ void kernel_main() {
         }
 #endif
 #endif
+#if NEMO_SHORT_FACES == 2
+        // The seed groups need their own barrier. Subsequent groups
+        // share the barrier and publication point of the W1 gather.
+        if (g >= lead) {
+            return;
+        }
+#endif
         noc_async_read_barrier();
 #if MOE_LATENT_PUSH
         // The first lead entries go into empty slots. After the priming
@@ -526,7 +561,7 @@ void kernel_main() {
     };
 #endif
     if constexpr (k == producer) {
-#if !defined(NEMO_EARLY_COLUMN) && !defined(NEMO_TILIZE_LATENT)
+#if !defined(NEMO_EARLY_COLUMN) && !defined(NEMO_TILIZE_LATENT) && !defined(NEMO_SHORT_FACES)
         for (uint32_t r = 0; r < rows; ++r) {
 #ifdef NEMO_DRAM_REORDER
             if (from_dram(r)) {
@@ -712,7 +747,12 @@ void kernel_main() {
     constexpr bool pending_store = MOE_DEFER_SCATTER && k == 32;
     static_assert(!pending_store || !lag);
 #ifdef NEMO_OVERLAP_SCATTER
+#ifdef NEMO_SHORT_LIST
+    static_assert(k == 32 && lag == 1 && lead == 8 && rows == 128 && NEMO_LANE_PLAN == 3);
+    static_assert(NEMO_SHORT_LIST == 2 && NEMO_TILIZE_LATENT && NEMO_QUARTER_SUM == 3);
+#else
     static_assert(k == 32 && lag == 1 && lead == 8 && rows == 4096 && NEMO_LANE_PLAN == 3);
+#endif
     static_assert(NEMO_OVERLAP_SCATTER == 1 || NEMO_OVERLAP_SCATTER == 2);
 #endif
     auto retire = [&](uint32_t g) {
@@ -736,12 +776,16 @@ void kernel_main() {
             }
             cb_reserve_back(0, k);
             stalls.charge(0);
-#ifdef NEMO_TILIZE_LATENT
+#if defined(NEMO_TILIZE_LATENT) || NEMO_SHORT_FACES == 2
             if constexpr (k == producer) {
                 if (g + lead < groups) {
                     // Immutable rows can be prefetched before waiting
                     // for W1. Publication stays after the common fence.
+#if NEMO_SHORT_FACES == 2
+                    reorder(g + lead);
+#else
                     issue_latent(g + lead);
+#endif
                 }
             }
 #endif
@@ -814,7 +858,13 @@ void kernel_main() {
             stalls.charge(2);
             if constexpr (k == producer) {
                 if (g + lead < groups) {
-#ifdef NEMO_OVERLAP_SCATTER
+#if NEMO_SHORT_FACES == 2
+                    // Ten slots, eight ahead. A wrapped destination belongs
+                    // to g-2. Gathering g-1 already proved all W1 workers
+                    // had consumed it before this iteration issued the reads.
+                    // The gather barrier now covers both input streams.
+                    publish(4, 0, bank);
+#elif defined(NEMO_OVERLAP_SCATTER)
                     // The first eight latents used reorder() above. From
                     // here on the tilizer can run while we scatter g-1.
                     cb_push_back(25, 4);

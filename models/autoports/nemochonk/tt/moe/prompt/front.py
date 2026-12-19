@@ -261,6 +261,8 @@ class Prompt:
         self.short_panel = 0
         self.short_gate = False
         self.short_tail = self.short_dma = 0
+        self.short_list = self.short_tilize = self.short_faces = 0
+        self.short_split_gate = False
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -281,6 +283,10 @@ class Prompt:
                 "channel",
                 "tail",
                 "dma",
+                "lists",
+                "tilize",
+                "faces",
+                "split_gate",
             }
             if "channel" in self.short_reads:
                 assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
@@ -310,6 +316,25 @@ class Prompt:
                     self.window = 32
                 if self.short_tail >= 3:
                     self.packed_shared = True
+            self.short_list = self.short_reads.get("lists", 0)
+            self.short_tilize = self.short_reads.get("tilize", 0)
+            self.short_faces = self.short_reads.get("faces", 0)
+            self.short_split_gate = self.short_reads.get("split_gate", False)
+            if self.short_list or self.short_tilize or self.short_faces or self.short_split_gate:
+                assert self.short_tail == 4 and self.short_dma == 1 and self.short_lag
+                assert self.short_list in (0, 1, 2) and self.short_tilize in (0, 1, 2, 3)
+                assert self.short_faces in (0, 1, 2) and not (self.short_faces and self.short_tilize)
+                assert not (self.short_tilize or self.short_faces) or self.short_list == 2
+                assert not (self.early_column or self.feed or self.tilize_latent or self.reader_store)
+                assert not (self.lane_plan or self.dram_reorder or self.row_gather or self.projection_lead)
+                assert not (
+                    Pipeline.networks or Pipeline.lane_networks or Pipeline.bank_networks or Pipeline.asymmetric
+                )
+                if self.short_split_gate:
+                    # Start with the ordinary short placement. Move just
+                    # the two gate readers per bank to the weight RISC.
+                    assert not self.gate_readers and self.short_panel == 64 and self.paired_shared == 2
+                    self.gate_readers = 2
         if self.plane_issue:
             assert self.plane_issue in (1, 2, 3) and rows in (128, 4096)
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.packet_tiles == 4

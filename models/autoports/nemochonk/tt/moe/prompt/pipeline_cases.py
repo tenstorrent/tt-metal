@@ -8,6 +8,7 @@ def short_schedules():
     front = dict(planner=True, parallel_input=True)
     both = dict(front, lag=True)
     packed = dict(planner=True, lag=True, pack=True)
+    panels = short_panels()
     return {
         "planner": dict(planner=True),
         "front": front,
@@ -30,7 +31,25 @@ def short_schedules():
         "gate32": dict(packed, gate=True, panel=32),
         "gate64": dict(packed, gate=True, panel=64),
         "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
-        **short_panels(),
+        **panels,
+        **{
+            name: dict(panels["tail16-third"], lists=2, faces=mode, split_gate=split)
+            for name, mode, split in (("active-early", 1, False), ("active-faces", 2, False), ("split-faces", 2, True))
+        },
+        **{
+            name: dict(panels["tail16-third"], lists=lists, tilize=tilize, split_gate=split)
+            for name, lists, tilize, split in (
+                ("gate-split", 0, 0, True),
+                ("lane-list", 1, 0, False),
+                ("active-list", 2, 0, False),
+                ("active-split", 2, 0, True),
+                ("active-tilize", 2, 1, False),
+                ("active-overlap", 2, 2, False),
+                ("active-defer", 2, 3, False),
+                ("split-tilize", 2, 1, True),
+                ("split-overlap", 2, 2, True),
+            )
+        },
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

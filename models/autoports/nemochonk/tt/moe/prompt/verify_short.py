@@ -82,7 +82,51 @@ void cb_push_back(uint32_t cb, uint32_t n) {
 struct Waits { void charge(int) {} };
 #include "plane_dma.hpp"
 
+#if NEMO_QUARTER_SUM == 3
+#define NEMO_SHORT_LIST 2
+#define MOE_PAIRS 0
+#define MOE_BALANCE 0
+#define MOE_LANES 3
+#include "lane_plan.hpp"
+#include "assignment.hpp"
+void check_lists() {
+    using namespace lane_plan;
+    static_assert(marks == 1 + rows / sum_panels::rows && capacity == 536);
+    for (uint32_t n = 0; n <= capacity; ++n) {
+        std::vector<uint16_t> list(lanes * words, 0xffff);
+        Cursor cursor;
+        for (uint32_t g = 0; g < n; ++g) {
+            const auto offset = cursor.take();
+            assert(offset == g % lanes * words + (g / lanes + 1) * stride);
+            list[offset] = g;
+        }
+        list[0] = n;
+        for (uint32_t p = 1; p < marks; ++p) list[p] = n * p / (marks - 1);
+        replicate_header(list.data());
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+            const auto base = lane * words;
+            const auto count = assignment::size(lane, n);
+            const auto bytes = bytes_for(count);
+            assert(bytes % 64 == 0 && bytes <= 2 * words && bytes >= 2 * (1 + count) * stride);
+            for (uint32_t p = 0; p < marks; ++p) {
+                const auto mark = list[base + p];
+                assert(mark == list[p]);
+                const auto done = assignment::size(lane, mark);
+                assert(done <= count && assignment::index(lane, done) >= mark);
+                if (done) assert(assignment::index(lane, done - 1) < mark);
+            }
+            for (uint32_t g = 0; g < count; ++g) {
+                assert(list[base + (g + 1) * stride] == assignment::index(lane, g));
+            }
+        }
+    }
+}
+#endif
+
 int main() {
+#if NEMO_QUARTER_SUM == 3
+    check_lists();
+#endif
     Waits waits;
     for (uint32_t n = 0; n <= 179; ++n) {
         for (uint32_t eager = 0; eager <= 2; ++eager) {

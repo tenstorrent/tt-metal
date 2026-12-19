@@ -5,11 +5,18 @@
 namespace lane_plan {
 #ifdef NEMO_WIDE_PLAN
 constexpr uint32_t rows = 8192;
+#elif defined(NEMO_SHORT_LIST)
+static_assert(NEMO_SHORT_LIST == 1 || NEMO_SHORT_LIST == 2);
+constexpr uint32_t rows = 128;
 #else
 constexpr uint32_t rows = 4096;
 #endif
 constexpr uint32_t capacity = (rows * 10 + 31 * 512) / 32, lanes = 3, stride = 34;
+#ifdef NEMO_SHORT_LIST
+constexpr uint32_t marks = 1 + rows / 16, header = 1;
+#else
 constexpr uint32_t marks = 1 + rows / 128, header = (marks + stride - 1) / stride;
+#endif
 #ifdef NEMO_LANE_BIAS
 static_assert(rows == 4096 && NEMO_LANE_BIAS >= 7 && NEMO_LANE_BIAS <= 16);
 constexpr uint32_t period = 3 * NEMO_LANE_BIAS + 1;
@@ -18,7 +25,13 @@ constexpr uint32_t words = ((longest + header) * stride + 31) / 32 * 32;
 static_assert(words * 2 <= 44032);
 #else
 constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride + 31) / 32 * 32;
+#ifdef NEMO_SHORT_LIST
+static_assert(rows == 128 && marks == 9 && header == 1 && capacity == 536 && words * 2 == 12288);
+constexpr uint32_t bytes_for(uint32_t groups) { return ((header + groups) * stride * 2 + 63) / 64 * 64; }
+static_assert(bytes_for(0) >= 2 * marks && bytes_for(179) == 2 * words);
+#else
 static_assert(words * 2 == (rows == 4096 ? 40384 : 69440));
+#endif
 #endif
 static_assert(lanes * words < (1u << 17));
 constexpr uint32_t offset(uint32_t group) {

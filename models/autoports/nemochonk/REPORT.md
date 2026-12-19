@@ -1,4 +1,4 @@
-Current item: Load B1 expert columns directly on DSA workers after the W1 join | Started 2026-12-19T03:33:57Z | Next: Audit compact T128 lists then assess GPQA generation capacity | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Shrink T128 route lists and overlap W2 face reads | Started 2026-12-19T03:34:46Z | Next: Assess generation cap and pool on the GPQA cohort | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2669,3 +2669,18 @@ when paired with projection reads. ASan/UBSan replay verified
 launches and 384 descriptor cases. Time .29 agent h vs .60
 estimated and .007 h integration. Budget .07 h device. Keep
 disabled until the unmarked trace and accuracy checks.
+
+03:35 UTC. T128 shortlist against tail16-third. In
+1797647622 the worker-zero W2 list read took 20.43/21.15 µs,
+with 17.47/29.54 further µs until eight latent groups on
+L5/27. Per-layer planner fanout 2,474,496 bytes shared across
+48 reads, down to 589,824 with three lane lists and ~253,366
+for populated records. The 28 FP32 panels average 228.68 groups
+and 614.7 µs of routed weights at peak. Splitting gate and
+latent responses onto both networks lowers the 45.51 µs busiest
+tiler bound to 27.31. Test with early gather, overlapped faces
+and a separate tilize path. Expect 25–65 µs/layer, .7–1.82 ms
+at T128. Checked 506 synthetic and 28 recorded panels, 816
+delay schedules, 215 older bodies and all legal latent counts
+0–536 on 24 workers. Agent .35 h vs .50 estimated, integration
+.006 h, board budget .04 h. Prior direct B1 host tests 301+7.

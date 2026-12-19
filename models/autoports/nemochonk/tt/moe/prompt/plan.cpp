@@ -32,7 +32,7 @@ void kernel_main() {
 #endif
     events::stamp(1);
 #endif
-#ifdef NEMO_MOE_LARGE
+#if defined(NEMO_MOE_LARGE) || defined(NEMO_SHORT_LIST)
     constexpr uint32_t stride = 34;
 #ifdef NEMO_WIDE_PLAN
     static_assert(MOE_GROUP == 32 && rows == 8192 && NEMO_PLANNER == 4);
@@ -140,8 +140,13 @@ void kernel_main() {
                         offset = local.take(offset);
                         ++groups;
 #elif defined(NEMO_LANE_PLAN)
+#ifdef NEMO_SHORT_LIST
+                        static_assert(stride == lane_plan::stride && rows == 128 && lane_plan::rows == rows);
+                        static_assert(NEMO_LANE_PLAN == 3 && sum_panels::rows == 16 && lane_plan::marks == 9);
+#else
                         static_assert(
                             stride == lane_plan::stride && rows == lane_plan::rows && sum_panels::rows == 128);
+#endif
                         offset = local.take();
                         ++groups;
 #else
@@ -231,9 +236,18 @@ void kernel_main() {
 #endif
 #endif
     asm volatile("fence" ::: "memory");
+#if NEMO_SHORT_LIST == 2
+    // One producer and one signal on each worker. Encode the global
+    // count so each reader can fetch only its populated lane prefix.
+    static_assert(lane_plan::capacity == 536 && NEMO_PLAN_WORKERS == 56);
+#endif
     for (uint32_t i = 0; i < NEMO_PLAN_WORKERS; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(1 + i);
+#if NEMO_SHORT_LIST == 2
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), groups + 1);
+#else
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), 1);
+#endif
     }
     noc_async_atomic_barrier();
     events::flush(1);

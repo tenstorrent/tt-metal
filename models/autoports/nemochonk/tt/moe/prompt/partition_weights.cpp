@@ -29,7 +29,7 @@
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
     static_assert(96 % MOE_PACKET_TILES == 0 && packet <= 16384);
-#ifdef NEMO_MOE_LARGE
+#if defined(NEMO_MOE_LARGE) || defined(NEMO_SHORT_LIST)
     constexpr uint32_t stride = 34;
 #else
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;

@@ -173,6 +173,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             lane_size = ((longest + header) * 68 + 63) // 64 * 64
             assert lane_size <= 44032
             plan_flags.append(("NEMO_LANE_BIAS", str(full.lane_bias)))
+    if full and full.short_list:
+        # 179 local groups plus a header holding the global count and
+        # eight 16-row cutoffs. The rows inside each record stay ordered.
+        assert rows == 128 and m == 32 and capacity == 536 and lanes == 3
+        assert layer.dual and full.planner == 4 and full.short_tail == 4 and full.short_lag
+        assert not (lane_plan or Pipeline.balance or Pipeline.pairs or Pipeline.stages)
+        lane_plan = 3
+        lane_size = (((capacity + lanes - 1) // lanes + 1) * 68 + 63) // 64 * 64
+        assert lane_size == 12288
+        plan_flags = [("NEMO_LANE_PLAN", "3"), ("NEMO_SHORT_LIST", str(full.short_list))]
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -439,7 +449,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         wr,
                         moe=full is not None,
                         group_rows=m,
-                        stages=3 if full and full.short_lag else None,
+                        stages=3 if full and full.short_lag and not lane_plan else None,
                     ),
                 ]
             )
@@ -452,8 +462,15 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                 if full.lane_drain:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LANE_DRAIN", str(full.lane_drain))]
-                if full.tilize_latent:
+                if full.tilize_latent or full.short_tilize:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
+                    if k == 32 and full.short_tilize >= 2:
+                        kernels[-1].defines = [
+                            *kernels[-1].defines,
+                            ("NEMO_OVERLAP_SCATTER", str(full.short_tilize - 1)),
+                        ]
+                if k == 32 and full.short_faces:
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SHORT_FACES", str(full.short_faces))]
             if configure_vc:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
@@ -501,6 +518,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ("NEMO_L1_PROJECTION", "1"),
                     ("NEMO_MOE_WINDOW", str(full.window)),
                 ]
+                if full.short_split_gate:
+                    assert rows == 128 and full.short_panel == 64 and full.paired_shared == 2
+                    kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_PANEL", str(full.short_panel))]
         kernels.append(
             kernel(
                 "partition_compute.cpp",
@@ -517,7 +537,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(pack_activation))]
-        if k == 32 and lane_plan and full.tilize_latent:
+        if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
