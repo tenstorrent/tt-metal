@@ -302,7 +302,7 @@ class Prompt:
         self.context = context
         self.workspace = Workspace(backbone.mesh, rows, variant)
         self.boundary = len(VISITS)
-        if "INK_LIGHT_LATE" in variant:
+        if "INK_LIGHT_LATE" in variant or "INK_LIGHT_POST" in variant:
             self.boundary = paired_visits(variant)
             # Identical activation buffers, fabric and page tables.
             # Only the per-kernel descriptors change across this visit.

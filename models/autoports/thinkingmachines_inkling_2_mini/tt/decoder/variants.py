@@ -13,6 +13,7 @@ VARIANTS = (
     "INK_PAIR_FIVE",
     "INK_PAIR_SIX",
     "INK_LIGHT_LATE",
+    "INK_LIGHT_POST",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
     "INK_NINTH_BIT",
@@ -353,8 +354,14 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
-    if "INK_LIGHT_LATE" not in variant:
+    retain = "INK_LIGHT_POST" in variant
+    if not retain and "INK_LIGHT_LATE" not in variant:
         return variant
+    if retain:
+        needed = {"INK_QKV_SIGNS", "INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
+        conflicts = {"INK_LIGHT_LATE", "INK_HALF_WO", "INK_HALF_MLP", "INK_BYTE_KV"}
+        if not needed.issubset(variant) or conflicts.intersection(variant):
+            raise ValueError("A signed split needs four BF16 lane sums and ordinary dense and expert operands")
     n = paired_visits(variant)
     if not 0 < n < 48 or "INK_HALF_QKV" in variant:
         raise ValueError("A split needs an interior boundary and shared BF16 weight storage")
@@ -367,14 +374,6 @@ def visit_schedule(variant, visit):
         "INK_WO_MASK_PAIR",
         "INK_WO_MASK_WAVE",
         "INK_WO_MASK_PIPE",
-        "INK_LOCAL_QKV",
-        "INK_LANE_QKV",
-        "INK_FOLD_QKV",
-        "INK_EXPAND_LOOP",
-        "INK_EXPAND_MASK",
-        "INK_EXPAND_UNROLL",
-        "INK_QKV_PAIR",
-        "INK_QKV_LOAD",
         "INK_FLOAT_ATTN",
         "INK_HEAD_PLANES",
         "INK_HEAD_VECTOR",
@@ -392,8 +391,21 @@ def visit_schedule(variant, visit):
         "INK_MOE_WEIGHT_MASK",
         "INK_MOE_MASK_BATCH",
         "INK_WIDE_GATE_PAIR",
-        "INK_ROW_LOCAL",
     }
+    if not retain:
+        drop.update(
+            {
+                "INK_LOCAL_QKV",
+                "INK_LANE_QKV",
+                "INK_FOLD_QKV",
+                "INK_EXPAND_LOOP",
+                "INK_EXPAND_MASK",
+                "INK_EXPAND_UNROLL",
+                "INK_QKV_PAIR",
+                "INK_QKV_LOAD",
+                "INK_ROW_LOCAL",
+            }
+        )
     return tuple(k for k in variant if k not in drop)
 
 

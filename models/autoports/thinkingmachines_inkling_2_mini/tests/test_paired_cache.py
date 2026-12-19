@@ -10,6 +10,7 @@ from ..tt.decoder.variants import (
     float_history,
     paired_cache,
     paired_visits,
+    schedule,
     visit_schedule,
     wide_attention_options,
 )
@@ -67,6 +68,32 @@ class TestPairedCache(unittest.TestCase):
             actual = visit_schedule(base + rounding, v)
             self.assertEqual(actual, base + rounding if v < 24 else base)
             self.assertEqual(paired_visits(actual), 24)
+
+    def test_signed_split(self):
+        base = self.base + ("INK_PAIR_FOUR", "INK_LIGHT_POST")
+        required = ("INK_QKV_SIGNS", "INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV")
+        extra = ("INK_FOLD_QKV", "INK_EXPAND_LOOP", "INK_ROW_LOCAL", "INK_QKV_LOAD", "INK_QKV_PAIR")
+        temporary = ("INK_FLOAT_ATTN", "INK_MOE_PLANES", "INK_HALF_RNE", "INK_ALIGNED_HALF_RNE", "INK_LOCAL_WO")
+        for rows in range(1, 17):
+            early = schedule(base + required + extra + temporary, rows)
+            for visit in range(48):
+                actual = visit_schedule(early, visit)
+                self.assertEqual(actual, early if visit < 24 else early[: -len(temporary)])
+                self.assertEqual(cache_planes(actual, visit), 8 if visit < 24 else 4)
+                self.assertEqual("INK_EXPAND_LOOP" in actual, rows == 1)
+                self.assertEqual("INK_FOLD_QKV" in actual, rows == 1)
+                self.assertTrue(set(required + extra[2:]).issubset(actual))
+        for opt in required:
+            with self.assertRaises(ValueError):
+                visit_schedule(base + tuple(k for k in required if k != opt), 24)
+        for opt in ("INK_LIGHT_LATE", "INK_HALF_MLP", "INK_HALF_WO", "INK_BYTE_KV", "INK_HALF_QKV"):
+            with self.assertRaises(ValueError):
+                visit_schedule(base + required + (opt,), 24)
+        for opt in ("INK_EXPAND_MASK", "INK_EXPAND_UNROLL"):
+            with self.assertRaises(ValueError):
+                schedule(base + required + extra + (opt,), 1)
+            with self.assertRaises(ValueError):
+                schedule(base + required + (opt,), 1)
 
     def test_compact_schedule(self):
         base = self.base + ("INK_FLOAT_ATTN", "INK_PAIR_ALL")

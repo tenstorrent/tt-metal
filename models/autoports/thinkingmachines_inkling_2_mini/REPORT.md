@@ -1,4 +1,4 @@
-Current item: precompute sparse QKV masks for one token | started 2026-12-19 01:02:02 UTC | next: check compact storage speed and late-visit arithmetic | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: keep signed QKV through a switch to cheaper attention and experts | started 2026-12-19 01:03:18 UTC | next: verify 32K routing with the new tiled schedule | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,7 +25,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 365 completed jobs through 2026-12-19 00:56:03 UTC. Total 8.6059 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 371 completed jobs through 2026-12-19 01:02:40 UTC. Total 8.7156 device hours.
 
 <!-- measured-costs -->
 
@@ -3026,3 +3026,7 @@ At 29687ed86f0 (9.3 s board), the original, reverse face loop and gather expansi
 Estimate .045 h to precompute all eight 16-bit masks per invocation. Replace each compare/merge with a single bitwise AND. Each worker writes 73,728 bytes and reads 9,216, at least 5184 cycles at one 16-byte transfer per cycle. Eliminating two cycles for each of the 2304 destination rows would save 3.41 µs per visit, .164 ms per step. Try both one face at a time and four unrolled faces. Keep the complete overlap test and compare the fastest valid loop in the fused decoder.
 
 40ccc1a3e16 passed the first 8-bit compact global decode, batch, cold and resume comparisons. Its 4 timing repeats for wide failed the multiple-of-eight trace requirement after .0133 h board. B1 at 32K on this global visit rose from 351 to 1838 µs. The alternate 9-bit and pipelined formats need separate measurements.
+
+At 34c2a8a5a64 (.030 h device) scaled output projection with signed TP and four ordinary QKV lane partials gave no SWE selection differences at any of 51,168 positions × visits. Score on 1066 .00000483/.00001767/100%. On 553 short .00012978/.00003539/100%, 89 changed sets beginning at visit 26. All chunk, solo and batch logits matched exactly, 579 / 1066 inputs .86555 / 1.40028 s and B1/B16 512 20.0682/132.2108 ms, 1024 20.0968/140.9864 ms. Speed impact at 1024 +.018 / +.078 ms vs 326955009f8. This build predates the fix to half-word ties. Measure again on the corrected conversion with the distributed speed options (.04 device h). Expect step within 1% of the ordinary projection at the same settings.
+
+**Retain signed QKV in the second half.** The sign-adjusted QKV matrix is shared across visits. Its cancellation requires four independent lane groups, so the ordinary light schedule is ineligible. Test a new schedule that retains the signed projection including the masked weights, its input and partial sum order in both segments. It changes the controller, attention, O and expert projections at visit 24, retaining the masked router and TP signs. First 24 visits should match 8b02e48168f exactly, including expert IDs. Total KV bytes at 1M are identical to six planes in every visit, while at 32K eight full global visits split evenly between four and eight planes. At B1 512 estimate ~14.6 ms using the midpoint of 18.27 ms (corrected) and ~10 ms (fast) plus .45 ms for retaining the folded products. Estimate .045 h coding and .04 h device.
