@@ -15,6 +15,7 @@ MODES = (
     "tp_history",
     "tp_unmarked",
     "scan",
+    "dsa_tall",
     "batch",
     "single",
     "ahead",
@@ -41,6 +42,10 @@ MODES = (
 def plan(mode, batch, contexts):
     if mode == "instrumentation":
         return [("unmarked", {}), ("profiled", {})]
+    if mode == "dsa_tall":
+        if batch != 16:
+            raise ValueError("Tall DSA projections require B16")
+        return [("control", {}), *((f"tall{depth}", {"*.tall_projection": depth}) for depth in (4, 6, 8))]
     if mode == "scan":
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")

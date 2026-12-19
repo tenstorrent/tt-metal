@@ -20,6 +20,7 @@ class Compare(unittest.TestCase):
             ("tp_history", 1, 1048576),
             ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
+            ("dsa_tall", 16, 32768),
             ("batch", 16, 32768),
             ("networks", 16, 32768),
             ("route_input", 16, 32768),
@@ -44,6 +45,7 @@ class Compare(unittest.TestCase):
                     histogram=0,
                     batch_digits=0,
                     scan_trial=0,
+                    tall_projection=0,
                 )
                 for _ in range(8)
             ]
@@ -96,6 +98,14 @@ class Compare(unittest.TestCase):
                         self.assertTrue(all(getattr(x, field) == original[id(x)][field] for x in by_kind[symbol]))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
+
+    def test_tall_projection(self):
+        variants = schedules.plan("dsa_tall", 16, [32768])
+        self.assertEqual(variants[0], ("control", {}))
+        self.assertEqual([v["*.tall_projection"] for _, v in variants[1:]], [4, 6, 8])
+        for batch in (1, 2, 4, 8):
+            with self.assertRaises(ValueError):
+                schedules.plan("dsa_tall", batch, [32768])
 
     def test_batched_options(self):
         model = SimpleNamespace(

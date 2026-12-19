@@ -58,7 +58,14 @@ void kernel_main() {
 #ifdef DSA_GATHER
         // Raw x and normalized x have disjoint consumer groups. All workers
         // consume the down input. Only 16 readers touch the leader on down.
+#ifdef NEMO_DSA_TALL
+        // The normalized stripe is the largest single transfer. Its 16
+        // tiles fit exactly in a single 16 KiB NoC burst.
+        static_assert(users == 16 && rows == 16 && groups == 1 && up == 3 && dk == 32 && down == 4);
+        static_assert(16 * rows * 64 == 16384);
+#else
         static_assert(users <= 16 && dk == 32 && down == 4 && rows <= 8);
+#endif
         constexpr uint32_t workers = 24, peers = 7 + users;
         const bool normalized = slot >= 16 && slot < 22;
         const uint32_t tiles = pass ? 2 : normalized ? 16 : 6;

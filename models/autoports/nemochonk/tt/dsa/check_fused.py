@@ -152,6 +152,7 @@ def run(mesh, args, order=None):
             pipeline,
             batch_digits,
             scan_trial,
+            tall_projection,
         ) in product(
             args.modes,
             indices,
@@ -168,7 +169,11 @@ def run(mesh, args, order=None):
             args.kv_pipeline,
             args.batch_digits,
             args.scan_trial,
+            args.tall_projection,
         ):
+            layer.stage.tall_projection = tall_projection
+            if any(args.tall_projection):
+                print("tall projection depth", tall_projection, flush=True)
             layer.stage.scan_trial = scan_trial
             if any(args.scan_trial):
                 print("scan trial", scan_trial, flush=True)
@@ -365,6 +370,14 @@ def main():
     )
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
+    parser.add_argument(
+        "--tall-projection",
+        type=int,
+        nargs="+",
+        choices=(0, 4, 6, 8),
+        default=[0],
+        help="B16 projection weight depth with one 16-row group. Start with zero for the two-group control.",
+    )
     parser.add_argument("--projection-vc", nargs="+", type=int, choices=range(13), default=[0])
     parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2, 3))
     parser.add_argument(
@@ -400,6 +413,17 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.tall_projection) and (
+        args.tall_projection[0]
+        or args.batch != 16
+        or args.modes != ["heads_bins"]
+        or args.schedules != [2]
+        or not args.check_cache
+        or not args.profile
+    ):
+        parser.error(
+            "Use --tall-projection 0 N with --batch 16 --modes heads_bins --schedules 2 --check-cache --profile"
+        )
     if any(args.scan_trial):
         if args.scan_trial[0] or not args.check_cache or not args.profile or max(args.positions) >= 131072:
             parser.error("Use --scan-trial 0 N with --check-cache --profile at positions below 131072")

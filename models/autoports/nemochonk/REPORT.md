@@ -1,4 +1,4 @@
-Current item: Validate current release layers, add batch-specific device timings | Started 2026-12-19T02:09:54Z | Next: Inspect prefix32 accuracy and cold latency then HTTP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Compare prefix32 cold runs and model larger projection tiles in DSA | Started 2026-12-19T02:12:03Z | Next: Profile B16 DSA and inspect HTTP times | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1824,3 +1824,21 @@ and +.222 ms. Dispatch time share from prompt calls .20%
 and 6.88%. Use the unmarked passes of timing pairs to avoid
 including the cycle-counter overhead. These are preliminary
 controls until the missing buckets are measured.
+
+02:12 UTC. 150c04e8f2 1797646136, 54 s. Selected prefix32,
+early TP 5 and split expansion 16 reproduce 1797643714
+bitwise across all 1920 teacher logits vectors. Agent mean
+KL .002318, p95 .006983 and top-1 99.22%. 1797646190,
+~100 s, cold 128/4096/32768 46.849/419.607/3665.403 ms,
+FPU 5.22/18.97/17.64%. Three cold outputs and all eight
+extension route tensors exactly match 1797643955.
+
+02:12 UTC. Estimate .30 h, .145 agent h to design and
+test B16 DSA projection tile height 16. Keep K order,
+use 4/6/8 blocks of 32 tiles in the weight FIFO. At
+59.375 GB/s/bank with two tags per reader, model predicts
+control 59.61 µs (observed 59.44 max). At 2/3 cost per
+pair of T8 slices expect 3.21/9.84/10.16 µs saved per
+layer, before contention. ASan/UBSan confirmed product,
+packet and row order. 286+7 CPU checks. Budget .10 h
+to check on device including paired replay if it gains.

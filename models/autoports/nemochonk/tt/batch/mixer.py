@@ -85,7 +85,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
         assert batch_gather == 5 and not trial.unpack and stage.inflight == 2
     # The paired recurrence still processes two users per worker. W1 and
     # W2 can use one 16-row activation tile and a 16-row collector stride.
-    projection_rows = 16 if tall else rows
+    dsa_depth = stage.tall_projection if sparse and batch == 16 else 0
+    if dsa_depth:
+        assert dsa_depth in (4, 6, 8) and gather and stage.batch_mode == 2
+        assert not layer.bfp8 and layer.readers == 3 and layer.cols == 3 and stage.out_k == 32
+    projection_rows = 16 if tall or dsa_depth else rows
     readout = [("NEMO_TILED_READOUT", str(projection_rows))] if tiled else []
     if pull_readout:
         readout.append(("NEMO_PULL_READOUT", "1"))
@@ -106,7 +110,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
     early = None
     profile = (stage.index_timing if sparse else getattr(stage, "batch_profile", None)) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
-    depth = 4 if sparse else getattr(stage, "batch_depth", 6 if six_deep else stage.depth)
+    depth = (dsa_depth or 4) if sparse else getattr(stage, "batch_depth", 6 if six_deep else stage.depth)
     placed = None
     if trial:
         assert layer.shadow_v and paired_protected and layer.readers == 4
@@ -337,6 +341,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
                 [("INDEXER", "1")]
                 + timing
                 + ([("DSA_GATHER", "1")] if gather else [])
+                + ([("NEMO_DSA_TALL", "1")] if dsa_depth else [])
                 + ([("DSA_BATCH_NORM", "1")] if norm_peers else [])
                 if sparse
                 else flush

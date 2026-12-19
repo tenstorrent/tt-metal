@@ -79,6 +79,7 @@ class Attention:
 
     index_groups = 4
     batch_mode = 2
+    tall_projection = 0  # B16 weight depth for one 16-row group, or zero for two groups of eight.
     chronological = False
 
     def __init__(self, mesh, w):
