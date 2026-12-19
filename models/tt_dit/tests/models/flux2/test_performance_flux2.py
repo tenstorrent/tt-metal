@@ -15,7 +15,12 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.pipelines.events import profiler_event_callback
 
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-from .device_params import line_params_8k_flux2_perf, line_params_flux2_perf, ring_params_8k_flux2_perf
+from ....utils.test import REQ_EXACT, create_fabric_router_config, preset_row
+
+# The Galaxy rows send 8 KB packets: the Blackhole base already does, and on Wormhole, whose packets are smaller,
+# the rows skip.
+_GLX_8K = {**REQ_EXACT, "fabric_router_config": create_fabric_router_config()}
+_RING = {"topology": ttnn.Topology.Ring}
 
 NUM_INFERENCE_STEPS = 50
 NUM_PERF_RUNS = 3
@@ -62,15 +67,22 @@ _STEP_TO_METRIC = {
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, encoder_tp_axis, vae_tp_axis, topology, num_links, is_fsdp, dynamic_load, device_params",
+    "mesh_device, device_params, pipeline_config",
     [
-        # Without dynamic_load the encoder OOMs during weight conversion on 4 chips.
-        [(2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, line_params_flux2_perf],
-        [(2, 4), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, line_params_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, line_params_8k_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, False, False, ring_params_8k_flux2_perf],
-        [(4, 8), 1, 0, 1, 0, ttnn.Topology.Ring, 2, False, False, ring_params_8k_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, True, False, ring_params_8k_flux2_perf],
+        # FSDP and per-stage loading (the 2x2 preset): without dynamic_load the encoder OOMs during weight conversion.
+        preset_row(Flux2Pipeline, (2, 2), device=REQ_EXACT),
+        # The Blackhole layout on both chip types (the Wormhole 2x4 preset swaps the axes and has one link).
+        preset_row(
+            Flux2Pipeline,
+            (2, 4),
+            device=REQ_EXACT,
+            config={"sp": (2, 0), "tp": (4, 1), "vae_tp": (4, 1), "vae_h_axis": 0, "num_links": 2},
+        ),
+        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K),
+        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config=_RING),
+        # Sequence parallel on mesh axis 1 and tensor parallel on axis 0, the preset's axes swapped.
+        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config={**_RING, "sp": (8, 1), "tp": (4, 0)}),
+        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config={**_RING, "is_fsdp": True}),
     ],
     ids=[
         "bh_qb",
@@ -85,14 +97,7 @@ _STEP_TO_METRIC = {
 def test_flux2_performance(
     *,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    encoder_tp_axis: int,
-    vae_tp_axis: int,
-    topology: ttnn.Topology,
-    num_links: int,
-    is_fsdp: bool,
-    dynamic_load: bool,
+    pipeline_config: dict,
     width: int,
     height: int,
     model_location_generator,
@@ -102,8 +107,9 @@ def test_flux2_performance(
 
     benchmark_profiler = BenchmarkProfiler()
 
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
-    tp_factor = tuple(mesh_device.shape)[tp_axis]
+    sp_factor, sp_axis = pipeline_config["sp"]
+    tp_factor = pipeline_config["tp"][0]
+    topology = pipeline_config["topology"]
 
     logger.info(
         f"Config: {width}x{height}, mesh={tuple(mesh_device.shape)}, "
@@ -114,19 +120,10 @@ def test_flux2_performance(
     pipeline = Flux2Pipeline.create_pipeline(
         mesh_device=mesh_device,
         checkpoint_name=model_location_generator("black-forest-labs/FLUX.2-dev"),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        encoder_tp_axis=encoder_tp_axis,
-        vae_tp_axis=vae_tp_axis,
-        vae_h_axis=1 - vae_tp_axis,
-        vae_w_axis=None,  # 1-vae_tp_axis,
-        num_links=num_links,
-        topology=topology,
+        pipeline_config=pipeline_config,
         width=width,
         height=height,
         resolutions=[(width, height)],
-        dynamic_load=dynamic_load,
-        is_fsdp=is_fsdp,
         trace_warmup=True,
         shard_prompt=True,
     )
@@ -240,7 +237,7 @@ def test_flux2_performance(
         "vae_decoding_time": avg_vae,
         "total_time": avg_total,
     }
-    perf_key = (tuple(mesh_device.shape), width, topology, sp_axis, is_fsdp)
+    perf_key = (tuple(mesh_device.shape), width, topology, sp_axis, pipeline_config.get("is_fsdp", False))
     expected_metrics = PERF_THRESHOLDS.get(perf_key)
     if expected_metrics is None:
         logger.warning(
