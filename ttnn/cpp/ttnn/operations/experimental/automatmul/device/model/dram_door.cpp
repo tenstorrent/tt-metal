@@ -180,6 +180,9 @@ double rows_locality_cycles(uint32_t bytes, int n_rows, bool write, double f_ghz
     return door_locality_cycles(st, bytes, write, f_ghz);
 }
 
+double t_bus_ns(uint32_t bytes) { return t_bus(bytes); }
+double t_conf_ns(uint32_t bytes, bool write) { return t_conf(t_bus(bytes), write); }
+
 double door_mix_ns(double mix) { return mix * (WL_NS + T_BURST + T_WTR); }
 
 }  // namespace ttnn::experimental::prim::automatmul::noc::gddr

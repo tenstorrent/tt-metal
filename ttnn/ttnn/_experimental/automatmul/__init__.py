@@ -926,13 +926,19 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         out_mm = output_tensor if trail is None else None
         if trail is not None:  # NAT13: LGAMMA (_UNARY_AFTER), as ttnn.linear
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (no one-tile SFPU form; as ttnn.linear)")
-        untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        # NAT12b: program_config.untilize_out -> a row-major output written by the programs (C++: 1D / 2D; elsewhere
+        # converted after, recorded in last_info io); tt-metal's own untilize_out is wrong on BH
+        # (as tt-metal: ttnn.linear builds its MatmulParams with untilize_out false, so only ttnn.matmul honours it;
+        # GCB4, QB2 292977)
+        untilize = (output_tensor is None and not linear_call and
+                    bool(getattr(program_config, "untilize_out", False)))
         if untilize and int(getattr(w.layout, "tw", 32)) != 32:  # NAT8: no untilize of [32, 16] tiles (wrong on BH)
             raise ValueError("program_config.untilize_out with a weight in 32x16 tiles is not supported (ttnn's untilize "
                              "of 32x16 tiles is wrong on Blackhole; DESIGN.md 2.73)")
-        if untilize:  # NAT6 (P3): recorded and logged as every other route
-            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
-                         "is wrong on BH, PCC 0.07)")
+        untilize_after = untilize and trail is not None  # (NAT13: LGAMMA's unary_chain runs on the tiled result)
+        if untilize_after:
+            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout after the activation's "
+                         "unary_chain")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)
@@ -940,9 +946,13 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
                                     transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
-                                    in0_column_offset=coff, a2=a2)
+                                    in0_column_offset=coff, untilize_out=untilize and not untilize_after, a2=a2)
         if trail is not None:
             z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
+            ttnn.deallocate(y)
+            y = z
+        if untilize_after:
+            z = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(y)
             y = z
     finally:
@@ -951,10 +961,6 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
-    if untilize:  # tt-metal's 1D config with a row-major output (NAT6 P3: in last_info()["io"], logged)
-        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y)
-        return r
     return y
 
 

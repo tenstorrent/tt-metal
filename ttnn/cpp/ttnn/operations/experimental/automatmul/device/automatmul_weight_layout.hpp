@@ -183,6 +183,9 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT12b: a row-major output (tt-metal's untilize_out / a ROW_MAJOR output_tensor): the compute packs each final
+    // subblock row-major (pack_untilize_dest) and the writers write row pages (1D / 2D programs, interleaved output)
+    bool rm = false;
     // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
     // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
     uint32_t koff = 0, ktf = 0;
@@ -226,6 +229,8 @@ struct CallIo {
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
     bool fabric = false;  // FAB (DESIGN.md 2.41 item 4): the fabric bit (NativeLaunch::fabric)
+    // NAT12b: a row-major output's logical columns and its row pages' aligned bytes (0: a tiled output)
+    uint32_t out_n = 0, out_rowb = 0;
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

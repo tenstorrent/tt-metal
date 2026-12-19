@@ -356,6 +356,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     e.idt = epi.idt;
     e.bias = epi.bias;
     e.bdt = epi.bdt;
+    e.rm = epi.rm;  // NAT17: the row-major CB in shape5's L1
     const auto sh_ = bands::shape5(w, e, a.M, a.P, a.th, a.cs, a.ks, a.l1b_kb, a.cb_room);
     if (!sh_) {
         return std::nullopt;

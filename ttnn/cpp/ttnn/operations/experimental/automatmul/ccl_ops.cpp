@@ -1406,7 +1406,7 @@ Tensor all_gather_matmul(
         try {
             const auto mc = o.memory_config;
             Tensor y0 = matmul(G, W, w.layout, activation, odt, mc, std::nullopt, split_mm_plan(), kernel_dir, true,
-                               o.bias, false, std::nullopt, &oc, tern);  // (GCL5: the addcmul in the same program)
+                               o.bias, false, std::nullopt, &oc, false, nullptr, tern);  // (GCL5: the addcmul in the same program)
             (void)y0;
             if (own_g) {
                 G.deallocate(true);
@@ -1420,7 +1420,7 @@ Tensor all_gather_matmul(
         }
     }
     Tensor y = matmul_io(G, W, w.layout, activation, odt_t, o.memory_config, user_out, o.bias, false, split_mm_plan(),
-                         kernel_dir, true, std::nullopt, std::nullopt, tern);  // (GCL5: the addcmul, C9)
+                         kernel_dir, true, std::nullopt, std::nullopt, false, tern);  // (GCL5: the addcmul, C9)
     if (own_g) {
         G.deallocate(true);
     }

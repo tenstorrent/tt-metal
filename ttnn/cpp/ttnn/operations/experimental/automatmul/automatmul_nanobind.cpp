@@ -1017,7 +1017,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
         nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none(),
-        nb::arg("in0_column_offset") = nb::none(), nb::arg("a2") = nb::none());
+        nb::arg("in0_column_offset") = nb::none(), nb::arg("untilize_out") = false, nb::arg("a2") = nb::none());
     ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
         mod,
         R"doc(NWT R1 / SPM: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded

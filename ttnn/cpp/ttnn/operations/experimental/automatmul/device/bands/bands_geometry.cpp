@@ -405,8 +405,10 @@ std::optional<Shape5> shape5(
     // (NAT: a fused bias packs the Dst result into the fp32 partials first, then adds the bias row from them)
     const uint32_t part_b = (spill || epi.bias) ? m_r * wmax * t * 32 * 4 : t * 32 * 4;
     // (NAT: + the fused bias's CB, one row of wmax bias tiles)
+    // (NAT17: + a row-major output's CB, two tile rows of wmax tiles: compute.cpp's untilize pass, astream_out's rows)
+    const uint32_t rm_b = epi.rm ? std::min<uint32_t>(2, m_r) * wmax * t * 64 * uint32_t(hw::out_scale(epi.act, epi.odt)) : 0;
     const uint32_t fixed = out_b + part_b + (ks - 1) * m_r * wmax * t * 32 * 4 +
-                           (epi.bias ? wmax * hw::dt_tile_bytes(epi.bdt, 32) : 0);
+                           (epi.bias ? wmax * hw::dt_tile_bytes(epi.bdt, 32) : 0) + rm_b;
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
         if (d < NB) {

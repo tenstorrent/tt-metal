@@ -481,6 +481,170 @@ def test_unary_cycles(device):
     assert n_ok >= len(TRAIL)
 
 
+# ---- NAT12b: a row-major output (program_config.untilize_out, a ROW_MAJOR output_tensor) written by the programs
+def _pc1d_untilize(device, M, N, K):
+    g = device.compute_with_storage_grid_size()
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(g.x, g.y), in0_block_w=2, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
+        out_block_w=1, per_core_M=-(-M // 32), per_core_N=max(1, -(-N // 32) // (g.x * g.y)), fuse_batch=True,
+        mcast_in0=True, untilize_out=True)
+
+
+RM_CASES = {  # (M, K, N, plan, weight in place (raw ttnn tensor: permuted output columns on strips))
+    "2d": (256, 2048, 2048, "2D", False),
+    "2d_ragged": (200, 1024, 1000, "2D", False),
+    "1d": (128, 2048, 4096, "1D", False),
+    "1d_ragged": (100, 1024, 1000, "1D", False),
+    "default_m32": (32, 2048, 2048, None, False),
+    "default_m1024": (1024, 2048, 2048, None, False),
+    "2d_raw": (256, 2048, 4160, "2D", True),
+    # NAT17 (NAT13-2): BANDS / ROWS write row pages (compute.cpp's untilize pass, astream_out)
+    "bands": (32, 2048, 2048, "BANDS", False),
+    "bands_raw": (64, 2048, 4096, "BANDS", True),
+    "bands_ragged": (40, 1024, 1000, "BANDS", False),
+    "bands_p2": (128, 2048, 4096, "P2c1k1", False),
+    "bands_ks2": (32, 4096, 1024, "P1c1k2", False),
+    "bands_spill": (64, 2560, 4160, "P1c1k1", False),
+    "rows": (4096, 2560, 256, "ROWS", False),
+    "rows_ragged": (4000, 1024, 200, "ROWS", False),
+}
+
+
+def test_rm_linear_ignores_untilize_out(device):
+    """ttnn.linear ignores program_config.untilize_out (its MatmulParams take untilize_out false): amm.linear too"""
+    M, K, N = 64, 1024, 1024
+    torch.manual_seed(7)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = amm.prepare_weight(device, torch.randn(K, N) / 32, dtype=ttnn.bfloat8_b)
+    assert amm.linear(a, w, program_config=_pc1d_untilize(device, M, N, K)).layout == ttnn.TILE_LAYOUT
+
+
+def test_rm_w16_refused(device):
+    """NAT17 (head merge with NAT8): a row-major output with a weight in 32x16 tiles is refused (the output is in
+    [32, 16] tiles: the row-major pass takes 32x32 tiles, and ttnn's untilize of [32, 16] tiles is wrong on BH)"""
+    M, K, N = 64, 1024, 1024
+    torch.manual_seed(7)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(torch.randn(K, N) / 32, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((32, 16)))
+    with pytest.raises(Exception, match="32x16"):
+        amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K))
+    o = ttnn.from_torch(torch.zeros(1, 1, M, N), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with pytest.raises(Exception, match="32x16"):
+        amm.matmul(a, w, output_tensor=o)
+
+@pytest.mark.parametrize("out", ["dram", "l1"])
+@pytest.mark.parametrize("odt", ["bf16", "fp32"])
+@pytest.mark.parametrize("case", list(RM_CASES))
+def test_rm_untilize_out(device, case, odt, out):
+    M, K, N, plan, raw = RM_CASES[case]
+    torch.manual_seed(4)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = (ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device) if raw else
+         amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2"))
+    mc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_MEMORY_CONFIG
+    # (untilize_out is ttnn.matmul's: ttnn.linear ignores it, and so does amm.linear)
+    y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc, plan=plan)
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    info = amm.last_info(w) or {}
+    io = info.get("io") or []
+    if plan is not None:  # (a forced 1D / 2D plan: written row-major by the program)
+        assert not any("to_layout" in s for s in io), io
+    else:  # NAT13: the cheaper priced route, recorded (the tiled plan + to_layout when that prices lower)
+        assert all("to_layout" not in s or "priced cheaper" in s for s in io), io
+    ref = a_t.float() @ ttnn.to_torch(w if raw else ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b,
+                                                                     layout=ttnn.TILE_LAYOUT)).float()
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    assert p >= 0.999, (case, odt, out, p, info.get("mode"))
+
+
+RM_EPI = {"2d": (256, 2048, 2048, "2D"), "1d": (128, 2048, 4096, "1D"), "bands": (32, 2048, 2048, "BANDS"),
+          "bands_spill": (64, 2560, 4160, "P1c1k1"), "rows": (4096, 2560, 256, "ROWS")}
+RM_ACT = {None: lambda x: x, "relu": torch.relu, "silu": torch.nn.functional.silu, "exp": torch.exp}
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("act", list(RM_ACT))
+@pytest.mark.parametrize("case", list(RM_EPI))
+def test_rm_bias_act(device, case, act, bias):
+    """NAT19: the untilize fused into each family's final pack, with every epilogue form: none, the packer's ReLU, a
+    pack-thread SFPU activation (silu), a math-thread one (exp: tt-metal's unary op), each with and without a bias"""
+    M, K, N, plan = RM_EPI[case]
+    torch.manual_seed(6)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    b_t = torch.randn(1, 1, 1, N) * 0.2 if bias else torch.zeros(1, 1, 1, N)
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    # (a bf8 weight: the unpacker holds its format when the untilize starts; Galaxy 295926)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    kw = dict(bias=ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)) if bias else {}
+    y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), activation=act, plan=plan, **kw)
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    io = (amm.last_info(w) or {}).get("io") or []
+    assert not any("to_layout" in s for s in io), io
+    wq = ttnn.to_torch(ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+    ref = RM_ACT[act](a_t.float() @ wq + b_t.float())
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    assert p >= 0.999, (case, act, bias, p)
+
+
+@pytest.mark.parametrize("case", ["2d", "1d_ragged", "default_m32"])
+def test_rm_output_tensor(device, case):
+    """a ROW_MAJOR output_tensor written in place (+ bias + an activation)"""
+    M, K, N, plan, _ = RM_CASES[case]
+    torch.manual_seed(5)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    b_t = torch.randn(1, 1, 1, N) * 0.2
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
+    out = ttnn.from_torch(torch.zeros(1, 1, M, N), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    amm.linear(a, w, bias=b, activation="exp", optional_output_tensor=out, plan=plan)
+    info = amm.last_info(w) or {}
+    io = info.get("io") or []
+    if plan is not None:
+        assert not any("copy" in s or "to_layout" in s for s in io), io
+    else:  # NAT13: the cheaper priced route, recorded
+        assert not any("to_layout" in s for s in io) or any("priced cheaper" in s for s in io), io
+    p = pcc(ttnn.to_torch(out).float(), torch.exp(a_t.float() @ w_t.float() + b_t.float()))
+    assert p >= 0.999, (case, p)
+
+
+# (M, K, N, output dtype, output memory config: None interleaved DRAM / "l1" / "ws" L1 width-sharded): the cases tt-metal's
+# 1D program takes with untilize_out, incl. the ones automatmul converts (sharded output, block-float out) (NAT13)
+TT_RM_CASES = {"m32": (32, 1024, 2048, "bf16", None), "m256": (256, 1024, 2048, "bf16", None),
+               "m32_fp32": (32, 1024, 2048, "fp32", None), "m32_l1": (32, 1024, 2048, "bf16", "l1"),
+               "m32_ws": (32, 1024, 2048, "bf16", "ws"), "m32_bf8": (32, 1024, 2048, "bf8", None)}
+
+
+@pytest.mark.parametrize("case", list(TT_RM_CASES))
+def test_rm_tt_untilize_defect(device, case):
+    """tt-metal's own untilize_out (its 1D config) on BH, for SUPPORT_MATRIX's tt defects table (printed, not gated)"""
+    M, K, N, odt, mcs = TT_RM_CASES[case]
+    torch.manual_seed(6)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    g = device.compute_with_storage_grid_size()
+    mc = None
+    if mcs == "l1":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif mcs == "ws":
+        ncores = min(g.x * g.y, N // 32)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(ncores, g, True), (M, N // ncores), ttnn.ShardOrientation.ROW_MAJOR))
+    try:
+        y = ttnn.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc)
+        print(f"TT_UNTILIZE_PCC {case} {pcc(ttnn.to_torch(y).float().reshape(1, 1, M, N), a_t.float() @ w_t.float()):.5f} "
+              f"layout {y.layout}")
+    except Exception as e:  # noqa: BLE001
+        print(f"TT_UNTILIZE_REFUSED {case} {str(e).splitlines()[0][:160]}")
+
+
 # ---- NAT13: the dedicated-kernel ops (one-tile chains / HARDSWISH's pass / LGAMMA after the call) on controlled values
 def _identity_weight(device, K=1024):
     key = (id(device), "I", K)
@@ -617,3 +781,23 @@ def test_sin_vs_ttnn_sin(device, rng, odt):
         ttnn.deallocate(z)
     ulp = 2.0 ** -8 if odt == "bf16" else 2.0 ** -20
     assert e["ours"] <= 1.01 * e["tt32"] + ulp, (rng, odt, e)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_rm_routes_priced(device, raw):
+    """NAT13: a row-major output prices both routes (native 1D / 2D row-major; the best tiled plan + ttnn.to_layout) and
+    runs the cheaper: a decode shape whose tiled pick is BANDS (il_head-like, wide N) and a prefill shape (2D), both
+    correct, the route recorded in last_info io"""
+    for M, K, N in ((32, 4096, 16384), (1024, 2048, 2048)):
+        torch.manual_seed(8)
+        w_t = torch.randn(K, N) / math.sqrt(K)
+        a_t = torch.randn(1, 1, M, K) * 0.5
+        a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        w = (ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device) if raw else
+             amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2"))
+        y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K))
+        assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+        info = amm.last_info(w) or {}
+        print(f"RM_ROUTE M {M} K {K} N {N} raw {raw} mode {info.get('mode')} io {info.get('io')}")
+        ref = a_t.float() @ ttnn.to_torch(ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+        assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.999

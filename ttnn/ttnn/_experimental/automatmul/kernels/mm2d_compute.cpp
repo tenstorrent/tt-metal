@@ -77,6 +77,17 @@
 // activation; then the matmul's own init again for the next subblock (the SFPU init reprograms ADDR_MOD_6 for some ops,
 // which the row MOP uses). Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU (amm_epi.h #error).
 #include "amm_epi.h"
+// AMM_OUT_RM (NAT12b / NAT19, = the row-major CB's index; amm_rm.h): the last K block's final subblocks are packed as
+// for a tiled output into cb_out (one subblock row); after each subblock row's last subblock, amm_rm::untilize_rows
+// turns its tile rows into row-major rows of the row-major CB (the whole block; the writers write row pages while the
+// next subblock row computes), then the matmul's configuration is restored. One output block per core
+#ifdef AMM_OUT_RM
+#include "amm_rm.h"
+#if defined(AMM_SWIGLU) || defined(AMM_NOB) || defined(AMM_SPARSE) || defined(XRS_NPH) || defined(AMM_RESID) || \
+    defined(AMM_TERN)
+#error "AMM_OUT_RM: one output block per core, no SwiGLU fold, no addcmul"
+#endif
+#endif
 // AMM_IN0_TR (NAT-4, transpose_a): the activation tensor is [K, M]; the in0 reader swaps its tile strides and each K
 // block's in0 tiles (cb_in0, as read) are transposed into cb_in0_transposed before the block's matmul (tt-metal's
 // transpose_tile_block, 4 tiles per Dst acquire), which then reads them as in0
@@ -170,6 +181,10 @@ void kernel_main() {
 #else
     constexpr uint32_t out_sub_tiles = out_subblock_num_tiles;
 #endif
+#ifdef AMM_OUT_RM
+    static_assert(AMM_REM_W == 0, "AMM_OUT_RM: whole subblocks");
+    constexpr uint32_t RM_W = in1_num_subblocks * out_subblock_w;  // the block's width in tiles (one row-major tile row)
+#endif
     matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
     // the row loop reuses the activation tile along a subblock row: subblocks at least as wide as tall only (taller ones
     // keep matmul_block, which reuses the weight tile down a column)
@@ -212,6 +227,11 @@ void kernel_main() {
 #ifdef AMM_PACK_RELU
         if (last_out) {
             pack_relu_config(ReluConfig::zero());  // the final bf16 packs only (the partials before stay unclipped)
+        }
+#endif
+#ifdef AMM_OUT_RM
+        if (last_out) {
+            amm_rm::remap_on();  // NAT19: the untilize's Dst remap, before the last block (no Dst tile live here)
         }
 #endif
 #ifdef AMM_IN0_TR
@@ -563,6 +583,29 @@ void kernel_main() {
                     tile_regs_release();
                     cb_push_back(part_cb, nt_);
                 }
+#ifdef AMM_OUT_RM
+                if (last_out && sbc == in1_num_subblocks - 1) {
+                    // NAT19: this subblock row (out_subblock_h tile rows of RM_W tiles in cb_out) untilized into the
+                    // row-major CB, then the matmul's unpack / math / pack configuration back for the next one
+                    DeviceZoneScopedN("C_RMR");
+                    amm_rm::untilize_rows<out_subblock_w, out_subblock_h, RM_W,
+                                          AMM_RM_FAST && RM_W >= 2 && (out_subblock_h == 1 || out_subblock_w == RM_W)>(
+                        out_cb, AMM_OUT_RM, 1);
+                    pack_reconfig_data_format(out_cb);
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+#ifdef AMM_PACK_RELU
+                    pack_relu_config(ReluConfig::zero());
+#endif
+                    reconfig_data_format(in1_cb, in0_cb);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
+                    }
+                    cur_w = out_subblock_w;
+                }
+#endif
                 part_off += nt_;
                 in1_off += sw_;
             }

@@ -64,6 +64,10 @@ struct Cfg {
     uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
+    bool rm = false;    // NAT12b: a row-major output (the untilize pass after the K loop, row-page writes)
+    // NAT20: a row-major output's writer column map: the in-place weight's AMM_OUT_PERM_WB (0: natural columns). Each
+    // tile of a core's block is then its own output column run (one request per tile and datum row)
+    uint32_t rm_wb = 0;
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
@@ -154,6 +158,7 @@ struct CandKw {
     bool l1wil = false;  // PV: WeightLayout::l1_il (the weight's own pages on l1_bank_core; else sharded: not routed)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
+    bool rm = false;          // NAT12b: a row-major output (row-page writes priced; no NOB / remainder subblocks)
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
@@ -192,6 +197,45 @@ double out_write_cycles(
     const std::vector<int>& phys_x, double page_bytes);  // PWR: pages of page_bytes (noc::wr_door_cyc / wr_flits)
 // NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
 double tra_pass_cycles(double n);
+// NAT20 (DESIGN.md 2.82 "Price"): a row-major output's mechanisms, AICLK cycles, one set for every family (1D / 2D
+// mm2d_compute + amm_rm::block, BANDS / ROWS compute.cpp + astream_out) and for ttnn's to_layout on the tiled route.
+// The untilize (amm_rm::untilize_rows) runs on the compute pipeline: per call (reconfig, init, uninit) RM_U_CALL, per
+// tile RM_U_TILE (fast untilize, bf16, W >= 2, contiguous tile rows) or RM_U_TILE_COPY (copy_tile + pack_untilize_dest);
+// in mm2d_compute the matmul's configuration back after it, RM_U_REINIT [M: Galaxy 296146 zones C_RMR (T1): BANDS W 4 /
+// 12 / 30 one tile row per call 1622 / 2845 / 5544 (slope 152 / tile, intercept 1014); 1D W 2 per subblock row 1366 (=
+// 1014 + 48 + 2 x 152); copy path 174 / tile (NAT19)].
+inline constexpr double RM_U_CALL = 1014.0, RM_U_REINIT = 48.0, RM_U_TILE = 152.0, RM_U_TILE_COPY = 174.0;
+// one untilize_rows call over rows tile rows of W tiles (fast: the fast untilize applies; mm: inside mm2d_compute)
+double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm);
+// the writer's issue for one tile row (amm_rm::block): per bank its door state (noc_async_write_set_state: address and
+// VC, a page write's issue C_WPG) and per datum row and column run one stateful request (C_ISS1_REQ, the strip reader's
+// stateful per-request issue) [K: DM s10B zones]
+double rm_row_issue_cycles(int64_t runs);
+// One DRAM door's time per row-segment write of seg_bytes (posted, one packet): the door's write ingest as every
+// output's (noc::wr_door_cyc: the held N14 form, or the WRDOOR probe's per packet + per flit with debug hook WRDOOR=1)
+// plus GDDR1's row-locality wait (door_loc_cyc: noc::gddr::rows_locality_cycles, the reopened-bank wait by the DRAM
+// rows the in-flight writes span, DESIGN 2.85; regions: 2D one per block row, BANDS / 1D 1, ROWS one per core; 0.2-1
+// cycles per 768 B write at the 2D cells' 10-32 rows)
+double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f);
+double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
+// The busiest door's time for rows datum rows of an output Nt tiles wide written as row segments by column blocks of
+// pcn tiles (nbx = ceil(Nt / pcn) segments per row, the last one narrower; perm: Nt one-tile requests), ob bytes per
+// datum, the rows over the eight
+// banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
+// perm: the writer's AMM_OUT_PERM_WB column map: every tile its own run (Nt requests of 32 datums per row)
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm);
+// NAT21 (DESIGN.md 2.82 "Price"): a request's share of the busiest GDDR bank, ns, when the writing regions' first tile
+// rows are in flight together (2D: one per block row; 1D 1): each datum row's page (one row of a bank pair per 8 KB)
+// split in its segments (perm: one per tile; else per column block), counted per GDDR bank (noc::gddr::touched). A bank
+// holding two or more rows serves each of its requests in a full row cycle (noc::gddr::t_conf_ns: ACT, write, recovery,
+// precharge); a bank with one row only its bursts. The largest of the busiest such bank's total and the channel's
+// bursts, over the requests. Measured: Galaxy 296287 dt_up (11 regions, 64 B) 4.02 ns a request a door (3.26 AICLK
+// cycles at ~0.81 GHz, saturated 32 k cycles) against 3.68 here; 296146 m2048's chunk (10 regions) 4.35 against 4.05:
+// the busiest bank's share sets the ratio (1.08 measured, 1.10 here); il_head (1 region: one row per bank) writes its
+// 7760 requests a door within the tiled tail + 3.4 us (bursts only)
+double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm);
+// the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
+inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

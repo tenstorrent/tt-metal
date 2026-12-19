@@ -433,7 +433,8 @@ Tensor launch(
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false, uint32_t koff = 0,
-    uint32_t ktf = 0, const std::optional<Tern>& tern = std::nullopt, const std::optional<Tensor>& a2 = std::nullopt) {
+    uint32_t ktf = 0, bool rm = false, const std::optional<Tern>& tern = std::nullopt,
+    const std::optional<Tensor>& a2 = std::nullopt) {
     const auto bt = omc.buffer_type();
     // GCL4 (two-tensor input): only the 2D programs read it (the planners offer nothing else; checked by the caller)
     TT_FATAL(!a2.has_value() || tern_fusable(e), "automatmul: internal: a two-tensor input reached a plan without it");
@@ -481,7 +482,7 @@ Tensor launch(
                 std::memcpy(&sc, &tern->s, sizeof(sc));
             }
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
-                                 out, arg_tables, bias, false, 0, 0, 1, nullptr,
+                                 out, arg_tables, bias, false, 0, 0, 1, nullptr, false,
                                  tern ? std::optional<Tensor>(tern->a) : std::nullopt,
                                  tern ? std::optional<Tensor>(tern->b) : std::nullopt, sc, a2);
         }
@@ -538,9 +539,13 @@ Tensor launch(
         return yi;
     }
     const auto& p = e.call.plan;
+    // NAT12b / NAT17: a row-major output is planned on 1D / 2D / BANDS / ROWS (CostEpi::rm; 32-row tiles)
+    TT_FATAL(!rm || p.mode == "2D" || (p.mode == "1D" && p.cfg1d) || (p.mode == "BANDS" && p.tile_h == 32) ||
+                 p.mode == "ROWS",
+             "automatmul: a row-major output planned as {}", p.mode);
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
-                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
+                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf, rm);
     }
     if (p.mode == "2D") {
         // GCL5 (C9): the fused addcmul's operands and s (fp32 bits) to the 2D program
@@ -550,7 +555,7 @@ Tensor launch(
             std::memcpy(&sc, &tern->s, sizeof(sc));
         }
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias, tra, koff, ktf, 1, nullptr, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
+                             bias, tra, koff, ktf, 1, nullptr, rm, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
                              tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc, a2);
     }
     if (p.mode == "1D" && p.cfg1d) {
@@ -580,11 +585,11 @@ Tensor launch(
             }
         }
         return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra,
-                             koff, ktf);
+                             koff, ktf, rm);
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
-                               kernel_dir, output, arg_tables, bias, koff, ktf);
+                               kernel_dir, output, arg_tables, bias, koff, ktf, rm);
     }
     // USE2: a forced plan that left no program this path builds (user input: std::invalid_argument)
     throw std::invalid_argument("automatmul: plan " + (force ? "'" + *force + "'" : std::string("(priced)")) +
@@ -618,6 +623,8 @@ Tensor matmul(
     bool tra,
     std::optional<uint32_t> in0_column_offset,
     OutChunks* out_chunks,
+    bool rm,
+    bool* rm_native_out,
     const std::optional<Tern>& tern,
     const std::optional<Tensor>& a2) {
     const auto& shape = a.logical_shape();
@@ -744,8 +751,11 @@ Tensor matmul(
         }
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
-        if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
-            ot.get_height() != th || ot.get_width() != layout->tw) {  // (NAT8: [th, 16] with a 32x16-tile weight)
+        // (NAT12b: a row-major output_tensor for a row-major call; NAT8: [th, 16] tiles with a 32x16-tile weight)
+        const bool lay_ok = rm ? output->layout() == tt::tt_metal::Layout::ROW_MAJOR
+                               : (output->layout() == tt::tt_metal::Layout::TILE && ot.get_height() == th &&
+                                  ot.get_width() == layout->tw);
+        if (!ok || output->dtype() != want_dt || !lay_ok) {
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
                    prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", " +
                    std::to_string(layout->tw) + "] tiles");
@@ -763,6 +773,7 @@ Tensor matmul(
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
+    epi.rm = rm;          // NAT12b
     if (kspl) {  // GCL4 (two-tensor input): 2D with automatmul's in0 sender, K blocks inside one tensor; keyed
         epi.kspl = kspl;
         out_sig += "|kspl" + std::to_string(kspl);
@@ -822,7 +833,7 @@ Tensor matmul(
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
                   force_c.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
-                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf};
+                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf | (uint64_t(rm) << 63)};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
@@ -904,7 +915,7 @@ Tensor matmul(
                      en.l1s ? std::string("L1S") : en.call.plan.mode);
             Tensor y = automatmul_2d(a, w, layout, chunks_of(en.call.plan), activation, odt, omc.buffer_type(),
                                      en.cb_room, kernel_dir, std::nullopt, arg_tables, bias, false, 0, 0, nch,
-                                     &out_chunks->outs, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
+                                     &out_chunks->outs, false, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
                                      tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc);  // (GCL5: the addcmul)
             if (bias.has_value() || tern.has_value()) {
                 std::lock_guard<std::mutex> lock(cache.mu);
@@ -915,10 +926,15 @@ Tensor matmul(
             }
             return y;
         }
+        const bool rm_native = rm && !en.l1s && !en.call.rm_tiled;  // NAT13: else the tiled route (plan_call)
+        if (rm_native_out) {
+            *rm_native_out = rm_native;
+        }
         // NAT13: a plan priced cheaper with its UNARY activation after the call runs without it (matmul_io only)
         const bool act_after = !en.l1s && en.call.act_after && amm_act_after_depth > 0;
-        Tensor y = launch(en, a, w, layout, act_after ? std::nullopt : activation, odt, omc, output, kernel_dir,
-                          arg_tables, th, force, bias, tra, koff, ktf, tern, a2);
+        Tensor y = launch(en, a, w, layout, act_after ? std::nullopt : activation, odt, omc,
+                          rm && !rm_native ? std::nullopt : output, kernel_dir, arg_tables, th, force, bias, tra, koff,
+                          ktf, rm_native, tern, a2);
         {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {

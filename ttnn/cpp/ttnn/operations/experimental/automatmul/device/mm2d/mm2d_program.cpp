@@ -980,6 +980,24 @@ Mm2dProgram build_mm2d_program(
             perm_def.emplace_back("AMM_OW_A64", "1");
         }
     }
+    // NAT12b / NAT19: a row-major output: compute untilizes each subblock row into CB 11, the writers' row pages (amm_rm.h)
+    const bool rm = epi.rm;
+    TT_FATAL(!rm || (nobt == 1 && !pair && !rem && !io.out_sharded && io.out_rowb != 0),
+             "automatmul 2D: a row-major output needs one interleaved output block per core, whole subblocks");
+    constexpr uint32_t CB_RM = 11;
+    if (rm) {
+        perm_def.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));
+        perm_def.emplace_back("AMM_RM_M", std::to_string(io.M) + "u");
+        perm_def.emplace_back("AMM_RM_N", std::to_string(io.out_n) + "u");
+        perm_def.emplace_back("AMM_RM_E", epi.odt == Dt::FP32 ? "4u" : "2u");
+        perm_def.emplace_back("AMM_RM_ROWB", std::to_string(io.out_rowb) + "u");
+        perm_def.emplace_back("AMM_RM_DRAM", io.out_l1 ? "0" : "1");
+        perm_def.emplace_back("AMM_RM_ROWS", std::to_string(pcm) + "u");
+        perm_def.emplace_back("AMM_RM_W", std::to_string(pcno_cb) + "u");
+        if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation
+            perm_def.emplace_back("AMM_RM_NOROT", "1");
+        }
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
@@ -987,7 +1005,7 @@ Mm2dProgram build_mm2d_program(
     const std::string kdir = io.kernel_dir;
     // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
     // (GCL4 C8: output chunks too: the automatmul copy carries the chunk writes, amm_och.h)
-    std::string in1_r_src = kdir + (((w.out_perm && !natw) || posted || och) ? "/mm2d_in1_receiver_writer.cpp"
+    std::string in1_r_src = kdir + (((w.out_perm && !natw) || posted || och || rm) ? "/mm2d_in1_receiver_writer.cpp"
                                                                                : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
@@ -1314,6 +1332,12 @@ Mm2dProgram build_mm2d_program(
         const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
+        if (rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b / NAT19: the untilize per subblock row
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16; contiguous rows)
+            }
+        }
         if (rem) {
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
@@ -1342,12 +1366,16 @@ Mm2dProgram build_mm2d_program(
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb, std::nullopt, tile_w));
-    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
+    // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, before the next one)
+    pd.cbs.push_back(cb((rm ? sh * pcno_cb : pcm * pcno_cb) * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                         std::nullopt, tile_w));
+    if (rm) {  // NAT19: the row-major block (each subblock row untilized into it as it completes; never refilled)
+        pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
+    }
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
         pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb, std::nullopt, tile_w));

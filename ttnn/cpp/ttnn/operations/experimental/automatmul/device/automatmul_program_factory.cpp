@@ -218,6 +218,10 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     // the Python builders'
     io.a_accessor_ct = tt::tt_metal::TensorAccessorArgs(*a.buffer()).get_compile_time_args();
     io.out_accessor_ct = tt::tt_metal::TensorAccessorArgs(*output.buffer()).get_compile_time_args();
+    if (output.layout() == tt::tt_metal::Layout::ROW_MAJOR) {  // NAT12b
+        io.out_n = output.logical_shape()[-1];
+        io.out_rowb = uint32_t(output.buffer()->aligned_page_size());
+    }
     io.cb_room = L.cb_room;
     io.kernel_dir = L.kernel_dir;
     io.w_buffer = tensor_args.w.buffer();  // NWT-3 (the in-place in1 CB)

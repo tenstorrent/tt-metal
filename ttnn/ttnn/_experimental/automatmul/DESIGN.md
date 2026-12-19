@@ -420,6 +420,18 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
 - **tt-metal 2D:** the subblock needs h == 1 or w == per_core_N. [CAT TLM-9]
 - **Incoming NoC writes** cost compute +90 cycles per K block (+100-110 with 2 streams). [CP s4; CB C_BLK_NOC line 272]
 - **Unpacker config contexts:** write start addresses only into the idle one of the two contexts. [K/mm_fast.h line 110-112]
+- **pack_untilize_dest reads Dst in the A2D datacopy layout, not the matmul's** (NAT19, §2.82). The BH packer's untilize
+  mode (pack_untilize_dest / llk_pack_untilize) expects the Dst tiles as `_llk_math_eltwise_unary_datacopy_` (A2D), or an
+  eltwise op, writes them: tt-llk `tt_llk_blackhole/llk_lib/llk_pack_untilize.h` (the `_llk_pack_untilize_init_` doc:
+  "On the math thread, `_llk_math_eltwise_unary_datacopy_` (A2D) populates the dest register this packer reads"). Packed
+  straight from a matmul's Dst it returns wrong data; with a pack-thread SFPU epilogue on that Dst it hung (Galaxy 295753:
+  every row-major test untilizing a matmul's Dst failed, 1D / 2D / BANDS SPILL 0 / ROWS; those through copy_tile or the bias
+  add passed). Untilize a matmul's output from tiles: pack them, then copy_tile + pack_untilize_dest or the fast untilize
+  (both also need the BH Dst remap, llk_math_reconfig_remap(true), set with no Dst tile live). tt-metal's own
+  untilize_out (SUPPORT_MATRIX T-10) is wrong on BH too. tt-metal's fast untilize (api/compute/experimental/
+  fast_untilize.h) does not set the unpacker / math SrcA and SrcB formats: a standalone untilize program starts with its
+  input's; inside a matmul kernel they hold the weight's (bf8 / bf4) or the partials' (fp32), so reconfig_data_format(in,
+  in) first (Galaxy 295926: every bf16 fast untilize after a bf8 weight read garbage, PCC ~0).
 
 ### 1.7 SFPU
 
@@ -14754,6 +14766,150 @@ passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x
 exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
 (fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
 
+### 2.82 Row-major output native in 1D / 2D; the row-major call priced on both routes (NAT12b / NAT13, 2026-12-18)
+
+**The gap.** `program_config.untilize_out` (ttnn.matmul; ttnn.linear builds its MatmulParams with untilize_out false
+and ignores it, and so does amm.linear) and a ROW_MAJOR `output_tensor` ran as the tiled call plus ttnn.to_layout
+(inventory P3 / P3o). tt-metal's own untilize_out (its 1D program, pack_untilize per subblock) returns wrong data on BH
+(SUPPORT_MATRIX tt defect T-10: NAT12B_TT_DEFECT), so its correct reference is its interleaved output plus to_layout.
+
+**Change (NAT12b).** The 1D and 2D programs write it: after the K loop mm2d_compute packs the final tiles in subblock
+order, then an untilize pass (amm_rm.h: copy_tile back, pack_untilize_dest into CB 11, the BH math Dst remap restored
+for the next matmul) turns each tile row into 32 row segments; the writers (2D sender / receiver, the 1D NoC1 writer)
+write one request per row segment and run of consecutive output columns, posted with the AmmOwFence read-back fence on
+DRAM (the last 64 B aligned down), plain on L1. Restrictions (planner, CandKw rm): 1D / 2D only (tiles_only), one output
+block per core (nob 1), no remainder subblocks, no AMM_OUT_R1, no half32 view. Served on interleaved 32x32-tile I/O,
+one weight matrix, bf16 / fp32 out (no block-float row-major), a fused bias; everything else keeps to_layout (listed in
+SUPPORT_MATRIX; tt-metal's 1D program refuses or is wrong on each). Price: cost2d::rm_tail_cycles (the untilize pass
+as the reload of the block's tiles, plus 32 x rows row-write issues at C_ISS1_REQ each), added to the 1D / 2D span.
+
+**Both routes priced (NAT13; coordinator 2026-12-18: nothing may get slower than the head).** The 1D / 2D restriction
+costs where another family wins: on the 332 set (offline pharn, row-major on every case) the restricted pick is priced
++5.5 % median on raw weights, worst q27_qkvg_p128 1.26 (BANDS 33.4 -> 2D 42.0 us) and notra_m32 1.17 (BANDS -> 1D), and
+on prepared weights il_head_m32 1.64 (BANDS 678 -> 2D 1114 us: no 1D config for a prepared weight at that N). So a
+row-major call has two routes in one planning entry (call_path plan_call): the tiled walk (any family, its pick plus
+`rm_after_us`, ttnn's to_layout as one conversion op over the bytes it reads and writes, cost::conversion_us), then the
+native walk bounded by that price (Planner::bound0: only a cheaper row-major 1D / 2D plan is priced in full; none ->
+the tiled route). The cheaper runs (CallPlan::rm_tiled; a tie keeps the native one, no op after the call) and
+last_info io names the tiled route ("row-major by the tiled plan + to_layout (priced cheaper ...)"). Planning: 3-10 ms
+standalone for the dearest rm signatures (q27_*_p128 prep on Galaxy), 0.102 s max over the 332 set under the gate's
+8-way parallel load (tiled alone there: 0.073 s). The real fix for the cases where the tiled route wins: row-major page
+writers for BANDS (astream_out) and ROWS (§4 NAT13-2).
+
+**Offline (NAT13).** Gates on nat12b 80057e1029e vs the head (a7736148d28): 0 / 332 and 0 / 498 moves (no row-major case in the sets), determinism, accuracy 551 identical, krn 857 OK with fabric off and on, 0 diff. The static door audit with every case's output row-major (krn_audit rm=1: the row-page writers' requests, io.out_rowb as the buffer's aligned page): 861 programs OK with fabric off and on; 8 refused at build (Galaxy dt_* M 1024 with a bf8 / bf4 output, which matmul_io never sends row-major: no block-float row-major).
+
+**Device.** NAT12B_DEVICE.
+
+**BANDS and ROWS (NAT17, NAT13-2).** The two families the tiled route won on now write row pages too. compute.cpp,
+after the last pack (cb_out holds the core's MR x W tiles row-major, epilogue applied; a K split's other bands have
+returned before), runs amm_rm::untilize_block<W, 1, W> into CB 11 (two tile rows of the core's width); astream_out takes
+it tile row by tile row and writes each datum row as one request per run of consecutive output columns (amm_rm::block
+with astream_out's AMM_OCOL column map; a padded core pops unwritten), posted with the fence read-back on DRAM (finish
+at CB 11's free space), never fence-early. Planner: tiles_only and the ROWS gate no longer exclude a row-major call;
+32-row tiles only (BANDS shapes of 16-row tiles skipped). L1: shape5 / rows::shape count CB 11. Price: rm_tail_cycles
+(the untilize pass as a reload of the core's tiles plus 32 x rows row issues) added in the BANDS tail per output core and
+at each ROWS core's end (ROWS drops its per-tile-page issue term for it); both routes stay priced (plan_call). Offline
+(nat17 vs head 8ea3457c8e3): 0 / 332, 0 / 498, determinism, accuracy 551 identical, krn 857 OK fabric off / on, 0 diff
+(no row-major case in those sets); the row-major door audit (krn rm=1 on every case): 821 programs OK fabric off and on,
+48 refused at build, all configurations matmul_io never sends row-major (40 on 16-row-tile inputs, 8 Galaxy dt_* with a
+bf8 / bf4 output). Over the 332 set with every call row-major (pharn rm=1) the picks move from 1D 88 / BANDS 68 (tiled
+route) to BANDS 124 / 1D 34 native, e.g. qb2 notra_m32 prep 1D -> BANDS (0.90 x), glx l70_wo prep 0.88 x. Planning
+(both walks): serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms), the bar (coordinator 2026-12-18); 0.101 s
+on that one case under the harness's 8-way parallel load is host-load-induced (the same walk, CPU shared).
+Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
+activation, output_tensor) builds. Device: NAT17_DEVICE.
+
+**The untilize per subblock row; banked row writers (NAT19, 2026-12-19).** QB2 293494 measured the NAT12b / NAT17
+kernels at 0.85-1.29 x the tiled plan + ttnn.to_layout (rm_q27_qkvg_p128 1.294, rm_dt_up_m1024 1.113, rm_notra_m32 1.104,
+rm_m2048 1.078; coordinator: to_layout after our op breaks the native-I/O bar, so the kernels must win, not the route
+choice). Mechanisms the tiled output has not got: (1) the untilize as a serial pass after the last pack (copy_tile back and
+pack_untilize_dest, a full Dst acquire / commit / wait / release per <= 4 tiles), the writer idle until it starts, where
+the tiled writer drains subblocks as they are packed; (2) the untilize pack itself: Galaxy 295753's zones (BANDS spill, one
+tile row per core) put pack_untilize_dest at 339 / 418 / 620 cycles per tile at W 4 / 12 / 30 against about 85 for the
+tiled copy-out's copy + pack; (3) every core writing its rows in the same order: row r is page r, in bank r % 8, so at any
+moment every output core writes the same bank (a convoy on one door of eight).
+Change:
+- Compute: the final tiles are packed as for a tiled output (every epilogue unchanged) into cb_out, then
+  amm_rm::untilize_rows turns tile rows into the row-major CB: tt-metal's fast untilize (fast_untilize.h, the path ttnn's
+  untilize ops take: bf16, W >= 2, contiguous tile rows; host define AMM_RM_FAST), else copy_tile + pack_untilize_dest UB
+  tiles at a time (fp32, W = 1, tile rows split over subblocks). mm2d_compute (1D / 2D): per subblock row of the last K
+  block, right after its last subblock's pack, then the matmul's configuration back (the writer drains the row while the
+  next one computes); cb_out holds one subblock row, the row-major CB the whole block (never refilled). compute.cpp
+  (BANDS / ROWS): after the copy-out pass, tile row by tile row into a two-row row-major CB. The BH Dst remap the untilize
+  needs is set once (amm_rm::remap_on, math thread, no Dst tile live) before the last K block / the untilize, and left on
+  (matmuls and tile packs under it are unchanged: 295753's bias-pass tests).
+- Rejected (Galaxy 295753, NAT19's first form): pack_untilize_dest straight from the final Dst tiles. The packer's
+  untilize mode expects Dst as an A2D datacopy or an eltwise op writes it (tt-llk llk_pack_untilize.h), not a matmul's:
+  every row-major test that untilized a matmul's Dst failed (1D, 2D without bias, BANDS SPILL 0, ROWS) and one hung (2D
+  with the pack-thread silu); those through a copy or the bias add passed. It is tt-metal's untilize_out defect (T-10) too.
+- Writers (amm_rm::block): per tile row, bank by bank (its rows d = b, b + 8, b + 16, b + 24; row0 is a multiple of 32),
+  the bank's door and static VC set once (noc_async_write_set_state on the writer's NoC, the bank-id address as before:
+  the same doors) and each row segment issued with its addresses and size only (noc_async_write_with_state, posted under
+  AMM_OUT_POSTED; the fence's last-block per bank, AmmOwFence::note_rm); the bank order rotated per block (rot = the
+  block's column index + its first tile row), so the cores writing the same rows spread over the eight banks (debug hook
+  RM_ROT=0: no rotation, the probe's A / B). BANDS / ROWS (a two-row CB the compute refills, AMM_RM_RING): a row's writes
+  have left L1 (flushed) before it is popped. A segment is the largest request the layout allows: consecutive row pages
+  are in different banks and the rows of one bank (d, d + 8, ...) are not contiguous in the CB, so a core owning whole
+  rows (ROWS) writes one request per row; an L1 output and a block with more than 16 column runs keep one write per run
+  and row.
+Offline: mock JIT (P150) 0 failures over every family x (none, relu, silu, exp) x bias x bf16 / fp32 x DRAM / L1, raw
+strips, ragged, K split, spill, P2, ROWS, the probe's BANDS W 4 / 12 / 30, output_tensor; sandbox -Werror 0 warnings;
+the row-major door audit (krn rm=1) 821 OK fabric off and on (48 refused at build, as NAT17: never sent row-major).
+Device: Galaxy 295926 / 296146 (kernels 4ec0580da91, the landing (a) kernels): every row-major test passes; ABBA below.
+
+**Price (NAT20 / NAT21, 2026-12-19).** One set of mechanisms in every family, AICLK cycles at the plan's clock
+(cost2d.hpp "NAT20"):
+- The untilize (amm_rm::untilize_rows) on the compute pipeline: per call RM_U_CALL 1014, per tile RM_U_TILE 152 (fast
+  untilize) or RM_U_TILE_COPY 174 (copy + pack_untilize_dest), RM_U_REINIT 48 in mm2d_compute [M: 296146 zones C_RMR].
+  1D / 2D: the last block's units are its subblock rows, each followed by its untilize; BANDS / ROWS: per tile row.
+- The writer's issue per tile row (rm_row_issue_cycles): per bank its door state (C_WPG) and per datum row and column
+  run one stateful request (C_ISS1_REQ). Under the in-place weight's column map (AMM_OUT_PERM_WB = Nt / 8,
+  AMM_OPAGE / AMM_OCOL) consecutive block tiles are 8 output columns apart, so every tile is its own run: 32 x W
+  requests of 32 datums per tile row (m2048 O_RMR 11.2-12 k cycles a row = 384 x 30 + 8 x 48: issue-bound).
+- The doors (rm_door_rows_cycles): per request the larger of the write door (noc::wr_door_cyc + GDDR1's row locality,
+  ~0 at these windows) and **the busiest GDDR bank's share** (NAT21, rm_bank_conflict_ns): the writing regions' first
+  tile rows are in flight together (2D: one per block row; 1D / BANDS: one), each datum row's page split in its segments
+  and counted per GDDR bank (noc::gddr::touched). A bank holding two or more rows serves each request in a full write row
+  cycle (noc::gddr::t_conf_ns: ACT, write, recovery, precharge, 54 ns at 64 B); a bank with one row only its bursts.
+  Measured (Galaxy 296287 dt_up, 296146 m2048's 120-core chunk; profiler ticks are AICLK, ~0.81 GHz there): the writers'
+  aggregate issue holds at 3.26 / 3.52 cycles a request a door for 32 k cycles while the fence reads behind it wait < 2 k
+  (scratchpad/nat21/rate.py) = 4.02 / 4.35 ns; priced 3.68 / 4.05 (11 / 10 block rows: tile row t's four rows of a
+  channel sit in the GDDR banks with (BG1, BA1) = t mod 4, so 3 of 11 / 3 of 10 regions share the busiest bank; the
+  measured ratio 1.08, priced 1.10). il_head (1D, one region: one row per bank) writes its 7760 requests a door within the
+  tiled tail + 3.4 us: bursts only, so it is the conflicts, not a per-request floor (a flat floor of 3.26 cycles,
+  tried, would cost il_head ~20 us).
+- **The starved writer** (NAT21, cost2d rm_door_tail): when the doors bind (their total above one writer's own issue)
+  the routers' input round robin (the saturated parking lot, noc::rr_shares) serves the last-merging writer least: its
+  first unit ends as the doors drain, its other units then run at its own issue. dt_up: east writers' first unit 42-51 k
+  cycles against 10-12 k issue, the next two 12 k each; last writer done at 190.7 k, this term 188.6 k from the first
+  write (scratchpad/nat21/pc.py). Not yet in 1D (il_head: one unit per core, no effect).
+- **ttnn's to_layout on the tiled route** (NAT21, call_path rm_after_us; was conversion_us over the bytes, NAT13):
+  ttnn::untilize's codegen factory as a program. Units: a tile row in ncol column blocks (build_2d_column), one tile
+  row over the cores (build_column_parallel) or whole tile rows (main split / unpadding); every cell runs one unit per
+  core. Per core: the first page's round trip (L_PAGE_DRAM), pack_untilize_block 406 + 80.4 per tile [M: 296287 to_layout
+  zones, TRISC_2 end less the reader's end, the same on all 64 cores to +-6 cycles at 64 / 128 tiles], the last
+  acked write's round trip; the cores' phases drift apart (reads end 8-73 k cycles apart; each core writes when its
+  untilize ends), so the DRAM part is the largest of the reads' doors (door_read_cycles), the writes' doors
+  (wr_door_cyc), the channel's bytes (reads and writes on one GDDR channel) and one core's own issue; plus the launch
+  between the two programs (dispatch TRC: notify 770 + launch 280; the configuration and binaries go out while the
+  matmul runs). At the tiled plan's clock (the firmware's 1 ms DVFS loop, as unary_after_us); the bounded tiled walk
+  takes it at F_MAX (the smallest, so the bound stays exact).
+
+Against Galaxy 296287 (to_layout chain marginal = old_to_layout - old_tiled; priced): m32 3.28 / 4.00, notra 2.73 /
+3.15, q27 4.44 / 6.55, m256 15.1 / 12.6, m1000 16.1 / 14.2, il_head 21.2 / 19.5, il_head prep 21.5 / 19.6, m2048 62.6 or
+117.9 / 81.9, dt_up 27.4 or 62.2 / 42.3 (ttnn's to_layout alone: 91.5 / 45.5). The old route is bimodal across
+captures (m2048's two ABBA records 556.1 / 500.8 in one run; dt_up 200.2 on 296146, 235.0 on 296287; tiled alone and
+new are stable to 0.1 %): its to_layout's addresses against the matmul's output, not priced (§4 NAT21-2). Tiled alone
+prices within 2 % on the big cells (m2048 438.2 / 446.7, dt_up 172.8 / 170.5, m256 104.5 / 103.6).
+
+Orders, new / old measured (296146 | 296287) against priced (offline rmr, harness pharn_hrv rm=1 rmroutes=1): m32
+0.993 | 0.998 / 0.972, m256 0.990 | 0.992 / 0.983, m2048 1.041 | 1.085 / 1.156, m1000 0.775 | 0.788 / 0.990, q27 1.009 |
+1.007 / 1.005, notra 0.992 | 0.992 / 0.952, dt_up 1.167 | 0.989 / 1.158, il_head 0.976 | 0.976 / 0.974, il_head prep
+0.972 | 0.972 / 0.977. Every order right except dt_up on 296287, whose old route is the bimodal one (the native call
+232.5-233.9 sits between its two old modes 200 / 235). The tiled route now takes dt_up (and m2048): ttnn's to_layout
+after our op, until the row assembly (NAT20 job 5 / 6) makes the native writes cheaper. Known misses: q27's to_layout
++2.1 us; m1000's native +19 % (61.7 priced, 51.8 measured on the head's pick); the BANDS 27 % over-price (§4 NAT17-1).
+
 ### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
 
 Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
@@ -17748,18 +17904,43 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT21-1 (2026-12-19, §2.82 "Price"): the row writes' busiest-bank term is 8 % under the measured rate** (3.68 / 4.05
+  ns priced, 4.02 / 4.35 measured). Candidates: WL above JESD250's 4 tCK lower bound (the BH MRISC value is not
+  documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
+  term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
+  per core, so its 64 B perm writes are likely under-priced the same way).
+- **NAT21-2 (2026-12-19): the tiled route's ttnn.to_layout is bimodal across trace captures** (m2048 62.6 / 117.9 us in
+  one run; dt_up 27.4 / 62.2 across runs), while ttnn's to_layout alone and our calls are stable. Likely its input /
+  output addresses against each other (GDDR bank conflicts between its reads and writes); not priced (the planner has
+  no addresses). q27's to_layout is priced 2.1 us high (6.55 / 4.44).
 - **NAT17-1 (2026-12-18, §2.81 "Two routes"): Galaxy mish_m128 picks fused 1D (71.3 us) over BANDS + unary_chain (67.2 us).**
   Priced the other way round on the Galaxy 75 W die (QB2 picks the route after, 51.32 vs 51.33). Still <= tt (0.865). Missing
   mechanism in the fused 1D epilogue's math-thread share or in unary_after_us at the Galaxy clock; to measure (zones of the 1D
-  final subblocks with mish, and the unary_chain op alone, on Galaxy).
+  final subblocks with mish, and the unary_chain op alone, on Galaxy). NAT19: unary_after_us now prices the chain's SFPU at
+  the call's own solved clock (call_path plan_clock: the plan it follows; the DVFS loop runs at 1 ms) instead of F_MAX
+  (coordinator, 2026-12-19). Offline (pharn, glx) that alone does not move the pick: fused 1D 68.9 us against BANDS 60.2 +
+  the chain (higher at the lower clock), measured 71.3 / 67.2. The parts are measured in Galaxy 295753 (f1d, u1d, ubands,
+  chain, profiled f1d / u1d / ubands / old_chain), Galaxy 296146 (bh-glx-110-a09u08): the clock is 1.25-1.28 GHz (f1d
+  91.2 k cycles in 71.37 us, the chain 13.1 k in 10.45 us). Fused 1D = the 1D matmul (72.8 k cycles, 57.3 us; priced
+  60.4) + mish (18.4 k = 8 tiles x 2327, as the table); priced 68.9, measured 71.4. The route after: BANDS without the
+  op 60.4 k cycles = 47.5 us, priced 60.2 (27 % high), + the chain 10.45 (priced at the solved clock now) = 64.2
+  measured (old_chain). The missing mechanism is the BANDS price at this shape on Galaxy (M 128, K 4096, N 4096 bf8,
+  P1 cs2), not the fused epilogue: a separate item (a general BANDS price issue, not row-major or UNARY work).
 - **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
   serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
-  8-way load is host-load-induced.
+  8-way load is host-load-induced. NAT19: the native walk first (unbounded), then the tiled route bounded by its price less
+  the to_layout (plan_call_one's bound: Planner::bound0, exact below it; unbounded where the planner's kept rule can
+  override a BANDS pick, and for a UNARY activation's two routes). Over the 332 set with every call row-major: 0 picks
+  changed, serial max 0.094 -> 0.084 s (glx q27_inproj_p128 prep; the native walk itself is most of it).
 - **NAT13-1 (2026-12-18, §2.81 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
   kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
   tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
+- **NAT13-2 (2026-12-18, §2.82; native on tcheda/automatmul-nat17, device check pending): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
+  runs that plan and ttnn.to_layout (priced cheaper than the 1D / 2D row-major plan): one op after the call. Native:
+  row-major page writers in astream_out (BANDS) and the ROWS writer, the untilize pass in compute.cpp (GCB's
+  amm_epi::untilize_rows), priced by the same rm tail.
 
 ## 5. Contradictions between sources (latest state)
 

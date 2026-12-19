@@ -183,6 +183,11 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    if (epi_.rm) {  // NAT12b: a row-major output: one output block per core, whole subblocks (pack_untilize_dest)
+        kw.nob = kw.nob_min = kw.nobw = 1;
+        kw.rem = false;
+        kw.rm = true;
+    }
     kw.kspl = epi_.kspl;  // GCL4 (two-tensor input): automatmul's in0 sender, K blocks inside one tensor
     if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
         kw.tern = epi_.tern;
@@ -321,7 +326,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
     const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_, epi_.tra) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
+    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1);
@@ -361,6 +366,7 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
+    e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -403,6 +409,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
         }
     }
     // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
+    // (NAT17: a row-major output too: astream_out's row pages, NAT13-2)
     if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
@@ -434,6 +441,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
+    // (NAT17, NAT13-2: a row-major output is planned on every interleaved family: BANDS / ROWS write row pages too)
     const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.73)
         throw std::invalid_argument("a weight in 32x16 tiles is planned 1D / 2D only");
@@ -441,6 +449,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
+    }
+    if (epi_.rm && th && *th != 32) {  // NAT17: the row-major pass and row writers take 32-row tiles (matmul_io)
+        throw std::invalid_argument("a row-major output needs 32-row activation tiles");
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
@@ -527,6 +538,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
+    e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
     if ((!fnone || M <= BANDS_MAX_M) && !tiles_only) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
@@ -551,7 +563,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         continue;
                     }
                     const auto sh = bands::shape5(w_, e, M, P, th, cs, ks, std::nullopt, cb_room_);
-                    if (!sh || (th && sh->th != *th)) {
+                    if (!sh || (th && sh->th != *th) || (epi_.rm && sh->th != 32)) {  // (NAT17: rm 32-row tiles)
                         continue;
                     }
                     for (const auto& v : bp_.variants(P, cs, ks, M, th)) {
@@ -589,7 +601,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // Per (P, cs, ks) the variant kept is the cheapest, or within TIE the one vpref prefers (DESIGN §2.0 "Ties":
     // onerect > split > aside, then activation on NoC1, then spread over compact).
     std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
-    double best = INF;
+    double best = bound0.value_or(INF);  // (NAT13: the row-major call's tiled route, plan_call)
     bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;

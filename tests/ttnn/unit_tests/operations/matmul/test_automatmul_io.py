@@ -624,7 +624,10 @@ def test_io_output_tensor(device, kind):
     assert y is out
     copied = any("preallocated" in s for s in w.last_info["io"])
     # (NAT: a bf8 output_tensor is written in place: the kernels pack bf8)
-    assert copied == (kind in ("dram_ws", "row_major")), w.last_info["io"]
+    # (NAT12b / NAT17: a ROW_MAJOR output_tensor is written in place by the row-major programs, or by the tiled plan +
+    # to_layout + a copy where that route is priced cheaper)
+    rm_copied = any("to_layout" in s for s in w.last_info["io"])
+    assert copied == (kind == "dram_ws" or (kind == "row_major" and rm_copied)), w.last_info["io"]
     check(f"output_tensor:{kind}", w, out, a_q @ w_t, out_dt={ttnn.bfloat8_b: "bf8", ttnn.float32: "fp32"}.get(dt, "bf16"))
 
 

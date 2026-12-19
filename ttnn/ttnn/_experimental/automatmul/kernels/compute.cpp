@@ -81,6 +81,16 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+#ifdef AMM_OUT_RM
+// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): BANDS / ROWS write a row-major output: cb_out (MR x W tiles,
+// row-major, epilogue applied) is untilized after the last pack into the row-major CB AMM_OUT_RM (amm_rm.h
+// untilize_rows: fast untilize for bf16, else copy + pack_untilize_dest; two tile rows of W tiles), which astream_out
+// writes as row pages
+#if defined(AMM_SWIGLU) || defined(AMM_UNTILIZE)
+#error "AMM_OUT_RM: no SwiGLU pairs, not with the GCB untilize"
+#endif
+#include "amm_rm.h"
+#endif
 #include "amm_epi.h"
 #ifdef AMM_IN0_TR
 // AMM_IN0_TR (host define = the raw activation DFB's id, GCB4 transpose_a; pipe programs, SPILL 1, KCB 1, A_RES 0):
@@ -487,6 +497,15 @@ inline void body() {
     }
 #ifdef AMM_UNTILIZE
     amm_epi::untilize_rows<AMM_UNT_B, W>(cb_out, AMM_UNTILIZE, MR);
+#endif
+#ifdef AMM_OUT_RM
+    // NAT19 (amm_rm.h): cb_out's MR tile rows (row-major, epilogue applied) untilized into the two-row row-major CB, tile
+    // row by tile row (K split: only band 0 gets here, the others returned above)
+    {
+        DeviceZoneScopedN("C_RMR");
+        amm_rm::remap_on();
+        amm_rm::untilize_rows<W, 1, W, AMM_RM_FAST && W >= 2>(cb_out, AMM_OUT_RM, MR);
+    }
 #endif
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);

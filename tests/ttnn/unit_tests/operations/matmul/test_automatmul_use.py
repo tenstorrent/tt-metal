@@ -261,6 +261,8 @@ def test_use_program_config_grid(device):
     assert "fallback" not in amm.last_info(t)
     assert pcc(ttnn.to_torch(y).float(), torch.nn.functional.silu(a_q @ w_q)) >= 0.998
     y = amm.linear(a, t, program_config=_pc1d((g.x, g.y), untilize_out=True))
+    assert y.layout == ttnn.TILE_LAYOUT  # (NAT13: ttnn.linear ignores untilize_out, as tt-metal's linear; amm.matmul honours it)
+    y = amm.matmul(a, t, program_config=_pc1d((g.x, g.y), untilize_out=True))
     assert y.layout == ttnn.ROW_MAJOR_LAYOUT
     assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.998
     pcd = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(in0_block_w=4, per_core_M=1, per_core_N=4,

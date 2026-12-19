@@ -258,6 +258,9 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
+    if (L.epi.rm) {  // NAT12b: only when set, so every other program's hash stays as it was
+        combine(h, 0x726d6f7574ULL);
+    }
     if (L.epi.ochunk) {  // GCL4 (C8): only when set (every other program's hash stays as it was)
         combine(h, 0xC8C8ULL + L.epi.ochunk);
         combine(h, uint64_t(t.outs.size()));

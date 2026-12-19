@@ -83,7 +83,10 @@ Tensor matmul(
     const std::optional<Tensor>& bias = std::nullopt,
     bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
-    OutChunks* out_chunks = nullptr,                           // GCL4 (C8)
+    OutChunks* out_chunks = nullptr,  // GCL4 (C8)
+    bool rm = false,  // NAT12b: a row-major output (the untilize pass in compute, row-page writers)
+    bool* rm_native_out = nullptr,  // NAT13: set: whether the programs wrote it row-major (else the tiled route ran:
+                                    // the caller converts; plan_rm_entry prices both)
     const std::optional<Tern>& tern = std::nullopt,            // GCL5 (C9): applied by a 2D plan only
     // GCL4 (two-tensor input): a is the K prefix [.., M, Kp] (Kp whole tiles) and a2 the K suffix [.., M, K - Kp]
     // (tt-metal's two-tensor reduce-scatter x, concatenated over K): read in place by the 2D program's own in0 sender
@@ -150,6 +153,7 @@ Tensor matmul_io(
     bool arg_tables = true,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: read in place
+    bool untilize_out = false,  // NAT12b: program_config.untilize_out (a row-major output)
     const std::optional<Tern>& tern = std::nullopt,            // GCL5 (C9): applied by a 2D plan only
     // GCL4 (two-tensor input): the K suffix of a two-tensor activation (a the prefix): both interleaved TILE 32x32 in
     // one buffer type and dtype, the same rows, a's K whole tiles; 2D only (refused with transpose_a,

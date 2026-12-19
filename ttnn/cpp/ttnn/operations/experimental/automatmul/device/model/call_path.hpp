@@ -35,6 +35,9 @@ std::optional<uint32_t> call_cb_room(uint32_t room);
 struct CallPlan {
     PlanC plan;
     bool half32 = false;  // the 16-row view of a 32-row input (faces 0-1), its rows 16-31 written as zeros
+    // NAT13: a row-major output (epi.rm) served by the tiled plan and ttnn's to_layout after it (priced cheaper than
+    // the native 1D / 2D row-major plan, rm_after_us): the caller converts
+    bool rm_tiled = false;
     // NAT13 (DESIGN.md "Native epilogue: two routes"): a math-thread (UNARY) activation run after the call by one
     // ttnn.unary_chain over the whole grid, priced cheaper (unary_after_us) than the best plan with it fused (its SFPU
     // cycles on the plan's own output cores): the plan runs without it and the caller applies it
@@ -45,10 +48,11 @@ struct CallPlan {
 CallPlan plan_call(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1);
-// one planning walk for the call's epilogue as given (plan_call adds the routes around it)
+// one planning walk for the call's epilogue as given (plan_call adds the routes around it); bound (NAT19): the walk's
+// branch and bound starts there (Planner::bound0), so only a plan priced below it is exact; nothing below it throws
 CallPlan plan_call_one(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
-    const Force& force, bool in_l1, bool out_l1);
+    const Force& force, bool in_l1, bool out_l1, std::optional<double> bound = std::nullopt);
 
 // _l1s.matmul's choice for a sharded input and / or output: GATHER (BANDS reading the shards) with (P, cs, ks) and the
 // variant from the L1-input BANDS estimate, or the interleaved path on converted tensors (fallback)
@@ -81,11 +85,30 @@ inline double conversion_us(double in_bytes, double out_bytes) {
     }
     return s;
 }
+// NAT21 (DESIGN.md 2.82 "Price"; was NAT13's conversion_us over the bytes): ttnn's to_layout(ROW_MAJOR) of the
+// [M, out_N] interleaved output (the row-major call's tiled route) priced as its program: ttnn::untilize's codegen
+// factory (untilize_codegen_program_factory.cpp; bf16 / bf8, 32x32 tiles, interleaved; the native factories for
+// fp32 are priced the same way). Its work units: one tile row split into ncol column blocks (build_2d_column, ncol the
+// largest divisor of the tile width <= cores / tile rows), a single tile row over the cores (build_column_parallel), or
+// whole tile rows round robin (build_main_split / build_with_unpadding). Each unit: the reader issues its tiles and
+// waits for all (one batch), the compute untilizes them (pack_untilize_block: TL_U_INIT + TL_U_TILE per tile), the
+// writer posts 32 row chunks and waits for their acks. Every core holds one unit in all the cells (64-110 cores), so
+// the phases run one after the other on every core and their DRAM traffic shares the doors: each phase is the larger of
+// one core's own chain and the busiest door's total (reads noc::door_read_cycles, writes noc::wr_door_cyc with its
+// per-request floor). More units per core pipeline through the double-buffered CBs at the slowest phase. At f_ghz, the
+// clock of the plan it follows (the firmware's 1 ms DVFS loop, as unary_after_us), plus the conversion op's traced
+// fixed CONV_FIXED_US.
+double rm_after_us(uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz);
 // NAT13: ttnn.unary_chain of a UNARY op over the [M, N] output (tt-metal's unary program: every worker core of the
 // grid, its tiles round robin): the conversion op's bytes (read and write, cost::conversion_us) against its compute,
 // the op's measured SFPU cycles per tile (hw::unary_table) plus the unpack (copy) and pack per tile, the per-core
-// share of ceil(tiles / cores) at F_MAX, plus one application's init
-double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores);
+// share of ceil(tiles / cores) at f_ghz, plus one application's init. NAT19 (NAT17-1): f_ghz is the call's own solved
+// clock (plan_clock of the plan it follows: the firmware's DVFS loop runs at 1 ms, so the chain right after the matmul
+// runs at the clock the matmul's load set), not F_MAX (Galaxy 293458: at the 75 W clock the F_MAX price was ~1.5 us low)
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz);
+// NAT19: a plan's solved AICLK (GHz) from its reported terms (1D / 2D "f", a chunked 2D "chunk0.f", BANDS / ROWS
+// "clk"); clk::price_clock() when it reports none
+double plan_clock(const PlanC& p);
 // NAT: a bias added after the call (modes without the fused bias: 2D / 1D / ROWS): one eltwise op over the output,
 // priced as a conversion of its bytes read and written [A: the add runs at the conversion rate]
 inline double bias_add_us(uint32_t M, uint32_t out_N, Dt odt) {
