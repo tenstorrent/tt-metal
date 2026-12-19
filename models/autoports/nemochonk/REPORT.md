@@ -1,4 +1,4 @@
-Current item: Share the W2 output buffer with the remote address in the dense prompt pipeline | Started 2026-12-19T12:08:17Z | Next: Validate prompt cache memory and GDP ingress precision | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Measure long sequential ingress with progress on completed decode blocks | Started 2026-12-19T12:12:35Z | Next: Test DSA prompt-window cutoffs and GDP precision | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2127,3 +2127,7 @@ e16ef97935b passed 416+8 tests. T128 latent path trial queued. 1797681927 (.0197
 The dense W2 input is always read remotely. On those 32 workers, CB52 is only a base address for 32 W1 workers, but reserves 3 × 16 BF16 tiles alongside six output tiles in CB16. Alias the six output tiles with an independent CB52 pointer before allocating weights on the two grids. The 32 helpers and 32 W1 workers still have 3 × 16 tiles. All three regions start at the same address. Peak total then falls from (288 + 24 + 48 + 6) × 2048 to (288 + 24 + 48) × 2048 = 737280 B (12288 B saved). DSA at 739328 B then sets the expected whole-model peak. No expected speed change. Estimate .04 h integration and .05 h validation. Test both packet schedules, including trace replay and ordered comparisons at all four dense layers.
 
 The first CPU validation of the flag stopped before any device job. The generic option forwarder emits --no-dense-alias for an explicit false, which store_true did not parse (119 test errors including a dependent mock). Use BooleanOptionalAction with the same default behavior as the other switches and test both spellings.
+
+### Sequential long teacher replay progress
+
+The 1797682045 restored and cold 33,811-token agent teacher matched (512 scored, KL .002291/.008177). The independent token-at-a-time history then made no visible progress for 200 s and hit the idle watchdog at 12:12:19, SIGKILL 12:12:28 and automatic QB2 reset. No replay comparison from this attempt (.084 h). At 6.25 ms × 34k, over 212 s of silent work is expected even before readback. Print progress after each completed 1,024 actual replay tokens to distinguish lack of logging from a stall. Keep both watchdogs, observations and bitwise checks unchanged. Estimate .025 h engineering + .10 h board. The preceding dense alias candidate passed 417 + 8 CPU tests and is queued for exactness and capacity checks.

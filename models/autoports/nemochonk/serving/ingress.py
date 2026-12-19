@@ -113,6 +113,8 @@ def replay(model, case, table, chunk, positions, ordinary, routes=None):
         logits[0] = first
     layers = {}
     for i in range(prefix, len(x)):
+        if i > prefix and (i - prefix) % 1024 == 0:
+            print("ingress replay", case.name, "completed", i - prefix, "of", len(x) - prefix, flush=True)
         if i in positions:
             with patch.object(observer.binding, "forward", observer):
                 z = one(model, x, table, i, False)
