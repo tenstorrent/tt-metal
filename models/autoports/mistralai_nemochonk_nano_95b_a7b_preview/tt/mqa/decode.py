@@ -647,10 +647,14 @@ class MQADecode:
             res.append((torch.sort(torch.cat(sel)).values, info))
         return res
 
-    def read_keys(self, chip=0):
-        """Per user: (positions, 16-bit keys) of the positions `chip` scored (sparse steps only; 0 = not scored)."""
+    def read_keys(self, chip=0, full=False):
+        """Per user: (positions, 16-bit keys) of the positions `chip` scored (sparse steps only; 0 = not scored).
+        full (sel24 only): the 32-bit keys (tests: device scores vs the golden's)."""
         a = ttnn.to_torch(ttnn.get_device_tensors(self.dbgk)[chip]).to(torch.int64) & 0xFFFFFFFF
-        if self.sel24:  # 32-bit keys: their 16-bit part (0 stays "not a key")
+        if full:
+            assert self.sel24, "full keys: sel24 only"
+            k = a
+        elif self.sel24:  # 32-bit keys: their 16-bit part (0 stays "not a key")
             k = torch.where(a > 0, torch.clamp(a >> 16, min=1), a)
         else:
             k = torch.stack([a & 0xFFFF, a >> 16], -1).reshape(a.shape[0], -1)  # [B*G, keycap]

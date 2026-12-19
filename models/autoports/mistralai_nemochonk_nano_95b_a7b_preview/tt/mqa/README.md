@@ -307,3 +307,17 @@ partials), e.g. a per-chip top-2048 candidate set merged in one exchange.
   the emulation gives 1.000 +- 6e-4 per head.
 - Fix: r7even (mqa_sfpu::round_r7_even, 7cf5cf7f6ee). Device check mqa_r7e passed: every gain fail of the default
   path gone (t=5 0.99732 -> 0.99999, b16 t=6748 wo 1.00105 -> pass); max abs(gain-1) over 168 users 7.5e-4 (wo 9.6e-4).
+
+### Dense-row gain scatter (open, mqa_l1t 0d89a800686)
+
+- B=16 rows-land mixed case u2 t=2047 (dense, 2048 keys, no selection): gain 1.00078, wo-gain 1.00101 > 1e-3 (bfp8 and
+  fp8 identical); per head 0.9995 1.0023 1.0017 1.0010 1.0013 0.9992 1.0007 0.9999; rel vs the device set 0.0059;
+  r7(o_set) alone 1.00006. The tail of a continuous scatter over the 88 dense rows (next 0.00096 u3 t=1240, 0.00075),
+  not the dense boundary (b1 t=2047 0.99999 / 1.00032; t=2046 1.00005).
+- Host emulation (scratchpad lb/emu_mix.py, 10 dense rows, G=2 1x2, LSCALE): O, l~, W and the chip weights in bf16
+  plus P in tf32 give max |gain-1| 1.9e-4 and rel 0.0028: the combine's mix-weight rounding is not the cause (an
+  l / W hi-lo split would buy <= 2e-4; not built). The device's rel 0.0059 is ~2x the emulation's: an unmodelled
+  stage error. Next: the dbgo stage dumps on this row (MQA_DBGO_TMAX=2048: core partial, combiner, leader inputs).
+- Rule incident (own): host emulation scripts imported tt.mqa.golden, whose package __init__ imports cache -> ttnn
+  (05:29Z, and earlier host_kln_emu runs); no device opened (l1ctx3 running then passed). Scripts now stub the package
+  and assert "ttnn" not in sys.modules.

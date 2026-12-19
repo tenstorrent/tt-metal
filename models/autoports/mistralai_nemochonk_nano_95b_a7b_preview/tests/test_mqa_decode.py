@@ -73,6 +73,14 @@ def order16(v):
     return torch.clamp(k16, min=1)
 
 
+def key32_to_f32(k):
+    """Inverse of the kernel's monotone 32-bit key (order16 before the shift): int64 keys -> fp32 values."""
+    k = k.to(torch.int64) & 0xFFFFFFFF
+    u = torch.where(k >= 0x80000000, k ^ 0x80000000, (~k) & 0xFFFFFFFF)
+    u = torch.where(u >= 0x80000000, u - (1 << 32), u).to(torch.int32)
+    return u.view(torch.float32)
+
+
 def attend_set(Q, K, V, sel):
     """Q [16, 256], K/V [L, 256], sel: index tensor -> [16, 256] fp32."""
     k, v = K[sel], V[sel]
@@ -202,6 +210,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
     out = dec.read_land_out() if land else dec.read_out()
     dbgs = [dec.read_dbg(c) for c in range(nd)]
     keyss = [dec.read_keys(c) for c in range(nd)]
+    keyss32 = [dec.read_keys(c, full=True) for c in range(nd)] if dec.sel24 and max(ts) + 1 > D.TOPK else None
     fails = []
     if kv_before is not None:  # exactly one appended K|V row per active user over all chips
         # bit patterns: the never-written rows of a fresh cache hold arbitrary bf16 (NaN != NaN as values)
@@ -320,6 +329,20 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
                       f"pos {d_only[:12].tolist()}) | golden-only {len(g_only)} (score == thr "
                       f"{int((sc8[g_only] == thr8).sum())}, max {f(sc8[g_only].max()) if len(g_only) else '-'}, "
                       f"pos {g_only[:12].tolist()}) | keys == thr {int((sc8 == thr8).sum())}", flush=True)
+            if keyss32 is not None:  # sel24: the device's fp32 scores (its 32-bit keys) vs the golden's
+                kp = torch.cat([k[u][0] for k in keyss32])
+                k32 = torch.cat([k[u][1] for k in keyss32])
+                ok = (kp <= t) & (k32 > 0)
+                ds = torch.full((t + 1,), float("nan"))
+                ds[kp[ok]] = key32_to_f32(k32[ok])
+                top = torch.sort(sc8, descending=True).indices[: 2 * D.TOPK]
+                err = (ds[top] - sc8[top]).abs()
+                rl = err / sc8[top].abs().clamp(min=1e-30)
+                sw = torch.cat([d_only, g_only])[:6]
+                print(f"SC8 b{batch} u{u} t={t}: device scores vs golden over the golden's top {len(top)}: scored "
+                      f"{int(torch.isfinite(ds[top]).sum())}, max |d| {float(err.nan_to_num(0).max()):.3e}, median |d| "
+                      f"{float(err.nanmedian()):.3e}, max rel {float(rl.nan_to_num(0).max()):.3e} | swapped (pos dev gold): "
+                      + " ".join(f"{int(j)} {float(ds[j]):.5e} {float(sc8[j]):.5e}" for j in sw), flush=True)
             r8 = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel8)[:nh].double()
             g8 = float((o64 * r8).sum() / (r8 * r8).sum())
             y8 = wo @ r8.reshape(-1)
@@ -353,7 +376,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             g7 = float((r7(o_set).double() * s64).sum() / (s64 * s64).sum())
             print(f"    DIAG gain per head " + " ".join(f"{x:.4f}" for x in hg) + f" | r7(o_set) gain {g7:.5f}"
                   f" | dev vs r7(o_set) maxdiff {float((o_dev - r7(o_set)).abs().max()):.3g}", flush=True)
-        if "dbgo" in os.environ.get("NEMO_MQA_EXP", "") and t < 512 and n_dev:
+        if "dbgo" in os.environ.get("NEMO_MQA_EXP", "") and t < int(os.environ.get("MQA_DBGO_TMAX", 512)) and n_dev:
+            # (MQA_DBGO_TMAX: the dump words 272.. of o_sel are written after the attention used the list; a dense
+            # row with up to ~512 keys per core, e.g. B=16 G=2 t=2047, reads correctly)
             # dbgo dump (core g = 0 of chip c): partial tiles O~_0, l~ and the combiner output o_0 (d tile 0, rows =
             # the 16 heads); per-head gains of each stage vs the chip's fp32 attention over its own keys
             full = attend_set(Qb, Kq, Vq, sel_dev.long())[:, :32].double()

@@ -4,9 +4,14 @@
 # device's kI rel values per user (mqa_qfast log, land cases)
 import re, sys, torch
 sys.path.insert(0, "/home/ttuser/bringup-nemochonk-claude/tt-metal")
+import types
+_m = types.ModuleType("models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa")  # its __init__ imports ttnn
+_m.__path__ = ["/home/ttuser/bringup-nemochonk-claude/tt-metal/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview/tt/mqa"]
+sys.modules[_m.__name__] = _m
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.reference.model import fp8_qdq_groups
+assert "ttnn" not in sys.modules, "ttnn imported (opens the boards): host-only script"
 LOG = sys.argv[1]
 q = lambda x: fp8_qdq_groups(x.float(), 128, floor=1e-10)
 rel = lambda a, b: float((a - b).norm() / b.norm())
