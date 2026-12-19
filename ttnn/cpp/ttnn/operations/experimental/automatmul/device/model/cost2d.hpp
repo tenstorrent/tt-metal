@@ -69,6 +69,7 @@ struct Cfg {
     // tile of a core's block is then its own output column run (one request per tile and datum row)
     uint32_t rm_wb = 0;
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
+    uint32_t th = 32;   // NAT7: the activation / output tile's rows (8 / 16: tt-metal's tiny tiles; matmul_block)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     uint32_t sp_s1 = 0;       // SPM2: sparse_matmul's weight read-ahead slots (AutomatmulSparse::in1_slots)
@@ -159,6 +160,7 @@ struct CandKw {
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
     bool rm = false;          // NAT12b: a row-major output (row-page writes priced; no NOB / remainder subblocks)
+    uint32_t th = 32;         // NAT7: tiny activation tiles (atb / ocb / oscale already th-row; mmb set)
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;

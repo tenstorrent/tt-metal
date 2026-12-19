@@ -72,7 +72,13 @@ public:
     std::optional<PlanC> plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw);
     std::optional<PlanC> rows(uint32_t M, bool in_l1, bool out_l1);
     // _mode1d.plan (cached as the Python caches it in w._plans): the 1D candidate or nullopt
-    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound);
+    // TINY10 (NAT7's 1D, DESIGN.md 2.97): th, the activation's tile height (8 / 16: tt-metal's tiny tiles, tiny1d_ok)
+    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th = 32);
+    // TINY10: the 1D program on th-row tiles (8 / 16) for this weight and epilogue: whole 64 B pages (bf16 / fp32
+    // activation and output), an 8-row tile with a bf16 / fp32 weight (tt-metal's 1D), no bias / SwiGLU / transpose_a /
+    // row-major output / fused addcmul / two-tensor input / batched weight / 32x16 weight; 8-row tiles (hook TINY_1D=16:
+    // 16-row too, A / B); debug hook TINY_1D=0: none
+    bool tiny1d_ok(uint32_t th) const;
     // optional replacement of the 1D candidate in plan_others: (M, in_l1, out_l1, bound) -> plan or nullopt
     std::function<std::optional<PlanC>(uint32_t, bool, bool, std::optional<double>)> one_d;
     BandsPlanner& bands() { return bp_; }
@@ -93,7 +99,8 @@ private:
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
     BandsPlanner bp_;
-    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
+    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_;
+    std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::optional<PlanC>> plans1d_;  // (TINY10: + th)
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
     cost2d::CandKw cand_kw(bool tt_only) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,

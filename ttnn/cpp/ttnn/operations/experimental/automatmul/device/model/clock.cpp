@@ -597,6 +597,39 @@ double duty_k_th(const std::string& dtype, const std::string& fid, double d, uin
     return interp_hold(c.empty() ? t->all : c, d);
 }
 
+double duty_k_th_min(const std::string& dtype, const std::string& fid, double d, uint32_t th, bool il) {
+    const TinyK* t = th < 32 && tiny_k_enabled() ? tiny_tab(dtype, fid, th) : nullptr;
+    if (!t) {
+        return duty_k(dtype, fid, d, il);
+    }
+    double k = interp_hold(t->all, d);
+    for (const auto& c : t->cls) {
+        if (!c.empty()) {
+            k = std::min(k, interp_hold(c, d));
+        }
+    }
+    return k;
+}
+
+std::vector<double> duty_k_knots_th(const std::string& dtype, const std::string& fid, uint32_t th, bool il) {
+    const TinyK* t = th < 32 && tiny_k_enabled() ? tiny_tab(dtype, fid, th) : nullptr;
+    if (!t) {
+        return duty_k_knots(dtype, fid, il);
+    }
+    std::vector<double> out;
+    for (const auto& [d, k] : t->all) {
+        out.push_back(d);
+    }
+    for (const auto& c : t->cls) {
+        for (const auto& [d, k] : c) {
+            out.push_back(d);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 bool cal2_roles() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = true;

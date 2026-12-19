@@ -155,6 +155,10 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
 // TINY_K=0: duty_k for every tile height (A / B).
 int sub_class(int64_t sh, int64_t sw);
 double duty_k_th(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub, bool il = false);
+// the least of duty_k_th over the three classes (a lower bound of the activity whatever the subblock)
+double duty_k_th_min(const std::string& dtype, const std::string& fid, double d, uint32_t th, bool il = false);
+// duty_k_knots' counterpart: the points of every class of (dtype, fid, th) (th >= 32 or no points: duty_k_knots)
+std::vector<double> duty_k_knots_th(const std::string& dtype, const std::string& fid, uint32_t th, bool il = false);
 // CAL2 (DESIGN §2.72): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
 // activation; the multiplier's switching power per busy cycle depends on the operands' live mantissa bits, so a plan's
 // compute busy cycles count at in0_k of its activation's format: 1 at bf16, below 1 at bf8 / bf4, above 1 at fp32.

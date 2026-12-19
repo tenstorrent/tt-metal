@@ -80,6 +80,8 @@ ones this package applies (the ops' arguments):
                       default: the input's own 8-row tiles (A / B only)
   TINY_PAIR=0         C++ (TINY10, DESIGN.md 2.97): the 8 / 16-row tile pair, pack and TDP duty priced as before 2.97
                       (max(unpack, th / 8 x 4 x phases) per pair, the 32-row pack, every cycle at duty_k; A / B only)
+  TINY_1D=0|16        C++ (TINY10, DESIGN.md 2.97): 0 = no 1D plan on 8-row activation tiles (BANDS only, as before);
+                      16 = the 1D on 16-row tiles offered too (default: 8-row only; A / B only)
   TINY_K=0            C++ (TINY10 from TINY4, DESIGN.md 2.97): the tiny pair's power per busy cycle read from duty_k
                       instead of its measured duty_k_th points (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
@@ -252,7 +254,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K"})
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K", "TINY_1D"})
 
 
 def _check(names, where):

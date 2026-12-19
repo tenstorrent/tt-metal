@@ -76,9 +76,10 @@ tt::DataFormat weight_format(WeightDtype d) {
     return tt::DataFormat::Invalid;
 }
 
-// (NAT8: tile_w: 32 x tile_w tiles, a 32x16-tile weight's in1 / output / partials CBs)
+// (NAT7: tile_h: the CB's tiles are tile_h x 32, tt-metal's tiny tiles, as mm2d_program.cpp's cb; NAT8: tile_w: 32 x
+// tile_w tiles, a 32x16-tile weight's in1 / output / partials CBs)
 CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page,
-                std::optional<uint32_t> tile_w = std::nullopt) {
+                std::optional<uint32_t> tile_h = std::nullopt, std::optional<uint32_t> tile_w = std::nullopt) {
     CBDescriptor d;
     d.total_size = total;
     d.core_ranges = cores;
@@ -86,8 +87,8 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
     f.buffer_index = index;
     f.data_format = fmt;
     f.page_size = page;
-    if (tile_w.has_value()) {
-        f.tile = TileDescriptor(32, *tile_w, false);
+    if (tile_h.has_value() || tile_w.has_value()) {
+        f.tile = TileDescriptor(tile_h.value_or(32), tile_w.value_or(32), false);
     }
     d.format_descriptors.push_back(f);
     return d;
@@ -278,13 +279,25 @@ Mode1DProgram build_1d_program(
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
+    // TINY10 (NAT7's 1D, DESIGN.md 2.97): tt-metal's tiny tiles (th 8 / 16 rows): Mt counts th-row tiles; the
+    // activation, output and partials CBs hold th x 32 tiles; the tt in0 sender reads th-row pages through its
+    // TensorAccessor; matmul_block on whole subblocks (no mm_fast.h row loop); whole 64 B pages (bf16 / fp32); no
+    // SwiGLU, transpose_a, bias, row-major output (Planner::tiny1d_ok)
+    const uint32_t th = io.in_tile_h;
+    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !cfg.in0_amm && !cfg.ded && !hw::is_pair(epi.act) && !epi.tra &&
+                          !w.tr_tiles() && !epi.bias && !epi.rm),
+             "automatmul 1D: {}-row tiles need the tt in0 sender, no SwiGLU / transpose / bias / row-major output", th);
+    const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
     // NAT8 (DESIGN §2.73): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
     // partials CBs in [32, 16] tiles; matmul_block (no mm_fast.h row loop); read tile by tile, no bias
     const uint32_t tw = w.tw;
     const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);
-    TT_FATAL(tw == 32 || (tw == 16 && w.il && cfg.w_interleaved && !hw::is_pair(epi.act) && !w.tr_tiles()),
-             "automatmul 1D: a 32x16-tile weight is read tile by tile, without SwiGLU or transposed tiles");
-    const uint32_t otb = hw::out_tile_bytes(32, epi.odt, tw);
+    TT_FATAL(tw == 32 || (tw == 16 && th == 32 && w.il && cfg.w_interleaved && !hw::is_pair(epi.act) && !w.tr_tiles()),
+             "automatmul 1D: a 32x16-tile weight is read tile by tile with 32-row activation tiles, without SwiGLU or "
+             "transposed tiles");
+    const uint32_t otb = hw::out_tile_bytes(th, epi.odt, tw);
+    TT_FATAL(th == 32 || (otb % 64 == 0 && hw::dt_tile_bytes(epi.idt, th) % 64 == 0),
+             "automatmul 1D: {}-row tiles must be whole 64 B pages", th);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
     TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
@@ -734,7 +747,7 @@ Mode1DProgram build_1d_program(
             if (trb8) {  // BLK: the in1 block column-major and K-permuted (the reader's AMM_IN1_TRB8 placement)
                 k.defines.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
             }
-        } else if (tw == 32) {  // NAT8: the row MOP is 32x32-only; 32x16 tiles run matmul_block
+        } else if (th == 32 && tw == 32) {  // (NAT7: tiny tiles; NAT8: the row MOP is 32x32-only: matmul_block)
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
         if (tra) {
@@ -761,26 +774,26 @@ Mode1DProgram build_1d_program(
         pd.kernels.push_back(std::move(k));
     }
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
-    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
-    pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
-    pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, tile_w));
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, th);  // the activation's dtype (NAT) and tile height (TINY10)
+    pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
+    pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, std::nullopt, tile_w));
     // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, never refilled)
-    pd.cbs.push_back(cb((epi.rm ? sh * pcno : Mt * pcno) * otb, box, 4, out_fmt, otb, tile_w));
+    pd.cbs.push_back(cb((epi.rm ? sh * pcno : Mt * pcno) * otb, box, 4, out_fmt, otb, tdesc, tile_w));
     if (epi.rm) {
         pd.cbs.push_back(cb(Mt * pcno * otb, box, CB_RM, out_fmt, otb));
     }
     // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());
-    const uint32_t ptb = hw::part_tile_bytes(32, d32) * tw / 32;  // (NAT8: [32, tw] partials tiles)
+    const uint32_t ptb = hw::part_tile_bytes(th, d32) * tw / 32;  // (NAT8: [th, tw] partials tiles)
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, pfmt, ptb, tile_w));
+    pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, pfmt, ptb, tdesc, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block
         pd.cbs.push_back(cb(Mt * ibw * in0_tb, box, 10, hw::dt_format(epi.idt), in0_tb));
     }
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
-        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb, tile_w));
-        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb, tile_w));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th) * tw / 32;  // NAT: the bias's dtype (TINY2: th rows; NAT8: [32, tw])
+        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb, tdesc, tile_w));
+        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb, tdesc, tile_w));
     }
     if (ded) {  // FAB: the dedicated sender's reader (RISCV_0, NoC0), kernel index 4
         KernelDescriptor k;

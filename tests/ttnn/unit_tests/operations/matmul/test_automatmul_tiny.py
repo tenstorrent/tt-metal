@@ -174,3 +174,38 @@ def test_tiny_gather_bfp_out(device, M, odt, out):
         p = pcc(y, ref)
         assert p >= (0.998 if odt == "bf8" else 0.98), (p, w.last_info)
     assert all(torch.equal(ys[0], y) for y in ys[1:]), "repeated calls differ"
+
+
+# TINY10 (DESIGN.md 2.97): the 1D program on 8-row tiles (NAT7's port): tt-metal's own default for these calls (1D
+# mcast_in0 on 8x32 tiles). The planner prices it beside BANDS at M > 32 (blocks of at most 8 reads per reader per bank);
+# forced plan="1D" builds it at any M. Checks: accuracy, the 8-row output tiles, no conversion (io empty), and an unforced
+# pick priced at or below both forced families (the pick is the cheapest priced plan, whichever family).
+@pytest.mark.parametrize("M, K, N", [(40, 3072, 4096), (40, 1024, 16384), (40, 2048, 8192), (40, 4096, 4096),
+                                     (64, 2048, 8192), (128, 1024, 16384)])
+def test_tiny8_1d_native(device, M, K, N):
+    info = run(device, M, K, N, 8, fid="HiFi4")
+    assert not info.get("io"), info
+    f1 = run(device, M, K, N, 8, plan="1D", fid="HiFi4")
+    assert f1.get("mode") == "1D" and not f1.get("io"), f1
+    fb = run(device, M, K, N, 8, plan="BANDS", fid="HiFi4")
+    assert fb.get("mode") == "BANDS", fb
+    assert float(info["t_us"]) <= min(float(f1["t_us"]), float(fb["t_us"])) * (1 + 1e-6), (info, f1, fb)
+
+
+@pytest.mark.parametrize("M, K, N, odt", [(8, 1024, 2048, "bf16"), (33, 2048, 2048, "fp32"), (96, 4096, 2048, "bf16"),
+                                          (128, 2048, 4096, "fp32"), (40, 5120, 1280, "bf16")])
+def test_tiny8_1d_forced(device, M, K, N, odt):
+    info = run(device, M, K, N, 8, plan="1D", odt=odt, fid="HiFi4")
+    assert info.get("mode") == "1D" and not info.get("io"), info
+
+
+def test_tiny8_1d_scope(device):
+    """What the 8-row 1D does not take is refused when forced (a bias, the hook TINY_1D=0) and priced as before."""
+    from ttnn._experimental.automatmul import _debug
+
+    with _debug.force(TINY_1D="0"):
+        with pytest.raises(ValueError, match="no 1D config"):
+            run(device, 40, 3072, 4096, 8, plan="1D", fid="HiFi4")
+        assert run(device, 40, 3072, 4096, 8, fid="HiFi4").get("mode") == "BANDS"
+    with pytest.raises(ValueError, match="no 1D config"):
+        run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")  # (8-row tiles, block-float weight: BANDS)

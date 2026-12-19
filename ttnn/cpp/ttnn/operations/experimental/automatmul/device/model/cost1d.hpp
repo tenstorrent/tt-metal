@@ -103,6 +103,7 @@ struct Cfg {
     // trb: stored [N, K], tile (k, n) at page n Kt + k)
     bool il = false, trb = false;
     bool mmb = false;  // NWT R2: transposed-tile storage (WeightLayout::ttr): matmul_block runs, priced as such
+    uint32_t th = 32;  // NAT7: the activation / output tile's rows (8 / 16: tt-metal's tiny tiles; matmul_block)
     uint32_t kt = 0;
     // BLK (DESIGN.md 2.46): q of the [N, K] weight's K-strip read (AMM_IN1_TRB8; 0: tile by tile), trb8_q
     uint32_t trb8 = 0;
@@ -158,6 +159,7 @@ struct CandKw {
     bool w_interleaved = false, pair = false;
     bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
     bool mmb = false;              // NWT R2: WeightLayout::ttr: matmul_block priced
+    uint32_t th = 32;              // NAT7: tiny activation tiles (atb / ocb / oscale th-row; mmb; the tt sender)
     bool trb8 = false;             // BLK: trb8_weight(w)
     double oscale = 1.0;
     uint32_t ocb = 2048;
@@ -320,8 +322,10 @@ bool enabled();
 // _mode1d.plan's search for weight w at M (the cache lives in the Planner): -> the pick or nullopt (outside Mt 2..16,
 // nothing fits, or nothing under `bound`). w_interleaved: an in-place tt-metal interleaved weight read tile by tile
 // (WeightLayout carries no layout kind: the planner passes false).
+// NAT7: th: the activation's tile height (8 / 16: Mt counts th-row tiles, the tt sender, matmul_block); in_sharded:
+// an L1-sharded input (the tt sender's TensorAccessor; no amm / dedicated sender)
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound,
-                           bool w_interleaved = false);
+                           bool w_interleaved = false, uint32_t th = 32, bool in_sharded = false);
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

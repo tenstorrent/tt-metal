@@ -16287,8 +16287,48 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
   1.02, 216 tie flips (variant / l1b twins within TIE) at 1.000.
 - **Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on 76 cells** (every Galaxy move of the TINY covers, the five c_m40,
   the gate move, every grid move predicted > 5 % and 16 sampled others): pending, results below.
+- **(b) The 1D program on 8-row tiles (NAT7's 1D, ported alone; not tiny2's 2D, sharded, transposed or bias paths).**
+  tt-metal's default for the c_m40 calls is its 1D mcast_in0 on the 8x32 tiles (tt_default = tt_1d_ibw2, PCC 1.0), so
+  this is a native configuration tt accepts. Ported: mode1d_program's th-row CBs (activation, output, partials;
+  matmul_block, no row MOP), the tt in0 sender on th-row pages, the output spec in th x 32 tiles (automatmul_1d),
+  cost1d / cost2d's th plumbing (Mt in th-row tiles, th-row bytes, the tiny pair + TINY4's matmul_block call
+  C_TINY_MMB_CALL 7.2 per call, the TDP duty at 8 x phases MVMUL cycles per pair with duty_k_th), Planner::plan1d(th),
+  plan_others / forced "1D" / a weight read tile by tile on th-row tiles, last_info tile_h. The 2D's duty for 32 rows is
+  the head's (TINY3's 2D_DUTY change not taken).
+  - Scope (Planner::tiny1d_ok): 8-row tiles; bf16 / fp32 activation and output (whole 64 B pages); a bf16 / fp32 weight
+    (tt-metal's 8-row 1D); no bias, SwiGLU, transpose_a, row-major output, fused addcmul, two-tensor input, batched or
+    32x16 weight. 16-row tiles: hook TINY_1D=16 only (§4 TINY10-2). TINY_1D=0: none (= (a)).
+  - **The ibw choice by the part of the model shown right on device.** The il read's price at a block depth of d reads
+    per reader per bank: Galaxy 295720 (TINY7, M 40 th 8, forced pPiI) price / measured 0.99-1.01 at d 8 (K3072 p2i8
+    60.2 / 60.7, K4096 p2i8 78.9 / 78.3, K8192 p1i8 88.0 / 88.1), 1.08 at d 4 (over-priced: not picked), 0.83-0.88 at
+    d 16-32 (K3072 p2i16 61.1 / 69.7, K4096 p2i16 78.1 / 88.9, K8192 p1i32 79.3 / 95.3). The deep blocks' loss is the
+    start-up starvation TINY9 measured (295973: the laggard's block 0 served behind the others' first two blocks under
+    the doors' unequal round-robin shares, carried to the end; the excess grows with d), not priced (§4 DBK-1). So the
+    1D on 8-row tiles is offered only at d = ibw x ceil(pcn / 8) <= IL_D_TINY = 8 (cost1d candidates; 32-row 1D
+    unchanged). Not a price term: a candidate-space bound at the measured edge of the price's validity.
+  - Picks (Galaxy column model, us; measured = TINY6 / TINY7 a09u14 on the same configuration where taken): K3072
+    p2i8 59.4 (60.7; tt 65.4 there, 73.3 on a09u02), K1024 p8i2 83.2 (85.7; tt 101.0), K4096 p2i8 78.0 (78.3; tt 85.4),
+    K2048 p4i4 78.2 (81.5; tt 94.4), K8192 stays BANDS cs2 (75.6 priced, 93.5 measured; its p1i8 88.0 / 88.1: the BANDS
+    read miss of §4 TINY10-1 keeps it; both under tt 101.4).
+  - Gates (gates_t10e.log): 332 / 498 / 551 / krn as (a) (no 8-row bf16 call above M 32 there); deterministic;
+    planning <= 0.073 s. Grid: 224 picks move from (a) to (b) (Galaxy 109, all to the 8-row 1D; predicted gain median
+    1.146, min 1.002). krn audit of every moved pick and its forced 1D (448 programs), fabric off and on: doors OK,
+    reloc OK, rvl SAFE, fence OK, 0 exposed.
+  - Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on every moved Galaxy pick (88 cells), tests (tiny incl.
+    test_tiny8_1d_*, io, 1d; plain and FABRIC_BIT=1), races tiny8_1d_k3072 / k1024 / k2048 / m128 at 100k producer
+    calls, both consumer NoCs, plain and FAB: pending, results below.
 
 ## 4. Open questions and known gaps
+- **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
+  moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on
+  16-row tiles; the next step is a Galaxy / QB2 ABBA of those moves (tiny10 grid, `cls.py`), then the default.
+- **DBK-1 / TINY (2026-12-19, TINY10, §2.97): the deep-block loss stays unpriced; the 8-row 1D is bounded instead.**
+  TINY10 made no new measurement of the mechanism. On record: DOOR5 (297357) ruled out the NoC shared-buffer threshold
+  (a 16-read cap gains 1-2 %), GDDR1 (296529) the GDDR row locality; TINY9 (295973) measured the start-up starvation
+  (the laggard's block 0 lands 1.9 block door times late at p1i32, carried to the end, final excess 20.3 k cycles =
+  ~640 per read of the deepest reader's block). That is consistent with the excess growing with d, but no closed form
+  of the laggard's share under the two-block window was derived, so DBK-1's fitted tail stays on the 32-row il read
+  and the 8-row 1D takes only blocks of d <= 8, where the price (DBK-1's tail is 0 there) measured right.
 - **TINY10-1 (2026-12-19, §2.97): BANDS c_m40 K8192 N2048 reads under-priced.** P1c2k1 (64 one-column strips, 8 per
   bank) measures 93.5 us (Galaxy 297357 / 295372 / 295720) against 70.9 priced on the head and 75.6 with the tiny pair
   of §2.97; it is not compute-bound (~42 us of compute per core), so the miss is the weight read: 33.5 MB in 93.5 us is

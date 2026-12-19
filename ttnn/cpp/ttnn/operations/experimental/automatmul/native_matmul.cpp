@@ -1211,6 +1211,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         }
     } else if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
+        ci.tile_h = p.tile_h;  // TINY10: the 1D on tiny tiles
         ci.in0 = c.ded ? "ded" : (c.in0_amm ? "amm" : "tt");  // (FAB: the dedicated in0 sender)
         ci.corner = c.corner;
         ci.place = c.place == prim::cost1d::Place::Rows ? "rows"

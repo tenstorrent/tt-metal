@@ -249,7 +249,7 @@ Tensor automatmul_2d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
+                                                              : bands_output_spec(a, *layout, L.epi, a.tensor_spec().tile().get_height(), out_buffer, rm),
                                                   a.device());
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
@@ -345,7 +345,7 @@ Tensor automatmul_1d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
+                                                              : bands_output_spec(a, *layout, L.epi, a.tensor_spec().tile().get_height(), out_buffer, rm),
                                                   a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }

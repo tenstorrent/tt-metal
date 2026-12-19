@@ -338,15 +338,31 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
     }
 }
 
-std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
-    const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
+bool Planner::tiny1d_ok(uint32_t th) const {
+    // 8-row tiles only: the 1D's price on th-row tiles is shown right on device at 8 rows (Galaxy 295372 / 295720, M 40-56,
+    // d <= 8), not yet at 16 (§4 TINY10-2); debug hook TINY_1D=16 offers 16-row tiles too (A / B only)
+    const std::string h = debug::get_or("TINY_1D", "");
+    if (!(th == 8 || (th == 16 && h == "16")) || !hw::tiny_pair_on() || h == "0") {
+        return false;  // (TINY_PAIR=0: the head before 2.97, which had no tiny 1D)
+    }
+    const bool idt = epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32;
+    const bool pages = hw::dt_tile_bytes(epi_.idt, th) % 64 == 0 && hw::out_tile_bytes(th, epi_.odt) % 64 == 0;
+    const bool wdt = th == 16 || w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32;
+    return idt && pages && wdt && !epi_.bias && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.rm && !epi_.tern &&
+           !epi_.kspl && w_.batch == 1 && w_.tw == 32 && !w_.tr_tiles();
+}
+
+std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th) {
+    const uint32_t Mt = (M + th - 1) / th;
+    // (TINY10: one th-row tile too, as NAT7's: mt_min's one-row-tile allowance)
+    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm || th != 32) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 ||
+        w_.batch > 1 || (th != 32 && !tiny1d_ok(th))) {
         return std::nullopt;
     }
-    const auto key = std::make_tuple(M, in_l1, out_l1);
+    const auto key = std::make_tuple(M, in_l1, out_l1, th);
     auto it = plans1d_.find(key);
     if (it == plans1d_.end()) {
-        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound);
+        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound, false, th);
         if (!r && bound) {
             return std::nullopt;  // nothing under the bound (not cached)
         }
@@ -355,7 +371,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             PlanC q;
             q.mode = "1D";
             q.t_us = r->t;
-            q.tile_h = 32;
+            q.tile_h = th;  // TINY10
             q.Mt = Mt;
             q.blocks = 1;
             q.P = 0;
@@ -411,13 +427,14 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
     if (p2) {
         out.push_back(*p2);
     }
-    if ((one_d || cost1d::enabled()) && (!th || *th == 32)) {
+    // (TINY10, DESIGN.md 2.97: the 1D on th-row tiles too, tiny1d_ok)
+    if ((one_d || cost1d::enabled()) && (!th || *th == 32 || tiny1d_ok(*th))) {
         double b1 = bound;
         for (const auto& p : out) {
             b1 = std::min(b1, p.t_us);
         }
         const std::optional<double> bb = b1 < INF ? std::optional<double>(b1) : std::nullopt;
-        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb);
+        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb, th.value_or(32));
         if (p1) {
             out.push_back(*p1);
         }
@@ -467,7 +484,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (epi_.rm && th && *th != 32) {  // NAT17: the row-major pass and row writers take 32-row tiles (matmul_io)
         throw std::invalid_argument("a row-major output needs 32-row activation tiles");
     }
-    if (tiles_only && th && *th != 32) {
+    // (TINY10: a weight read tile by tile is read by the 1D on th-row tiles where tiny1d_ok)
+    if (tiles_only && th && *th != 32 && !tiny1d_ok(*th)) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
@@ -496,8 +514,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         return {*p, {*p}};
     }
     if (fs && *fs == "1D") {
-        auto p = plan1d(M, in_l1, out_l1, std::nullopt);
-        if (!p || (th && *th != 32)) {
+        auto p = plan1d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
+        if (!p || (th && *th != 32 && !tiny1d_ok(*th))) {  // (TINY10: th-row tiles where tiny1d_ok)
             throw std::invalid_argument("no 1D config");
         }
         return {*p, {*p}};

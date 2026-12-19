@@ -92,6 +92,15 @@ inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
 //   21.2 / 20.9); ua + C_TINY_U11: 1x1 (LoFi 27.0, both tile heights). The 32-row tiles are unchanged (the probe's
 //   32-row matmul_block pair, 34.1-35.0 at HiFi2, is the existing form's 34.2).
 inline constexpr double C_TINY_PH8 = 11.05, C_TINY_PH16 = 12.05;
+// TINY4 (DESIGN.md 2.78 (a)): the 1D / 2D programs' matmul_block call on th-row activation tiles (one call per K tile
+// per subblock; half-sync Dst): cycles per call, spread over the call's sh x sw pairs (cost2d pair_cycles below 32 rows).
+// K (stamped): Galaxy 294411's calibrate role probe (the 2D program, ibw 8, pcm 4 x pcn 8; scratchpad/tiny2/data/j294411):
+// cycles per pair 1x1 against 1x4 / 2x2 / 4x1 differ by 0.75 call: th 8 bf16 HiFi4 54.95 vs 49.57 (7.2), th 8 bf8 HiFi2
+// 36.70 vs 25.51 (the 1x1 unpack-bound at ua + C_TINY_U11: 7.1), th 16 bf16 HiFi4 56.10 vs 51.71 (5.9, taken as the
+// same term: one measured value per height would be finer); in situ, 1D M 64-128 x 8-row tiles (x_cmp variants):
+// 1x1 / 4x1 at 1.13-1.17 at ibw 4 and 8 alike (a per-call cost, not per Dst acquire: no ibw dependence). The BANDS
+// loop (full-sync Dst, TINY2's probe QB2 292943) shows <= 1 cycle per call: not added there (hw::mm_pair_cycles).
+inline constexpr double C_TINY_MMB_CALL = 7.2;
 inline constexpr double C_TINY_UW = 15.1, C_TINY_UA_ROW = 8.0, C_TINY_UA_COL = 20.35, C_TINY_UW_REUSE = 2.8,
                         C_TINY_U11 = 11.0;
 
