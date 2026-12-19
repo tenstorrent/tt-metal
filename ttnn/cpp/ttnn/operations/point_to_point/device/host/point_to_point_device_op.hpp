@@ -24,9 +24,17 @@ struct PointToPointOp {
 
         // put this in here to hash on tensor spec
         const tt::tt_metal::TensorSpec _input_tensor_spec;
+        // Distinguish in-place calls (optional_output_tensor buffer aliasing input_tensor buffer)
+        // in the program-cache key (#63643). Note: optional_intermediate_tensor buffer aliasing
+        // with input_tensor or optional_output_tensor is rejected on every call via
+        // detail::validate_intermediate_no_aliasing.
+        const bool is_in_place = false;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("send_coord", "receive_coord", "topology");
-        auto attribute_values() const { return std::forward_as_tuple(send_coord, receive_coord, topology); };
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("send_coord", "receive_coord", "topology", "is_in_place");
+        auto attribute_values() const {
+            return std::forward_as_tuple(send_coord, receive_coord, topology, is_in_place);
+        };
     };
 
     struct tensor_args_t {
@@ -79,6 +87,13 @@ private:
 };
 
 namespace detail {
+
+bool output_aliases_input(const Tensor& input_tensor, const std::optional<ttnn::Tensor>& optional_output_tensor);
+
+void validate_intermediate_no_aliasing(
+    const Tensor& input_tensor,
+    const std::optional<ttnn::Tensor>& optional_output_tensor,
+    const std::optional<ttnn::Tensor>& optional_intermediate_tensor);
 
 struct AlignedPacketDims {
     const uint32_t packet_size_bytes;
