@@ -100,6 +100,15 @@ inline void split_gate_face() {
 #endif
 #endif
 
+#ifdef NEMO_REGISTER_RMS
+#ifndef EXACT_MIX
+#error "Register RMS requires precise residual squares"
+#endif
+#if NEMO_REGISTER_RMS == 2
+#include "row_mix.hpp"
+#endif
+#endif
+
 // Prompt helpers call once per row, keeping gamma and the scalar for
 // later rows. A router read can use a second set of residual scalars.
 template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false, uint32_t offset = 0>
@@ -114,6 +123,17 @@ ALWI void normalize_residual() {
     for (uint32_t r = 0; r < batch; ++r) {
         compute_kernel_hw_startup(cb_res, cb_res, cb_res_out);
         cb_wait_front(cb_res, 9);
+#ifdef NEMO_REGISTER_RMS
+        static_assert(reuse && !retain && batch == 1 && offset == 0);
+#endif
+#if NEMO_REGISTER_RMS == 2
+        cb_reserve_back(cb_y, 3);
+        tile_regs_acquire();
+        copy_init(cb_res);
+        row_part<0, base>();
+        row_part<1, base>();
+        row_part<2, base>();
+#else
         cb_reserve_back(cb_res_out, 3);
 #ifdef EXACT_MIX
         cb_reserve_back(cb_y, 3);
@@ -214,18 +234,25 @@ ALWI void normalize_residual() {
             for (uint32_t t = 1; t < tiles; ++t) {
                 add_binary_tile(0, t, 0);
             }
+#ifndef NEMO_REGISTER_RMS
             tile_regs_commit();
             cb_reserve_back(cb_sq, 1);
             tile_regs_wait();
             pack_tile(0, cb_sq);
             tile_regs_release();
             cb_push_back(cb_sq, 1);
+#endif
         }
+#endif
 
-        // 3. rs = rsqrt(sum / hidden + eps): FPU scalar reduce, SFPU scalar ops.
+        // 3. rs = rsqrt(sum / hidden + eps). Register variants retain
+        // the completed FP32 sum tile through the two SFPU reductions.
+#ifndef NEMO_REGISTER_RMS
         cb_wait_front(cb_sq, 1);
+#endif
         {
             DeviceZoneScopedN("BND_C3_RS");
+#ifndef NEMO_REGISTER_RMS
             compute_kernel_hw_startup(cb_sq, cb_scaler, cb_rs);
             tile_regs_acquire();
 #ifdef EXACT_MIX
@@ -233,6 +260,9 @@ ALWI void normalize_residual() {
             // statistic in DST through both dimensions of the sum.
             copy_init(cb_sq);
             copy_tile(cb_sq, 0, 0);
+#endif
+#endif
+#ifdef EXACT_MIX
             sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(0);
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
@@ -249,11 +279,21 @@ ALWI void normalize_residual() {
             tile_regs_commit();
             cb_reserve_back(cb_rs, 1);
             tile_regs_wait();
+#if NEMO_REGISTER_RMS == 2
+            for (uint32_t t = 0; t < tiles; ++t) {
+                pack_tile(1 + t, cb_y);
+            }
+#endif
             pack_tile(0, cb_rs);
             tile_regs_release();
             cb_push_back(cb_rs, 1);
+#if NEMO_REGISTER_RMS == 2
+            cb_push_back(cb_y, 3);
+#endif
         }
+#ifndef NEMO_REGISTER_RMS
         cb_pop_front(cb_sq, 1);
+#endif
 
         // 4. x = y * rs (FPU scalar broadcast).
         cb_wait_front(cb_rs, 1);
@@ -380,7 +420,9 @@ ALWI void normalize_residual() {
         cb_pop_front(cb_y, tiles);
         cb_pop_front(cb_rs, 1);
 
+#if NEMO_REGISTER_RMS != 2
         cb_pop_front(cb_res_out, tiles);
+#endif
         if constexpr (!retain) {
             cb_pop_front(cb_res, 9);
         }

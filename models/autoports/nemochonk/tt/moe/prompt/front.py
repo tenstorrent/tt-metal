@@ -65,6 +65,7 @@ class Prompt:
     split_expand = 0
     tagged_input = 0
     input_mix = 0
+    register_rms = (0, 0)  # shortcut and shared worker schedules
     local_pack = False
     feed = 0
     packed_shared = None
@@ -150,6 +151,7 @@ class Prompt:
             "split_expand",
             "tagged_input",
             "input_mix",
+            "register_rms",
             "local_pack",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
@@ -345,6 +347,10 @@ class Prompt:
             assert self.compact_split and self.norm_l1 == 24 and self.norm_prefix in (0, 64)
             assert self.shared_ahead == 1 and self.h == len(self.spares) == 16
             assert not (self.pair_tail or self.normalize_half or self.early_shared or self.guard_projection)
+        if self.register_rms and any(self.register_rms):
+            assert len(self.register_rms) == 2 and all(x in (0, 1, 2) for x in self.register_rms)
+            assert self.hidden_l1 and self.precise_read and self.precise_stat and self.packed_split
+            assert not (self.fused_mix or self.input_mix or self.early_shared)
         if self.tagged_input or self.input_mix:
             assert self.tagged_input in (0, 1, 2, 3) and self.input_mix in (0, 2, 3, 4)
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
@@ -477,13 +483,17 @@ class Prompt:
             else:
                 cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
+        config = compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if side else compute()
+        register = self.register_rms[0] if side and self.register_rms else 0
+        if register == 2:
+            config.dst_full_sync_en = True
         ks = [
             kernel("shared_reader.cpp", grid, ttnn.ReaderConfigDescriptor(), ct, rd),
             kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
             kernel(
                 "shared_compute.cpp",
                 grid,
-                compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if side else compute(),
+                config,
                 ct,
                 cm,
             ),
@@ -524,6 +534,9 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_HIDDEN_READER", "1")]
         if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
+            if register:
+                assert down
+                ks[2].defines = [*ks[2].defines, ("NEMO_REGISTER_RMS", str(register))]
             if self.input_mix in (2, 3):
                 # The shortcut workers keep the router scales at 1..3.
                 assert down
@@ -647,9 +660,13 @@ class Prompt:
         # CB8 also feeds the latent scalar reduction via SrcA. Direct
         # unpack to DST there breaks the sum of squares on Blackhole.
         exact = [7, 8, 11] if self.precise_stat else [7, 11]
+        config = compute_config(exact) if read_fp32 else compute()
+        register = self.register_rms[1] if self.register_rms else 0
+        if register == 2:
+            config.dst_full_sync_en = True
         ks = [
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
-            kernel("wide.cpp", grid, compute_config(exact) if read_fp32 else compute(), ct, cm),
+            kernel("wide.cpp", grid, config, ct, cm),
         ]
         if read_fp32:
             ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1")]
@@ -658,6 +675,9 @@ class Prompt:
         if self.fused_mix:
             assert read_fp32 and not self.side
             ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", str(self.fused_mix))]
+        if register:
+            assert self.spares and not shortcut
+            ks[1].defines = [*ks[1].defines, ("NEMO_REGISTER_RMS", str(register))]
         if self.input_mix in (2, 4):
             # With a separate shortcut this helper only mixes the shared input.
             assert self.spares and not shortcut

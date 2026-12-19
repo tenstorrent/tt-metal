@@ -69,6 +69,12 @@ def schedules():
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
+        **{
+            f"rms-{shortcut}{shared}": (dict(handoff, norm_prefix=32, register_rms=(shortcut, shared)), 2, 128)
+            for shortcut in range(3)
+            for shared in range(3)
+            if shortcut or shared
+        },
         "prefix64": (dict(handoff, norm_prefix=64), 2, 128),
         "join": (dict(handoff, split_expand=1), 2, 128),
         "join64": (dict(handoff, split_expand=1, norm_prefix=64), 2, 128),

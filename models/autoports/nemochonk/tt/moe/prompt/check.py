@@ -465,6 +465,7 @@ def main():
         choices=pipeline_cases.schedules(),
         help="Compare packed split, latent tilization and local slot reuse on the all_late2 schedule",
     )
+    p.add_argument("--precise-scale", action="store_true", help="Keep the FP32 reciprocal like the serving profiles")
     a = p.parse_args()
     if a.sender_stalls and not (a.expert_pipeline and a.profile and a.stalls):
         p.error("--sender-stalls requires --expert-pipeline with --profile --stalls")
@@ -594,6 +595,8 @@ def main():
         for i in a.layers:
             gold = torch.load(a.folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             layer = MoE(mesh, ckpt, i, a.cache)
+            if a.precise_scale:
+                layer.wide.scalar_mode = "both"
             for n in a.rows:
                 control = None
                 modes = product(

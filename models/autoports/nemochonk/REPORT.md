@@ -1,4 +1,4 @@
-Current item: Run GPQA Diamond 198 on the audited standard settings | Started 2026-12-19T02:48:56Z | Next: T4096 routing and projection overlap study alongside evaluation | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Reduce T4096 residual normalization traffic during GPQA-198 | Started 2026-12-19T02:49:59Z | Next: Audit GPQA progress and validate projection scheduling trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2249,3 +2249,30 @@ layer at 1 µs faster per group and 10 µs per TP interval
 depending on helper contention. Sender measurements pending.
 
 GPQA-198 job 1797648519 started 02:48:39 UTC at 111915076a.
+
+### Prompt residuals in registers, 02:49 UTC
+
+Earlier combined mix removed 283/285 µs of normalization at
+T4096 in 1797643266, but added 193/168 µs of planner cost on
+L5/27. Both layers together lost .533 ms over 213.604 ms
+end to end in 1797643490. Try keeping the work on the original
+24 helpers per side, at most 171 rows each. Mode 1 eliminates
+one 4096-byte tile round trip per row, equivalent to 32.4 µs
+of traffic at 43.2 GB/s. Mode 2 removes four such round trips
+and associated register waits (129.7 µs of traffic). Expect
+50–180 µs shorter normalization, with possible regression
+in the gate if full register synchronization hurts it.
+Estimated .18 h, actual .12 h plus .04 h projected device.
+All nine processor/variant cross-compiles passed. Host
+arithmetic under ASan/UBSan matched 1,048,576 comparisons.
+199 prior descriptor snapshots unchanged, 24 additional
+layouts checked, 293+7 tests passed. Preserve FP32 reciprocal,
+round each square before addition and measure each side alone
+before combining.
+
+Long seeded KV caution from the CPU index replay (.work/b1-index-next).
+For 128 queries against the 512 repeated noisy keys, on average
+1920 of 2048 winners hit the busiest bank vs 275 for 811008
+real keys. At 64 GB/s per bank for 1024 bytes per winner this
+amounts to a 30.72 vs 4.4 µs single-bank lower bound. Keep the
+seeded benchmark unchanged and compare to real served prompts.
