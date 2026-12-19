@@ -26,6 +26,9 @@
 #include "api/debug/waypoint.h"
 #include "internal/prefetcher_pipe_init.h"
 #include "internal/risc_attribs.h"
+#ifdef ARCH_QUASAR
+#include "internal/tt-2xx/quasar/overlay/llk_intf_api.hpp"
+#endif
 #include "tt_metal/impl/buffers/tensor_prefetcher_fifo.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_request.hpp"
 #include "tt_metal/impl/dispatch/kernels/dispatch_noc_trids.hpp"
@@ -103,6 +106,53 @@ inline constexpr Region region{
         .lanes = TENSOR_PREFETCHER_LANES, .kernel_state_bytes = TENSOR_PREFETCHER_KERNEL_STATE_BYTES}};
 inline constexpr uint32_t stage_ring_base = region.stage_ring_base();
 inline constexpr uint32_t stage_ring_size = TENSOR_PREFETCHER_STAGE_RING_SIZE;
+
+// What the reader and the pusher tell each other about a receiver's share of the stage ring: the bytes the reader has
+// staged that the pusher has not yet pushed (sent on, so the reader may stage into them again), counting the gaps
+// blocks skip at the share's end. The reader adds what lands, the pusher adds what it has pushed, and either reads the
+// difference.
+namespace stage_counts {
+#ifdef ARCH_QUASAR
+// A tile counter per receiver, in two of the dispatch engine's four groups of 16; nothing else on it uses them. The
+// reader posts, the pusher acks, and the occupancy is the difference, each one access through the RoCC interface
+// (10 cycles to read, against about 38 for an uncached L1 word). A counter counts kLineBytes units in 16 bits: shares,
+// block footprints and end-of-share gaps are whole lines, and the ring is under 4 MiB.
+static_assert(fifo::kMaxReceivers <= 2 * overlay::LLK_INTF_COUNTER_SIZE);
+static_assert(stage_ring_size / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
+FORCE_INLINE constexpr uint64_t group(uint32_t i) { return i / overlay::LLK_INTF_COUNTER_SIZE; }
+FORCE_INLINE constexpr uint64_t counter(uint32_t i) { return i % overlay::LLK_INTF_COUNTER_SIZE; }
+// The first of the L1 words the other builds count in says the counters are reset. The host zeroes it before launch.
+FORCE_INLINE volatile tt_l1_ptr uint32_t* ready_word() { return region.staged(0); }
+
+// The reader, before it serves anything: every count to 0, then the word the pusher waits for.
+FORCE_INLINE void reset() {
+    for (uint32_t i = 0; i < fifo::kMaxReceivers; ++i) {
+        overlay::fast_llk_intf_reset(group(i), counter(i));
+        overlay::fast_llk_intf_set_capacity(group(i), counter(i), 0xFFFF);
+    }
+    *ready_word() = 1;
+}
+// The pusher, before it serves anything.
+FORCE_INLINE bool ready() { return *ready_word() != 0; }
+FORCE_INLINE void add_staged(uint32_t i, uint32_t bytes) {
+    overlay::fast_llk_intf_inc_posted(group(i), counter(i), bytes / fifo::kLineBytes);
+}
+FORCE_INLINE void add_pushed(uint32_t i, uint32_t bytes) {
+    overlay::fast_llk_intf_inc_acked(group(i), counter(i), bytes / fifo::kLineBytes);
+}
+FORCE_INLINE uint32_t unpushed(uint32_t i) {
+    return static_cast<uint32_t>(overlay::fast_llk_intf_get_occupancy(group(i), counter(i))) * fifo::kLineBytes;
+}
+#else
+// Two L1 words per receiver, each with one writer, which the host zeroes before launch.
+FORCE_INLINE void reset() {}
+FORCE_INLINE bool ready() { return true; }
+FORCE_INLINE void add_staged(uint32_t i, uint32_t bytes) { *region.staged(i) = *region.staged(i) + bytes; }
+FORCE_INLINE void add_pushed(uint32_t i, uint32_t bytes) { *region.pushed(i) = *region.pushed(i) + bytes; }
+FORCE_INLINE uint32_t unpushed(uint32_t i) { return *region.staged(i) - *region.pushed(i); }
+#endif
+}  // namespace stage_counts
+
 inline constexpr uint32_t kernel_state_base = TENSOR_PREFETCHER_STATE_BASE;
 inline constexpr uint32_t kernel_state_size = TENSOR_PREFETCHER_STATE_SIZE;
 

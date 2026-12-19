@@ -494,6 +494,60 @@ public:
         return num_entries;
     }
 
+#if defined(ARCH_QUASAR) && !defined(COMPILE_FOR_TRISC)
+    // Where a receiver's ring and credit words are, for a sender that writes and credits that receiver itself on a
+    // hot path instead of through write_to_receiver_head and push_back_to_receiver, which find all of this again on
+    // every call. Such a sender keeps the receiver's protocol exactly:
+    //   - A write lands at ring_noc_addr + the write cursor, after every write not credited yet, and never crosses
+    //     usable_bytes; a write that reaches usable_bytes is credited the rest of ring_bytes too, and the next one
+    //     starts at offset 0.
+    //   - A credit of `units` (L1_ALIGNMENT bytes each) adds them to the units sent and advances the write cursor by
+    //     them (modulo ring_bytes), and then increments the receiver's sent count at sent_noc_addr by them with a
+    //     posted noc_fast_atomic_increment on NOC_UNICAST_WRITE_VC, after the payload on the same VC, whose last
+    //     packet carries the NoC flush tag (issue_flush_tagged).
+    //   - The sent word (sent_addr) and cursor word (cursor_addr) hold the units sent and the cursor after the last
+    //     credit by the time the pipe is destroyed. Nothing reads them while such a sender runs, so it may keep both
+    //     itself and write them once, before the destructor.
+    //   - Free units are ring_bytes / L1_ALIGNMENT less (sent - acked) and less what is written and not credited.
+    //     The acked word only grows, and the receiver writes it over the NoC with the snoop tag (ack_with_total), so
+    //     it may be read through the cache at acked_addr: receiver_ring() drops any cached copy, and every ack
+    //     updates this core's L2. A cached read can lag the word in L1 while an ack's snoop is on its way, never lead
+    //     it, so before waiting on a count that shows too little room, read the uncached alias
+    //     (acked_addr + MEM_L1_UNCACHED_BASE).
+    // The sent and cursor words are this core's own, cached as every credit word this class writes; the destructor
+    // writes them back to L1. Sender only, single credit lane, a receiver this core owns, and only while this pipe is
+    // alive and no other call writes or credits the receiver.
+    struct ReceiverRing {
+        uint64_t ring_noc_addr = 0;
+        uint64_t sent_noc_addr = 0;
+        uint32_t sent_addr = 0;
+        uint32_t cursor_addr = 0;
+        uint32_t acked_addr = 0;
+        uint32_t usable_bytes = 0;
+        uint32_t ring_bytes = 0;
+    };
+    FORCE_INLINE ReceiverRing receiver_ring(uint32_t receiver_idx, const Noc& noc) const {
+        ASSERT(num_credit_lanes() == 1);
+        ASSERT(owns_receiver(receiver_idx));
+        const CrossNodeSenderDFBInterface& iface = interface_.sender;
+        const uint64_t noc_base = receiver_noc_base(iface, receiver_idx, noc.get_noc_id());
+        const uint32_t acked_addr =
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_acked_ptr(iface, receiver_idx)));
+        // The host or an earlier program may have reset the word since a copy was cached, and the line is never
+        // dirty (only the NoC writes it), so dropping it loses nothing.
+        invalidate_l2_cache_line(acked_addr);
+        return {
+            .ring_noc_addr = noc_base + iface.fifo_start_addr,
+            .sent_noc_addr = noc_base + remote_sent_ptr(iface, receiver_idx),
+            .sent_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_sent_ptr(iface, receiver_idx))),
+            .cursor_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_wr_offset_ptr(iface, receiver_idx))),
+            .acked_addr = acked_addr,
+            .usable_bytes = usable_offset(iface),
+            .ring_bytes = fifo_size(),
+        };
+    }
+#endif
+
 #if !defined(COMPILE_FOR_TRISC)
 
     // ------------------------------------------------------------------
@@ -890,7 +944,9 @@ public:
     // Partition-R ownership from the kernel thread config (get_num_threads / get_my_thread_id).
     // Hart tid owns receivers where r % P == tid. WH/BH report P=1, tid=0: every receiver is owned.
     FORCE_INLINE bool owns_receiver(uint32_t receiver_idx) const {
-        return (receiver_idx % get_num_threads()) == get_my_thread_id();
+        // One thread owns every receiver, without the division, which costs tens of cycles on a data-movement core.
+        const uint32_t num_threads = get_num_threads();
+        return num_threads == 1 || (receiver_idx % num_threads) == get_my_thread_id();
     }
 
     // Lock entries at the receiver's current front for direct CPU access. The pointer covers
@@ -1252,10 +1308,40 @@ private:
         }
 
         const uint8_t noc_id = noc.get_noc_id();
+#if defined(ARCH_QUASAR)
+        if (P == 1) {
+            ack_with_total(iface, num_units, noc_id);
+            return;
+        }
+#endif
         note_credit_atomic_noc(noc_id);
         detail::update_pages_acked<detail::default_noc_mode>(
             reinterpret_cast<const RemoteReceiverCBInterface&>(iface), num_units, noc_id, true, write_at_cmd_buf);
     }
+
+#if defined(ARCH_QUASAR)
+    // Acks `num_units` by writing this receiver's new acked total to the sender's acked word, where other arches add
+    // them with an atomic. The two leave the same value: only this receiver writes that word (single credit lane), and
+    // the host starts it at this receiver's value. The write carries the NoC snoop tag, so the new total also lands in
+    // the sender core's L2 (a snooped atomic would only invalidate the line there), and a sender can read the word
+    // through its cache (ReceiverRing::acked_addr). Posted and inline, on the write command buffer: the only kind that
+    // carries packet tags. It sets that buffer's registers as any write on it does, and leaves its tags clear.
+    FORCE_INLINE static void ack_with_total(
+        const CrossNodeReceiverDFBInterface& iface, uint32_t num_units, uint8_t noc_id) {
+        volatile tt_l1_ptr uint32_t* acked_ptr =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(iface.aligned_pages_acked_ptr);
+        const uint32_t total = *acked_ptr + num_units;
+        *acked_ptr = total;
+        const uint64_t sender_acked_noc_addr =
+            get_noc_addr(iface.sender_noc_x, iface.sender_noc_y, iface.remote_pages_acked_ptr, noc_id);
+        DEBUG_SANITIZE_NOC_ADDR(noc_id, sender_acked_noc_addr, sizeof(uint32_t));
+        noc_set_packet_tags<write_cmd_buf>(/*snoop=*/true, /*flush=*/false);
+        noc_inline_dw_write_init_state<write_cmd_buf, CQ_NOC_mkP>(noc_id, NOC_UNICAST_WRITE_VC);
+        noc_inline_dw_write_with_state<write_cmd_buf, CQ_NOC_INLINE_NDVB>(noc_id, sender_acked_noc_addr, total);
+        noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
+        noc_posted_writes_num_issued[noc_id] += 1;
+    }
+#endif
 #endif
 
 #ifdef PREFETCHER_PIPE_TEST_HELPERS
@@ -1769,7 +1855,14 @@ private:
                 } while (num_pages_recv < adjustment);
 
                 note_credit_atomic_noc(noc);
-                if (nm == DM_DYNAMIC_NOC) {
+#if defined(ARCH_QUASAR)
+                if (num_credit_lanes() == 1) {
+                    // pop_front acks this word with its new total: an atomic add here could land after a later total
+                    // and count these units twice.
+                    ack_with_total(receiver_cb_interface, adjustment, noc);
+                } else
+#endif
+                    if (nm == DM_DYNAMIC_NOC) {
 #ifdef ARCH_QUASAR
                     // Quasar has one NOC; do not instantiate DM_DYNAMIC_NOC templates.
                     ASSERT(false);

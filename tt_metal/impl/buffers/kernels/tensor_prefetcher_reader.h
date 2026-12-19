@@ -78,7 +78,7 @@ struct reads_runs<BlockSource, std::void_t<decltype(std::declval<const BlockSour
 inline bool wait_for_pusher(const FifoConsumer& requests, uint32_t num_receivers) {
     WAYPOINT("TRPW");
     for (uint32_t i = 0; i < num_receivers; ++i) {
-        while (*region.pushed(i) != *region.staged(i)) {
+        while (stage_counts::unpushed(i) != 0) {
             if (requests.terminate_requested()) {
                 return false;
             }
@@ -144,9 +144,10 @@ FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
         for (uint32_t receivers = state.pass_receivers[slot]; receivers != 0; receivers &= receivers - 1) {
             const uint32_t i = __builtin_ctz(receivers);
             const uint32_t num_blocks = state.pass_blocks[slot][i];
-            state.staged[i] += state.land[i].run_bytes_taken(geometry, num_blocks);
+            const uint32_t taken = state.land[i].run_bytes_taken(geometry, num_blocks);
+            state.staged[i] += taken;
             state.land[i].place_run(geometry, num_blocks);
-            *region.staged(i) = state.staged[i];
+            stage_counts::add_staged(i, taken);
             if constexpr (releases_blocks<BlockSource>::value) {
                 source.release(i, num_blocks * geometry.block_bytes);
             }
@@ -210,7 +211,7 @@ bool stage_tensor(
                     cursor.run_blocks(stream, blocks_left < max_run_blocks ? blocks_left : max_run_blocks);
                 uint32_t free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
                 if (free_bytes < cursor.run_bytes_taken(stream, longest)) {
-                    state.pushed_seen[i] = *region.pushed(i);
+                    state.pushed_seen[i] = state.staged[i] - stage_counts::unpushed(i);
                     free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
                     if (free_bytes < first_taken) {
                         waiting_on_pusher = true;
@@ -317,6 +318,7 @@ bool stage_request(
 // Serves the request FIFO, staging every PREFETCH slot's blocks from `source`, until termination.
 template <typename BlockSource>
 void run_reader(BlockSource& source) {
+    stage_counts::reset();
     uint32_t layout_receivers = 0;
     serve_requests([&](const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {
         return stage_request(requests, slot, layout_receivers, reader_state, source);
