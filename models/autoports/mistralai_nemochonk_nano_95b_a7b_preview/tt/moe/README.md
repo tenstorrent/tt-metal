@@ -320,6 +320,29 @@ Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, sinc
 | tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG`) | -3 | 93.1 -> 90.5 (moe_tailag); with SFPU rows 87.9 (moe_rows2) | identical (z rel 1.01e-3, gain 1.00001) | default (ad4a3a8) |
 | weight ring depth (`NEMO_MOE_WRING`, experts of 96 tiles) | B=1 experts -5..-7 | B=1 ring 2/3/4: 87.94 / 83.96 / 83.70; B=16 ring 2/3: 441.0 / 434.4 (moe_wring) | identical | default 3 (16e3ebf); buckets 1,16 at ring 3 run clean (moe_wringbk3 at 7166de6): step B=1 5.218 -> 5.104, B=16 16.223 -> 16.097 ms/step vs ring 2, switching KL identical (mean 4.09e-4, max 5.64e-3, top1 36/36) |
 
+### B=16 in the whole step: compute-bound experts (moe_b16tr, moe_b16tr2)
+
+In-step trace (tests/diag_moe_step.py 16 4, ctx~21; a67cb07 adds a BRISC value record per expert core: experts read
+and (expert, row tile) touches). Ring 3, medians over 28 programs x 4 chips, us from the program's first mark: u at the
+streamers 28.2, logits 42.1, local top-k 50.6, all candidates 63.4, route relayed 67.6, experts go 70.5, reads done
+316.1, program 406 (moe_b16tr2; 390.6 in moe_b16tr: ~15 us between jobs). Expert compute never waits for weights
+(0.1 us); the reader waits 108 us for ring room (200 at ring 2): the experts phase is compute-bound in every layer.
+
+Compute per touch (one worker, EPB=2: 96 bfp8 tiles, each unpacked once per row tile it serves): 3.35 us (fit
+3.58 x touches - 18), i.e. ~47 cycles per tile: unpack-bound. The FPU alone (LoFi, R=8: ~4 cycles per tile) would be
+0.28 us. The test's replayed tokens touch fewer experts (union 65.2, touches 85.6 per layer) than the served routes
+of decode_routes (union 116.1, touches 136.8).
+
+Floors at the decode_routes routes (B=16, per step, experts only): DRAM 10.60 ms (union x 3.26 us); compute at EPB=2
+12.83 ms (touches x 3.35 us; 28/28 layers compute-bound); max(DRAM, compute) 12.83 ms at EPB=2, 10.60 ms at EPB=4
+(touches x 1.68 us < DRAM in every layer). Bounds: EPB=4 at B=16 -79.8 us/program (-2.24 ms/step); a faster head
+merge <= 19.9 us/program (local top-k -> experts go; the candidate all-gather is 12.8 of it), <= 0.56 ms/step.
+
+Ring 4 vs 3 (moe_b16tr2, one job): MoE 406.4 -> 398.3 us/program, step 20.655 -> 20.465 ms. L1 on paper at B=16:
+~931 KB of CBs on an expert core (landings 334, part 96, ring 408, rest 93) vs ~1005 KB below the lowest resident;
+does not fit with EPB=4 (part 192 KB) nor with the routes-dump landing (526 KB). Buckets 1,16 at ring 4 PASS
+(moe_b16tr, KL mean 2.71e-4, max 6.0e-3).
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
