@@ -82,6 +82,7 @@ MODES = (
     "batch_residual",
     "instrumentation",
     "sampler",
+    "vocabulary",
 )
 
 
@@ -112,6 +113,11 @@ def plan(mode, batch, contexts):
         return [
             (name, {key.replace("M.", "EM."): value for key, value in fields.items()})
             for name, fields in plan(base, batch, contexts)
+        ]
+    if mode == "vocabulary":
+        return [
+            (name, {"V.weight_stream": value})
+            for name, value in (("control", "control"), ("short", "short"), ("narrow", "narrow"), ("repeat", "control"))
         ]
     if mode == "sampler":
         control = {"S.score_first": False, "S.rotate": False, "S.region": 128}
@@ -657,6 +663,12 @@ def apply(model, changes, *, sampler=None):
     try:
         for key, value in changes.items():
             symbol, field = key.split(".")
+            if symbol == "V":
+                if field != "weight_stream" or not all(s.bfp8 for s in model.head.stripes):
+                    raise ValueError("Vocabulary stream comparisons need all BFP8 stripes")
+                old.append((model.head, field, getattr(model.head, field)))
+                setattr(model.head, field, value)
+                continue
             if symbol == "S":
                 if sampler is None or field not in ("score_first", "rotate", "region"):
                     raise ValueError(key)
@@ -835,6 +847,7 @@ def run(model, args, replay, *, sampler=None):
                 "parallel_gains_unmarked",
                 "early_qk_unmarked",
                 "sampler",
+                "vocabulary",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)

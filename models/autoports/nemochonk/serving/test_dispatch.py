@@ -543,6 +543,7 @@ class TestDispatch(unittest.TestCase):
         pipe = SimpleNamespace(partition=True, small_groups=32, group_rows=32, pairs=0, block=0)
         modules = {
             tt + ".dense": SimpleNamespace(Dense=SimpleNamespace()),
+            tt + ".terminal.head": SimpleNamespace(Head=SimpleNamespace()),
             tt + ".mixer": SimpleNamespace(GDP=gdp),
             tt + ".attention": SimpleNamespace(Attention=attention),
             tt + ".dsa": SimpleNamespace(cache=SimpleNamespace()),
@@ -569,6 +570,12 @@ class TestDispatch(unittest.TestCase):
             patch.object(adapter, "verify_shared") as verify_shared,
         ):
             adapter.configure_weights()
+            head = modules[tt + ".terminal.head"].Head
+            self.assertEqual(head.weight_stream, os.getenv("NEMO_VOCAB_STREAM", "control"))
+            for selected in ("short", "narrow", "split", "control"):
+                with patch.dict(os.environ, NEMO_VOCAB_STREAM=selected):
+                    adapter.configure_weights()
+                    self.assertEqual(head.weight_stream, selected)
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
             self.assertEqual((moe.stripe_unpack, attention.projection_vc), (3, 11))
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)

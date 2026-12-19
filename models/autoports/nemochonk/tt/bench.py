@@ -590,6 +590,7 @@ def main():
             "parallel_gains_unmarked",
             "early_qk_unmarked",
             "sampler",
+            "vocabulary",
             "shared_unmarked",
             "batch_idle_unmarked",
             "batch_startup_unmarked",

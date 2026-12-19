@@ -81,7 +81,9 @@ def configure_weights():
     """Use the same projections in the HTTP worker and standalone generator."""
     from ..tt.dense import Dense
     from ..tt.moe import MoE
+    from ..tt.terminal.head import Head
 
+    Head.weight_stream = os.getenv("NEMO_VOCAB_STREAM", "control")
     if "NEMO_WIDE_DENSE" in os.environ:
         Dense.wide_dense = os.environ["NEMO_WIDE_DENSE"] == "1"
     if "NEMO_DENSE_TP" in os.environ:

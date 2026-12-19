@@ -499,6 +499,24 @@ class Compare(unittest.TestCase):
             {(u, n, d) for u in (2, 3) for n in (0, 14) for d in (4, 6)},
         )
 
+    def test_vocabulary(self):
+        head = SimpleNamespace(stripes=[SimpleNamespace(bfp8=True) for _ in range(4)], weight_stream="short")
+        model = SimpleNamespace(head=head)
+        for batch in (1, 16):
+            order = []
+            for name, changes in schedules.plan("vocabulary", batch, [32768]):
+                with schedules.apply(model, changes):
+                    order.append((name, head.weight_stream))
+                self.assertEqual(head.weight_stream, "short")
+            self.assertEqual(
+                order, [("control", "control"), ("short", "short"), ("narrow", "narrow"), ("repeat", "control")]
+            )
+        with self.assertRaises(ValueError), schedules.apply(model, {"V.weights": "bad"}):
+            pass
+        head.stripes[1].bfp8 = False
+        with self.assertRaises(ValueError), schedules.apply(model, {"V.weight_stream": "narrow"}):
+            pass
+
     def test_sampler(self):
         sampler = SimpleNamespace(region=256, score_first=False, rotate=True)
         cases = schedules.plan("sampler", 16, [32768])

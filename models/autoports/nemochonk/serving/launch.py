@@ -76,6 +76,11 @@ def interleave_options(parser):
         help="Fold short GDP preparation and overlap projections on 128-row chunks",
     )
     parser.add_argument(
+        "--vocab-stream",
+        choices=("narrow", "short", "split"),
+        help="BFP8 head reader schedule. Split uses short on a single row, narrow on larger batches",
+    )
+    parser.add_argument(
         "--batch-startup",
         type=int,
         choices=(1, 2, 3),
@@ -754,6 +759,7 @@ def weight_environment(args):
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
         NEMO_BATCH_IDLE=str(getattr(args, "batch_idle", None) or 0),
         NEMO_GDP_SHORT=getattr(args, "gdp_short", None) or "control",
+        NEMO_VOCAB_STREAM=getattr(args, "vocab_stream", None) or "control",
         NEMO_BATCH_STARTUP=str(getattr(args, "batch_startup", None) or 0),
         NEMO_BATCH_RETURN=str(getattr(args, "batch_return", None) or 0),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),

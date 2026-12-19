@@ -303,9 +303,9 @@ class Head(stream._BankStreamOp):
                 *(t.buffer_address() for t in targets),
             ]
 
-        from ..output_stream import STREAMS
+        from ..output_stream import weight_plan
 
-        chunk, depth, window = STREAMS[self.weight_stream if bfp8 else "control"]
+        chunk, depth, window = weight_plan(self.weight_stream, rows * groups, bfp8)
         assert 96 % chunk == 0 and depth % window == 0
         dtype = ttnn.bfloat8_b if bfp8 else BF16
         tile_bytes = stream.TILE_BYTES[dtype]

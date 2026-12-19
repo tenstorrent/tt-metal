@@ -9,6 +9,15 @@ from .output_stream import STREAMS
 
 
 class OutputStreamTest(unittest.TestCase):
+    def test_split(self):
+        from .output_stream import weight_plan
+
+        for rows in (1, 2, 4, 8, 16):
+            for name in (*STREAMS, "split"):
+                self.assertEqual(weight_plan(name, rows, False), STREAMS["control"])
+                selected = ("short" if rows == 1 else "narrow") if name == "split" else name
+                self.assertEqual(weight_plan(name, rows, True), STREAMS[selected])
+
     def test_packet_coverage(self):
         rng = random.Random(1167)
         for name, (chunk, depth, window) in STREAMS.items():

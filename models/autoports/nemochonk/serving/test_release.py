@@ -165,6 +165,19 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(args)
 
+    def test_vocab(self):
+        for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
+            opts = launch.options(profile.server())
+            self.assertEqual(launch.weight_environment(opts)["NEMO_VOCAB_STREAM"], "control")
+            for mode in ("split", "short", "narrow"):
+                opt = launch.options(profile.server() + ["--vocab-stream", mode])
+                args = flags(opt) + feature_flags(opt)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                self.assertEqual(launch.weight_environment(launch.options(args))["NEMO_VOCAB_STREAM"], mode)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(release.STANDARD.server() + ["--vocab-stream", "fake"])
+
     def test_batch_schedules(self):
         extra = ["--batch-stage", "1", "--batch-startup", "3", "--batch-return", "15"]
         for profile in (CONVERSATION, EXTENDED, release.STANDARD):

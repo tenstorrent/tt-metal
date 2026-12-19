@@ -13,3 +13,11 @@ STREAMS = {
     "wide3": (48, 6, 3),
     "column": (96, 4, 2),
 }
+
+
+def weight_plan(name, rows, bfp8):
+    if not bfp8:
+        return STREAMS["control"]
+    if name == "split":
+        name = "short" if rows == 1 else "narrow"
+    return STREAMS[name]

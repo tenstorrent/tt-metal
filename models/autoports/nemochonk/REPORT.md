@@ -1,4 +1,4 @@
-Current item: Combine paired GDP and expert gains and validate the million-token scoring path | Started 2026-12-19T11:27:28Z | Next: Recheck long prefix indexing and terminal decode | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Measure 24-tile and single-window vocabulary reads in traced decode | Started 2026-12-19T11:30:17Z | Next: Quantify partial-batch scheduling and scan overlap | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2020,3 +2020,17 @@ Alternating order, six pairs each way after one warm pair. Timings include the m
 | 1797679550 | .0253 | front_peer | 424.486 | 404.952 | 19.534 ± 1.584 | 20.637 | 18.431 | 12/12 |
 
 Stage sums for GDP 119.931→115.661 ms and experts 216.166→193.362 ms. Compare against prior expected savings 4.03 and 20.97 ms. Estimate .055 h integration and .19 h device for combined T128/4096/32768 and prefix 1048064. Budget 23.13 ms improvement at T4096 before other changes, about 5.92 s per million prompt plus .945 s for paired-page score processing with rolling skew compared with 1797675877. The 24-stripe input layout needs BF16 prompt X on the helpers. Wide X uses a different layout on W1 cores, so pair that path with wave64.
+
+555a50223b5, 406+8 host tests. 1797679641 (.0428 h), all 35 window comparisons and seven caches exact. The deeper score lead saved 10–15 µs/layer up to P200704, cost 78 at 262144 and 1742/1749 at 811008/1044480 vs two-page lead. Projected 1.778 s slower to 1M. Keep the shorter lead.
+
+### Dec 19 11:30 UTC • Vocabulary reader on the adapter
+
+1797679796 (.0045 h). All 22 isolated comparisons exact. B1 controls 503.510/504.168 µs, K24 at two requests in flight 458.886, K32 single 460.802. B16 657.303/656.703→642.189 and 637.232. Floor 417.804. Expected unmarked gains .045 ms per B1 step and .020 ms per B16 step before interference with the other programs. Test both independently in each width, optionally select by row count. Inactive on BF16 stripes. Estimate .07 h integration and .15 h board. B1 control uses the 48K staggered schedule, B16 includes early routing and GDP normalization staging.
+
+The first host suite reported one error. The adapter imported the terminal head while the fixture supplied only fake dense, expert and mixer dependencies. The import guard blocked ttnn. Extend that CPU fixture to cover the head and assert every deployed vocabulary setting.
+
+1797679812 (.0339 h), seed 1M. KV phase plus TP packets 8.0327 ms unmarked, 70.740% of 5.6823 ms floor. Marked 8.0356, .0029 ms overhead. Matched all 31360 forward and 31360 autoregressive expert IDs against 1797646932 on both traces. Versus that control, .2403 ms saved of which .2366 in DSA. TP packets alone previously saved .0205 marked, so combined result agrees with isolated forecast .222+.0205. 1797678910 on real captures showed no speed win. Estimate .085 h to repeat the actual 1048064 prefix and carry checks from 1797675877 with only KV phase changed.
+
+409+8 tests passed with the head fixture. First commit hook stopped when an ignored Python file under .work/proj-long10/base/prefill/__pycache__/bins disappeared during the repository-wide scan. No broken Python links remained on inspection. Keep scratch paths stable and rerun the same hook.
+
+1797679935 (.0042 h), B1 routed precision 3 at 5/27/66 and positions 0/17/235/511, exact local and FP32 decisions in all 12. Max relative error .006149 routed output and .002507 layer output. Isolated profiled median 161.99 µs, L1 margin ≥366464. Measure the accuracy change at full sequence lengths.
