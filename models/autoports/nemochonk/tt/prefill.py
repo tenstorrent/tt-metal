@@ -53,6 +53,8 @@ class Prefill:
     standard_dsa = True
     four_scatter = False
     retain_down = False
+    tiled_up = False
+    join_first = False
     later_gdp_mode = None
     ordered_layers = 0
     rolling_gdp = False
@@ -153,6 +155,11 @@ class Prefill:
                         pair.stage.four_scatter = self.four_scatter
                         if self.retain_down and 512 <= rows <= 4096:
                             pair.stage.retain_down = True
+                        if rows == 4096 and self.tiled_up:
+                            # The 256 + 10 × 384 schedule has nine equal-sized
+                            # boundaries and a separate first W2 + W1 case.
+                            pair.stage.tiled_up = True
+                            pair.stage.join_first = self.join_first
                         pair.stage.overlap_projections = True
                         pair.stage.interleave_rows = True
                         pair.stage.local_index = 4

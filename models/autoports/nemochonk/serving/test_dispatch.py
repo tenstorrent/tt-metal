@@ -147,6 +147,28 @@ class TestDispatch(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             options(MILLION.server() + ["--retain-down"])
 
+    def test_projection_tiles(self):
+        from .profiles import MILLION, STANDARD
+
+        base = STANDARD.server()
+        for join in (False, True):
+            config = options(base + ["--tiled-up", "--join-first" if join else "--no-join-first"])
+            restored = options(flags(config))
+            self.assertTrue(restored.tiled_up)
+            self.assertEqual(restored.join_first, join)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_TILED_UP"], "1")
+            self.assertEqual(env["NEMO_JOIN_FIRST"], str(int(join)))
+        for argv in (
+            base + ["--no-tiled-up", "--join-first"],
+            base + ["--tiled-up", "--no-four-scatter"],
+            base + ["--tiled-up", "--no-prefill-4096"],
+            MILLION.server() + ["--tiled-up"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(argv)
+
     def test_stagger_input(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6 --stagger-input".split()
         for users in (1, 16):

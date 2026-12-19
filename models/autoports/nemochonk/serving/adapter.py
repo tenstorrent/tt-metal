@@ -91,6 +91,8 @@ def configure_weights():
             ProjectionPair.short_w1_depth = 8
         Prefill.four_scatter = os.getenv("NEMO_FOUR_SCATTER") == "1"
         Prefill.retain_down = os.getenv("NEMO_RETAIN_DOWN") == "1"
+        Prefill.tiled_up = os.getenv("NEMO_TILED_UP") == "1"
+        Prefill.join_first = os.getenv("NEMO_JOIN_FIRST") == "1"
         Prefill.dense_pipeline = int(os.getenv("NEMO_DENSE_PIPELINE", "1"))
         Prefill.rolling_gdp = os.getenv("NEMO_ROLLING_GDP") == "1"
         Prefill.tp_4096 = os.getenv("NEMO_GDP_TRANSPORT", "control")

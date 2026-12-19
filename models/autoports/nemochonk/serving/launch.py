@@ -213,6 +213,16 @@ def interleave_options(parser):
         help="Keep DSA down weights on the projection workers at 512 to 4096 prompt rows",
     )
     parser.add_argument(
+        "--tiled-up",
+        action=argparse.BooleanOptionalAction,
+        help="Reuse DSA input weights for adjacent 384-row projections in a 4096-row prompt",
+    )
+    parser.add_argument(
+        "--join-first",
+        action=argparse.BooleanOptionalAction,
+        help="Start the first 384-row DSA projection beside the preceding 256-row output",
+    )
+    parser.add_argument(
         "--four-scatter",
         action=argparse.BooleanOptionalAction,
         help="Scatter index winners on four data movers in standard 384-row attention windows",
@@ -491,6 +501,10 @@ def options(argv=None):
         parser.error("--dense-pipeline requires --dual and --shadow-v")
     if args.retain_down and not (args.four_scatter and args.prefill_4096):
         parser.error("--retain-down requires --four-scatter and --prefill-4096")
+    if args.tiled_up and not (args.four_scatter and args.prefill_4096):
+        parser.error("--tiled-up requires --four-scatter and --prefill-4096")
+    if args.join_first and not args.tiled_up:
+        parser.error("--join-first requires --tiled-up")
     if args.four_scatter and not (
         args.dual and args.shadow_v and 32768 <= args.context < 262144 and not args.bf16_million
     ):
@@ -617,6 +631,8 @@ def weight_environment(args):
         **({"NEMO_SPLIT_EXPANSION": str(args.split_expansion)} if getattr(args, "split_expansion", None) else {}),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_RETAIN_DOWN=str(int(bool(getattr(args, "retain_down", False)))),
+        NEMO_TILED_UP=str(int(bool(getattr(args, "tiled_up", False)))),
+        NEMO_JOIN_FIRST=str(int(bool(getattr(args, "join_first", False)))),
         NEMO_DENSE_PIPELINE=str(getattr(args, "dense_pipeline", None) or 1),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
