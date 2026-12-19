@@ -136,8 +136,8 @@ the users sit at mixed contexts and one prefill chunk interleaves now and then.
 128/128 floors: TTFT floor = 128-token prefill floor (weights 24.7 ms) + one decode step (24.8 ms) = 49.5 ms ->
 share 0.70; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.87.
 Tier (tt-inference-server convention): ceiling step = 11.9 G params × 2 B / 560 GB/s = 42.5 ms -> decode ceiling
-23.5 tok/s, TTFT ceiling 85 ms. Measured 34.9 tok/s = 1.49× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 71 ms =
-0.84× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
+23.5 tok/s, TTFT ceiling 85 ms. Measured (release commit) 34.9 tok/s = 1.49× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 70 ms =
+0.82× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
 
 Served-path defects found and fixed on the way: page tables were rebuilt and checked at full 8192-column width every
 step (b1 loop 33.7 -> 29.7 ms, 16c5cafde0e); the plugin clamped sliding-window tables to the pool size, which cut
@@ -213,9 +213,10 @@ not the served path (accuracy skill: compare failures with fp32).
 | e0f78535f0c (real3, work/serve/real3/20261218T090552Z) | ALL PASS (determinism: no divergence over 10 users, 2 of them 4000 tokens; batched equal; warm session 896/1019 cached, equal to cold; seeds incl. 2^63-1 and -5 repeat; 0 host-sampled steps for card sampling) | 22/22 pass (697 s) | none |
 | dcf77205c21, 20261219T002816Z (final, first try) | ALL PASS (determinism 10 users, 2 of them to 10,000 tokens: no divergence; batched equal; warm session 896/1030 cached, equal to cold; seeds repeat; 0 host-sampled steps for card sampling) | 19 run, then cut | harness defect, not the model: served_check.sh bounded the suite at 420 s while it needs ~600–700 s; the killed suite's requests kept running and spoiled the served bench run right after it (up to 15 foreign requests). Fixed in 6506a769091 (limit 1200 s; served_bench waits for an idle server before each case); bench rerun on a fresh server |
 | dcf77205c21, 20261219T011722Z | ALL PASS (same probes; determinism 653 s) | 22/22 pass (605 s) | none |
-| **71997481125, 20261219T025507Z (final)** | **ALL PASS** (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | **22/22 pass** (560 s) | none |
+| 71997481125, 20261219T025507Z | ALL PASS (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | 22/22 pass (560 s) | none |
+| **ab8a44d1adb, 20261219T083731Z (release)** | **ALL PASS** (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | **22/22 pass** (585 s) | none |
 
-Host-sampled share over the final check runs: 19.6% of decode steps (dcf77205c21: 6308 of 32194; 71997481125: 6308 of 32119), again all from
+Host-sampled share over the final check runs: 19.6% / 19.6% / 17.4% of decode steps (dcf77205c21: 6308 of 32194; 71997481125: 6308 of 32119; ab8a44d1adb: 5359 of 30720), again all from
 the API suite's penalty / logprobs requests; the probes ran 100% on device.
 
 Host-sampled share over the whole real3 server run: 32% of decode steps (6473 of 20190): all from the API suite's
@@ -228,7 +229,8 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | GPQA-10 (checkpoint 1) | e0f78535f0c-era tree (attention 3111396516b, KV bfp8, carry on), thinking on, card sampling, max_tokens 65536, concurrency 16 | 7/10 = 70% [39.7, 89.2] | 78.8 (GPQA Diamond) | 904 s | ~23 tok/s per user at 10 concurrent; mean 12.8K output tokens per question (3.0K–24.7K), none capped | 0% |
 | GPQA-10 (checkpoint 2) | snapshot e3628f8a1b8 (bf16 KV, ATTN_M_EXACT on, carry 1024, page-table fast path), same pins | 9/10 = 90% [59.6, 98.2] | 78.8 | 1056 s | ~27–32 tok/s per user while ≤ 2 requests remained; mean 12.9K output tokens (p90 28.2K), all `stop` | 0% (device-sampled) |
 | SWE short (checkpoint 1: psf__requests-1142, pydata__xarray-3993) | snapshot e3628f8a1b8, mini-SWE-agent 2.4.6 pins (CARD_SETUP.md), concurrency 2, run alongside GPQA-10 ckpt 2 | 1/2 resolved (requests-1142 yes in 59 calls; xarray-3993 no, 48 calls; audit clean) | none on card | 1199 s | 2 concurrent agents | 0% (53,248 decode steps of the whole server session, GPQA-10 + SWE short, all device-sampled) |
-| **GPQA-10 (final commit regression)** | snapshot dcf77205c21 (final defaults: ATTN_EAGER on, prefill head patch + whole fill), same pins as the checkpoints | **8/10 = 80% [49.0, 94.3]** | 78.8 | 908 s | mean 12.2K output tokens (3.3K–25.4K), all `stop`, none capped | 0% (24,576 decode steps, all device-sampled) |
+| **GPQA-10 (release commit regression)** | snapshot ab8a44d1adb (prefill package on), same pins | **7/10 = 70% [39.7, 89.2]** | 78.8 | 1020 s | mean 10.9K output tokens, all `stop`, none flagged | 0% (28,672 decode steps, all device-sampled) |
+| GPQA-10 (dcf77205c21 regression) | snapshot dcf77205c21 (final defaults: ATTN_EAGER on, prefill head patch + whole fill), same pins as the checkpoints | **8/10 = 80% [49.0, 94.3]** | 78.8 | 908 s | mean 12.2K output tokens (3.3K–25.4K), all `stop`, none capped | 0% (24,576 decode steps, all device-sampled) |
 | **GPQA Diamond, 198 (long)** | snapshot 8a9995326e1 (bfp8 weights, bf16 KV, ATTN_M_EXACT + ATTN_DYN, carry 1024); thinking on, temperature 1.0 / top_p 0.95 / top_k 64, max_tokens 65536, 1 sample, concurrency 16 | **144/198 = 72.7% [66.1, 78.5]** | 78.8 | 8875 s (2.47 h) | mean 283 tok/s generated in total (≈ 18–20 tok/s per user at 16 running); 2.52M completion tokens, mean 12.7K, p90 22.1K | 0% (172,032 decode steps, all device-sampled) |
 
 | **GPQA Diamond, 198 (long, 2nd sample, final commit)** | snapshot 71997481125 (final defaults), same pins as the first run | **143/198 = 72.2% [65.6, 78.0]** | 78.8 | 8688 s (2.41 h) | mean 292 tok/s generated in total (2.54M completion tokens, mean 12.8K); 0 preemptions, 6 prefill cache misses (2.8 s of capture) | 0% (176,128 decode steps, all device-sampled) |
