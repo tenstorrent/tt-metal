@@ -272,6 +272,9 @@ class ProjectionPair:
             assert sync.direct_groups == 5 and not sync.counters and sync.weight_cache and not sync.head_ready
             assert not sync.w1_packets and self.mode & 8192
             assert self.profile is None or self.profile.shape[0] == prefill_op.CADENCE_ROWS
+        rolling_w1 = bool(wave_w1 and self.mode & (1 << 66))
+        if rolling_w1:
+            assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
         sliced = short_depth or wave_w1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144) and not wave_w1
         assert up_layout is None or cached or sliced
@@ -508,6 +511,7 @@ class ProjectionPair:
                 + ([("NEMO_ORDERED_K", "1")] if ordered and not (sliced and name == "io") else [])
                 + ([("NEMO_SHORT_W1", str(short_depth))] if short_depth and name == "block_read" else [])
                 + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
+                + ([("NEMO_ROLLING_W1", "38")] if rolling_w1 and name == "io" else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + (
                     [("NEMO_PANEL_DETAIL", str(rows // 128))]
@@ -866,6 +870,8 @@ class ProjectionPair:
                         edge.pull_rows = (1, 8, 16, 4)[self.mode >> 45 & 3]
                         edge.extra_lag = (self.mode >> 47) & 3
                         edge.entry_ahead = bool(self.mode & (1 << 49))
+                        if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64):
+                            edge.mix_between = bool(self.mode & (1 << 67))
                         if rows in (2048, 4096, 8192) and (self.tp_plan != "control" or self.tp_profile):
                             pull, edge.publish_rows, edge.local_w2, edge.heartbeat_lead = self.tp_plans[self.tp_plan]
                             edge.pull_rows = pull or edge.pull_rows

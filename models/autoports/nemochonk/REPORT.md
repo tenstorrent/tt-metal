@@ -1,4 +1,4 @@
-Current item: Compare expert prefix transfers on 28 layers | Started 2026-12-19T02:01:19Z | Next: Concurrent accuracy and B16 expansion timing | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Verify concurrent teacher logits at 16 users | Started 2026-12-19T02:03:09Z | Next: B16 expert and GDP timing, then wave64 regression checks | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1703,3 +1703,28 @@ shared expansion sanitizer recheck (152 total builds).
 Only the single-user million-token profile sets the switch.
 Old worker groups clear inherited overrides. 282+7 CPU checks
 pass. Remeasure cold and seeded decode before keeping it.
+
+02:02 UTC. GDP prefill host work .193 agent h vs .50
+estimate. For 1797643081, TP ranks 2/3 are limiting cadence
+at 52 µs per 64 rows. Reorder normalization between the
+previous TP output halves and pipeline W1 release. If the
+scan keeps up at 47–49 µs, the estimated saving over 32 layers
+is 6.02–9.19 ms per chunk. Allow .03 h isolated, .05 h paired.
+B16 DSA experiment budget .30 agent h and .03 h board.
+At 1797639051 W1/W2 cost 20.62/9.25 µs of math. Halving
+the tile count with one 16-row operand could save up to
+14.94 µs per layer before weight contention and taller tile
+cost. Aim for 6–10 µs/layer.
+
+02:03 UTC. 1797645626 at 1aa250219a (50 s), exact snapshots
+on L5 and L27. Prefix32 saves 60.885/78.311 µs over reader4-both,
+prefix64 −7.324/+59.958. 1797645677 same revision, 101 s.
+Paired all 28 MoE layers on T4096. Exact outputs, aggregate
+control 214.430 ms vs 212.512 prefix32 (22 wins) or 212.546
+prefix64 (24 wins). Gains of 69 or 67 µs/layer below 124–248
+estimate. Project .015 s for 32768. Compare against the shared
+expansion measurements before choosing a prefix length.
+GDP paired replay integration .006 h plus the host study. 400
+randomized four-rank simulations, 17.7M events, 96 paired
+bindings, CPU 282+7. Keep activation slot n+7 unread until
+W1 completes n−1 by dependency through the first TP receipt.

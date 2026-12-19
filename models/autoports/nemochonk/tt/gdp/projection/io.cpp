@@ -725,7 +725,10 @@ void kernel_main() {
 #endif
 #else
             stamps.accumulate(15, [&]() {
-#ifdef NEMO_ROTATE_HELPER
+#ifdef NEMO_ROLLING_W1
+                static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 2);
+                publish_rotating<6>(sync, index, start / 64, 1, start + 64 < rows);
+#elif defined(NEMO_ROTATE_HELPER)
                 // W2 uses semaphore 7 on the helper cores.
                 publish_rotating<7>(sync, index, start / 64, 1, start + 64 < rows);
 #else

@@ -54,6 +54,7 @@ class Prefill:
     ordered_layers = 0
     rolling_gdp = False
     tp_4096 = "control"
+    wave64_trials = {"wave64": 0, "wave64_roll": 1, "wave64_mix": 2, "wave64_both": 3}
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
@@ -88,10 +89,12 @@ class Prefill:
                 pair = ProjectionPair(layer, mode=prompt_gdp_mode(mode, rows, self.rolling_gdp) if kind == "M" else 0)
                 if rows == 4096 and kind == "M" and self.tp_4096 != "control":
                     assert self.rolling_gdp
-                    if self.tp_4096 == "wave64":
+                    if self.tp_4096 in self.wave64_trials:
                         # Shadow W1 consumes 64-row slices. Issue up to
                         # two at the next opportunity on the input link.
                         pair.mode |= 3 << 64
+                        if layer.shadow_v:
+                            pair.mode |= self.wave64_trials[self.tp_4096] << 66
                         pair.tp_plan = "direct8lead8"
                     else:
                         pair.tp_plan = self.tp_4096

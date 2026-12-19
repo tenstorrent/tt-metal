@@ -111,6 +111,7 @@ class Boundary:
         self.next_entry = False
         self.extra_lag = 0
         self.entry_ahead = False
+        self.mix_between = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -203,6 +204,11 @@ class Boundary:
         if self.heartbeat_lead:
             assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
             assert self.heartbeat_lead % self.publish_rows == 0
+        if self.mix_between:
+            assert rows == 4096 and self.streaming and self.entry and self.exit
+            assert self.helper_down and self.pair_entry and self.lagged_output and self.rowwise and n == 32
+            assert not self.wave128 and not self.combine_pipeline and not self.extra_lag and not self.entry_ahead
+            stream_flags.append(("NEMO_MIX_BETWEEN", "1"))
         if self.heartbeat_lead or self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
             assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
             assert n == 32 and len(self.senders) == 2 and self.depth == 16 and rows % 128 == 0

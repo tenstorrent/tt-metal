@@ -72,6 +72,8 @@ class PairedPrefill(Prefill):
             assert self.rolling_gdp and n == 4096
             if self.paired_transport == "wave64":
                 assert self.tp_4096 == "direct8lead8"
+            elif self.paired_transport in self.wave64_trials:
+                assert self.tp_4096 == "wave64"
             else:
                 assert self.tp_4096 == "control"
             self.tp_4096 = self.paired_transport
@@ -326,7 +328,7 @@ def main():
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
         "--paired-transport",
-        choices=("direct8lead8", "lead8", "direct8", "wave64"),
+        choices=("direct8lead8", "lead8", "direct8", *Prefill.wave64_trials),
         help="Compare T4096 GDP transport against rolling projections",
     )
     p.add_argument("--trace-bytes", type=int, default=128000000)

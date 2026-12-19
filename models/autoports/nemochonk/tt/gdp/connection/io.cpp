@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../projection/sync.hpp"
 #include "../markers.hpp"
+#ifdef NEMO_MIX_BETWEEN
+#include "between.hpp"
+#endif
 
 #ifndef NEMO_GDP_AHEAD
 #define NEMO_GDP_AHEAD 384
@@ -223,6 +226,18 @@ void kernel_main() {
 #endif
         };
 #ifdef NEMO_GDP_STREAM
+#ifdef NEMO_MIX_BETWEEN
+        static_assert(entry && exit && workers == 32 && NEMO_GDP_AHEAD == 384);
+        mix_between_rows(
+            [&](uint32_t start) {
+                if (start == NEMO_GDP_AHEAD) {
+                    stamps.mark(1);
+                }
+                emit_panel(start);
+            },
+            [](bool) {},
+            [&](uint32_t row) { reduce_row(row + first); });
+#else
 #ifdef NEMO_WAVE128
         // Reuse each normalized 128-row slot only after both of the
         // corresponding down projections have consumed the scan output.
@@ -261,6 +276,7 @@ void kernel_main() {
                 reduce_row(next);
             }
         }
+#endif
 #else
         for (uint32_t start = 0; start < rows; start += 64) {
             emit_panel(start);

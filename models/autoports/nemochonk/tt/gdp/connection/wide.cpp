@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "wide.hpp"
+#ifdef NEMO_MIX_BETWEEN
+#include "between.hpp"
+#endif
 #ifdef NEMO_HELPER_DOWN
 #include "api/compute/pack_untilize.h"
 #include "../projection/down.hpp"
@@ -10,11 +13,15 @@
 #endif
 
 void kernel_main() {
+#ifndef NEMO_MIX_BETWEEN
     const uint32_t count = get_arg_val<uint32_t>(9);
+#endif
 #ifdef NEMO_GDP_STREAM
     // Use the same CB3 for both phases, keeping the mix and combine
     // invocations in lockstep with the rows issued by io.cpp.
+#ifndef NEMO_MIX_BETWEEN
     uint32_t entered = 0;
+#endif
     cb_wait_front(gamma_w, 3);
     cb_wait_front(scaler, 1);
 #else
@@ -29,6 +36,23 @@ void kernel_main() {
     }
 #endif
     if constexpr (get_compile_time_arg_val(1)) {
+#ifdef NEMO_MIX_BETWEEN
+        static_assert(get_compile_time_arg_val(0) && NEMO_GDP_AHEAD == 384);
+        mix_between_rows(
+            [](uint32_t) {
+                for (uint32_t i = 0; i < 2; ++i) {
+                    mix();
+                }
+            },
+            [](bool last) {
+                compute_kernel_hw_startup<SrcOrder::Reverse>(15, 19, 17);
+                project_down<15, 3, 12>(64, last);
+            },
+            [](uint32_t) {
+                compute_kernel_hw_startup(received, res, out);
+                combine();
+            });
+#else
 #if defined(NEMO_HELPER_DOWN) || defined(NEMO_GDP_STREAM)
         const uint32_t rows = get_arg_val<uint32_t>(10);
 #else
@@ -68,6 +92,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
     }
 #ifdef NEMO_GDP_STREAM
     cb_pop_front(gamma_w, 3);
