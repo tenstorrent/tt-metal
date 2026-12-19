@@ -35,6 +35,7 @@ class Compare(unittest.TestCase):
             ("networks", 16, 32768),
             ("route_input", 16, 32768),
             ("shared_depth", 16, 32768),
+            ("shared_unmarked", 16, 32768),
             ("exchange", 16, 32768),
             ("expansion", 16, 32768),
             ("single", 1, 4096),
@@ -117,7 +118,14 @@ class Compare(unittest.TestCase):
 
             def replay(model, args, verify):
                 self.assertTrue(args.folder.is_absolute() and args.compare_routes.is_absolute())
-                if mode in ("tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked", "dsa_unmarked"):
+                if mode in (
+                    "tp_unmarked",
+                    "tail_delays",
+                    "tail_early",
+                    "sparse_unmarked",
+                    "dsa_unmarked",
+                    "shared_unmarked",
+                ):
                     self.assertEqual(args.profile, 0)
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])
                 for k, value in variants[verify.index][1].items():

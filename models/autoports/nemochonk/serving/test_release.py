@@ -117,6 +117,21 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
 
+    def test_shared_reader_queue(self):
+        for profile in (CONVERSATION, release.STANDARD):
+            opt = launch.options(profile.server() + ["--batch-shared-depth", "3"])
+            self.assertEqual(launch.weight_environment(opt)["NEMO_BATCH_SHARED_DEPTH"], "3")
+            args = flags(opt) + feature_flags(opt)
+            if profile.snapshots:
+                args += ["--prefix-slots", str(profile.snapshots)]
+            self.assertEqual(launch.options(args).batch_shared_depth, 3)
+        for argv in [
+            MILLION.server() + ["--batch-shared-depth", "3"],
+            release.STANDARD.server() + ["--batch-shared-depth", "4"],
+        ]:
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(argv)
+
     def test_tp_packets(self):
         control = MILLION.server()
         if "--tp-packets" in control:

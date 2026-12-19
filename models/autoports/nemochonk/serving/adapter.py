@@ -115,6 +115,7 @@ def configure_weights():
             from ..tt.read_channels import short_schedules
 
             Prompt.short_reads = short_schedules()[short]
+        MoE.shared_depth = int(os.getenv("NEMO_BATCH_SHARED_DEPTH", "1"))
         MoE.route_input = int(os.getenv("NEMO_ROUTE_INPUT", "0"))
         MoE.early_tp = int(os.getenv("NEMO_EARLY_TP", "0"))
         MoE.split_expansion = int(os.getenv("NEMO_SPLIT_EXPANSION", "0"))

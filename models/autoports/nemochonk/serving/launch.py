@@ -60,6 +60,12 @@ def interleave_options(parser):
         help="Use the full precision reciprocal in the selected wide residual reads",
     )
     parser.add_argument(
+        "--batch-shared-depth",
+        type=int,
+        choices=(1, 2, 3),
+        help="BF16 shared down-projection stripes buffered on each 16-row expert reader",
+    )
+    parser.add_argument(
         "--batch-attention-depth",
         choices=(4, 6, 8),
         type=int,
@@ -329,6 +335,8 @@ def options(argv=None):
         parser.error("--row-decode requires --overlap-decode")
     if args.rms_scale and not (args.dual and args.shadow_v):
         parser.error("--rms-scale needs --dual --shadow-v")
+    if args.batch_shared_depth and not (args.dual and args.users == 16 and args.overlap_decode):
+        parser.error("--batch-shared-depth requires 16 users with --dual and --overlap-decode")
     if args.batch_attention_depth and not (args.dual and args.users == 16 and args.overlap_decode):
         parser.error("--batch-attention-depth needs 16 users with --dual and --overlap-decode")
     if args.batch_projection and not (args.dual and args.users == 16 and args.overlap_decode and args.shadow_v):
@@ -494,6 +502,11 @@ def weight_environment(args):
             if getattr(args, "batch_attention_depth", None)
             else {}
         ),
+        **(
+            {"NEMO_BATCH_SHARED_DEPTH": str(args.batch_shared_depth)}
+            if getattr(args, "batch_shared_depth", None)
+            else {}
+        ),
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
@@ -651,6 +664,7 @@ def worker_environment(environment):
     os.environ.pop("NEMO_TP_HISTORY", None)
     os.environ.pop("NEMO_TP_PACKETS", None)
     os.environ.pop("NEMO_BATCH_ATTENTION_DEPTH", None)
+    os.environ.pop("NEMO_BATCH_SHARED_DEPTH", None)
     os.environ.pop("NEMO_SPLIT_EXPANSION", None)
     os.environ.update(environment)
     # The CLI defaults to spawn, but a fork inherits the launcher's

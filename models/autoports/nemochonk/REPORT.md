@@ -1,4 +1,4 @@
-Current item: Check HTTP scheduling and T4096 release residuals | Started 2026-12-19T04:44:21Z | Next: Compare shared W2 depth on the served decode path | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Carry the B16 shared W2 queue through the generator and verify scheduler IDs | Started 2026-12-19T04:45:24Z | Next: Isolate accuracy drift on partial tool replies | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3429,3 +3429,33 @@ count, payload offset, semaphore and acknowledgements over all
 Implementation and checks took .075 h so far. Hardware pending.
 SWE100 entered the exclusive device queue's active slot at
 04:43:37 UTC on 6ff4361793c, job 1797655417.
+
+#### 04:45 UTC. Prompt replay and finish scheduling
+
+1797655240, .017 h. All 62 release settings and all 11
+logit and route tensors matched 1797646190. T128/4096/32768
+46.968/421.447/3685.965 ms, FPU 5.21/18.89/17.54%.
+1797655035 vs 1797647996, .057 device h and .02 inspection.
+All 93 completions identical by seed, usage and text.
+B16 T32768 per-user decode 33.305 to 78.057 tok/s, total
+29.714 to 29.784, mean TTFT 37.468 to 37.471 s. Individual
+TTFT min/median/p95/max 3.701/37.454/67.889/71.271 s to
+3.786/37.461/67.817/71.196. First-to-last token duration
+.814/4.012/4.021/4.022 to .814/1.681/1.684/1.686 s.
+Completion median 41.467 to 39.142 s, last 72.085 to 72.011.
+No preemption, prompt replay or host fallback. B16 T128
+51.678 to 51.775 tok/s per user, T4096 30.632 to 30.634.
+A single running response may consume credits early only if
+it can finish inside the remaining chunk budget, bounded to
+96 steps inclusive, with a prompt already progressing.
+Plan separate token-ID verification, .12 device h.
+
+Shared W2 1797655303 (.004 h) all reported output PCC
+.9999946, relative error .002770. 1797655316 (.028 h)
+feedback 20.4963/20.3974/20.1518 ms for 1/2/3 stripes,
+expert 480.60/476.94/468.07 µs, forward
+17.4137/17.3440/17.1358 ms. Identical tokens, logits
+and all 107520 route entries. Three stripes save .3445
+ms vs .387–.427 expected. Expose for B16 only and repeat
+without markers bracketing both depths with controls.
+Estimate .08 h host, .04 device.

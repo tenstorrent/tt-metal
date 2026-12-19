@@ -149,6 +149,7 @@ def main():
     interleave_options(p)
     service_options(p)
     p.add_argument("--release-pool", action="store_true", help="Use the deployment context and shared capacity")
+    p.add_argument("--verify-ids", action="store_true", help="Include token IDs for separate correctness runs")
     p.add_argument("--record-routes", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)

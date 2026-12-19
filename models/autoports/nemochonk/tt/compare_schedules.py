@@ -39,6 +39,7 @@ MODES = (
     "networks",
     "route_input",
     "shared_depth",
+    "shared_unmarked",
     "exchange",
     "expansion",
     "mixer",
@@ -126,6 +127,8 @@ def plan(mode, batch, contexts):
             ("control", {"E.route_input": 0, "E.early_tp": 0}),
             *((f"split_{mask}", {"E.route_input": 2, "E.early_tp": mask}) for mask in (0, 1, 2, 4, 6, 7)),
         ]
+    if mode == "shared_unmarked":
+        return [*plan("shared_depth", batch, contexts), ("repeat", {})]
     if mode == "shared_depth":
         if batch != 16:
             raise ValueError("Shared expert W2 depth requires B16")
@@ -522,6 +525,7 @@ def run(model, args, replay):
                 "tail_early",
                 "sparse_unmarked",
                 "dsa_unmarked",
+                "shared_unmarked",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)

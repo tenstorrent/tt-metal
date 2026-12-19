@@ -531,7 +531,15 @@ def main():
         p.error("The GDP depth, VC and release controls require --batch 16")
     if (
         a.compare_schedules
-        in ("instrumentation", "tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked", "dsa_unmarked")
+        in (
+            "instrumentation",
+            "tp_unmarked",
+            "tail_delays",
+            "tail_early",
+            "sparse_unmarked",
+            "dsa_unmarked",
+            "shared_unmarked",
+        )
         and a.dsa_timing
     ):
         p.error("Use the ordinary attention program when comparing timeline markers")
