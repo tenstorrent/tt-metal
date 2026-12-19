@@ -1,4 +1,4 @@
-Current item: verify the integrated prompt and decode choices on the complete 32K benchmark | started 2026-12-19 06:03:29 UTC | next: select the serving defaults and launch adapter accuracy | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
+Current item: compare both per-visit audits with and without the wide tuning | started 2026-12-19 06:08:47 UTC | next: inspect full first-pass arithmetic and the combined 32K trace | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -1671,3 +1671,22 @@ Default and explicit loader branches passed a CPU selection check. The historica
 At 48fd816b242 the shared reader with one-time staging passed the five single rows, 18 resumed comparisons, packed controls, local windows and physical 1M suffix in .0654 device h. Expanded/compact times for the last 512 rows were 276.968/281.203 ms vs 284.878/294.087 previously. At 32K plus 2048 global rows the new times were 37.49/38.86 ms. Include it for the 1M traffic saving, leaving the separate vector update off. The same schedule with the B4, wide expert, byte expansion and attention options passed all 16 batch configurations with both layout types, all 10 mocked hybrid tests, the launcher settings and the standalone CLI checks.
 
 **Combined benchmark.** Measure 32K on the 9232-page layout at every batch width. Require bit-identical forks, three resumed suffix pages and reproduction of the adapter's teacher-forced metrics. The 12 ordered, 24 folded and 12 ordinary visit choices preserve the ordinary router with signed scaled QKV. From the stage trials expect ~.16 ms B1 and ~2.11 ms B16 from byte expansion, ~.72 ms at B4 from the new QKV schedule and ~2.1 s at 32K from expert load balancing on 24 folded visits. The one-load compact local attention path projects ~.61 s. Estimate .04 h host checks and .11 h device.
+
+The integrated run 8c6959f23ad is queued. The timing harness shares the deployment switches, physical capacity, block allocator dimensions and trace budget. It allocates only the two input widths used in the sweep (128 and 2048), with extra profiling traces. Server and adapter jobs separately capture all twelve widths and the device sampler. At the earlier 1299.038 ms of other work per chunk, the projected 1M prefill with the shared reader is 2668.99 s at 12/24/12. Replace the estimate with an untimed warmup followed by the full prompt measurement.
+
+**CPU coverage.** Estimate .035 h to make the staging checks permanent. Verify launcher defaults, decode bucket specializations, cache agreement, and internal prompt trace ownership without opening hardware.
+
+The release CLI and 240 schedule tests passed on the staged final files, including checks for all physical KV planes, the four-row-only input pipeline, late resident attention and the two separated sampler traces. Setup and verification .016 h.
+
+### Signed router with two ordered banks at c3c5976f4a2
+
+.0873 device h. Shifted signs reduce the early bias in individual router matrix operations but can increase accumulated error. All cases below matched the independently replayed suffix. The second row adds corrections to the final control and WO branches.
+
+| Schedule | 128 s | 4K s | 32K s | Mean KL | p95 | Top-1 % | 128-position buckets, matches / scored |
+|---|---:|---:|---:|---:|---:|---:|---|
+| mixed12_ordered | 0.1732 | 2.6945 | 23.1828 | 0.00932912 | 0.01633 | 97.25 | 1/1, 119/128, 127/128, 126/127, 51/52 |
+| mixed12_project | 0.1738 | 2.7115 | 23.3364 | 0.00931501 | 0.0167491 | 97.25 | 1/1, 119/128, 127/128, 126/127, 51/52 |
+
+The 209694 and 209744 changed sets vs FP32 begin at visit 2 position 14051 as with six ordered visits. Ordinary routing matched the same 424 of 436 positions with mean KL .002988 vs .009329 for signed. Select ordinary routing. .007 h analysis. The remaining 18-ordered choice also uses ordinary routing.
+
+**Integrated layer audit.** Re-run the 49fd36dad82 golden comparison with the exact 8c6959f23ad options. The changes to wide expert dispatch and shared KV reads must not change a single layer's error measurements or any prompt-to-narrow replay. B4 additionally has the direct B16 fork comparisons from real history. Estimate .06 h device and .02 h analysis. The static configuration removes four unused input options only after checking the resulting schedules at every decode width.
