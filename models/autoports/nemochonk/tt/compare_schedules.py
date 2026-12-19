@@ -19,6 +19,7 @@ MODES = (
     "prior",
     "late",
     "networks",
+    "route_input",
     "mixer",
     "mixed",
     "row_depth",
@@ -45,6 +46,14 @@ def plan(mode, batch, contexts):
             ("rotate", {"*.key_network": 6}),
             ("project", {"*.key_network": 4, "*.projection_vc": 11}),
             ("pull", {"*.key_network": 4, "*.pull_exchange": True}),
+        ]
+    if mode == "route_input":
+        if batch != 16:
+            raise ValueError("Routing input trials require B16")
+        return [
+            ("control", {"E.route_input": 0}),
+            ("split", {"E.route_input": 2}),
+            ("gate", {"E.route_input": 6}),
         ]
     if mode == "networks":
         if batch != 16 or not (4096 <= max(contexts) <= 73728):

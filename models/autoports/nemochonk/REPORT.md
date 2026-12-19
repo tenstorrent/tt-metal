@@ -1,4 +1,4 @@
-Current item: Measure the L1 margin with prompt packing and prefetch | Started 2026-12-19T00:35:39Z | Next: Choose the kernel configuration ring and check concurrent service | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Check B16 router input pipelining at model scale | Started 2026-12-19T00:36:59Z | Next: Compare concurrent teachers with solo, time HTTP | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1917,3 +1917,9 @@ and L66 462.026→454.998. Gate IDs available 7.60 and 6.82 µs
 earlier. Direct reads (1/3) and gate-only (5/6/7) slower. Estimate
 .199 ms sampled step saving at 28 layers. Test across the full model.
 L1 inspector preparation .012 h. 261+7 CPU tests passed.
+
+00:37 UTC. 56/56 exact full batch expert sets on 1797640534, all
+gates under ordinary and both14 networks and all 7 input schedules.
+Replay the baseline and two split variants (both inputs, gate alone)
+against identical weights and positions at B16 context 32768, five
+trials. Estimate .02 h code, .04 h board.
