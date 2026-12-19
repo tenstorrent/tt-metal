@@ -79,7 +79,7 @@ from ._errors import (
     UnexpectedKeyError,
     VersionError,
 )
-from ._index import Entry, Index, alias_map, find_latest, is_complete, read_index, step_dir_name
+from ._index import Entry, Index, alias_map, find_latest, is_complete, parse_dir_name, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._layouts import Identity, Pad, Segments, Transform, fused_segments
 from ._load import LoadResult, load
@@ -128,6 +128,7 @@ __all__ = [
     "iter_canonical",
     "load",
     "model_parameter_aliases",
+    "parse_dir_name",
     "read_header",
     "read_index",
     "read_train_state",
