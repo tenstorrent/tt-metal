@@ -59,8 +59,9 @@ The chip's clock drops below its 1350 MHz nominal during long prefills (AICLK sa
 power/thermal management, not something the model sets; the floor uses the measured clock. TTFT at 128 tokens
 served: section 3. Part by part, from the earlier synced and tracy breakdowns below: at 128 tokens matmuls are
 weight-read bound (38 ms against a 24.7 ms weight floor), norms/eltwise ~15 ms; at 4096 the matmuls run at ~0.54
-FPU util and norms/eltwise/SDPA make up the rest; at 32K and 262K attention (SDPA, quadratic in length for the 8
-full layers) takes the largest share.
+FPU util and norms/eltwise/SDPA make up the rest. Of the FPU floor itself, the projections and LM head are
+~2.5 s at 32K and ~20.5 s at 262K, full-layer attention (quadratic in length, 8 layers) ~0.46 s and ~29.6 s, and
+sliding attention (1024 window) 0.06 s and 0.46 s. At 262K, full attention is ~60% of the floor.
 
 Earlier measurements (development history):
 Commit 5f4d6bb8efc, bf16 KV cache, pmm off, 4096-row chunks. Eager is the default path; traced is
