@@ -288,6 +288,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   shape after T0 5120. served_warm (bf16 indexer, the warm-up flags opt-in) had passed. A request of that shape would
   fail the same way, so this is a served defect. Fix: bound the stable path's [rows, keys] temporaries; then a server
   warm-up check at the RC config.
+- 08:14Z Session lost: systemd-oomd killed the whole session unit (user-slice memory pressure 72% > 50% for 20 s; unit
+  memory peak 172 GB on the 249 GB host, ~70 GB of which is held outside any process). Running then: gdp_prebr_step2
+  (full-model load, killed at block 13 of 40) and whatever host-side work the agents had. Lost: all six subagents and
+  every queued device job (stcap_t1, served_mem, stkc_t1, gdp_prebr_step2, mqa_qlnx/qlnxt, ...). Restart 08:18Z: whole-board
+  reset forced before the next job; stcap_t1 and served_mem requeued by the lead; MQA-prefill and framework agents
+  relaunched (the others after the RC served job). New rules: a host-RAM monitor (runs/nemochonk-claude/memmon.log,
+  every 10 s); agents run host-side Python under systemd-run --scope -p MemoryMax=24G, one at a time.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
