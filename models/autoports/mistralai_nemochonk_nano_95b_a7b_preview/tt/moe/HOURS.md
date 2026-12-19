@@ -41,3 +41,4 @@
 | in-step phase trace with the new defaults (moe_step3), weight ring depth knob + A/B | 0.3 | 0.3 | B=1 -4.0 us/program at ring 3 |
 | ring 3 under decode buckets 1,16 (moe_wringbk failed on the framework's B=16 shadow defect, rerun after 81856b3 as moe_wringbk3) | 0.1 | 0.2 | B=1 -0.114, B=16 -0.126 ms/step; KL identical |
 | B=16 in-step trace, touch/expert value record, compute vs DRAM floors at real routes, ring 4 L1 on paper + runs | 0.5 | 0.8 | EPB=4 bound -2.24 ms/step vs head merge <= 0.56 |
+| B=16 EPB=4 layout (streamers around the hub, router rectangle first, moe_fixed_cores), host layout probe (stub ttnn), moe_epb16 | 1.5 | 1.2 | in-step MoE 404.9 -> 372.9 us/program, step -1.086 ms; bit-identical |

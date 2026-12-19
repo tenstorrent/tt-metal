@@ -344,6 +344,32 @@ Ring 4 vs 3 (moe_b16tr2, one job): MoE 406.4 -> 398.3 us/program, step 20.655 ->
 does not fit with EPB=4 (part 192 KB) nor with the routes-dump landing (526 KB). Buckets 1,16 at ring 4 PASS
 (moe_b16tr, KL mean 2.71e-4, max 6.0e-3).
 
+### B=16 with 4 expert workers per bank (`NEMO_MOE_EPB16=4`, opt-in; moe_epb16 at 8a4390d)
+
+Layout: the MoE streamers no longer fit on the bank rows, so `moe_fixed_cores` lets the hub avoid only the expert
+cores (= the dense/GDP streamer cores) and `moe_layout` reserves the router rectangle (2x8) before placing the 24
+streamers around hub and routers; 12 combine cores (CT=2). Every other layout (B=1..8, B=16 EPB=2) is unchanged
+(host probe with a stub ttnn). Static CB end 1059776 B (moe_ffn.p1, core (6,0)): margin 157.1 KB to top - 320 KB
+(253.1 at EPB=2).
+
+| run | EPB=2 | EPB=4 | accuracy |
+|---|---|---|---|
+| test_moe_ffn --batch 16 (us/program) | 427.20 | 381.34 (-45.9) | bit-identical (z gain 1.00022, routes 15/15) |
+| in-step MoE (diag_moe_step 16, us/program, mean of 28) | 404.9 | 372.9 (-32.0) | step-1 KL 1.61e-4 both, greedy 4/4, inactive rows ok |
+| in-step decode step (ms) | 20.637 | 19.551 (-1.086) | |
+| test_decode_buckets 1,16 at EPB16=4 | | B=16 15.223, B=1 5.083 ms/step | switching KL mean 3.15e-4, max 6.0e-3, top1 36/36 PASS |
+
+Expected -74 us/program (touches x 1.68 us); measured -32 in the step. Compute per touch went 3.35 -> 2.87 us, not
+-> 1.68: the fit over the 28 layers is 3.56 x touches - 15.6 (EPB=2) and 3.29 x touches - 33.5 (EPB=4), so about
+0.48 us per touch scales with the weight tiles (48 per unit) and ~2.4 us per (expert, row tile) does not (per expert
+and row tile: 24 L1-accumulating packs of y, the activation SFPU pass, unpacker/packer re-inits). The reader's
+ring-room wait fell 110.7 -> 23.3 us and compute still never waits for weights (0.1 us). At the decode_routes routes
+this gives touches x 2.87 = 393 us/layer vs 378.5 DRAM (EPB=2: 458): -65 us/program, about -1.8 ms/step. The next
+gap is that per-touch fixed cost. Head: experts go 71.3 -> 64.7 us (router rectangle moved next to the streamers).
+
+The standalone run at EPB=4 is below the test's floor estimate (381.3 vs 418.6 us: 214.3 MB at 562 GB/s): the 512 GB/s
+per-chip figure in the floors is conservative.
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
