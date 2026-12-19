@@ -4,7 +4,10 @@ decode traces), then prefill calls timed per part (prefill synced, first-token s
 entries each call adds and the trace recaptures of the decode that follows; one call under cProfile (host time per
 Python call; time inside ttnn/C++ calls vs pure Python) and one under NEMO_TRACE=2 (synchronized device time per
 prefill part). Mode "sync": a ttnn.synchronize_device just before the prefill, timed (host blocked on device work
-still draining, e.g. the non-blocking decode traces, shows there instead of in the prefill enqueue).
+still draining, e.g. the non-blocking decode traces, shows there instead of in the prefill enqueue). After every
+prefill: the buffers it left alive that the decode traces count as unsafe (each one forces a re-capture at the next
+decode; target 0 in steady state), with their allocation context, and with TT_METAL_TRACE_ALLOC_TRACEBACKS=1 the
+allocation stack and the Python referrers.
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.ttft_buckets [B]"""
 import cProfile
 import io
@@ -24,6 +27,39 @@ from ..tt.generator import NemoGenerator
 def entries(mesh):
     f = getattr(mesh, "num_program_cache_entries", None)
     return f() if f else -1
+
+
+def unsafe_after_prefill(g, mesh):
+    """{buffer id: allocation context} of live buffers allocated since the decode traces' capture (gc first)."""
+    import gc
+
+    from ttnn._ttnn.operations.trace import get_unsafe_tracked_ids
+
+    gc.collect()
+    out = {}
+    for tid in g._traces():
+        for k, v in dict(get_unsafe_tracked_ids(mesh, tid)).items():
+            out.setdefault(k, (v, []))[1].append(str(tid))
+    return out
+
+
+def report_unsafe(k, live):
+    if not live:
+        return
+    from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as TAT
+
+    print(f"RES call {k} unsafe buffers alive after prefill: {len(live)}", flush=True)
+    for bid, (ctx, tids) in sorted(live.items()):
+        print(f"RES   buffer {bid} [op: {ctx}] traces {len(tids)}", flush=True)
+        tb = TAT._tracebacks.get(bid)
+        if tb:
+            print("RES   allocated at:\n" + "".join(tb) if isinstance(tb, list) else f"RES   allocated at:\n{tb}",
+                  flush=True)
+    if TAT._diagnostics_enabled:
+        try:
+            print("RES referrers:\n" + TAT._find_python_referrers(set(live)), flush=True)
+        except Exception as e:  # diagnostics only
+            print(f"RES referrer analysis failed: {type(e).__name__}: {e}", flush=True)
 
 
 def main():
@@ -66,6 +102,8 @@ def main():
                 pr.disable()
             os.environ["NEMO_TRACE"] = "0"
             e1 = entries(mesh)
+            live = unsafe_after_prefill(g, mesh)
+            report_unsafe(k, live)
             ids1 = torch.zeros(B, dtype=torch.int32)
             ids1[0] = first
             pos = torch.full((B,), -1, dtype=torch.int32)
@@ -82,7 +120,8 @@ def main():
             print(f"RES call {k} len {n:4d} {mode:5s} ttft {t3 - t0:7.3f}s (prefill enqueue {t1 - t0:6.3f} sync "
                   f"{t2 - t1:6.3f} sample {t3 - t2:6.3f}) new_cache_entries {e1 - e0:4d} | decode {steps} steps "
                   f"{(t5 - t4) * 1e3:7.1f} ms bucket {g.bucket} entries {entries(mesh) - e1} recaptures "
-                  f"{d['trace_recaptures']} ({d['trace_recapture_ms']} ms) presync {presync:.3f}s", flush=True)
+                  f"{d['trace_recaptures']} ({d['trace_recapture_ms']} ms) presync {presync:.3f}s unsafe_alive {len(live)}",
+                  flush=True)
             if pr:
                 ps = pstats.Stats(pr)
                 native = sum(v[2] for k, v in ps.stats.items() if k[0] == "~")  # builtins / C++ bindings (ttnn)
