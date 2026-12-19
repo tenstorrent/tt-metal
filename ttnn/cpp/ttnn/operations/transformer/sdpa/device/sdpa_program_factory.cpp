@@ -7,6 +7,7 @@
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 #include "ttnn/operations/inkling_opt_in.hpp"
+#include "ttnn/operations/gemma4_opt_in.hpp"
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/constants.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -1431,14 +1432,20 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
+    // Opt-in causal chains for chunked (paged) calls: the reader forwards paged K/V chunks and shares every Q chunk's
+    // prefix (offset by the chunk start), not only the heavy zigzag halves. Measured (Blackhole, hd 512, 8 Q heads per
+    // KV head, bfp8 K/V, fp32 DEST, 4096 rows at a 28672 prefix): the re-reads cost ~14 of 37 ms without chains, so
+    // the fp32 DEST rule below (compute bound for a non-paged call) does not hold here.
+    const bool chunked_chains = is_chunked && use_causal_kernel && !has_sliding_window && !is_windowed &&
+                                !use_attention_sink && !use_mla && ttnn::gemma4::chunked_kv_chains();
     const uint32_t kv_chain_mode = kv_chain_mode_for(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
-        !is_chunked && !has_sliding_window && !is_windowed,
+        (!is_chunked || chunked_chains) && !has_sliding_window && !is_windowed,
         kv_retain != 0,
         global_q_pair_distribute && !use_provided_mask,
-        fp32_dest_acc_en && !use_streaming_compute && block_float_kv,
+        fp32_dest_acc_en && !use_streaming_compute && block_float_kv && !chunked_chains,
         q_num_chunks,
         Sq_chunk_t,
         Sk_chunk_t,

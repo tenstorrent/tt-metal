@@ -519,9 +519,21 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "gbound":
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
     try:
-        for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
-            probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, acc=True)
-        probe_global_split(mesh, 28672, 4096, 128, 128)
-        probe_global_split(mesh, 28672, 4096, 64, 128)
+        import os
+
+        if os.environ.get("GB_QUICK") == "1":  # chains on/off comparison (TTNN_GEMMA4_CHUNKED_KV_CHAINS per process)
+            for start, S, qc, kc in [
+                (28672, 4096, 128, 128),
+                (28672, 4096, 64, 128),
+                (0, 4096, 128, 128),
+                (4096, 4096, 128, 128),
+                (1280, 256, 128, 128),
+            ]:
+                probe_sdpa(mesh, "global", start, S, qc, kc, nblocks=140, acc=True)
+        else:
+            for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
+                probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, acc=True)
+            probe_global_split(mesh, 28672, 4096, 128, 128)
+            probe_global_split(mesh, 28672, 4096, 64, 128)
     finally:
         ttnn.close_mesh_device(mesh)

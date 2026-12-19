@@ -57,6 +57,55 @@ FORCE_INLINE void read_chunk_for_forwarding(
 #endif
 }
 
+// Paged (chunked) variant of read_chunk_for_forwarding: rows are looked up through the page table, the caller has
+// reserved the CB slot at dst_addr and pushes it after the forward.
+template <
+    uint32_t num_heads,
+    uint32_t block_size_t,
+    uint32_t Wt,
+    uint32_t tile_bytes,
+    bool transpose,
+    typename ReaderType>
+FORCE_INLINE void read_paged_chunk_for_forwarding(
+    const ReaderType& reader,
+    const uint32_t cb_id,
+    const uint32_t dst_addr,
+    const uint32_t cur_head,
+    const uint32_t chunk_start_row,
+    const uint32_t src_rows,
+    const uint32_t src_cols,
+    const uint32_t dst_rows,
+    const uint32_t dst_cols,
+    const volatile tt_l1_ptr uint32_t* const page_table_ptr,
+    const uint32_t skip_src_cols = 0) {
+    Noc noc;
+    const uint32_t outer_ptr_stride = transpose ? tile_bytes : dst_cols * tile_bytes;
+    const uint32_t inner_ptr_stride = transpose ? tile_bytes * dst_rows : tile_bytes;
+    for (uint32_t row = 0; row < src_rows; ++row) {
+        uint32_t write_ptr = dst_addr + row * outer_ptr_stride;
+        uint32_t tile_id = virtual_seq_tile_id_to_physical_tile_id<uint32_t, num_heads, block_size_t, Wt>(
+            chunk_start_row + row, cur_head, page_table_ptr);
+        for (uint32_t col = 0; col < src_cols; ++col) {
+            noc.async_read(reader, CoreLocalMem<uint32_t>(write_ptr), tile_bytes, {.page_id = tile_id++}, {});
+            write_ptr += inner_ptr_stride;
+        }
+    }
+    (void)skip_src_cols;
+    for (uint32_t row = 0; row < dst_rows; ++row) {
+        for (uint32_t col = 0; col < dst_cols; ++col) {
+            if (row < src_rows && col < src_cols) {
+                continue;
+            }
+            uint32_t tile_idx = transpose ? col * dst_rows + row : row * dst_cols + col;
+            fill_zeros_async(noc, cb_id, tile_bytes, tile_idx * tile_bytes);
+        }
+    }
+    noc.async_read_barrier();
+#ifdef ARCH_QUASAR
+    noc.write_zeros_l1_barrier();
+#endif
+}
+
 #ifdef SDPA_EXT_MASK_SKT
 // Chunked SDPA with an additive mask: stamp the causal diagonal onto a bf16 mask tile already in L1,
 // i.e. overwrite every entry with col > row by -inf and leave the rest (the user's mask) untouched.
@@ -698,19 +747,23 @@ void kernel_main() {
                 const auto needed = [&](uint32_t qc) {
                     return (std::min((qc + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t;
                 };
+                // Chunked: q_chunk already holds the chunk start offset; at a long prefix every Q chunk (light zigzag
+                // halves too) reads nearly the whole cache, so every one shares it.
+                const uint32_t chain_q_off = is_chunked ? chunked_q_chunk_offset : 0;
                 if (in_chain_head && !is_sink && q_iter < next_core_q_chunks) {
                     const uint32_t q_next = decompose_global_q_index(
                                                 next_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
                                                 .q_chunk;
-                    if (q_next >= q_num_chunks / 2) {
-                        fwd_chunks = std::min(needed(q_chunk), needed(q_next));
+                    if (is_chunked || q_next >= q_num_chunks / 2) {
+                        fwd_chunks = std::min(needed(q_chunk), needed(q_next + chain_q_off));
                     }
                 }
-                if (in_chain_head && !is_injector && q_chunk >= q_num_chunks / 2 && q_iter < prev_seg_count) {
+                if (in_chain_head && !is_injector && (is_chunked || q_chunk >= q_num_chunks / 2) &&
+                    q_iter < prev_seg_count) {
                     const uint32_t q_prev = decompose_global_q_index(
                                                 prev_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
                                                 .q_chunk;
-                    recv_chunks = std::min(needed(q_chunk), needed(q_prev));
+                    recv_chunks = std::min(needed(q_chunk), needed(q_prev + chain_q_off));
                 }
             }
 
@@ -760,22 +813,38 @@ void kernel_main() {
                 } else {
                     // Read K chunk from DRAM
                     if constexpr (is_chunked) {
-                        // Use page table to read K chunk (forwarding not supported for paged mode)
+                        // Use page table to read K chunk
                         const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t;
-                        read_paged_chunk_with_padding<NKH, block_size_t, DHt>(
-                            k_reader,
-                            cb_k_in,
-                            k_head,
-                            k_chunk_start_row_num,
-                            kv_row_tile_count,
-                            DHt,
-                            Sk_chunk_t,
-                            DHt,
-                            k_tile_bytes,
-                            barrier_threshold,
-                            page_table_ptr,
-                            true  // transpose=true for K reads
-                        );
+                        if (should_forward) {
+                            cb_k.reserve_back(k_chunk_tiles);
+                            cb_k_start_address = cb_k.get_write_ptr();
+                            read_paged_chunk_for_forwarding<NKH, block_size_t, DHt, k_tile_bytes, true>(
+                                k_reader,
+                                cb_k_in,
+                                cb_k_start_address,
+                                k_head,
+                                k_chunk_start_row_num,
+                                kv_row_tile_count,
+                                DHt,
+                                Sk_chunk_t,
+                                DHt,
+                                page_table_ptr);
+                        } else {
+                            read_paged_chunk_with_padding<NKH, block_size_t, DHt>(
+                                k_reader,
+                                cb_k_in,
+                                k_head,
+                                k_chunk_start_row_num,
+                                kv_row_tile_count,
+                                DHt,
+                                Sk_chunk_t,
+                                DHt,
+                                k_tile_bytes,
+                                barrier_threshold,
+                                page_table_ptr,
+                                true  // transpose=true for K reads
+                            );
+                        }
                     } else {
                         if (should_forward) {
                             cb_k.reserve_back(k_chunk_tiles);
@@ -1043,23 +1112,40 @@ void kernel_main() {
                 } else {
                     // Read V chunk from DRAM
                     if constexpr (is_chunked) {
-                        // Use page table to read V chunk (forwarding not supported for paged mode)
+                        // Use page table to read V chunk
                         const uint32_t kv_chunk_start_row_num = k_chunk * Sk_chunk_t;
                         constexpr uint32_t head_dim = (use_mla && !mla_kv_overlap) ? vDHt : DHt;
-                        read_paged_chunk_with_padding<NVH, block_size_t, head_dim>(
-                            v_reader,
-                            cb_v_in,
-                            v_head,
-                            kv_chunk_start_row_num,
-                            kv_row_tile_count,
-                            vDHt,
-                            Sk_chunk_t,
-                            vDHt,
-                            v_tile_bytes,
-                            barrier_threshold,
-                            page_table_ptr,
-                            false,
-                            skip_src_cols);
+                        if (should_forward) {
+                            cb_v.reserve_back(v_chunk_tiles);
+                            cb_v_start_address = cb_v.get_write_ptr();
+                            read_paged_chunk_for_forwarding<NVH, block_size_t, head_dim, v_tile_bytes, false>(
+                                v_reader,
+                                cb_v_in,
+                                cb_v_start_address,
+                                v_head,
+                                kv_chunk_start_row_num,
+                                kv_row_tile_count,
+                                vDHt,
+                                Sk_chunk_t,
+                                vDHt,
+                                page_table_ptr,
+                                skip_src_cols);
+                        } else {
+                            read_paged_chunk_with_padding<NVH, block_size_t, head_dim>(
+                                v_reader,
+                                cb_v_in,
+                                v_head,
+                                kv_chunk_start_row_num,
+                                kv_row_tile_count,
+                                vDHt,
+                                Sk_chunk_t,
+                                vDHt,
+                                v_tile_bytes,
+                                barrier_threshold,
+                                page_table_ptr,
+                                false,
+                                skip_src_cols);
+                        }
                     } else {
                         if (should_forward) {
                             cb_v.reserve_back(v_chunk_tiles);
