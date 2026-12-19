@@ -42,3 +42,38 @@ def test_kernel_descriptor_legacy_positional_constructor():
     assert list(kernel.common_runtime_args) == [9]
     assert kernel.named_compile_time_args == [("legacy.value", 3)]
     assert kernel.blaze_named_compile_time_args == []
+
+
+def test_program_performance_descriptor_defaults():
+    performance = ttnn.experimental.ProgramPerformanceDescriptor()
+
+    # Nothing declared: unknown, not zero
+    assert performance.dram_bytes_read is None
+    assert performance.dram_bytes_written is None
+    assert performance.flops is None
+    assert performance.math_fidelity is None
+
+
+def test_program_performance_descriptor_round_trip():
+    performance = ttnn.experimental.ProgramPerformanceDescriptor(
+        dram_bytes_read=7 << 30, dram_bytes_written=4096, flops=3 << 40, math_fidelity=ttnn.MathFidelity.LoFi
+    )
+
+    assert performance.dram_bytes_read == 7 << 30
+    assert performance.dram_bytes_written == 4096
+    assert performance.flops == 3 << 40
+    assert performance.math_fidelity == ttnn.MathFidelity.LoFi
+
+    performance.math_fidelity = None
+    assert performance.math_fidelity is None
+    performance.flops = None
+    assert performance.flops is None
+    performance.dram_bytes_written = 0
+    assert performance.dram_bytes_written == 0
+
+
+def test_program_performance_descriptor_is_experimental_only():
+    # Passed to ttnn.generic_op, not carried by the descriptors
+    assert not hasattr(ttnn, "ProgramPerformanceDescriptor")
+    assert not hasattr(ttnn.ProgramDescriptor(), "performance")
+    assert not hasattr(ttnn.MeshProgramDescriptor(), "performance")
