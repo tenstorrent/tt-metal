@@ -136,6 +136,7 @@ def check(mesh, ckpt, args):
             pair.stage.team_refine = False
             pair.stage.rank_window = False
             pair.stage.fused_window = False
+            pair.stage.source_order = False
             pair.stage.pair_digits = False
             pair.stage.retained_pairs = False
             pair.stage.window_stream = False
@@ -217,6 +218,9 @@ def check(mesh, ckpt, args):
         variants = [setup(piece, True), setup(rows, False)]
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
+    if args.paired_order:
+        with patch.object(DSA, "source_order", False):
+            sibling.append(setup(rows, False))
     if args.paired_window:
         with patch.object(DSA, "fused_window", False):
             sibling.append(setup(rows, False))
@@ -276,7 +280,7 @@ def check(mesh, ckpt, args):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
-            if args.roll_six or args.paired_hits or args.paired_window:
+            if args.roll_six or args.paired_hits or args.paired_window or args.paired_order:
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
                 )
@@ -316,7 +320,7 @@ def check(mesh, ckpt, args):
                         probe.verify()
                     for x, y in zip(whole, outputs(2, valid), strict=True):
                         assert torch.equal(x, y), ("sibling", prefix, valid)
-                        if args.roll_six or args.paired_hits or args.paired_window:
+                        if args.roll_six or args.paired_hits or args.paired_window or args.paired_order:
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
@@ -361,6 +365,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_order:
+                tests.append(("full chronological sort", rows))
             elif args.paired_window:
                 tests.append(("local selector", rows))
             elif args.paired_hits:
@@ -448,8 +454,13 @@ def main():
     p.add_argument("--paired-zero", action="store_true", help="Time --repeat-exit beside --zero-scatter")
     p.add_argument("--paired-hits", action="store_true", help="Time the masked pair reader without --hit-path")
     p.add_argument("--paired-window", action="store_true", help="Also time the locally trimmed tail")
+    p.add_argument("--paired-order", action="store_true", help="Also time unconditional chronological sorting")
     args = p.parse_args()
-    if args.paired_window and (
+    if args.paired_order and (args.paired_window or not DSA.source_order):
+        p.error("--paired-order needs --source-order and cannot be combined with --paired-window")
+    if args.paired_window and DSA.source_order:
+        p.error("--paired-window requires the regular sort when switching off --fused-window")
+    if (args.paired_window or args.paired_order) and (
         args.paired_hits
         or args.paired_zero
         or args.paired_gather
@@ -469,7 +480,9 @@ def main():
         or not DSA.rank_window
         or DSA.long_shards != 6
     ):
-        p.error("--paired-window needs --fused-window on the BF16 six-shard T4096 layout without other probes")
+        p.error(
+            "The window and order comparisons need --fused-window on the BF16 six-shard T4096 layout without other probes"
+        )
     if args.paired_hits and (
         args.paired_zero
         or args.paired_gather

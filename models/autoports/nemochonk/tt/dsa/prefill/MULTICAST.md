@@ -2119,3 +2119,51 @@ Repeat the expanded P811008 replay with `--sparse-table --relay-skew
 comparison. For the same T4096 trial add `--paired-window` after the
 check name. It requires bitwise outputs and cache agreement with a
 sibling running the original local selector before timing either.
+
+### Chronological output from marked source ranks
+
+The `--source-order` trial requires `--fused-window`. Estimated 0.12–0.25
+agent h for an alternative to sorting absolute IDs, including the
+rejected two-level bitmap. Actual 0.17 h including validation.
+No device measurements yet. On a list
+with 3,001 entries the Blackhole instruction interpreter counted
+100,583 instructions using the ordinary digit passes and 86,241
+with `--pair-digits`. A 1M-position bitmap needed 88,400 and was
+discarded. Near 3,001 entries the successful mark pass takes 41,552
+instructions plus one 8 KiB local NoC copy. At 1.35 GHz and 512 rows
+per launch the issue-count difference against ordinary digits is
+0.085 µs/query. Charging three extra cycles for load dependencies
+and two per taken branch raises the difference to 0.194 µs/query.
+The projected T1M saving over 786,432 queries and eight layers is
+roughly 0.5–1.1 s if this mover controls the end of the merge.
+
+A P811008 FP32 proxy using 128 IQ rows from each of eight captures
+found 1,022 of 1,024 lists under the size cap with no early adaptive
+reordering or oversized prefix shard. With relay skew it found 1,023.
+Mean lengths were 3,007 and 2,814 respectively. Actual acceptance
+also requires successful ranking and final monotonicity.
+
+After refinement and before publication the private score vector is
+dead. Its first 5,120 words fit below the disjoint ID vector at word
+12,288. Mark each winning rank with its position plus one. Iterating
+marks in source order and dropping zeros yields exactly the selected
+multiset if there are 2,048 marks. A repeated rank loses a mark and
+therefore forces fallback. Positions are nonnegative and below 2³¹−1,
+so bit 31 of each unsigned difference detects every inversion. The
+compacted output cannot overtake unread marks. On success a local
+read and barrier publish this vector to the mover's original ID page
+before releasing it. On failure the original ranks and absolute ID
+vector are intact for the unmodified sort. The attempt is disabled
+outside handoff, for out-of-range sizes and when local tail selection
+was needed. No additional CB, semaphore or L1 scratch is allocated.
+
+A CPU mock using the real merge, rank window, cutoff repair and both
+sorts, with synthetic rescores, checked 10,000 merges under UBSan.
+All 20,480,000 winning IDs matched. The isolated interpreter checked
+3,600 executions, including repeated IDs and ranks, every size guard,
+inversions and token zero. Descriptor comparisons covered 1,152 rank
+programs. Eight synthetic Blackhole reader and writer objects built.
+Run the expanded P811008 replay with `--fused-window --source-order`
+and its existing transport check. For T4096 add `--paired-order` on
+the window harness to compare this change alone using the same
+team refinement, relay skew and sparse table on both sides.

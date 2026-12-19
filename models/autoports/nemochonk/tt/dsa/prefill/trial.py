@@ -112,6 +112,7 @@ def main():
         "team_refine",
         "rank_window",
         "fused_window",
+        "source_order",
         "pair_digits",
         "retained_pairs",
         "window_stream",

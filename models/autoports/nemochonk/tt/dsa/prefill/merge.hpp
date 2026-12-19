@@ -8,6 +8,9 @@
 #include "refine.hpp"
 #ifdef NEMO_FUSED_WINDOW
 #include "fused_window.hpp"
+#ifdef NEMO_SOURCE_ORDER
+#include "source_order.hpp"
+#endif
 #endif
 #endif
 
@@ -130,6 +133,17 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (handoff && refine::team::active(id, first, nr) &&
             fused_window::attempt<Half>(peer, scores, local + page * i, end, r, joined)) {
             const auto result = local + page * i;
+#ifdef NEMO_SOURCE_ORDER
+            // A certified combined rank includes the true untrimmed tail.
+            // Published lengths remain immutable until release_winners.
+            uint32_t extent = 0;
+            for (uint32_t j = 0; j < SHARDS; ++j) {
+                extent += words(lengths(j))[r];
+            }
+            if (first + r < 0x7fffffffu && source_order::attempt(result, ids, scores, extent)) {
+                continue;
+            }
+#endif
 #ifdef NEMO_PAIR_DIGITS
             if (first + r < 1048576) {
                 pair_digits::order(result, ids, scores, hist, first + r);
@@ -215,6 +229,14 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (!ready) {
             rank_merge<Offset>(scores, result, scratch, count, hist);
         }
+#ifdef NEMO_SOURCE_ORDER
+        // With a short tail the regular rank also sees the original
+        // sequence before any terminal reordering on the last shard.
+        if (handoff && words(lengths(SHARDS - 1))[r] <= TOP && first + r < 0x7fffffffu &&
+            source_order::attempt(result, ids, scores, count)) {
+            continue;
+        }
+#endif
 #ifdef NEMO_PAIR_DIGITS
         if (first + r >= 131072 && first + r < 1048576) {
             // The candidate scores have expired. The original IDs stay

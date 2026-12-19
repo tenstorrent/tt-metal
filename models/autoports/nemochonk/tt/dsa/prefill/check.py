@@ -224,6 +224,7 @@ def run(
     team_refine,
     rank_window,
     fused_window,
+    source_order,
     pair_digits,
     retained_pairs,
     window_stream,
@@ -489,6 +490,7 @@ def run(
         team_refine=team_refine,
         rank_window=rank_window,
         fused_window=fused_window,
+        source_order=source_order,
         pair_digits=pair_digits,
         retained_pairs=retained_pairs,
         window_stream=window_stream,
@@ -744,6 +746,7 @@ def run(
                     "lane_cutoff": False,
                     "rank_window": False,
                     "fused_window": False,
+                    "source_order": False,
                     "pair_digits": False,
                 },
             )
@@ -1055,6 +1058,7 @@ def check_case(mesh, args, ckpt, path):
                 a.team_refine,
                 a.rank_window,
                 a.fused_window,
+                a.source_order,
                 a.pair_digits,
                 a.retained_pairs,
                 a.window_stream,
@@ -1184,6 +1188,7 @@ def main():
     parser.add_argument("--team-refine", action="store_true")
     parser.add_argument("--rank-window", action="store_true")
     parser.add_argument("--fused-window", action="store_true")
+    parser.add_argument("--source-order", action="store_true")
     parser.add_argument("--pair-digits", action="store_true")
     parser.add_argument("--retained-pairs", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
