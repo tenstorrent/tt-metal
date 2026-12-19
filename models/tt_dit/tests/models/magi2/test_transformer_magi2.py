@@ -40,7 +40,7 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     qkv_heads_norm_rope,
     swiglu7,
 )
-from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_sk
+from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from models.tt_dit.models.transformers.magi2.mhc_stats import (
     coef_consts,
     mhc_coef,
@@ -805,6 +805,41 @@ def test_mhc_mix_sk(mesh_device):
         # rows end normalised; columns only as far as the reference's iterations take them
         assert (got.sum(-1) - 1).abs().max() < 2e-2
         assert (got.sum(-2) - expected.sum(-2)).abs().max() < 2e-2
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_norm(mesh_device):
+    """mhc_mix_norm vs mhc_mix_sk + the pre-norm's exact ops (row_sumsq, norm_apply), one and three modalities (row
+    tiles of one modality, of none and mixed): bit-identical."""
+    gen = torch.Generator().manual_seed(43)
+    n, c = tm.MHC_STREAMS, tm.HIDDEN
+    sk = MHCSinkhorn(mesh_device, 0.7, torch.randn(n * n, generator=gen), 1.0)
+    for t in (928, 1888):
+        xh = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 2)
+        xh[-21:] = 0.0  # padding rows
+        xs = replicated(mesh_device, xh)
+        hpre = replicated(mesh_device, torch.rand(t, 24, generator=gen) * 2)
+        hr_h = torch.zeros(t, 32)
+        hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
+        hr = replicated(mesh_device, hr_h, ttnn.float32)
+        mix, h_res = mhc_mix_sk(xs, hpre, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                tm.SINKHORN_CORES)  # fmt: skip
+        # modalities: runs of rows (whole row tiles of one modality, mixed row tiles at the run ends, no-modality rows)
+        modality = torch.full((t,), -1)
+        bounds = [0, 300, 333, 700, t - 21]
+        for m, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
+            modality[a:b] = m % 3
+        masks = [replicated(mesh_device, (modality == m).float().view(t, 1), ttnn.float32) for m in range(3)]
+        for nm in (1, 3):
+            norm = lm.MultiModalityRMSNorm(c, num_modality=nm, mesh_device=mesh_device)
+            norm.load_torch_state_dict({"weight": torch.randn(nm * c, generator=gen) * 0.3})
+            mm = masks if nm > 1 else None
+            ref = norm.exact(mix, mm, dtype=ttnn.bfloat16)
+            got, h_res2 = mhc_mix_norm(xs, hpre, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                       tm.MIX_NORM_SK_CORES, norm._weight_bcast(), mm, inv_dim=1.0 / c,
+                                       norm_eps=norm.eps)  # fmt: skip
+            _bitwise((got, h_res2), (ref, h_res))
 
 
 @GALAXY

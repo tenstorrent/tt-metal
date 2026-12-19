@@ -55,7 +55,7 @@ from .layers_magi2 import (
     text_slots,
     to_bf16,
 )
-from .mhc_mix import mhc_mix, mhc_mix_sk
+from .mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from .mhc_stats import PendingStats, coef_consts, mhc_coef, mhc_fincoef, mhc_post_stats, mhc_stats
 from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer, RowChunks
 from .ops_magi2 import MHCSinkhorn, replicated, ring_attention_with_sink, sink_tensor
@@ -65,6 +65,7 @@ MHC_STREAMS = 4
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 SINKHORN_CORES = 29  # cores of the pre-mix op that run the Sinkhorn normalisation beside the mix
+MIX_NORM_SK_CORES = 29  # the same in the pre mix + norm op (mhc_mix_norm)
 SDPA_K_CHUNK = 512
 SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
@@ -269,7 +270,10 @@ class PreviewLayer(Module):
 
     The chain per sublayer: the statistics (row sum of squares and projection; made by the previous post mix where
     there is one), one op for h / h_pre, h_post / the Sinkhorn logits (mhc_coef), one op for the pre mix and the
-    Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics."""
+    Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics.
+    fuse_pre_norm: the sublayer's pre-norm inside the pre-mix op (mhc_mix_norm, the norm's exact arithmetic)."""
+
+    fuse_pre_norm = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -355,12 +359,19 @@ class PreviewLayer(Module):
             return mhc_coef(ss, p, consts)
         return mhc_coef(ss, p, consts, masks=list(masks)[:nm], width=phi.data.shape[-1])
 
-    def _pre(self, s: ttnn.Tensor, coefs, where: str) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """(sublayer input sum_n h_pre_n * s_n bf16, h_res bf16 [R, 16])."""
+    def _pre(self, s: ttnn.Tensor, coefs, where: str, nrm: MultiModalityRMSNorm, masks) -> tuple[ttnn.Tensor, ...]:
+        """(the sublayer input nrm(sum_n h_pre_n * s_n) bf16, h_res bf16 [R, 16]); with fuse_pre_norm the mix and the
+        norm (its exact arithmetic) in one op."""
         _, hp, hr = coefs
         sk = self.sinkhorn[where]
         n = MHC_STREAMS
-        return mhc_mix_sk(s, hp, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
+        nm = nrm.num_modality
+        if self.fuse_pre_norm:
+            return mhc_mix_norm(s, hp, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, MIX_NORM_SK_CORES,
+                                nrm._weight_bcast(), list(masks)[:nm] if nm > 1 else None, inv_dim=1.0 / nrm.dim,
+                                norm_eps=nrm.eps)  # fmt: skip
+        x, h_res = mhc_mix_sk(s, hp, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
+        return nrm.fused(x, masks if nm > 1 else None, dtype=ttnn.bfloat16), h_res
 
     def _post(self, s: ttnn.Tensor, hp: ttnn.Tensor, h_res: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """s'_i = sum_j h_res_ij s_j + h_post_i * out; returns bf16 [1, 1, R, 12288]. Also leaves the statistics of s'
@@ -387,9 +398,7 @@ class PreviewLayer(Module):
         for where, phi, sub in (("attn", self.mhc_phi_fused_attn, self.attention),
                                 ("mlp", self.mhc_phi_fused_mlp, self.mlp)):  # fmt: skip
             coefs = self._coefs(s, phi, where, lm)
-            x, h_res = self._pre(s, coefs, where)
-            nrm = sub.pre_norm
-            x = nrm.fused(x, lm if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
+            x, h_res = self._pre(s, coefs, where, sub.pre_norm, lm)
             if lmasks is not None and chunks is not None and isinstance(sub, MultiHeadMoELayer):
                 out = sub.forward_chunks(x, chunks)
                 ttnn.deallocate(x)
