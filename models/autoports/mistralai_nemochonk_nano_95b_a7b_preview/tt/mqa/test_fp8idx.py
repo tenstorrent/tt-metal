@@ -54,6 +54,33 @@ def crafted_rows(gen):
     return torch.cat([x, torch.zeros(n - x.shape[0], 128)]).bfloat16()
 
 
+def boundary_rows_fp32(gen):
+    """fp32 rows with amax just above 1.75 * 2^e (mantissa 1.75 + k 2^-23, k = 1..12): where the reference's fp32
+    log2(amax / 448) rounds to the integer and its scale is half the exact ceil (decode agent's finding)."""
+    rows = []
+    for e in range(-24, 16):
+        for k in range(1, 13):
+            amax = (1.75 + k * 2.0**-23) * 2.0**e
+            r = torch.randn(128, generator=gen).clamp(-1, 1) * 0.9 * amax
+            r[k] = amax
+            rows.append(r)
+    x = torch.stack(rows).float()
+    n = (x.shape[0] + 31) // 32 * 32
+    return torch.cat([x, torch.zeros(n - x.shape[0], 128)])
+
+
+def exact_scale(x):
+    """2^ceil(log2(max(amax, 1e-10) / 448)) exactly (exponent mask; the device rule)."""
+    a = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    p = (a.view(torch.int32) & 0x7F800000).view(torch.float32)
+    return torch.where(a <= 1.75 * p, p * 2.0**-8, p * 2.0**-7)
+
+
+def qdq_exact(x):
+    s = exact_scale(x)
+    return ((x.float() / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * s)
+
+
 def main():
     mesh = CM.open_mesh()
     fails = []
@@ -102,6 +129,22 @@ def main():
                           f"{d[row][j].item()!r}", flush=True)
                 if int(rb.sum()) or sb:
                     fails.append(f"qdq {shape} {in_dt}: {int(rb.sum())} rows, {sb} scales")
+        # (2b) fp32 rows at the reference's log2 boundary: the device takes the exact ceil; rows where the reference
+        # scale differs are counted apart (REFLOG2), never hidden; every row must equal the exact-ceil qdq
+        xb = boundary_rows_fp32(gen)
+        d = down(F.qdq_rows_tt(up(mesh, xb.reshape(1, 1, -1, 128), ttnn.float32))).reshape(xb.shape)
+        r_ref = F.qdq_rows(xb).bfloat16().float()
+        r_ex = qdq_exact(xb).bfloat16().float()
+        s_ref = torch.exp2(torch.ceil(torch.log2(xb.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448)))
+        lg = (s_ref != exact_scale(xb)).flatten()
+        bad_ex = (d != r_ex).any(-1)
+        same_ref = ~(d != r_ref).any(-1)
+        print(f"REFLOG2 fp32 boundary rows: {int(lg.sum())} / {lg.numel()} have the reference scale = exact / 2 (fp32 "
+              f"log2 rounds to the integer); device equals the exact-ceil qdq on {int((~bad_ex).sum())} / "
+              f"{bad_ex.numel()} rows, the reference on {int(same_ref.sum())} (of the REFLOG2 rows: "
+              f"{int((same_ref & lg).sum())})", flush=True)
+        if int(bad_ex.sum()):
+            fails.append(f"boundary rows vs exact-ceil qdq: {int(bad_ex.sum())}")
         # (3) time per call (warm): kI of an 8K chunk, qI of an 8K chunk
         for shape in ([1, 1, 8192, 128], [1, 4, 8192, 128]):
             xt = up(mesh, torch.randn(shape).bfloat16(), ttnn.bfloat16)
