@@ -68,3 +68,40 @@ python3.12 trial_table.py /path/to/attempt > /path/to/trials.md
 ```
 
 The table joins the Harbor trial ID to each proxy session, checks both score denominators and the five service counters, and lists reviewed evidence for every SWE solve. Missing usage remains visible on interrupted requests. The table excludes reply text.
+
+## Supplemental model-card tasks
+
+These evaluations use the same local serving stack, reasoning effort and full-vocabulary sampling as SWE. Each task gets one streamed request. No tools, extra system instructions, answer retries or model-based judging. The harness runs a separate 16-token preflight and records the benchmark interval between metric snapshots. It joins each task ID to exactly one complete, successful reply with usage. Only the final visible content is scored. Capped responses stay in the denominator. The original messages and answer key stay separate. Each run records hashes of the prepared tasks and its server configuration.
+
+The [Inkling 2 Mini card](https://thinkingmachines.ai/model-card/inkling-2-mini/) gives scores in section 5. It does not specify the exact split, prompt, allowed tools, sampling, number of attempts, grading code or reasoning budget for these rows. Sampling intervals describe the small local subsets. They omit variation across seeds and uncertainty about the provider's setup. ARC uses Wilson intervals and the two continuous scores use 20,000 task-level bootstrap replicates with seed 20261218. These intervals are descriptive, especially for the long tasks sampled by strata.
+
+| Suite | Card | Tasks | Users | Reply cap | Local metric |
+|---|---:|---:|---:|---:|---|
+| arc_agi_1 | 84.5% | 24 | 12 | 32,768 | All test grids exact within two guesses |
+| arc_agi_2 | 49.3% | 24 | 12 | 32,768 | Same |
+| graphwalks | 69.7% | 12 | 1 | 32,768 | Mean set F1 on BFS 256K |
+| mrcr | 46.4% | 8 | 1 | 8,192 | Mean match ratio for eight needles at 256K–512K |
+
+From the evals directory use a new local data directory for each dataset. Keep inputs and generated logs outside version control. Provide a JSON argument list to serving.verify with the existing --evaluation option, once per suite. For example, the following argument file evaluates ARC-AGI-1. The driver receives the server URL, model, counter path and launch manifest from serving.verify.
+
+```json
+["card", "arc_agi_1", "--dataset-path", "/data/arc", "--output", "/results/arc_agi_1"]
+```
+
+### ARC-AGI
+
+Use `python -c 'from arc import arc_fetch; from pathlib import Path; arc_fetch(Path("/data/arc"))'` for the two public evaluation splits. The [first](https://github.com/fchollet/ARC-AGI/tree/399030444e0ab0cc8b4e199870fb20b863846f34/data/evaluation) has 400 tasks. The [second](https://github.com/arcprize/ARC-AGI-2/tree/f3283f727488ad98fe575ea6a5ac981e4a188e49/data/evaluation) has 120. Hash each eight-character task ID with SHA-256, rank ascending and take 24 per split. Verify the commit, population and task hashes in [the manifest](arc_manifest.json). The selected ARC-1 and ARC-2 samples have two and twelve tasks with multiple test grids, respectively.
+
+Present each grid as digit rows. Accept an ordered JSON array with two complete attempts per test input, bare or in a single JSON code block. Each output row must be a digit string. An exact match requires size and colors. Allow two attempts for each test input in a single answer, although the original ARC-1 description permits three. The card could use a different split or protocol. Treat this as a text reasoning measurement.
+
+### GraphWalks
+
+Download the [pinned 256K–1M Parquet file](https://huggingface.co/datasets/openai/graphwalks/resolve/f338bb265735a56a79f4b0f5def722c9c3268ead/graphwalks_256k_to_1mil.parquet) to a local path. Verify its publisher digest and prepare a subset with `python prepare_graphwalks.py /path/to/graphwalks_256k_to_1mil.parquet /data/graph`. This step uses pyarrow. Run `python validate_graphwalks.py /data/graph` to independently recompute the BFS answers.
+
+From 100 BFS prompts in the shorter length cluster, take three in each of four depth bands. Include an empty target where available. Partition the rest in each band by answer size, then select within each stratum using a fixed hash order. This selection covers depths 1–10 and 0–1,750 answer nodes. Preserve each full prompt as one user message. Use the [publisher's final-line list extraction and set F1](https://huggingface.co/datasets/openai/graphwalks). Duplicate nodes are ignored. A valid empty set matches an empty target. Missing or malformed answer lines score zero. The 12-task mean weights each task equally and may differ from the 100-task population mean.
+
+### MRCR v2
+
+Download the five public files listed in [the manifest](mrcr_manifest.json) to their specified paths under a fresh directory. Run `python prepare_mrcr.py /data/mrcr` there using the directory as the dataset path. Preparation uses pyarrow, tokenizers, Jinja2 and tiktoken. The builder checks the source file digests. The loader checks the final sample digest.
+
+The [OpenAI dataset and grader](https://huggingface.co/datasets/openai/mrcr/blob/f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d/README.md) define the bin using o200k_base prompt plus answer length above 262,144 and at most 524,288. The pinned version includes the December 2025 corrections. Among the 100 eligible eight-needle conversations, take one per length octile and each requested occurrence exactly once. Two selected rows are replacements, compared with 19% of the bin. Send all original conversation messages. Require the supplied prefix at character zero, remove it once and use Python SequenceMatcher on the remaining strings. No whitespace normalization. Prompt sizes can exceed 512K with a different tokenizer and template.

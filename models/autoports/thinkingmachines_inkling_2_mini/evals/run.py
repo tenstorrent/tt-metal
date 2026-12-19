@@ -500,6 +500,11 @@ def harbor_run(args, plan, tasks, address, token):
 
 
 def main():
+    if sys.argv[1:3] == ["run", "card"]:
+        from card import main as run_card
+
+        return run_card(sys.argv[3:])
+
     args = parse_args()
     plan, tasks = plan_for(args)
     if args.mode == "plan":

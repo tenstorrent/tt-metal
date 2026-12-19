@@ -1,0 +1,36 @@
+{
+  "dataset_revision": "f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d",
+  "model_revision": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
+  "files": [
+    {
+      "path": "8needle_0.parquet",
+      "url": "https://huggingface.co/datasets/openai/mrcr/resolve/f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d/8needle/8needle_0.parquet",
+      "bytes": 192087758,
+      "sha256": "65df601a2e0ae4a3cfb56920a6ef99f26c0de37c6b1018695e8aed684e6a94c1"
+    },
+    {
+      "path": "8needle_1.parquet",
+      "url": "https://huggingface.co/datasets/openai/mrcr/resolve/f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d/8needle/8needle_1.parquet",
+      "bytes": 269372117,
+      "sha256": "c80b19573bff1d38e1c157d6a0bdf9cfd1a8ab6372296174c9a7015e164189e3"
+    },
+    {
+      "path": "enc/fb374d419588a4632f3f557e76b4b70aebbca790",
+      "url": "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+      "bytes": 3613922,
+      "sha256": "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
+    },
+    {
+      "path": "tokenizer.json",
+      "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/tokenizer.json",
+      "bytes": 26178678,
+      "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+    },
+    {
+      "path": "chat_template.jinja",
+      "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/chat_template.jinja",
+      "bytes": 6868,
+      "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+    }
+  ]
+}
