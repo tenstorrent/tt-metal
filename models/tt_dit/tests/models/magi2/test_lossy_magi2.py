@@ -104,6 +104,10 @@ def _settings(names: str, mode: str) -> dict:
             raise KeyError(f"unknown candidate {name}")
         out["refiner"].update(spec.pop("refiner", {}))
         out.update(spec)
+    mask = getattr(out.get("preview_cache"), "dbcache", None)
+    steps = out.get("num_inference_steps", Magi2Config.num_inference_steps)
+    if mask is not None and mask.steps_computation_mask is not None:
+        assert len(mask.steps_computation_mask) == steps, "the 'e' steps mask assumes 100 preview steps"
     return out
 
 
@@ -249,7 +253,11 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
         pipe.config = dataclasses.replace(base_cfg, **spec)
         pipe.timings = {}
         programs = mesh_device.num_program_cache_entries()
-        result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        try:
+            result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        except BaseException:
+            pipe.config, pipe.refiner_config = base_cfg, base_rcfg
+            raise
         info = {"timings": dict(pipe.timings), "run_info": dict(pipe.run_info),
                 "new_programs": mesh_device.num_program_cache_entries() - programs}  # fmt: skip
         log_dram(mesh_device, f"after {name}")

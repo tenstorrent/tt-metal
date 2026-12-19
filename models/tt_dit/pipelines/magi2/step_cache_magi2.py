@@ -44,6 +44,11 @@ class PreviewCacheConfig:
     dbcache: DBCacheConfig = field(default_factory=DBCacheConfig)
     audio_residual_diff_threshold: float | None = None
 
+    def __post_init__(self) -> None:
+        a = self.audio_residual_diff_threshold
+        if a is not None and a <= 0:
+            raise ValueError(f"audio_residual_diff_threshold must be > 0 or None, got {a}")
+
     def replace(self, **changes) -> PreviewCacheConfig:
         """A copy with `changes`: fields of this class or of `dbcache`."""
         own = {k: changes.pop(k) for k in list(changes) if k in ("dbcache", "audio_residual_diff_threshold")}
@@ -132,6 +137,7 @@ class PreviewStepCache:
         self._mesh = None
         self._trace = False
         self._tracers: dict[tuple[int, int], Tracer] = {}  # a traced preview: per layer range, for the sequence run
+        self._captured: set[tuple[int, int]] = set()
         self.step_diffs: dict[int, dict[str, float]] = {}
         self.cached: list[bool] = []
 
@@ -169,7 +175,7 @@ class PreviewStepCache:
     def release(self) -> None:
         for tracer in self._tracers.values():
             tracer.release_trace()
-        self._tracers = {}
+        self._tracers, self._captured = {}, set()
         tensors = [self._prev_fn, self._cats, *(self._forecaster.buffers if self._forecaster else [])]
         for t in tensors:
             if t is not None:
@@ -211,9 +217,12 @@ class PreviewStepCache:
         ctx.mark_step_begin()
         step = ctx.current_step
 
+        kept: set[int] = set()  # tensors a capture kept as its input buffer (not to be freed)
+
         def layers(x, a, b) -> tuple[ttnn.Tensor, bool]:
             """Layers [a, b) on x -> (output, whether a trace owns it). Traced preview: each range runs untraced
-            once (its programs and per-shape constants), then as a captured trace."""
+            once (its programs and per-shape constants), then as a captured trace, which keeps the input it was
+            captured with as its input buffer."""
             def run(t):
                 return block(t, seq.rope, seq.masks, logical_n, local=local, keep_local=local, start=a, end=b)
 
@@ -223,23 +232,26 @@ class PreviewStepCache:
             if tracer is None:
                 self._tracers[(a, b)] = Tracer(run, device=self._mesh, prep_run=False)
                 return run(x), False
+            if (a, b) not in self._captured:  # this call captures
+                self._captured.add((a, b))
+                kept.add(id(x))
             return tracer(x, tracer_blocking_execution=False), True
 
         def free(t: ttnn.Tensor, traced: bool) -> None:
-            if not traced:
+            if not traced and id(t) not in kept:
                 ttnn.deallocate(t)
 
         gate = ctx.gate(0)
         hidden, hidden_traced = layers(h, 0, fn)
         fn_res = ttnn.subtract(hidden, h) if gate != "cache" else None
-        ttnn.deallocate(h)
+        free(h, False)
 
         if gate == "dynamic":
             diffs = self._diffs(fn_res)
             self.step_diffs[step] = diffs
             thr, athr = db.residual_diff_threshold, self.config.audio_threshold
             # every category against its threshold, as one number against the video threshold
-            audio_scale = thr / athr if athr > 0 else math.inf
+            audio_scale = thr / athr
             scaled = [d * (audio_scale if k.endswith("audio") else 1.0) for k, d in diffs.items() if d is not None]
             worst = max(scaled, default=math.inf)
             cache = ctx.decide(0, worst)

@@ -147,10 +147,19 @@ def test_speed_presets():
     base, rbase = Magi2Config(), Magi2RefinerConfig()
     assert base.preview_cache is None and base.uncond_interval == 1 and rbase.uncond_steps is None
     assert preset_configs(base, rbase, None, "t2v") == (base, rbase)
+    runs, refiner_steps = {"fast": 2, "fastest": 3}, {"fast": 5, "fastest": 3}
+    assert set(SPEED_PRESETS) == set(runs)
     for name in SPEED_PRESETS:
         for mode in ("t2v", "i2v"):
             cfg, rcfg = preset_configs(base, rbase, name, mode)
-            assert cfg.preview_cache is not None and cfg.preview_cache.dbcache.enabled, (name, mode)
-            assert cfg.num_inference_steps <= base.num_inference_steps and rcfg.num_inference_steps >= 1
+            db = cfg.preview_cache.dbcache
+            assert (db.residual_diff_threshold, db.max_warmup_steps, db.max_continuous_cached_steps) == (
+                0.05, 10, runs[name]
+            ), (name, mode, db)
+            assert (db.Fn_compute_blocks, db.Bn_compute_blocks, db.taylorseer_order) == (1, 0, 0), (name, mode, db)
+            assert cfg.num_inference_steps == base.num_inference_steps and cfg.uncond_interval == 1, (name, mode)
+            assert rcfg.uncond_steps == 0 and rcfg.num_inference_steps == refiner_steps[name], (name, mode, rcfg)
+    with pytest.raises(ValueError):
+        PreviewCacheConfig(audio_residual_diff_threshold=0.0)
     with pytest.raises(ValueError):
         preset_configs(base, rbase, "nope", "t2v")

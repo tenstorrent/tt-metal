@@ -124,7 +124,8 @@ class Magi2Config:
     preview_cache: PreviewCacheConfig | None = None
     # A guidance interval: the unconditional (negative prompt) sequence runs on the first `uncond_warmup` steps and then
     # on every `uncond_interval`-th step; the other steps run the conditional sequence alone and reuse the last
-    # unconditional output. 1: every step (the reference). Lossy.
+    # unconditional output. 1: every step (the reference). Lossy; with a step cache each sequence has its own, whose
+    # warmup and caps count that sequence's forwards. Keeps both sequences' device state (more DRAM).
     uncond_interval: int = 1
     uncond_warmup: int = 0
 
@@ -487,29 +488,36 @@ class Magi2Pipeline:
             set_flow_timesteps(a_sched, steps, c.shift)
             t0 = time.time()
             self.timings["preview_setup_s"] = t0 - t_setup  # host work and queued uploads (no sync)
-            for i, t in enumerate(v_sched.timesteps):
-                tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-                key = "pair" if c.runs_uncond(i) else "cond"
-                forwards[key] += 1
-                cache = caches.get(key)
-                if key == "pair":
-                    (vc, ac), uncond = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
-                                                         step_cache=cache)  # fmt: skip
-                else:
-                    vc, ac = model.forward(seqs[0], cond_rows, tv, audio[0], float(t), ref_tokens, step_cache=cache)
-                vu, au = uncond
-                v = vu + c.video_guidance * (vc - vu)
-                a = au + c.audio_guidance * (ac - au)
-                v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
-                latent = v_sched.step(v, t, latent, return_dict=False)[0]
-                audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
-                if self.step_callback is not None:  # tests: the step's velocity and latent
-                    self.step_callback(i, v, latent)
-                if i == 0:
-                    self.timings["preview_first_step_s"] = time.time() - t0
-                tag = "" if key == "pair" else " (conditional only)"
-                tag += " (cached)" if cache is not None and cache.cached[-1] else ""
-                logger.info(f"step {i + 1}/{steps} t={int(t)}{tag}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            try:
+                for i, t in enumerate(v_sched.timesteps):
+                    tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+                    key = "pair" if c.runs_uncond(i) else "cond"
+                    forwards[key] += 1
+                    cache = caches.get(key)
+                    if key == "pair":
+                        (vc, ac), uncond = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
+                                                             step_cache=cache)  # fmt: skip
+                    else:
+                        vc, ac = model.forward(seqs[0], cond_rows, tv, audio[0], float(t), ref_tokens,
+                                               step_cache=cache)  # fmt: skip
+                    vu, au = uncond
+                    v = vu + c.video_guidance * (vc - vu)
+                    a = au + c.audio_guidance * (ac - au)
+                    v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
+                    latent = v_sched.step(v, t, latent, return_dict=False)[0]
+                    audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+                    if self.step_callback is not None:  # tests: the step's velocity and latent
+                        self.step_callback(i, v, latent)
+                    if i == 0:
+                        self.timings["preview_first_step_s"] = time.time() - t0
+                    tag = "" if key == "pair" else " (conditional only)"
+                    tag += " (cached)" if cache is not None and cache.cached[-1] else ""
+                    logger.info(f"step {i + 1}/{steps} t={int(t)}{tag}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            except BaseException:  # the step caches' buffers do not outlive the run (the models stay loaded)
+                ttnn.synchronize_device(self.mesh_device)
+                for cache in caches.values():
+                    cache.release()
+                raise
             model.release_trace()
             ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
             self.run_info["preview_forwards"] = forwards
@@ -579,6 +587,8 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             # equal_layouts: the uncond reserves the cond's text rows where they are more (built once)
             null_rows = max(text_slots(text.shape[0]), text_slots(null_text.shape[0])) if rc.equal_layouts else None
+            if rc.uncond_steps is not None and rc.uncond_steps < 0:
+                raise ValueError(f"refiner uncond_steps must be >= 0 or None, got {rc.uncond_steps}")
             uncond_steps = steps if rc.uncond_steps is None else min(rc.uncond_steps, steps)
             seqs = [model.sequence(thw, text.shape[0])]
             if uncond_steps:
