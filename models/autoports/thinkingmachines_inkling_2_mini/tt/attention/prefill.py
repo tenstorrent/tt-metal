@@ -150,7 +150,7 @@ def run(
     if byte_kv or byte_reference:
         if not float_attn or (byte_kv and byte_reference) or direct:
             raise ValueError("Compact cache and its expanded reference require paired precision GEMMs")
-        if tuple(kv.shape[-2:]) != (128, 128) or kv.shape[-3] % (6 if byte_kv else 8):
+        if tuple(kv.shape)[-2:] != (128, 128) or kv.shape[-3] % (6 if byte_kv else 8):
             raise ValueError("Unexpected page geometry for byte corrections")
     if float_attn:
         if sfpu_exp or not all(

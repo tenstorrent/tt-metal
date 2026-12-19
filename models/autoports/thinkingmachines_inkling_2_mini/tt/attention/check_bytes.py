@@ -99,7 +99,10 @@ def main():
     parser.add_argument("--cross", action="store_true")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--ninth-bit", action="store_true")
+    parser.add_argument("--compare-bits", action="store_true")
     args = parser.parse_args()
+    if args.compare_bits and args.ninth_bit:
+        parser.error("--compare-bits includes --ninth-bit")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -112,8 +115,11 @@ def main():
     try:
         options = OPTIONS + (("tile", "bias", "fold", "cross") if args.cross else ())
         extra = ("INK_HEAD_PLANES", "INK_TINY_HEADS") if args.tiny else ALIGNED
-        for visit in (5, 0):
-            validate(mesh, checkpoint, directory, visit, options, extra, failures, args.timing, args.ninth_bit)
+        widths = (False, True) if args.compare_bits else (args.ninth_bit,)
+        for ninth in widths:
+            print("correction bits", 9 if ninth else 8, flush=True)
+            for visit in (5, 0):
+                validate(mesh, checkpoint, directory, visit, options, extra, failures, args.timing, ninth)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
