@@ -1,4 +1,4 @@
-Current item: Evaluate TP history buffers at 1048576 and W1 prefix publication at 4096 | Started 2026-12-19T01:58:41Z | Next: Check concurrent logits and B16 schedules | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Check shared expert expansion on idle down-projection workers | Started 2026-12-19T01:59:20Z | Next: Review TP history buffer and early prefix transfers | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1669,3 +1669,19 @@ match cold logits. FP32 short, long and agent mean KL
 .0012651/.0020268/.0022905, p95 .0039381/.0041155/.0081773,
 top-1 98.87/98.13/99.02%. All buckets pass. No shift in
 accuracy on this profile with the 64-row transfers.
+
+01:59 UTC. Shared expansion CPU study .14 h vs .24–.35 h
+estimated. After the last hidden panel, use idle W2 workers
+for alternating 32-row output blocks. Keep the K traversal.
+Additional weight traffic 4.72 MB/chip, ~9.2 µs peak, no L1
+growth. Replay 1797643266 predicts 357–362 µs per layer saved
+at 7 µs extra contention, 219–222 at 10 µs. See
+[projection pipeline](tt/moe/prompt/pipeline.md) for the
+schedule and validation. Budget .03 h stand-alone and .05 h
+28-layer board, .04 h to integrate paired trial.
+
+01:59 UTC. Split-expansion integration .010 h. The 192
+slow-worker schedules passed and deliberate count errors
+were caught. CPU 282+7 pass. Compare 0/256 row delay with
+full-panel or 64-row prefix publication against the current
+28-layer control with matched allocations.

@@ -114,6 +114,19 @@ def prefix_schedules():
     return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
 
 
+def split_expansion_schedules():
+    ref = "hidden4_reader_both_pack"
+    base = hidden_schedules()[ref]
+    return {
+        ref: base,
+        **{
+            f"join{prefix or ''}{'_late' if join==2 else ''}": dict(base, norm_prefix=prefix, split_expand=join)
+            for join in (1, 2)
+            for prefix in (0, 64)
+        },
+    }
+
+
 def tagged_schedules():
     name = "hidden4_reader_both_pack"
     base = hidden_schedules()[name]
@@ -136,4 +149,5 @@ def available():
         **hidden_schedules(),
         **tagged_schedules(),
         **prefix_schedules(),
+        **split_expansion_schedules(),
     }

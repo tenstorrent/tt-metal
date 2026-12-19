@@ -61,6 +61,7 @@ class Prompt:
     expanded_l1 = False
     combine_gains = False
     norm_prefix = 0
+    split_expand = 0
     tagged_input = 0
     input_mix = 0
     local_pack = False
@@ -145,6 +146,7 @@ class Prompt:
             "expanded_l1",
             "combine_gains",
             "norm_prefix",
+            "split_expand",
             "tagged_input",
             "input_mix",
             "local_pack",
@@ -321,6 +323,11 @@ class Prompt:
         if self.norm_prefix:
             assert self.norm_prefix in (32, 64) and self.expanded_l1 and self.norm_l1 == 24
             assert self.shared_ahead == 1 and not (self.normalize_half or self.pair_tail)
+        if self.split_expand:
+            assert self.split_expand in (1, 2) and self.expanded_l1 and self.hidden_reader
+            assert self.compact_split and self.norm_l1 == 24 and self.norm_prefix in (0, 64)
+            assert self.shared_ahead == 1 and self.h == len(self.spares) == 16
+            assert not (self.pair_tail or self.normalize_half or self.early_shared or self.guard_projection)
         if self.tagged_input or self.input_mix:
             assert self.tagged_input in (0, 1, 2, 3) and self.input_mix in (0, 2, 3, 4)
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
@@ -375,6 +382,8 @@ class Prompt:
             assert not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.latent_push or Pipeline.w1_lag)
             assert not (Pipeline.stages or self.prefetch or Pipeline.async_notify)
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
+        if self.split_expand:
+            assert self.l1 and self.stage_shared and len(self.tilers) == 16
         names = (
             "x",
             "shortcut",
@@ -527,7 +536,11 @@ class Prompt:
                 # The tiler and W2 run concurrently. CB24 keeps two
                 # 128-row input stripes, CB27 two 32-row W2 operands.
                 # Their pages must be disjoint. Only the tiler uses CB25.
-                projection = [cb(grid, [i], n, BF16) for i, n in ((25, 16), (26, 192), (24, 48), (27, 64), (28, 4))]
+                # Input staging retires before expansion. Use separate CB
+                # cursors because the producer and consumer swap roles.
+                staging = [24, 31] if self.split_expand else [24]
+                sizes_projection = (([25], 16), ([26], 192), (staging, 48), ([27], 64), ([28], 4))
+                projection = [cb(grid, ids, n, BF16) for ids, n in sizes_projection]
             elif down or self.early_shared:
                 # BRISC retires CB24, unpack retires CB27 after staging.
                 projection = [
@@ -811,12 +824,21 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
         if self.stage_shared:
             for k in ks:
+                if self.split_expand and role(k) in {
+                    "shared_reader.cpp",
+                    "shared_io.cpp",
+                    "shared_compute.cpp",
+                    "wide_io.cpp",
+                }:
+                    # Start splitting the 64-row deliveries immediately or
+                    # leave two 128-row panels on W1 while W2 drains.
+                    k.defines = [*k.defines, ("NEMO_SPLIT_EXPAND", str(256 * (self.split_expand - 1)))]
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp"}:
                     if self.shared_prefix:
                         k.defines = [*k.defines, ("NEMO_SHARED_PREFIX", str(self.shared_prefix))]
-                    if self.norm_l1 and dict(k.defines).get("NEMO_SPLIT_SHARED") != "2":
+                    if self.norm_l1 and (self.split_expand or dict(k.defines).get("NEMO_SPLIT_SHARED") != "2"):
                         k.defines = [*k.defines, ("NEMO_NORM_L1", str(self.norm_l1))]
                         if self.expanded_l1 and role(k) != "shared_compute.cpp":
                             k.defines = [*k.defines, ("NEMO_EXPANDED_L1", "1")]

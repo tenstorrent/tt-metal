@@ -287,6 +287,11 @@ void run() {
         prefetch(0);
 #endif
         for (uint32_t start = 0; start < batch; start += blocks * 32) {
+#ifdef NEMO_SPLIT_EXPAND
+            if (pass == 2 && !expansion::owns_block(start)) {
+                continue;
+            }
+#endif
 #if defined(NEMO_PROJECTION_AHEAD) || defined(NEMO_EARLY_PIECES)
             if (start + 32 < batch) {
                 prefetch(start + 32);
@@ -312,7 +317,7 @@ void run() {
             }
 #endif
 #if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
-            if (start % hidden_l1::panel == 0) {
+            if (pass == 1 && start % hidden_l1::panel == 0) {
                 const auto p = start / hidden_l1::panel;
                 wait_for_w1(p);
                 // The wait covers all remote reads of input p, so the
@@ -340,6 +345,14 @@ void run() {
             }
 #endif
             constexpr uint32_t norm_rows = NEMO_MOE_WINDOW;
+#if defined(NEMO_SPLIT_EXPAND) && NEMO_SPLIT_SHARED == 2
+            // W2 reads the second block of each 64-row delivery. Its
+            // input fence must cover the end of that block as well.
+            static_assert(NEMO_SHARED_AHEAD == 1 && NEMO_NORM_L1 == 24 && expansion_pages == 24);
+            const auto norm_start = start / 64 * 64;
+#else
+            const auto norm_start = start;
+#endif
 #ifdef NEMO_NORMALIZE_HALF
             // Two notifications per 128 rows. Start the first 32 or
             // 64 as soon as all helpers have published that prefix.
@@ -347,16 +360,19 @@ void run() {
             static_assert(NEMO_NORMALIZE_HALF == 32 || NEMO_NORMALIZE_HALF == 64);
             const bool second = start % norm_rows == NEMO_NORMALIZE_HALF;
 #elif defined(NEMO_NORM_PREFIX)
-            // This W1 worker waits for a prefix, consumes it, then
-            // waits for the complete panel. Only W2 may prefetch.
+            // Only the middle projection may prefetch.
+#ifdef NEMO_SPLIT_EXPAND
+            static_assert(NEMO_SHARED_AHEAD == 1 && NEMO_NORM_PREFIX == 64 && NEMO_NORM_L1 == 24);
+#else
             static_assert(NEMO_SHARED_AHEAD == 1 && NEMO_SPLIT_SHARED == 1 && NEMO_NORM_L1 == 24);
+#endif
             static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
             static_assert(norm_rows == 128 && batch == 4096 && blocks == 1 && helpers == 16);
-            const bool second = start % norm_rows == NEMO_NORM_PREFIX;
+            const bool second = norm_start % norm_rows == NEMO_NORM_PREFIX;
 #else
             constexpr bool second = false;
 #endif
-            if (pass == 2 && (start % norm_rows == 0 || second)) {
+            if (pass == 2 && (norm_start % norm_rows == 0 || second)) {
 #ifdef NEMO_PAIR_TAIL
                 const auto norm = sem + start / norm_rows % 2;
                 noc_semaphore_wait_min(
@@ -525,13 +541,17 @@ void run() {
 #endif
 #ifdef NEMO_NORM_L1
                     if (pass == 2) {
+#if defined(NEMO_SPLIT_EXPAND) && NEMO_SPLIT_SHARED == 2
+                        static_assert(expansion_input == 31 && helpers == 16 && norm_rows == 128);
+#else
                         static_assert(NEMO_SPLIT_SHARED == 1 && helpers == 16 && norm_rows == 128);
+#endif
                         static_assert(NEMO_NORM_L1 == 32 || NEMO_NORM_L1 == 24);
                         constexpr uint32_t bytes = NEMO_NORM_L1 * 64;
                         auto address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
                         const auto from = *address + source % norm_rows / 16 * 2048;
-                        cb_reserve_back(25, 32);
-                        const auto dst = get_write_ptr(25);
+                        cb_reserve_back(expansion_input, expansion_pages);
+                        const auto dst = get_write_ptr(expansion_input);
                         for (uint32_t j = 0; j < 32; ++j) {
                             const auto lane = (j + index) % 32;
                             const auto xy = arg(workers + lane % 16);
@@ -539,7 +559,7 @@ void run() {
                             noc_async_read_one_packet(src, dst + lane * bytes, bytes);
                         }
                         noc_async_read_barrier();
-                        cb_push_back(25, 32);
+                        cb_push_back(expansion_input, expansion_pages);
                         return;
                     }
 #endif
@@ -635,7 +655,11 @@ void run() {
                 }
 #endif
 #ifdef NEMO_EXPANDED_L1
+#if defined(NEMO_SPLIT_EXPAND) && NEMO_SPLIT_SHARED == 2
+                static_assert(NEMO_NORM_L1 == 24 && NEMO_EXPAND_ROWS == 64 && expansion_input == 31);
+#else
                 static_assert(NEMO_SPLIT_SHARED == 1 && NEMO_NORM_L1 == 24 && NEMO_EXPAND_ROWS == 64);
+#endif
                 static_assert(helpers == 16 && norm_rows == 128 && blocks == 1 && shared_pairs == 2);
                 if (pass == 2) {
                     // Each worker owns six columns, written in two packed
@@ -717,7 +741,15 @@ void run() {
 #else
             constexpr uint32_t release = NEMO_MOE_WINDOW;
 #endif
-            if (pass == 2 && ((start + blocks * 32) % release == 0 || start + blocks * 32 >= batch)) {
+            const bool finished = (start + blocks * 32) % release == 0 || start + blocks * 32 >= batch;
+#ifdef NEMO_SPLIT_EXPAND
+            // Once W2 joins, every participant produces just one block
+            // per half. Both teams signal the same half's counter.
+            const bool publish = start >= expansion::split || finished;
+#else
+            const bool publish = finished;
+#endif
+            if (pass == 2 && publish) {
 #ifndef NEMO_GUARD_PROJECTION
                 if constexpr (role == 0) {
                     constexpr uint32_t stride = batch > 2048 ? 256 : NEMO_MOE_WINDOW;

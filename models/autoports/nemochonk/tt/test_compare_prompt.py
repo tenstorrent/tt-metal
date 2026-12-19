@@ -107,6 +107,19 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(values.get("expanded_l1", False), "_direct" in key or "_both" in key)
             self.assertEqual(values.get("combine_gains", False), "_gains" in key or "_both" in key)
 
+    def test_split_expansion(self):
+        from .read_channels import available, split_expansion_schedules
+
+        ref = available()["hidden4_reader_both_pack"]
+        cases = split_expansion_schedules()
+        self.assertEqual(len(cases), 5)
+        self.assertEqual(cases["hidden4_reader_both_pack"], ref)
+        for name in ("join", "join64", "join_late", "join64_late"):
+            self.assertEqual(
+                cases[name], dict(ref, norm_prefix=64 if "64" in name else 0, split_expand=2 if "late" in name else 1)
+            )
+            self.assertEqual(cases[name], available()[name])
+
     def test_prefix(self):
         from .read_channels import available, prefix_schedules
 

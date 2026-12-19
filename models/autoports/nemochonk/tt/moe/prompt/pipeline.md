@@ -366,3 +366,60 @@ Engineering estimate 0.10 h, host implementation and checks
 `--expert-pipeline all_late2 reader4-both prefix32 prefix64`.
 For paired 28-layer trials add `norm_prefix=32` or `norm_prefix=64`
 to `hidden4_reader_both_pack` in `Prompt.local_reads`.
+
+## Splitting expansion across the shared workers
+
+Job 1797643955 measured 1.722 s for 8 × 28 expert layers on a 32K
+prompt. A gain of 350 µs per layer would recover 78.4 ms. In job
+1797643266 the two shared projections finished by 3.67 ms on both
+layers. The second set of 16 workers then sat idle for about 3.7 ms.
+They can run one of the two 32-row blocks in each 64-row expansion
+delivery. Each block needs 144 × 64 cycles per worker at HiFi4,
+about 6.83 µs at 1.35 GHz. Reading the same BF16 expansion weights
+once on each additional worker costs 4,718,592 B per chip or 9.22 µs
+at 512 GB/s. Input and output bytes per panel stay constant.
+
+Account for overlap with the two halves of the residual combine.
+For a measured 128-row expansion duration E and last combine time C,
+estimate the interval after normalization as
+`max(E, E/2 + C) + C`. Splitting both deliveries changes it to
+`max(2B, B + C) + C`, with B estimated as E/4 plus contention.
+Replay the measured pairs of panels as in the preceding trial, allow
+1 µs per panel for the extra signals and hold the first two panels
+on W1. With 7 µs of contention per block and 125 µs from final sum
+to receipt, L5/L27 project savings of 362/357 µs before any benefit
+from early normalization. At 10 µs those savings fall to 222/219 µs.
+If 64-row readiness hides a further 8 µs, the projections at 10 µs
+rise to 412/459 µs. The last receipt limits the combined gain to
+412/467 µs under these assumptions. These gains include any effect
+of early normalization and cannot be added to the prefix trial.
+
+* `join` and `join64` add W2 to the expansion immediately. W2
+  issues the new weight reads only after publishing its final
+  hidden input. Waiting for CB26 sooner would block the reader
+  that supplies those inputs. Both teams preserve every K index,
+  the HiFi4 FP32 accumulation and both packed 96-channel writes.
+* `join-late` and `join64-late` leave the first 256 rows on W1.
+  In both pairs the name with 64 uses the early half-panel fence.
+  Once W2 joins, W1 takes the first 32 rows and W2 the last 32 of
+  each half. Helpers wait for all 32 completions before consuming
+  that half. The two counters remain independent. No helper can
+  publish a new prefix until it has consumed both halves.
+* W2 uses CB31 for its normalized inputs. Its 48 pages alias CB24
+  with independent cursors. All readers of the last CB24 panel must
+  finish before the final W1 hidden output. W2 consumes that output
+  and drains the last W2 result before reusing the memory for CB31.
+  Profiled peak remains 747,648 B. Only checked launches mirror CB14.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_expand.py` for C++ block
+ownership and 192 slow-worker checks. The scratch host test built
+88 ASan and UBSan cases with mocked CB and NoC operations, replayed
+32 schedules of the actual I/O and projection streams and checked
+all 224 earlier descriptor cases. Device trials use the T4096
+payload above with
+`--expert-pipeline all_late2 reader4-both prefix64 join join64 join-late join64-late`.
+For 28-layer comparisons set `split_expand=1` for immediate or
+`split_expand=2` for delayed participation on top of the direct
+reader schedule, optionally adding `norm_prefix=64`.
+Engineering estimate 0.24–0.35 h, host implementation and checks
+0.14 h, device estimate 0.03 h.

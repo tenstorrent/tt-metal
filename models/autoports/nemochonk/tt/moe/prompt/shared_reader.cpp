@@ -19,5 +19,9 @@ void kernel_main() {
     }
     // Each W2 output still depends on completed CB27 reads. BRISC
     // drains the whole output panel before staging the next W1 input.
+#ifdef NEMO_SPLIT_EXPAND
+    // Only now may this RISC wait for new space in CB26.
+    read_projection(true);
+#endif
 #endif
 }

@@ -27,6 +27,23 @@ void notify(uint32_t base, uint32_t n, uint32_t sem, uint32_t amount = 1) {
 void wait(uint32_t sem, uint32_t n) {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), n);
 }
+#ifdef NEMO_NORM_L1
+inline void notify_expansion(uint32_t sem, uint32_t amount = 1) {
+#ifdef NEMO_SPLIT_EXPAND
+    // The helper's peer list holds W1 workers, 16 shortcut tilers,
+    // then W2 workers. The same semaphore numbers are free on W2.
+    constexpr auto partners = shared + shared_workers + 16;
+    static_assert(rows == 4096 && helpers == 16 && shared_workers == 16 && links == 2);
+    for (uint32_t j = 0; j < shared_workers; ++j) {
+        noc_semaphore_inc(peer(shared + j, get_semaphore(sem)), amount);
+        noc_semaphore_inc(peer(partners + j, get_semaphore(sem)), amount);
+    }
+    noc_async_atomic_barrier();
+#else
+    notify(shared, shared_workers, sem, amount);
+#endif
+}
+#endif
 }  // namespace
 
 #ifdef NEMO_FEED
@@ -231,11 +248,11 @@ void kernel_main() {
     // before any expansion worker receives the first normalized panel.
     static_assert(helpers == 16 && shared_workers == 16 && NEMO_MOE_WINDOW == 128 && rows == 4096);
     if (!first) {
-        notify(shared, shared_workers, 2, get_read_ptr(15));
+        notify_expansion(2, get_read_ptr(15));
 #ifdef NEMO_EXPANDED_L1
         // CB14 holds all eight 6144-byte rows for this helper. W1's
         // semaphore 7 holds the address for the entire kernel.
-        notify(shared, shared_workers, 7, get_write_ptr(14));
+        notify_expansion(7, get_write_ptr(14));
 #endif
     }
 #else
@@ -351,7 +368,7 @@ void kernel_main() {
             static_assert(rows == 4096 && panel == 128 && helpers == 16 && shared_workers == 16);
             static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
             if (row == base + NEMO_NORM_PREFIX - helpers + first) {
-                notify(shared, shared_workers, 5);
+                notify_expansion(5);
             }
 #endif
         }
@@ -364,6 +381,8 @@ void kernel_main() {
         notify(shared, shared_workers, 7);
 #elif defined(NEMO_PAIR_TAIL)
         notify(shared, shared_workers, 6 + slot);
+#elif defined(NEMO_NORM_L1)
+        notify_expansion(6);
 #else
         notify(shared, shared_workers, 6);
 #endif
@@ -378,7 +397,12 @@ void kernel_main() {
 #endif
     auto combine = [&](uint32_t base) {
         const uint32_t end = base + release < rows ? base + release : rows;
-#ifdef NEMO_EXPAND_ROWS
+#ifdef NEMO_SPLIT_EXPAND
+        // A split half has 32 producers. A helper can enter the next
+        // panel only after consuming both halves of the current one.
+        static_assert(panel == 128 && release == 64);
+        wait(4 + base % panel / release, expansion::producers(base));
+#elif defined(NEMO_EXPAND_ROWS)
         wait(4 + base % panel / release, shared_workers * (1 + base / panel));
 #elif defined(NEMO_PAIR_TAIL)
         const uint32_t slot = base % 256 / panel;

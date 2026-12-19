@@ -2,7 +2,11 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 #include "shared_width.hpp"
+#if defined(NEMO_SPLIT_EXPAND) && NEMO_SPLIT_SHARED == 2
+void read_projection(bool expansion_only = false) {
+#else
 void read_projection() {
+#endif
     constexpr uint32_t role = get_compile_time_arg_val(0);
     constexpr uint32_t columns = role == 0 ? shared_pairs : 1;
     uint32_t bank = get_arg_val<uint32_t>(0), r = get_arg_val<uint32_t>(1);
@@ -15,6 +19,13 @@ void read_projection() {
         if (!owns_projection(pass)) {
             continue;
         }
+#if defined(NEMO_SPLIT_EXPAND) && NEMO_SPLIT_SHARED == 2
+        // CB26 holds the complete W2 operand until the last hidden
+        // panel has been consumed. The same reader feeds that panel.
+        if (expansion_only != (pass == 2)) {
+            continue;
+        }
+#endif
 #ifdef NEMO_DUAL_EXPERT
         // CB26 aliases the high stream and CB3 the low stream. Six BF16
         // pages at the end of CB3 are padding for the 192 BFP2_B tiles.
