@@ -1,4 +1,4 @@
-Current item: Verify one-million seeded decode with current vocabulary, relay and packet settings | Started 2026-12-19T17:12:00Z | Next: Review expert read credits and active-row effects | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Compare key read channels in the 1M TP index scan | Started 2026-12-19T17:14:31Z | Next: Validate new expert credit and RMS schedules on the board | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2296,3 +2296,27 @@ d094e7a66f6. Queued RMS isolated, paired six-teacher and independent credit prob
 Allow .05 host h for a guard against mixed release settings and revision drift. Added --defaults to compare all tracked non-Markdown model files against each frozen job, reject experimental presets, verify the GPQA/SWE deployment profiles and compare the run specification byte for byte with bringup/run_spec.json. Failed jobs remain failures and require separate diagnostics.
 
 478+8 checks passed at 17:11 UTC. Frozen spec byte match confirmed. Host work .035 h including tests.
+
+### Late key reads at one million
+
+59821a85ade. The release audit passed against HEAD and rejected the prior revision lacking routed_rms.hpp. 1797700243 (.0370 h), B1 C1048576, matched the saved 31360 route IDs per path and preserved all logits and tokens with instrumentation. Compared with 1797679812 forward 7.9992→7.9162, sampled 8.0327→7.9509 ms. Stage deltas in µs, GDP −47.01, DSA +6.00, dense −.10, MoE +3.91, head −41.49, isolated sampler −2.56. Most of the measured gains come from faster GDP residual and vocabulary work. Seeded feedback has reserved pages to advance to 1048688. This does not change the exposed context limit.
+
+### feedback B1 C1048576, 10.00 experts per layer, marker effect +0.0024 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006901 | +0.006889 | 0.17% |
+| GDP | 1.505787 | 2.084721 | +0.578934 | 72.23% |
+| DSA | 1.389208 | 2.426734 | +1.037526 | 57.25% |
+| Dense | 0.294960 | 0.363706 | +0.068746 | 81.10% |
+| MoE | 2.074554 | 2.554899 | +0.480345 | 81.20% |
+| Head | 0.417804 | 0.478294 | +0.060490 | 87.35% |
+| Isolated sampling | 0.000000 | 0.037495 | +0.037495 | — |
+| Unassigned difference | 0.000000 | -0.001850 | -0.001850 | — |
+| Uninterrupted | 5.682325 | 7.950900 | +2.268575 | 71.47% |
+
+1797700376 (.0267 h), T4096 18 exact snapshots across layers 5 and 27. Baseline rank 7226/6777 µs, low-up 7583/7226, low-down 7592/7229, both 8129/7673, fixed 7548/7216, balanced 7629/7268, team-three 7063/6670, low-team 7478/7221. Retain team-three as a probe. Drop all five plane variants and the combined low-team.
+
+Recorded 1797661030 warm8 latest arrivals, projection 80.08, scoring 132.76, selection 28.94, TP transfer 17.74 and merge 19.16 µs, with profiling overhead. DRAM floor for all 64 MiB of index keys is 131.07 µs per DSA layer. First 8 of 128 pages overlap projection. NoC0 channels 0/2 scored in 110.6 µs vs 129.6 µs for channel 1 and 119.4 µs for NoC1. Measured score wait 3.6/22.65/12.37 µs respectively. Worker location also varies. Weighted stripes reduced scan time by 7.57 µs but consumed the saving in ranking and merge. Keep equal-size stripes and vary only the channel of each steady reader. Ideal gain bringing the 132.76 µs tail to 122.88 µs at eight attention layers ~79 µs/step. Target 20–50 µs. Measure on all 112 steps against the prior exact routes, two controls bracketing the changes. .06 h host and .11 h board forecast.
+
+479+8 host tests passed, including all eight layer substitutions and restoration of the control. Host .028 h through the new schedule and CPU checks.

@@ -33,6 +33,7 @@ MODES = (
     "tp_history",
     "tp_packets",
     "tp_balance",
+    "tp_channels",
     "tp_unmarked",
     "scan",
     "index_lead",
@@ -232,6 +233,19 @@ def plan(mode, batch, contexts):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")
         return [("control", {}), *((f"scan{bits}", {"*.scan_trial": bits}) for bits in (1, 3, 7))]
+    if mode == "tp_channels":
+        if batch != 1 or contexts != [1048576]:
+            raise ValueError("Read channel comparisons require only B1 C1048576")
+        # Setting the channel applies to the steady scan only. Preserve
+        # the eight-page lookahead and restore the incoming VC for KV.
+        return [
+            ("control", {}),
+            ("fixed0", {"*.key_vc": 0}),
+            ("fixed2", {"*.key_vc": 2}),
+            ("worker", {"*.key_vc": 4}),
+            ("group", {"*.key_vc": 5}),
+            ("repeat", {}),
+        ]
     if mode == "tp_balance":
         if batch != 1 or max(contexts) != 1048576:
             raise ValueError("Weighted history requires a single million-token sequence")

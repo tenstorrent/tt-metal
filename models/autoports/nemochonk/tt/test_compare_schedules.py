@@ -215,6 +215,13 @@ class Compare(unittest.TestCase):
                     self.assertEqual(b.batch_next_w1, expected)
                 self.assertEqual(b.batch_next_w1, 0)
 
+    def test_history_channels(self):
+        for batch, contexts in ((16, [1048576]), (1, [32768]), (1, [4096, 1048576])):
+            with self.assertRaises(ValueError):
+                schedules.plan("tp_channels", batch, contexts)
+        runs = schedules.plan("tp_channels", 1, [1048576])
+        self.assertEqual([fields.get("*.key_vc") for _, fields in runs], [None, 0, 2, 4, 5, None])
+
     def test_weighted_history(self):
         for batch, contexts in ((1, [32768]), (16, [1048576])):
             with self.assertRaises(ValueError):
@@ -246,6 +253,7 @@ class Compare(unittest.TestCase):
             ("tp_history", 1, 1048576),
             ("tp_packets", 1, 1048576),
             ("tp_balance", 1, 1048576),
+            ("tp_channels", 1, 1048576),
             ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
             ("dsa_tall", 16, 32768),
@@ -312,6 +320,7 @@ class Compare(unittest.TestCase):
                     tp_history=0,
                     tp_packets=0,
                     tp_balance=0,
+                    key_vc=None,
                     pull_exchange=None,
                     projection_vc=0,
                     projection_ahead=None,
