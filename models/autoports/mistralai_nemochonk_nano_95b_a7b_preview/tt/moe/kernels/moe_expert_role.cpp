@@ -243,6 +243,18 @@ void kernel_main() {
                             CT * TB32);
         }
     }
+#ifdef MOE_COMB_EARLY
+    {  // flag[widx] on every combine core, after the partial (moe_combine_role.cpp releases partials in worker order)
+        constexpr uint32_t FLAG_OFF = get_named_compile_time_arg_val("moe_flag_off");
+        noc_async_write_barrier();
+        ncf::ArgCursor f{a.i - 2 * NC, false};
+        for (uint32_t k = 0; k < NC; ++k) {
+            const uint32_t cx = f.next();
+            const uint32_t cy = f.next();
+            noc_inline_dw_write(get_noc_addr(cx, cy, part + FLAG_OFF + widx * 4), 1);
+        }
+    }
+#endif
     noc_async_write_barrier();
     ncf::ArgCursor b{a.i - 2 * NC, false};
     for (uint32_t k = 0; k < NC; ++k) {

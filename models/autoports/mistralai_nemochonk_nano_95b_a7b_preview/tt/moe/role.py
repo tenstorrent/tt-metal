@@ -57,6 +57,10 @@ SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS", 
 TAIL_AG = os.environ.get("NEMO_MOE_TAIL_AG", "1") == "1"
 # NEMO_MOE_PHASE_PROF=1 (diagnostic): the expert TRISCs record per-thread phase cycles (moe_expert_role.cpp)
 PHASE_DEFINES = [("MOE_PHASE_PROF", "1")] if os.environ.get("NEMO_MOE_PHASE_PROF", "0") == "1" else []
+# NEMO_MOE_COMB_EARLY=1 (opt-in): the combine cores sum the workers' partials in worker order as they arrive (one flag
+# word per worker after the partials) instead of after the last one (B=16 EPB=4: 14.6 us after the last partial)
+COMB_EARLY = os.environ.get("NEMO_MOE_COMB_EARLY", "0") == "1"
+COMB_DEFINES = [("MOE_COMB_EARLY", "1")] if COMB_EARLY else []
 
 
 def tail_ag(R, RT, TP):
@@ -367,7 +371,8 @@ class MoEDecode:
         cb_p = prog.cb(f"{n}.p", rt_c, f32, LT, tile=T)
         cb_key = prog.cb(f"{n}.key", rt_c, f32, LT, tile=T)
         cb_rscr = prog.cb(f"{n}.rscr", rt_c, u32, 1, page=4096)
-        cb_part = prog.cb(f"{n}.part", ex + cc, f32, NWc * RT * CT, tile=T)
+        cb_part = prog.cb(f"{n}.part", ex + cc, f32, NWc * RT * CT + int(COMB_EARLY), tile=T)  # + flags page
+        assert not COMB_EARLY or tb32 >= 4 * NWc, "one flag word per worker in the page after the partials"
         cb_x = land_cb["x"]
         cb_w = prog.cb(f"{n}.w", ex, ttnn.bfloat8_b, W_RING)
         cb_wt = prog.cb(f"{n}.wt", ex, f32, 4 * RT)  # WT_SLOTS (moe_expert_role.cpp) experts
@@ -452,8 +457,8 @@ class MoEDecode:
              "moe_cb_x": cb_x,
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
-             "moe_w_ring": W_RING},
-            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES,
+             "moe_w_ring": W_RING, "moe_flag_off": NWc * RT * CT * tb32},
+            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES + COMB_DEFINES,
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
         # ---- COMBINE
@@ -477,7 +482,7 @@ class MoEDecode:
         prog.add_role(Role(
             f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
             {"moe_R": R, "moe_RT": RT, "moe_NW": NWc, "moe_CT": CT, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
-            [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True, defines=list(SFPU_DEFINES),
+            [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True, defines=list(SFPU_DEFINES) + COMB_DEFINES,
             per_core={"ncrisc": lambda chip, core: [s_part], "brisc": c_brisc}))
 
         # ---- RED

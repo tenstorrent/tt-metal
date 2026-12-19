@@ -32,10 +32,61 @@ void kernel_main() {
 #if defined(COMPILE_FOR_NCRISC)
     ncf::ArgCursor a{0, false};
     const uint32_t s_part = a.next();
+#ifdef MOE_COMB_EARLY
+    // NEMO_MOE_COMB_EARLY: worker w raises flag[w] (one word per worker after the NW partials, written after its
+    // partial landed); the partials are released to the TRISC in worker order as they arrive, so the sum overlaps the
+    // workers' finish spread and keeps the fixed order (bit-identical to the batch sum). The flags are cleared here at
+    // launch: a worker writes its flag only after its experts, i.e. after the routes (tens of us after launch).
+    (void)s_part;
+    volatile tt_l1_ptr uint32_t* flag =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_part) + NW * RT * CT * TB32);
+    for (uint32_t w = 0; w < NW; ++w) {
+        flag[w] = 0;
+    }
+    tr.mark(0x101);
+    for (uint32_t w = 0; w < NW; ++w) {
+        while (flag[w] == 0) {
+            invalidate_l1_cache();
+        }
+        cb_reserve_back(cb_part, RT * CT);
+        cb_push_back(cb_part, RT * CT);
+    }
+#else
     noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_part)), NW);
     tr.mark(0x101);
     cb_reserve_back(cb_part, NW * RT * CT);
     cb_push_back(cb_part, NW * RT * CT);
+#endif
+#elif defined(COMPILE_FOR_TRISC) && defined(MOE_COMB_EARLY)
+    // running sums of the RT*CT output tiles in DEST 2j, worker w's partial copied into 2j+1 and added (same left fold
+    // as the batch sum below: s = ((p0 + p1) + p2) + ...)
+    constexpr uint32_t NT = RT * CT;
+    static_assert(2 * NT <= 8, "full-sync DEST: 8 fp32 tiles");
+    compute_kernel_hw_startup(cb_part, cb_part, cb_out);
+    cb_reserve_back(cb_out, NT);
+    copy_init(cb_part);
+    MATH(moe_sfpu::init());
+    tile_regs_acquire();
+    for (uint32_t w = 0; w < NW; ++w) {
+        cb_wait_front(cb_part, NT);
+        for (uint32_t j = 0; j < NT; ++j) {
+            copy_tile(cb_part, j, 2 * j + (w ? 1 : 0));
+        }
+        if (w) {
+            for (uint32_t j = 0; j < NT; ++j) {
+                MATH(moe_sfpu::sum<moe_sfpu::it_for<R>>(2 * j, 2));
+            }
+        }
+        cb_pop_front(cb_part, NT);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < NT; ++j) {
+        pack_tile<true>(2 * j, cb_out, j);
+    }
+    tile_regs_release();
+    cb_push_back(cb_out, NT);
+    tr.mark(0x301);
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_part, cb_part, cb_out);
     cb_wait_front(cb_part, NW * RT * CT);
