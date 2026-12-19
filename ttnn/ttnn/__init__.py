@@ -191,6 +191,7 @@ from ttnn._ttnn import cluster
 from ttnn._ttnn.global_semaphore import (
     experimental_create_global_semaphore_at_address,
     create_global_semaphore,
+    create_per_core_global_semaphore,
     get_global_semaphore_address,
     reset_global_semaphore_value,
 )

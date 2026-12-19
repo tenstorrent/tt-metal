@@ -170,6 +170,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         const std::vector<CoreCoord> cores = allocator::per_node_allocation_nodes(buffer->impl().shard_spec_);
         DeviceAddr alloc_size = buffer->aligned_size_per_bank();
 
+        // Ranges the creator of the buffer asked every core to avoid; see BufferImpl::create_for_mesh_buffer.
+        const auto& extra_occupied_ranges = buffer->impl().per_core_extra_occupied_ranges_;
+
         BankedRegion& l1 = region(BufferType::L1);
         std::unordered_map<CoreCoord, DeviceAddr> addrs;
         for (const auto& core : cores) {
@@ -179,14 +182,28 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             // PrefetcherPipe / persistent L1 sit outside BankManager. Per-core placement
             // must skip this core's persistent occupancy; lockstep uses the flattened
             // all-cores list below because it picks one address for every bank.
-            addrs[core] = l1.manager->allocate_buffer(
-                alloc_size,
-                page_size,
-                bottom_up,
-                config_->compute_grid,
-                /*num_shards=*/1,
-                AllocatorID{bank_id + 1},
-                persistent_l1_.occupied_ranges(core));
+            std::vector<std::pair<DeviceAddr, DeviceAddr>> occupied_ranges = persistent_l1_.occupied_ranges(core);
+            occupied_ranges.insert(occupied_ranges.end(), extra_occupied_ranges.begin(), extra_occupied_ranges.end());
+            DeviceAddr core_address = 0;
+            try {
+                core_address = l1.manager->allocate_buffer(
+                    alloc_size,
+                    page_size,
+                    bottom_up,
+                    config_->compute_grid,
+                    /*num_shards=*/1,
+                    AllocatorID{bank_id + 1},
+                    occupied_ranges);
+            } catch (...) {
+                // Give back the cores already placed, or they would stay reserved with no buffer owning them.
+                for (const auto& [placed_core, placed_address] : addrs) {
+                    // Not null: this core's bank was found above, before it was placed.
+                    auto placed_bank_id = l1.layout.bank_ids(placed_core)->at(0);
+                    l1.manager->deallocate_buffer(placed_address, AllocatorID{placed_bank_id + 1});
+                }
+                throw;
+            }
+            addrs[core] = core_address;
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);

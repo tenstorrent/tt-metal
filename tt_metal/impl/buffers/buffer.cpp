@@ -580,6 +580,31 @@ std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
     return create_owning(device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, unique_id);
 }
 
+std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
+    IDevice* device,
+    DeviceAddr size,
+    DeviceAddr page_size,
+    const BufferType buffer_type,
+    const BufferShardingArgs& sharding_args,
+    const std::optional<bool> bottom_up,
+    const std::optional<SubDeviceId> sub_device_id,
+    const size_t unique_id,
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> per_core_extra_occupied_ranges) {
+    TT_FATAL(
+        experimental::per_core_allocation::is_per_core_allocation(sharding_args) && buffer_type == BufferType::L1,
+        "Extra occupied ranges are only supported for per-core L1 buffers");
+    return create_owning(
+        device,
+        size,
+        page_size,
+        buffer_type,
+        sharding_args,
+        bottom_up,
+        sub_device_id,
+        unique_id,
+        std::move(per_core_extra_occupied_ranges));
+}
+
 std::shared_ptr<Buffer> BufferImpl::create_owning(
     IDevice* device,
     DeviceAddr size,
@@ -588,7 +613,8 @@ std::shared_ptr<Buffer> BufferImpl::create_owning(
     const BufferShardingArgs& sharding_args,
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id,
-    const std::optional<size_t> unique_id) {
+    const std::optional<size_t> unique_id,
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> per_core_extra_occupied_ranges) {
     LIGHT_METAL_TRACE_FUNCTION_ENTRY();
 
     auto buffer = std::make_shared<Buffer>(BufferImpl(
@@ -607,7 +633,10 @@ std::shared_ptr<Buffer> BufferImpl::create_owning(
         return buffer;
     }
 
+    // The allocator reads the ranges while it places the buffer; they describe this moment only.
+    buffer->impl().per_core_extra_occupied_ranges_ = std::move(per_core_extra_occupied_ranges);
     buffer->impl().allocate_impl(*buffer);
+    buffer->impl().per_core_extra_occupied_ranges_.clear();
 
     LIGHT_METAL_TRACE_FUNCTION_CALL(
         CaptureBufferCreate,

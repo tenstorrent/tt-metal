@@ -5,6 +5,7 @@
 #include "ttnn/global_semaphore.hpp"
 
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/experimental/per_core_allocation/global_semaphore.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
@@ -21,6 +22,16 @@ GlobalSemaphore create_global_semaphore(
         cores,
         initial_value,
         buffer_type);
+}
+
+GlobalSemaphore create_per_core_global_semaphore(
+    MeshDevice* mesh_device,
+    const CoreRangeSet& cores,
+    uint32_t initial_value,
+    const std::optional<tt::tt_metal::distributed::MeshCoordinate>& device_coord) {
+    auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.create_per_core_global_semaphore");
+    return tt::tt_metal::experimental::per_core_allocation::CreatePerCoreGlobalSemaphore(
+        ttnn::core::current_mesh_command_queue(*mesh_device), cores, initial_value, device_coord);
 }
 
 tt::tt_metal::DeviceAddr get_global_semaphore_address(const GlobalSemaphore& global_semaphore) {

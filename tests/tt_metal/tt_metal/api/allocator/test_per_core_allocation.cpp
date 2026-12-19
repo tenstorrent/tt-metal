@@ -19,12 +19,14 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/global_semaphore.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -781,6 +783,186 @@ TEST_F(PerCoreAllocationTest, ClosedSubmeshFreesPerCoreAllocationOnOpenParent) {
         auto reallocated = distributed::MeshBuffer::create(buffer_config, local_config, parent.get());
         EXPECT_EQ(per_core::get_per_core_address(*reallocated, coord, core), address);
     }
+}
+
+// ================== Per-core buffers at one common address ==================
+
+// A per-core global semaphore reserves L1 only on its own cores, at the address it reports, and holds its value
+// there. Its copies share the reservation, and the last one to go frees it.
+TEST_F(PerCoreAllocationTest, PerCoreGlobalSemaphoreReservesOnlyItsCores) {
+    auto md = this->devices_[0];
+    const distributed::MeshCoordinate coord(0, 0);
+    ASSERT_GE(md->compute_with_storage_grid_size().x, 3);
+
+    const std::vector<CoreCoord> semaphore_cores{CoreCoord(0, 0), CoreCoord(1, 0)};
+    const CoreCoord other_core(2, 0);
+    const CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0)));
+    const auto baseline_first = per_core::get_l1_occupied_ranges(*md, coord, semaphore_cores[0]);
+    const auto baseline_second = per_core::get_l1_occupied_ranges(*md, coord, semaphore_cores[1]);
+    const auto baseline_other = per_core::get_l1_occupied_ranges(*md, coord, other_core);
+    const auto device_id = internal::get_device(*md, coord)->id();
+
+    {
+        const uint32_t initial_value = 7;
+        const uint32_t reset_value = 9;
+        auto semaphore = per_core::CreatePerCoreGlobalSemaphore(*md, cores, initial_value);
+        const DeviceAddr address = semaphore.address();
+        const DeviceAddr end = address + sizeof(uint32_t);
+        EXPECT_GT(address, 0u) << "0 means the semaphore reported no address";
+        EXPECT_LE(end, md->l1_size_per_core());
+        EXPECT_EQ(address % MetalContext::instance().hal().get_alignment(HalMemType::L1), 0u);
+
+        for (const auto& core : semaphore_cores) {
+            EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, core), address, end)) << core.str();
+        }
+        EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, other_core), baseline_other)
+            << "the semaphore also occupies L1 on a core it was not created on";
+
+        auto read_value = [&](const CoreCoord& core) {
+            return MetalContext::instance()
+                .get_cluster()
+                .read_core(device_id, md->worker_core_from_logical_core(core), address, sizeof(uint32_t))[0];
+        };
+        distributed::Synchronize(*md, std::nullopt);
+        for (const auto& core : semaphore_cores) {
+            EXPECT_EQ(read_value(core), initial_value) << core.str();
+        }
+        semaphore.reset_semaphore_value(reset_value);
+        distributed::Synchronize(*md, std::nullopt);
+        for (const auto& core : semaphore_cores) {
+            EXPECT_EQ(read_value(core), reset_value) << core.str();
+        }
+
+        {
+            GlobalSemaphore copy = semaphore;
+            EXPECT_EQ(copy.address(), address);
+        }
+        EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, semaphore_cores[0]), address, end))
+            << "destroying a copy freed the L1 the original still uses";
+    }
+
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, semaphore_cores[0]), baseline_first);
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, semaphore_cores[1]), baseline_second);
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, other_core), baseline_other);
+}
+
+// The form scoped to one device behaves the same on the one device of a unit mesh.
+TEST_F(PerCoreAllocationTest, PerCoreGlobalSemaphoreOnOneDevice) {
+    auto md = this->devices_[0];
+    const distributed::MeshCoordinate coord(0, 0);
+    ASSERT_GE(md->compute_with_storage_grid_size().x, 2);
+
+    const CoreCoord semaphore_core(0, 0);
+    const CoreCoord other_core(1, 0);
+    const auto baseline = per_core::get_l1_occupied_ranges(*md, coord, semaphore_core);
+    const auto baseline_other = per_core::get_l1_occupied_ranges(*md, coord, other_core);
+    const auto device_id = internal::get_device(*md, coord)->id();
+
+    {
+        const uint32_t initial_value = 3;
+        const uint32_t reset_value = 4;
+        auto semaphore =
+            per_core::CreatePerCoreGlobalSemaphore(*md, CoreRangeSet(CoreRange(semaphore_core)), initial_value, coord);
+        const DeviceAddr address = semaphore.address();
+        EXPECT_GT(address, 0u) << "0 means the semaphore reported no address";
+        EXPECT_TRUE(covers(
+            per_core::get_l1_occupied_ranges(*md, coord, semaphore_core), address, address + sizeof(uint32_t)));
+        EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, other_core), baseline_other);
+
+        auto read_value = [&]() {
+            return MetalContext::instance()
+                .get_cluster()
+                .read_core(device_id, md->worker_core_from_logical_core(semaphore_core), address, sizeof(uint32_t))[0];
+        };
+        distributed::Synchronize(*md, std::nullopt);
+        EXPECT_EQ(read_value(), initial_value);
+        semaphore.reset_semaphore_value(reset_value);
+        distributed::Synchronize(*md, std::nullopt);
+        EXPECT_EQ(read_value(), reset_value);
+    }
+
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, semaphore_core), baseline);
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, other_core), baseline_other);
+}
+
+// Two cores whose highest free L1 address differs still get one address from create_at_common_address, and a
+// semaphore over them reports an address that is reserved on both. A plain per-core buffer gets two addresses.
+TEST_F(PerCoreAllocationTest, CommonAddressWhenCoresHoldDifferentL1) {
+    auto md = this->devices_[0];
+    auto* device = md->impl().get_devices()[0];
+    const distributed::MeshCoordinate coord(0, 0);
+    ASSERT_GE(md->compute_with_storage_grid_size().x, 2);
+    const CoreCoord first(0, 0);
+    const CoreCoord second(1, 0);
+
+    // Occupy L1 on the first core only.
+    ShardSpecBuffer blocker_spec(
+        CoreRangeSet(CoreRange(first)), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {1, 1});
+    auto blocker_args = BufferShardingArgs(blocker_spec, TensorMemoryLayout::HEIGHT_SHARDED);
+    per_core::set_per_core_allocation(blocker_args, true);
+    auto blocker = BufferImpl::create(device, PAGE_SIZE, PAGE_SIZE, BufferType::L1, blocker_args);
+    const DeviceAddr blocker_addr = per_core::get_per_core_address(*blocker, first);
+    const DeviceAddr blocker_end = blocker_addr + blocker->aligned_size_per_bank();
+    ASSERT_FALSE(overlaps_any(per_core::get_l1_occupied_ranges(*md, coord, second), blocker_addr, blocker_end));
+    const auto baseline_first = per_core::get_l1_occupied_ranges(*md, coord, first);
+    const auto baseline_second = per_core::get_l1_occupied_ranges(*md, coord, second);
+
+    CoreRange core_range(first, second);
+    ShardSpecBuffer shard_spec(CoreRangeSet(core_range), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
+    auto sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
+    per_core::set_per_core_allocation(sharding_args, true);
+    const distributed::DeviceLocalBufferConfig local_config{
+        .page_size = PAGE_SIZE, .buffer_type = BufferType::L1, .sharding_args = sharding_args};
+    const distributed::ReplicatedBufferConfig buffer_config{.size = 2 * PAGE_SIZE};
+
+    {
+        // The premise of the test: left alone, the two cores place the same buffer at different addresses.
+        auto plain = distributed::MeshBuffer::create(buffer_config, local_config, md.get());
+        ASSERT_NE(
+            per_core::get_per_core_address(*plain, coord, first),
+            per_core::get_per_core_address(*plain, coord, second));
+    }
+
+    {
+        auto common = per_core::create_at_common_address(buffer_config, local_config, md.get());
+        const DeviceAddr address = common->address();
+        const DeviceAddr end = address + PAGE_SIZE;
+        EXPECT_GT(address, 0u);
+        EXPECT_EQ(per_core::get_per_core_address(*common, coord, first), address);
+        EXPECT_EQ(per_core::get_per_core_address(*common, coord, second), address);
+        EXPECT_FALSE(address < blocker_end && blocker_addr < end) << "placed over the buffer already on the first core";
+        EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, first), address, end));
+        EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, second), address, end));
+
+        // The form scoped to one device gives the same kind of buffer.
+        auto on_one_device = per_core::create_at_common_address(buffer_config, local_config, md.get(), coord);
+        const DeviceAddr one_device_address = on_one_device->address();
+        EXPECT_NE(one_device_address, address);
+        EXPECT_EQ(per_core::get_per_core_address(*on_one_device, coord, first), one_device_address);
+        EXPECT_EQ(per_core::get_per_core_address(*on_one_device, coord, second), one_device_address);
+    }
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, first), baseline_first);
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, second), baseline_second);
+
+    {
+        auto semaphore =
+            per_core::CreatePerCoreGlobalSemaphore(*md, CoreRangeSet(core_range), /*initial_value=*/uint32_t{0});
+        const DeviceAddr address = semaphore.address();
+        const DeviceAddr end = address + sizeof(uint32_t);
+        EXPECT_FALSE(address < blocker_end && blocker_addr < end) << "placed over the buffer already on the first core";
+        EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, first), address, end));
+        EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, second), address, end));
+    }
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, first), baseline_first);
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, second), baseline_second);
+
+    // Only a per-core L1 buffer can be asked for.
+    const distributed::DeviceLocalBufferConfig lockstep_config{
+        .page_size = PAGE_SIZE,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED)};
+    EXPECT_ANY_THROW(per_core::create_at_common_address(buffer_config, lockstep_config, md.get()));
+    EXPECT_EQ(per_core::get_l1_occupied_ranges(*md, coord, first), baseline_first);
 }
 
 using OccupiedRangesLockstepModeTest = MeshDeviceSingleCardBufferFixture;
