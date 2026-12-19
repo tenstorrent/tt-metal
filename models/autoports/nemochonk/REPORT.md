@@ -1,4 +1,4 @@
-Current item: Compare expert assignment by lane and paired DSA scans | Started 2026-12-19T00:12:18Z | Next: Full-model teacher and batched projection selection | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Test deeper recurrent reads and on-chip expert input reuse | Started 2026-12-19T00:14:10Z | Next: Verify normalization and select the standard accuracy profile | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1696,3 +1696,18 @@ Paired B1 eight-layer expected saving about 19 µs at 32K, estimate
 over compact, which gives a 10 ms projection across 28 layers.
 Prefix reads lose at least their 0.60 ms saving in planner time.
 Use norm24 with affinity as in tt/moe/prompt/pipeline.md.
+
+00:14 UTC. 1797639082 b5d2841220 took 113 s (0.0314 h) for the four
+B16 paired runs. Forward and sampled decode logits (4,194,304 values
+apiece), selections (107,520) and tokens identical. Sampled control
+21.8472 ms, row10 21.7753, row12 21.7478, row12_stripe 21.7480.
+Recurrent layer 125.36→122.56 µs, versus isolated 5.8 µs potential.
+Use row12 on the 16-user service for the HTTP comparison. Paired
+expert trace next, predicted ~10 ms T4096 from the norm change with
+0–12 ms additional from affinity. Estimate 0.08 h, CPU + replay.
+
+1797639195 b5c31baa58 14 s. Diagnostic timer fix works for all four
+batched widths at L5 and L27, exact expert sets on full and traced
+paths. I supplied 67 as the last checkpoint index instead of 66.
+The type assertion rejected that index before running a layer.
+Recheck the whole matrix using checkpoint 66 (execution index 67).

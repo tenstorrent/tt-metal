@@ -88,6 +88,12 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(variants[key], dict(variants["split_tilize"], lane_reuse=n))
             self.assertEqual(available()[key], variants[key])
 
+        self.assertEqual(variants["norm24"], dict(variants["reuse96"], norm_l1=24))
+        for n in (2, 4, 8):
+            key = f"prefer{n}"
+            self.assertEqual(variants[key], dict(variants["norm24"], prefer_lane=n))
+            self.assertEqual(available()[key], variants[key])
+
     def test_channels(self):
         from .read_channels import CHANNELS, available, channel_schedules, local_schedules
 

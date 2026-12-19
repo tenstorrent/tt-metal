@@ -53,10 +53,13 @@ def channel_schedules():
 def pipeline_schedules():
     control = channel_schedules()["all_late2"]
     both = dict(control, packed_split=True, tilize_latent=True, compact_split=True)
+    local = dict(both, lane_reuse=96, norm_l1=24)
     return {
         "all_late2": control,
         "split_tilize": both,
         **{f"reuse{n}": dict(both, lane_reuse=n) for n in (64, 96)},
+        "norm24": local,
+        **{f"prefer{n}": dict(local, prefer_lane=n) for n in (2, 4, 8)},
     }
 
 
