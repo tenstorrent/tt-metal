@@ -64,6 +64,8 @@ def _parse_header_step(header: Mapping[str, Any], directory: str) -> int:
     raw_step = header["step"]
     if isinstance(raw_step, bool) or not isinstance(raw_step, int):
         raise ValueError(f"checkpoint header 'step' in {directory!r} must be an int, got {raw_step!r}")
+    if raw_step < 0:
+        raise ValueError(f"checkpoint header 'step' in {directory!r} must be non-negative, got {raw_step}")
     return int(raw_step)
 
 
@@ -150,8 +152,9 @@ class DcpCheckpointing:
         return self.load(trainer, path)
 
     @staticmethod
-    def latest(checkpoint_dir: str, prefix: str = "") -> str | None:
+    def latest(checkpoint_dir: str | os.PathLike, prefix: str = "") -> str | None:
         """The newest complete checkpoint of a run in *checkpoint_dir*, or None; a save cut short is skipped."""
+        checkpoint_dir = os.fspath(checkpoint_dir)
         if not os.path.isdir(checkpoint_dir):
             return None
         return dcp.find_latest(checkpoint_dir, prefix)
