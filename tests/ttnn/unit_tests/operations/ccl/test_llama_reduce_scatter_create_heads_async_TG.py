@@ -40,6 +40,49 @@ else:
     WRAP_MESH = True
 
 
+@pytest.mark.parametrize("mesh_device", [(1, 2)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize(
+    "num_heads, error_message",
+    [
+        (2**32 - 2, "exceeds the input width"),
+        (0, "num_heads must be greater than 0"),
+    ],
+    ids=["wrapped_head_count", "zero_query_heads"],
+)
+def test_rs_create_heads_rejects_invalid_head_count(mesh_device, num_heads, error_message, expect_error):
+    mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+    input_tensor = ttnn.from_torch(
+        torch.zeros((1, 1, 64, 1280), dtype=torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=mapper,
+    )
+    packet_buffer = ttnn.from_torch(
+        torch.zeros((1, 1, 32, 32), dtype=torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=mapper,
+    )
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    semaphore = ttnn.create_global_semaphore(mesh_device, cores, 0)
+
+    with expect_error(RuntimeError, error_message):
+        ttnn.experimental.llama_rs_create_heads(
+            input_tensor,
+            packet_buffer,
+            3,
+            semaphore,
+            ttnn.SubDeviceId(0),
+            cluster_axis=1,
+            mesh_device=mesh_device,
+            topology=ttnn.Topology.Linear,
+            num_links=1,
+            num_heads=num_heads,
+            num_kv_heads=1,
+        )
+
+
 def gen_tensor(dim, height, width, num_devices_scatter, num_devices_fracture, num_cores, scheme="random"):
     factor = 1
     shard_height = height // num_devices_scatter
