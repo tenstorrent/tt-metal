@@ -102,6 +102,28 @@ class Release(unittest.TestCase):
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
 
+    def test_turns_scheduler_features(self):
+        from .check_turns import server_flags
+
+        for name in release.SESSIONS:
+            for inline in (False, True):
+                for reserve in (False, True):
+                    mod, cmd = release.command(release.options(["turns", "--profile", name, "--load-log", "/example"]))
+                    cmd = [x for x in cmd if x not in ("--prefix-inline", "--prefix-reserve")]
+                    if inline:
+                        cmd.append("--prefix-inline")
+                    if reserve:
+                        cmd.append("--prefix-reserve")
+                    args = parsed(mod, cmd)
+                    flags = server_flags(args)
+                    opt = launch.options(flags)
+                    self.assertEqual(
+                        (opt.prefix_slots, opt.prefix_consumed, opt.prefix_inline, opt.prefix_reserve),
+                        (32, True, inline, reserve),
+                    )
+                    for flag in ("--prefix-inline", "--prefix-reserve", "--prefix-consumed", "--prefix-slots"):
+                        self.assertEqual(flags.count(flag), int(bool(getattr(opt, flag[2:].replace("-", "_")))))
+
     def test_supplemental_replays(self):
         for profile in release.SESSIONS:
             mod, cmd = release.command(release.options(["tool-replay", "--profile", profile]))
@@ -409,7 +431,8 @@ class Release(unittest.TestCase):
                             launch_flags.extend(["--prefix-slots", str(obj.prefix_slots)])
                             if mod == "check_turns":
                                 self.assertTrue(obj.prefix_consumed)
-                                launch_flags.append("--prefix-consumed")
+                                launch_flags += feature_flags(obj)
+                                self.assertIn("--prefix-consumed", launch_flags)
                             else:
                                 launch_flags += feature_flags(obj)
                         opt = launch.options(launch_flags)

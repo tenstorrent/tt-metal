@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Barrier
 
 from ..eval.common import dump
-from ..tt.cache_size import BLOCK, service_pool
+from ..tt.cache_size import BLOCK, feature_flags, service_pool
 from .analyze import lines
 from .check_long import difference, request
 from .check_prefix import reset
@@ -100,6 +100,10 @@ def probe(base, waves, args, stats):
         raise AssertionError("Unexpected prefill recomputation")
 
 
+def server_flags(args):
+    return [*flags(args), "--dev-mode", "--prefix-slots", str(args.prefix_slots), *feature_flags(args)]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     settings(p, users=8, context=131072)
@@ -107,6 +111,7 @@ def main():
     p.add_argument("--prefix-slots", type=int, default=32)
     p.add_argument("--prefix-consumed", action="store_true")
     p.add_argument("--prefix-inline", action="store_true")
+    p.add_argument("--prefix-reserve", action="store_true")
     p.add_argument("--generate", type=int, default=24)
     p.add_argument("--stagger-ms", type=int, default=7)
     p.add_argument("--timeout", type=int, default=600)
@@ -120,11 +125,7 @@ def main():
     waves = plan(turns, args.users, args.context, args.generate)
     if len(waves) * args.users <= args.prefix_slots:
         p.error("Choose enough turns to exceed the snapshot capacity")
-    launch = [*flags(args), "--dev-mode", "--prefix-slots", str(args.prefix_slots)]
-    if args.prefix_consumed:
-        launch.append("--prefix-consumed")
-    if args.prefix_inline:
-        launch.append("--prefix-inline")
+    launch = server_flags(args)
     print("launch", launch, flush=True)
     print(
         "warm and cold prompt rows",

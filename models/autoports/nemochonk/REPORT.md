@@ -1,4 +1,4 @@
-Current item: Verify pending reruns and quantify the remaining session accuracy defect | Started 2026-12-19T13:33:04Z | Next: Fix release presets for candidate testing | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
+Current item: Propagate reservation and inline prefix settings to the five-turn replay | Started 2026-12-19T13:36:13Z | Next: Confirm short and medium expert timings and plan release controls | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2382,3 +2382,13 @@ The host reached its 64-session limit. Before lock acquisition two waiting proce
 1797687036 (.0120 h), B16. All 60 comparisons had 16/16 matching expert sets. L5/L66 deep control 523.316/416.210 µs (mean of brackets). Transfer 2 513.848/402.172 µs and transfer 10 515.651/401.801 µs. Splitting in halves projects .329 ms across 28 layers. Unmarked full trace queued against the same routes.
 
 1797687080 (.0470 h), direct fp32 prompt update vs 1797673408. All 2770 teacher rows bitwise equal to cold replay and earlier fp32 delivery. Independent report_sessions.py correctly returned failure. Mean/p95 KL and top-1. Short from 128 .001399/.005161 and 99.44%, 32768 .001732/.005366 and 98.13%, complete 720-token tool reply .001923/.009767 and 98.61%. Failing 33811 agent .002204/.010655 and 98.83%, complete 128-token tool control .004715/.025123 and 98.44%, clipped 514-token stress .215582/.887531 and 90.86%. Reject this change to default precision. Replaying the same rows with a new delivery method leaves the errors unchanged. Audit and reconstruction .025 h vs .04 h estimated.
+
+### Reservation parity between replay and serving
+
+155c6c970a4 direct comparison failures above. Restored both missing comparison payloads through the job supervisor, with the DSA tie and paired windows and the early QK unmarked test conditional on their respective isolated successes. The new scanner waiter is present in the lock queue. Follow the jobs through execution before taking credit.
+
+The turnover harness carried inline and consumed options explicitly but lacked the active decode reservation. Forward the shared feature list including the reservation flag. Tests parse the actual replay arguments and the same server flags in both conversation profiles with both options independently on and off. Check each flag count and resolved values. 435+8 passed. .025 h vs .05 h estimated. No default policy change.
+
+1797687249 (.0249 h), feed-ahead with pack blend, all eight rank and attention comparisons exact. Mean T512 at P811008 6.44464 ms vs 1797686782 6.50651 ms, .06187 ms saved. 1797687339 (.0047 h) normalized W1 cadence T4096 4.0217 ms, window agreement through 511 and the next empty tail. 1797687356 (.0083 h), T128 24 exact expert snapshots. Hold-early 1475.569/857.432 µs vs dot-five-all 1544.602/924.982 on layers 5/27. Estimate 1.91 ms across 28, requires full measurement.
+
+1797687387 (.0164 h), 48 dense outputs with identical replay. Pipeline 1→18 T128/T512/T4096 four-layer means 373.15→337.01, 704.43→672.80, 4035.51→3886.78 µs. At depth 18 alias increased total time .74, 5.74, 42.32 µs respectively. Keep depth 18 and decline alias.
