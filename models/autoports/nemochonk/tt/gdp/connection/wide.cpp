@@ -65,6 +65,14 @@ void kernel_main() {
 #else
         const uint32_t wave = rows;
 #endif
+#ifdef DSA_FIRST_256
+        // All twelve mixes above belong to the next 384-row window.
+        // Only the preceding eight rows per helper have TP arrivals.
+        static_assert(get_compile_time_arg_val(0) && get_compile_time_arg_val(2) == 32);
+        constexpr uint32_t combines = 256 / 32;
+#else
+        const auto combines = count;
+#endif
         uint32_t consumed = 0;
         for (uint32_t start = 0; start < rows; start += wave) {
             bool last = start + wave >= rows;
@@ -81,9 +89,9 @@ void kernel_main() {
             // The last iteration also drains the partial final panel.
 #ifdef NEMO_GDP_EXTRA_LAG
             const uint32_t published = start > NEMO_GDP_EXTRA_LAG ? start - NEMO_GDP_EXTRA_LAG : 0;
-            const uint32_t end = last ? count : published / 32;
+            const uint32_t end = last ? combines : published / 32;
 #else
-            uint32_t end = last ? count : start / 32;
+            const uint32_t end = last ? combines : start / 32;
 #endif
             if (consumed < end) {
                 compute_kernel_hw_startup(received, res, out);

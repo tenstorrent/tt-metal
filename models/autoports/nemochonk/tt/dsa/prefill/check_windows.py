@@ -89,6 +89,7 @@ def check(mesh, ckpt, args):
             pair.stage.retain_down = False
             pair.stage.stash_up = 0
             pair.stage.tiled_up = False
+            pair.stage.join_first = False
             pair.stage.share_short = False
             pair.stage.local_kv = False
             pair.stage.spare_kv = False
@@ -221,7 +222,17 @@ def check(mesh, ckpt, args):
         return src, dst, cache, run, (update, normalized)
 
     pair_probe = None
-    if args.paired_tiles:
+    if args.paired_first:
+        from . import adjacent
+        from .time_first import TimingFirst
+
+        pair_probe = TimingFirst()
+        with patch.object(adjacent, "sequence", pair_probe.observe), patch.object(adjacent, "bind", pair_probe.capture):
+            variants = [setup(piece, True), setup(rows, False)]
+        with patch.object(DSA, "join_first", False):
+            sibling.append(setup(rows, False))
+        assert variants[1][3].overlaps == 10 and sibling[0][3].overlaps == 9
+    elif args.paired_tiles:
         from . import adjacent
         from .time_tiles import TimingTiles
 
@@ -336,6 +347,7 @@ def check(mesh, ckpt, args):
                 or args.paired_kv_phase
                 or args.paired_depth
                 or args.paired_fold
+                or args.paired_first
                 or args.paired_tiles
             ):
                 assert len(values) == 4 and all(
@@ -355,7 +367,7 @@ def check(mesh, ckpt, args):
             for op in [*variants[1][3].parts, probe.alone, sibling[0][3].parts[1]]:
                 traces.append(rt.capture(op))
         lengths = {0, 1, min(rows, 513), rows - 7, rows}
-        if args.paired_tiles:
+        if args.paired_first or args.paired_tiles:
             lengths.update((255, 256, 640, 641, 3712, 3713))
         if args.roll_six:
             lengths.update((rows - WINDOW, rows - 128))
@@ -391,6 +403,7 @@ def check(mesh, ckpt, args):
                             or args.paired_kv_phase
                             or args.paired_depth
                             or args.paired_fold
+                            or args.paired_first
                             or args.paired_tiles
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
@@ -444,6 +457,8 @@ def check(mesh, ckpt, args):
                 )
             elif args.paired_depth:
                 tests.append(("single-block credits", rows))
+            elif args.paired_first:
+                tests.append(("serial first", rows))
             elif args.paired_tiles:
                 tests.append(("ordinary W1", rows))
             elif args.paired_kv_phase:
@@ -556,7 +571,28 @@ def main():
     p.add_argument("--paired-bins", action="store_true", help="Time the cutoff with and without --idle-bins")
     p.add_argument("--paired-depth", action="store_true", help="Time three-block credits beside single-block credits")
     p.add_argument("--paired-tiles", action="store_true", help="Time ordinary W1 beside --tiled-up")
+    p.add_argument(
+        "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
+    )
     args = p.parse_args()
+    if args.paired_first and (
+        any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_first")
+        or args.time_pair
+        or args.roll_six
+        or args.six_core
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.tiled_up
+        or not DSA.join_first
+        or not DSA.overlap_projections
+        or DSA.long_shards
+        or not DSA.windows384
+    ):
+        p.error("--paired-first requires --join-first on standard BF16 T4096 without other probes")
+    if DSA.join_first and args.paired_tiles:
+        p.error("Use --paired-first for the asymmetric projection pair")
     if args.paired_tiles and (
         any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_tiles")
         or args.time_pair

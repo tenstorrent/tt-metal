@@ -84,6 +84,7 @@ class DSA:
     retain_down = False
     stash_up = 0
     tiled_up = False
+    join_first = False
     row_max = False
     screen_bands = False
     early_stream = False

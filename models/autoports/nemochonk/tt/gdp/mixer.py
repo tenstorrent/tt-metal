@@ -867,6 +867,19 @@ class ProjectionPair:
                 from ..dsa.prefill.adjacent import bind
 
                 run.overlap = lambda: bind(self, args, wide, row_offset)
+            if (
+                fast_dsa
+                and stage.overlap_projections
+                and stage.join_first
+                and rows == 256
+                and row_offset == 0
+                and attention_offset is None
+            ):
+                from ..dsa.prefill.adjacent import bind
+
+                # Called only for the full 4096-row split after all windows
+                # have been bound. W2 still consumes only these 256 rows.
+                run.join_first = lambda: bind(self, (*args[:4], 384), wide, 0, first256=True)
         else:
             tiled = None
             helpers = None

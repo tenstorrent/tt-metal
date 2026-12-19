@@ -12,8 +12,8 @@ from ...gdp.prefill_op import cb, core_set
 
 
 def sequence(sizes, windows):
-    # Preserve all attention calls in order. A lone window and each
-    # irregular boundary retain the existing three-program schedule.
+    # Keep all attention calls in order. The 4096-row launch can pair
+    # the initial 256/384 boundary as well as the nine equal pairs.
     ops = []
     skip_up = False
     for i, window in enumerate(windows):
@@ -21,12 +21,16 @@ def sequence(sizes, windows):
         if not skip_up:
             ops.append(up)
         ops.append(attention)
+        if i == 0 and sizes == [256] + [384] * 10 and hasattr(window, "join_first"):
+            ops.append(window.join_first())
+            skip_up = True
+            continue
         skip_up = i + 1 < len(sizes) and sizes[i] == sizes[i + 1] and hasattr(window, "overlap")
         ops.append(window.overlap() if skip_up else down)
     return ops
 
 
-def bind(pair, args, wide, offset, *, diagnostic=None):
+def bind(pair, args, wide, offset, *, diagnostic=None, first256=False):
     """Return one traceable generic_op. No KV or attention data is recomputed."""
     exchange, res, update, out = wide
     x, projected, mixed, partial, rows = args
@@ -58,6 +62,11 @@ def bind(pair, args, wide, offset, *, diagnostic=None):
 
     sync = Sync(mesh, counters=2)
     tiled = rows == 384 and stage.tiled_up
+    previous = 256 if first256 else rows
+    if first256:
+        assert tiled and stage.join_first and not offset and rows == 384
+        assert projected.shape[-2] >= rows and min(partial.shape[-2], mixed.shape[-2]) >= previous
+        assert len(exchange.senders) == 2
     if tiled:
         from . import tiled_up
 
@@ -80,6 +89,7 @@ def bind(pair, args, wide, offset, *, diagnostic=None):
     assert len(edge.helpers) == 32
     edge.panels = edge.rowwise = edge.next_entry = True
     edge.row_offset = offset
+    edge.dsa_first256 = first256
     edge.local_x = core_set(pair.workers + norm)
     edge.pull_rows, edge.publish_rows = stage.pull_rows, stage.publish_rows
     sync.pipeline("entry", edge.helpers, "qnorm")
@@ -93,13 +103,13 @@ def bind(pair, args, wide, offset, *, diagnostic=None):
     # they normalize the next window the senders fill CB4 with rank
     # partials. The helpers then consume CB4 in the original rank order.
     parts = [
-        stage.qnorm(x, rows, sync, row_offset=offset + rows, helpers=edge.helpers, workers=norm),
+        stage.qnorm(x, rows, sync, row_offset=offset + previous, helpers=edge.helpers, workers=norm),
         (
             tiled_up.fragment(pair, args, edge.helpers, norm, sync)
             if tiled
-            else pair.fragment(*args, 0, 1, sync, helpers=edge.helpers, norm_helpers=norm, row_offset=offset + rows)
+            else pair.fragment(*args, 0, 1, sync, helpers=edge.helpers, norm_helpers=norm, row_offset=offset + previous)
         ),
-        down.fragment(*args, 1, 2, sync),
+        down.fragment(*args[:4], previous, 1, 2, sync),
     ]
     if tiled:
         qreader = parts[0][0][0]

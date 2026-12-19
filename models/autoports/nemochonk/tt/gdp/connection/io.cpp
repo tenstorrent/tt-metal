@@ -30,6 +30,14 @@ void kernel_main() {
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
     const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
     const uint32_t links = get_arg_val<uint32_t>(7);
+#ifdef DSA_FIRST_256
+    static_assert(entry && exit && workers == 32);
+    // The first TP bundle has eight rows per worker. Entry still
+    // normalizes twelve rows starting immediately after that bundle.
+    constexpr uint32_t prior_rows = 256;
+#else
+    [[maybe_unused]] const auto prior_rows = rows;
+#endif
 #ifdef NEMO_ROW_READY
     // CB53 holds one private, cache-line-aligned arrival counter per row.
     // Peer writes cannot start until registration and the global barrier.
@@ -72,7 +80,7 @@ void kernel_main() {
 #ifdef NEMO_GDP_CADENCE
         stamps.wave(4 + i % 64 / 32, i);
 #endif
-        if (i + workers >= rows) {
+        if (i + workers >= prior_rows) {
             stamps.mark(2);
         }
 #endif
@@ -144,7 +152,7 @@ void kernel_main() {
 #elif defined(DSA_NEXT_ENTRY)
             // W1 of window n+1 is independent of the TP output of
             // window n. Exit still reads its original row below.
-            read_res(i + rows);
+            read_res(i + prior_rows);
 #else
             read_res(i);
 #endif
@@ -325,7 +333,7 @@ void kernel_main() {
         noc_semaphore_wait(ready, count * (1 + 3 * packets));
         stamps.mark(2);
 #endif
-        for (uint32_t i = first; i < rows; i += workers) {
+        for (uint32_t i = first; i < prior_rows; i += workers) {
             reduce_row(i);
         }
     }

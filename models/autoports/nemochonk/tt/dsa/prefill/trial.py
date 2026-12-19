@@ -81,6 +81,7 @@ def main():
         "prefetch_panels",
         "retain_down",
         "tiled_up",
+        "join_first",
         "row_max",
         "screen_bands",
         "early_stream",
@@ -207,6 +208,8 @@ def main():
     DSA.stash_up = a.stash_up
     if a.stash_up and not a.overlap_projections:
         p.error("Adjacent input weight caching requires --overlap-projections")
+    if a.join_first and not a.tiled_up:
+        p.error("--join-first requires --tiled-up")
     if a.tiled_up and (
         not a.windows384
         or not a.overlap_projections

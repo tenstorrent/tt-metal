@@ -1,4 +1,4 @@
-Current item: Keep DSA input weights resident across medium prompt windows | Started 2026-12-19T07:29:16Z | Next: Localize first tool control KL divergence | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Join DSA output for 256 rows with next 384-row input | Started 2026-12-19T07:30:45Z | Next: Score the HTTP tool response against fresh fp32 goldens | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1859,3 +1859,7 @@ Optional three blocks per counter, 15 instead of five physical buffers. Addition
 1797665173 full framing, restored 192, all 128 rows and terminal state exact vs cold. FP32 teacher target text 126/128 (98.44%), KL .004900/.025881 above .003/.010. Divergent token indices 62 and 115. 18 individual KL above .01, maximum .06977 at output 119. Unlike the truncated case this has valid framing, so confirm with served history and isolate compression, even though top-1 passes. .0345 h device. Estimate .12 h CPU investigation plus .05 h device per configuration.
 
 At P0 nine adjacent W2/W1 launches per layer account for ~44/76 ms (1797646683,1797648161). 609 µs control to ~406 with both omitted, ~67 µs available from W2 retention alone. Keep 288 BF16 W1 tiles per worker in L1, 48 activation tiles at a time, with entry and norm helpers placing input tiles. Target 110–165 µs per pair, 8–12 ms at T4096, preserving K order. 1296 rank mock descriptors, 712704 B maximum, 169.9M BF16 gathers, 497664 ordered tile MACs and 1.03M semaphore checks with UBSan, nine synthetic Blackhole objects. First candidate .15 h agent plus .014 integration vs original 1.5–2.5 h allowance. Estimate .025 h board smoke and .06 h full validation.
+
+#### 07:30 UTC • Mixed-width boundary
+
+d28afab69f0 345+8 checks passed. A 4096 prefix begins with 256 rows and then ten 384 windows on the short-context path. The first W2 can publish eight rows per helper concurrently with W1 consuming twelve, reducing the count to 23 programs without changing attention chunk sizes. Given 349–364 µs W1 and 368–381 µs W2 in 1797605626 at width 384, estimate another .12–.225 ms per layer, 1–1.8 ms/4096. Require all reference outputs and untouched tails. 144 rank descriptors, 48 bind_wide schedules, 256 splits, 3328 helper transfers under UBSan, four synthetic builds. Agent .14 h vs .30 h forecast for follow-on. Integration .01 h, estimate .02 h board. Separately running boundary rounding on the complete CPU tool exchange for a control, BF16 and 10/14 fraction bits, estimate .07 h CPU.

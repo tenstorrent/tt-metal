@@ -110,6 +110,7 @@ class Boundary:
         self.dsa_exit64 = False
         self.next_entry = False
         self.dsa_tiled_up = None
+        self.dsa_first256 = False
         self.extra_lag = 0
         self.entry_ahead = False
         self.mix_between = False
@@ -154,13 +155,19 @@ class Boundary:
         # Residuals carry three pages per token, gamma is shared, x and
         # update are single-page streams. Partial is always window-local.
         io = [t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (3, 0, 1, 1, 3))]
+        previous = 256 if self.dsa_first256 else rows
+        first_flags = []
+        if self.dsa_first256:
+            assert self.dsa_tiled_up is not None and self.next_entry and rows == 384
+            assert not self.row_offset and len(self.senders) == 2 and n == 32
+            first_flags = [("DSA_FIRST_256", "1")]
         if self.next_entry:
             assert self.entry and self.exit and self.panels and self.rowwise and not self.streaming
             assert self.local_x is not None and rows in (384, 512) and n == 32
             assert self.depth == rows // n and self.pull_rows <= 8 and not self.pair_entry
             # x belongs to the next window. update and out retain the
             # current window's offset and partial is window-local.
-            io[2] += row_offset_bytes(rows)
+            io[2] += row_offset_bytes(previous)
         for i, c in enumerate(self.helpers):
             rt[c.x][c.y] = [
                 *io,
@@ -253,6 +260,7 @@ class Boundary:
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
+                + first_flags
                 + ([("DSA_NEXT_ENTRY", "1")] if self.next_entry else [])
                 + ([("DSA_TILED_UP", "1")] if self.dsa_tiled_up is not None else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
@@ -274,6 +282,7 @@ class Boundary:
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
                 + precision
+                + first_flags
                 + ([("NEMO_PROMPT_GAINS", "1")] if self.fused_gains else [])
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
@@ -299,7 +308,7 @@ class Boundary:
             for link, core in enumerate(self.senders):
                 ts[core.x][core.y] = [
                     self.partial.buffer_address(),
-                    rows,
+                    previous,
                     link,
                     len(self.senders),
                     *self.sync(core, "publish"),
@@ -402,7 +411,7 @@ class Boundary:
                     args = ttnn.RuntimeArgs()
                     args[core.x][core.y] = [
                         rank,
-                        self.rows,
+                        256 if self.dsa_first256 else self.rows,
                         ttnn.get_global_semaphore_address(b.barrier),
                         sx.x,
                         sx.y,
