@@ -380,7 +380,7 @@ def main():
     p.add_argument(
         "--compare-hidden",
         nargs="?",
-        choices=("base", "transfer", "tagged", "prefix", "join", "drain"),
+        choices=("base", "transfer", "tagged", "prefix", "join", "drain", "odd"),
         const="base",
         help="Compare T4096 shared W1-W2 handoff and PACK or expansion transfers",
     )

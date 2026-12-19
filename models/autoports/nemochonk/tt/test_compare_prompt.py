@@ -161,6 +161,19 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_odd(self):
+        from .read_channels import available, odd_schedules
+
+        ref = available()["prefix32"]
+        cases = odd_schedules()
+        self.assertEqual(cases["prefix_repeat"], ref)
+        for step in (8, 16):
+            self.assertEqual(cases[f"lead{step}"], dict(ref, early_odd=step))
+        self.assertEqual(cases["shortcut20"], dict(ref, register_rms=(2, 0)))
+        self.assertEqual(cases["lead16_shortcut20"], dict(cases["shortcut20"], early_odd=16))
+        for key, value in cases.items():
+            self.assertEqual(available()[key], value)
+
     def test_drain(self):
         from .read_channels import available, drain_schedules
 

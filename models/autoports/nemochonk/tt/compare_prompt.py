@@ -148,6 +148,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tagged_schedules
 
             p.expert_schedules = tagged_schedules()
+        elif hidden == "odd":
+            from .read_channels import odd_schedules
+
+            p.expert_schedules = odd_schedules()
         elif hidden == "drain":
             from .read_channels import drain_schedules
 

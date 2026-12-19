@@ -133,6 +133,18 @@ def prefix_schedules():
     return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
 
 
+def odd_schedules():
+    base = prefix_schedules()["prefix32"]
+    return {
+        "prefix32": base,
+        "lead8": dict(base, early_odd=8),
+        "lead16": dict(base, early_odd=16),
+        "shortcut20": dict(base, register_rms=(2, 0)),
+        "lead16_shortcut20": dict(base, early_odd=16, register_rms=(2, 0)),
+        "prefix_repeat": base.copy(),
+    }
+
+
 def drain_schedules():
     base = prefix_schedules()["prefix32"]
     return {
@@ -178,5 +190,6 @@ def available():
         **tagged_schedules(),
         **prefix_schedules(),
         **drain_schedules(),
+        **odd_schedules(),
         **split_expansion_schedules(),
     }
