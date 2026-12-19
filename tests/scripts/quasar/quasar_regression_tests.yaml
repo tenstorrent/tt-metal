@@ -1076,8 +1076,8 @@ unit_tests_llk:
 
   # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite
   # and the tiny-tile matmul suite (every shape through the MOP and no-MOP kernels). MxFp4x2 is on
-  # LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block single-tile matmul skip on Quasar.
-  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*:Quasar/MatmulTinyTilesFixture.*"
+  # LLKQuasarMeshDeviceSingleCardFixture.
+  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreSingleTileComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreSingleBlockSingleTile*ComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*:Quasar/MatmulTinyTilesFixture.*"
     config: 1x3
     back2back: true
     env:
