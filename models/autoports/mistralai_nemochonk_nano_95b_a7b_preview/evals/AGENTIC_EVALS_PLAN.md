@@ -97,7 +97,7 @@ short. That gives about 45-75 min per trial, 1 h assumed.
 - `tbsci` (70 trials, k=1, N=8): about 9 h, plus image builds (local Dockerfiles, 1-10 min each, cached after the
   first build).
 - Disk: TB 4.1 pulls 2-8 prebuilt images per task (environment, verifier, sidecars): 157 Harbor images plus 2 others for
-  66 tasks. The 3 PoC tasks took 8.6 GB. All 63 tasks need roughly 150-200 GB; `evals/agentic/pull_images.sh` pulls them
+  66 tasks. The 3 PoC tasks took 8.6 GB. The first 41 images used about 90 GB of disk, so all 63 tasks need about 300-350 GB; `evals/agentic/pull_images.sh` pulls them
   ahead of time at one at a time, under Docker Hub's anonymous limit of 100 pulls/h, and stops below 150 GB free. TB-Science
   builds per trial: 0.5-1.5 GB per PoC image, so 70 tasks need roughly 50-100 GB of images and build cache. Harbor
   removes trial containers and images after each trial (`--delete`); the build cache stays.
