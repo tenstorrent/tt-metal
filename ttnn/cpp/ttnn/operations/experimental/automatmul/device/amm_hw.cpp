@@ -373,6 +373,16 @@ uint32_t mvmul_phases(Fidelity fid) {
     return 1;
 }
 
+bool tiny_pair_on() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("TINY_PAIR", "") != "0";
+        gen = g;
+    }
+    return on;
+}
+
 double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth, std::optional<bool> fast) {
     // MVMUL: th / 8 row groups x 4 face pairs x phases (16 / 32 / 64 cycles for 32-row tiles). Spec: ISA MVMUL on 8-row
@@ -382,11 +392,24 @@ double mm_pair_cycles(
     // MEAS_cp s7. DESIGN §1.6 "Unpack".
     const double ua = w_tile_bytes >= 2048 ? 17.0 : 16.0;
     const bool f = fast.has_value() ? *fast : (th == 32 && sw >= sh);
-    // 8 / 16-row activation tiles (FIT2c, DESIGN §2.48): the 32x32 weight tile's SrcA unpack (ua, measured above)
-    // or the MVMUL, + the per-subblock call C_SUB_CALL spread over the pairs, as the 32-row tiles (was 16.5 + 0.6 per
-    // pair, FITTED to probe p5). DESIGN §1.6.
-    if (th < 32) {
+    // 8 / 16-row activation tiles (TINY2, DESIGN.md 2.78; was FIT2c's max(ua, th / 8 x 4 x phases), which priced an
+    // 8-row HiFi2 pair at 17 cycles and an 8-row HiFi4 one at 17 against 22 / 46 measured). matmul_block on a th-row
+    // in0 tile (th <= 16: the "16x32" in0 class of llk_math_matmul.h) runs 8 MVMULs per fidelity phase, not th / 8 x 4,
+    // plus the partial-face MOP's per-phase turnaround: hw::C_TINY_PH[th] cycles per pair per phase (K, stamped). The
+    // unpacker (llk_unpack_AB_matmul: reuse_a = sw >= sh) binds only at LoFi or a 1 x 1 subblock: a wide subblock
+    // streams the weight tiles and unpacks the activation tile once per call row (C_TINY_UW + C_TINY_UA_ROW / sw), a
+    // tall one streams the activation tiles and reuses the weight tile down the column (C_TINY_UA_COL +
+    // C_TINY_UW_REUSE / sh), a 1 x 1 re-unpacks both per pair (ua + C_TINY_U11). + the per-subblock call as before.
+    // TINY10 (DESIGN.md 2.97): debug hook TINY_PAIR=0 prices the tiny pair as the head before 2.97 did (A / B only)
+    if (th < 32 && !tiny_pair_on()) {
         return std::max(ua, mv) + C_SUB_CALL / double(std::max<uint32_t>(1, sh * sw * kdepth));
+    }
+    if (th < 32) {
+        const double math = (th <= 8 ? C_TINY_PH8 : C_TINY_PH16) * double(mvmul_phases(fid));
+        const double un = (sh == 1 && sw == 1) ? ua + C_TINY_U11
+                          : sw >= sh           ? C_TINY_UW + C_TINY_UA_ROW / double(sw)
+                                               : C_TINY_UA_COL + C_TINY_UW_REUSE / double(sh);
+        return std::max(un, math) + C_SUB_CALL / double(std::max<uint32_t>(1, sh * sw * kdepth));
     }
     // sw = 1 re-unpacks the activation tile on every pair: +9 (25 at LoFi). Measured: probe p5; MEAS_cp s7 measures
     // +4.5 / +6.9 / +11.9 by format (bf16 / bf4 / bf8), so one value is a known simplification (CONSTANTS_REGISTER §1).

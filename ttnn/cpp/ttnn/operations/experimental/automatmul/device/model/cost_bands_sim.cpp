@@ -60,6 +60,43 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 
 namespace {
+// NAT14 (DESIGN.md 2.79): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
+// clk::duty_k at the FPU duty d = MVMUL cycles (hw::mvmul_pair_cycles: 8 x phases per pair) / those cycles. A tiny pair
+// runs ~24 cycles at HiFi2 (TINY2, QB2 292943) of which 16 are MVMULs: counting every cycle at the contour kernel's
+// duty over-stated the activity and solved the clock low. 32-row tiles: the cycles as before.
+// TINY4 (DESIGN.md 2.78 (b)): at the th-row pair's own measured power per busy cycle (clk::duty_k_th: by its FPU duty
+// and subblock class), not the 32-row table extrapolated below its lowest duty. sub: clk::sub_class of the compute's
+// subblock (bands_subblock).
+double tiny_busy(const WeightLayout& w, uint32_t th, double cyc, double pairs, int sub) {
+    if (th >= 32 || cyc <= 0.0 || !hw::tiny_pair_on()) {  // (TINY10 hook TINY_PAIR=0: every cycle at duty_k, as before)
+        return cyc;
+    }
+    const double d = pairs * double(hw::mvmul_pair_cycles(th, w.fidelity)) / cyc;
+    return cyc * clk::duty_k_th(dtype_name(w), fid_name(w.fidelity), d, th, sub);
+}
+// The compute's subblock of a member m_r x wd (DESIGN §2.3 Subblock): with spill sbw = the largest divisor of the width
+// <= 8, sbh <= sbw with sbh x sbw <= 8 (8 tiles = the full-sync fp32 Dst); without spill one subblock covers it
+std::pair<uint32_t, uint32_t> bands_subblock(uint32_t m_r, uint32_t wd, bool spill) {
+    if (!spill) {
+        return {m_r, wd};
+    }
+    uint32_t sbw = 1, sbh = 1;
+    for (auto d : hw::divisors(wd)) {
+        if (d <= 8) {
+            sbw = std::max(sbw, d);
+        }
+    }
+    for (auto d : hw::divisors(m_r)) {
+        if (d * sbw <= 8 && d <= sbw) {
+            sbh = std::max(sbh, d);
+        }
+    }
+    return {sbh, sbw};
+}
+int bands_sub_class(uint32_t m_r, uint32_t wd, bool spill) {
+    const auto [h, w] = bands_subblock(m_r, wd, spill);
+    return clk::sub_class(h, w);
+}
 
 using namespace detail_api;
 using opt = std::optional<double>;
@@ -1308,7 +1345,7 @@ void Sim::closed() {
             blk_c[wd] =
                 double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                 C::C_BLK_NOC;
-            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
         }
     }
     // ---- weight chains, one per reader class
@@ -1877,7 +1914,9 @@ void Sim::closed() {
         comp_end[m] = ce_at(m, nw - 1);
         // busy cycles for the TDP activity: every block's compute and every window's pack, times the class's member
         // count
-        busy += (double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd)) * mult.at(m);
+        busy += tiny_busy(w, th, double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd),
+                          double(int64_t(NB) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                mult.at(m);  // (NAT14: tiny tiles at their FPU duty)
     }
     for (int gi = 0; gi < int(groups.size()); ++gi) {
         groups[size_t(gi)].chunk_arr[nchunk - 1] = A(gi, nchunk - 1);
@@ -2126,7 +2165,7 @@ std::tuple<double, double, Detail> Sim::run() {
     for (const auto& [m, wd] : pl.member_w) {
         if (!blk_cyc.contains(wd)) {
             blk_cyc[wd] = double(int64_t(kb) * m_r * wd) * pair_cyc(wd) + C::C_BLK_NOC;
-            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
         }
     }
     for (uint32_t b0 = 0; b0 < NB; b0 += step) {
@@ -2166,7 +2205,8 @@ std::tuple<double, double, Detail> Sim::run() {
                 t0 = ce;
             }
             const double cyc = double(b1 - b0) * blk_cyc.at(wd) + pack.at(wd);
-            busy += cyc * mult.at(m);
+            busy += tiny_busy(w, th, cyc, double(int64_t(b1 - b0) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                    mult.at(m);  // (NAT14; TINY4: the subblock's class)
             ce = comp_end[m] = t0 + cyc / fk;
             for (uint32_t bb = b0; bb < b1; ++bb) {
                 pop.at(m)[bb] = ce;
@@ -2516,9 +2556,9 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         double cyc = double(int64_t(NB) * kb * m_r * wd) *
                          hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                      NB * C::C_BLK_NOC;
-        cyc += double(nwin * m_r * wd) * C::C_PACK_ACC;
+        cyc += double(nwin * m_r * wd) * C::pack_acc_cycles(pl.th);
         comp_max = std::max(comp_max, cyc);
-        busy += cyc;
+        busy += tiny_busy(w, pl.th, cyc, double(int64_t(NB) * kb * m_r * wd), clk::sub_class(sbh, sbw));  // (NAT14: as the estimate's)
         const auto bi = pl.member_of.at(m).second;
         if (!(ks > 1 && bi > 0)) {
             if (epi.bias) {  // NAT (as the output stage above)

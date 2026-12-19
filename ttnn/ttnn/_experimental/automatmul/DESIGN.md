@@ -16249,7 +16249,52 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   services rotate banks, and found nothing; a probe that settles F: F's pattern against the same streams 64 KB apart
   (other banks), same sources and depth.
 
+### 2.97 The tiny tiles' matmul priced as measured; the c_m40 cells (TINY10, 2026-12-19)
+
+Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpad/tiny10` (h: the offline harness with
+`T10_TERMS` / `T10_STRIPS` prints; grid: the tiny-tile grid, `cls.py` / `gain.py` move tables; gates_*.log).
+- **The miss (c_m40, Galaxy 297357).** Every c_m40 cell (M 40 in 8x32 tiles, bf16 HiFi4) picks BANDS P1 ks1 and runs
+  0.74-0.92 of its price: K3072 N4096 cs1 58.6 priced, 78.7 measured (tt 73.3); K1024 N16384 cs3 90.9 / 104.2 (tt
+  103.2); K4096 cs2 76.5 / 83.2; K2048 cs3 80.5 / 87.5; K8192 N2048 cs2 70.9 / 93.5.
+- **Mechanism: the 8 / 16-row pair.** `hw::mm_pair_cycles` priced a th < 32 pair as the 32-row form cut by rows,
+  max(unpack 17, th / 8 x 4 x phases): an 8-row HiFi4 pair 17 cycles. matmul_block on an in0 tile of <= 16 rows is
+  llk_math_matmul.h's 16x32 in0 class: 8 MVMULs per fidelity phase for both heights, plus the partial-face MOP's
+  turnaround; TINY2's one-core probe (QB2 292943, held branch tcheda/automatmul-tiny2) measured 22.1 / 24.1 cycles per
+  pair at HiFi2 and 46.1 / 48.1 at HiFi4 (8 / 16 rows), C_TINY_PH8 / PH16 = 11.05 / 12.05 per phase (K, stamped), and
+  the unpack bound by subblock shape (C_TINY_UW / UA_ROW / UA_COL / UW_REUSE / U11, binding at LoFi and 1 x 1).
+  K3072 cs1 runs 32 compute cores (4 readers per bank, 4-column strips) x 1920 pairs: at 46 + the call that is
+  ~105 k cycles, compute-bound; the head priced ~53 k and so the read.
+- **What landed (the BANDS-only subset of TINY2 / NAT14 / TINY4; no 1D / 2D tiny program, no launch term).**
+  - `hw::mm_pair_cycles` th < 32: max(unpack by subblock, C_TINY_PH[th] x phases) + the per-subblock call (amm_hw).
+  - `C::pack_acc_cycles(th)`: the spill window's accumulating pack of an 8 / 16-row partial, 18.8 / 26.1 cycles (K,
+    the same probe's pack ablation) instead of the 32-row 43.3.
+  - The TDP activity of a tiny pair (`tiny_busy`, cost_bands_sim): its cycles at its own FPU duty d = 8 x phases
+    MVMUL cycles per pair / the pair's cycles (NAT14: Spec llk), and the power per busy cycle of that duty measured by
+    the calibrate role probe mm:<th>:<sh>x<sw> (clk::duty_k_th, TINY4 / TINY5: Galaxy 294411 + QB2 294927, M; an 8-row
+    pair draws about half the contour kernel's power per busy cycle, a 16-row one three quarters). Without it the
+    tripled busy cycles would count at the contour kernel's duty and solve the clock low.
+  - Debug hooks: TINY_PAIR=0 = the head's pricing exactly (bit-identical over 4014 grid runs + 332 + 498, offline), for
+    A / B on device; TINY_K=0 = duty_k for the tiny pair.
+- **Offline (Galaxy column model, us).** c_m40 new picks / prices: K3072 cs2 69.3 (its cs1 re-priced 85.5 against
+  78.7 measured); K4096 cs2 86.7 (83.2 measured); K2048 cs3 91.3 (87.5); K8192 cs2 75.6 (93.5: still under-priced, a
+  read miss, §4 TINY10-1); K1024 cs3 110.5 (104.2): every BANDS plan of K1024 is compute-bound on <= 96 cores at the
+  corrected pair, so none reaches tt's 103.2 (closed by the 1D on 8-row tiles, below).
+- **Gates (gates_t10a.log, vs the head 4ffb2b09c74).** 2 / 332 picks move (Galaxy th16_bf8_m32 inplace / prep:
+  onerect -> aside, the same P1c1k1), 0 / 498; deterministic; planning <= 0.075 s; 551 accuracy unchanged in rms
+  (scorer stamped +0.002 -> +0.003 / 0.065); krn audit identical off / on (no kernel change). The tiny grid (th 8 / 16,
+  M 1-256, K 512-8192, N 256-16384, bf16 HiFi4 / bf8 HiFi2 / bf4 LoFi, + the TINY covers; 2007 cells x 2 platforms):
+  591 of 4008 picks move (Galaxy 311), predicted gain (the head's P / cs / ks re-priced) median 1.008, 199 above
+  1.02, 216 tie flips (variant / l1b twins within TIE) at 1.000.
+- **Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on 76 cells** (every Galaxy move of the TINY covers, the five c_m40,
+  the gate move, every grid move predicted > 5 % and 16 sampled others): pending, results below.
+
 ## 4. Open questions and known gaps
+- **TINY10-1 (2026-12-19, §2.97): BANDS c_m40 K8192 N2048 reads under-priced.** P1c2k1 (64 one-column strips, 8 per
+  bank) measures 93.5 us (Galaxy 297357 / 295372 / 295720) against 70.9 priced on the head and 75.6 with the tiny pair
+  of §2.97; it is not compute-bound (~42 us of compute per core), so the miss is the weight read: 33.5 MB in 93.5 us is
+  44.9 GB/s per bank against the 64 GB/s channel the price reads (K4096 cs2 50.5, K2048 cs3 48.0, K1024 cs3 40.3, all
+  under-priced the same way before the pair term). Open: the per-bank door rate of 8 one-column readers with 2 KB rows
+  (each strip row one 2 KB request, row stride 16 KB). The pick is under tt (101.4), so no release cell depends on it.
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
   - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
     pairs end 13-29 k cycles) for both consumers; the residual 0.1 us per call is unattributed. Candidate: the last

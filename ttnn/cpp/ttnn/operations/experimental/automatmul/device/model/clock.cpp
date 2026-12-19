@@ -15,6 +15,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <limits>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <cmath>
 #include <fstream>
+#include <tuple>
 #include <iomanip>
 #include <mutex>
 #include <regex>
@@ -500,6 +502,99 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
     // linear in d inside the table, the end segments extended outside it; floored at k = 0.5: PROVENANCE UNKNOWN (the
     // Python reference's floor; DUTY_K_IL's measured points down to d 0.44 stay above it, k >= 0.573)
     return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
+}
+
+// TINY4 (DESIGN.md 2.78 (b)): the th-row matmul's power per busy cycle. Measured (class M): calibrate role
+// "mm:<th>:<sh>x<sw>" (the contour probe's program on th-row activation tiles, pcm 4 pcn 8 ibw 8 nb 8, the same pairs
+// per pass) against the stock probe's contour on the same die and session (role at n cores and AICLK f: k = G(f) / (n f),
+// G the stock contour; d = 8 x phases / cycles per pair): Galaxy 294411 (bh-glx-110-a09u20 chips 0 / 17, 75 W, 55 / 77
+// cores, scratchpad/tiny2/data/j294411, t4/kd.py). An 8-row pair draws about half the contour kernel's power per busy
+// cycle at any of its duties (k 0.49-0.54 at d 0.58-0.65; the 32-row table extrapolated read 0.61-0.69), a 16-row pair
+// three quarters (0.76-0.78); the tall subblock (the weight tile kept in SrcA down the column) draws ~8 % below the wide
+// one at the same duty. The 32-row control (mm:32:1x1 / 4x1, d 0.90 / 0.91) reads 0.957 / 0.969 (DUTY_K_IL 0.95-0.96).
+int sub_class(int64_t sh, int64_t sw) { return sh * sw <= 1 ? 0 : (sw >= sh ? 1 : 2); }
+namespace {
+struct TinyK {
+    std::array<std::vector<Point>, 3> cls;  // by sub_class: (d, k), d increasing
+    std::vector<Point> all;                 // every class's points merged (d increasing; equal d: their mean k)
+};
+const TinyK* tiny_tab(const std::string& dtype, const std::string& fid, uint32_t th) {
+    static const std::map<std::tuple<std::string, std::string, uint32_t>, TinyK> tab = [] {
+        std::map<std::tuple<std::string, std::string, uint32_t>, std::array<std::vector<Point>, 3>> raw{
+            // TINY5: QB2 294927 (qb2-120-p03t06 dies 0 / 2, 88 / 110 cores) merged: a class's k is the mean of the two
+            // platforms' means where both measured it (they agree within 1-5 %: QB2 0.559 / 0.550 / 0.559 / 0.500 vs
+            // Galaxy 0.530 / 0.539 / 0.541 / 0.490 at 8 rows bf16), the one platform's mean where only one did (QB2's
+            // censored 8-row bf8 1x1 points dropped; Galaxy had no 16-row 1x4 bf16, 16-row bf8 1x1 / 4x1, 16-row bf4)
+            {{"bf16", "HiFi4", 8}, {{{{0.582, 0.545}}, {{0.640, 0.550}, {0.646, 0.545}}, {{0.646, 0.495}}}}},
+            {{"bf16", "HiFi4", 16}, {{{{0.570, 0.773}}, {{0.619, 0.848}}, {{0.619, 0.791}}}}},
+            {{"bf8", "HiFi2", 8}, {{{{0.436, 0.428}}, {{0.627, 0.558}}, {{0.627, 0.522}}}}},
+            {{"bf8", "HiFi2", 16}, {{{{0.435, 0.659}}, {{0.577, 0.818}}, {{0.577, 0.815}}}}},
+            {{"bf4", "LoFi", 8}, {{{}, {{0.399, 0.416}}, {}}}},
+            {{"bf4", "LoFi", 16}, {{{}, {{0.395, 0.635}}, {{0.331, 0.555}}}}}};
+        std::map<std::tuple<std::string, std::string, uint32_t>, TinyK> out;
+        for (auto& [k, c] : raw) {
+            TinyK t;
+            t.cls = c;
+            std::map<double, std::pair<double, int>> m;
+            for (const auto& v : c) {
+                for (const auto& [d, kk] : v) {
+                    m[d].first += kk;
+                    m[d].second += 1;
+                }
+            }
+            for (const auto& [d, s] : m) {
+                t.all.emplace_back(d, s.first / s.second);
+            }
+            out.emplace(k, std::move(t));
+        }
+        return out;
+    }();
+    static const std::map<std::string, std::pair<std::string, std::string>> by_fid{
+        {"LoFi", {"bf4", "LoFi"}}, {"HiFi2", {"bf8", "HiFi2"}}, {"HiFi3", {"bf16", "HiFi4"}}, {"HiFi4", {"bf16", "HiFi4"}}};
+    const uint32_t t = th <= 8 ? 8 : 16;
+    auto it = tab.find({dtype, fid, t});
+    if (it == tab.end()) {
+        const auto f = by_fid.find(fid);
+        if (f != by_fid.end()) {
+            it = tab.find({f->second.first, f->second.second, t});
+        }
+    }
+    return it == tab.end() ? nullptr : &it->second;
+}
+double interp_hold(const std::vector<Point>& pts, double d) {
+    if (d <= pts.front().first) {
+        return pts.front().second;
+    }
+    if (d >= pts.back().first) {
+        return pts.back().second;
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        if (d <= pts[i + 1].first) {
+            const auto [a, ka] = pts[i];
+            const auto [b, kb] = pts[i + 1];
+            return ka + (kb - ka) * (d - a) / (b - a);
+        }
+    }
+    return pts.back().second;
+}
+bool tiny_k_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("TINY_K", "") != "0";
+        gen = g;
+    }
+    return on;
+}
+}  // namespace
+
+double duty_k_th(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub, bool il) {
+    const TinyK* t = th < 32 && tiny_k_enabled() ? tiny_tab(dtype, fid, th) : nullptr;
+    if (!t) {
+        return duty_k(dtype, fid, d, il);
+    }
+    const auto& c = t->cls[size_t(std::clamp(sub, 0, 2))];
+    return interp_hold(c.empty() ? t->all : c, d);
 }
 
 bool cal2_roles() {

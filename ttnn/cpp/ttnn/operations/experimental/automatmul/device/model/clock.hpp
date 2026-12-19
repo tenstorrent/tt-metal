@@ -147,6 +147,14 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 // cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
 // tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
+// TINY4 (DESIGN.md 2.78 (b)): power per busy cycle of a th-row (8 / 16) activation tile's matmul, by its FPU duty d
+// (8 x phases MVMUL cycles per pair / the pair's cycles, as duty_k's) and its subblock class (sub_class: 0 a 1 x 1, 1 a
+// wide subblock (sw >= sh), 2 a tall one): measured points only (calibrate role "mm:<th>:<sh>x<sw>", clock.cpp), linear
+// between a class's points, the end point's k beyond them (no extrapolation); a class without points reads its
+// (precision, th) points merged; a precision without points (by fidelity, as duty_k) or th >= 32: duty_k (il). Debug hook
+// TINY_K=0: duty_k for every tile height (A / B).
+int sub_class(int64_t sh, int64_t sw);
+double duty_k_th(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub, bool il = false);
 // CAL2 (DESIGN §2.72): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
 // activation; the multiplier's switching power per busy cycle depends on the operands' live mantissa bits, so a plan's
 // compute busy cycles count at in0_k of its activation's format: 1 at bf16, below 1 at bf8 / bf4, above 1 at fp32.
