@@ -320,6 +320,39 @@ Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, sinc
 | tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG`) | -3 | 93.1 -> 90.5 (moe_tailag); with SFPU rows 87.9 (moe_rows2) | identical (z rel 1.01e-3, gain 1.00001) | default (ad4a3a8) |
 | weight ring depth (`NEMO_MOE_WRING`, experts of 96 tiles) | B=1 experts -5..-7 | B=1 ring 2/3/4: 87.94 / 83.96 / 83.70; B=16 ring 2/3: 441.0 / 434.4 (moe_wring) | identical | default 3 (16e3ebf); buckets 1,16 at ring 3 run clean (moe_wringbk3 at 7166de6): step B=1 5.218 -> 5.104, B=16 16.223 -> 16.097 ms/step vs ring 2, switching KL identical (mean 4.09e-4, max 5.64e-3, top1 36/36) |
 
+### B=1 gap by part at the current defaults (moe_b1head trace b1h.pt, re-read; medians over 28 programs x 4 chips)
+
+In-step span 80.9 us (83.8-84.1 us/program with the launch gap) against a 49.7 us DRAM floor (17.1 streamed + 32.6
+experts). The 31 us gap, by where DRAM is idle or slow:
+
+| part | span (us) | us | floor (est.) | note |
+|---|---|---|---|---|
+| streamers' reads (8.77 MB) | 0.3 -> 16.3..20.8 | 20.5 | 17.1 | in the head, overlapped by the route chain |
+| head after the streamers | 20.8 -> experts go 23.1 | 2.3 | 0 | DRAM idle: route chain still running |
+| experts (10, 2 workers/bank) | 23.1 -> reads done 60.9 | 37.8 | 32.6 | 442 GB/s; reader ring-room wait 7.1, unpacker weight wait 10.6 (both wait: alternating) |
+| tail | 60.9 -> CCL done 81.2 | 20.3 | ~9 | DRAM idle |
+
+Head chain (per-core mark differences): logits at the routers 10.5, sigmoid 0.9, local top-10 of 32 keys 2.1, candidate
+all-gather 4.3 (includes cross-chip skew), merge of 16 records + softfloat weights 3.6, route multicast 1.4 (seen by
+the experts ~1.1 after). Tail chain: last expert compute 1.7, y slices to 24 combine cores 1.9 (48 NoC commands),
+combine 1.9, RED all-gather 3.4, RED TRISC (sum, squares, row sums, rs, norm) 4.3, rn to the streamers 1.7, w2up 2.9,
+z + CCL 2.5. No single part is above ~4 us; every MoE-owned one is 1.5-3 us above its floor.
+
+Packer "W2 prologue" (moe_pk, 384be44): at B=1 the packer's W2 time is 24.5 us per expert core, of which the y pack
+loop is 6.3 and the epilogue 0.1, so ~18 us falls in the prologue (pack reconfig to cb_y, init_short, l1_acc on). That
+equals math's W1 time (19.1 us = the unpacker's weight wait 9.6 + its W1 10.3): the packer RISC issues its W1 packs
+(tile_regs_wait is a Tensix SEMWAIT, not a RISC stall) and blocks at the first RISC-visible sync after them, the
+reconfig's STALLWAIT, until math's W1 has committed. So the prologue time is the packer waiting for W1, not packer work,
+and is not a separate gap (moe_pk2 at a3969cc0c06 splits the three calls to confirm).
+
+Router finalize (`NEMO_MOE_FINAL2=1`, fb5c4590618; job moe_final2): the largest bounded MoE-owned item on a chain
+while DRAM is idle. Tournament merge of the TP x NSUB records (merge_tree.hpp: log2(16) = 4 node replays per pick
+instead of 16 head compares; same picks, host check tests/host_merge_tree.cpp, 500K random cases) and, at B=1, a
+two-phase route record: ids + n multicast first (the expert readers need only those), the softfloat weight
+normalisation after, in a second write that only the expert BRISC waits for (its weight tiles are needed after the
+first expert's weights arrive). Expected: experts go -1.9 us (merge -0.6, softfloat off the path -1.3), program
+-1.9 us, -0.05 ms/step at B=1; bit-identical (routes, z, logits). Measured: pending (moe_final2).
+
 ### B=16 in the whole step: compute-bound experts (moe_b16tr, moe_b16tr2)
 
 In-step trace (tests/diag_moe_step.py 16 4, ctx~21; a67cb07 adds a BRISC value record per expert core: experts read
