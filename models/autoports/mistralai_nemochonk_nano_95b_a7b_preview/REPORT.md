@@ -262,6 +262,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 05:4xZ kring DEFAULT (bc214733a19): bit-identical to the previous default on all 291 mqa_l1t lines including
+  forced and real DRAM spills; cost +1.4 us per MQA layer at b1/32K, +22.8 at B=16/32K (being explained,
+  mqa_kringd); makes the 1M max context fit. sel24 on device: fp8 selection fails 42 -> 32 (case list) and 33 -> 14
+  (r_b16g2); remaining are threshold swaps of 1-2 keys; default decided by the whole-model on/off KL (mqa_sel24m).
+  New accuracy finding: dense-row MQA decode gain scatter up to 1.00078 (u2 t=2047, bfp8 and fp8 alike), traced to
+  the unnormalized softmax denominators l_g sent between cores as bf16; fix (hi+lo l) being built opt-in.
+  Rule incident (MQA decode agent): host emulation scripts imported the tt package, which imports ttnn, outside
+  the device queue at 05:29Z; no device opened, the running job was unaffected; scripts now assert ttnn is absent.
 - 05:30Z l1ctx3 (33f8077baea): fused MQA at B=16, 1M max context, fp8idx + kring + sel24: highest static CB end
   1199552 (mqa_mixer.p1 core (0,0)), margin 20.6 KB under the L1 line (host estimate 20.6 KB); bucket 1 margin
   174.4 KB; build + traced step PASS. Fused B=16 is back in the RC plan after the kring default. qfast default
