@@ -208,9 +208,10 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     // GCL9 (DESIGN.md 2.89): under a 2D fabric config a group whose consecutive ranks are fabric neighbours (every
     // group of a Galaxy's axes) runs automatmul's gather with the 2D packet header (geo.f2d): its links are the
     // forwarding links of each neighbour pair, a ring where the fabric joins its ends (a torus axis). A group that is
-    // not a neighbour chain keeps GCL2's route (geo.L = 0: tt-metal's all_gather, then automatmul's matmul)
+    // not a neighbour chain keeps GCL2's route (geo.L = 0: tt-metal's all_gather, then automatmul's matmul). Debug hook
+    // CCL_F2D=0 (A / B only): GCL2's route on every 2D group
     const bool f2d = fabric_2d_of(*mesh);
-    bool chain = f2d;
+    bool chain = f2d && prim::debug::get_or("CCL_F2D", "1") != "0";
     for (uint32_t gi = 0; gi < r_->groups && chain; ++gi) {
         for (uint32_t r = 0; r + 1 < n && chain; ++r) {
             chain = tt::tt_fabric::are_intra_mesh_neighbors(*mesh, r_->nodes[gi][r], r_->nodes[gi][r + 1]);
