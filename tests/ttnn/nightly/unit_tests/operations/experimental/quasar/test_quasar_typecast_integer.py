@@ -135,6 +135,24 @@ def _int8_edge_input(device, torch_dtype):
     return x.to(torch_dtype)
 
 
+@pytest.mark.parametrize("non_negative", [False, True], ids=["full_range", "non_negative"])
+@pytest.mark.parametrize("tiles_per_core", [2, 3, 5])
+def test_typecast_int8_to_int32_repeated(device, tiles_per_core, non_negative):
+    # The tile two places on reuses a tile's Dest half. Its unpack must not overlap the packer's read of the earlier
+    # tile: without the wait in CopyTile the last four rows (rows 28-31, columns 16-31) of each such tile came back
+    # wrong in most runs. The cast runs several times per width because a single run can pass.
+    torch.manual_seed(0)
+    x = torch.randint(0 if non_negative else -128, 128, _shape(device, tiles_per_core))
+    x.view(-1)[: len(_INT8_EDGES)] = torch.tensor([abs(v) for v in _INT8_EDGES] if non_negative else _INT8_EDGES)
+    x = x.to(torch.int8)
+    for run in range(6):
+        src = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+        got = ttnn.to_torch(ttnn.typecast(src, ttnn.int32)).to(torch.int64)
+        assert torch.equal(
+            got, x.to(torch.int64)
+        ), f"run {run}: {(got != x.to(torch.int64)).sum().item()} elements differ"
+
+
 @pytest.mark.parametrize(
     "other_dtype, torch_other",
     [(ttnn.bfloat16, torch.bfloat16), (ttnn.float32, torch.float32), (ttnn.int32, torch.int32)],
