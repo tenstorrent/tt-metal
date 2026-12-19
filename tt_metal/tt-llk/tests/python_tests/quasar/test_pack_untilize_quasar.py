@@ -22,6 +22,7 @@ from helpers.param_config import (
     quasar_dest_sync_modes,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -31,6 +32,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    PACK_TILE_SHAPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -279,17 +281,30 @@ def test_pack_untilize_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        generate_input_dim(
+            input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
+        ),
+        DEST_SYNC(dest_sync),
+        UNPACKER_ENGINE_SEL(),
+    ]
+    if is_perf:
+        templates.append(
+            compile_only(
+                PACK_TILE_SHAPE(
+                    tile_shape.face_r_dim,
+                    tile_shape.face_c_dim,
+                    tile_shape.num_faces_r_dim,
+                    tile_shape.num_faces_c_dim,
+                )
+            )
+        )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/pack_untilize_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            generate_input_dim(
-                input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
-            ),
-            DEST_SYNC(dest_sync),
-            UNPACKER_ENGINE_SEL(),
-        ],
+        "templates": templates,
         "runtimes": [
             TEST_FACE_DIMS(tile_shape.face_r_dim),
             NUM_FACES(num_faces),
