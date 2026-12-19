@@ -8,10 +8,10 @@
 and owns what is around the loop:
 
 - ``setup(config)`` loads the plug-ins, reads the config (``ttml.training.config``), then has every component check
-  itself with no device open: the mesh, the model (its provider finds and checks it), the data, the batch split over
-  the data-parallel devices, the optimizer, the loss, the run's length, and the state it resumes from. Only then does
-  it open the device and build the model, the trainer and its data, and load that state. Any failure goes to
-  ``on_setup_error`` and is re-raised.
+  itself with no device open: the mesh, the data's options (before the model is fetched), the model (its provider
+  finds and checks it), the data, the batch split over the data-parallel devices, the optimizer, the loss, the run's
+  length, and the state it resumes from. Only then does it open the device and build the model, the trainer and its
+  data, and load that state. Any failure goes to ``on_setup_error`` and is re-raised.
 - ``train()`` runs the trainer, which also validates before the first step and validates and saves the last
   (``sft_config``'s ``eval_on_start``, ``eval_on_end`` and ``checkpoint.save_last``). Any exception, a callback's
   included, goes to ``on_train_error`` and is re-raised; the trainer's ``on_train_end`` fires only when its run
@@ -35,7 +35,7 @@ from . import sft
 from .callbacks import TrainingCallback
 from .checkpoint import Checkpoints
 from .config import check_optimizer, read_config, run_length
-from .data import DatasetProvider, build_dataset_provider, load_examples
+from .data import DatasetProvider, build_dataset_provider, check_dataset_options, load_examples
 from .device import close_mesh, plan_mesh
 from .model import build_model_provider
 from .plugins import load_plugins
@@ -102,6 +102,8 @@ class Training:
     def _build(self, config: sft.SFTSettings) -> None:
         # Everything that needs no device first.
         mesh = plan_mesh(config.device)
+        if self._dataset is None:
+            check_dataset_options(config.data)  # before the model is fetched: a misspelled option costs no download
         model = build_model_provider(config.model, mesh)
         self.tokenizer = model.tokenizer
         checkpoints = Checkpoints(config, model) if config.checkpoint is not None else None
@@ -132,7 +134,7 @@ class Training:
         np.random.seed(config.run.seed)
         self.built = model.build()
         if checkpoints is not None:
-            checkpoints.built = self.built
+            checkpoints.built, checkpoints.dataset = self.built, dataset
         self.trainer = sft.build_trainer(
             config, self.built, examples, mesh, model.tokenizer, self.total_steps, self.callbacks, checkpoints
         )

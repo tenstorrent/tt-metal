@@ -1,0 +1,35 @@
+# LoRA on Llama-3.2-1B for SST-2 sentiment, answered as {"label": "positive"}.
+#   python -m ttml.training tt-train/configs/training_configs/sft_llama_3_2_1b_sst2_lora.yaml
+# The nightly fine-tuning leg runs it, and checks that the adapter it writes merges with peft into the model it trained.
+# train.py's layout (ttml.training.config), with supervised fine-tuning's own block: training_config.sft_config.
+training_config:
+  model_source: meta-llama/Llama-3.2-1B
+  seed: 0
+  batch_size: 8
+  validation_batch_size: 8
+  max_steps: 30
+  eval_every: 10
+  model_save_interval: 10
+  checkpoint_dir: runs/llama_3_2_1b_sst2_lora
+  optimizer:
+    type: AdamW
+    lr: 1.0e-4
+    weight_decay: 0.01
+  sft_config:
+    lora:
+      r: 4
+      alpha: 8
+      dropout: 0.0
+      target_modules: [q_proj, k_proj, v_proj, o_proj]
+    data:
+      provider: sst2
+      options:
+        max_validation_examples: 64
+    checkpoint:
+      format: peft  # the adapter; hf for a full fine-tune, tt for the dcp state alone
+
+transformer_config:
+  max_sequence_length: 64
+
+device_config:
+  mesh_shape: [1, 1]
