@@ -137,15 +137,6 @@ class FusedDraft:
 
         assert LM_READERS == LM_PRESCREEN_READERS
         self.lm_w, n = verify.lm_weights, verify.lm_n4
-        import os as _os
-
-        self.rescore_k = 0
-        if _os.environ.get("DFLASH_DRAFT_RESCORE", "0") == "1":
-            from .lm_rescore import LMRescore
-            from .verify import LM_PRESCREEN
-
-            self.rescore_k = LM_PRESCREEN
-        lm_kw = dict(out_page_bytes=8 * self.rescore_k) if self.rescore_k else {}
         self.lm = LinearStream(
             mesh,
             H // TILE,
@@ -155,24 +146,10 @@ class FusedDraft:
             out_mode=6,
             prefetch_cols=LM_HEAD_STREAM_PREFETCH,
             rows=M,
-            **lm_kw,
         )
         rep = ttnn.ReplicateTensorToMesh(mesh)
-        if self.rescore_k:
-            # BF8 rescore of each row's prescreen candidates (as the verify pass does): the drafts' argmax is the BF8 head's
-            K_ = self.rescore_k
-            self.lm_w8 = verify.lm_w8
-            self.rescore = LMRescore(mesh, M, K_, len(self.lm.assignments), H)
-            self.lists1 = ttnn.from_torch(
-                torch.zeros(len(self.lm.assignments) * M, K_ * 2, dtype=torch.int32),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                mesh_mapper=rep,
-            )
         self.lists = ttnn.from_torch(
-            torch.zeros(1, (self.rescore_k or len(self.lm.assignments)) * M * 2, dtype=torch.int32),
+            torch.zeros(1, len(self.lm.assignments) * M * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -185,7 +162,7 @@ class FusedDraft:
         self.gather = ArgmaxGather(
             mesh,
             M,
-            self.rescore_k or len(self.lm.assignments),
+            len(self.lm.assignments),
             draft.vd,
             kind=0,
             lev=self.lev,
@@ -607,11 +584,7 @@ class FusedDraft:
             pending.x.deallocate(True)
             gamma = self.g_ln1[i + 1] if i + 1 < d.layers else self.g_final
             pending = PendingBoundary(b, res, gamma, v.partial, "moe", sent=True)
-        if self.rescore_k:
-            self.lm(pending, self.lm_w, self.lists1, extra_defines=[("LM_TOPK", str(self.rescore_k))])
-            self.rescore(self.lists1, pending.x, self.lm_w8, self.lists)
-        else:
-            self.lm(pending, self.lm_w, self.lists)
+        self.lm(pending, self.lm_w, self.lists)
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
