@@ -73,9 +73,6 @@ targets_setup = {
         "hf_id": "genmo/mochi-1-preview",
         "num_inference_steps": 50,
         "pipeline": MochiPipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-        },
         "accuracy": {"16": {"clip_valid_range": [26.20977, 27.83099]}},
         "is_video": True,
         "extra_args": {"num_frames": 168},
