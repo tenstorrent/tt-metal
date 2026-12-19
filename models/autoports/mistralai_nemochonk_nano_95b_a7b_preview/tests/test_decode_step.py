@@ -12,6 +12,8 @@ python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_d
 - Speed: trace of DecodeStep (+ position advance), replay N times: ms/step; DRAM free after build.
 NEMO_NPROMPTS=n: rows cycle the first n prompts (default all 16; before 39eaaa1 rows cycled 4, so B=16 rows had 4
 distinct MoE route sets). NEMO_CTX=<tokens> pads row 0's prompt with filler text to that context first (speed at a context).
+NEMO_ROW_CTX=lo:hi pads rows 1..B-1 to lengths spread evenly over [lo, hi] (each row's filler is another prompt's text
+repeated, so rows differ), e.g. 2800:7000 for mixed lengths past the 2048-key indexer select.
 """
 import os
 import sys
@@ -63,6 +65,11 @@ def main():
     B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     K = int(sys.argv[2]) if len(sys.argv) > 2 else 16
     ctx = int(os.environ.get("NEMO_CTX", "0"))
+    rc = os.environ.get("NEMO_ROW_CTX", "")
+    row_ctx = [0] * B
+    if rc and B > 1:
+        lo, hi = (int(v) for v in rc.split(":"))
+        row_ctx = [0] + [lo + (hi - lo) * (r - 1) // max(1, B - 2) for r in range(1, B)]
     from ..tt.decode import DecodeStep
 
     t = tok()
@@ -73,7 +80,7 @@ def main():
             nslots = B + 1 + (B if acc_rows else 0)  # slot B: row 0's greedy reference; B+1+r: row r's reference
             m = NemoChonk(mesh, max_slots=nslots)
         bs = 128
-        per = (max(ctx, 512) + K + 2 * bs) // bs
+        per = (max(ctx, 512, *row_ctx) + K + 2 * bs) // bs
         nb = per * nslots
         caches = m.allocate_caches(num_kv_blocks=nb, block_size=bs)
         W = per
@@ -85,7 +92,14 @@ def main():
             if r == 0 and ctx > len(ids):
                 filler = t.encode(" The quick brown fox jumps over the lazy dog." * (ctx // 8), bos=False, eos=False)
                 ids = [ids[0]] + filler[: ctx - len(ids)] + ids[1:]
+            elif r > 0 and row_ctx[r] > len(ids):
+                txt = " " + PROMPTS[(r + 3) % len(PROMPTS)]
+                filler = t.encode(txt * (row_ctx[r] // max(1, len(t.encode(txt, bos=False, eos=False))) + 2),
+                                  bos=False, eos=False)
+                ids = [ids[0]] + filler[: row_ctx[r] - len(ids)] + ids[1:]
             seqs.append(list(ids))
+        if any(row_ctx):
+            print(f"RES row lengths {[len(sq) for sq in seqs]}", flush=True)
         # prefill every row (8192-token chunks) and take its first greedy token
         firsts = []
         for r in range(B):
