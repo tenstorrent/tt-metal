@@ -22,7 +22,7 @@ import os
 import torch
 
 import ttnn
-from models.demos.blackhole.deepseek_v41_flash.tests.test_kfa_qks_one import _Prefill, bits, positions, traced_us
+from models.demos.blackhole.deepseek_v41_flash.tests.test_kfa_qks_one import _Prefill, bits, traced_us
 
 OUT = os.environ.get("KFA_OUT", "/tmp")
 Ts = [int(v) for v in os.environ.get("KFA_T", "4,6,8,12,16,24").split(",") if v]
@@ -35,7 +35,21 @@ N = int(os.environ.get("KFZ_N", "4"))
 REPS = int(os.environ.get("KFZ_REPS", "7"))
 NQ = {4: 4, 6: 6, 8: 4, 12: 6, 16: 4, 24: 6}
 SRC = {2: 128, 1: 192}
-NPAGES, RING, MAXP = 8, 160, -(-1048832 // 128)
+NPAGES = int(
+    os.environ.get("KFZ_NPAGES", "8")
+)  # pool pages the page table points into (8: a small pool; long context: more)
+RING, MAXP = 160, -(-1048832 // 128)
+POS0 = int(os.environ.get("KFZ_POS0", "8000"))  # position of the first 'mid' row
+
+
+def positions(T, nq, which):
+    U = T // nq
+    if which == "short":  # windows shorter than 128, few compressed entries (no indexer selection)
+        return [3 + 5 * u + j for u in range(U) for j in range(nq)]
+    p = [POS0 + 37 * u + j for u in range(U) for j in range(nq)]
+    if which == "inact":  # the last row of every user inactive (pos -1)
+        p = [-1 if (i % nq) == nq - 1 else v for i, v in enumerate(p)]
+    return p
 
 
 def _log(m):
