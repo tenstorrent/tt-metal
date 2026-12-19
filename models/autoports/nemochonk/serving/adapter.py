@@ -82,9 +82,12 @@ def configure_weights():
     from ..tt.dense import Dense
     from ..tt.moe import MoE
 
-    Dense.wide_dense = os.getenv("NEMO_WIDE_DENSE") == "1"
-    Dense.dense_tp = os.getenv("NEMO_DENSE_TP") == "1"
-    MoE.shared_tp = os.getenv("NEMO_SHARED_TP") == "1"
+    if "NEMO_WIDE_DENSE" in os.environ:
+        Dense.wide_dense = os.environ["NEMO_WIDE_DENSE"] == "1"
+    if "NEMO_DENSE_TP" in os.environ:
+        Dense.dense_tp = os.environ["NEMO_DENSE_TP"] == "1"
+    if "NEMO_SHARED_TP" in os.environ:
+        MoE.shared_tp = os.environ["NEMO_SHARED_TP"] == "1"
     if os.getenv("NEMO_SHADOW_V") == "1":
         from ..tt.mixer import GDP
         from ..tt.prefill import Prefill

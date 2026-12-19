@@ -44,6 +44,7 @@ def main():
     p.add_argument("--wide-shared", action="store_true")
     p.add_argument("--shared-tp", action="store_true")
     p.add_argument("--dense-tp", action="store_true")
+    p.add_argument("--wide-dense", action="store_true")
     p.add_argument("--routed-precision", type=int, choices=range(8), default=0)
     p.add_argument(
         "--gate-fraction",
@@ -251,6 +252,7 @@ def main():
     MoE.wide_shared = a.wide_shared
     MoE.shared_tp = a.shared_tp
     Dense.dense_tp = a.dense_tp
+    Dense.wide_dense = a.wide_dense
     MoE.routed_precision = a.routed_precision
     MoE.gate_fraction = a.gate_fraction
     MoE.gate_accumulators = a.gate_accumulators

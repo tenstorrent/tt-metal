@@ -1,4 +1,4 @@
-Current item: Integrate TP partial and dense activation precision | Started 2026-12-19T10:28:40Z | Next: Check the million-token carry and T128 panel split | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Check million-token accuracy and precision propagation through launcher and direct probes | Started 2026-12-19T10:31:24Z | Next: Measure all-layer T128 expert variants and batched return traffic | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -693,21 +693,21 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 09:54:07 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1543 completed attempts, including 152 nonzero exits. See entries [1–800](device_jobs.csv), 801–1543 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 10:31:49 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1558 completed attempts, including 152 nonzero exits. See entries [1–800](device_jobs.csv), 801–1558 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$3,052.1071 API-equivalent · 5,565,822,665 tokens
+$3,115.3438 API-equivalent · 5,673,623,135 tokens
 
-32.7055 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+33.3339 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 5549805090 | 5496670107 | 0 | 10677320 | 5560482410 | 3050.8407 | 161.4810 |
+| gpt-6.3-astra | 5657344906 | 5602921160 | 0 | 10937974 | 5668282880 | 3114.0774 | 164.5490 |
 | gpt-6.2-sol | 5305974 | 5099133 | 0 | 34281 | 5340255 | 1.2664 | 0.6642 |
-| Total (elapsed) | 5555111064 | 5501769240 | 0 | 10711601 | 5565822665 | 3052.1071 | 32.7055 |
+| Total (elapsed) | 5662650880 | 5608020293 | 0 | 10972255 | 5673623135 | 3115.3438 | 33.3339 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 2341661582 | 2323030663 | 0 | 3478819 | 2345140401 | 1217.4124 | 32.7055 |
+| main | 2388708330 | 2369787600 | 0 | 3550444 | 2392258774 | 1241.2986 | 33.3339 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
@@ -736,15 +736,18 @@ $3,052.1071 API-equivalent · 5,565,822,665 tokens
 | 01a28d5d-6b73-7060-9f37-41ce7f05447b | 11011368 | 10817227 | 0 | 29571 | 11040939 | 7.0629 | 0.2247 |
 | 01a28d5d-9a69-7c42-81c1-37a910ee18f9 | 7073359 | 6901855 | 0 | 25036 | 7098395 | 5.1342 | 0.1733 |
 | 01a28d66-e20c-74a1-9205-2dca66fb6e02 | 20709417 | 20468833 | 0 | 46255 | 20755672 | 11.9624 | 0.3642 |
-| 01a28d6a-980d-7401-a4ae-186ceffae457 | 25609677 | 25266208 | 0 | 64943 | 25674620 | 15.4520 | 1.3812 |
+| 01a28d6a-980d-7401-a4ae-186ceffae457 | 33134087 | 32744263 | 0 | 91200 | 33225287 | 19.8643 | 2.0110 |
 | 01a28d6e-4044-7542-920a-357125929cba | 8277705 | 8095742 | 0 | 28012 | 8305717 | 5.8145 | 0.2072 |
 | 01a28d7f-272c-7623-b6ad-0f177c8e42da | 30568222 | 29907951 | 0 | 87208 | 30655430 | 20.7337 | 0.6885 |
 | 01a28d7f-b67c-7dc2-9535-4250901ab82a | 18915134 | 18552118 | 0 | 53064 | 18968198 | 12.4475 | 0.4123 |
 | 01a28d9a-02cc-7242-b4ef-fa271c31b959 | 17418759 | 17030240 | 0 | 51461 | 17470220 | 11.9787 | 0.4664 |
-| 01a28da5-b67c-7b92-9928-229139a68bbc | 15547224 | 15225837 | 0 | 36809 | 15584033 | 10.1338 | 0.3516 |
-| 01a28db6-228d-7313-92cf-476389cbf448 | 2554726 | 2416939 | 0 | 5899 | 2560625 | 2.3050 | 0.0489 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 32.6805 |
-| Total (elapsed) | 5555111064 | 5501769240 | 0 | 10711601 | 5565822665 | 3052.1071 | 32.7055 |
+| 01a28da5-b67c-7b92-9928-229139a68bbc | 18331620 | 17985009 | 0 | 45793 | 18377413 | 11.7986 | 0.4262 |
+| 01a28db6-228d-7313-92cf-476389cbf448 | 18929494 | 18570419 | 0 | 59131 | 18988625 | 12.6660 | 0.4571 |
+| 01a28dbe-9969-7932-991d-11b1ca457f2f | 11889326 | 11670399 | 0 | 35985 | 11925311 | 7.8590 | 0.2514 |
+| 01a28dcc-afe2-7561-bf77-d50a72d0217d | 12001690 | 11734590 | 0 | 33564 | 12035254 | 8.1732 | 0.2691 |
+| 01a28dcf-871f-7c62-9c66-e32a3688849c | 9918478 | 9698420 | 0 | 31007 | 9949485 | 6.8801 | 0.2175 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 33.2695 |
+| Total (elapsed) | 5662650880 | 5608020293 | 0 | 10972255 | 5673623135 | 3115.3438 | 33.3339 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1713,7 +1716,27 @@ $3,052.1071 API-equivalent · 5,565,822,665 tokens
 | Select expert reads independently for 1024- and 2048-row traces | 14270555 | 14141102 | 0 | 22308 | 14292863 | 7.5844 | 0.0901 |
 | Hold the FP32 prompt update in destination registers | 2523425 | 2396683 | 0 | 7655 | 2531080 | 2.2788 | 0.0375 |
 | Overlap shared index reads with tiling and measure million-profile L1 | 5443957 | 5308690 | 0 | 14383 | 5458340 | 3.7809 | 0.0386 |
-| Total (elapsed) | 5555111064 | 5501769240 | 0 | 10711601 | 5565822665 | 3052.1071 | 32.7055 |
+| Compare attention candidate ordering and refresh the measured checkpoint | 7465093 | 7383773 | 0 | 22964 | 7488057 | 4.5226 | 0.0604 |
+| Widen gated activations before GDP output projection | 4892076 | 4853461 | 0 | 12932 | 4905008 | 2.7676 | 0.0344 |
+| Locate first routing changes in agent suffix against exact FP32 | 3832515 | 3778123 | 0 | 8026 | 3840541 | 2.2674 | 0.0187 |
+| Validate four-way score consumption at ties and across whole prompt chunks | 3439428 | 3367798 | 0 | 5713 | 3445141 | 2.1487 | 0.0140 |
+| Audit complete tool and agent KL distributions on fixed teacher IDs | 4132195 | 4065379 | 0 | 10050 | 4142245 | 2.5627 | 0.0250 |
+| Audit B16 expert timing, validate complete session scorer and compare long rank pilots | 7540820 | 7489535 | 0 | 19170 | 7559990 | 4.1729 | 0.0494 |
+| Combine ordered candidate selection with projection overlap at long context | 6906030 | 6859752 | 0 | 12868 | 6918898 | 3.6288 | 0.0315 |
+| Check prompt cost of GDP replicas and bound shared activation precision | 7102877 | 7000009 | 0 | 25067 | 7127944 | 4.6256 | 0.0503 |
+| Preserve ten fraction bits inside the shared decode expert | 16759382 | 16649577 | 0 | 32891 | 16792273 | 8.8539 | 0.0684 |
+| Parallelize three stream updates at the end of single-user GDP | 6007284 | 5906796 | 0 | 10545 | 6017829 | 3.5884 | 0.0330 |
+| Release attention queries independently and interleave late projection reads | 6459792 | 6381167 | 0 | 13504 | 6473296 | 3.7216 | 0.0304 |
+| Verify PACK scoring against MATH at seven context lengths | 4392855 | 4288602 | 0 | 7219 | 4400074 | 2.8382 | 0.0203 |
+| Combine verified prompt and decode changes in both conversation pools | 5506844 | 5395232 | 0 | 16795 | 5523639 | 3.7228 | 0.0446 |
+| Measure captured attention and bound dense activation traffic | 562564 | 549326 | 0 | 2729 | 565293 | 0.4348 | 0.0096 |
+| Build a higher-precision dense activation trial | 4687150 | 4637214 | 0 | 14239 | 4701389 | 2.8239 | 0.0260 |
+| Verify sampler rotation across user counts and penalties | 1082678 | 1069338 | 0 | 2072 | 1084750 | 0.6173 | 0.0050 |
+| Check compiled dense kernels and exchange layout | 4326408 | 4274501 | 0 | 13172 | 4339580 | 2.6519 | 0.0250 |
+| Move short-prompt expert selections into planner L1 and split weight traffic | 4979522 | 4930180 | 0 | 12552 | 4992074 | 2.8689 | 0.0301 |
+| Integrate TP partial and dense activation precision | 6429003 | 6361304 | 0 | 15199 | 6444202 | 3.6941 | 0.0456 |
+| Check million-token accuracy and precision propagation through launcher and direct probes | 1035300 | 1009986 | 0 | 2947 | 1038247 | 0.7244 | 0.0066 |
+| Total (elapsed) | 5662650880 | 5608020293 | 0 | 10972255 | 5673623135 | 3115.3438 | 33.3339 |
 <!-- cost-end -->
 
 ## Experiments from 05:36 UTC, 19 December
@@ -2388,3 +2411,9 @@ Since 10:18:44, short expert estimate 2–4 agent h. Based on 1797673660, T128 d
 Dense activation work 10:22:53–10:29:05, .103 h including interleaved work. All 240 dense binding trials with and without higher precision TP, two reader counts, six retention choices, BF16/FP32 residuals, and all batch sizes matched their controls with activation mode off. Enabling changes only W1/W2 exchange buffers and writer/compute flags. Worker L1 peak 609024/302592/340992/417792/573440 B for B1/2/4/8/16. Min margin 174720 B for a 783744 B arena. Independently selectable via `--wide-dense`. No extra program or additional weights.
 
 For `--dense-tp` and `--shared-tp`, store the rank subtotal in the existing 16-bit pages as IEEE half shifted into the normal BF16 range by adding 128 to the bit pattern. Undo the shift and reduce in order at the receiver. The abs row sum times 256 of each rank's checkpoint is bounded by 52766 dense and 16695 shared vs max 65504, so no scale necessary. CPU mock compared 33937408 codec values, including deliberate overflow, 9142272 wire words and 4571136 ordered sums. Estimates +.08–.12 ms B1, +.03–.12 ms B16 with expansion overlap. Measured B1 expansion 4.43 µs, B16 31.31 µs. Check replicated words, TP sum and independent FP32 goldens on the chips at each physical batch before integrated trials. Estimate .14 h board for isolated cases, .10 h per six-teacher sweep.
+
+#### 10:31 UTC • Million-token reference and probe configuration
+
+1797675877 (40e7225113, 288.99 s, .0803 h). Prefix 1048064 took 194.024665 s through the adapter including recurrent checkpoints, from 236.742440 s on 1797635264. 42.718 s or 18.04% across multiple changes including ring → skew rolling, expert pipeline, wave64 and rolling GDP, five more BF16 GDP layers, router and RMS precision. No single-change attribution. Through all 512 decode steps with readbacks, 199.481 s. Same 482 scored rows, mean KL .002543 vs .001912, p95 .008393 vs .006748, top 1 both 478/482 (99.17%). Both pass aggregate .003/.010/97%. Buckets of 128, 98, 128, 128 scored rows had mean/p95/top 1 in % of .004049/.013828/100, .005375/.023455/98.98, .000844/.003175/99.22 and .000567/.003136/98.44. L0 and L23 GDP carry checked at 32768, 262144, 524288, 1048064 and 1048576. Final state relative errors .002477/.016809 and history .001877/.004953. 477845504 B DRAM free/chip, L1 static margin minimum 256 B. Final prompt speed uses the full 1048576 and no checkpoint probes.
+
+2271a0e367e passed 396 + 8 CPU checks. 414 isolated TP builds, 138 control binaries identical. Direct probes using a trial module to set precision can lack a launcher environment. Preserve explicit direct choices unless the environment supplies an override. Add a test for absence plus both values. The launcher always exports each key and the four-chip worker still resets to its configured defaults. Estimate .025 agent h.

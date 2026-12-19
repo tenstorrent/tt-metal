@@ -539,9 +539,18 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(modules[tt + ".moe.prompt.front"].Prompt.short_fourth, 3)
             self.assertEqual(moe.batch_unpack, 3)
             dense = modules[tt + ".dense"].Dense
+            with patch.dict(os.environ):
+                for key in ("NEMO_DENSE_TP", "NEMO_WIDE_DENSE", "NEMO_SHARED_TP"):
+                    os.environ.pop(key, None)
+                dense.wide_dense = dense.dense_tp = moe.shared_tp = True
+                adapter.configure_weights()
+                self.assertEqual((dense.wide_dense, dense.dense_tp, moe.shared_tp), (True, True, True))
             for shared_tp, dense_tp in (("1", "0"), ("0", "1"), ("1", "1"), ("0", "0")):
-                with patch.dict(os.environ, NEMO_SHARED_TP=shared_tp, NEMO_DENSE_TP=dense_tp):
+                with patch.dict(
+                    os.environ, NEMO_SHARED_TP=shared_tp, NEMO_DENSE_TP=dense_tp, NEMO_WIDE_DENSE=shared_tp
+                ):
                     adapter.configure_weights()
+                    self.assertEqual(dense.wide_dense, shared_tp == "1")
                     self.assertEqual((moe.shared_tp, dense.dense_tp), (shared_tp == "1", dense_tp == "1"))
             with patch.dict(
                 os.environ, NEMO_SHORT_FOURTH="0", NEMO_SHORT_READ="full", NEMO_ROUTE_INPUT="2", NEMO_EARLY_TP="7"
