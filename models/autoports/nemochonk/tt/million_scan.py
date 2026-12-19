@@ -18,6 +18,18 @@ def extended_shards(stage, context, block, kv_width):
     )
 
 
+def extended_rolling(stage, pages, block, kv_width, rows, tail):
+    return (
+        extended_shards(stage, pages * BLOCK, block, kv_width)
+        and rows == 4096
+        and tail == 16
+        and stage.sparse_table
+        and stage.rank_window
+        and stage.team_refine
+        and stage.relay_skew
+    )
+
+
 # Adjacent schedules combine the projections with the same
 # six-shard transport. Each long window remains exactly 512 rows.
 EXTRA = {

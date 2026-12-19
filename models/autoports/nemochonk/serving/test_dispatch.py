@@ -495,6 +495,27 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags + invalid.split())
 
+    def test_rolling_extended_layout(self):
+        from ..tt.million_scan import extended_rolling
+
+        stage = SimpleNamespace(
+            long_shards=6,
+            hybrid=True,
+            hybrid_native=False,
+            refine=True,
+            sparse_table=True,
+            rank_window=True,
+            team_refine=True,
+            relay_skew=True,
+        )
+        shape = (7680, 32, 512, 4096, 16)
+        self.assertTrue(extended_rolling(stage, *shape))
+        for i, value in enumerate((8192, 64, 272, 2048, 32)):
+            self.assertFalse(extended_rolling(stage, *shape[:i], value, *shape[i + 1 :]))
+        for key in ("sparse_table", "team_refine", "rank_window", "relay_skew", "refine"):
+            with patch.object(stage, key, False):
+                self.assertFalse(extended_rolling(stage, *shape))
+
     def test_extended_scan(self):
         from ..tt.million_scan import extended_shards
         from .profiles import CONVERSATION, EXTENDED, MILLION, STANDARD

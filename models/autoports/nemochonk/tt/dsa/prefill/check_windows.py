@@ -220,9 +220,15 @@ def check(mesh, ckpt, args):
         rt.put(src, input_rows[: 3 * n])
         with patch.object(kv_format, "TILED_INDEX", kv_format.TILED_INDEX and not control):
             if rolling:
-                from .overlay.rolling import bind
+                from ...cache_size import ExtendedConversationPool
+                from .overlay import rolling as rolling_windows
 
-                run, normalized, update = bind(
+                binder = (
+                    rolling_windows.bind_extended
+                    if table.shape[-1] * 32 == ExtendedConversationPool.length
+                    else rolling_windows.bind
+                )
+                run, normalized, update = binder(
                     pair,
                     exchange,
                     src,

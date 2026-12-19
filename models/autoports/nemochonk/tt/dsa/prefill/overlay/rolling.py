@@ -60,6 +60,20 @@ def boundary(pair, exchange, res, x, partial, update, out, entry_index, exit_ind
 
 
 def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail, edges=None):
+    """Bind the long-context layout with its original page table requirement."""
+    assert cache[0].shape[-1] == 512 and table.shape[-1] * 32 >= 262144
+    return _bind(pair, exchange, res, out, rows, metadata, cache, table, tail, edges)
+
+
+def bind_extended(pair, exchange, res, out, rows, *, metadata, cache, table, tail, edges=None):
+    """Bind only the native 7680-entry refined BF16 layout."""
+    from ....million_scan import extended_rolling
+
+    assert extended_rolling(pair.stage, table.shape[-1], cache[-1], cache[0].shape[-1], rows, tail)
+    return _bind(pair, exchange, res, out, rows, metadata, cache, table, tail, edges)
+
+
+def _bind(pair, exchange, res, out, rows, metadata, cache, table, tail, edges):
     """Return one ordered program sequence and full diagnostic tensors."""
     stage = pair.stage
     assert rows in (1024, 2048, 4096) and WINDOW == 512
@@ -68,7 +82,6 @@ def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail, edges=
     assert stage.shared_tiles and stage.ring_pairs == 3 and not (stage.dual_ring or stage.relay_pilot)
     assert stage.overlay is None and not (stage.paired_up or stage.shared_strips or stage.down128)
     assert stage.exit_workers == 32 and stage.publish_rows == 1 and stage.pull_rows in (1, 4, 8)
-    assert cache[0].shape[-1] == 512 and table.shape[-1] * 32 >= 262144
     assert metadata is not None and cache[-1] == 32 and cache[0].dtype == ttnn.bfloat16
     assert 0 < tail <= 96
     assert edges in (None, "exit", "both")
