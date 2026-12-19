@@ -2413,6 +2413,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     stamp<cb_ts>(24);
     if (c.leader) {
         wait_sem(s_ld, ld_radix + 2 * c.G);
+        stamp<cb_ts>(54);  // all partials in (profiling split: wait / fold)
         cb_reserve_back(cb_xo, c.nt * 9);
         cb_push_back(cb_xo, c.nt * 9);
         // final rows (heads in rows, bf16) -> hub of tiles: row h of tile d -> row u of tile h * 8 + d
