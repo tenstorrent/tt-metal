@@ -23,7 +23,13 @@ from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConf
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    build_pipeline_config,
+    fabric_config_for,
+    finish_device_params,
+)
 from models.tt_dit.pipelines.stable_diffusion_35_large.text_encoder import TextEncoder
 from models.tt_dit.solvers import EulerSolver
 from models.tt_dit.utils.mesh import reshape_device
@@ -40,8 +46,9 @@ _VAE_SCALE_FACTOR = 8
 
 _DEFAULT_CHECKPOINT = "stabilityai/stable-diffusion-3.5-large"
 
+# Differences from BASE_PIPELINE_CONFIG_WH / _BH; one table for both chip types.
 _PRESETS: dict[tuple[int, ...], dict] = {
-    (2, 4): {"cfg": (2, 1), "sp": (2, 0), "tp": (2, 1), "num_links": 1},
+    (2, 4): {"cfg": (2, 1), "tp": (2, 1), "num_links": 1},
     (4, 8): {"cfg": (2, 1), "sp": (4, 0), "tp": (4, 1), "num_links": 4},
 }
 
@@ -69,11 +76,11 @@ class StableDiffusion3PipelineConfig:
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VAEParallelConfig | None = None,
+        cfg: tuple[int, int],
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
         enable_t5_text_encoder: bool | None = None,
         height: int = 1024,
         width: int = 1024,
@@ -81,16 +88,7 @@ class StableDiffusion3PipelineConfig:
         max_t5_sequence_length: int = 256,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
     ) -> StableDiffusion3PipelineConfig:
-        preset = _PRESETS.get(tuple(mesh_shape), {})
-
-        if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
-
-        # Encoder/VAE always run on a 1x4 (or 4x1) submesh, parallel along the row axis.
-        if encoder_parallel_config is None:
-            encoder_parallel_config = EncoderParallelConfig.from_tuple((4, 1))
-        if vae_parallel_config is None:
-            vae_parallel_config = VAEParallelConfig.from_tuple((4, 1))
+        dit_parallel_config = DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp)
 
         # T5 only fits when the submesh has shape (_, 4) — i.e. no reshape needed for CLIP.
         submesh_shape = list(mesh_shape)
@@ -104,10 +102,11 @@ class StableDiffusion3PipelineConfig:
 
         return cls(
             topology=topology,
-            num_links=num_links if num_links is not None else preset["num_links"],
+            num_links=num_links,
             dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            vae_parallel_config=vae_parallel_config,
+            # Encoder/VAE always run on a 1x4 (or 4x1) submesh, parallel along the row axis.
+            encoder_parallel_config=EncoderParallelConfig.from_tuple((4, 1)),
+            vae_parallel_config=VAEParallelConfig.from_tuple((4, 1)),
             enable_t5_text_encoder=enable_t5_text_encoder,
             height=height,
             width=width,
@@ -119,6 +118,27 @@ class StableDiffusion3PipelineConfig:
 
 class StableDiffusion3Pipeline(PipelineAPIMixin):
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
+        params = base_device_params()
+        params.update(
+            fabric_config=fabric_config_for(config["topology"]), l1_small_size=32768, trace_region_size=50_000_000
+        )
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `StableDiffusion3PipelineConfig.default`, with `overrides` on top."""
+        return build_pipeline_config(
+            mesh_shape,
+            overrides,
+            wh=_PRESETS,
+            bh=_PRESETS,
+            pipeline="SD3.5",
+            consumer=StableDiffusion3PipelineConfig.default,
+        )
+
+    @classmethod
     def create_pipeline(
         cls,
         *,
@@ -128,9 +148,13 @@ class StableDiffusion3Pipeline(PipelineAPIMixin):
         cfg_enabled: bool = True,
         max_t5_sequence_length: int = 256,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        pipeline_config: dict | None = None,
     ) -> StableDiffusion3Pipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = StableDiffusion3PipelineConfig.default(
             mesh_shape=mesh_device.shape,
+            **pipeline_config,
             width=width,
             height=height,
             cfg_enabled=cfg_enabled,
