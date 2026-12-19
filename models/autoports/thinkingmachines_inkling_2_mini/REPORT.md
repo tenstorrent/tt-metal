@@ -1,4 +1,4 @@
-Current item: surface valid graded rewards after agent timeouts | started 2026-12-19 10:11:59 UTC | next: finish the retained Terminal trials then launch SWE-100 | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: monitor retained Terminal trials and investigate timeouts | started 2026-12-19 10:13:01 UTC | next: measure SWE-100 on the same production revision | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,33 +111,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 09:57:09 UTC
+## Run cost at 2026-12-19 10:32:10 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,330.0380 API-equivalent · 2,513,436,430 tokens
+$1,332.5914 API-equivalent · 2,519,144,178 tokens
 
-18.5774 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+19.1610 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2500782787 | 2481821996 | 0 | 4608330 | 2505391117 | 1328.7483 | 84.1618 |
+| gpt-6.3-astra | 2506251958 | 2487277285 | 0 | 4614761 | 2510866719 | 1331.2987 | 85.0119 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 1715195 | 1657187 | 0 | 9945 | 1725140 | 0.0273 | 2.5651 |
-| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
+| gpt-6-luna | 1946565 | 1886100 | 0 | 10721 | 1957286 | 0.0303 | 2.8313 |
+| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1063416527 | 1055635974 | 0 | 1797126 | 1065213653 | 556.3839 | 18.5774 |
+| main | 1068885698 | 1061091263 | 0 | 1803557 | 1070689255 | 558.9343 | 19.1610 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 522434842 | 518270191 | 0 | 1004976 | 523439818 | 280.8243 | 16.9796 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 544727647 | 540529367 | 0 | 1070997 | 545798644 | 292.6379 | 16.6172 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1715195 | 1657187 | 0 | 9945 | 1725140 | 0.0273 | 2.5651 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.5442 |
-| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1946565 | 1886100 | 0 | 10721 | 1957286 | 0.0303 | 2.8313 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.8106 |
+| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -583,8 +583,13 @@ $1,330.0380 API-equivalent · 2,513,436,430 tokens
 | verify served determinism and retention at 70c002d4a37 | 928258 | 925128 | 0 | 1054 | 929312 | 0.4373 | 0.0962 |
 | measure tool-turn reuse and audit SWE-short at 70c002d4a37 | 2685165 | 2650203 | 0 | 4031 | 2689196 | 1.1826 | 0.2595 |
 | audit the second retained SWE task and quantify cache reuse | 2150320 | 2142033 | 0 | 3018 | 2153338 | 0.9165 | 0.2211 |
-| monitor retained Terminal-Bench and reprice SWE-100 from six trials | 804294 | 801411 | 0 | 1166 | 805460 | 0.3903 | 0.0081 |
-| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
+| monitor retained Terminal-Bench and reprice SWE-100 from six trials | 804294 | 801411 | 0 | 1166 | 805460 | 0.3903 | 0.0082 |
+| monitor the retained Terminal subset and prepare SWE-100 auditing | 1021618 | 1017414 | 0 | 1417 | 1023035 | 0.4973 | 0.0096 |
+| reconcile task-level scores with service counters and audit evidence | 1253263 | 1248542 | 0 | 2984 | 1256247 | 0.6565 | 0.0266 |
+| monitor the nine Pi trials on the selected deployment | 1422645 | 1418534 | 0 | 1423 | 1424068 | 0.5588 | 0.2110 |
+| surface valid graded rewards after agent timeouts | 930850 | 929215 | 0 | 843 | 931693 | 0.3775 | 0.0173 |
+| monitor retained Terminal trials and investigate timeouts | 1072165 | 1070497 | 0 | 540 | 1072705 | 0.4631 | 0.3191 |
+| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
 
 <!-- /measured-costs -->
 
@@ -2482,3 +2487,5 @@ Both retained SWE answers used external fixes, and Terminal timeouts can leave i
 The [trial-level reporter](evals/trial_table.py) at 3089712d703 reconciled all 166 requests of the retained SWE run and all 153 requests of the first Pi run. It preserves the 32/33 usage coverage on the timed-out COBOL trial and checks duplicate, missing and mismatched trial identities, counters and audits. 132 host tests passed, .026 h actual. No change to running evals.
 
 **Timeout with a valid result.** cancel-async-tasks finished with reward 1.0 and Harbor reward_valid true even though the agent hit its 900 s time limit. The verifier evaluates the files present at cutoff. The final response was an HTTP 200 with TTFT .950 s and a broken pipe after 15.105 s, coincident with the agent timeout. Keep both the valid outcome and the exception visible in the table and test that neither suppresses the other. No scoring change. Estimate .02 h.
+
+At 6072a9e8039 all 133 offline tests passed and the completed SWE and earlier Terminal tables were byte-identical. .016 h through hooks. In the first new Terminal trial all six verifier tests passed in 13.96 s including cancellation across concurrency limits. 24 trajectory steps with continued tool use and no identified corruption. Independent review .006 h.
