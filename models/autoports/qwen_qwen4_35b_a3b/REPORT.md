@@ -10,18 +10,18 @@ touches (B=32: the measured union on real text, 124.5 per layer), LM head, KV/st
 
 | batch | context | ms/step | floor ms | DRAM util | setup |
 |---|---|---|---|---|---|
-| 1 | 4096 | 11.69 | 4.093 | 0.350 | 23:00Z, top-k merge + resident HC blob |
-| 1 | 32768 | 12.12 | 4.129 | **0.341** | PLIST check, r74/td |
-| 1 | 262000 | 13.15 | — | — | QSA_STREAM build, r77 |
-| 32 | 4096 | 45.74 | 24.55 | 0.537 | ROUTES=text (real-route union), r75 |
-| 32 | 32768 | 49.21 | 25.69 | 0.523 | ROUTES=text, aliased pages (32 × 32K exceeds the pool), r75 |
+| 1 | 4096 | 11.08 | 4.093 | 0.370 | eval root 9374bd2b5c1, job38 (ROUTES=text) |
+| 1 | 32768 | 11.42 | 4.129 | **0.361** | eval root, job38 |
+| 1 | 200000 | 12.23 | — | — | eval root served config (QSA_STREAM), final1 |
+| 32 | 4096 | 44.40 | 24.55 | 0.553 | eval root, job38 (real-route union 124.5) |
+| 32 | 32768 | 48.25 | 25.69 | 0.532 | r81 (KVSTATE, before the GDN conv-early / wo-after-xf defaults, −0.38 ms at 4K); aliased pages |
 | 32 | 1048576 | not run | 71.4 | — | needs > 1M KV tokens per user vs a 395K-token pool |
 
-Since r75, stateful K/V reads (QSA_KVSTATE, B ≥ 22) and the distributed top-k merge each cut the B=32 step
-(−0.85 and −0.31 ms measured per part / per step); a combined re-measure is pending. Target dram_util 0.4 at B=1
-32K (≈ 10.3 ms) is **not reached** (0.341).
+Target dram_util 0.4 at B=1 32K (≈ 10.3 ms) is **not reached** (0.361). From 12.12 ms at 23:00Z: GDN out-proj read
+after the projection weights (−0.27 ms), GDN conv inputs early + out-proj reads after mixed x (−0.14 ms), QSA
+out-proj read late / exact select / gather unroll (−0.06 to −0.08 ms), QSA hub zero-fill late.
 
-Per part, B=1 32K (traced per-program times summed by type, job17; floors = that part's bytes ÷ 512 GB/s):
+Per part, B=1 32K (traced per-program times summed by type, job17, at 12.55 ms total, before the last −0.7 ms; floors = that part's bytes ÷ 512 GB/s):
 
 | part (programs/step) | measured | floor | gap | what bounds it |
 |---|---|---|---|---|
@@ -51,11 +51,13 @@ At 128 the cost is op count (~22 µs per op). Separate ttnn ops that remain and 
 was built and is off: less precise than the op chain, see notes 21:59Z / 23:45Z).
 
 ## 3. Served speed (vLLM 0.32 + plugin, fused decoder, device sampling)
-- 128 in / 128 out, 1 user: **TTFT 0.17 s, 11.83 ms/token = 84.5 tok/s** (decode ceiling from the floor 4.13 ms;
-  tier FUNCTIONAL: decode meets COMPLETE, TTFT needs ≤ 125 ms for COMPLETE). Cold TTFT 2048 → 0.84 s, 8192 → 3.41 s,
-  100K → 67.3 s; cached resume at 99.7K → 0.55 s.
-- During evals: gpqa10 553 s wall, 98.2 tok/s aggregate, 0 preemptions. deepswe-short: see section 5.
-- Share of decode steps sampled on the host: **0** in evals (deepswe-short #1: 0 of 54,275); host sampling only when
+- 128 in / 128 out, 1 user (eval root, quiet host, final1/final2): **TTFT 0.16 s, 11.28 ms/token = 88.6 tok/s**
+  (decode floor 4.13 ms → 242 tok/s ceiling; tier FUNCTIONAL: decode meets COMPLETE, TTFT needs ≤ 125 ms for
+  COMPLETE). Cold TTFT 2048 → 0.75 s, 8192 → 2.77 s, 100K → 62.4 s; cached resume at 99.7K → 0.54 s.
+- During evals: gpqa10 553 s wall, 98.2 tok/s aggregate, 0 preemptions. deepswe-short 1768 s, 74 tok/s aggregate
+  (conc 2). gpqa198 8185 s, 250 tok/s mean, ≈700 tok/s while 32 ran; 50 preemptions, ≈9.5 % of wall in recompute.
+  deepswe113: running.
+- Share of decode steps sampled on the host: **0** in every eval (gpqa10, deepswe-short, gpqa198); host sampling only when
   a request asks for logprobs (~33 ms/step, no overlap).
 
 ## 4. Accuracy vs fp32 (CPU fp32 reference of the checkpoint; KL of next-token distributions, top-1 agreement)
@@ -67,6 +69,9 @@ was built and is off: less precise than the op chain, see notes 21:59Z / 23:45Z)
 | decode at 32768, 300 steps | served agentic trajectory (38K tokens) | 0.0031 | 0.013 | 97.3 % |
 | prefill one-shot | acc_text | 0.0637 | 0.254 | 93.9 % |
 | prefill at long positions (assistant tokens) | agentic trajectory | 0.0090 | 0.030 | 97.5 % |
+| prefill curve 0–100K, non-tool tokens (602; eval configuration, bit-identical rerun) | served deepswe trajectory, 104.5K tokens | 0.0093 | 0.038 | 97.5 % |
+| — of which 64K–100K | same | 0.0050 | 0.024 | 98.5 % |
+| decode at 100352, 300 steps (copying code: easy) | same | 0.00014 | | 100 % |
 Served path: tokenization equals the reference encoder (0 mismatches), resumed prefill equals cold within the
 chunk-shape numerics class, session reuse restores exactly the token prefix. Hard case kept documented: a 32K
 table-heavy text in one open user turn, where fp32 itself predicts end-of-text mid-document (decode top-1 71 %).
@@ -87,21 +92,27 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - Extra QSA cores per user at B=32 (chunk helpers): −3.5 ms per B=32 step; 20–26 h.
 - Batch-invariant MoE (fixed expert→core map, built): +1.9 % B=32 step; off.
 - A B=16 decode bucket: needs per-layer global semaphores shared across decoder instances (L1); ~2 h + proof.
-- Fused HC-mix prefill program: built, fails the precision rule; rounding source being located.
+- Fused HC-mix prefill program: built; with fp32 xn it beats the op chain at op level and cuts T=4096 to 1.04 s, but
+  end-to-end KL sits just outside the null-perturbation spread, so it is off. A larger null set may admit it (~2 h).
+- GDN B=1 after mixed x: projection at the HiFi4 floor; lower fidelity (accuracy trade) or more projection cores
+  (3–4 h). Prefill router on more cores (~−80 ms at 4096), expert-weight gather folded (~−50 ms).
 - Decode at 1M context: KV pool holds 395K tokens.
 
 ## Choices and why
 - Two programs per decoder layer (attention half, MoE half) instead of one: see note 17:40.
 - PLE tables (41 GB) stay on the host; one row upload per step between the two traces.
-- Decode buckets 1, 2, 32 at 122880 (4 instances fit only at ≤ 117760 or with QSA_STREAM); inactive slots skip
-  GDN/MoE work.
+- Long evals at max-model-len 262144 with QSA_STREAM (deepswe-short reached the 122880 cap), decode buckets 1, 8, 32
+  (L1 margin 16064 B; a B=2 bucket needs QSA_AOFF, off until validated); inactive slots skip GDN/MoE/QSA work.
+- Every speed change kept only when bit-identical in the whole model (h and tokens over 300 host steps, active rows)
+  or inside the pre-set accuracy gate; the eval root was frozen and re-validated served before the long evals.
 - `--enable-prompt-embeds` so chat prompts are tokenized by the reference encoder.
 - Keep/drop by served speed and accuracy, not eval score (e.g. MOE_RT_STATIC off).
 
 ## Known limits
 - Served outputs depend on which requests share a batch (MoE summation order; flips near-tie routes).
 - Prefill with a different padded length is not bit-identical (bf16 rounding, near-tie routes).
-- max-model-len 122880 by default (262144 needs QSA_STREAM, +0.6 ms per B=32 32K step).
+- 262144 needs QSA_STREAM (+0.6 ms per B=32 32K step); the KV pool (395K tokens) holds 4–5 answers of ~80K, so long
+  concurrent answers preempt and recompute (gpqa198: 9.5 % of wall).
 - MoE unit test at layer 23 fails one routing row outside the test's tie margin (pre-existing).
 
 ## Versions
