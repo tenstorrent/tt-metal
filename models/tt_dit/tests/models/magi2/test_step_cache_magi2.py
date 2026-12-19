@@ -95,3 +95,24 @@ def test_preview_step_cache(mesh_device, video_thw, order):
     finally:
         cache.release()
         model.release_run_buffers()
+
+
+def test_speed_presets():
+    """Host only: the presets are off by default and each gives valid configs for both modes."""
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
+        SPEED_PRESETS,
+        Magi2Config,
+        Magi2RefinerConfig,
+        preset_configs,
+    )
+
+    base, rbase = Magi2Config(), Magi2RefinerConfig()
+    assert base.preview_cache is None and base.uncond_interval == 1 and rbase.uncond_steps is None
+    assert preset_configs(base, rbase, None, "t2v") == (base, rbase)
+    for name in SPEED_PRESETS:
+        for mode in ("t2v", "i2v"):
+            cfg, rcfg = preset_configs(base, rbase, name, mode)
+            assert cfg.preview_cache is not None and cfg.preview_cache.dbcache.enabled, (name, mode)
+            assert cfg.num_inference_steps <= base.num_inference_steps and rcfg.num_inference_steps >= 1
+    with pytest.raises(ValueError):
+        preset_configs(base, rbase, "nope", "t2v")

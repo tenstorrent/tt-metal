@@ -23,6 +23,7 @@ Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `refiner/`, `tex
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -41,6 +42,7 @@ from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransform
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
+from ...utils.dbcache import DBCacheConfig
 from .conditioning_magi2 import (
     Wan22ImageEncoder,
     ensure_figure_tokens,
@@ -171,6 +173,40 @@ class Magi2RefinerConfig:
     uncond_steps: int | None = None
 
 
+def _cached(threshold: float, warmup: int, run: int) -> PreviewCacheConfig:
+    """Preview step caching: layer 0 always computed, the last residual reused (no TaylorSeer: it extrapolates
+    badly on MAGI-2), at most `run` cached steps in a row after `warmup` computed ones."""
+    return PreviewCacheConfig(DBCacheConfig(Fn_compute_blocks=1, Bn_compute_blocks=0, residual_diff_threshold=threshold,
+                                            max_warmup_steps=warmup, max_continuous_cached_steps=run,
+                                            taylorseer_order=0))  # fmt: skip
+
+
+# Lossy speed presets (Magi2Pipeline `speed_preset`): per preset and mode ("t2v": no reference images, "i2v": with
+# them) the Magi2Config fields and, under "refiner", the Magi2RefinerConfig fields they set.
+SPEED_PRESETS: dict[str, dict[str, dict]] = {
+    "fast": {
+        "t2v": {"preview_cache": _cached(0.05, 10, 2)},
+        "i2v": {"preview_cache": _cached(0.05, 10, 2)},
+    },
+    "fastest": {
+        "t2v": {"preview_cache": _cached(0.05, 10, 3)},
+        "i2v": {"preview_cache": _cached(0.05, 10, 3)},
+    },
+}
+
+
+def preset_configs(config: Magi2Config, refiner_config: Magi2RefinerConfig, preset: str | None, mode: str
+                   ) -> tuple[Magi2Config, Magi2RefinerConfig]:  # fmt: skip
+    """`config` and `refiner_config` with speed preset `preset` (None: unchanged) for `mode` ("t2v" or "i2v")."""
+    if preset is None:
+        return config, refiner_config
+    if preset not in SPEED_PRESETS:
+        raise ValueError(f"unknown speed preset {preset!r}: {sorted(SPEED_PRESETS)}")
+    fields = dict(SPEED_PRESETS[preset][mode])
+    refiner = fields.pop("refiner", {})
+    return dataclasses.replace(config, **fields), dataclasses.replace(refiner_config, **refiner)
+
+
 def zero_snr_sigmas(
     num_timesteps: int = 1000, linear_start: float = 0.00085, linear_end: float = 0.012
 ) -> torch.Tensor:
@@ -236,13 +272,17 @@ class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
                  preview_cache_dir: str | None = None, refiner_cache_dir: str | None = None,
-                 low_precision: bool = False, trace: bool = False):  # fmt: skip
+                 low_precision: bool = False, trace: bool = False, speed_preset: str | None = None):  # fmt: skip
         """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on it too (tensor-parallel along
         axis 1, the rows replicas). `text_encoder_dir` overrides `<checkpoint_dir>/text_encoder` (qwen36 derives the
         model name from the directory name).
         `preview_cache_dir` / `refiner_cache_dir`: the DiTs' tensor caches (see load_transformer / load_refiner).
         `low_precision`: the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`:
-        the preview DiT's layers run as a captured trace."""
+        the preview DiT's layers run as a captured trace. `speed_preset`: a lossy speed preset of SPEED_PRESETS
+        ("fast", "fastest"; None: off), applied per call for its mode (with or without reference images)."""
+        if speed_preset is not None and speed_preset not in SPEED_PRESETS:
+            raise ValueError(f"unknown speed preset {speed_preset!r}: {sorted(SPEED_PRESETS)}")
+        self.speed_preset = speed_preset
         self.mesh_device = mesh_device
         self.checkpoint_dir = checkpoint_dir
         self.config = config or Magi2Config()
@@ -708,6 +748,17 @@ class Magi2Pipeline:
         `images`: reference images (a path or image = <Figure 1>, or {"<Figure N>": path} or its JSON string); the
         prompt names them as <Figure N> and gets the reference hint. `timings["call_s"]` is the call's wall time
         (loads included)."""
+        if self.speed_preset is None:
+            return self._call(prompt, images=images, seed=seed, refine=refine, decode_audio=decode_audio)
+        mode = "i2v" if parse_images(images) else "t2v"
+        saved = self.config, self.refiner_config
+        self.config, self.refiner_config = preset_configs(*saved, self.speed_preset, mode)
+        try:
+            return self._call(prompt, images=images, seed=seed, refine=refine, decode_audio=decode_audio)
+        finally:
+            self.config, self.refiner_config = saved
+
+    def _call(self, prompt: str, *, images, seed: int, refine: bool, decode_audio: bool) -> dict:
         t_call = time.time()
         self.run_info = {}
         self.check_request(prompt, images)

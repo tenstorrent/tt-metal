@@ -26,7 +26,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Config, Magi2Pipeline, Magi2RefinerConfig
+from models.tt_dit.pipelines.magi2.pipeline_magi2 import SPEED_PRESETS, Magi2Config, Magi2Pipeline, Magi2RefinerConfig
 from models.tt_dit.pipelines.magi2.step_cache_magi2 import PreviewCacheConfig
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_performance_magi2 import MESH_PRODUCTION, RUN_PARTS
@@ -85,11 +85,15 @@ def _cache_candidate(name: str) -> dict | None:
     return {"preview_cache": _cache(**kw, audio=audio)}
 
 
-def _settings(names: str) -> dict:
-    """The overrides of '+'-joined candidate names, merged (e.g. "c0.08_w4_mc2_t1+ru0")."""
+def _settings(names: str, mode: str) -> dict:
+    """The overrides of '+'-joined candidate names, merged (e.g. "c0.05_w10_mc2_t0+ru0"); a speed preset's name
+    (SPEED_PRESETS) gives its settings for `mode`."""
     out = {"refiner": {}}
     for name in names.split("+"):
-        spec = dict(CANDIDATES[name]) if name in CANDIDATES else _cache_candidate(name)
+        if name in SPEED_PRESETS:
+            spec = dict(SPEED_PRESETS[name][mode])
+        else:
+            spec = dict(CANDIDATES[name]) if name in CANDIDATES else _cache_candidate(name)
         if spec is None:
             raise KeyError(f"unknown candidate {name}")
         out["refiner"].update(spec.pop("refiner", {}))
@@ -207,7 +211,7 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
 
     def run(name: str) -> tuple[dict, dict]:
-        spec = _settings(name)
+        spec = _settings(name, mode)
         pipe.refiner_config = dataclasses.replace(base_rcfg, **spec.pop("refiner"))
         pipe.config = dataclasses.replace(base_cfg, **spec)
         pipe.timings = {}
@@ -229,7 +233,7 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
         t = info["timings"]
         line = {"config": name, "tag": tag, "mode": mode, "precision": precision, "refine": refine,
-                "settings": {k: str(v) for k, v in _settings(name).items()},
+                "settings": {k: str(v) for k, v in _settings(name, mode).items()},
                 "run_s": round(sum(t.get(k, 0.0) for k in RUN_PARTS), 2),
                 "preview_s": round(t["preview_denoise_s"], 2), "refiner_s": round(t.get("refiner_denoise_s", 0.0), 2),
                 "steps": pipe.config.num_inference_steps, "refiner_steps": pipe.refiner_config.num_inference_steps,
