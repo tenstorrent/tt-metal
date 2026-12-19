@@ -96,6 +96,7 @@ class Prompt:
     lane_drain = 0
     peer_reads = ()
     stream_groups = ()
+    lane_tilers = ()
     peer_guard = False
     group_batch = ()
     push_w1 = ()
@@ -201,6 +202,7 @@ class Prompt:
             "lane_drain",
             "peer_reads",
             "stream_groups",
+            "lane_tilers",
             "peer_guard",
             "group_batch",
             "push_w1",
@@ -535,6 +537,19 @@ class Prompt:
             up, down, scatter = self.stream_groups
             assert up in (0, 1, 2) and down in (0, 1, 2) and scatter in (0, 1, 2)
             assert up or down or scatter
+        self.latent_workers = []
+        if self.lane_tilers:
+            window, burst = self.lane_tilers
+            assert window in (8, 16, 24) and burst in (1, 2)
+            assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
+            assert self.lane_reuse == 96 and not (self.overlap_scatter or self.lane_drain)
+            assert not (self.push_w1 or self.reader_store or Pipeline.async_notify or Pipeline.read_mode)
+            assert not self.group_batch or self.group_batch[1] == 1
+            # Three unassigned workers on the 11 x 10 QB2 grid. Do not
+            # change placement of the 56 projection or 32 shared workers.
+            self.latent_workers = other[17:20]
+            active = self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan]
+            assert len(active) == 107 and len({(c.x, c.y) for c in active + self.latent_workers}) == 110
         if self.group_batch:
             up, down = self.group_batch
             assert up in (1, 2, 4) and down in (1, 2, 4) and max(up, down) > 1
@@ -637,6 +652,9 @@ class Prompt:
             if self.short_route and k == 24:
                 assert len(self.spares) == 16 and len(self.tilers + self.gate + self.down) == 56
                 rt.extend(coords(self.mesh, self.spares))
+            if self.lane_tilers and k == 32:
+                assert len(rt) == 95
+                rt.extend(coords(self.mesh, [self.latent_workers[slot % 3]]))
             if self.fourth_start and k == 32:
                 rt.extend(coords(self.mesh, self.spares[8:]))
             if self.feed and k == 24:
@@ -1073,6 +1091,8 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan])
+        if self.latent_workers:
+            grid = grid.merge(ranges(self.latent_workers))
         # Distinct arrival counters protect overlapping receive slots.
         window = self.window if self.panels else 256
         if self.short_tail >= 2:
@@ -1420,6 +1440,15 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_PAIR_TAIL", "1")]
         if timeline is not None:
             assert timeline.shape[-1] >= 64 * 64
+            if self.latent_workers and self.profile_stalls:
+                cbs.append(raw(ranges(self.latent_workers), 29, 128))
+                for k in ks:
+                    if role(k) == "lane_tiler_write.cpp":
+                        k.defines = [
+                            *k.defines,
+                            ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address())),
+                            ("NEMO_MOE_STALLS", "1"),
+                        ]
             if self.profile_sender:
                 assert self.profile_stalls and timeline.shape[-1] >= 128 * 64
                 assert self.rows == 4096 and window == 128 and self.publish_rows == 4 and self.links == 2
@@ -1460,6 +1489,7 @@ class Prompt:
                 + self.down
                 + self.helpers
                 + self.spares
+                + self.latent_workers
                 + ([self.plan] if early else [])
                 + (self.shared if self.stage_mix & 1 or self.stage_shared else [])
             )

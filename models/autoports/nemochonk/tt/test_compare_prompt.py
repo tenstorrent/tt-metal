@@ -161,6 +161,23 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_lane_tilers(self):
+        from .read_channels import available, tiler_schedules
+
+        cases = tiler_schedules()
+        base = available()["front_peer"]
+        self.assertEqual(cases["front_peer"], base)
+        self.assertEqual(cases["front_peer_repeat"], base)
+        for key, value in cases.items():
+            self.assertEqual(available()[key], value)
+            if key.startswith("tiler_"):
+                self.assertTrue(base.items() <= value.items())
+                window, burst = value["lane_tilers"]
+                self.assertIn(window, (8, 16, 24))
+                self.assertIn(burst, (1, 2))
+                self.assertEqual(value.get("group_batch", (1, 1))[1], 1)
+                self.assertFalse(value.get("overlap_scatter"))
+
     def test_stream_groups(self):
         from .read_channels import available, stream_schedules
 

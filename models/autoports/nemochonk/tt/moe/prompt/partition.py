@@ -512,6 +512,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.lane_tilers:
+                    assert split and len(movers) == 1
+                    for op in kernels[-2:]:
+                        op.defines = [*op.defines, ("NEMO_LANE_TILER", str(full.lane_tilers[0]))]
                 if full.stream_groups:
                     assert rows == 4096 and split and lane_plan == 3 and len(movers) == 1
                     up_lead, down_lead, scatter = full.stream_groups
@@ -632,7 +636,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             # Mode 1 is the MATH-only ablation. Mode 2 also shortens SrcB reads.
             for op in kernels[-2:]:
                 op.defines = [*op.defines, ("NEMO_DOT_ROWS", "1" if full.short_dot == 4 else "2")]
-        if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize):
+        # The separate lane tiler leaves the W2 TRISCs entirely on
+        # the fast dual-plane matmul and inline pack-untilize path.
+        if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize) and not full.lane_tilers:
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
@@ -643,6 +649,24 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
             if Pipeline.fast_dual:
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_FAST_DUAL", "1")]
+    if full and full.lane_tilers:
+        assert lane_plan == 3 and lanes == len(full.latent_workers) == 3 and lane_size == 40384
+        assert rows == 4096 and len(down) == 24 and len(up) == 32
+        window, burst = full.lane_tilers
+        common.cores = extra = ranges(full.latent_workers)
+        # Four full 32 by 768 BF16 input and output groups. Each producer
+        # keeps a private copy of its own lane's order and panel marks.
+        cbs.extend([raw(extra, 20, lane_size), raw(extra, 31, 8192)])
+        cbs.extend(cb(i, BF16, page, 96) for i in (25, 16))
+        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for lane, c in enumerate(full.latent_workers):
+            rd[c.x][c.y] = [lane, address, latent.buffer_address()]
+            wr[c.x][c.y] = [lane, *coords(mesh, down[lane::3]), *coords(mesh, up[lane::4])]
+        ct = [rows, burst, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()]
+        reader = kernel("lane_tiler_read.cpp", extra, ttnn.ReaderConfigDescriptor(), ct, rd, group_rows=m)
+        reader.defines = [*reader.defines, *plan_flags, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
+        writer = kernel("lane_tiler_write.cpp", extra, ttnn.WriterConfigDescriptor(), [window], wr)
+        kernels.extend([reader, writer, kernel("lane_tiler_compute.cpp", extra, compute(), [], [])])
     if readback is not None:
         for cores in (up, down):
             cbs.append(raw(ranges(cores), 29, 32))

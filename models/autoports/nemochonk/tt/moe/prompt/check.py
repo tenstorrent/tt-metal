@@ -215,6 +215,14 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     latest = marks.amax(1)
                     assert (latest[:, -1] < rank_times[:, 1, 3]).all()
                     print("front us latest", label, latest.median(0).values.round().tolist(), flush=True)
+            if prompt.lane_tilers:
+                # The lane writer uses the first three idle lines
+                # between the shared stamps and the 48 weight records.
+                tiler_marks = ticks[:, 58:61]
+                assert torch.equal(tiler_marks[:, :, 30], ticks[:, 8:11, 30])
+                assert (tiler_marks[:, :, 30] > 0).all() and (tiler_marks[:, :, 24:30] >= 0).all()
+                costs = tiler_marks[:, :, 24:30].float() / tiler_marks[:, :, 30:31] / 1350
+                print("tiler us/group credit, wait, issue, fence, notify, drain", costs.mean(0).tolist(), flush=True)
             if prompt.lane_reuse:
                 hits = pipeline_cases.reuse_hits(
                     ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane, prompt.lane_drain

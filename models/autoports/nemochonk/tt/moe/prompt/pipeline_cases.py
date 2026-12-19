@@ -75,6 +75,25 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"tiler-{base}-{name}": (dict(settings, lane_tilers=tilers, **opts), 2, 128)
+            for base, settings in (
+                ("mix", replica),
+                ("assist", assist),
+                ("guard", dict(replica, peer_reads=(4, 4, 2), peer_guard=True)),
+                ("join", dict(handoff, split_expand=2, norm_prefix=64, peer_reads=(3, 3, 2))),
+            )
+            for name, tilers, opts in (
+                ("base", (), {}),
+                ("single", (16, 1), {}),
+                ("pair", (16, 2), {}),
+                ("near", (8, 2), {}),
+                ("far", (24, 2), {}),
+                ("up2", (16, 2), dict(group_batch=(2, 1))),
+                ("ahead", (16, 2), dict(stream_groups=(0, 0, 1))),
+                ("full", (16, 2), dict(stream_groups=(2, 2, 1))),
+            )
+        },
+        **{
             f"stream-{base}-{name}": (dict(settings, stream_groups=opts), 2, 128)
             for base, settings in (
                 ("mix", replica),

@@ -98,6 +98,11 @@ static_assert(NEMO_TILIZE_LATENT && NEMO_LANE_REUSE && ring == 24 && latent_ring
 #include "peer_reads.hpp"
 static_assert(NEMO_TILIZE_LATENT && lane_reuse::slots == 592 && tile_bytes == 196608);
 #endif
+#ifdef NEMO_LANE_TILER
+#include "lane_tiler.hpp"
+static_assert(NEMO_PEER_READS == 2 && NEMO_LANE_REUSE == 96 && ring == 24 && latent_ring == 32);
+static_assert(rows == 4096 && projection::tilers + 56 == 131 && NEMO_LANE_TILER <= ring);
+#endif
 #ifdef NEMO_READER_STORE
 #include "reader_store.hpp"
 #endif
@@ -206,6 +211,20 @@ void kernel_main() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
 #endif
     events::stamp(2);
+#ifdef NEMO_LANE_TILER
+    // Every projection and every CB24 counter reset precedes the
+    // planner release. W2 bank zero sends its lane tiler the shared
+    // CB20, CB16 and CB24 bases exactly once, even for an empty list.
+    if constexpr (k == 32) {
+        if (!bank) {
+            const auto xy = get_arg_val<uint32_t>(projection::tilers + 56);
+            noc_semaphore_inc(remote(xy, get_semaphore(lane_tiler::records)), list);
+            noc_semaphore_inc(remote(xy, get_semaphore(lane_tiler::tiles)), tiles);
+            noc_semaphore_inc(remote(xy, get_semaphore(lane_tiler::counter)), get_write_ptr(24));
+            noc_async_atomic_barrier();
+        }
+    }
+#endif
     if (lane == MOE_LANES) {
 #ifdef NEMO_OVERLAP_SUM
         auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
@@ -326,7 +345,9 @@ void kernel_main() {
 #else
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
 #endif
-#ifdef NEMO_FEED
+#ifdef NEMO_LANE_TILER
+    constexpr uint32_t producer = 0;
+#elif defined(NEMO_FEED)
     static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && MOE_GROUP == 32);
     constexpr uint32_t producer = 0;
     if constexpr (k == 24) {
@@ -1045,6 +1066,16 @@ void kernel_main() {
             }
 #endif
             cb_push_back(0, k);
+#ifdef NEMO_LANE_TILER
+            if constexpr (k == 32) {
+                // Both the local and tagged peer reads have drained.
+                if (lane_tiler::release<NEMO_LANE_TILER>(g + 1, groups)) {
+                    const auto xy = get_arg_val<uint32_t>(projection::tilers + 56);
+                    noc_semaphore_inc(remote(xy, get_semaphore(lane_tiler::credits + bank)), 1);
+                    noc_async_atomic_barrier();
+                }
+            }
+#endif
             if constexpr (pending_store) {
                 // Each GEMM releases CB0 before reserving CB17. Keep
                 // the prior result live during the next input gather.

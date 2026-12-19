@@ -1,4 +1,4 @@
-Current item: Compare short prompt gate and expert scheduling at full model width | Started 2026-12-19T08:13:19Z | Next: Check replicated prompt projections and B16 startup timing | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Gather and tile expert activation rows on three idle workers | Started 2026-12-19T08:14:55Z | Next: Measure T4096 front-end projections and B16 handoff | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2005,3 +2005,9 @@ c1f99e3bd57 host 354 + 8 passed. Sample decode is already entirely on device dur
 The 28-layer sweep 1797647647 established 35.7316 ms for the full64_late2 control and 33.1604 for tail16-third. In 1797666521 the two layers tested improved by a further 45/28 µs on dot-five-all. Test active-row read, gate splitting and combined schedules against both controls, including all TP replicas, with 11 iterations in both forward and reverse order across layers. Forecast further .6–1.1 ms if both endpoint layers are representative, estimate .05 h preparation and .06 h on device. Share exact definitions between isolated, whole-model and serving configurations.
 
 1797667867 preliminary unmarked sampled 6.1509/6.3100 ms at 4K/32K, 74.062/74.013%. Against 1797647431 this saves 67.7/56.8 µs. At 32K forward alone 6.2860. Earlier DSA expert staging only, B1. All 31360 selections match in each unmarked leg.
+
+#### 08:15 UTC • T4096 expert tiling
+
+ffc300bb9d7 short variant table passed 355+8 host tests. 1797667867 .0358 h passed. Marker effect 32K feedback −.0019 ms and 4K +.0032 ms. Feedback 32K marked slices against useful floors in ms, GDP 1.918085/1.367525, DSA 1.086509/.574104, dense .363432/.294960, MoE 2.385147/2.015804, head .519450/.417804, sampler .040099. The DSA floor includes 52428800 bytes moved from the next expert. Additional parallel design and bounds for remaining B1 GDP and DSA gaps, each estimated 1.5–3 h and aiming at ≥.05 ms/step.
+
+On T4096 the fused expert program has 107 active workers. Use the other three to gather a latent row in one 1536 B transaction instead of eight 192 B reads, convert layout and send each of eight stripes into the corresponding W2 worker's retired storage. Notify only after the write fence. Credit every four groups. The measured L5/L27 W2 reorder and publish cost .98/1.06 µs per group. At .8–1.2 µs/group saved on real routes expect 11–17 ms raw, 5.5–8.1 ms exposed at T4096. Stage one .23 h of 2–4 h estimate. CPU checks include 619 prior T4096 descriptors and 174 T128, 140 data mover and 30 TRISC compiles, ASan/UBSan on 84 real lanes and 42979 groups across five schedules. Predicted L1 unchanged at 747648 bytes profiled. Test L5/L27 against matched front_mix and three peer requests, then full-layer checks. Estimated .04 h and .08 h on the board.

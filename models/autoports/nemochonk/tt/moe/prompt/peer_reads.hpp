@@ -50,12 +50,25 @@ inline void reserve(uint32_t g) {
 template <bool reader>
 inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
     const uint32_t src = base + (g % slots) * stripe;
+#ifdef NEMO_LANE_TILER
+    if constexpr (width == 24) {
+        // One lane tiler advertises all eight W2 stripes in counter 0.
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24)), g + 1);
+    }
+#endif
     // The stop bit preserves every zero bank, including a final one.
     for (; order > 1; order >>= 3) {
         const uint32_t c = order & 7;
         const uint32_t xy = reader ? mailbox()[12 + c] : get_arg_val<uint32_t>(4 + c);
+#ifdef NEMO_LANE_TILER
+        if constexpr (width == 32) {
+            auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
+            noc_semaphore_wait_min(count, g + 1);
+        }
+#else
         auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
         noc_semaphore_wait_min(count, g + 1);
+#endif
         noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
     }
 }

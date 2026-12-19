@@ -233,6 +233,21 @@ def peer_schedules():
     }
 
 
+def tiler_schedules():
+    base = peer_schedules()["front_peer"]
+    pair = dict(base, lane_tilers=(16, 2))
+    return {
+        "front_peer": base,
+        "tiler_single": dict(base, lane_tilers=(16, 1)),
+        "tiler_pair": pair,
+        "tiler_far": dict(base, lane_tilers=(24, 2)),
+        "tiler_up2": dict(pair, group_batch=(2, 1)),
+        "tiler_ahead": dict(pair, stream_groups=(0, 0, 1)),
+        "tiler_full": dict(pair, stream_groups=(2, 2, 1)),
+        "front_peer_repeat": base.copy(),
+    }
+
+
 def stream_schedules():
     base = peer_schedules()["front_peer"]
     return {
@@ -308,5 +323,6 @@ def available():
         **replica_schedules(),
         **peer_schedules(),
         **stream_schedules(),
+        **tiler_schedules(),
         **split_expansion_schedules(),
     }
