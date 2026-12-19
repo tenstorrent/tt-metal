@@ -102,6 +102,33 @@ def exercise(net, cache, opts, fixture):
 
         observed.append(torch.cat((relative(residual, "residual"), relative(out, "output")), dim=1))
 
+    def trial_plans():
+        for trial in opts.fork_trials:
+            flags = opts.variant
+            if trial in ("full", "both"):
+                skip = {"INK_TINY_HEADS", "INK_HEAD_CACHE", "INK_DENSE_HEADS", "INK_PREFETCH_HEAD_PLANES"}
+                flags = (*(k for k in flags if k not in skip), "INK_TYPED_PLANES")
+            if trial in ("activation", "both"):
+                flags = (*flags, "INK_MOE_ALL_ACT")
+            if trial == "plain":
+                skip = {"INK_FOLD_QKV", "INK_EXPAND_UNROLL", "INK_QKV_PAIR", "INK_QKV_LOAD"}
+                flags = tuple(k for k in flags if k not in skip)
+            drop = {
+                "unroll": {"INK_EXPAND_UNROLL"},
+                "ahead": {"INK_CTRL_AHEAD"},
+                "priority": {"INK_CTRL_PRIORITY"},
+                "stage": {"INK_CTRL_STAGE", "INK_CTRL_PRIORITY"},
+                "dense": {"INK_DENSE_HEADS"},
+                "cache": {"INK_HEAD_CACHE", "INK_PREFETCH_HEAD_PLANES"},
+            }
+            if trial in drop:
+                flags = tuple(k for k in flags if k not in drop[trial])
+            if trial == "input":
+                flags = (*flags, "INK_CTRL_UP_INPUT")
+            yield trial, Plan(net, cache, 1, 2048, variant=schedule(flags, 1), hybrid=True)
+
+    controls = list(trial_plans())
+
     def diagnose():
         # Every comparison starts at a private page boundary. Only the
         # first token is live in that page, so repetition leaves all
@@ -115,7 +142,15 @@ def exercise(net, cache, opts, fixture):
                 ]
             )
 
+        def raw_rows():
+            # Fork offset zero writes row zero of each three-row ring.
+            assert at % 128 == 0
+            page = int(forks[0, 18 % GROUPS, at // 128])
+            index = torch.arange(4) * 3 + page * 12
+            return torch.stack([ttnn.to_torch(t)[index].float() for t in ttnn.get_device_tensors(cache[18][0])])
+
         batch.execute()
+        expected_raw = raw_rows()
         reference = host(batch.logits)[0]
         expected = states(batch)
         print("fork batch vs prompt", int((reference != logits[at]).sum()), flush=True)
@@ -123,6 +158,8 @@ def exercise(net, cache, opts, fixture):
         def difference(label, plan):
             plan.execute()
             output = host(plan.logits)[0]
+            changed = (expected_raw != raw_rows()).sum(dim=(1, 2))
+            print("fork raw 18", label, changed.tolist(), flush=True)
             delta = (states(plan) - expected).abs()
             mismatch = (delta != 0).any(dim=1).nonzero().flatten()
             first = int(mismatch[0]) if len(mismatch) else -1
@@ -143,26 +180,8 @@ def exercise(net, cache, opts, fixture):
             )
 
         difference("primary", solo)
-        for trial in opts.fork_trials:
-            flags = opts.variant
-            if trial in ("full", "both"):
-                skip = {"INK_TINY_HEADS", "INK_HEAD_CACHE", "INK_DENSE_HEADS", "INK_PREFETCH_HEAD_PLANES"}
-                flags = (*(k for k in flags if k not in skip), "INK_TYPED_PLANES")
-            if trial in ("activation", "both"):
-                flags = (*flags, "INK_MOE_ALL_ACT")
-            if trial == "plain":
-                skip = {"INK_FOLD_QKV", "INK_EXPAND_UNROLL", "INK_QKV_PAIR", "INK_QKV_LOAD"}
-                flags = tuple(k for k in flags if k not in skip)
-            print("fork warm", trial, flush=True)
-            control = Plan(net, cache, 1, 2048, variant=schedule(flags, 1), hybrid=True)
-            try:
-                control.update(ids[at : at + 1], positions[at : at + 1], forks[:1])
-                control.eager()
-                ttnn.synchronize_device(mesh)
-                control.capture()
-                difference(trial, control)
-            finally:
-                control.close()
+        for trial, control in controls:
+            difference(trial, control)
         torch.testing.assert_close(reference, logits[at], atol=0, rtol=0)
 
     try:
@@ -205,7 +224,14 @@ def exercise(net, cache, opts, fixture):
             print("warm decoder", plan.rows, plan.chunk, flush=True)
             plan.eager()
             ttnn.synchronize_device(mesh)
+        for trial, control in controls:
+            print("fork warm", trial, flush=True)
+            control.update(ids[at : at + 1], positions[at : at + 1], forks[:1])
+            control.eager()
+            ttnn.synchronize_device(mesh)
         wide.capture(exact=True, project_last=False)
+        for _, control in controls:
+            control.capture()
         for plan in (narrow, batch, solo):
             plan.capture()
         prefill = timer(mesh, replay, 1)
@@ -258,6 +284,8 @@ def exercise(net, cache, opts, fixture):
             torch.testing.assert_close(host(solo.logits)[0], results[-1][j], atol=0, rtol=0)
         print("all independent branches exact", fixture, flush=True)
     finally:
+        for _, control in controls:
+            control.close()
         for plan in (wide, narrow, batch, solo):
             plan.close()
 
@@ -295,7 +323,23 @@ if __name__ == "__main__":
         p.add_argument(f"--{name}-planes", type=int, default=1, choices=(1, 2, 4, 8))
     p.add_argument("--datasets", nargs="+", choices=("short", "agent_first"), default=["short", "agent_first"])
     p.add_argument("--layers", type=Path, help="First SWE request layer records from tests.agent_drift")
-    p.add_argument("--fork-trials", nargs="+", choices=("full", "activation", "plain", "both"))
+    p.add_argument(
+        "--fork-trials",
+        nargs="+",
+        choices=(
+            "full",
+            "activation",
+            "plain",
+            "both",
+            "unroll",
+            "ahead",
+            "priority",
+            "stage",
+            "dense",
+            "cache",
+            "input",
+        ),
+    )
     opts = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
