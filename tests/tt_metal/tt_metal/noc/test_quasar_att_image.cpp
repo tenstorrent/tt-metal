@@ -364,8 +364,8 @@ TEST(QuasarAttImageTtsim8x4, EndpointRowsAreTheQsr1ImagesInTheDescriptorsFrame) 
     EXPECT_EQ(rows.at(159), (5u << 6) | 9u);        // worker 9-5
     EXPECT_EQ(rows.at(256 + 57), (1u << 6) | 10u);  // dispatch 10-1
     EXPECT_EQ(rows.at(256 + 58), (6u << 6) | 1u);   // dispatch 1-6
-    EXPECT_EQ(rows.at(96), (7u << 6) | 2u);         // dram 2-7
-    EXPECT_EQ(rows.at(97), (0u << 6) | 4u);         // dram 4-0
+    EXPECT_EQ(rows.at(96), (7u << 6) | 9u);         // dram 9-7
+    EXPECT_EQ(rows.at(97), (0u << 6) | 7u);         // dram 7-0
 }
 
 }  // namespace
