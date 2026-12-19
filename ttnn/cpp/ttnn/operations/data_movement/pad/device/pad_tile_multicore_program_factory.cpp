@@ -85,7 +85,11 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
-    const uint32_t packed_pad_value = ttnn::operations::data_movement::pack_scalar_into_uint32(a.dtype(), pad_value);
+    // MX pad tiles are validated to be zero-filled: a zero page is the MX zero tile (zero scales, zero elements).
+    const bool mx_tiles = tt::tt_metal::is_mx(a.dtype());
+    TT_FATAL(!mx_tiles || pad_value == 0.0f, "MX pad tiles can only be zero-filled");
+    const uint32_t packed_pad_value =
+        mx_tiles ? 0u : ttnn::operations::data_movement::pack_scalar_into_uint32(a.dtype(), pad_value);
 
     // The four num_dims-long RTA blocks below (input/output page shapes and per-dim ids) are
     // reached by index in `for (d < num_dims)` loops, so they travel as runtime varargs rather
@@ -148,7 +152,7 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
                 {"page_size", page_size},
                 {"num_dims", num_dims},
                 {"pad_value", packed_pad_value},
-                {"element_size", static_cast<uint32_t>(output.element_size())},
+                {"element_size", mx_tiles ? 1u : static_cast<uint32_t>(output.element_size())},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages_to_write", "start_offset"}},
         .hw_config = ttnn::create_writer_datamovement_config(),

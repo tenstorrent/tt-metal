@@ -445,6 +445,48 @@ std::vector<Tensor> topk(
     const ttnn::Shape& original_lshape = input_tensor.logical_shape();
 
     TT_FATAL(is_device_tensor(input_tensor), "Input tensor must be on device");
+    // MX (Quasar): the sort kernels run on bfloat16 values only on Quasar and their width-padding fill writes
+    // bfloat16 datums, so sort the bfloat16 expansion of the MX values and pack the top-k values back to the input's
+    // MX format (the k values of a row share MX blocks with each other, so they are re-quantized). The indices are
+    // unaffected. Preallocated outputs would have to be bfloat16 for the sort and MX for the caller at once.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        TT_FATAL(
+            !preallocated_output_tensors.has_value(),
+            "ttnn.topk does not support preallocated output tensors with an MX input ({}): the values are sorted in "
+            "bfloat16 and packed back to MX afterwards. Omit the output tensors, or typecast the input to bfloat16.",
+            input_tensor.dtype());
+        const Tensor as_bf16 =
+            ttnn::typecast(input_tensor, tt::tt_metal::DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        std::vector<Tensor> outputs = topk(
+            as_bf16,
+            k,
+            dim,
+            largest,
+            sorted,
+            memory_config,
+            sub_core_grids,
+            indices_tensor,
+            std::nullopt,
+            stable,
+            prefetcher_signal_id);
+        // With a k that is not a multiple of the tile, the bfloat16 values keep what the sort left in their tile
+        // padding (discarded candidates, sort sentinels). An MX pack derives one scale per 32-element block, padding
+        // included, so those lanes would coarsen or erase the top-k values they share a block with: zero them first.
+        Tensor values = outputs[0];
+        if (values.logical_volume() != 0) {
+            const ttnn::Shape values_shape = values.logical_shape();
+            if (values_shape.rank() < 2) {
+                // The fill addresses the last two dims; a scalar or rank-1 result is filled as [1, N].
+                values = ttnn::reshape(values, ttnn::Shape({1u, static_cast<uint32_t>(values_shape.volume())}));
+            }
+            values = ttnn::fill_implicit_tile_padding(values, 0.0f, std::nullopt, sub_core_grids);
+            if (values_shape.rank() < 2) {
+                values = ttnn::reshape(values, values_shape);
+            }
+        }
+        outputs[0] = ttnn::typecast(values, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        return outputs;
+    }
     ttnn::prim::validate_reduce_op_default_tile(input_tensor, "ttnn.topk", "the input");
     if (indices_tensor.has_value()) {
         ttnn::prim::validate_reduce_op_default_tile(*indices_tensor, "ttnn.topk", "the indices");

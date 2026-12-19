@@ -26,6 +26,15 @@ void SplitFusedQKVAndSplitHeadsDeviceOperation::validate_on_program_cache_miss(
     // TODO: See issue #1744
     TT_FATAL(input_tensor.storage_type() == ttnn::StorageType::DEVICE, "Operands to TM need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
+    // This op always transposes K with transpose_wh in a compute kernel. MX (Quasar) tiles carry one shared scale per
+    // 32-element block and can only be moved whole, and the unpacker transpose of an MX tile is not validated, so MX
+    // is rejected by name instead of falling into the generic message below.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor.dtype()),
+        "split_query_key_value_and_split_heads does not support MX inputs ({}): it transposes K inside a compute "
+        "kernel, which reorders elements inside a tile. Use nlp_create_qkv_heads with transpose_k_heads=False and "
+        "ttnn.transpose, or typecast to BFLOAT16 first.",
+        input_tensor.dtype());
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B,

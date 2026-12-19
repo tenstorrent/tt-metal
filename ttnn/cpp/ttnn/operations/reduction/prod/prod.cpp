@@ -235,6 +235,13 @@ namespace ttnn {
 
 Tensor prod(
     const Tensor& input, std::optional<int64_t> dim, bool keepdim, const std::optional<MemoryConfig>& memory_config) {
+    // MX (Quasar): the dim path repositions the reduction dim with permute / reshape and fills tile padding, none of
+    // which is wired for MX tiles, so multiply in bfloat16 and pack the result back to the input's MX format.
+    if (tt::tt_metal::is_mx(input.dtype())) {
+        const Tensor as_bf16 = ttnn::typecast(input, tt::tt_metal::DataType::BFLOAT16);
+        const Tensor result = operations::reduction::prod_impl(as_bf16, dim, keepdim, memory_config);
+        return ttnn::typecast(result, input.dtype());
+    }
     Tensor result = operations::reduction::prod_impl(input, dim, keepdim, memory_config);
     // Block-float is computed in FLOAT32; return the result in the input dtype to match it
     if ((input.dtype() == tt::tt_metal::DataType::BFLOAT8_B || input.dtype() == tt::tt_metal::DataType::BFLOAT4_B) &&

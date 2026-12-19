@@ -57,6 +57,12 @@ void JointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(tensor.storage_type() == StorageType::DEVICE, "Operands to Joint SDPA need to be on device");
         TT_FATAL(tensor.is_allocated(), "Operands to Joint SDPA need to be allocated in buffers on device");
         TT_FATAL(tensor.layout() == Layout::TILE, "Inputs to Joint SDPA must be tilized");
+        // MX (OCP microscaling) inputs are not supported: this program declares its attention-mask buffer in a
+        // block-float format and has not been brought up with MX operands.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(tensor.dtype()),
+            "Joint SDPA does not support MX inputs ({}); typecast to BFLOAT16 first",
+            tensor.dtype());
         TT_FATAL(
             tensor.dtype() == DataType::BFLOAT16 || tensor.dtype() == DataType::BFLOAT8_B,
             "Inputs to Joint SDPA must be BF16 or BF8");

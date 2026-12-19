@@ -31,15 +31,18 @@ void UpdateKVCacheOperation::validate_on_program_cache_miss(
     TT_FATAL(
         (input_tensor.layout() == Layout::TILE && cache_tensor.layout() == Layout::TILE),
         "Inputs to update_cache must be tilized");
+    // MX (Quasar): fill_cache copies whole tiles, sized with the format's real tile size. update_cache expands the
+    // input and cache tiles to Float16_b in the unpacker for the row update (the intermediate DFBs are Float16_b /
+    // Float32) and packs the cache tiles back to MX.
     TT_FATAL(
         input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::BFLOAT16 ||
-            input_tensor.dtype() == DataType::BFLOAT8_B,
-        "Input tensor dtype must be FLOAT32, BFLOAT16, or BFLOAT8_B but got {}",
+            input_tensor.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(input_tensor.dtype()),
+        "Input tensor dtype must be FLOAT32, BFLOAT16, BFLOAT8_B, or an MX format but got {}",
         input_tensor.dtype());
     TT_FATAL(
         cache_tensor.dtype() == DataType::FLOAT32 || cache_tensor.dtype() == DataType::BFLOAT16 ||
-            cache_tensor.dtype() == DataType::BFLOAT8_B,
-        "Cache tensor dtype must be FLOAT32, BFLOAT16, or BFLOAT8_B but got {}",
+            cache_tensor.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(cache_tensor.dtype()),
+        "Cache tensor dtype must be FLOAT32, BFLOAT16, BFLOAT8_B, or an MX format but got {}",
         cache_tensor.dtype());
 
     TT_FATAL(

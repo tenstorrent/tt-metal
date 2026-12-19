@@ -21,11 +21,23 @@ void CreateQKVHeadsSeparateTensorsDeviceOperation::validate_on_program_cache_mis
     TT_FATAL(
         q_input_tensor.is_allocated() && kv_input_tensor.is_allocated(),
         "Operands to TM need to be allocated in buffers on device!");
+    // MX (Quasar) tiles carry one shared scale per 32-element block, so they can only be moved whole. This op's
+    // readers / writers copy whole tiles sized with the format's real tile size, which is MX-safe.
     TT_FATAL(
         q_input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             q_input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
-            q_input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
-        "Unsupported data format");
+            q_input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tt::tt_metal::is_mx(q_input_tensor.dtype()),
+        "create_qkv_heads_from_separate_tensors: unsupported data format {}; expected FLOAT32, BFLOAT16, BFLOAT8_B or "
+        "an MX format",
+        q_input_tensor.dtype());
+    // Transposing K runs transpose_wh in a compute kernel, and the unpacker transpose of an MX tile is not validated
+    // (ttnn.transpose takes its bfloat16 route for it), so that combination is rejected instead of risked.
+    TT_FATAL(
+        !(tt::tt_metal::is_mx(q_input_tensor.dtype()) && operation_attributes.transpose_k_heads),
+        "create_qkv_heads_from_separate_tensors: transpose_k_heads=True is not supported for an MX input "
+        "({}): MX tiles can only be moved whole and the in-kernel K transpose reorders elements inside a tile. Pass "
+        "transpose_k_heads=False and transpose K with ttnn.transpose.",
+        q_input_tensor.dtype());
     TT_FATAL(kv_input_tensor.dtype() == q_input_tensor.dtype(), "Unsupported data format");
     TT_FATAL(
         q_input_tensor.layout() == Layout::TILE && kv_input_tensor.layout() == Layout::TILE,

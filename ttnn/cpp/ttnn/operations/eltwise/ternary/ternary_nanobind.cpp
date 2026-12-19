@@ -51,6 +51,10 @@ void bind_ternary_where(nb::module_& mod, const std::string& description) {
                  - TILE
 
             bfloat8_b/bfloat4_b supports only on TILE_LAYOUT
+
+            On Quasar the tensors can also be MX (one of ``ttnn.MX_DTYPES``, one MX dtype per call, optionally
+            mixed with BFLOAT16), with equal shapes or a broadcast over the outer dims only.
+            A where with exactly one scalar value does not take MX tensors.
         )doc",
         "where",
         "ttnn.where",
@@ -136,6 +140,9 @@ void bind_ternary_lerp(nb::module_& mod, const std::string& description) {
 
             end, weight tensors should have same dtype as input
 
+            On Quasar the tensors can also be MX (one of ``ttnn.MX_DTYPES``, one MX dtype per call, optionally
+            mixed with BFLOAT16), with equal shapes or a broadcast over the outer dims only.
+
             output_tensor dtype must match input dtype, or be FLOAT32 when inputs are BFLOAT16, or be BFLOAT16 when inputs are FLOAT32
         )doc",
         "lerp",
@@ -214,6 +221,9 @@ void bind_ternary_addcmul(
                  - TILE
 
             Only TTT (tensor-tensor-tensor) variant is supported.
+
+            On Quasar the tensors can also be MX (one of ``ttnn.MX_DTYPES``, one MX dtype per call, optionally
+            mixed with BFLOAT16), with equal shapes or a broadcast over the outer dims only.
         )doc",
         "addcmul",
         "ttnn.addcmul",
@@ -271,6 +281,9 @@ void bind_ternary_addcdiv(
                  - TILE
 
             Only TTT (tensor-tensor-tensor) variant is supported.
+
+            On Quasar the tensors can also be MX (one of ``ttnn.MX_DTYPES``, one MX dtype per call, optionally
+            mixed with BFLOAT16), with equal shapes or a broadcast over the outer dims only.
         )doc",
         "addcdiv",
         "ttnn.addcdiv",
@@ -336,6 +349,9 @@ void bind_ternary_mac(nb::module_& mod, const std::string& description) {
             bfloat8_b/bfloat4_b supports only on TILE_LAYOUT.
 
             ``output_tensor`` and ``sub_core_grids`` are only supported on the TTT native LLK path.
+
+            On Quasar the tensors can also be MX (one of ``ttnn.MX_DTYPES``, one MX dtype per call, optionally
+            mixed with BFLOAT16), with equal shapes or a broadcast over the outer dims only.
         )doc",
         "mac",
         "ttnn.mac",
