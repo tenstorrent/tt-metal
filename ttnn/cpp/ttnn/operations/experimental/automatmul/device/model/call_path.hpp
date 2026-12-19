@@ -48,10 +48,11 @@ struct CallPlan {
 CallPlan plan_call(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1);
-// one planning walk for the call's epilogue as given (plan_call adds the routes around it)
+// one planning walk for the call's epilogue as given (plan_call adds the routes around it); bound (NAT19): the walk's
+// branch and bound starts there (Planner::bound0), so only a plan priced below it is exact; nothing below it throws
 CallPlan plan_call_one(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
-    const Force& force, bool in_l1, bool out_l1);
+    const Force& force, bool in_l1, bool out_l1, std::optional<double> bound = std::nullopt);
 
 // _l1s.matmul's choice for a sharded input and / or output: GATHER (BANDS reading the shards) with (P, cs, ks) and the
 // variant from the L1-input BANDS estimate, or the interleaved path on converted tensors (fallback)
@@ -93,8 +94,13 @@ inline double rm_after_us(uint32_t M, uint32_t out_N, Dt odt) {
 // NAT13: ttnn.unary_chain of a UNARY op over the [M, N] output (tt-metal's unary program: every worker core of the
 // grid, its tiles round robin): the conversion op's bytes (read and write, cost::conversion_us) against its compute,
 // the op's measured SFPU cycles per tile (hw::unary_table) plus the unpack (copy) and pack per tile, the per-core
-// share of ceil(tiles / cores) at F_MAX, plus one application's init
-double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores);
+// share of ceil(tiles / cores) at f_ghz, plus one application's init. NAT19 (NAT17-1): f_ghz is the call's own solved
+// clock (plan_clock of the plan it follows: the firmware's DVFS loop runs at 1 ms, so the chain right after the matmul
+// runs at the clock the matmul's load set), not F_MAX (Galaxy 293458: at the 75 W clock the F_MAX price was ~1.5 us low)
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz);
+// NAT19: a plan's solved AICLK (GHz) from its reported terms (1D / 2D "f", a chunked 2D "chunk0.f", BANDS / ROWS
+// "clk"); clk::price_clock() when it reports none
+double plan_clock(const PlanC& p);
 // NAT: a bias added after the call (modes without the fused bias: 2D / 1D / ROWS): one eltwise op over the output,
 // priced as a conversion of its bytes read and written [A: the add runs at the conversion rate]
 inline double bias_add_us(uint32_t M, uint32_t out_N, Dt odt) {

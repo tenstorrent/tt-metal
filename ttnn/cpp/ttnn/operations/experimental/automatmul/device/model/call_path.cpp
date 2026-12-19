@@ -87,30 +87,41 @@ CallPlan plan_call(
             } catch (const std::invalid_argument&) {
             }
         }
-        CostEpi et = epi;
-        et.rm = false;
-        std::optional<CallPlan> tiled;
-        try {
-            tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
-        } catch (const std::invalid_argument&) {
-        }
+        // NAT19 (NAT17-2, planning time): the native walk first, unbounded, then the tiled route bounded by its price
+        // less the to_layout (only a tiled plan that wins is priced in full). The pick is unchanged: native when
+        // N <= (T + after) (1 + 1e-12), as before (the branch and bound is exact below its bound). The bounded tiled
+        // walk is skipped (unbounded) where the planner's kept rule can override a BANDS pick by a 2D plan regardless of
+        // its price, and for a UNARY activation (plan_call's two routes)
         const uint32_t out_N = hw::is_pair(epi.act) ? w.N / 2 : w.N;
-        const double bound = tiled ? (tiled->plan.t_us + rm_after_us(M, out_N, epi.odt)) * (1.0 + 1e-12) : std::numeric_limits<double>::infinity();
+        const double after = rm_after_us(M, out_N, epi.odt);
+        std::optional<CallPlan> native;
         try {
             CostEpi e = epi;
             e.half32 = false;
             Planner pl(w, e, cb_room);
-            if (tiled) {
-                pl.bound0 = bound;
+            native = CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
+        } catch (const std::invalid_argument&) {  // (no row-major plan at all)
+        }
+        CostEpi et = epi;
+        et.rm = false;
+        const uint32_t mt32 = (M + 31) / 32;
+        const bool kept_rule = M > 32 && mt32 <= w.gy && w.Nt <= w.gx;
+        const bool unary2 = et.act && et.act->op == "UNARY";
+        std::optional<CallPlan> tiled;
+        try {
+            if (native && !kept_rule && !unary2) {
+                tiled = plan_call_one(w, et, cb_room, M, th, force, in_l1, out_l1,
+                                      native->plan.t_us / (1.0 + 1e-12) - after);
+            } else {
+                tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
             }
-            CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
-            if (r.plan.t_us <= bound) {  // (a forced family ignores bound0)
-                return r;
-            }
-        } catch (const std::invalid_argument&) {  // (nothing under the bound, or no row-major plan at all)
-            if (!tiled) {
-                throw;
-            }
+        } catch (const std::invalid_argument&) {  // (no tiled plan under the bound, or none at all)
+        }
+        if (native && (!tiled || native->plan.t_us <= (tiled->plan.t_us + after) * (1.0 + 1e-12))) {
+            return *native;
+        }
+        if (!tiled) {
+            throw std::invalid_argument("no feasible plan");
         }
         tiled->rm_tiled = true;
         return *tiled;
@@ -130,7 +141,8 @@ CallPlan plan_call(
         } catch (const std::invalid_argument&) {
         }
         const uint32_t out_N = w.N;
-        if (unf && unf->plan.t_us + unary_after_us(*epi.act, M, out_N, epi.odt, w.gx * w.gy) < fused.plan.t_us) {
+        if (unf && unf->plan.t_us + unary_after_us(*epi.act, M, out_N, epi.odt, w.gx * w.gy, plan_clock(unf->plan)) <
+                       fused.plan.t_us) {
             unf->act_after = true;
             return *unf;
         }
@@ -139,11 +151,22 @@ CallPlan plan_call(
     return plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
 }
 
-double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores) {
+double plan_clock(const PlanC& p) {
+    for (const char* n : {"f", "chunk0.f", "clk"}) {
+        for (const auto& [k, v] : p.terms) {
+            if (k == n && v >= clk::F_MIN && v <= clk::F_MAX) {
+                return v;
+            }
+        }
+    }
+    return clk::price_clock();
+}
+
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz) {
     const auto c = hw::unary_cycles(key);
     const double tiles = std::ceil(double(M) / 32.0) * std::ceil(double(out_N) / 32.0);
     const double per_core = std::ceil(tiles / double(std::max<uint32_t>(1, cores)));
-    const double comp_us = (per_core * (c.tile + C::C_COPY + C::C_PACK_BF16) + c.call) / (C::F_MAX * 1e3);
+    const double comp_us = (per_core * (c.tile + C::C_COPY + C::C_PACK_BF16) + c.call) / (f_ghz * 1e3);
     const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
     const double bytes_us = 2.0 * double(M) * double(out_N) * ob / (CONV_GBPS * 1e3);
     return CONV_FIXED_US + std::max(comp_us, bytes_us);
@@ -151,11 +174,19 @@ double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uin
 
 CallPlan plan_call_one(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
-    const Force& force, bool in_l1, bool out_l1) {
+    const Force& force, bool in_l1, bool out_l1, std::optional<double> bound) {
     CostEpi e = epi;
     e.half32 = false;
-    Planner pl(w, e, cb_room);
-    CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
+    std::optional<CallPlan> r0;
+    try {
+        Planner pl(w, e, cb_room);
+        pl.bound0 = bound;
+        r0 = CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false};
+    } catch (const std::invalid_argument&) {
+        if (!bound) {
+            throw;
+        }
+    }
     // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
@@ -165,12 +196,22 @@ CallPlan plan_call_one(
         CostEpi e16 = epi;
         e16.half32 = true;
         Planner pl16(w, e16, cb_room);
-        auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
-        if (p16.t_us < r.plan.t_us) {
-            r = {p16, true};
+        pl16.bound0 = bound;  // (NAT19: the row-major call's bounded tiled route; nullopt otherwise)
+        try {
+            auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
+            if (!r0 || p16.t_us < r0->plan.t_us) {
+                r0 = CallPlan{p16, true};
+            }
+        } catch (const std::invalid_argument&) {
+            if (!bound) {
+                throw;
+            }
         }
     }
-    return r;
+    if (!r0) {
+        throw std::invalid_argument("no feasible plan under the bound");
+    }
+    return *r0;
 }
 
 
