@@ -1,4 +1,4 @@
-Current item: measure paired attention loop and bias prefetch schedules | started 2026-12-19 04:54:30 UTC | next: run the 42-visit matrix and integrated history sweep | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: verify the ordered-direct sampler pilot on the complete 1M cache | started 2026-12-19 04:55:36 UTC | next: select final precision from long replays and check any remaining arithmetic differences | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -73,35 +73,35 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 458 completed jobs through 2026-12-19 04:32:17 UTC. Total 11.9978 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 464 completed jobs through 2026-12-19 04:54:48 UTC. Total 12.3724 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 04:34:58 UTC
+## Run cost at 2026-12-19 04:55:10 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,182.2822 API-equivalent · 2,224,459,423 tokens
+$1,201.5907 API-equivalent · 2,263,656,283 tokens
 
-13.2075 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+13.5443 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2214007650 | 2196882277 | 0 | 4131600 | 2218139250 | 1181.0199 | 64.4768 |
+| gpt-6.3-astra | 2253150613 | 2235828479 | 0 | 4185497 | 2257336110 | 1200.3283 | 66.2379 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
+| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 886716602 | 879878757 | 0 | 1535329 | 888251931 | 468.0674 | 13.2075 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 473331363 | 469549771 | 0 | 899993 | 474231356 | 254.0724 | 13.1809 |
+| main | 904360984 | 897384827 | 0 | 1569978 | 905930962 | 477.5623 | 13.5443 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 480829947 | 477019507 | 0 | 909584 | 481739531 | 257.6747 | 13.4940 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 500235487 | 496480156 | 0 | 984445 | 501219932 | 268.0125 | 13.0019 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 510828196 | 507055438 | 0 | 989910 | 511818106 | 272.6006 | 13.3480 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 239880333 | 237976384 | 0 | 520377 | 240400710 | 131.2372 | 9.0042 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.1134 |
-| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 243287621 | 241371498 | 0 | 524569 | 243812190 | 132.8603 | 9.3630 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.5198 |
+| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -443,8 +443,20 @@ $1,182.2822 API-equivalent · 2,224,459,423 tokens
 | test one expanded bank and seven paired KV groups | 8200715 | 8167426 | 0 | 13422 | 8214137 | 4.0702 | 0.0294 |
 | integrate masked row distribution and the 108-worker output projection | 8155516 | 8114104 | 0 | 13286 | 8168802 | 4.1084 | 0.0450 |
 | reconcile client TTFT, worker time and engine metrics near context capacity | 3225570 | 3215472 | 0 | 4327 | 3229897 | 1.5401 | 0.0228 |
-| validate TTFT and decode floors and check long routing profiles | 1050742 | 1031248 | 0 | 1070 | 1051812 | 0.6113 | 0.0353 |
-| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
+| validate TTFT and decode floors and check long routing profiles | 1396713 | 1364620 | 0 | 2645 | 1399358 | 0.9084 | 0.0497 |
+| compare ordered expert prefixes and projection precision on 32K histories | 2098666 | 2069512 | 0 | 4892 | 2103558 | 1.2567 | 0.0354 |
+| verify every layer and decode fork on the faster 12-expanded schedule | 3106354 | 3091849 | 0 | 3962 | 3110316 | 1.5113 | 0.0310 |
+| test the longest corrected KV schedule that fits 9232 pages | 7110149 | 7066662 | 0 | 11849 | 7121998 | 3.6485 | 0.0438 |
+| audit the 22 named API cases across every completed server test | 1271733 | 1265942 | 0 | 1550 | 1273283 | 0.6147 | 0.0109 |
+| verify CPU invariants across release layouts, sampling and reporting | 4267572 | 4244933 | 0 | 4959 | 4272531 | 2.0774 | 0.0182 |
+| document TP4 launch, hardware limits and reproducible host validation | 1333607 | 1327612 | 0 | 2549 | 1336156 | 0.6810 | 0.0107 |
+| compare early ordinary experts with corrected projections | 3426538 | 3411186 | 0 | 4995 | 3431533 | 1.6871 | 0.0226 |
+| align diagnostic cache and replay entry points with the selected L1 and sampler settings | 1201380 | 1196279 | 0 | 2572 | 1203952 | 0.6222 | 0.0226 |
+| measure unscaled signed QKV at both early expert boundaries | 3439726 | 3430475 | 0 | 4357 | 3444083 | 1.6205 | 0.0632 |
+| measure corrected late projections and 42 corrected visits with scaled weights | 8117198 | 8093875 | 0 | 7148 | 8124346 | 3.7101 | 0.0420 |
+| bound the memory cost of scoring the full evaluation logs | 1912891 | 1907451 | 0 | 2321 | 1915212 | 0.8993 | 0.0111 |
+| measure paired attention loop and bias prefetch schedules | 1511178 | 1507054 | 0 | 1168 | 1512346 | 0.6825 | 0.0109 |
+| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
 
 <!-- /measured-costs -->
 
@@ -3118,3 +3130,5 @@ Device .0765 h. Both early expert choices matched cold and resumed suffix logits
 |---|---:|---:|---:|---:|---:|---:|---|
 | mixed12_first | 0.1725 | 2.9720 | 26.8429 | 0.0100925 | 0.0248959 | 95.18 | 1/1, 115/128, 123/128, 125/127, 51/52 |
 | mixed12_ordered | 0.1834 | 3.0162 | 27.1877 | 0.0102828 | 0.0210238 | 97.48 | 1/1, 120/128, 126/128, 126/127, 52/52 |
+
+**Pilot with twelve ordered visits.** At 67a733cc382 the independent low-product path on the signed expert probe passed all 128 B16 slabs and full 2048-row products with no differences. Median 128/2048 costs were 3811/18660 vs 4795/22755 µs. The 76f96d74eed opt-in keeps cached B1. The 12-visit prefill bound is 11.8 ms at 128, .786 s at 32K. Test in the full 9232-page memory plan with the parallel device sampler, scaled signed QKV, corrected controller, 108-worker WO, local row stripes, edge and grouped attention and twelve prompt widths. Twenty-four compact-correction visits sit between twelve expanded and twelve ordinary visits. Time and check all 553/436 reasoning, 1066/67 SWE and two later 512-token populations against 643740188b9. Fifteen distinct narrow builds across the five decoder buckets linked in .0061 h and all 240 CPU schedule cases passed. Estimate .18 device h and .04 h for launcher, audit and comparison.
