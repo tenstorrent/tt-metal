@@ -130,6 +130,28 @@ def schedules():
                 ("block-push", columns, dict(selector_schedule=(9, 4, 1))),
             )
         },
+        **{
+            f"ready-{name}": (dict(replica, early_odd=16, half_transport=3, norm_prefix=64, **opts), 2, 128)
+            for name, opts in (
+                ("base", {}),
+                ("up", dict(peer_schedule=(1, 0))),
+                ("down", dict(peer_schedule=(2, 0))),
+                ("both", dict(peer_schedule=(3, 0))),
+                ("all", dict(peer_schedule=(7, 0))),
+                ("vc1", dict(peer_schedule=(0, 1))),
+                ("vc2", dict(peer_schedule=(0, 2))),
+                ("vc3", dict(peer_schedule=(0, 3))),
+                ("mix", dict(peer_schedule=(3, 2))),
+            )
+        },
+        **{
+            f"ready-rank{suffix}": (
+                dict(columns, half_transport=3, norm_prefix=64, selector_schedule=(9, 1, 0), peer_schedule=(3, shift)),
+                2,
+                128,
+            )
+            for suffix, shift in (("", 0), ("-mix", 2))
+        },
         "cast-control": (columns, 2, 128),
         **{
             f"cast{layout}-{name}": (

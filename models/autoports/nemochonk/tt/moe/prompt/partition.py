@@ -606,6 +606,17 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.peer_schedule:
+                    assert split and len(movers) == 1 and rows == 4096 and configure_vc
+                    stages, shift = full.peer_schedule
+                    # Bits 0 and 1 select the W1 and W2 writers. Bit 2
+                    # includes the same stages on the tagged weight reader.
+                    if stages & (1 if k == 24 else 2):
+                        active_movers = kernels[-2:] if stages & 4 else kernels[-1:]
+                        for op in active_movers:
+                            op.defines = [*op.defines, ("NEMO_READY_FIRST", "1")]
+                    if shift:
+                        kernels[-2].defines = [*kernels[-2].defines, ("NEMO_PEER_SHIFT", str(shift))]
                 if cast:
                     assert not split and len(movers) == 1
                     writer = kernels[-1]

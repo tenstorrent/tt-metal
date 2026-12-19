@@ -99,6 +99,7 @@ class Prompt:
     lane_drain = 0
     partial_rows = 0
     peer_reads = ()
+    peer_schedule = ()  # Ready-first stages and tagged read VC shift.
     stream_groups = ()
     triple_queue = 0
     lane_tilers = ()
@@ -226,6 +227,7 @@ class Prompt:
             "partial_rows",
             "selector_schedule",
             "peer_reads",
+            "peer_schedule",
             "stream_groups",
             "triple_queue",
             "lane_tilers",
@@ -657,6 +659,14 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.peer_schedule:
+            assert len(self.peer_schedule) == 2
+            assert rows == 4096 and self.lane_reuse == 96 and self.peer_reads == (3, 3, 2)
+            assert self.half_transport == 3 and self.prefer_lane == 4 and self.expert_channel == "late2"
+            assert not (self.partial_rows or self.lane_tilers or self.cast_layout or self.peer_guard)
+            assert not (self.stream_groups or self.triple_queue or self.group_batch or self.push_w1)
+            stages, shift = self.peer_schedule
+            assert stages in (0, 1, 2, 3, 7) and shift in (0, 1, 2, 3) and (stages or shift)
         if self.selector_schedule:
             assert rows == 4096 and not self.routing and len(self.selector_schedule) == 3
             mode, loads, direct = self.selector_schedule

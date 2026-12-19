@@ -65,6 +65,28 @@ inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24)), g + 1);
     }
 #endif
+#ifdef NEMO_READY_FIRST
+    static_assert(tagged && prompt_rows::local == 4096 && NEMO_LANE_REUSE == 96);
+    // Each monotone counter has a single producer. An observed release
+    // remains valid while later producers publish their own stripes.
+    // Rebuild the pending list with a stop bit on each pass, including
+    // bank zero. No CB can advance until the original barriers complete.
+    while (order > 1) {
+        uint32_t pending = 1;
+        invalidate_l1_cache();
+        for (; order > 1; order >>= 3) {
+            const uint32_t c = order & 7;
+            const auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
+            if (*count < g + 1) {
+                pending = (pending << 3) | c;
+                continue;
+            }
+            const uint32_t xy = reader ? mailbox()[12 + c] : get_arg_val<uint32_t>(4 + c);
+            noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
+        }
+        order = pending;
+    }
+#else
     // The stop bit preserves every zero bank, including a final one.
     for (; order > 1; order >>= 3) {
         const uint32_t c = order & 7;
@@ -91,6 +113,7 @@ inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
 #endif
         noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
     }
+#endif
 }
 
 template <typename Stalls>
@@ -101,6 +124,17 @@ inline void assist(uint32_t order, uint32_t g, Stalls& waits) {
     if constexpr (tagged) {
         noc_async_read_set_trid(1);
     }
+#ifdef NEMO_PEER_SHIFT
+    static_assert(tagged && NEMO_EXPERT_VC && 1 <= NEMO_PEER_SHIFT && NEMO_PEER_SHIFT <= 3);
+    // The dedicated read command retains the weight VC across ordinary
+    // packets. Change it just for the tagged peer reads. No weight
+    // request can be issued on this RISC during assist().
+    const auto saved = NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL);
+    const auto first = mailbox()[12 + (order & 7)];
+    const auto src = get_noc_addr(first >> 16, first & 65535, mailbox()[9]);
+    const auto vc = (get_arg_val<uint32_t>(16) + NEMO_PEER_SHIFT) & 3;
+    noc_async_read_one_packet_set_state<true>(src, stripe, vc);
+#endif
     issue<true>(order, g, mailbox()[9], dst);
     waits.charge(4);
     if constexpr (tagged) {
@@ -109,6 +143,11 @@ inline void assist(uint32_t order, uint32_t g, Stalls& waits) {
         // have their full read barrier before publication.
         noc_async_read_barrier_with_trid(1);
         noc_async_read_set_trid(0);
+#ifdef NEMO_PEER_SHIFT
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL, saved);
+#endif
         noc_semaphore_set(complete(), g + 1);
         waits.charge(5);
     }

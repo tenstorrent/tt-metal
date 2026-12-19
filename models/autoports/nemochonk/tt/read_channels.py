@@ -436,6 +436,25 @@ def half_schedules():
     }
 
 
+def ready_schedules():
+    """Probe skew between the eight activation sources on each T4096 lane."""
+    half = half_schedules()["half_both"]
+    rank = rank_schedules()["rank_sort"]
+    return {
+        "half_both": half,
+        "ready_up": dict(half, peer_schedule=(1, 0)),
+        "ready_down": dict(half, peer_schedule=(2, 0)),
+        "ready_both": dict(half, peer_schedule=(3, 0)),
+        "ready_all": dict(half, peer_schedule=(7, 0)),
+        **{f"ready_vc{i}": dict(half, peer_schedule=(0, i)) for i in (1, 2, 3)},
+        "ready_mix": dict(half, peer_schedule=(3, 2)),
+        "rank_sort": rank,
+        "ready_rank": dict(rank, peer_schedule=(3, 0)),
+        "ready_rank_mix": dict(rank, peer_schedule=(3, 2)),
+        "ready_repeat": half.copy(),
+    }
+
+
 def rank_schedules():
     """T4096 selector and planner handoff with the half-panel TP schedule."""
     half = half_schedules()["half_both"]
@@ -610,6 +629,7 @@ def available():
         **half_schedules(),
         **partial_schedules(),
         **rank_schedules(),
+        **ready_schedules(),
         **triple_schedules(),
         **split_expansion_schedules(),
     }

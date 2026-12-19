@@ -424,6 +424,7 @@ def main():
             "triple",
             "partial",
             "rank",
+            "ready",
             "columns",
             "cast",
         ),

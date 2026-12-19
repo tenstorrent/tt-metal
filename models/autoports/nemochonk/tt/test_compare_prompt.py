@@ -279,6 +279,17 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(lane_order(experts, 96, slots=3), (list(range(6)), 3))
         self.assertEqual(lane_order(experts, 96, slots=2), (list(range(6)), 0))
 
+    def test_ready_schedules(self):
+        from .read_channels import available, ready_schedules
+
+        cases = ready_schedules()
+        self.assertEqual(cases["half_both"], cases["ready_repeat"])
+        self.assertEqual(cases["ready_rank_mix"], dict(cases["rank_sort"], peer_schedule=(3, 2)))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            self.assertEqual(value["peer_reads"], (3, 3, 2))
+            self.assertEqual(value["half_transport"], 3)
+
     def test_rank_schedules(self):
         from .read_channels import available, rank_schedules
 
