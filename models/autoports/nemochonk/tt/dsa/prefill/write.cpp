@@ -330,10 +330,17 @@ inline void index(
         for (uint32_t k = 0; k < end; k += 32) {
 #ifdef MASK_PAIRS
             if (k < paired_end) {
+#ifdef NEMO_IDLE_BINS
+                idle_bins::prepare<LOGITS>(k, origin + first + nr, sizes, perf.bins);
+#endif
                 cb_wait_front(LOGITS, 2);
                 mask_pairs::consume_pair<0>(k, first, end, data, hist, sizes, threshold, perf);
                 if (!((k + 64) & 2047u)) {
+#ifdef NEMO_IDLE_BINS
+                    share_cutoff<0>(id, k + 64, origin + first + nr, nr, sizes, threshold, &perf.bins);
+#else
                     share_cutoff<0>(id, k + 64, origin + first + nr, nr, sizes, threshold);
+#endif
                 }
                 k += 32;
                 continue;

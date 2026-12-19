@@ -180,6 +180,7 @@ def bind(
     relay_pilot=False,
     mask_pairs=False,
     hit_path=False,
+    idle_bins=False,
     sparse_table=False,
     team_refine=False,
     rank_window=False,
@@ -287,7 +288,10 @@ def bind(
         assert relay_ring and window_stream and sample_threshold == 4
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert not (local_index or local_kv or relay_pilot or share_startup)
-    if hit_path:
+    if idle_bins:
+        assert fast_cutoff and pilot_bins and sample_threshold == 4 and pilot_tail == 81920
+        assert not (lane_cutoff or fifth_cutoff or spaced_cutoff or pilot_histogram)
+    if idle_bins or hit_path:
         assert mask_pairs and peer_signals and lookahead and prefetch_index
         assert not (retained_pairs or relay_prefetch)
     if mask_pairs:
@@ -1153,6 +1157,8 @@ def bind(
             defines.append(("NEMO_FUSED_WINDOW", "1"))
         if mask_pairs and name in ("read.cpp", "write.cpp"):
             defines.append(("MASK_PAIRS", "1"))
+            if idle_bins:
+                defines.append(("NEMO_IDLE_BINS", "1"))
             if hit_path:
                 defines.append(("NEMO_HIT_PATH", "1"))
         if pilot_pair and name == "compute.cpp":

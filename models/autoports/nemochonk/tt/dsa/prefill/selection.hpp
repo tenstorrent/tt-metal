@@ -18,7 +18,17 @@ inline uint32_t stamp() {
     }
     return 0;
 }
+#ifdef NEMO_IDLE_BINS
+struct BinProgress {
+    uint32_t checkpoint = 0;
+    uint32_t turn = 0;
+    uint32_t cursor[4] = {};
+};
+#endif
 struct Counters {
+#ifdef NEMO_IDLE_BINS
+    BinProgress bins;
+#endif
     uint32_t entry = 0;
     uint32_t index = 0;
     uint32_t gather = 0;
@@ -833,6 +843,11 @@ inline void consume(
     }
 #endif
     if (size > capacity - 32 || last) {
+#ifdef NEMO_IDLE_BINS
+        // Compaction can rewrite the list and any of the four rows
+        // of histogram storage. Nothing prepared so far is reusable.
+        perf.bins.checkpoint = 0;
+#endif
         const auto selection = stamp();
 
 #if defined(FAST_TAIL) || defined(NEMO_FUSED_WINDOW)

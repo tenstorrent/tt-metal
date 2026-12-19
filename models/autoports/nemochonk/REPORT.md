@@ -1,4 +1,4 @@
-Current item: Preserve CPU expert GEMM dimensions in continuation-only diagnostics | Started 2026-12-19T07:23:03Z | Next: Validate idle score bins and expert DMA lead | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Overlap radix histograms with waiting on long attention scores | Started 2026-12-19T07:24:12Z | Next: Validate prompt expert weight prefetch and retained W1 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1835,3 +1835,9 @@ CPU residual replay ff957b04c42. 23 fraction bits exact 514/514 and all layers 7
 #### 07:23 UTC • CPU prefix stability
 
 A continuation-only perturbation changed 17, 42 and 14 expert group sizes at L5,7,9. The 127-token prompt remained identical through L9 router inputs, selected IDs and weights. At L9 a single prompt row (100) changed by up to 9.54e−7 in routed output, 2.38e−7 in the residual. Holding L9 expert group sizes and order to the unperturbed values recovered all affected bits. CPU GEMM rounding varies with M even for earlier tokens at the same K. In this diagnostic only, run the routed MLP twice. Keep the prefix computed using the original clean group dimensions with suffix padding, and use the live MLP call for every continuation row. Assert prompt input and routing equality, exact control routed_output, and still require exact prompt output. The ordinary FP32 reference and scoring path are unchanged. .018 h diagnosis and code vs .04 h, .005 h for stopped trial plus targeted reproducer. Estimate .06 h for repeat and .04 h for additional 18/20 fraction-bit probes, still below FP32 storage.
+
+#### 07:24 UTC • Radix histograms during relay waits
+
+1797664549 B16 C32768 controls 20.7731/20.7673 ms, shared W2 depth 2/3 measured 20.6587/20.4082 ms, 68.604% at depth three. Unmarked .3620 ms faster vs .3445 ms marked difference. Forward 16.8819/16.8838 vs 16.8682/16.6560. All six output, route and token comparisons exact. Board .1267 h. Include depth three in joint validation.
+
+DSA prefill P811008 six-shard histogram trial. Use only time already waiting for score credit. Invalidate partial counts on compaction. At 695 cycles/page forecast .33 µs/query alone, .59 with score lead 24 and .75 including hit path, can fall to zero with faster score math at 504 cycles. About 2.1 s/1M from .33 µs after 262144. Matched threshold, tile and candidate state on 22.9M entries, plus 30 mock builds, 2304 rank programs, 288 rolling cases, see MULTICAST.md. Agent .15 vs .38 h estimated, integration .012 vs .02 h. Estimate .08 h combined board. No release flag until bitwise equivalence on real candidates and output windows.

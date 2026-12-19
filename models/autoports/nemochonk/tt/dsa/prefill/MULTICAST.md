@@ -2323,3 +2323,63 @@ heads and rank-local IDs. In the 1797640911 T4096 check add
 `--relay-skew --rank-window --team-refine --score-ahead 24` before
 the check name and `--paired-ahead` after it. Require bitwise output
 and cache agreement. Test `--roll-six 16` separately.
+
+### Prepare cutoff histograms while the readers are waiting
+
+The second estimate was 0.38 agent h plus 0.06 board h. The CPU
+study, implementation and tests took an additional 0.15 agent h
+from 07:08 to 07:17 UTC on December 19. No board result is claimed.
+
+The first model for `--score-ahead` still charged 0.42 µs/query of
+exposed local histogram cost at P811008. The slowest shard at the
+last active cutoff had 5257 live keys per four-row list on average
+in the FP32 proxy. Waiting until all 81920 keys have been scanned to
+count those survivors stalls the five other shards in its group.
+
+`--idle-bins` is independent of `--score-ahead`. While a pair is
+unavailable, a data mover can clear one private row or count up to
+32 keys. With a deeper score queue NCRISC can count up to 64 while
+it lacks space for the pending and following six-page input groups.
+The polls advance no pointers and replace no waits. Even if every
+poll finds work ready, the ordinary cutoff can still complete.
+
+Each mover tracks its checkpoint and four cursors. It uses the same
+64 KiB CUTOFF workspace and the same saturating 11-bit digit as the
+original. Counts are exact. Each new key increments its fine bin
+and the corresponding 64-bin group total. Both counts are bounded by
+4096 even for ties. A compaction invalidates the four cursors together
+before any list or scratch can be rewritten. At an active checkpoint
+the mover either completes the append-only suffix of a prepared row
+or rebuilds the row from its entire live list. The same two barriers
+still bracket the six-worker reduction. No remote read, packet,
+threshold publication, score value or list order changes.
+
+Simulating the two options on the same eight-layer FP32 proxy used
+all four row lengths at each 32-key boundary. At 695 cycles/page,
+charging 55 cycles per poll and 23 per background key, the projected
+saving was 0.33 µs/query alone and 0.59 together. Adding `--hit-path`
+gave 0.75. At 504 cycles/page the histogram increment over the deeper
+queue fell to 0.05 and went to almost zero under higher relay load.
+With 100 cycles per poll and 31 per background key the option can
+regress slightly at 504 cycles/page. These are estimates. Include
+issue, score wait and all downstream workers when measuring speed.
+
+Six UBSan host runs covered both packet widths and all three queue
+depths. Each compared 24,640 complete histogram rows to a scalar
+oracle and the original packed implementation. The real compactor
+invalidated prepared state 386–391 times per run. The two schedules
+matched 25,449,021 live score and ID pairs per configuration. Another
+1080 six-shard half-collectives exercised the compiled reduction and
+filter code with immutable peer histogram snapshots and simulated
+NoC calls. Thresholds, published BF16 tiles, all four histogram rows
+and candidate arrays agreed across 22,904,701 retained entries.
+Thirty synthetic Blackhole reader and writer builds compiled.
+Mocking 2304 rank descriptors changed only the four data-mover
+defines. Another 288 rolling cases checked adjacent projections.
+
+Add `--idle-bins` to the 1797652907 expanded replay, separately and
+with `--score-ahead 24`. Check all eight layers' heads and rank-local
+IDs. In the 1797640911 T4096 setup add `--relay-skew --rank-window
+--team-refine --idle-bins` before the check name and `--paired-bins`
+after it for a matched bitwise output and cache comparison. A separate
+`--roll-six 16` check covers staggered adjacent projections.

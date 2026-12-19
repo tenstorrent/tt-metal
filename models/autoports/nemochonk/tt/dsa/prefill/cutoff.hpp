@@ -86,6 +86,9 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     histogram_summary<false>(row);
 }
 
+#ifdef NEMO_IDLE_BINS
+#include "idle_bins.hpp"
+#endif
 #ifdef LANE_CUTOFF
 #include "lane_histogram.hpp"
 #endif
@@ -176,6 +179,9 @@ inline void global_cutoff(
     uint32_t inbox_addr,
     uint32_t* sizes,
     [[maybe_unused]] uint32_t disjoint = 0,
+#ifdef NEMO_IDLE_BINS
+    [[maybe_unused]] BinProgress* progress = nullptr,
+#endif
     [[maybe_unused]] bool defer = false) {
     static_assert(SHARDS == 6 && TOP == 2048);
     const auto shard = id % SHARDS;
@@ -226,6 +232,8 @@ inline void global_cutoff(
         {
 #ifdef LANE_CUTOFF
             lane_histogram(row, base + 32768 * r, sizes[r]);
+#elif defined(NEMO_IDLE_BINS)
+            idle_bins::finish(row, base + 32768 * r, sizes[r], r, progress);
 #else
             packed_histogram(row, base + 32768 * r, sizes[r]);
 #endif
@@ -394,6 +402,9 @@ inline void share_cutoff(
     uint32_t rows,
     uint32_t* sizes,
     uint32_t* threshold,
+#ifdef NEMO_IDLE_BINS
+    [[maybe_unused]] BinProgress* progress = nullptr,
+#endif
     [[maybe_unused]] DeferredBound* pending = nullptr) {
 #ifdef DEFER_TAIL
     const auto current = processed;
@@ -452,6 +463,14 @@ inline void share_cutoff(
     }
     if (later && !pending->ready<Half>(round, processed, current, sizes)) {
         return;
+    }
+#elif defined(NEMO_IDLE_BINS)
+    if (progress && progress->checkpoint != processed) {
+        progress = nullptr;
+    }
+    global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes, disjoint, progress);
+    if (progress) {
+        progress->checkpoint = 0;
     }
 #else
     global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes, disjoint);

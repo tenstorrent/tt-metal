@@ -851,6 +851,11 @@ void kernel_main() {
 #ifdef MULTICAST_INDEX
 #ifdef FLOW_RING
                 if (from_ring) {
+#if defined(NEMO_IDLE_BINS) && defined(NEMO_SCORE_AHEAD)
+                    if (start >= 262144 && end_shared - 64 <= paired_end) {
+                        idle_bins::prepare<RING_INPUT>(next - lo, end, sizes, counters.bins);
+                    }
+#endif
 #if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
                     relay::issue(id, stream.width + k - begin_shared, stream.size() / 32, credit, stream.width / 32);
 #elif defined(RELAY_RING)
@@ -964,7 +969,11 @@ void kernel_main() {
                         consume_time += after - ready;
 #endif
                         if (!((next - lo) & 2047u)) {
+#ifdef NEMO_IDLE_BINS
+                            share_cutoff<1>(id, next - lo, end, nr, sizes, threshold, &counters.bins);
+#else
                             share_cutoff<1>(id, next - lo, end, nr, sizes, threshold);
+#endif
                         }
 #ifdef SCAN_PROFILE
                         cutoff += stamp() - after;
@@ -983,6 +992,9 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                     const auto before = stamp();
 #endif
+#ifdef NEMO_IDLE_BINS
+                    idle_bins::prepare<SECOND_LOGITS>(next - lo, end, sizes, counters.bins);
+#endif
                     cb_wait_front(SECOND_LOGITS, 2);
 #ifdef SCAN_PROFILE
                     const auto ready = stamp();
@@ -998,7 +1010,11 @@ void kernel_main() {
                     consume_time += after - ready;
 #endif
                     if (!((next - lo) & 2047u)) {
+#ifdef NEMO_IDLE_BINS
+                        share_cutoff<1>(id, next - lo, end, nr, sizes, threshold, &counters.bins);
+#else
                         share_cutoff<1>(id, next - lo, end, nr, sizes, threshold);
+#endif
                     }
 #ifdef SCAN_PROFILE
                     cutoff += stamp() - after;

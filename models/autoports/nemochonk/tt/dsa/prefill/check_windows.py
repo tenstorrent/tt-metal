@@ -138,6 +138,7 @@ def check(mesh, ckpt, args):
             pair.stage.relay_pilot = False
             pair.stage.mask_pairs = False
             pair.stage.hit_path = False
+            pair.stage.idle_bins = False
             pair.stage.sparse_table = False
             pair.stage.team_refine = False
             pair.stage.rank_window = False
@@ -240,6 +241,9 @@ def check(mesh, ckpt, args):
     if args.paired_ahead:
         with patch.object(DSA, "score_ahead", 0):
             sibling.append(setup(rows, False))
+    if args.paired_bins:
+        with patch.object(DSA, "idle_bins", False):
+            sibling.append(setup(rows, False))
     if args.paired_order:
         with patch.object(DSA, "source_order", False):
             sibling.append(setup(rows, False))
@@ -313,6 +317,7 @@ def check(mesh, ckpt, args):
                 or args.paired_pack
                 or args.paired_digits
                 or args.paired_ahead
+                or args.paired_bins
                 or args.paired_kv_phase
                 or args.paired_fold
             ):
@@ -363,6 +368,7 @@ def check(mesh, ckpt, args):
                             or args.paired_pack
                             or args.paired_digits
                             or args.paired_ahead
+                            or args.paired_bins
                             or args.paired_kv_phase
                             or args.paired_fold
                         ):
@@ -419,6 +425,8 @@ def check(mesh, ckpt, args):
                 tests.append(("KV phase", rows))
             elif args.paired_ahead:
                 tests.append(("two-page lookahead", rows))
+            elif args.paired_bins:
+                tests.append(("checkpoint histograms", rows))
             elif args.paired_digits:
                 tests.append(("single digits", rows))
             elif args.paired_fold:
@@ -520,6 +528,7 @@ def main():
     p.add_argument("--paired-digits", action="store_true", help="Compare two-digit histograms to separate passes")
     p.add_argument("--paired-ahead", action="store_true", help="Time the reader with and without --score-ahead")
     p.add_argument("--paired-kv-phase", action="store_true", help="Compare ordinary and page-dependent BF16 KV banks")
+    p.add_argument("--paired-bins", action="store_true", help="Time the cutoff with and without --idle-bins")
     args = p.parse_args()
     if args.paired_kv_phase and (
         args.compressed
@@ -530,7 +539,7 @@ def main():
         or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_kv_phase")
     ):
         p.error("--paired-kv-phase requires BF16 KV and one unmodified timing control")
-    if (args.paired_pack or args.paired_fold or args.paired_digits or args.paired_ahead) and (
+    if (args.paired_pack or args.paired_fold or args.paired_digits or args.paired_ahead or args.paired_bins) and (
         args.paired_order
         or args.paired_window
         or args.paired_hits
@@ -548,12 +557,18 @@ def main():
         or args.rows != 4096
         or args.piece != 512
         or (args.paired_ahead and (args.paired_pack or args.paired_fold or args.paired_digits or not DSA.score_ahead))
+        or (
+            args.paired_bins
+            and (args.paired_pack or args.paired_fold or args.paired_digits or args.paired_ahead or not DSA.idle_bins)
+        )
         or (args.paired_pack and (args.paired_fold or not DSA.pack_blend))
         or (args.paired_fold and not DSA.fold_mask)
         or (args.paired_digits and (args.paired_pack or args.paired_fold or not DSA.pair_digits))
         or not DSA.mask_pairs
         or DSA.long_shards != 6
     ):
+        if args.paired_bins:
+            p.error("--paired-bins needs --idle-bins on six-shard BF16 T4096 without other probes")
         if args.paired_ahead:
             p.error("--paired-ahead needs --score-ahead on six-shard BF16 T4096 without other probes")
         if args.paired_digits:
