@@ -14,7 +14,7 @@
 #include "args.hpp"
 #ifdef INK_LOCAL_QKV
 #include "local.hpp"
-#ifdef INK_FOLD_QKV
+#if defined(INK_FOLD_QKV) || defined(INK_FOLD_BATCH)
 #include "fold.hpp"
 #endif
 #endif
@@ -124,10 +124,11 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
     for (unsigned j = 0; j < 2; ++j) {
         for (unsigned i = 0; i < rows; ++i) {
             unsigned off = j * 256 + i * 16;
-#ifdef INK_FOLD_QKV
+#if defined(INK_FOLD_QKV) || defined(INK_FOLD_BATCH)
             if (qkv) {
-                auto high = local::reduce_qkv(src + off);
-                auto low = local::reduce_qkv(src + off + 512);
+                const auto folded = src + j * 256 + i * 64;
+                auto high = local::reduce_qkv(folded);
+                auto low = local::reduce_qkv(folded + 512);
 #ifdef INK_HALF_QKV
                 high = mul(high, splat(0x1p-21f));
 #ifdef INK_SIX_QKV
@@ -180,13 +181,16 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     const decoder::Plan p;
     decoder::prepare(p, false);
+#ifdef INK_FOLD_BATCH
+    local::fold_tiled();
+#endif
     if (p.worker < 70) {
 #ifdef INK_RESIDENT
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
 #ifdef INK_LOW_QKV
         pack_reconfig_data_format(17);
 #ifdef INK_LOCAL_QKV
-#ifdef INK_FOLD_QKV
+#if defined(INK_FOLD_QKV) || defined(INK_FOLD_BATCH)
         local::folded_product();
 #else
         local::streamed();
@@ -219,7 +223,7 @@ void kernel_main() {
         x.wait_front(72);
         x.pop_front(72);
     }
-#ifdef INK_FOLD_QKV
+#if defined(INK_FOLD_QKV) || defined(INK_FOLD_BATCH)
     DataflowBuffer(2).pop_front(72);
 #endif
     attn::prologue_compute(p.worker, p.rows, p.full, p.chunk);

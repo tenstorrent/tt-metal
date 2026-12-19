@@ -1,4 +1,4 @@
-Current item: measure projection error and routing through the first global attention visit | started 2026-12-19 01:15:46 UTC | next: check whether compact history disturbs the earliest expert choices | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
+Current item: measure row folding at two and four users | started 2026-12-19 01:20:39 UTC | next: test signed history and full-capacity traces | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3203,3 +3203,5 @@ At 706ca7fb41b (.0404 h board) the teacher-forced and resumed suffix matched exa
 Sets differing from FP32 on 32K fell from 271,320 to 213,817. Of 32768 rows, 29631 differed at least once. At visits 5/11/17/23/29/35/41/47 the new counts are 3/161/765/3847/3912/8144/8073/8756. Visit 0 row 11220 remains a disagreement, margin .50664 millionths. Measure the complete first six visits of this prompt for each candidate, requiring reproduction of the signed reference device choices as the control. On each, estimate how much of the local error arises before the router by scoring the actual two activation terms with the checkpoint router on CPU. Track median error up to the input of each expert, and estimate drift in the choices separately. Estimate .1 h coding and .04 h board.
 
 At 2039f6f991d all ten grouped-prefetch comparisons were bitwise exact. B1 savings across visits 0/5/18/23/47 in µs 11.89/−1.08/4.78/16.35/10.47. At B16 −.29/6.99/2.23/4.06/9.07. Compare on the full real graph as local variation is substantial.
+
+f628b8d37e8 measured 20,882 cycles (15.47 µs) for unrolled masks over one row versus 22,850 mask loop, 28,155 index loop and 37,088 original, all exact on four chips. Use unrolled. For two and four rows the upstream stripe already delivers tiled input. Expand in place in descending row order, with a second activation bank reserved until both products complete. At 2× and 4× the one-row cost plus ~13 µs to multiply, budget 44/75 µs vs ~68 µs for streamed weights. Expect ~1.1 ms saved at two users, four as crossover control. Estimate 0.07 h including test build, queued jobs excluded.

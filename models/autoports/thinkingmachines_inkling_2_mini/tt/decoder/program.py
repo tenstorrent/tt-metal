@@ -273,6 +273,11 @@ def descriptor(
         compute_flags.append(controller_flag(w, variant))
     if "INK_LANE_QKV" in variant and "INK_LOCAL_QKV" not in variant:
         raise ValueError("Lane sums require local QKV")
+    if "INK_FOLD_BATCH" in variant:
+        required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV", "INK_DIRECT", "INK_RESIDENT", "INK_HALF_FACES"}
+        if batch not in (2, 4) or not required.issubset(variant):
+            raise ValueError("Folding multiple QKV rows needs two or four split, tiled inputs")
+        compute_flags.append(("INK_FOLD_ROWS", str(batch)))
     if "INK_FOLD_QKV" in variant:
         if batch != 1 or not {
             "INK_LANE_QKV",

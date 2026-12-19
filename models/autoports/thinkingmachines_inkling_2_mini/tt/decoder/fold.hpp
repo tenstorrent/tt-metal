@@ -26,7 +26,7 @@ inline void split_row(uint16_t* first, uint16_t* second, vuint16m2_t src, vuint1
     masked_row<7>(second, src, col);
 }
 
-#if defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL)
+#if defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL) || defined(INK_FOLD_BATCH)
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     // One pair of live words per mask. Reuse each register over 288 faces.
     const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
@@ -43,6 +43,16 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
     const auto m6 = mask(6);
     const auto m7 = mask(7);
 
+#ifdef INK_FOLD_BATCH
+    // Each input face already contains one high or low component.
+    // Expand the last row first to keep the remaining sources intact.
+    for (unsigned face = 0; face < 72 * 4; ++face) {
+#pragma GCC unroll 4
+        for (int row = INK_FOLD_ROWS - 1; row >= 0; --row) {
+            auto v = __riscv_vle16_v_u16m2(first + face * 256 + row * 16, 16);
+            auto x = first + face * 256 + row * 64;
+            auto y = landing + face * 256 + row * 64;
+#else
     // Process faces in descending order. At k=0, writing face zero
     // in landing overwrites the source of face one.
     for (unsigned k = 72; k != 0;) {
@@ -57,6 +67,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
             auto v = __riscv_vle16_v_u16m2(src + (j / 2) * 96 + (j % 2) * 16, 16);
             auto x = first + k * 1024 + j * 256;
             auto y = landing + k * 1024 + j * 256;
+#endif
             __riscv_vse16_v_u16m2(x + 0, __riscv_vand_vv_u16m2(v, m0, 16), 16);
             __riscv_vse16_v_u16m2(x + 16, __riscv_vand_vv_u16m2(v, m1, 16), 16);
             __riscv_vse16_v_u16m2(x + 32, __riscv_vand_vv_u16m2(v, m2, 16), 16);
@@ -174,6 +185,22 @@ inline void folded_input() {
     // input reservation until UNPACK consumes both sets of rows.
     x.push_back(72);
 }
+
+#ifdef INK_FOLD_BATCH
+inline void fold_tiled() {
+    DataflowBuffer landing(2), x(0);
+    x.wait_front(72);
+    landing.reserve_back(72);
+    [[maybe_unused]] const auto input = x.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    expand(reinterpret_cast<uint16_t*>(input), reinterpret_cast<uint16_t*>(landing.get_write_ptr() << 4));
+#endif
+    // PACK writes both banks. UNPACK must see its new reservation
+    // before using even the first bank, which was modified in place.
+    landing.push_back(72);
+    landing.wait_front(72);
+}
+#endif
 
 inline void folded_product() {
     DataflowBuffer x(0), w(48);
