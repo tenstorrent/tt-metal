@@ -3,10 +3,9 @@
 
 """Batched DFlash (vllm_batched.py) settings: the DFLASH_* environment variables every vllm_batched_* module reads,
 read once at import, and the plugin / vLLM patches some of them install at import
-(DFLASH_LOOKAHEAD, DFLASH_PREFILL_HOLD_MS)."""
+(DFLASH_LOOKAHEAD)."""
 
 import os
-import time
 
 import torch
 from loguru import logger
@@ -125,30 +124,6 @@ if int(os.environ.get("DFLASH_LOOKAHEAD", "0") or 0) > 0:
             _tts._dflash_lookahead = True
     except Exception as _e:
         print(f"DFLASH_LOOKAHEAD patch failed: {_e!r}", flush=True)
-# decode-priority prefill: while a request decodes, a new request's prefill waits up to PREFILL_HOLD_MS (its TTFT
-# grows; the running requests' decode no longer stalls behind the prefill). 0: off (the plugin prefers prefill)
-PREFILL_HOLD = float(os.environ.get("DFLASH_PREFILL_HOLD_MS", "0") or 0) / 1e3
-if PREFILL_HOLD > 0:
-    try:
-        import vllm_tt_plugin.scheduler as _tts2
-
-        if not getattr(_tts2, "_dflash_hold", False):
-            _orig_sched = _tts2.TTScheduler.schedule
-
-            def _hold_sched(self, throttle_prefills=False):
-                if self._forced_mode == _tts2.TTSchedulingMode.DEFAULT and self._has_pending_prefill():
-                    if any(not r.is_prefill_chunk for r in self.running):
-                        arr = [r.arrival_time for q in (self.waiting, self.kv_holding_waiting) for r in q]
-                        if arr and time.time() - min(arr) < PREFILL_HOLD:
-                            self._dflash_held = getattr(self, "_dflash_held", 0) + 1
-                            return self._finalize_scheduler_output(self._schedule_decode_only(), is_decode=True)
-                return _orig_sched(self, throttle_prefills)
-
-            _tts2.TTScheduler.schedule = _hold_sched
-            _tts2._dflash_hold = True
-            print(f"DFLASH_PREFILL_HOLD {PREFILL_HOLD * 1e3:.0f} ms installed", flush=True)
-    except Exception as _e:
-        print(f"DFLASH_PREFILL_HOLD patch failed: {_e!r}", flush=True)
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
