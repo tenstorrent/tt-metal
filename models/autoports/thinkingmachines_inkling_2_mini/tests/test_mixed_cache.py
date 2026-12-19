@@ -65,6 +65,18 @@ class MixedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visit_schedule((*base, "INK_ORDERED_EXPERTS_12"), i)
 
+    def test_ordered_first_pass(self):
+        opts = (*self.base, "INK_ORDERED_EXPERTS_18", "INK_ORDERED_DIRECT", "INK_PROMPT_SLOTS", "INK_MOE_FOLD")
+        for i in range(48):
+            flags = visit_schedule((*opts, "INK_PAIR_FIVE"), i)
+            self.assertNotIn("INK_ORDERED_EXPERTS_18", flags)
+            self.assertEqual("INK_MOE_DIRECT_LOW" in flags, i < 18)
+            self.assertEqual("INK_MOE_FOLD" in flags, 18 <= i < 30)
+            self.assertEqual(cache_planes(flags, i), 8 if i < 18 else 6 if i < 30 else 4)
+            for short in ("INK_PAIR_SIX", "INK_PAIR_SEVEN"):
+                with self.assertRaises(ValueError):
+                    visit_schedule((*opts, short), i)
+
     def test_expert_suffix(self):
         flags = (
             *self.base,
