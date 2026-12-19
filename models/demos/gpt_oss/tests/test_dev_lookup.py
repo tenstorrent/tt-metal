@@ -49,7 +49,7 @@ class _HostLook:
         self.C = C
         if C is not None:
             o = C.__new__(C)
-            o._hist, o._lidx, o._plen, o._post = [list(h)], [[{}, 0, {}]], [plen], [False]
+            o._hist, o._lidx, o._plen, o._post = [list(h)], [[{}, 0]], [plen], [False]
             o._lema, o._dema, o._lskip = [list(lema)], [dema], [lskip]
             o._lstat, o._shadow, o._lsrc, o._lkd, o._dlh, o._phys = {}, None, 0, {}, None, [0]
             C._hist_set(o, 0, len(h), [])

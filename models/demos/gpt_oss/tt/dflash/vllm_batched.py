@@ -342,8 +342,6 @@ LOOKUP_GATE = float(os.environ.get("DFLASH_LOOKUP_GATE", "1.0"))
 LOOKUP_N = int(os.environ.get("DFLASH_LOOKUP_N", "4"))  # the index's key length
 LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "8"))  # the shortest suffix match a lookup round takes
 LOOKUP_BACK = 64
-# a second index on a longer key: a common 4-token key's latest occurrences may all miss the long match further back
-LOOKUP_N2 = int(os.environ.get("DFLASH_LOOKUP_N2", "0"))
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
 
@@ -1233,8 +1231,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         from .batched import SAMPLE as _samp_
 
         why = [n for n, c in (("DFLASH_LOOKUP", LOOKUP), ("DFLASH_LANE_LOOK", LANE_LOOK), ("no DFLASH_LOOKUP_K", not LOOKUP_KX),
-                              ("no DFLASH_LOOK2", not LOOK2), ("no DFLASH_LOOKUP_N2", not LOOKUP_N2),
-                              ("no DFLASH_LOOKUP_EXP", not os.environ.get("DFLASH_LOOKUP_EXP")),
+                              ("no DFLASH_LOOK2", not LOOK2),
                               ("DFLASH_LOOKUP_N 4", LOOKUP_N == 4)) if not c]  # fmt: skip
         lanes = {L: ln for L, ln in self._lanes.items()
                  if (ln.block == K + 1 and getattr(ln.lane, "tail_ok", False))
@@ -2411,23 +2408,19 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         idx = self._lidx[u]
         d, done = idx[0], min(idx[1], p0)
         if isinstance(d, _KeyIdx):
-            for x in (idx[0], idx[2]):
-                if x is not None:
-                    x.set_from(h, done)
+            d.set_from(h, done)
             idx[1] = len(h)
             return
-        for N, d in ((LOOKUP_N, d), (LOOKUP_N2, idx[2] if len(idx) > 2 else None)):
-            if not N or d is None:
-                continue
-            for e in range(max(N, done + 1), len(h) + 1):
-                key = tuple(h[e - N : e])
-                lst = d.get(key)
-                if lst is None:
-                    d[key] = [e]
-                elif lst[-1] != e:
-                    lst.append(e)
-                    if len(lst) > 16:
-                        del lst[:8]
+        N = LOOKUP_N
+        for e in range(max(N, done + 1), len(h) + 1):
+            key = tuple(h[e - N : e])
+            lst = d.get(key)
+            if lst is None:
+                d[key] = [e]
+            elif lst[-1] != e:
+                lst.append(e)
+                if len(lst) > 16:
+                    del lst[:8]
         idx[1] = len(h)
 
     def _cand(self, h, best, L):
@@ -2442,10 +2435,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
     def _lookup(self, u, anchor, pos):
         """7 tokens after the latest earlier occurrence of row u's longest suffix (>= LOOKUP_MIN tokens), or None."""
         h = self._hist[u]
-        exp = os.environ.get("DFLASH_LOOKUP_EXP")
-        if exp and h is not None and len(h) > 16:
-            self._lsrc = 1
-            return [anchor] * K if exp == "same" else [int(t) for t in h[-K - 1 : -1]]
         if h is None:
             self._lstat["why_none"] = self._lstat.get("why_none", 0) + 1
             return None
@@ -2463,23 +2452,14 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._lstat["why_nokey"] = self._lstat.get("why_nokey", 0) + 1
             return None
         best, bm = None, 0
-        cands = [(N, lst)]
-        if LOOKUP_N2 and L > LOOKUP_N2 and len(self._lidx[u]) > 2:
-            l2 = self._lidx[u][2].get(tuple(h[L - LOOKUP_N2 : L]))
-            if l2:
-                cands.insert(0, (LOOKUP_N2, l2))
-        for Nk, lk in cands:
-            for e in reversed(lk[-8:]):
-                if e >= L or h[e - Nk : e] != h[L - Nk : L]:
-                    continue
-                m = Nk
-                while m < LOOKUP_BACK and e - m - 1 >= 0 and h[e - m - 1] == h[L - m - 1]:
-                    m += 1
-                if m > bm:
-                    best, bm = e, m
-            if bm >= LOOKUP_MIN and Nk == LOOKUP_N2:
-                self._lstat["n2_hit"] = self._lstat.get("n2_hit", 0) + 1
-                break
+        for e in reversed(lst[-8:]):
+            if e >= L or h[e - N : e] != h[L - N : L]:
+                continue
+            m = N
+            while m < LOOKUP_BACK and e - m - 1 >= 0 and h[e - m - 1] == h[L - m - 1]:
+                m += 1
+            if m > bm:
+                best, bm = e, m
         if best is None or bm < LOOKUP_MIN:
             self._lstat["why_short"] = self._lstat.get("why_short", 0) + 1
             if best is not None:
@@ -2676,7 +2656,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 if int(s) < USERS:
                     self._hist[int(s)] = toks[i, : int(n)].tolist()
                     self._lidx[int(s)] = (
-                        [_KeyIdx(LOOKUP_N), 0, _KeyIdx(LOOKUP_N2) if LOOKUP_N2 else None] if NPIDX else [{}, 0, {}]
+                        [_KeyIdx(LOOKUP_N), 0] if NPIDX else [{}, 0]
                     )
                     self._plen[int(s)] = int(n)
                     self._dema[int(s)], self._lema[int(s)], self._lskip[int(s)] = 3.0, [4.0, 4.0], 0
