@@ -116,6 +116,7 @@
 - name: runtime_sim_quasar_cpp_unit_tests
   cmd: >-
     f=HostOnlyTest.Bfp8Conversion;
+    f=$f:ClusterArcTimerHeartbeat.ReportsZeroWithoutFirmwareInfo;
     f=$f:UnitMeshFixture.InterleavedL1Buffer;
     f=$f:UnitMeshFixture.UnalignedReadWriteCore;
     f=$f:QuasarMeshDeviceSingleCardFixture.DmLoopback;
