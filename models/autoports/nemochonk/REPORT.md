@@ -1,4 +1,4 @@
-Current item: Move shared expert reads onto the second NoC at T4096 | Started 2026-12-19T00:45:13Z | Next: Resolve retained replay, time release decode | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Profile release decode across batches after watchdog recovery | Started 2026-12-19T00:47:29Z | Next: Check standard cold prompt stages and full B16 router overlap | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -505,31 +505,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 00:30:35 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1326 completed attempts, including 144 nonzero exits. See entries [1–800](device_jobs.csv), 801–1326 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 00:47:14 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1339 completed attempts, including 145 nonzero exits. See entries [1–800](device_jobs.csv), 801–1339 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,102.3434 API-equivalent · 3,887,190,750 tokens
+$2,130.9472 API-equivalent · 3,939,748,763 tokens
 
-23.3135 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+23.5910 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3877342199 | 3842510329 | 0 | 7152212 | 3884494411 | 2101.7476 | 117.2378 |
+| gpt-6.3-astra | 3929792041 | 3894526346 | 0 | 7260383 | 3937052424 | 2130.3514 | 118.6010 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3880019758 | 3845114061 | 0 | 7170992 | 3887190750 | 2102.3434 | 23.3135 |
+| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1604181022 | 1590854724 | 0 | 2429546 | 1606610568 | 840.1341 | 23.3135 |
+| main | 1623115356 | 1609597332 | 0 | 2460088 | 1625575444 | 850.3866 | 23.5910 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 877966895 | 869788278 | 0 | 1873979 | 879840874 | 488.3034 | 23.1641 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 888247934 | 879974819 | 0 | 1900795 | 890148729 | 494.2066 | 23.4412 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 52210424 | 51526382 | 0 | 140452 | 52350876 | 31.7010 | 1.2442 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 36064557 | 35500577 | 0 | 88108 | 36152665 | 22.2364 | 0.8475 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.2677 |
-| Total (elapsed) | 3880019758 | 3845114061 | 0 | 7170992 | 3887190750 | 2102.3434 | 23.3135 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 65161202 | 64432640 | 0 | 156602 | 65317804 | 37.8656 | 1.5221 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 46348248 | 45681187 | 0 | 122771 | 46471019 | 28.5198 | 1.0810 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.5649 |
+| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1191,8 +1191,19 @@ $2,102.3434 API-equivalent · 3,887,190,750 tokens
 | Validate combined accuracy defaults across all 16 request slots | 6139038 | 6097190 | 0 | 9271 | 6148309 | 3.1445 | 0.0229 |
 | Qualify gate correction at million capacity and wire long window scheduling | 6965511 | 6925152 | 0 | 12788 | 6978299 | 3.6045 | 0.0251 |
 | Overlap shared MLP panels while checking adjacent long projections | 5310685 | 5234265 | 0 | 9823 | 5320508 | 3.0980 | 0.0224 |
-| Check all service bindings against isolated teacher residuals | 57710 | 56455 | 0 | 153 | 57863 | 0.0387 | 0.0000 |
-| Total (elapsed) | 3880019758 | 3845114061 | 0 | 7170992 | 3887190750 | 2102.3434 | 23.3135 |
+| Check all service bindings against isolated teacher residuals | 4921231 | 4850160 | 0 | 11269 | 4932500 | 2.9594 | 0.0377 |
+| Measure retained DSA pairs, qualify release profiles | 3831179 | 3782988 | 0 | 10165 | 3841344 | 2.3053 | 0.0209 |
+| Pair T128 expert lag and planner across 28 layers | 3654391 | 3606157 | 0 | 12776 | 3667167 | 2.3394 | 0.0260 |
+| Measure the L1 margin with prompt packing and prefetch | 3750110 | 3716780 | 0 | 9517 | 3759627 | 2.1340 | 0.0223 |
+| Check B16 router input pipelining at model scale | 4162274 | 4119534 | 0 | 7906 | 4170180 | 2.3060 | 0.0206 |
+| Verify release HTTP under standard capacity and concurrent load | 2819213 | 2783499 | 0 | 8964 | 2828177 | 1.7577 | 0.0189 |
+| Overlap B16 expert output exchange with down projection | 8391077 | 8341412 | 0 | 15825 | 8406902 | 4.3669 | 0.0484 |
+| Replay on-chip shared W1 and W2 panels at T4096 | 4503616 | 4480778 | 0 | 8649 | 4512265 | 2.3210 | 0.0217 |
+| Qualify paired 1M scan with retained metadata and full profiles | 3935156 | 3914674 | 0 | 6748 | 3941904 | 1.9996 | 0.0148 |
+| Check GDP heartbeat overlap and diagnose retained-pair replay | 5021217 | 4999342 | 0 | 5231 | 5026448 | 2.3840 | 0.0127 |
+| Move shared expert reads onto the second NoC at T4096 | 1852058 | 1840576 | 0 | 2820 | 1854878 | 0.9409 | 0.0080 |
+| Verify worker settings from recorded runs against release profiles | 5666030 | 5636572 | 0 | 8454 | 5674484 | 2.8285 | 0.0256 |
+| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -2027,3 +2038,19 @@ the 220–304 µs W1 regression during overlap. Move 134 MB of hidden
 reads to the other processor while W1 gathers 402 MB. Layout
 747648 B. 372352 events per replay and two induced overwrite
 failures checked, ASan/UBSan, 16 workers × 27 runtime arguments.
+
+00:46 UTC. Estimate .08 h CPU to verify measurements use the release
+defaults from the actual worker log, plugin revision, physical plan
+and scheduler configuration. The 55 Nemo settings in 1797640612
+and 1797640670 differed only in two per-job paths, the burst hint
+and statistics file. Audit the evaluated profiles too, including
+the smaller physical decode capacity for single-row timing.
+
+00:47 UTC. 1797640995 at 39df1b4a89 lasted 208 s including 185 s
+stall timer and triage. Mesh hang on L12 P811008 after index.
+224 TRISC1 workers stopped in the SFPU exponential and 224 TRISC2
+in PACK. Watchdog terminated the job at 00:46:43, reset started
+00:46:43.864. Retained-pair mode remains off. The release worker
+audit and its tests took .022 h, 266+7 passed, including detection
+of a wrong plugin, altered gate arithmetic, altered measurement
+arguments, incorrect scheduler config path and unsuccessful exits.

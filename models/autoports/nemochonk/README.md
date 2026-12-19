@@ -215,3 +215,16 @@ logs private. Development reset endpoints stay off in ordinary service.
 
 See [the generator interface](tt/README.md) for lower-level usage and
 [the report](REPORT.md) for which checks have passed on each revision.
+
+To compare a completed set of measurements to the current launcher,
+run the CPU check from the original checkout with the original weight
+cache. It verifies the plugin revision, worker flags and the complete
+offline command or vLLM arguments. It accepts the offline measurements,
+HTTP sweeps and served evaluation jobs launched through `serving.release`.
+The output includes each job's actual commit. Check that any differences
+between those commits are unrelated to the measured paths.
+
+```bash
+python -B -m models.autoports.nemochonk.serving.audit_release \
+    "$SOLO_JOB" "$HTTP_JOB" "$GPQA_JOB" "$SWE_JOB"
+```
