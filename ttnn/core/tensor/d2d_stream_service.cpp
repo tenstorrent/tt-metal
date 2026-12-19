@@ -52,7 +52,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd-workload/device_numbering.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/tensor/d2d_pipeline_descriptor.hpp"
@@ -200,7 +200,7 @@ uint32_t hash_shard_shape(const tt::tt_metal::TensorSpec& spec) {
 // Looks up `core` on `mesh`. Fails if the chip has no PCIe device of its own.
 PCIeCoreLocation resolve_pcie_core(distributed::MeshDevice& mesh, const distributed::MeshCoreCoord& core) {
     const auto logical_device_id = tt::tt_metal::internal::get_device(mesh, core.device_coord)->id();
-    const auto pcie_device_id = tt::umd::PCIDevice::get_pci_device_id(static_cast<int>(logical_device_id));
+    const auto pcie_device_id = tt::umd::logical_to_device_number(static_cast<int>(logical_device_id));
     TT_FATAL(
         pcie_device_id.has_value(),
         "Failed to resolve physical PCIe device for logical chip id {} (mesh coord {}).",

@@ -10,7 +10,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/io_window/io_window.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 #include <tt_stl/assert.hpp>
@@ -24,7 +24,7 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::shared_cluster_;
 // chips by *logical* id (the index into this process's device enumeration). Translate the
 // physical device number into this process's local logical chip id.
 static uint32_t physical_to_local_logical_id(uint32_t physical_device_num) {
-    const auto enumerated = tt::umd::PCIDevice::enumerate_devices();
+    const auto enumerated = tt::umd::enumerate_tt_devices();
     for (size_t i = 0; i < enumerated.size(); ++i) {
         if (enumerated[i] == static_cast<int>(physical_device_num)) {
             return static_cast<uint32_t>(i);
