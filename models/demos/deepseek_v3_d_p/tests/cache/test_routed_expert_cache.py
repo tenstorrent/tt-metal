@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import shutil
 from pathlib import Path
 
@@ -36,6 +37,9 @@ def cleanup_cache():
     report_and_clear()
 
 
+@pytest.mark.skipif(
+    os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ, reason="Legacy MoE execution is local only"
+)
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [

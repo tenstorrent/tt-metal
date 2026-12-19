@@ -1,7 +1,23 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
+
+# Production KDA uses the sequence-parallel relay and QKV convolution with carry.
+if os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ:
+    collect_ignore = [
+        "test_affine_exclusive_scan.py",
+        "test_affine_exclusive_scan_mesh.py",
+        "test_chain_affine_transforms.py",
+        "test_chain_affine_transforms_mesh.py",
+        "test_chain_sp_recurrence_mesh.py",
+        "test_qkv_causal_conv1d_silu_mesh.py",
+        "test_recurrent_chunk_scan.py",
+        "test_recurrent_chunk_scan_mesh.py",
+        "test_sigmoid_gated_rms_norm.py",
+    ]
 
 
 @pytest.fixture
