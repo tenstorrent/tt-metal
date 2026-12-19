@@ -21,7 +21,7 @@ def network(s, flags):
             "conn.wait_for_empty_write_slot();",
             "while (!free_slots) {free_slots=conn.get_num_free_write_slots();} --free_slots;",
         )
-    if "address" in flags:
+    if {"address", "ready"} & flags:
         s = patch_once(
             s,
             key,
@@ -39,6 +39,22 @@ def network(s, flags):
             s,
             "NocUnicastCommandHeader{IB.get_noc_addr(page)}, n * STAGE_BYTES",
             "NocUnicastCommandHeader{targets[page-my_q*REGION-META_P]}, n * STAGE_BYTES",
+        )
+    if "ready" in flags:
+        s = patch_once(
+            s,
+            "targets[i]=replies.get_noc_addr(my_q*REGION+META_P+i);",
+            """{
+            hdr->to_noc_unicast_write(NocUnicastCommandHeader{replies.get_noc_addr(my_q*REGION+META_P+i)},PKT);
+            targets[i]=hdr->command_fields.unicast_write.noc_address;
+        }""",
+        )
+        s = patch_once(
+            s,
+            "packet->to_noc_unicast_write(NocUnicastCommandHeader{targets[page-my_q*REGION-META_P]}, n * STAGE_BYTES);",
+            """packet->noc_send_type=NOC_UNICAST_WRITE;
+                        packet->command_fields.unicast_write.noc_address=targets[page-my_q*REGION-META_P];
+                        packet->payload_size_bytes=n*STAGE_BYTES;""",
         )
     return s
 
@@ -117,12 +133,53 @@ def pack(c, flags):
         j = c.index("                    const uint32_t v0", i)
         k = c.index("                    dst[0] = v0;", j)
         c = c[:i] + c[j:k] + c[i:j] + c[k:]
+    if "tile" in flags:
+        i = c.index("        // Read a row once")
+        j = c.index("            const uint32_t er =", i)
+        k = c.index("                for (uint32_t k = 0; k < 8;", j)
+        v = c.index("                    auto dst =", k)
+        w = c.index("                }\n            } else {", v)
+        a = c.index("                    auto dst =", w)
+        b = c.index("                }\n            }\n        }", a)
+        z = c.index("#else", b)
+        c = (
+            c[:i]
+            + """        for (uint32_t k=0;k<8;++k) {
+            const uint32_t tb=tiles+k*1088;
+            for (uint32_t i=0;i<32;++i) {
+                const uint32_t rb=rows+i*STAGE_BYTES+(i<live?delta[i]:0);
+"""
+            + c[j:k]
+            + c[v:w]
+            + """            } else {
+"""
+            + c[a:b]
+            + """            }
+            }
+"""
+            + c[z:]
+        )
+    if "flush" in flags:
+        key = "        noc_async_write_barrier();\n    }"
+        c = patch_once(c, key, "        noc_async_writes_flushed();\n    }\n    noc_async_write_barrier();")
     return c
 
 
 def tune(name, patch):
     flags = set(name.split("+"))
-    assert flags <= {"flow", "state", "credit", "address", "delay", "linear", "clean", "unroll"}
+    assert flags <= {
+        "flow",
+        "state",
+        "credit",
+        "address",
+        "delay",
+        "linear",
+        "clean",
+        "unroll",
+        "ready",
+        "tile",
+        "flush",
+    }
     patch.setattr(ed, "_SEND", network(ed._SEND, flags))
     patch.setattr(ed, "_HASH", plan(ed._HASH, flags))
     patch.setattr(ed, "_CONV", pack(ed._CONV, flags))
