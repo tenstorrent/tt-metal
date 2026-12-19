@@ -128,6 +128,7 @@ def _call(S2, a, T, post, kc=None, k_chunk=128):
 
 def test_flag_and_roles(monkeypatch):
     monkeypatch.delenv("DSV41_FZ_SDPA_KC", raising=False)
+    monkeypatch.delenv("DSV41_FZ_SDPA_KCH", raising=False)
     from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as F
 
     assert not F.enabled()
@@ -141,7 +142,7 @@ def test_flag_and_roles(monkeypatch):
     assert F.kc_arg(lay) is None  # no buffer for this device
     F._BUF[id(lay.mesh_device)] = "buf"
     try:
-        assert F.kc_arg(lay) == dict(role="r", buf="buf")
+        assert F.kc_arg(lay) == dict(role="r", buf="buf", helpers=False)
     finally:
         F._BUF.pop(id(lay.mesh_device))
     assert F.PAGE == 64 * 1088 + 512 and F.PAGE % 64 == 0  # (DRAM page alignment)
@@ -299,3 +300,67 @@ def test_stock_preprocessed_identical(name, defs, tmp_path):
         return [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.strip().startswith("//")]
 
     assert pp(cur) == pp(old)
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24])
+@pytest.mark.parametrize("role", ["r", "n"])
+def test_kch_descriptor(T, role, monkeypatch):
+    """chunk-0 helpers: S2_KCH on reader + writer, semaphores KCH_SEM0..+3 (after the merge / qks ids) on every SDPA core; role n has no
+    cache (no S2_KC, no buffer); the index-layer role never gets helpers"""
+    m = _fresh(monkeypatch)
+    from models.demos.blackhole.deepseek_v41_flash.tt import sdpa2 as S2
+
+    a = _inputs(m, T)
+    post = T in (4, 6, 8, 16)
+    _call(S2, a, T, post, kc=dict(role=role, buf=a["buf"] if role == "r" else None, helpers=True))
+    io, prog = m.programs[-1]
+    by = {os.path.basename(k.kernel_source): dict(k.defines) for k in prog.kernels}
+    rd, wr, cp = by["s2_reader.cpp"], by["s2_writer.cpp"], by["s2_compute.cpp"]
+    G = 5
+    assert rd["S2_KCH"] == wr["S2_KCH"] == "1" and int(rd["KCH_SEM0"]) == G + 4 and "S2_KCH" not in cp
+    assert ("S2_KC" in rd) == (role == "r") and any(t is a["buf"] for t in io) == (role == "r")
+    s2 = set().union(*[_cores_of(k.core_ranges) for k in prog.kernels])
+    ids = {}
+    for s in prog.semaphores:
+        for c in _cores_of(s.core_ranges):
+            assert (c, s.id) not in ids
+            ids[(c, s.id)] = s.initial_value
+    assert all(ids.get((c, G + 4 + j)) == 0 for c in s2 for j in range(4))
+    assert max(i for _, i in ids) < 16
+    _call(S2, a, T, post, kc=dict(role="w", buf=a["buf"], helpers=True))
+    rdw = [dict(k.defines) for k in m.programs[-1][1].kernels if k.kernel_source.endswith("s2_reader.cpp")][0]
+    assert "S2_KCH" not in rdw and rdw["S2_KC"] == "1"
+
+
+def test_kch_needs_norta(monkeypatch):
+    m = _fresh(monkeypatch)
+    monkeypatch.setenv("DSV41_SDPA2_NORTA", "0")
+    from models.demos.blackhole.deepseek_v41_flash.tt import sdpa2 as S2
+
+    a = _inputs(m, 8)
+    _call(S2, a, 8, False)
+    ref = _desc(m.programs[-1][1], m.programs[-1][0])
+    _call(S2, a, 8, False, kc=dict(role="n", buf=None, helpers=True))  # helpers need the NORTA place: stock program
+    assert _desc(m.programs[-1][1], m.programs[-1][0]) == ref
+
+
+def test_kc_arg_roles(monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as F
+
+    md = object()
+    F._BUF[id(md)] = "buf"
+    try:
+        lay = lambda ratio, idx: types.SimpleNamespace(ratio=ratio, indexer=idx, mesh_device=md)
+        monkeypatch.setenv("DSV41_FZ_SDPA_KC", "1")
+        monkeypatch.delenv("DSV41_FZ_SDPA_KCH", raising=False)
+        assert F.kc_arg(lay(2, None)) == dict(role="r", buf="buf", helpers=False)
+        assert F.kc_arg(lay(0, None)) is None
+        monkeypatch.setenv("DSV41_FZ_SDPA_KCH", "1")
+        assert F.kc_arg(lay(2, None)) == dict(role="r", buf="buf", helpers=True)
+        assert F.kc_arg(lay(1, object())) == dict(role="w", buf="buf", helpers=False)
+        assert F.kc_arg(lay(0, None)) == dict(role="n", buf=None, helpers=True)
+        monkeypatch.setenv("DSV41_FZ_SDPA_KC", "0")
+        assert F.kc_arg(lay(2, None)) is None  # (helpers on readers only with the cache)
+        assert F.kc_arg(lay(0, None)) == dict(role="n", buf=None, helpers=True)
+    finally:
+        F._BUF.pop(id(md))

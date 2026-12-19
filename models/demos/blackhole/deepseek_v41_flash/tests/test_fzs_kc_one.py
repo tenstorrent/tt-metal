@@ -30,6 +30,7 @@ PATHS = os.environ.get("KFZ_PATHS", "stock,qks").split(",")
 PAIRS = os.environ.get("KFZ_PAIRS", "o2c2,o1c1").split(",")
 POSS = os.environ.get("KFZ_POS", "mid,short,inact").split(",")
 NR = int(os.environ.get("KFZ_NR", "5"))
+KCH = os.environ.get("KFZ_KCH", "0") == "1"  # readers with the chunk-0 helpers, plus a window layer (role n)
 N = int(os.environ.get("KFZ_N", "4"))
 REPS = int(os.environ.get("KFZ_REPS", "7"))
 NQ = {4: 4, 6: 6, 8: 4, 12: 6, 16: 4, 24: 6}
@@ -93,7 +94,7 @@ def test_fzs_kc_one():
         for T in Ts:
             nq = NQ[T]
             U = T // nq
-            base_pool = (torch.randn(1, 1, NPAGES * P.PAGE_ROWS + (NR + 3) * U * RING, 512, generator=g) * 0.5).to(
+            base_pool = (torch.randn(1, 1, NPAGES * P.PAGE_ROWS + (NR + 4) * U * RING, 512, generator=g) * 0.5).to(
                 torch.float8_e4m3fn
             )
             pt = up(
@@ -122,19 +123,25 @@ def test_fzs_kc_one():
                     ids = _ids(md, pos_h, ratio, T * 100 + ratio)
                     ids_other = _ids(md, pos_h, ratio, T * 100 + ratio + 7)
 
-                    def kvs(key):
+                    def kvs(key, win=False):
                         return dict(
                             ring_base=NPAGES * P.PAGE_ROWS + (key - 5) * U * RING,  # (every layer its own ring)
                             layer_key=key,
-                            ratio=ratio,
-                            src_off=SRC[ratio],
-                            topk_out=topk,
+                            ratio=0 if win else ratio,
+                            src_off=0 if win else SRC[ratio],
+                            topk_out=P.WINDOW if win else topk,
                             ring_rows=RING,
                             nq=nq,
                         )
 
                     def call(path, pool, role, key, idsx, latx, b=None):
-                        kc = dict(role=role, buf=b) if role else None
+                        # role n: a window layer (ratio 0) whose chunk-0 slabs the helper cores gather (KCH)
+                        win = role == "n" or (role is None and idsx is None and latx is None and key >= 6 + NR)
+                        if role == "n":
+                            kc = dict(role="n", buf=None, helpers=True)
+                        else:
+                            kc = dict(role=role, buf=b, helpers=KCH and role == "r") if role else None
+                        kvs_ = kvs(key, win)
                         d = QKF.Deferred(kvn, q, ch, sh, T)
                         if path == "qks":
                             r = KQS.attend(
@@ -144,7 +151,7 @@ def test_fzs_kc_one():
                                 pos,
                                 pt,
                                 idsx,
-                                kvs(key),
+                                kvs_,
                                 scale=scale,
                                 split=split,
                                 ckc=ckc,
@@ -153,10 +160,10 @@ def test_fzs_kc_one():
                                 kc=kc,
                             )
                             return r
-                        f = QKF.qkh_kv_step(d, pool, latx, pos, pt, idsx, **kvs(key)) if QKF.enabled() else None
+                        f = QKF.qkh_kv_step(d, pool, latx, pos, pt, idsx, **kvs_) if QKF.enabled() else None
                         if f is None:
                             qr = qk_heads(kvn, q, ch, sh, T)
-                            idx = P.paged_kv_step(pool, qr, latx, pos, pt, idsx, **kvs(key))
+                            idx = P.paged_kv_step(pool, qr, latx, pos, pt, idsx, **kvs_)
                         else:
                             qr, idx = f
                         q32 = ttnn.reshape(qr, (1, T, 32, 512), (1, T, 32, 512))
@@ -171,6 +178,8 @@ def test_fzs_kc_one():
                                 continue
                         tag = f"T={T} pair={pair} pos={which} path={path}"
                         seq = [("w", 5, ids, lat)] + [("r", 6 + i, ids, None) for i in range(NR)]
+                        if KCH:
+                            seq.append(("n", 6 + NR, None, None))
                         outs = {}
                         for arm in ("off", "on"):
                             pool = up(base_pool.float(), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)

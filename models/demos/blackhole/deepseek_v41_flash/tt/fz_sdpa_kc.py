@@ -15,6 +15,9 @@ start, before the index row exists) and use the tiles only if the stored 128 ent
 Equal entries name the same pool rows, which no program between the two layers writes, so the tiles are the bytes the stock tilize would
 produce: the lever is bit-exact. Window layers (ratio 0) and chunk 0 (the ring rows, written every layer) keep the stock path.
 
+DSV41_FZ_SDPA_KCH=1 (default OFF): in the cache readers (and the window layers) the 128 rows of chunk 0 (the ring) are gathered one
+32-row slab per core by the row's cores 1..4, which the cache leaves idle, and written into core 0's K_RM (sdpa2 S2_KCH).
+
 The buffer is allocated once per mesh device when the layer is built (``alloc``: DSV41_FZ_SDPA_KC or DSV41_FZ_SDPA_KC_ALLOC set at build).
 """
 
@@ -70,17 +73,27 @@ def role(layer):
     return "w" if getattr(layer, "indexer", None) is not None else "r"
 
 
+def helpers_enabled():
+    return os.environ.get("DSV41_FZ_SDPA_KCH", "0") == "1"
+
+
 def kc_arg(layer):
-    """the sparse_sdpa_v2 ``kc`` argument of this layer's call, or None (flag off, no buffer, window layer)"""
-    if not enabled():
-        return None
-    buf = _BUF.get(id(layer.mesh_device))
-    if buf is None:
-        _log_once(
-            "flag on but no cache buffer (allocated at build only when DSV41_FZ_SDPA_KC or DSV41_FZ_SDPA_KC_ALLOC is set)"
-        )
+    """the sparse_sdpa_v2 ``kc`` argument of this layer's call, or None.
+    DSV41_FZ_SDPA_KC: role w / r with the cache buffer. DSV41_FZ_SDPA_KCH (chunk-0 helpers): on the cache readers (their cores 1..4
+    mostly take their chunk from the cache and are free) and on the window layers (one chunk per row: cores 1..4 idle), role n
+    there (no cache)."""
+    kc, kch = enabled(), helpers_enabled()
+    if not (kc or kch):
         return None
     r = role(layer)
-    if r is None:
-        return None
-    return dict(role=r, buf=buf)
+    if kc and r is not None:
+        buf = _BUF.get(id(layer.mesh_device))
+        if buf is None:
+            _log_once(
+                "flag on but no cache buffer (allocated at build only when DSV41_FZ_SDPA_KC or DSV41_FZ_SDPA_KC_ALLOC is set)"
+            )
+        else:
+            return dict(role=r, buf=buf, helpers=kch and r == "r")
+    if kch and r is None:
+        return dict(role="n", buf=None, helpers=True)
+    return None
