@@ -151,6 +151,10 @@ ALWI void normalize_residual() {
             if constexpr (
                 NEMO_FUSED_MIX <= 2 || (NEMO_FUSED_MIX == 3 && base == 10) || (NEMO_FUSED_MIX == 4 && base == 0)) {
                 static_assert(reuse && tiles == 3);
+#ifdef NEMO_FP32_IN
+                reconfig_data_format_srca(cb_gamma);
+                copy_init(cb_gamma);
+#endif
                 copy_tile(cb_gamma, t, 3);
                 binop_with_scalar_tile_init();
                 MATH((_llk_math_eltwise_unary_sfpu_params_(

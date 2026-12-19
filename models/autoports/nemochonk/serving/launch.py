@@ -55,6 +55,11 @@ def interleave_options(parser):
         help="Place B1 GDP projection readers in rows and split recurrent state responses by head and row pair",
     )
     parser.add_argument(
+        "--prompt-precision",
+        choices=("standard", "compute", "fp32"),
+        help="Use precise prompt mixing and TP sums (compute), plus FP32 residual storage and readout (fp32)",
+    )
+    parser.add_argument(
         "--rms-scale",
         choices=("decode", "prompt", "both"),
         help="Use the full precision reciprocal in the selected wide residual reads",
@@ -536,6 +541,7 @@ def weight_environment(args):
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_REUSE_MIXED=str(int(bool(getattr(args, "reuse_mixed", False)))),
         NEMO_RETAIN_BATCH=str(int(bool(getattr(args, "retain_batch", False)))),
+        NEMO_PROMPT_PRECISION=getattr(args, "prompt_precision", None) or "standard",
         NEMO_RMS_SCALE=getattr(args, "rms_scale", None) or "",
         **(
             {"NEMO_BATCH_ATTENTION_DEPTH": str(args.batch_attention_depth)}

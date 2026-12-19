@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def bind_embedding(embedding, tokens, res, rows, *, links=2):
-    """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 residuals."""
+    """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 or FP32 residuals."""
     if (
         links not in (1, 2)
         or not (1 <= rows <= 4096 or rows == 8192)
@@ -25,7 +25,7 @@ def bind_embedding(embedding, tokens, res, rows, *, links=2):
         or len(res.shape) != 2
         or res.shape[-1] != 3072
         or res.shape[0] < 3 * rows
-        or res.dtype != BF16
+        or res.dtype not in (BF16, ttnn.float32)
         or res.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError("Expected RM token pages and wide residuals for 1–4096 or 8192 rows")
@@ -95,12 +95,29 @@ def bind_embedding(embedding, tokens, res, rows, *, links=2):
         cb(lookup_cores, [0], (span + 511) // 512, BF16),
         cb(lookup_cores, [15], 16, BF16),
     ]
+    kernels = [lookup, write]
+    if res.dtype == ttnn.float32:
+        # CB4 keeps its original fabric addresses and BF16 stripes.
+        # Widen once on the helper and write three identical streams.
+        write.defines = [("NEMO_FP32_IN", "1")]
+        cbs.append(cb(helpers, [5], 6, ttnn.float32))
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "prompt_widen.cpp"),
+                core_ranges=helpers,
+                compile_time_args=[count],
+                runtime_args=rt,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+            )
+        )
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in (0, 1)]
     barrier = ttnn.get_global_semaphore_address(b.sems[0])
     program = ttnn.MeshProgramDescriptor()
     for rank in range(4):
         coord = ttnn.MeshCoordinate(0, rank)
-        descriptor = ttnn.ProgramDescriptor(kernels=[lookup, write], semaphores=sems, cbs=cbs)
+        descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         for link, (port, destinations) in enumerate(ports):
             sender = ttnn.KernelDescriptor(
                 kernel_source=str(HERE / "prompt_send.cpp"),

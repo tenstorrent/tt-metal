@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../../terminal/prompt_residual.hpp"
 #include "../projection/sync.hpp"
 #include "../markers.hpp"
 #ifdef NEMO_X_STRIPES
@@ -19,7 +20,7 @@ void kernel_main() {
     constexpr uint32_t entry = get_compile_time_arg_val(0), exit = get_compile_time_arg_val(1);
     constexpr uint32_t workers = get_compile_time_arg_val(2), packets = get_compile_time_arg_val(3);
     constexpr auto a = TensorAccessorArgs<4>();
-    const auto res = TensorAccessor(a, get_arg_val<uint32_t>(0), 6144);
+    const auto res = TensorAccessor(a, get_arg_val<uint32_t>(0), residual_bytes);
     const auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(1), 6144);
 #ifndef NEMO_SKIP_DIAGNOSTICS
     const auto x = TensorAccessor(a, get_arg_val<uint32_t>(2), 6144);
@@ -27,7 +28,7 @@ void kernel_main() {
 #else
     static_assert(entry && exit && workers == 32);
 #endif
-    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
+    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), residual_bytes);
     const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
     const uint32_t links = get_arg_val<uint32_t>(7);
 #ifdef DSA_FIRST_256
@@ -55,7 +56,7 @@ void kernel_main() {
     auto read_res = [&](uint32_t i) {
         cb_reserve_back(3, 9);
         for (uint32_t j = 0; j < 3; ++j) {
-            noc_async_read(res.get_noc_addr(3 * i + j), get_write_ptr(3) + j * 6144, 6144);
+            noc_async_read(res.get_noc_addr(3 * i + j), get_write_ptr(3) + j * residual_bytes, residual_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(3, 9);
@@ -102,7 +103,7 @@ void kernel_main() {
         noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(i), 6144);
 #endif
         for (uint32_t j = 0; j < 3; ++j) {
-            noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
+            noc_async_write(get_read_ptr(12) + j * residual_bytes, out.get_noc_addr(i * 3 + j), residual_bytes);
         }
         noc_async_write_barrier();
         cb_pop_front(12, 9);

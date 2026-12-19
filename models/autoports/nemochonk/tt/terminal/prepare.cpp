@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt_residual.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -18,7 +19,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
     } else if constexpr (mode != 0) {
-        const auto res = TensorAccessor(args, get_arg_val<uint32_t>(2 + workers), 6144);
+        const auto res = TensorAccessor(args, get_arg_val<uint32_t>(2 + workers), residual_bytes);
         uint32_t row = get_arg_val<uint32_t>(3 + workers);
         if constexpr (mode == 2) {
             const auto meta = TensorAccessor(args, row, 128);
@@ -28,7 +29,7 @@ void kernel_main() {
             row = count > 0 ? count - 1 : 0;
         }
         for (uint32_t i = 0; i < 3; ++i) {
-            noc_async_read(res.get_noc_addr(3 * row + i), get_write_ptr(3) + 6144 * i, 6144);
+            noc_async_read(res.get_noc_addr(3 * row + i), get_write_ptr(3) + residual_bytes * i, residual_bytes);
         }
         noc_async_read_barrier();
     }

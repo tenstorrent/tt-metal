@@ -38,10 +38,10 @@ def windows(rows, bind):
     return run
 
 
-def allocate(mesh, rows, width):
+def allocate(mesh, rows, width, *, dtype=BF16):
     return ttnn.empty(
         [rows, width],
-        dtype=BF16,
+        dtype=dtype,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,

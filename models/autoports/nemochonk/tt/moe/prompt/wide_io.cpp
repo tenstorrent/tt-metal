@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../../terminal/prompt_residual.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "shared_width.hpp"
 #include "events.hpp"
@@ -69,10 +70,10 @@ void kernel_main() {
     }
     cb_push_back(6, 1);
     auto read_res = [&](uint32_t base, uint32_t row) {
-        const auto src = TensorAccessor(a, base, 6144);
+        const auto src = TensorAccessor(a, base, residual_bytes);
         cb_reserve_back(3, 9);
         for (uint32_t j = 0; j < 3; ++j) {
-            noc_async_read(src.get_noc_addr(row * 3 + j), get_write_ptr(3) + j * 6144, 6144);
+            noc_async_read(src.get_noc_addr(row * 3 + j), get_write_ptr(3) + j * residual_bytes, residual_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(3, 9);
@@ -268,7 +269,7 @@ void kernel_main() {
     auto routed = TensorAccessor(a, get_arg_val<uint32_t>(13), 6144);
 #endif
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);
-    auto out = TensorAccessor(a, get_arg_val<uint32_t>(15), 6144);
+    auto out = TensorAccessor(a, get_arg_val<uint32_t>(15), residual_bytes);
     const uint32_t scratch = get_write_ptr(21);
 #ifndef NEMO_PARALLEL_ROUTE
     noc_async_read(bias.get_noc_addr(0), scratch, 2048);
@@ -454,7 +455,7 @@ void kernel_main() {
             cb_wait_front(12, 9);
             noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(row), 6144);
             for (uint32_t j = 0; j < 3; ++j) {
-                noc_async_write(get_read_ptr(12) + 6144 * j, out.get_noc_addr(row * 3 + j), 6144);
+                noc_async_write(get_read_ptr(12) + residual_bytes * j, out.get_noc_addr(row * 3 + j), residual_bytes);
             }
             noc_async_write_barrier();
             cb_pop_front(12, 9);

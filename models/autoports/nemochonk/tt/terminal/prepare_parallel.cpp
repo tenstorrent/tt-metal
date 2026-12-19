@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt_residual.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -25,14 +26,14 @@ void kernel_main() {
         // Each helper owns one 128-row prompt, with an independent
         // final-row page containing the absolute one-past-end position.
         const auto metadata = TensorAccessor(args, owner, 128);
-        const auto res = TensorAccessor(args, residual, 6144);
+        const auto res = TensorAccessor(args, residual, residual_bytes);
         const auto dst = get_write_ptr(3);
         noc_async_read(metadata.get_noc_addr(0), dst, 128);
         noc_async_read_barrier();
         invalidate_l1_cache();
         const auto end = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst)[2];
         for (uint32_t i = 0; i < 3; ++i) {
-            noc_async_read(res.get_noc_addr(3 * (end - 1) + i), dst + 6144 * i, 6144);
+            noc_async_read(res.get_noc_addr(3 * (end - 1) + i), dst + residual_bytes * i, residual_bytes);
         }
     } else {
         noc_async_read(get_noc_addr(owner >> 16, owner & 65535, residual), get_write_ptr(3), 18432);

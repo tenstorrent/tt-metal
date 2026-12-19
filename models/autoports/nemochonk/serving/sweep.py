@@ -88,7 +88,7 @@ def flags(args):
     ):
         if getattr(args, name, None):
             result.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
-    for name in ("rms_scale", "batch_projection", "short_read", "gdp_transport"):
+    for name in ("prompt_precision", "rms_scale", "batch_projection", "short_read", "gdp_transport"):
         if getattr(args, name, None):
             result.extend(["--" + name.replace("_", "-"), getattr(args, name)])
     if getattr(args, "gate_fraction", None):
@@ -375,6 +375,7 @@ def run(base, args, stats, ids):
                 "batch_route",
                 "extended_route",
                 "gate_fraction",
+                "prompt_precision",
                 "rms_scale",
                 "batch_projection",
                 "batch_attention_depth",

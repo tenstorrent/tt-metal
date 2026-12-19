@@ -9,6 +9,13 @@ from . import launch, offline
 
 
 class Offline(unittest.TestCase):
+    def test_prompt_precision(self):
+        for mode in (None, "standard", "compute", "fp32"):
+            args = ["--prompt-precision", mode] if mode else []
+            opt, cmd = offline.resolve(["accuracy", *args, "--", "data"])
+            self.assertEqual(launch.weight_environment(opt)["NEMO_PROMPT_PRECISION"], mode or "standard")
+            self.assertNotIn("--prompt-precision", cmd)
+
     def test_million(self):
         settings, args = offline.resolve(
             "prompt --users 1 --context 1048576 --chunk 4096 --prefill-4096 --shared-w1 2 "

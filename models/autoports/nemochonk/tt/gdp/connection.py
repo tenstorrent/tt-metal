@@ -154,7 +154,14 @@ class Boundary:
         delta = row_offset_bytes(self.row_offset)
         # Residuals carry three pages per token, gamma is shared, x and
         # update are single-page streams. Partial is always window-local.
-        io = [t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (3, 0, 1, 1, 3))]
+        res, _, _, _, out = self.io
+        wide = res.dtype == FP32
+        assert res.dtype in (BF16, FP32) and (out is None or out.dtype == res.dtype)
+        assert not wide or b.precise
+        stride = 6 if wide else 3
+        io = [
+            t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (stride, 0, 1, 1, stride))
+        ]
         previous = 256 if self.dsa_first256 else rows
         first_flags = []
         if self.dsa_first256:
@@ -191,10 +198,13 @@ class Boundary:
         fp32 = (8, 9, 11)
         if b.precise:
             fp32 = (7, 8, 9, 11)
-            config = compute_config([7, 8, 11])
+            config = compute_config([3, 7, 8, 11] if wide else [7, 8, 11])
             precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
             if getattr(self.wide, "scalar_mode", None) in ("prompt", "both"):
                 precision.append(("NEMO_RMS_SCALE", "1"))
+        if wide:
+            fp32 += (3, 12)
+            precision.append(("NEMO_FP32_IN", "1"))
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
         if self.skip_diagnostics:
             assert self.streaming and self.helper_down and self.blocks and self.local_x is not None
@@ -261,6 +271,7 @@ class Boundary:
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
                 + first_flags
+                + ([("NEMO_FP32_IN", "1")] if wide else [])
                 + ([("DSA_NEXT_ENTRY", "1")] if self.next_entry else [])
                 + ([("DSA_TILED_UP", "1")] if self.dsa_tiled_up is not None else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])

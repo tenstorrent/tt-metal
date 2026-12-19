@@ -191,6 +191,9 @@ class Prompt:
         if self.route_rows is None:
             self.route_rows = 280 if rows > 2048 else (112 if rows >= 512 else 224)
         self.old, self.res, self.out = old, res, out
+        assert old.dtype == res.dtype == out.dtype and res.dtype in (BF16, ttnn.float32)
+        self.fp32_residual = res.dtype == ttnn.float32
+        assert not self.fp32_residual or b.precise
         # These schedules use the 4096-row activation and plan aliases.
         # Leave every smaller bucket and the wide plan on its own path.
         for name in (
@@ -682,7 +685,10 @@ class Prompt:
             else:
                 cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
-        config = compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if side else compute()
+        exact = [7, 8, 11] if self.precise_stat else [7, 11]
+        if self.fp32_residual:
+            exact.append(3)
+        config = compute_config(exact) if side else compute()
         register = self.register_rms[0] if side and self.register_rms else 0
         if register == 2:
             config.dst_full_sync_en = True
@@ -732,6 +738,11 @@ class Prompt:
                 for k in ks[:2]:
                     k.defines = [*k.defines, ("NEMO_HIDDEN_READER", "1")]
         if side:
+            fp32 = (7, 8, 9, 11)
+            if self.fp32_residual:
+                fp32 += (3,)
+                for k in ks[1:]:
+                    k.defines = [*k.defines, ("NEMO_FP32_IN", "1")]
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             if register:
                 assert down
@@ -754,7 +765,7 @@ class Prompt:
                 return ks, [
                     *projection,
                     *triplets,
-                    *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
+                    *[cb(grid, [i], n, ttnn.float32 if i in fp32 else BF16) for i, n in sizes],
                 ]
             if self.compact_split:
                 # The last shortcut read retires CB11 before the tiler starts.
@@ -771,6 +782,11 @@ class Prompt:
                         ],
                     )
                 ]
+            if self.fp32_residual:
+                # As on the GDP helpers, the FP32 square is consumed
+                # before packing the reciprocal. Both wrap every row.
+                triplets.append(cb(grid, [8, 9], 1, ttnn.float32))
+                sizes = [(i, n) for i, n in sizes if i not in (8, 9)]
             if self.hidden_l1:
                 # The tiler and W2 run concurrently. CB24 keeps two
                 # 128-row input stripes, CB27 two 32-row W2 operands.
@@ -793,7 +809,7 @@ class Prompt:
             return ks, [
                 *projection,
                 *triplets,
-                *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
+                *[cb(grid, [i], n, ttnn.float32 if i in fp32 else BF16) for i, n in sizes],
             ]
         if (self.share_tiles or Pipeline.shared_network >= 2) and self.panels:
             assert self.l1 or self.fast_projection
@@ -869,6 +885,8 @@ class Prompt:
         # CB8 also feeds the latent scalar reduction via SrcA. Direct
         # unpack to DST there breaks the sum of squares on Blackhole.
         exact = [7, 8, 11] if self.precise_stat else [7, 11]
+        if self.fp32_residual:
+            exact.append(3)
         config = compute_config(exact) if read_fp32 else compute()
         register = self.register_rms[1] if self.register_rms else 0
         if register == 2:
@@ -897,6 +915,10 @@ class Prompt:
         if b.precise:
             ks[1].defines = [*ks[1].defines, ("NEMO_ACCUM_UPDATE", "1")]
         fp32 = (7, 8, 9, 11) if read_fp32 else (8, 9, 11)
+        if self.fp32_residual:
+            fp32 += (3, 12)
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_FP32_IN", "1")]
         recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
             (3, 18 if self.stage_mix & 6 else 9),
@@ -907,7 +929,10 @@ class Prompt:
             (9, 1),
             (10, 3),
             (11, 3),
-            (12, 18 if self.stage_mix & 4 else 9),
+            # Leave the two input slots and both diagnostic slots
+            # independent. FP32 PACK waits for the previous CB12 row
+            # to drain, keeping the original 36 KiB output allocation.
+            (12, 18 if self.stage_mix & 4 and not self.fp32_residual else 9),
             (13, 6 if self.stage_mix & 4 else 3),
             (14, 24 if self.expanded_l1 else (6 if self.stage_mix & 4 else 3)),
             (15, 8 if self.norm_l1 else 1),

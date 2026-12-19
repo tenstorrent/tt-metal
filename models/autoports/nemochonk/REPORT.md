@@ -1,4 +1,4 @@
-Current item: Localize expert routing errors in recorded decode states | Started 2026-12-19T07:47:45Z | Next: Compare T4096 delivery and T128 early routing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: FP32 prompt state through the fused prefill layers | Started 2026-12-19T07:49:42Z | Next: Test early route and dot scheduling on all 28 experts | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1909,3 +1909,11 @@ CPU perturbations 07:33:24–07:42:16 .148 h elapsed for seven, .019/.019/.018/.
 Add exact selection readback at the four highest KL positions per control, estimate .05 h. Measure switches at the actual input with the same gate evaluated on CPU versus the device's top ten. The CPU route oracle on TT activations is diagnostic only. Count all expert selection errors against original FP32 IDs. No speed gain expected from observation itself. Prior isolated CPU residual perturbation went from .077671 KL to about .000005 when the original FP32 expert choices were held fixed.
 
 1797666378, .025 h. All 16 T4096 sender snapshots exact. L5/L27 in µs, prefix32 7772.803/7548.746 to local delivery 7792.440/7597.680. Headers2 7748.826/7561.193 to 7839.755/7545.436. Join64-late 7829.736/7566.480 to 7832.159/7596.053. Fence8 delivery 7755.412/7613.411. Local delivery reduced one of the sender waits (75.31/75.37 to 54.99/57.28) but lost end-to-end. Keep control.
+
+#### 07:49 UTC • Prompt state precision
+
+085877e3be7 passed 351 + 8 CPU checks, .03 h observer. The readback now includes the high and low parts of the shortcut, all 512 device scores and 10 IDs checked on four replicas. Use reference.route_diff on each saved file. The recorded observation is outside timed serving.
+
+Opt-in --prompt-precision compute for internal arithmetic and fp32 to also widen all three residual streams. BF16 token embedding and hidden operands, same TP collectives. Fused writes. A 4096 row prompt adds 216 MiB of workspace per chip, streaming at least another .03613 s of transfers at peak across the model if serialized. Expect a measurable cost versus .42 s plus a chance of passing tool-control, given the FP32 residual sensitivity above. Initial .18 h implementation against estimated 2–4.5 h including device work and tuning. Host mocks of 51 descriptor configurations across three modes, 81 SFPI object builds. Test extended physical arena with six complete teachers on all four chips. Estimated .06–.12 h for first comparison once admitted.
+
+Short expert probes 1797666468/1797666521 at T128 (.009/.007 h). 20/22 matching snapshots respectively across L5 and L27. Paired tail16-third control 1595.62/958.27 µs on first, 1590.35/957.63 on second. Five-way route plus both 1557.00/935.72. Dot-five 1557.73/934.96 and dot-five-all 1545.30/929.40. Estimate .6–1.1 ms saved per 128 tokens if similar across 28 layers. Queue whole sweep. Resident row score 1797666502 .005 h, 702.0/699.9 cycles/page before/after versus 694.5 for K row, 697.6 paired. Under .04 µs/query, much smaller than the prior twin schedule. Exact packets, test row-pack before judging further.

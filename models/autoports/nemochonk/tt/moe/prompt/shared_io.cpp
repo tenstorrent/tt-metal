@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../../terminal/prompt_residual.hpp"
 #include "projection_io.hpp"
 
 #ifdef NEMO_SIDE_SHORTCUT
@@ -22,7 +23,7 @@ static void shortcut() {
     constexpr uint32_t base = shared + shared_workers;
     constexpr uint32_t panel_rows = 128;
 #endif
-    const auto old = TensorAccessor(accessor, get_arg_val<uint32_t>(base), 6144);
+    const auto old = TensorAccessor(accessor, get_arg_val<uint32_t>(base), residual_bytes);
     const auto gamma = TensorAccessor(accessor, get_arg_val<uint32_t>(base + 1), 6144);
     const auto out = TensorAccessor(accessor, get_arg_val<uint32_t>(base + 2), 6144);
     cb_reserve_back(5, 3);
@@ -38,7 +39,7 @@ static void shortcut() {
     auto read_input = [&](uint32_t row) {
         cb_reserve_back(3, 9);
         for (uint32_t j = 0; j < 3; ++j) {
-            noc_async_read(old.get_noc_addr(3 * row + j), get_write_ptr(3) + 6144 * j, 6144);
+            noc_async_read(old.get_noc_addr(3 * row + j), get_write_ptr(3) + residual_bytes * j, residual_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(3, 9);

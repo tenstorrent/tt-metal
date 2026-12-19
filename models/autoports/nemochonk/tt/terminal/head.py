@@ -56,11 +56,13 @@ class _Readout:
             mode = 4
             workers = [page.buffer_address() for page in segments]
         local_batch = 1 if helpers else batch
+        fp32 = res.dtype == ttnn.float32
+        page = 4096 if fp32 else 2048
         cbs = [
-            cb(3, local_batch * 9 * 2048, tensor=None if mode else res),
+            cb(3, local_batch * 9 * page, res.dtype, tensor=None if mode else res),
             cb(5, 3 * 2048),
             cb(6, 2048),
-            cb(7, 3 * 2048),
+            cb(7, 3 * page, res.dtype),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
             cb(10, 3 * 2048, tensor=x if batch == 1 else None),
@@ -99,12 +101,22 @@ class _Readout:
             runtime_args=prepare_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
+        config = compute()
+        flags = []
+        if fp32:
+            from ..gdp.prefill_op import compute_config
+
+            assert mode in (1, 2, 4) and local_batch == 1
+            prepare.defines = [("NEMO_FP32_IN", "1")]
+            flags = [("NEMO_FP32_IN", "1"), ("EXACT_MIX", "1"), ("NEMO_RMS_SCALE", "1")]
+            config = compute_config([3, 7, 8, 11])
         readout = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "readout.cpp"),
             core_ranges=self.cores,
             compile_time_args=[local_batch],
             runtime_args=readout_rt,
-            config=compute(),
+            defines=flags,
+            config=config,
         )
         return cbs, [prepare, readout]
 
@@ -180,10 +192,10 @@ class Head(stream._BankStreamOp):
                 or len(res.shape) != 2
                 or res.shape[-1] != HIDDEN
                 or res.shape[0] < 3 * (offset + 1)
-                or res.dtype != BF16
+                or res.dtype not in (BF16, ttnn.float32)
                 or res.layout != ttnn.ROW_MAJOR_LAYOUT
             ):
-                raise ValueError("Expected a valid prompt row in a [3*T,3072] BF16 residual and batch=1")
+                raise ValueError("Expected a valid prompt row in a [3*T,3072] BF16 or FP32 residual and batch=1")
         elif (
             batch not in (1, 2, 4, 8, 16)
             or list(res.shape)[:3] != [1, 1, 32]
@@ -202,10 +214,10 @@ class Head(stream._BankStreamOp):
             len(res.shape) != 2
             or res.shape[-1] != HIDDEN
             or res.shape[0] < 3 * 128 * batch
-            or res.dtype != BF16
+            or res.dtype not in (BF16, ttnn.float32)
             or res.layout != ttnn.ROW_MAJOR_LAYOUT
         ):
-            raise ValueError("Expected three interleaved BF16 residuals per physical prompt row")
+            raise ValueError("Expected three interleaved BF16 or FP32 residuals per physical prompt row")
         for page in segments:
             if page.dtype != ttnn.int32 or page.layout != ttnn.ROW_MAJOR_LAYOUT or tuple(page.shape) != (1, 32):
                 raise ValueError("Use one INT32 [1,32] metadata page per prompt")

@@ -31,9 +31,17 @@ inline void accumulate_row_face(uint32_t a, uint32_t b, uint32_t c) {
 
 template <uint32_t t, uint32_t base>
 ALWI void row_part() {
+#ifdef NEMO_FP32_IN
+    reconfig_data_format_srca(3);
+    copy_init(3);
+#endif
     for (uint32_t j = 0; j < 3; ++j) {
         copy_tile(3, 3 * j + t, j + 4);
     }
+#ifdef NEMO_FP32_IN
+    reconfig_data_format_srca(5);
+    copy_init(5);
+#endif
     copy_tile(5, t, 7);
     binop_with_scalar_tile_init();
     MATH((_llk_math_eltwise_unary_sfpu_params_(
