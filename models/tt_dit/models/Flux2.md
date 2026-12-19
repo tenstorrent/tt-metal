@@ -21,19 +21,33 @@ Klein 4B, 4 steps, traced, total time per image:
 
 | Case                      | T3K (2x4 WH) | QuietBox 2 (2x2 BH) | Galaxy (4x8 BH) |
 | ------------------------- | ------------ | ------------------- | --------------- |
-| 1024x1024, no input image | 1.59 s\*     | 0.86 s\*            | 0.34 s\*        |
-| 1024x1024, 1 input image  | 2.84 s       | 1.40 s\*            | 0.61 s\*        |
-| 2048x2048, no input image | 5.68 s       | 3.35 s              | 1.15 s          |
-| 2048x2048, 1 input image  | 6.86 s       | 4.17 s\*            | 1.30 s          |
+| 1024x1024, no input image | 1.40 s       | 0.88 s              | 0.40 s          |
+| 1024x1024, 1 input image  | 2.41 s       | 1.53 s              | 0.51 s          |
+| 2048x2048, no input image | 4.89 s       | 3.51 s              | 0.85 s          |
+| 2048x2048, 1 input image  | 6.11 s       | 4.39 s              | 1.01 s          |
+| 1536x1536, no input image | 2.83 s       | 1.93 s              | 0.56 s          |
+| 1536x1536, 1 input image  | 3.83 s       | 2.61 s              | 0.73 s          |
+| 1200x864, no input image  | 1.46 s       | 1.00 s              | 0.33 s          |
+| 1200x864, 1 input image   | 2.56 s       | 1.69 s              | 0.55 s          |
+| 1344x768, no input image  | 1.50 s       | 0.93 s              | 0.31 s          |
+| 1344x768, 1 input image   | 2.62 s       | 1.62 s              | 0.51 s          |
+| 768x1344, no input image  | 1.40 s       | 0.95 s              | 0.36 s          |
+| 768x1344, 1 input image   | 2.50 s       | 1.62 s              | 0.58 s          |
 
-\* Mean of runs 2 and 3, with a slow first run dropped. The other cells are the mean of all three
-runs, which had no outlier.
+Median of 5 timed runs (20 on the Galaxy) after 2 unmeasured ones, with the GPU benchmark's prompts,
+seed 123 and guidance 1.0, and its first edit image (1536x1024) as the input image. The Galaxy's
+medians vary between runs: its denoising time is steady, but the rest of the request is not. Single
+runs at 1024x1024 without an input image take 0.28 to 0.56 s.
 
 ## Sizes and editing
 
 `resolutions` (by default 1024x1024 and 2048x2048) are chosen per call with `width` and `height`.
 The default size is warmed up untraced, with and without a reference image. With `trace_warmup`
 every size is, before the first trace is captured, and each has its own denoising and VAE traces.
+
+The pipeline warms up one size. Any other size compiles nothing when first used and runs about as
+fast as later requests. Only edits below 1 MP on BH Galaxy build 2 programs, without new kernels,
+and can take twice as long the first time.
 
 `images=[image]` edits one reference image. It is center-cropped to the output's aspect ratio,
 resized to the output size capped at one megapixel, and encoded by `Flux2VaeEncoder`. Each device

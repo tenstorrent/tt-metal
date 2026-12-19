@@ -40,6 +40,14 @@ _TIME_MOD_SOURCES = (
 _TIME_MOD_CHUNKS = sum(count for _, count, _ in _TIME_MOD_SOURCES)
 
 
+def puts_prompt_first(*, shard_prompt: bool, sp_factor: int) -> bool:
+    """Return whether the single blocks put the prompt in front of the spatial
+    tokens. With the prompt split over SP they do, so that padding at the end
+    of the last device's spatial shard ends the whole sequence, where the
+    attention masks it. A replicated prompt stays behind them."""
+    return shard_prompt and sp_factor > 1
+
+
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
 class Flux2SingleTransformerBlock(Module):
     def __init__(
@@ -158,7 +166,8 @@ class Flux2SingleTransformerBlock(Module):
         self,
         *,
         spatial_prompt_concat: ttnn.Tensor,
-        spatial_size: int,
+        prompt_size: int,
+        prompt_first: bool,
         time_embed: ttnn.Tensor,
         combined_rope: tuple[ttnn.Tensor, ttnn.Tensor] | None,
         temb_mod_params: tuple[ttnn.Tensor, ...],
@@ -192,9 +201,11 @@ class Flux2SingleTransformerBlock(Module):
         # slice out spatial only. Prompt not needed. The variable names are left to prevent code bloat. But this is just spatial after the slice.
         # runtime_rows keeps one slice program for every token count.
         if not compute_prompt_output:
+            n = x_c.shape[1]
+            start, end = (prompt_size, n) if prompt_first else (0, n - prompt_size)
 
             def spatial_rows(t: ttnn.Tensor) -> ttnn.Tensor:
-                return ttnn.slice(t, [0, 0, 0], [t.shape[0], spatial_size, t.shape[2]], runtime_rows=True)
+                return ttnn.slice(t, [0, start, 0], [t.shape[0], end, t.shape[2]], runtime_rows=True)
 
             x_c = spatial_rows(x_c)
             x_c_attn = spatial_rows(x_c_attn)
@@ -259,6 +270,9 @@ class Flux2Transformer(Module):
         inner_dim = num_attention_heads * attention_head_dim
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self._row_capacity = row_capacity
+        self.prompt_first = puts_prompt_first(
+            shard_prompt=shard_prompt, sp_factor=parallel_config.sequence_parallel.factor
+        )
 
         self.time_guidance_embed = CombinedTimestepGuidanceTextProjEmbeddings(
             embedding_dim=inner_dim,
@@ -425,7 +439,8 @@ class Flux2Transformer(Module):
             guidance: Optional tensor with shape [batch_size, 1].
             spatial_rope: Tuple of two tensors with shape [spatial_sequence_length / sp_factor, head_dim].
             prompt_rope: Tuple of two tensors with shape [prompt_sequence_length, head_dim] (sequence is not sharded!).
-            combined_rope: spatial_rope and prompt_rope concatenated on the sequence dim, for the
+            combined_rope: prompt_rope and spatial_rope concatenated on the sequence dim in the order
+                of `prompt_first`, for the
                 single blocks. Supplied by the caller rather than built here because it is constant
                 across denoising steps.
             spatial_sequence_length: int.
@@ -478,14 +493,16 @@ class Flux2Transformer(Module):
 
         num_single_blocks = len(self.single_transformer_blocks)
 
-        # prep pre concatenated data
-        spatial_prompt_concat = ttnn.concat([spatial, prompt], dim=1)
-        spatial_size = spatial.shape[1]
+        spatial_prompt_concat = ttnn.concat(
+            [prompt, spatial] if self.prompt_first else [spatial, prompt], dim=1, runtime_rows=True
+        )
+        prompt_size = prompt.shape[1]
         spatial_prompt_sequence_length = spatial_sequence_length + prompt_sequence_length
         for i, block in enumerate(self.single_transformer_blocks, start=1):
             spatial_prompt_concat = block.forward(
                 spatial_prompt_concat=spatial_prompt_concat,
-                spatial_size=spatial_size,
+                prompt_size=prompt_size,
+                prompt_first=self.prompt_first,
                 time_embed=time_embed,
                 combined_rope=combined_rope,
                 temb_mod_params=single_stream_mod,
@@ -499,7 +516,7 @@ class Flux2Transformer(Module):
             # if i % 6 == 0:
             #     ttnn.ReadDeviceProfiler(spatial.device())
 
-        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat  # [:, :spatial_size, :]
+        spatial = spatial_prompt_concat
 
         spatial = ttnn.squeeze(
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
