@@ -147,10 +147,12 @@ constexpr std::size_t vector_count(const TensorShape& Shape)
     //   in Dest (SFP_DESTREG_STRIDE apart). There are MAX_FACE_C_DIM / DEST_VECTOR_COLS of them per band; with
     //   two, Vec[2i] holds the band's even columns and Vec[2i + 1] its odd ones;
     // - a face narrower than MAX_FACE_C_DIM keeps its padding columns inside every vector of the band, so a face
-    //   is always covered in whole bands and only face_r_dim shortens it.
+    //   is covered in whole bands and only face_r_dim shortens it;
+    // - a face one column wide stops at the even vector of its last band, which holds column 0.
     const std::size_t vector_count_columns = MAX_FACE_C_DIM / DEST_VECTOR_COLS;
     const std::size_t vector_count_rows    = (Shape.face_r_dim + DEST_VECTOR_ROWS - 1) / DEST_VECTOR_ROWS;
-    return face_count(Shape) * vector_count_columns * vector_count_rows;
+    const std::size_t face_vectors         = vector_count_columns * vector_count_rows - (Shape.face_c_dim == 1 ? 1 : 0);
+    return face_count(Shape) * face_vectors;
 }
 
 /**
@@ -162,7 +164,7 @@ constexpr std::size_t vector_count(const TensorShape& Shape)
  * @param output_index: Dest tile the walk starts on
  * @param functor: Processes one face
  */
-template <const TensorShape& Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
+template <TensorShape Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
 __attribute__((always_inline)) inline void walk_faces(const std::uint32_t output_index, FaceFunctor&& functor)
 {
     static_assert(Shape.num_faces_r_dim >= 1 && Shape.num_faces_r_dim <= MAX_NUM_FACES_R_DIM, "the face walk supports 1 or 2 rows of faces");

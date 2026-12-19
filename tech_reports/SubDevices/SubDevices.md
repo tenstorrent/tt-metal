@@ -8,6 +8,8 @@
 - [1. Sub-Devices](#1-sub-devices)
   - [1.1 Sub-Devices and Sub-Device Managers](#11-sub-devices-and-sub-device-managers)
   - [1.2 Allocators](#12-allocators)
+  - [1.3 Programs](#13-programs)
+  - [1.4 Synchronization](#14-synchronization)
 - [2. Global Semaphores](#2-global-semaphores)
 - [3. Global Circular Buffers](#3-global-circular-buffers)
   - [3.1 Host APIs](#31-host-apis)
@@ -19,7 +21,7 @@ Note that this document expects you to be familiar with fast dispatch concepts a
 
 In typical program execution, allocations and synchronizations are done in lockstep across all cores. For example, allocating a sharded buffer on a single core prevents you from allocating a second buffer on a different core on the same address, as that space is considered used. With program execution, reads, writes, and synchronizations, we will always stall that all previous programs have completed on the chip before starting the next command, ex. we stall that all programs are completed before a write to ensure that we do not overwrite memory in use by the current program.
 
-Sub-devices introduces the ability to partition the chip by grouping cores into a sub-device, and each sub-device will have its own local allocator where allocations made there do not affect allocations made on other sub-devices, and allows for tracking state of program execution per sub-device. This allows us to asynchronously run programs on different sub-devices at the same time, instead of having to run all programs sequentially.
+Sub-devices introduces the ability to partition the chip by grouping cores into a sub-device, and each sub-device will have its own local allocator where allocations made there do not affect allocations made on other sub-devices, and allows for tracking state of program execution per sub-device. This allows us to asynchronously run programs on different sub-devices at the same time, instead of having to run all programs sequentially. Programs on one command queue still launch in the order they were enqueued; see [1.3 Programs](#13-programs).
 
 Note however that this greatly increases the complexity of synchronization that the user has to manage, as now the user needs to coordinate and maintain the dependency between sub-devices themselves, and mistakenly stalling waiting for a sub-device that has a long running program that depends on signals from another sub-device or program to terminate will result in hangs.
 
@@ -88,13 +90,28 @@ Note that support for this has not been propagated to the ttnn tensor level, pen
 
 ### 1.3 Programs
 
-The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the used sub-devices for the program and set/track the appropriate state needed for dispatching the program.
+The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the program's sub-device from the cores of its kernels, semaphores and circular/dataflow buffers and set/track the appropriate state needed for dispatching the program.
 
-Currently there are two outstanding support features that are planned to enable full generality:
-1. Programs can only span one sub-device
-2. Programs cannot be rerun on a different sub-device-manager configuration. This would need to be a new program that runs.
+Semaphores and buffers count because fast dispatch writes their configs to every core they are placed on, ordered only against the program's own sub-device: on another sub-device's cores they would overwrite the configs of the program running there. Kernels' own NoC writes do not count; to signal another sub-device, write to a global semaphore or circular buffer (sections 2 and 3).
+
+Currently a program can only span one sub-device. One that spans more is refused when it is enqueued or added to a command list.
 
 When enqueuing a program on a specific sub-device, the dispatch infrastructure will stall waiting for all programs to finish on that specific sub-device before launching the program, similar to the current dispatch of device level programs. This means that if we need the program to synchronize and stall on programs of other sub-devices, users must ensure to either insert events on the other sub-devices to wait on before launching the current program, or adding a host synchronize/stall depending on the use case.
+
+Programs on one command queue also launch in the order they were enqueued, whatever their sub-device. The dispatcher sends one go signal at a time: while it waits for a sub-device to finish before launching the next program there, it launches nothing enqueued after that program. So a program launches only when both of these hold:
+
+1. Every earlier program on its own sub-device has finished.
+2. Every earlier program on its command queue has launched.
+
+For example, enqueue programs A1 to A4 on sub-device 1, then B1 to B4 on sub-device 0, all on one command queue. A4 cannot launch until A3 finishes, and B1 cannot launch before A4, so sub-device 0 stays idle until A3 has finished. To overlap independent chains of programs on different sub-devices:
+
+* Interleave them on the command queue (A1 B1 A2 B2 ...). This works when the programs in each chain take about the same time.
+* Or enqueue each chain on its own command queue: open the device with `num_command_queues=2` and select a queue with `ttnn.command_queue(cq_id)`. Programs on different command queues are not ordered against each other, so where one chain depends on the other, use `ttnn.record_event` on one queue and `ttnn.wait_for_event` on the other. A device has at most two command queues.
+
+A sub-device belongs to one command queue at a time. Enqueuing a program on a sub-device gives that command queue ownership of it, and a program enqueued on the same sub-device from the other command queue fails with an error until the owning queue releases it. The owning queue releases a sub-device when:
+
+* The host synchronizes the owning queue on that sub-device (`ttnn.synchronize_device` with the owning queue's `cq_id`, or with no `cq_id` to synchronize every queue).
+* Or the other queue waits (`ttnn.wait_for_event`) for an event that the owning queue recorded on that sub-device (`ttnn.record_event` with that sub-device in `sub_device_ids`) after its last program there.
 
 ### 1.4 Synchronization
 

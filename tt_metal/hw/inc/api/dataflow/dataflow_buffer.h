@@ -253,7 +253,8 @@ public:
     uint16_t get_consumer_share() const;
     // Spacing between the entries of one op (1 = contiguous). Only a STRIDED side facing BLOCKED
     // consumers/producers has a stride > 1. copy_tile / pack_tile apply it to their tile index
-    // themselves (llk_unpack_A / llk_pack); raw L1 reads and DM NoC transfers multiply by it.
+    // themselves (llk_unpack_A / llk_pack); DM NoC transfers (offset_bytes) multiply by it, and so do
+    // raw L1 reads except on a bank-major ring (see get_read_ptr).
     uint16_t get_producer_stride_tiles() const;
     uint16_t get_consumer_stride_tiles() const;
 
@@ -422,6 +423,8 @@ public:
     // transfers (pass the DFB).
     // On Quasar DM, this returns the uncached alias temporarily until we figure out a long term
     // cache strategy.
+    // On a bank-major BLOCKED ring on Quasar only the cursor's entry is at this address; a compute kernel
+    // reads the other entries of an op through get_tile_address and writes them with pack_tile.
     uint32_t get_write_ptr() const { return get_write_ptr_impl() + L1_UNCACHED_OFFSET; }
     uint32_t get_read_ptr() const { return get_read_ptr_impl() + L1_UNCACHED_OFFSET; }
 
@@ -511,6 +514,8 @@ private:
     // NOC APIs do not accept uncached addresses, but this is private so not exposed to kernels.
     uint32_t get_noc_write_addr() const { return get_write_ptr_impl(); }
     uint32_t get_noc_read_addr() const { return get_read_ptr_impl(); }
+    // L1 address of the entry at page-order address `addr`.
+    uint32_t entry_addr(uint32_t addr) const;
 
 #ifndef COMPILE_FOR_TRISC
     friend struct noc_traits_t<DFB_CLASS>;
