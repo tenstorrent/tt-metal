@@ -96,6 +96,30 @@ void check_interleaved(const Tensor& tensor, std::string_view operation_name, st
     TT_FATAL(!tensor.is_sharded(), "{}: {} must use interleaved memory", operation_name, tensor_name);
 }
 
+void check_standard_32x32_tile(const Tensor& tensor, std::string_view operation_name, std::string_view tensor_name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+            !tile.get_transpose_within_face() && !tile.get_transpose_of_faces(),
+        "{}: {} must use non-transposed 32x32 tiles (got {}x{}, transpose_within_face={}, transpose_of_faces={})",
+        operation_name,
+        tensor_name,
+        tile.get_height(),
+        tile.get_width(),
+        tile.get_transpose_within_face(),
+        tile.get_transpose_of_faces());
+}
+
+void check_unpadded_shape(const Tensor& tensor, std::string_view operation_name, std::string_view tensor_name) {
+    TT_FATAL(
+        tensor.padded_shape() == tensor.logical_shape(),
+        "{}: {} must not carry sub-tile padding (logical {} vs padded {})",
+        operation_name,
+        tensor_name,
+        tensor.logical_shape(),
+        tensor.padded_shape());
+}
+
 void check_device_scalar(
     const Tensor& reference, const Tensor& scalar, std::string_view operation_name, std::string_view scalar_name) {
     check_allocated_device_tensor(scalar, operation_name, scalar_name);
@@ -193,6 +217,7 @@ PackedSummaryShape check_packed_summaries(const Tensor& summaries, std::string_v
     constexpr std::array accepted_dtypes = {tt::tt_metal::DataType::FLOAT32, tt::tt_metal::DataType::BFLOAT16};
     check_allocated_device_tensor(summaries, operation_name, "summaries");
     check_layout(summaries, tt::tt_metal::Layout::TILE, operation_name, "summaries");
+    check_standard_32x32_tile(summaries, operation_name, "summaries");
     check_dtype_in(summaries, accepted_dtypes, "FLOAT32 or BFLOAT16", operation_name, "summaries");
     check_summary_memory_layout(summaries.memory_config(), operation_name, "summaries");
     const auto& shape = summaries.logical_shape();
@@ -205,6 +230,7 @@ PackedSummaryShape check_packed_summaries(const Tensor& summaries, std::string_v
             shape[3] % tt::constants::TILE_WIDTH == 0,
         "{}: summary rows must be [E | B] with positive, tile-aligned K and V",
         operation_name);
+    check_unpadded_shape(summaries, operation_name, "summaries");
     return {
         .slots = static_cast<uint32_t>(shape[0]),
         .transforms = static_cast<uint32_t>(shape[1]),

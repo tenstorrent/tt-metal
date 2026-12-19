@@ -19,6 +19,18 @@ ChainAffineTransformsOperation::program_factory_t ChainAffineTransformsOperation
     return ChainAffineTransformsProgramFactory{};
 }
 
+void ChainAffineTransformsOperation::validate_on_program_cache_hit(
+    const operation_attributes_t&, const tensor_args_t& in) {
+    constexpr std::string_view operation_name = "chain_affine_transforms";
+    const auto refs = {
+        std::pair<const Tensor*, std::string_view>{&in.transforms, "transforms"},
+        std::pair<const Tensor*, std::string_view>{&in.initial_state, "initial_state"},
+        std::pair<const Tensor*, std::string_view>{&in.actual_start, "actual_start"},
+    };
+    kda_factory_detail::check_allocated_on_device(in.transforms, refs, operation_name);
+    kda_factory_detail::check_distinct_buffers(refs, operation_name);
+}
+
 void ChainAffineTransformsOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& in) {
     constexpr std::string_view operation_name = "chain_affine_transforms";
@@ -34,11 +46,13 @@ void ChainAffineTransformsOperation::validate_on_program_cache_miss(
         operation_name,
         in.transforms.device()->arch());
     kda_factory_detail::check_layout(in.transforms, tt::tt_metal::Layout::TILE, operation_name, "transforms");
+    kda_factory_detail::check_standard_32x32_tile(in.transforms, operation_name, "transforms");
     // BF16 b widens exactly through srcA; the kernel has no lossless path for FP32 transforms.
     kda_factory_detail::check_dtype(in.transforms, tt::tt_metal::DataType::BFLOAT16, operation_name, "transforms");
     kda_factory_detail::check_interleaved(in.transforms, operation_name, "transforms");
     kda_factory_detail::check_allocated_device_tensor(in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_layout(in.initial_state, tt::tt_metal::Layout::TILE, operation_name, "initial_state");
+    kda_factory_detail::check_standard_32x32_tile(in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_dtype(in.initial_state, tt::tt_metal::DataType::FLOAT32, operation_name, "initial_state");
     kda_factory_detail::check_interleaved(in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_same_device(in.transforms, in.initial_state, operation_name, "initial_state");
@@ -61,6 +75,11 @@ void ChainAffineTransformsOperation::validate_on_program_cache_miss(
         s_shape[1] > 0 && s_shape[2] > 0 && s_shape[1] % tt::constants::TILE_WIDTH == 0 &&
             s_shape[2] % tt::constants::TILE_WIDTH == 0,
         "{}: K and V must be positive and tile aligned",
+        operation_name);
+    kda_factory_detail::check_unpadded_shape(in.transforms, operation_name, "transforms");
+    kda_factory_detail::check_unpadded_shape(in.initial_state, operation_name, "initial_state");
+    kda_factory_detail::check_distinct_buffers(
+        {{&in.transforms, "transforms"}, {&in.initial_state, "initial_state"}, {&in.actual_start, "actual_start"}},
         operation_name);
     const auto* mesh = in.transforms.device();
     TT_FATAL(attrs.sequence_parallel_axis < mesh->shape().dims(), "{}: invalid sequence_parallel_axis", operation_name);
