@@ -580,6 +580,7 @@ KernelCompileDescriptor queued_kernel_descriptor(const QueuedRemoteBuild& build)
     for (const JitBuildState* target : build.targets) {
         desc.request.targets.push_back(target->export_target_recipe(&build.settings));
         desc.expected_elf_paths.push_back(target->get_target_out_path(build.settings.get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(target->is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -699,8 +700,7 @@ std::vector<std::variant<KernelCompileDescriptor, std::string>> prepare_queued_k
         for (size_t i = 0; i < runners && next.load() < builds.size(); i++) {
             on_executor.push_back(detail::async(run));
         }
-    } catch (...) {
-        // The executor took no more: the runners it has, and this thread, prepare the rest.
+    } catch (...) {  // NOLINT(bugprone-empty-catch) -- run() below drains work the executor could not accept.
     }
     run();
     for (auto& runner : on_executor) {
@@ -712,6 +712,7 @@ std::vector<std::variant<KernelCompileDescriptor, std::string>> prepare_queued_k
 // The firmware a job's kernels link against, as the remote compile server needs it, from the job's environment.
 std::vector<RemoteCompileCoordinator::FirmwareSource> firmware_sources_of(const DeviceBuildEnv& env) {
     std::vector<RemoteCompileCoordinator::FirmwareSource> sources;
+    sources.reserve(env.firmware_build_states.size());
     for (const auto& fw_state : env.firmware_build_states) {
         sources.push_back(
             {.target_name = fw_state.get_target_name(),
@@ -772,7 +773,7 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
                         continue;
                     }
                     to_send.push_back(job);
-                    builds.push_back(std::move(build));
+                    builds.push_back(build);
                 } catch (const std::exception& e) {
                     end_job(*job, QueuedBuildEnd::Failed, e.what());
                 } catch (...) {

@@ -91,6 +91,7 @@ protected:
     // The directories of a compiled program's kernels, relative to the kernel root: "<name>/<hash>/".
     static std::vector<std::string> kernel_names(Program& program) {
         std::vector<std::string> names;
+        names.reserve(program.impl().num_kernels());
         for (size_t handle = 0; handle < program.impl().num_kernels(); handle++) {
             names.push_back(program.impl().get_kernel(handle)->get_full_kernel_name());
         }
@@ -111,8 +112,7 @@ protected:
                 const std::string file = entry.path().filename().string();
                 const bool wanted = entry.path().extension() == ".elf" || file == ".build_state" ||
                                     entry.path().extension() == ".dephash";
-                // <target>.elf.xip.elf is made from the ELF when a program loads it, not by a build.
-                if (!entry.is_regular_file() || !wanted || file.find(".xip.") != std::string::npos) {
+                if (!entry.is_regular_file() || !wanted) {
                     continue;
                 }
                 std::ifstream in(entry.path(), std::ios::binary);
@@ -123,7 +123,8 @@ protected:
         return files;
     }
     static size_t count_elfs(const Files& files) {
-        return std::ranges::count_if(files, [](const auto& file) { return file.first.ends_with(".elf"); });
+        return std::ranges::count_if(
+            files, [](const auto& file) { return file.first.ends_with(".elf") && !file.first.ends_with(".xip.elf"); });
     }
     void remove_kernels(const std::vector<std::string>& names) {
         for (const auto& name : names) {
@@ -155,8 +156,6 @@ protected:
 // ---- what a job holds ----
 
 TEST_F(QueuedKernelBuilds, CPU_JobsAreBuiltAfterTheProgramTheDeviceAndTheEnvironmentAreGone) {
-    std::vector<std::string> names;
-    std::string root;
     const std::string dm_source = trivial_source(marker("gone_dm"));
     const std::string compute_define = marker("gone_compute");
     const auto make_program = [&] {
@@ -233,6 +232,8 @@ void QueuedKernelBuilds::expect_stage_builds_what_the_normal_path_builds(const E
     const auto names = kernel_names(first);
     const Files normal = kernel_files(names);
     ASSERT_EQ(count_elfs(normal), entry.binaries);
+    ASSERT_TRUE(std::ranges::any_of(normal, [](const auto& file) { return file.first.ends_with(".xip.elf"); }))
+        << "the Blackhole corpus must exercise executable image generation";
 
     // The queue: listed (nothing on disk), then built by the stage, into an empty cache directory again.
     remove_kernels(names);
