@@ -2255,12 +2255,14 @@ std::tuple<double, double, Detail> Sim::run() {
             // row). The writer ends m_r Rw after the first row (it binds) or one Rw after the last row (the untilize
             // binds); the ring only stalls the untilize, not the writer's end
             const double U = cost2d::rm_untilize_cycles(wd, 1, epi.odt == Dt::BF16 && wd >= 2, false);
-            const double Rw = cost2d::rm_row_issue_cycles(1);
+            // (astream_out's AMM_OCOL column map of an in-place weight: one request per tile and datum row)
+            const int64_t runs = cost2d::rm_runs(wd, w.out_perm);
+            const double Rw = cost2d::rm_row_issue_cycles(runs);
             busy += double(m_r) * U;
             rm_wend[m] = t + us(std::max(double(m_r) * Rw + U, double(m_r) * U + Rw));
-            rm_door += us(double(m_r) * 32.0 / 8.0 *
-                          cost2d::rm_door_seg_cycles(double(std::max<uint32_t>(1, wd) * 32) * 2.0 * hw::out_scale(epi.act, epi.odt),
-                                                     1, f));
+            const double ob = 2.0 * hw::out_scale(epi.act, epi.odt);
+            rm_door += us(double(m_r) * 32.0 / 8.0 * double(runs) *
+                          cost2d::rm_door_seg_cycles(double(std::max<uint32_t>(1, wd) * 32) * ob / double(runs), 1, f));
             t += us(U);  // (its first row: the writer's and the doors' start)
         }
         epi_end[m] = t;

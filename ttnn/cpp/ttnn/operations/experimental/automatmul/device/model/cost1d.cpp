@@ -1365,6 +1365,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.trb8 = trb8_q(kw.trb8, uint32_t(ibw), uint32_t(sw), uint32_t(w_tb));
                                 c.tra = kw.tra;
                                 c.rm = kw.rm;  // NAT12b
+                                c.rm_wb = kw.rm_wb;  // NAT20
                                 c.l1b = kw.l1b;
                                 c.l1shr = kw.l1shr;
                                 c.l1shc = kw.l1shc;
@@ -2885,9 +2886,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const auto wdc = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
     // NAT20: a row-major output: the writer's issue per subblock row and the row segments' busiest door (every core
     // writes the same rows: one DRAM-row region)
-    const double w = cfg.rm ? double(sh) * cost2d::rm_row_issue_cycles(1) / fk : wdc.first / fk;
+    const double w = cfg.rm ? double(sh) * cost2d::rm_row_issue_cycles(cost2d::rm_runs(pcn, cfg.rm_wb)) / fk : wdc.first / fk;
     const double door_cyc =
-        cfg.rm ? (dout ? cost2d::rm_door_rows_cycles(Mt * 32, Nt, pcn, 2.0 * osc, 1, f) : 0.0) : wdc.second;
+        cfg.rm ? (dout ? cost2d::rm_door_rows_cycles(Mt * 32, Nt, pcn, 2.0 * osc, 1, f, cfg.rm_wb > 1) : 0.0) : wdc.second;
     const double p_act = nsc1 * (double(sh * sw) * hw::act_pack_part(act_cyc) / fk +
                                  (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0));  // NAT: + the bias pass
     // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub below)
@@ -4222,6 +4223,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.trb8 = trb8_weight(w);  // BLK (DESIGN.md 2.46)
     kw.tra = epi.tra;        // NAT-4
     kw.rm = epi.rm;          // NAT12b
+    kw.rm_wb = epi.rm && !w.il ? w.out_perm : 0;  // NAT20: the 1D writer's column map (an il read is natural, N14)
     kw.l1b = w.l1_banks;     // NAT-4
     kw.l1shr = w.l1_shr;
     kw.l1shc = w.l1_shc;

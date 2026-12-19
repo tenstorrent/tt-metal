@@ -365,13 +365,14 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 // row: its issue); the writer ends n Rw after the first row or one Rw after the last. The doors: n x 32
                 // whole rows over the eight banks, every core its own rows (one DRAM-row region per core)
                 const double U = cost2d::rm_untilize_cycles(int64_t(Nt), 1, epi.odt == Dt::BF16 && Nt >= 2, false);
-                const double Rw = cost2d::rm_row_issue_cycles(1);
+                const int64_t runs = cost2d::rm_runs(Nt, w.out_perm);  // (AMM_OCOL: one request per tile)
+                const double Rw = cost2d::rm_row_issue_cycles(runs);
                 const double tc = std::max(t, us(cyc));
                 busy += double(n) * U;
                 rm_wend[cc] = tc + us(std::max(double(n) * Rw + U, double(n) * U + Rw));
-                rm_door += us(double(n) * 32.0 / 8.0 *
-                              cost2d::rm_door_seg_cycles(double(Nt * 32) * 2.0 * hw::out_scale(epi.act, epi.odt),
-                                                         int64_t(cores.size()), f));
+                const double ob = 2.0 * hw::out_scale(epi.act, epi.odt);
+                rm_door += us(double(n) * 32.0 / 8.0 * double(runs) *
+                              cost2d::rm_door_seg_cycles(double(Nt * 32) * ob / double(runs), int64_t(cores.size()), f));
                 t = tc + us(U);  // (its first row)
             }
             ends.emplace_back(cc, std::max(t, us(cyc)));
