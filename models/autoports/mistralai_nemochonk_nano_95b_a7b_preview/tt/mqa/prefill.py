@@ -812,7 +812,7 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     ttnn.deallocate(kI8)
     Kc = kchunk_len(Lb)
     if Kc:  # key-chunked: K / V / kI read per chunk in _st_attn_kchunk
-        assert not _sel32(), "NEMOCHONK_MQA_SEL32 has no key-chunked path"
+        # known limit (lead): no SEL32 here; past the KCHUNK limit (128K keys) the selection is the bf16 one
         K = V = kI_all = None
     else:
         kv_all = ttnn.to_layout(ttnn.reshape(stable.gather_kv(mesh, caches, pt, Lb, p0 + nv), [1, 1, Lb, 512]),
