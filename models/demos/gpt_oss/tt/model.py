@@ -971,10 +971,10 @@ class Model:
             # programme depends on S0 (a slice or the int start would compile per offset and re-capture the round trace)
             import torch as _torch
 
-            # (DFLASH_APC_FRESH, default: built per hit and freed after it. A device tensor that outlives the call and is
-            # first allocated after a trace was recorded can sit in the trace's scratch memory: every replay then
-            # overwrites it and every later hit emits garbage)
-            fresh = os.environ.get("DFLASH_APC_FRESH", "1") == "1"
+            # (fresh: built per hit and freed after it. A device tensor that outlives the call and is first allocated
+            # after a trace was recorded can sit in the trace's scratch memory: every replay then overwrites it and every
+            # later hit emits garbage)
+            fresh = True
             rg = None if fresh else getattr(self, "_rope_rm", None)
             if rg is None:
                 rg = tuple(
@@ -1015,7 +1015,7 @@ class Model:
             self._apc_fresh = (rg + (start_t,)) if fresh else None
             # (the flexible SDPA sizes its programme from the page table's width: pad it to the fixed maximum, -1 past
             # the user's blocks, as the generator's traced prefix-cache path does)
-            W = int(os.environ.get("DFLASH_APC_PT_BLOCKS", "2048"))
+            W = 2048
             w = int(page_table.shape[-1])
             pt_pad = None
             if w < W:

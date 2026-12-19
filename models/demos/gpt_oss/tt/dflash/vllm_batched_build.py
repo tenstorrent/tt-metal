@@ -13,10 +13,16 @@ import ttnn
 
 from .vllm import DRAFT_WINDOW, K
 from .vllm_batched_config import (
+    APC,
+    APC_ALIGN,
+    APC_TOP,
+    APC_WARM,
+    APC_WARM_RESET,
     B1,
     B1TAB,
     B2,
     KQ,
+    PT_PAD,
     KVX,
     L1_FENCE,
     LANE4,
@@ -46,11 +52,10 @@ class _BuildMixin:
         block_size = int(kv[0][0].shape[2])
         # (the + KQ: a round anchored at max_seq_len - 1 writes K / V KQ positions past it; those entries are the null
         # block, so the write reads no entry past the row)
-        # (DFLASH_PT_PAD: spare page-table columns (null block 0): a verify block at the length limit writes up to 7
+        # (PT_PAD: spare page-table columns (null block 0): a verify block at the length limit writes up to 7
         # positions past max_seq_len; without them its block index runs past its row into the next row / buffer)
         self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
-        pad = int(os.environ.get("DFLASH_PT_PAD", "16"))
-        self._dflash_pt_width = -(-(int(args.max_seq_len) + KQ) // block_size) + pad
+        self._dflash_pt_width = -(-(int(args.max_seq_len) + KQ) // block_size) + PT_PAD
         self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
         # (block 0 is vLLM's null block: rows no request owns write their K / V there)
         r = BatchedDFlashRunner(self, model, self._pt.clone(), kv, users=USERS, window=DRAFT_WINDOW, ring=RING,
@@ -401,19 +406,16 @@ class _BuildMixin:
         logger.info(f"DFLASH_PF_NOPAD warm: {n} shapes (grid {G}, up to {top}) in {_tw.perf_counter() - t0:.1f} s")
 
     def _warmup_prefill_resumed_sweep(self, kv_cache):
-        """Prefix caching (DFLASH_APC): compile the eager resumed prefill of every suffix bucket a cache hit can take
+        """Prefix caching (APC): compile the eager resumed prefill of every suffix bucket a cache hit can take
         (2048 .. 65536: prefill_forward resumes at least DRAFT_WINDOW + 2 blocks before the end) inside the warmup's
         compile-before-record window, so no programme is first built after a trace is recorded."""
         self._warm_nopad(kv_cache)
         super()._warmup_prefill_resumed_sweep(kv_cache)
-        if os.environ.get("DFLASH_APC", "1") != "1" or kv_cache is None or kv_cache[0] is None:
+        if not APC or kv_cache is None or kv_cache[0] is None:
             return
-        al = int(os.environ.get("DFLASH_APC_ALIGN", "256"))
-        top = int(os.environ.get("DFLASH_APC_TOP", "131072"))
+        al, top = APC_ALIGN, APC_TOP
         bs = self._paged_prefill_block_size(kv_cache[0])
-        for b in [
-            int(x) for x in os.environ.get("DFLASH_APC_WARM", "1280,1792,2048,2560,3072,3584,4096,5120,6144,7168,8192,10240,12288,14336,16384,20480,24576,28672,32768,65536").split(",") if x
-        ]:
+        for b in APC_WARM:
             cached = al
             total = cached + b - 64
             if total > top - 64:
@@ -431,7 +433,7 @@ class _BuildMixin:
                 model_id_warmup=0,
                 sampling_params=None,
             )
-        if os.environ.get("DFLASH_APC_WARM_RESET", "1") == "1":
+        if APC_WARM_RESET:
             # (the persistent resumed-prefill tensors are rebuilt on the first cache hit: built here, the hits read wrong)
             for m in self.model:
                 for name in ("_rope_rm", "_chunk_start_t"):

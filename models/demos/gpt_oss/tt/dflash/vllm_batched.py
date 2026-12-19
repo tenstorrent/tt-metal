@@ -40,11 +40,17 @@ from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K
 from .vllm_batched_b1 import _B1Mixin
 from .vllm_batched_build import _BuildMixin
 from .vllm_batched_config import (
+    APC,
+    APC_ALIGN,
+    APC_BUCKET_ALIGN,
+    APC_MAX_SUFFIX,
+    APC_TOP,
     B1,
     DEFIDX,
     EARLY,
     EARLY_B2,
     KQ,
+    PT_PAD,
     KV_TOKENS,
     KVX,
     L1_FENCE,
@@ -80,14 +86,13 @@ class GptOssBatchedDFlashForCausalLM(
 ):
     model_capabilities = {
         **GptOssDFlashForCausalLM.model_capabilities,
-        # DFLASH_SAMPLE: a round's verify ids are the device's temperature / top-k / top-p draws, so the plugin drafts
+        # SAMPLE: a round's verify ids are the device's temperature / top-k / top-p draws, so the plugin drafts
         # for requests with a temperature too. Without it they are argmaxes: the plugin offers a sampled request no
         # drafts and the plain decode samples it (#67200)
         "spec_ids_are_sampled": SAMPLE,
-        # DFLASH_APC=1: vLLM prefix caching; a hit resumes the prefill at most at the drafter window's start (the
-        # window's target features are recomputed and tapped), floored to APC_ALIGN (the chunked SDPA's chunks)
-        "supports_prefix_caching": os.environ.get("DFLASH_APC", "1") == "1",
-        "resumed_prefill_token_alignment": int(os.environ.get("DFLASH_APC_ALIGN", "256")),
+        # vLLM prefix caching (vllm_batched_config.APC)
+        "supports_prefix_caching": APC,
+        "resumed_prefill_token_alignment": APC_ALIGN,
         "supports_chunked_prefill": False,
     }
 
@@ -100,7 +105,7 @@ class GptOssBatchedDFlashForCausalLM(
             from ..attention import prefill as _pf
 
             m = self.model[0]
-            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + int(os.environ.get("DFLASH_PT_PAD", "16"))
+            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + PT_PAD
             _pf.SWR = self._swr = _SlidingRings(m.mesh_device, USERS + 1, width)
             specs = []
             for i, (shape, dtype, idx) in enumerate(per_layer_specs):
@@ -234,18 +239,16 @@ class GptOssBatchedDFlashForCausalLM(
         slots = kwargs.get("empty_slots")
         start_pos = kwargs.get("start_pos")
         if start_pos is not None and any(int(s) for s in start_pos):
-            if os.environ.get("DFLASH_APC", "1") != "1":
-                raise RuntimeError("gpt-oss batched DFlash: cached prefixes are not supported")
             bs_ = int(self._dflash.draft.block_size)
-            al = int(os.environ.get("DFLASH_APC_ALIGN", "256"))
+            al = APC_ALIGN
             new = []
             for i_, (s_, n_) in enumerate(zip(start_pos, prompt_lens)):
                 cap = max(0, int(n_) - DRAFT_WINDOW - 2 * bs_)
                 v_ = (min(int(s_), cap) // al) * al
-                top_ = int(os.environ.get("DFLASH_APC_TOP", "131072"))  # (the padded suffix must end inside the table)
+                top_ = APC_TOP  # (the padded suffix must end inside the table)
                 while v_ > 0 and v_ + (1 << max(7, (int(n_) - v_ - 1).bit_length())) > top_:
                     v_ -= al
-                if os.environ.get("DFLASH_APC_BUCKET_ALIGN", "1") == "1":
+                if APC_BUCKET_ALIGN:
                     # (the resumed prefill's chunked SDPA needs the resume position on a multiple of its q and k chunks,
                     # which depend on the padded suffix bucket: attention_configs prefill_chunk_regimes, 256 below
                     # 4096, 512 below 16384, else 1024. A misaligned start emits garbage)
@@ -254,7 +257,7 @@ class GptOssBatchedDFlashForCausalLM(
                     v_ = 0
                     while x_ > 0:
                         b_ = 1 << max(7, (int(n_) - x_ - 1).bit_length())
-                        if b_ > int(os.environ.get("DFLASH_APC_MAX_SUFFIX", "32768")):
+                        if b_ > APC_MAX_SUFFIX:
                             # (a resumed suffix padded past this hit L1 clashes (ttnn.move, rms_norm) under the
                             # batch-1 runner's resident buffers and killed the ring: a full prefill instead)
                             break

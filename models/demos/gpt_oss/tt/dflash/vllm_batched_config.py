@@ -63,6 +63,20 @@ LANE_EARLY = True
 # round, the last one enqueued on any lane since no prefill, had every row live and wrote on the device exactly the
 # (token, position) each row starts from now (as the early round would use them; rows keep that round's lane order)
 INSKIP = True
+# prefix caching (vLLM's): a hit resumes the prefill at most at the drafter window's start (the window's target
+# features are recomputed and tapped), floored to APC_ALIGN (the chunked SDPA's chunks); the padded suffix must end
+# inside APC_TOP; APC_BUCKET_ALIGN puts the resume position on a multiple of the suffix bucket's SDPA chunks; a suffix
+# padded past APC_MAX_SUFFIX takes a full prefill; APC_WARM: the suffix buckets the warmup compiles
+APC = True
+APC_ALIGN = 256
+APC_TOP = 131072
+APC_BUCKET_ALIGN = True
+APC_MAX_SUFFIX = 32768
+APC_WARM = (1280, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576,
+            28672, 32768, 65536)  # fmt: skip
+APC_WARM_RESET = True  # the persistent resumed-prefill tensors rebuilt on the first cache hit after the warmup
+# spare page-table columns (null block 0): a verify block at the length limit writes up to 7 positions past max_seq_len
+PT_PAD = 16
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
