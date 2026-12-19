@@ -45,6 +45,10 @@ struct SDPAProgramConfig {
     // sink, K / V dtype other than Q's, K splits, GQA / shared-K multicast, cross attention, sliding window,
     // dynamic_local_n or KV cache.
     std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
+    // Ring joint SDPA, non-causal, Blackhole: a bound B with |scale * q.k| <= B for every score, in (0, 40], lets the
+    // softmax skip the running row max. A score past B gives wrong results without an error. Leave it unset (online
+    // softmax) without such a bound, e.g. without q/k norms.
+    std::optional<float> score_bound;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
