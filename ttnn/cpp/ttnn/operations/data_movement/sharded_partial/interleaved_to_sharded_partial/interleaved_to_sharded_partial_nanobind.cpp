@@ -53,6 +53,13 @@ void bind_interleaved_to_sharded_partial(nb::module_& mod) {
         Memory Support:
             - Input: interleaved DRAM and L1
             - Output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+
+        Example:
+            >>> tensor = ttnn.from_torch(torch.randn((1, 1, 128, 32)), layout=ttnn.TILE_LAYOUT, device=device)
+            >>> sharded_tensor = ttnn.interleaved_to_sharded_partial(
+            ...     tensor, ttnn.CoreCoord(2, 1), [32, 32], 2, 1,
+            ...     ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.ShardOrientation.ROW_MAJOR,
+            ... )
         )doc";
 
     ttnn::bind_function<"interleaved_to_sharded_partial">(
