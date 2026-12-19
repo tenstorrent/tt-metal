@@ -26,6 +26,7 @@ from helpers.llk_params import (
     PerfRunType,
     format_dict,
 )
+from helpers.pack_conversion_space import hw_undefined_reason
 from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -50,10 +51,17 @@ from helpers.utils import passed_test, result_tensor
 from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 F16B, F32, B8 = DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b
+BA, LF8, E4M3 = DataFormat.Bfp8, DataFormat.Lf8, DataFormat.Fp8_e4m3
 BLOCKS = 6
-PAGE = {F32: 4096, B8: 1088, F16B: 2048}
+PAGE = {F32: 4096, B8: 1088, BA: 1088, LF8: 1024, E4M3: 1024, F16B: 2048}
 # (output A, output B): the pairs of the gathered bmm kernels, A the output and B the partials
 PAIRS = [(F16B, F32), (B8, F32), (B8, F16B)]
+# The functional tests run the pairs of the perf test
+FUNCTIONAL_PAIRS = PAIRS
+# An output whose reconfigure writes the Lf8 exponent bit (Fp8_e4m3) through the immediates; per tile packs only
+NARROW_PAIRS = [(F16B, E4M3)]
+# Bfp8 (A) as the second output under a 32 bit DEST: its reconfigure writes the exponent threshold mask and the Bfp section word
+BFP8A_PAIRS = [(F16B, BA)]
 # the tile counts of the gathered bmm kernels (out_subblock_w); a 32 bit DEST holds 4 tiles per half section
 TILES = [1, 2, 3, 4, 5, 7, 8]
 
@@ -72,7 +80,7 @@ def _golden(src, fmt, first_tile, tiles):
 @pytest.mark.nightly  # every tile count; the smoke run takes the _smoke slice
 @blackhole_only
 @parametrize(
-    pair=PAIRS,
+    pair=FUNCTIONAL_PAIRS,
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
     block_tiles=TILES,
     l1_acc=[False, True],
@@ -94,8 +102,8 @@ def test_pack_block_alt(
     wide = dest_acc == DestAccumulation.Yes
     if F32 in pair and not wide:
         pytest.skip("the gathered kernels pack a Float32 output from a 32 bit DEST")
-    if l1_acc and fmt_b == B8:
-        pytest.skip("packer L1 accumulate on a block float output is not used")
+    if l1_acc and fmt_b in (B8, BA, LF8, E4M3):
+        pytest.skip("packer L1 accumulate on a block float or 8 bit output is not used")
     dest_sync = DestSync.Half if block_tiles <= (4 if wide else 8) else DestSync.Full
     if wide and block_tiles > 8:
         pytest.skip("block exceeds the 32 bit DEST section")
@@ -213,7 +221,7 @@ def test_pack_block_alt(
 # The smoke run takes the largest half sync block and the smallest full sync block of a 32 bit DEST, and two blocks of a 16 bit DEST.
 @blackhole_only
 @parametrize(
-    pair=PAIRS,
+    pair=FUNCTIONAL_PAIRS,
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
     block_tiles=[4, 5],
     l1_acc=[False, True],
@@ -221,3 +229,34 @@ def test_pack_block_alt(
 )
 def test_pack_block_alt_smoke(pair, dest_acc, block_tiles, l1_acc, head_form):
     test_pack_block_alt(pair, dest_acc, block_tiles, l1_acc, head_form)
+
+
+# The immediate reconfigure's lf8 write: only this output gives that mask (per tile packs, the block forms have no 8 bit rows).
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    pair=NARROW_PAIRS,
+    dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
+    block_tiles=[1, 4],
+)
+def test_pack_block_alt_narrow(pair, dest_acc, block_tiles):
+    test_pack_block_alt(pair, dest_acc, block_tiles, False, False)
+
+
+# The Bfp8 (A) output of a 32 bit DEST: the immediates of the reconfigure run (the kernel asserts the threshold mask is set), but the packer has no
+# conversion from a 32 bit DEST to Bfp8 (A): the output of the plain pack (test_pack, no reconfigure) is wrong the same way, so the result cannot be
+# checked against the golden. Strict, as test_matmul_llkx's Bfp8 (A) cells: the id fails the run when the packer starts to convert.
+@pytest.mark.nightly
+@blackhole_only
+@pytest.mark.xfail(
+    strict=True,
+    reason=hw_undefined_reason(InputOutputFormat(F16B, BA), DestAccumulation.Yes),
+)
+@parametrize(
+    pair=BFP8A_PAIRS,
+    dest_acc=[DestAccumulation.Yes],
+    block_tiles=[1, 4],
+    head_form=[True, False],
+)
+def test_pack_block_alt_bfp8a(pair, dest_acc, block_tiles, head_form):
+    test_pack_block_alt(pair, dest_acc, block_tiles, False, head_form)

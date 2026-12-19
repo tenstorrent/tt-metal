@@ -15,6 +15,44 @@
 
 using namespace ckernel;
 
+namespace ckernel::packer {
+// joint_sdpa's CB ids (joint_sdpa_program_factory.cpp), as the kernel is told apart from the other SDPA kernels: a CB
+// from 24 up, no CB in the ones it leaves unused. If its CBs are renumbered the kernel takes the generic reconfigure,
+// which is correct for every kernel (the forms differ in speed only).
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_FIRST_IM_CB =
+    24;  // joint_sdpa's intermediates start here; the sdpa kernel uses 0-17
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_MASK_CB = 3;  // made only when the joint length needs a mask
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_UNUSED_CB_A =
+    4;  // sdpa, sparse_sdpa and flash_decode configure some of the unused CBs
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_UNUSED_CB_B = 6;
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_UNUSED_CBS_BEGIN = 8;  // unused: 8 up to 16
+constexpr std::uint32_t LLK_PACK_SDPA_JOINT_UNUSED_CBS_END = 16;
+
+// An SDPA kernel with a CB at 24 or above (joint_sdpa's intermediates; the sdpa kernel uses 0-17): its reconfigure picks the
+// form by its mask CB and its pushes (pack_sdpa_long_push).
+template <int dep>
+constexpr bool llk_pack_sdpa_joint() {
+    bool high = false;
+    for (std::uint32_t i = LLK_PACK_SDPA_JOINT_FIRST_IM_CB; i < sizeof(pack_dst_format); i++) {
+        high = high || pack_dst_format[i] != to_underlying(DataFormat::Invalid);
+    }
+    // joint_sdpa leaves CBs 4, 6 and 8-15 unused; sdpa, sparse_sdpa and flash_decode configure some of them
+    bool mid = pack_dst_format[LLK_PACK_SDPA_JOINT_UNUSED_CB_A] != to_underlying(DataFormat::Invalid) ||
+               pack_dst_format[LLK_PACK_SDPA_JOINT_UNUSED_CB_B] != to_underlying(DataFormat::Invalid);
+    for (std::uint32_t i = LLK_PACK_SDPA_JOINT_UNUSED_CBS_BEGIN; i < LLK_PACK_SDPA_JOINT_UNUSED_CBS_END; i++) {
+        mid = mid || pack_dst_format[i] != to_underlying(DataFormat::Invalid);
+    }
+    return llk_pack_sdpa_api<dep * 0 + 1>::value && high && !mid;
+}
+
+// joint_sdpa without its mask CB (c_3, made only when the joint length needs a mask): the full reconfigure everywhere.
+template <int dep>
+constexpr bool llk_pack_sdpa_joint_unmasked() {
+    return llk_pack_sdpa_joint<dep>() &&
+           pack_dst_format[LLK_PACK_SDPA_JOINT_MASK_CB] == to_underlying(DataFormat::Invalid);
+}
+}  // namespace ckernel::packer
+
 // Blocking call to wait for free space needed to pack N tiles
 template <bool skip_sync = false, bool wait_for_blocks = false, bool brisc_pack = false>
 inline void llk_wait_for_free_tiles(const std::int32_t operand, const std::int32_t num_tiles) {
@@ -75,6 +113,13 @@ inline void llk_push_to_brisc(const std::int32_t operand, const std::int32_t num
 template <bool push_blocks = false, bool brisc_pack = false>
 inline void llk_push_tiles(const std::int32_t operand, const std::int32_t num_tiles) {
     SYNC_SIGNAL("SYNC-CB-PUSH", operand);
+    if constexpr (
+        ckernel::packer::llk_pack_sdpa_joint<push_blocks * 0 + 1>() &&
+        !ckernel::packer::llk_pack_sdpa_joint_unmasked<push_blocks * 0 + 1>()) {
+        if (static_cast<std::uint32_t>(num_tiles) >= ckernel::packer::LLK_PACK_SDPA_LONG_PUSH_TILES) {
+            ckernel::packer::pack_sdpa_long_push = true;
+        }
+    }
     std::uint32_t output = operand;
 
     auto& cb = get_local_cb_interface(output);

@@ -200,6 +200,9 @@ using ckernel::PackMode;
 #include "pack_api_shim.h"
 static_assert(!ckernel::packer::pack_strides_writer<1>, "an untilize header is linked: llk_pack_init_live is false and this test would not run the live path");
 static_assert(unpack_to_dest || llk_pack_init_live_kernel<is_fp32_dest_acc_en, is_fp32_dest_acc_en>(), "the live init path must be taken by this kernel");
+static_assert(
+    init_mode != 'R' || !unpack_to_dest || pack_api_shim::pack_reconfig_table_ok<is_fp32_dest_acc_en, false>(),
+    "the one-tile wait form of mode R must have a profile table: this kernel would not run it");
 static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "pack_init_live_test.cpp has no isolate run types: the pack loop waits for math");
 
 // The compute API's default pack inits between packs of two outputs of different widths, after hw_configure kept the
@@ -208,6 +211,7 @@ static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "pack_init_live_test.cpp h
 // untilize address modes, strides and a short X counter (what a pack_rows or untilize op before it leaves), and hw_configure must
 // restore the default program's, because the live inits no longer do. 'w' the one-tile init after the strides of the other output's
 // width were left live (the reconfigure's own stride write is overwritten): the init alone must write the strides of its output.
+// 'r' and 'R' the compute API's reconfigure itself (a constant and a run-time output), with no init.
 #if defined(ARCH_BLACKHOLE) && PACK_API_SHIM_PR
 // one 32x32 tile of each output format, as the python side reads them (PAGE in test_pack_init_live.py)
 constexpr std::uint32_t PAGE_BYTES_FLOAT32  = 4096;
@@ -270,6 +274,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         pack_api_shim::pack_hw_configure<is_fp32_dest_acc_en>(cb_a, page_a / 16);
         pack_api_shim::pack_init(cb_a);
+        if constexpr (init_mode == 'r' || init_mode == 'R')
+        {
+            pack_api_shim::cb_bind(cb_a, base_a, page_a / 16, tiles_a);
+            pack_api_shim::cb_bind(cb_b, base_b, page_b / 16, tiles_a);
+        }
+        if constexpr (init_mode == 'R')
+        {
+            // what a one-tile pack_block leaves (llk_pack_block<1>): the run-time reconfigure of a 32 bit output under an unpack to DEST
+            // takes the one-tile wait form, whose profile table is the path this mode checks
+            ckernel::packer::pack_short_block = true;
+        }
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
@@ -286,6 +301,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 const std::uint32_t fmt = out ? fmt_b : fmt_a;
                 if (out != cur)
                 {
+                    if constexpr (init_mode == 'r')
+                    {
+                        if (out)
+                        {
+                            pack_api_shim::pack_reconfig_data_format<is_fp32_dest_acc_en, cb_b>();
+                        }
+                        else
+                        {
+                            pack_api_shim::pack_reconfig_data_format<is_fp32_dest_acc_en, cb_a>();
+                        }
+                    }
+                    else if constexpr (init_mode == 'R')
+                    {
+                        pack_api_shim::pack_reconfig_data_format<is_fp32_dest_acc_en>(out ? cb_b : cb_a);
+                    }
+                    else
                     {
                         _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
                             out ? src_b : static_cast<std::uint32_t>(formats.pack_src), fmt, out ? page_b : page_a);
