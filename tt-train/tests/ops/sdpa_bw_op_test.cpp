@@ -235,7 +235,10 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
                     attention_weights(b, h, i, j) = exp_val;
                     sum_exp += exp_val;
                 }
-                intermediates(b, h, i, 0) = max_val + std::log(sum_exp);
+                const float lse_val = max_val + std::log(sum_exp);
+                for (size_t col = 0; col < intermediates.shape()[3]; ++col) {
+                    intermediates(b, h, i, col) = lse_val;
+                }
 
                 // Normalize
                 for (size_t j = 0; j < Sk; ++j) {
@@ -723,7 +726,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     // whether the kernel is the outlier (vs composite which is also bf16).
     const bool fw_attn_output_matches_float =
         xt::allclose(kernel_attn_output_cpu, expected_float_attn_output, fw_rtol, fw_atol);
-    // Compare kernel intermediates (FP32 logsumexp) vs float reference (value at pos 0 only)
+    // Compare kernel intermediates (FP32 logsumexp) vs float reference, all 32 columns (the lse fills each)
     const bool fw_intermediates_matches = xt::allclose(kernel_intermediates_cpu, float_intermediates, fw_rtol, fw_atol);
 
     // Backward pass checks
