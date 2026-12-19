@@ -14723,6 +14723,28 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
     | ff1_r64_stream | 1.0009 |
 
     ff1_r64_stream's arms spread ±0.4 % within a round.
+- Galaxy round 3, 296112 (a09u14, tree c7dddad9335 = the landing tree: GMC hook-only):
+  - test_pipe 69 / 69, test_gcb 27 / 27, test_automatmul_io 631 passed / 1 skipped.
+  - Races of 100k calls, 0 bad: wk_mcast as built (MCAST) and PIPE_SWAP, wk_gather as built and PIPE_SWAP, tp_stream.
+    The MCAST plant was caught: 4965 / 5000.
+  - ABBA x 3 (amm / tt):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2 | 0.9928 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, WIN=all | 1.0129 |
+    | tg_ff2, WIN 1 | 1.0196 |
+    | ff1_r64_stream (WIN 2 by price) | 1.0008 |
+    | ff1_r64_stream, WIN 1 | **0.9455** |
+    | ring32_stream | 1.0079 |
+
+  - Between jobs on the same node and tree, the ~1 % cells move by about 1 %: wk_mcast_r2 1.0048 (295893) vs 0.9928
+    (296112), ring32_stream 0.9927 vs 1.0079. One job's ABBA cannot settle them.
+  - ff1_r64_stream's WIN 1 result is the price's miss (section 4 GCB6-2). The price ties the windows at the channel floor
+    (rpb 8 x 15 KB at CH_GBPS: 2.6 k cycles) and keeps WIN 2. Measured, the stream runs ~3.5 k cycles per block, and
+    holding one entry instead of two (two free slots of a 3-entry ring for the DRAM sender) makes it 5.5 % faster than
+    tt-metal. ring32_stream (rpb 4) was slower with WIN 1 (GCB5: 1.016 / 1.023).
 - Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
   accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
   fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
@@ -14865,6 +14887,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
     end, as tt-metal), PIPE_WIN=1.
   - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
     pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
+- **GCB6-2: the DRAM-sender stream's per-block cost is unpriced** (ff1_r64_stream: priced floor 2.6 k cycles per block,
+  measured ~3.5 k). WIN 1 makes it 0.9455 of tt-metal (Galaxy 296112), and ring32_stream (rpb 4) was slower with it.
+  Next: zone the tensor prefetcher's pusher (its per-receiver credit poll and run writes; tensor_prefetcher_pusher.cpp)
+  under both windows, and price the turn with that loop.
 - **GCB6-1: GMC is priced ahead of the direct gather but measured behind it** (tg_ff2 1.017 vs 1.0131). The
   producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is.
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
