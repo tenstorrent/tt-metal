@@ -132,20 +132,11 @@ def test_clamp_int_bounds(device, min_val, max_val):
     assert_equal(golden, result)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#51498: int32 clamp with one int bound defaults the other to ±16775716 instead of the int32 limit",
-)
 @pytest.mark.parametrize("min_val, max_val", [(5, None), (None, 5)], ids=["min_only", "max_only"])
 def test_clamp_one_int_bound(device, min_val, max_val):
     """clamp(x, min=5) and clamp(x, max=5) on int32.
 
-    | Input range         | Check | Reason                                     |
-    |---------------------|-------|--------------------------------------------|
-    | all                 | exact | the missing bound must not clamp           |
-    | |x| > 16775716      | fails | the device clamps to ±16775716, the        |
-    |                     |       | default composite clamp uses for the       |
-    |                     |       | missing int bound                          |
+    The missing bound means the int32 limit, so it must not clamp.
     """
     input_tensor = generate_int32_values()
 
@@ -185,18 +176,8 @@ def test_clamp_clip_float_bounds(device, ttnn_op, min_val, max_val):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#64582: ttnn.clip has only float bounds, so int32 input is clipped in float32 instead of int32",
-)
 def test_clip_int_bounds(device):
-    """clip(x, INT32_MIN, INT32_MAX) on int32 must return x unchanged as int32.
-
-    | Input range | Check | Reason                                             |
-    |-------------|-------|----------------------------------------------------|
-    | all         | exact | torch.clip keeps int32 for int bounds; ttnn.clip   |
-    |             |       | returns float32 and rounds |x| > 2^24              |
-    """
+    """Full-range integer bounds preserve the dtype and values of an int32 tensor."""
     input_tensor = generate_int32_values()
 
     tt_in = to_int32_tt_tensor(input_tensor, device)
