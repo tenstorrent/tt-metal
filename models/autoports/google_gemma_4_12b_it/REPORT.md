@@ -281,6 +281,12 @@ needs the simulator to operate its phone tools, and the triage above finds it mo
 and the NL-assertion / env-interface judges are the served model. Served speed during it: 8.9 requests running on
 average, 322 tok/s total, 38.6 tok/s per running request, 0 preemptions, 0 of 213,281 steps sampled on the host.
 
+Where served time goes in an agentic eval (tau2 airline, 50 tasks, 96b98b62468 with the adapter's prefill counters;
+`logs/server_pfacc.log`, score 58.0% here, one sample): of 951 s, prefill calls take 133 s (14.0%; 887 calls, 740
+computed tokens and 150 ms per call on average, 32 calls (3.6%) with more than one row) and decode the rest (36,345
+steps at a mean batch of 8.85, ~21 ms each, i.e. the 16-user bucket). Packing several requests into one prefill chunk
+would rarely apply (3.6% of calls), so it is not built; decode at 9-16 users is the lever for eval wall time.
+
 Served speed during tau2 (`evals/accounting.py`): 8.7 requests running on average (max 10), 329 tok/s generated in
 total, 40.2 tok/s per running request, 90.2% of 41.6 M prompt tokens from the prefix cache, 0 preemptions, 231,588
 decode steps with 0 sampled on the host. tau2 keeps at most 10 requests in flight at concurrency 16: the user
