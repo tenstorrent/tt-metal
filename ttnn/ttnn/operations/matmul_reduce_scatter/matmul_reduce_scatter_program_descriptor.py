@@ -40,6 +40,13 @@ LINE_D_FIN = 4
 # Packer L1 accumulation across K-blocks (nkb >= 3): each non-last K-block packs onto the same fp32 spill pages with
 # the packer adding, and the last K-block reloads once, instead of a pack + fp32 reload per K-block boundary.
 PACKER_L1_ACC = True
+# Packed transport: the port reader and sender fill every fabric packet (up to the payload's tiles, up to 4 served
+# cores per packet as one scatter write) instead of one packet per core and piece. "auto": only when at least two
+# cores' pieces fit one packet (2 P <= payload tiles); larger pieces save too few packets to pay for the scatter
+# headers. Forced pack (eval/ccl_perf, fastest chip, a07u28, 2026-12-19): P = 3 kimi_k3_q_a_proj -10.3%,
+# glm53_q_a_proj_rows -9.3%, kimi_k31_q_a_proj_rows -3.5%, deepseek_v3_q_a_proj -0.7%; P >= 6 cases -0.5% .. +0.9%.
+# Override with "pack" (0 / 1).
+PACK_PIECES = "auto"
 D_STAGE = 8  # cb_port_stage packets
 # Port pipeline (Refinement 3). The port reader keeps up to PORT_READ_DEPTH packet pulls in flight across the cores it
 # serves (trid ring; 1 = the old read / barrier / push per packet). The port sender sends up to STAGE_BATCH packets,
@@ -152,7 +159,7 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows", "port_noc",
-# "line_order", "dest_sync", "line_rotate", "d_fin", "l1_acc".
+# "line_order", "dest_sync", "line_rotate", "d_fin", "l1_acc", "pack".
 _PLAN_OVERRIDES: dict = {}
 # perf work only: TT_MRS_OVERRIDES='{"C": 1}' pins knobs from the environment (merged in at import)
 _PLAN_OVERRIDES.update(json.loads(os.environ.get("TT_MRS_OVERRIDES") or "{}"))
@@ -952,7 +959,9 @@ def create_mesh_program_descriptor(
         raise ValueError("matmul_reduce_scatter: more than 16 lines per half (the line rotation is a 4-bit field)")
     if 2 * L > gy:
         raise ValueError(f"matmul_reduce_scatter: {2 * L} port cores do not fit the strip of {gy} cells")
-    pkt_tiles = max(1, min(payload_bytes // BF16_TILE_BYTES, P))
+    pack = _PLAN_OVERRIDES.get("pack", PACK_PIECES)
+    pack = 2 * P <= payload_bytes // BF16_TILE_BYTES if pack == "auto" else bool(pack)
+    pkt_tiles = max(1, payload_bytes // BF16_TILE_BYTES if pack else min(payload_bytes // BF16_TILE_BYTES, P))
     d_stage = int(_PLAN_OVERRIDES.get("d_stage", D_STAGE))
     batch = int(_PLAN_OVERRIDES.get("stage_batch", STAGE_BATCH))
     read_depth = int(_PLAN_OVERRIDES.get("port_read_depth", PORT_READ_DEPTH))
@@ -1108,6 +1117,8 @@ def create_mesh_program_descriptor(
         BF16_TILE_BYTES,
         read_depth,
         MBOX_STRIDE,
+        flush_group,
+        int(pack),
     ]
 
     a_lines_rows = plan.orientation == M_ON_Y  # A-lines are rows of a half (W-lines its columns), else swapped
@@ -1166,6 +1177,7 @@ def create_mesh_program_descriptor(
                 batch,
                 read_depth,
                 flush_group,
+                pack,
                 out.memory_config().buffer_type,
                 slots_addr,  # the per-call slot scratch: a different address is a different landing map
                 mbox_addr,
@@ -1446,6 +1458,7 @@ def create_mesh_program_descriptor(
                 BF16_TILE_BYTES,
                 batch,
                 flush_group,
+                int(pack),
             ]
             port_crs = ttnn.CoreRangeSet(
                 [ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells]

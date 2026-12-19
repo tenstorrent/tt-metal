@@ -165,4 +165,10 @@ constexpr bool NO_DRAM = false;
 #endif
 }  // namespace ablate
 
+// Packed transport (host PACK_PIECES): a fabric packet carries up to MAX_CHUNKS chunks, each one served core's
+// consecutive tiles (NocUnicastScatterCommandHeader's chunk limit), so small per-core pieces share packets.
+namespace pack {
+constexpr uint32_t MAX_CHUNKS = 4;
+}  // namespace pack
+
 }  // namespace mrs

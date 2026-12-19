@@ -74,6 +74,7 @@ void kernel_main() {
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t batch = get_compile_time_arg_val(8);        // packets per flush/pop; one header per packet
     constexpr uint32_t flush_group = get_compile_time_arg_val(9);  // completed cores per flushed increment
+    constexpr bool PACK = get_compile_time_arg_val(10) != 0;         // packed packets (the port reader's pack walk)
     constexpr uint32_t pkt_bytes = pkt_tiles * tile_bytes;
     constexpr uint32_t cb_stage = mrs::cb::PORT_STAGE;
     static_assert(batch >= 1 && batch + 1 <= 8, "packet header pool: <= 8 headers here (batch + the increment's)");
@@ -132,7 +133,95 @@ void kernel_main() {
             held = 0;
         }
     };
-    for (uint32_t u = 0; u < n_units; ++u) {
+    // header-only flushed increment of one core's arrival semaphore: lands after every earlier write of the channel
+    auto send_inc = [&](uint64_t ctr) {
+        hdr_inc->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{ctr, 1, true});
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr_inc), sizeof(PACKET_HEADER_TYPE));
+    };
+    if constexpr (PACK) {
+        // Pack walk (mrs::pack; the port reader stages the same pages): one packet per page, a scatter write to each
+        // chunk's core (a plain write when it has one chunk). A group leader's flushed increment follows the packet
+        // carrying its last tile (an empty leader's follows the packet closed before it).
+        for (uint32_t u = 0; u < n_units; ++u) {
+            const uint32_t w1 = get_arg_val<uint32_t>(units_idx + 2 * u + 1);
+            const uint32_t ch = w1 & 0xFF, rot_m = (w1 >> 8) & 0xF, rot_n = (w1 >> 12) & 0xF;
+            const uint32_t ord_down = w1 >> 16;
+            const uint32_t slot = land_base + (ord_down % D_land) * P_land * tile_bytes;
+            MaybeDeviceZoneScope("ps_unit");
+            uint64_t addrs[mrs::pack::MAX_CHUNKS];
+            uint16_t sizes[mrs::pack::MAX_CHUNKS];
+            uint64_t pend[mrs::pack::MAX_CHUNKS];
+            uint32_t fill = 0, nch = 0, npend = 0;
+            auto close_pkt = [&]() {
+                if (nch == 0) {
+                    return;
+                }
+                if (held == batch) {
+                    release();
+                }
+                {
+                    MaybeDeviceZoneScope("ps_stage_wait");
+                    cb_wait_front(cb_stage, held + 1);
+                }
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[held];
+                if (nch == 1) {
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{addrs[0]}, fill * tile_bytes);
+                } else {
+                    hdr->to_noc_unicast_scatter_write(
+                        NocUnicastScatterCommandHeader(addrs, sizes, static_cast<uint8_t>(nch)), fill * tile_bytes);
+                }
+                {
+                    MaybeDeviceZoneScope("ps_slot_wait");
+                    conn.wait_for_empty_write_slot();
+                }
+                conn.send_current_slot_non_blocking(
+                    stage_base + (pos % D_stage) * pkt_bytes, fill * tile_bytes, reinterpret_cast<uint32_t>(hdr));
+                ++pos;
+                ++held;
+                for (uint32_t i = 0; i < npend; ++i) {
+                    send_inc(pend[i]);
+                }
+                fill = nch = npend = 0;
+            };
+            for (uint32_t j = 0; j < n_cores; ++j) {
+                const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
+                const uint32_t x = cw & 0xFF, y = (cw >> 8) & 0xFF;
+                const uint32_t m_idx = (cw >> 16) & 0x1F, n_idx = (cw >> 21) & 0x1F, half = (cw >> 26) & 0x1;
+                const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
+                const uint32_t tiles = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx, rot_m) *
+                                       mrs::line_extent(dims >> 16, lines_n, n_idx, rot_n);
+                const uint64_t ctr = get_noc_addr(x, y, arr_sem);
+                const bool leader = (j % flush_group) == flush_group - 1 || j + 1 == n_cores;
+                if (tiles == 0) {
+                    if (leader) {
+                        close_pkt();
+                        send_inc(ctr);
+                    }
+                    continue;
+                }
+                for (uint32_t t0 = 0; t0 < tiles;) {
+                    if (nch == mrs::pack::MAX_CHUNKS) {
+                        close_pkt();
+                    }
+                    const uint32_t take = tiles - t0 < pkt_tiles - fill ? tiles - t0 : pkt_tiles - fill;
+                    addrs[nch] = get_noc_addr(x, y, slot + t0 * tile_bytes);
+                    sizes[nch] = static_cast<uint16_t>(take * tile_bytes);
+                    ++nch;
+                    fill += take;
+                    t0 += take;
+                    if (t0 == tiles && leader) {
+                        pend[npend++] = ctr;
+                    }
+                    if (fill == pkt_tiles) {
+                        close_pkt();
+                    }
+                }
+            }
+            close_pkt();
+        }
+    }
+    for (uint32_t u = 0; u < (PACK ? 0 : n_units); ++u) {
         const uint32_t w1 = get_arg_val<uint32_t>(units_idx + 2 * u + 1);
         const uint32_t ch = w1 & 0xFF, rot_m = (w1 >> 8) & 0xF, rot_n = (w1 >> 12) & 0xF;  // | ordinal << 16
         const uint32_t ord_down = w1 >> 16;  // this item's arrival ordinal on the neighbour (direction d)

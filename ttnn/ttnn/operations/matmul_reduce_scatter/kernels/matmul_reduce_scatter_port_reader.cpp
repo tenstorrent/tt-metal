@@ -41,6 +41,8 @@ void kernel_main() {
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t depth = get_compile_time_arg_val(8);        // packet reads in flight (host PORT_READ_DEPTH)
     constexpr uint32_t MBOX_STRIDE = get_compile_time_arg_val(9);  // bytes per mailbox word (host MBOX_STRIDE)
+    constexpr uint32_t flush_group = get_compile_time_arg_val(10);  // the sender's arrival groups (packet closes)
+    constexpr bool PACK = get_compile_time_arg_val(11) != 0;         // packed pages (see the pack walk below)
     constexpr uint32_t pkt_bytes = pkt_tiles * tile_bytes;
     constexpr uint32_t cb_stage = mrs::cb::PORT_STAGE;
     static_assert(depth >= 1 && depth < D_stage && depth <= NOC_MAX_TRANSACTION_ID, "port read depth");
@@ -56,17 +58,111 @@ void kernel_main() {
 
     Noc noc;
     const uint32_t stage_base = get_write_ptr(cb_stage);  // page 0 at launch
-    uint64_t ack_of[depth];                               // per in-flight page: its core's ack address, 0 if not last
-    uint32_t issued = 0, pushed = 0;                      // pages issued / pushed this call
-    auto retire = [&]() {  // the oldest in-flight page: wait its reads, push it, ack its core if it was the last
+    // per in-flight page: the ack addresses of the cores whose last tiles it carries (packed pages: up to 4)
+    uint64_t acks[depth][mrs::pack::MAX_CHUNKS];
+    uint32_t nack[depth];
+    uint32_t issued = 0, pushed = 0;  // pages issued (closed) / pushed this call
+    auto retire = [&]() {             // the oldest in-flight page: wait its reads, push it, ack the cores it finished
         const uint32_t slot = pushed % depth;
         dataflow_kernel_lib::async_read_barrier_with_trid(noc, slot + 1);
         cb_push_back(cb_stage, 1);
-        if (ack_of[slot] != 0) {
-            noc_semaphore_inc(ack_of[slot], 1);
+        for (uint32_t a = 0; a < nack[slot]; ++a) {
+            noc_semaphore_inc(acks[slot][a], 1);
         }
         ++pushed;
     };
+
+    if constexpr (PACK) {
+        // Pack walk (mrs::pack, mirrored exactly by the port sender): per unit, the served cores' tiles in core order
+        // fill pages of pkt_tiles tiles with at most MAX_CHUNKS chunks (a chunk = one core's consecutive tiles); a
+        // page closes when full, at its MAX_CHUNKS-th chunk boundary, before an empty group leader (its increment
+        // must follow every write of its group) and at the end of the unit. Only closed pages are retired.
+        for (uint32_t u = 0; u < n_units; ++u) {
+            const uint32_t item = get_arg_val<uint32_t>(units_idx + 2 * u);
+            const uint32_t uw = get_arg_val<uint32_t>(units_idx + 2 * u + 1);
+            const uint32_t ch = uw & 0xFF, rot_m = (uw >> 8) & 0xF, rot_n = (uw >> 12) & 0xF;
+            const uint32_t slot_off = (item % D_fin) * P_fin * tile_bytes;
+            MaybeDeviceZoneScope("pr_unit");
+            uint32_t fill = 0, nch = 0, pslot = 0, page_addr = 0;
+            bool open = false;
+            auto close_page = [&]() {
+                if (open) {
+                    ++issued;
+                    open = false;
+                    fill = nch = 0;
+                }
+            };
+            for (uint32_t j = 0; j < n_cores; ++j) {
+                const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
+                const uint32_t x = cw & 0xFF, y = (cw >> 8) & 0xFF;
+                const uint32_t m_idx = (cw >> 16) & 0x1F, n_idx = (cw >> 21) & 0x1F, half = (cw >> 26) & 0x1;
+                const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
+                const uint32_t tiles = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx, rot_m) *
+                                       mrs::line_extent(dims >> 16, lines_n, n_idx, rot_n);
+                const bool leader = (j % flush_group) == flush_group - 1 || j + 1 == n_cores;
+                volatile tt_l1_ptr uint32_t* mbox =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * MBOX_STRIDE);
+                const uint64_t ack = get_noc_addr(x, y, consumed_addr);
+                while (true) {
+                    invalidate_l1_cache();
+                    if (*mbox >= u + 1) {
+                        break;
+                    }
+                    if (pushed < issued) {
+                        retire();
+                    }
+                }
+                if (tiles == 0) {
+                    if (leader) {
+                        close_page();
+                    }
+                    while (pushed < issued) {
+                        retire();
+                    }
+                    noc_semaphore_inc(ack, 1);
+                    continue;
+                }
+                const uint64_t src = get_noc_addr(x, y, fin_base + slot_off);
+                for (uint32_t t0 = 0; t0 < tiles;) {
+                    if (open && nch == mrs::pack::MAX_CHUNKS) {
+                        close_page();
+                    }
+                    if (!open) {
+                        if (issued - pushed == depth) {
+                            retire();
+                        }
+                        cb_reserve_back(cb_stage, issued - pushed + 1);
+                        pslot = issued % depth;
+                        nack[pslot] = 0;
+                        page_addr = stage_base + (issued % D_stage) * pkt_bytes;
+                        open = true;
+                    }
+                    const uint32_t take = tiles - t0 < pkt_tiles - fill ? tiles - t0 : pkt_tiles - fill;
+                    dataflow_kernel_lib::set_read_trid(noc, pslot + 1);
+                    noc_async_read(src + t0 * tile_bytes, page_addr + fill * tile_bytes, take * tile_bytes);
+                    ++nch;
+                    fill += take;
+                    t0 += take;
+                    if (t0 == tiles) {
+                        acks[pslot][nack[pslot]++] = ack;
+                    }
+                    if (fill == pkt_tiles) {
+                        close_page();
+                    }
+                }
+            }
+            close_page();
+        }
+        while (pushed < issued) {
+            retire();
+        }
+        dataflow_kernel_lib::set_read_trid(noc, 0);
+        noc_async_atomic_barrier();
+        for (uint32_t j = 0; j < n_cores; ++j) {
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * MBOX_STRIDE) = 0;
+        }
+        return;
+    }
 
     for (uint32_t u = 0; u < n_units; ++u) {
         const uint32_t item = get_arg_val<uint32_t>(units_idx + 2 * u);
@@ -109,7 +205,10 @@ void kernel_main() {
                 }
                 cb_reserve_back(cb_stage, issued - pushed + 1);  // room for every in-flight page + this one
                 const uint32_t slot = issued % depth;
-                ack_of[slot] = (q + 1 == npk) ? ack : 0;
+                nack[slot] = 0;
+                if (q + 1 == npk) {
+                    acks[slot][nack[slot]++] = ack;
+                }
                 const uint32_t t0 = q * pkt_tiles;
                 const uint32_t n = tiles - t0 < pkt_tiles ? tiles - t0 : pkt_tiles;
                 dataflow_kernel_lib::set_read_trid(noc, slot + 1);
