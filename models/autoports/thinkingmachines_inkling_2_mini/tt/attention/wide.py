@@ -180,6 +180,10 @@ def launch(
         for word in ("word4", "word8", "lane4"):
             if word in float_options:
                 flags.append(("INK_" + word.upper(), "1"))
+        if "three" in float_options:
+            flags.append(("INK_THREE_PV", "1"))
+        if "stride" in float_options:
+            flags.append(("INK_STRIDE_PV", "1"))
         if "row" in float_options:
             flags.extend((("INK_CONTROL_ROW", "1"), ("INK_ROW_SOFTMAX", "1")))
         if "tile" in float_options:

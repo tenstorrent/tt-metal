@@ -16,13 +16,18 @@
 #include "sdpa_compute.hpp"
 #if defined(INK_FLOAT_CASTS) && defined(TRISC_PACK) && defined(__riscv_vector)
 namespace ink::attn::wide {
+#ifdef INK_THREE_PV
+constexpr unsigned first_split_word = 3072;
+#else
+constexpr unsigned first_split_word = 0;
+#endif
 #if defined(INK_WORD4) || defined(INK_WORD8)
 // Each input contains the scaled high and low FP16 probability words.
 // Launch independent loads first to overlap memory and integer narrowing.
 __attribute__((noinline)) inline void split_probability_words(
     const uint32_t* __restrict__ words, uint16_t* __restrict__ out) {
 #pragma GCC unroll 1
-    for (unsigned j = 0; j < 4096; j += 64) {
+    for (unsigned j = first_split_word; j < 4096; j += 64) {
 #ifdef INK_WORD8
         auto a = __riscv_vle32_v_u32m8(words + j, 32);
         auto b = __riscv_vle32_v_u32m8(words + j + 32, 32);
@@ -54,7 +59,7 @@ __attribute__((noinline)) inline void split_probability_words(
 }
 #else
 inline void split_probability_words(const uint32_t* words, uint16_t* out) {
-    for (unsigned j = 0; j < 4096; j += lanes) {
+    for (unsigned j = first_split_word; j < 4096; j += lanes) {
         auto bits = __riscv_vle32_v_u32m4(words + j, lanes);
         __riscv_vse16_v_u16m2(out + j, __riscv_vnsrl_wx_u16m2(bits, 16, lanes), lanes);
         __riscv_vse16_v_u16m2(out + j + 4096, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
@@ -629,6 +634,15 @@ void kernel_main() {
     }
 #endif
     Meter meter;
+#if defined(INK_STRIDE_PV) && defined(TRISC_PACK) && defined(__riscv_vector)
+    // Before the first reservation, only PACK owns this dedicated L1
+    // ring. The other two TRISCs must wait for the first push to read it.
+    auto sparse = reinterpret_cast<uint32_t*>(DataflowBuffer(59).get_write_ptr() << 4);
+    auto zero = __riscv_vmv_v_x_u32m8(0, 32);
+    for (unsigned i = 0; i < 16 * 512; i += 32) {
+        __riscv_vse32_v_u32m8(sparse + i, zero, 32);
+    }
+#endif
     cache(p);
     meter.lap(0);
     DataflowBuffer unit(ones);

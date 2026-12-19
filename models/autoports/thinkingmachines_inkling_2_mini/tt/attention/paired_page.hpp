@@ -140,9 +140,25 @@ inline unsigned paired_probabilities(
     totals.reserve_back(5);
     tile_regs_wait();
     meter.stage(4);
+#ifdef INK_THREE_PV
+#if !defined(INK_CONTROL_ROW) || !defined(INK_DEFER_STATS) || defined(INK_SPLIT_PV)
+#error "Three direct probability tiles require row softmax and separate conversion"
+#endif
+    // All encoded words are either zero or normal when the high
+    // halfword is interpreted as BF16. The packer is lossless here.
+    pack_reconfig_data_format(masks);
+    for (unsigned j = 0; j < 3; ++j) {
+        pack_tile<true>(j, masks, j);
+        pack_tile<true>(j + 5, masks, j + 4);
+    }
+    pack_reconfig_data_format(acc_b);
+    pack_tile<true>(3, acc_b, 3);
+    pack_tile<true>(4, acc_b, 4);
+#else
     for (unsigned j = 0; j < 5; ++j) {
         pack_tile(j, acc_b);
     }
+#endif
     tile_regs_release();
     totals.push_back(5);
     totals.wait_front(5);

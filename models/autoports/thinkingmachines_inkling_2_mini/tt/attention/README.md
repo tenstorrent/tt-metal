@@ -594,3 +594,35 @@ The expanded sweep compared each variant against the original paired control. Ti
 The difference between the `row` and `row staged` QK times is 1.73 ms. Moving this work under the PV loop does not recover that time. The `word4` and `word8` variants attempt to overlap several independent PACK vector loads before separating high and low fields. They process 64 FP32 words at a time using four 16-lane loads or two 32-lane loads. The `lane4` variant constructs the high-plane masks directly at 16-bit lane width with 32 words per iteration. Eight hoisted predicates and a 64-word version both generated vector stack spills. Keep only the 32-word version with a local lane selector. Test with `check_tau --words clocks`. These options require `ahead_pv` and the separate conversion path. Estimate .09 h, actual .09 h for design and offline checks of the four combinations.
 
 A separate a1a38dfb1d5 probe confirmed bitwise agreement of B1, B16, ordinary wide and `row defer ahead_pv` at 8191, 8319, 16383, 32767 and 1048575. The first instrumented wave recorded 2,346,418 ticks on PACK splitting the two probability words and 4,560,939 ticks generating and issuing the value product. A name collision in the profile diagnostic then replaced the host handle of the convolution ring with the decoded clocks, interrupting verification. Keep those values under separate names and repeat the checks. Estimate .08 h, actual .013 h through the interruption and .01 h for the correction.
+
+### Wide work in the projection loop
+
+The 85d66a09af4 clock sweep tested the first 13 options through `cross` plus `row defer ahead_pv`. Each row below adds only the listed switches. Traces cover 32768+512 in ms, including clock capture. All speed cases used the same packed outputs as their ordinary control. A full page per query block requires 128 high tile products and 48 correction tile products for each of QK and PV. Across 96 workers the 4.326 ms FPU floor is below the expanded KV read floor of 6.382 ms. Adding `word8` alone sustained 54.9% of peak DRAM bandwidth.
+
+| Extra options | Global | Local |
+|---|---:|---:|
+| None | 12.076 | 1.035 |
+| scaled | 12.081 | 1.032 |
+| coeff | 11.989 | 1.056 |
+| scaled coeff | 11.988 | 1.040 |
+| keep | 12.007 | 1.041 |
+| scaled coeff keep | 11.959 | 1.034 |
+| None, second trace | 12.091 | 1.029 |
+| word4 | 11.710 | 1.052 |
+| word8 | 11.633 | 1.016 |
+| lane4 | 13.036 | 1.066 |
+| merge64 | 12.066 | 1.053 |
+| word4 lane4 | 12.646 | 1.051 |
+| word8 lane4 | 12.560 | 1.081 |
+
+On PACK the `word8` path reduced splitting time from 2,346,140 to about 1,733,000 ticks. The `lane4` mask changed the value product from 4.56 to 5.86 million ticks. The `coeff` change cut the MATH exponential stage from 3.00 to 2.87 million ticks. The `keep` path saved 46,000 MATH update ticks on the sampled worker. A CPU timing model found all 32 peaks unchanged for about 40% of page updates on layer 5, measured over all 24 heads of those 512 queries and the 23 stripes outside the relative horizon. Estimate .01 h, actual .004 h for the CPU sample.
+
+The first 16 options also matched the expanded B1, B16, and wide controls for single-row suffixes ending at 8191, 8319, 16383, 32767 and 1048575. All nine resumed comparisons passed for global and local visits, including 127+2, 4095+32, 32765+2039 and 32768+2048. Use `check_tau --resumed --corners --float-options cache store aligned exp8 cast mop double rel ahead tile bias fold cross row defer ahead_pv --exp8 defer ahead_pv clocks --words clocks`. Estimate .08 h, actual .059 h of device time.
+
+### Sparse value product
+
+In the wide paired value product one high probability occupies one of eight planes. Clear those two eight-tile slots in CB59 once per launch. Every page writes 4096 live words separated by a stride of 1025 halfwords inside each group of eight, with no other writers to the zero positions. The old loop rewrote all 32768 words. This saves 56 KiB per worker per page if strided stores are efficient enough to offset the address calculation. Use `stride` for ordinary separation before masking and `staged stride` to fuse both operations. Both require `cache rel ahead_pv` and their existing prerequisites.
+
+Test using `window_speed --packed --physical --stages row defer ahead_pv word8 --sparse --verify-stages` for standalone strided timings after the window checks. Only the final standalone profiles exercise the strided variants. A host simulation of 8192 successive tile updates matched dense masks exactly and the three-TRISC builds completed for strided, fused, and combined window modes with no vector stack spill. Estimate .08 h, actual .058 h for design, implementation, and host checks.
+
+The `three` experiment frees three quarters of the split loop. Once SFPU has read each band's old peak from DST5 it can use the same space for the first low tile. The next two low tiles use DST6 and DST7. Emit the first three pairs through lossless BF16 packing, retain the last pair in a single FP32 tile, and apply the regular splitting routine to just those 1024 words. Test in the same `--sparse` job. Add `--verify-stages` to the window checks to require equality of every cached word and output against the 13-option expanded schedule as well as the matching compact configuration. Estimate .04 h, actual .022 h for the direct packing implementation, test plumbing and offline builds.

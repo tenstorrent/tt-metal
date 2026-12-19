@@ -57,7 +57,19 @@ def tau_compare(mesh, checkpoint, data):
 
 
 def compare(
-    mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False, stages=False, exp8=(), words=()
+    mesh,
+    checkpoint,
+    data,
+    visit,
+    start,
+    failures,
+    pipeline,
+    tiles,
+    inner=False,
+    stages=False,
+    exp8=(),
+    words=(),
+    sparse=(),
 ):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
@@ -66,7 +78,17 @@ def compare(
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    if words:
+    if sparse:
+        prefix = tuple(sparse) + ("clocks",)
+        extra = tuple(x for x in prefix if x not in ("word4", "word8", "merge32", "merge64", "lane4"))
+        simple = tuple(x for x in prefix if x not in ("merge32", "merge64", "lane4"))
+        cases = (
+            prefix,
+            (*simple, "stride"),
+            (*simple, "three"),
+            (*extra, "staged", "stride"),
+        )
+    elif words:
         prefix = (
             *merged,
             "exp8",

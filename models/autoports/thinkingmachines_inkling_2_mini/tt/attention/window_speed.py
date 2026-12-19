@@ -18,7 +18,7 @@ from .control_speed import CONTROL
 TILED = (*OPTIONS, "tile", "bias", "fold", "cross")
 
 
-def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physical=False):
+def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physical=False, verify_stages=False):
     print("window check", start, valid, "physical", physical, options, flush=True)
     args = mesh, checkpoint, gold, 5, start, valid
     common = dict(
@@ -26,6 +26,13 @@ def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physica
     )
     expected = {}
     baseline = check(*args, **common, byte_reference=True, cache_capture=expected)
+    if verify_stages:
+        reference = {}
+        unmodified = dict(common, float_options=TILED, profile=False)
+        first = check(*args, **unmodified, byte_reference=True, cache_capture=reference)
+        torch.testing.assert_close(baseline, first, rtol=0, atol=0)
+        torch.testing.assert_close(expected["cache"], reference["cache"], rtol=0, atol=0)
+        print("stages exact", start, valid, physical, flush=True)
     observed = {}
     actual = check(
         *args, **common, byte_kv=True, byte_options=("wide", "pipe"), byte_workspace=workspace, cache_capture=observed
@@ -139,6 +146,8 @@ def main():
     )
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--sparse", action="store_true")
+    parser.add_argument("--verify-stages", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -146,6 +155,8 @@ def main():
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/prefill_34816"
     gold = torch.load(directory / "layer_05.pt", weights_only=True, mmap=True, map_location="cpu")
     options = dict(ninth_bit=not args.eight, offset_kv=not args.signed, float_options=TILED + tuple(args.stages or ()))
+    if args.sparse and (not args.stages or not {"ahead_pv", "defer"}.issubset(args.stages) or "staged" in args.stages):
+        parser.error("--sparse starts from separate conversion, ahead_pv and defer")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
@@ -175,16 +186,29 @@ def main():
             cases.append((128, 512, True))
         for start, valid, physical in cases:
             try:
-                compare(mesh, ckpt, gold, workspace, options, start, valid, physical=physical)
+                compare(
+                    mesh,
+                    ckpt,
+                    gold,
+                    workspace,
+                    options,
+                    start,
+                    valid,
+                    physical=physical,
+                    verify_stages=args.verify_stages,
+                )
             except AssertionError as failure:
                 failures.append((start, valid, physical, str(failure)))
                 print("window failure", start, valid, physical, str(failure), flush=True)
-        if args.sweep:
+        if args.sweep or args.sparse:
             from .control_speed import compare as compare_speed
 
             for visit in (5, 0):
                 data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
-                compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, stages=True)
+                if args.sweep:
+                    compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, stages=True)
+                if args.sparse:
+                    compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, sparse=options["float_options"])
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

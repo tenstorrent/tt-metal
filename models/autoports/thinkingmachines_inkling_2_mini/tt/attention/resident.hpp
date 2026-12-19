@@ -87,7 +87,20 @@ inline void ink_row_peak() {
                 vFloat p = ink_exp_probability(qk, peak, scale, c2, c3);
 #endif
                 mass = mass + p;
+#ifdef INK_THREE_PV
+                // This band's previous peak was consumed before this
+                // loop. Keep its new peak and mass in DST4. Store the
+                // first three high tiles in DST0..2 and low in DST5..7.
+                vUInt pair = as<vUInt>(ink_probability_word(p));
+                if (face < 6) {
+                    dst_reg[delta + 160] = as<vFloat>(pair << 16);
+                    dst_reg[delta] = as<vFloat>(pair & 0xffff0000u);
+                } else {
+                    dst_reg[delta] = as<vFloat>(pair);
+                }
+#else
                 dst_reg[delta] = ink_probability_word(p);
+#endif
             }
             dst_reg[128 + parity] = mass;
         }

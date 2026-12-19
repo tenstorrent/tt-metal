@@ -93,6 +93,30 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
     }
 #endif
 }
+#ifdef INK_STRIDE_PV
+#if !defined(INK_CACHE_PLANES) || !defined(INK_CACHE_REL) || !defined(INK_PREFETCH_PLANES)
+#error "Strided masks need exclusive use of the two eight-tile slots during PV"
+#endif
+// Every group of eight K values belongs to a different sparse tile.
+// Two neighboring live values are 1025 FP16 words apart. Reuse all
+// other zero words in CB59 across each page and every query block.
+__attribute__((noinline)) inline void strided_planes(
+    const uint32_t* __restrict__ src, [[maybe_unused]] uint16_t* __restrict__ pair, uint16_t* __restrict__ dst) {
+#pragma GCC unroll 4
+    for (unsigned i = 0; i < 1024; i += 8) {
+#ifdef INK_SPLIT_PV
+        auto both = __riscv_vle32_v_u32m2(src + i, 8);
+        auto high = __riscv_vnsrl_wx_u16m1(both, 16, 8);
+        auto low = __riscv_vnsrl_wx_u16m1(both, 0, 8);
+        __riscv_vse16_v_u16m1(pair + i, high, 8);
+        __riscv_vse16_v_u16m1(pair + i + 4096, low, 8);
+#else
+        auto high = __riscv_vle16_v_u16m1(reinterpret_cast<const uint16_t*>(src) + i, 8);
+#endif
+        __riscv_vsse16_v_u16m1(dst + i, 2050, high, 8);
+    }
+}
+#endif
 #ifdef INK_SPLIT_PV
 // Separate the two FP16 fields written by SFPU exactly once. Publish
 // the independent high planes first, then the eight ordinary tiles for
@@ -302,7 +326,14 @@ inline void high_product(unsigned activation, unsigned weights, unsigned base) {
     [[maybe_unused]] auto source = PlaneInput<A, B, Transpose>::address(base, activation);
     planes.reserve_back(8);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-#ifdef INK_SPLIT_PV
+#ifdef INK_STRIDE_PV
+    if constexpr (A == 8 && !Transpose) {
+        strided_planes(
+            reinterpret_cast<const uint32_t*>(source),
+            reinterpret_cast<uint16_t*>(DataflowBuffer(A).get_write_ptr() << 4) + activation * 1024,
+            reinterpret_cast<uint16_t*>(planes.get_write_ptr() << 4));
+    } else
+#elif defined(INK_SPLIT_PV)
     if constexpr (A == 8 && !Transpose) {
         split_high_probability(
             reinterpret_cast<const uint32_t*>(source),
