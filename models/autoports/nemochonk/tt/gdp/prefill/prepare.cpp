@@ -53,15 +53,26 @@ ALWI void conv() {
 #ifndef NEMO_OVERLAP_PREPARE
     cb_reserve_back(activations, 8);
 #endif
+#if NEMO_GDP_HALF == 3
+    // HiFi4 truncates the first operand. BF16 taps, unlike the
+    // binary16 projected heads, fit exactly on that side.
+    reconfig_data_format(taps, raw);
+    mul_init(taps, raw);
+#else
     reconfig_data_format(raw, taps);
     mul_init(raw, taps);
+#endif
     for (uint32_t t = 0; t < 8; ++t) {
 #ifdef NEMO_OVERLAP_PREPARE
         cb_reserve_back(activations, 1);
 #endif
         tile_regs_acquire();
         for (uint32_t i = 0; i < 4; ++i) {
+#if NEMO_GDP_HALF == 3
+            mul_tiles(taps, raw, i, t + i, i);
+#else
             mul_tiles(raw, taps, t + i, i, i);
+#endif
         }
 #ifdef NEMO_CONV_SUM
         four_sum();

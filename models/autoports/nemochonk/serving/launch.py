@@ -212,7 +212,7 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--gdp-history",
-        choices=("off", "native", "explicit"),
+        choices=("off", "native", "explicit", "nearest"),
         help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
     )
     parser.add_argument(

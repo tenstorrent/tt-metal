@@ -87,8 +87,15 @@ ALWI void conv() {
     cb_wait_front(data, 4);
 #endif
     cb_reserve_back(activated, 1);
+#if NEMO_GDP_HALF == 3
+    // HiFi4 truncates the first operand. BF16 taps, unlike the
+    // binary16 projected heads, fit exactly on that side.
+    reconfig_data_format(taps, data);
+    mul_init(taps, data);
+#else
     reconfig_data_format(data, taps);
     mul_init(data, taps);
+#endif
     tile_regs_acquire();
     for (uint32_t i = 0; i < 4; ++i) {
 #ifdef NEMO_PIPELINED
@@ -96,7 +103,11 @@ ALWI void conv() {
             cb_wait_front(data, current + 1);
         }
 #endif
+#if NEMO_GDP_HALF == 3
+        mul_tiles(taps, data, i, i == 3 ? current : i, i);
+#else
         mul_tiles(data, taps, i == 3 ? current : i, i, i);
+#endif
     }
 #ifdef NEMO_EARLY_QK
     four_sum();

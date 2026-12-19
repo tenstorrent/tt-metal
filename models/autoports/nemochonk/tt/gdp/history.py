@@ -20,9 +20,11 @@ def wide_input(path):
 
 def flags():
     mode = os.getenv("NEMO_GDP_HISTORY", "off")
-    if mode not in ("off", "native", "explicit"):
+    if mode not in ("off", "native", "explicit", "nearest"):
         raise ValueError("Unknown GDP history storage")
-    return [] if mode == "off" else [("NEMO_GDP_HALF", "1" if mode == "native" else "2")]
+    if mode == "off":
+        return []
+    return [("NEMO_GDP_HALF", {"native": "1", "explicit": "2", "nearest": "3"}[mode])]
 
 
 def enabled():

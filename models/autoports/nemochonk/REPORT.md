@@ -1,4 +1,4 @@
-Current item: Integrate column waves in release runner | Started 2026-12-19T12:43:16Z | Next: Verify history arithmetic on Blackhole | B1 32768 decode DRAM utilization: 75.585% best marked at 6.1788 ms, latest repeated control 74.794% (1797683699), best unmarked 74.754% at 6.2474 ms (1797674242)
+Current item: Align projected history rounding and convolution operand precision | Started 2026-12-19T12:45:50Z | Next: Profile long sparse attention arrivals and GDP controls | B1 32768 decode DRAM utilization: 75.585% best marked at 6.1788 ms, latest repeated control 74.794% (1797683699), best unmarked 74.754% at 6.2474 ms (1797674242)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2232,3 +2232,11 @@ Preemptions 0, recomputed prompt tokens 0.
 Column waves launcher (.04 h estimate, .021 h implementation) exposes 24/32/40/48 first-wave pages only with the tested 48k sparse delay. Upper estimate .065 ms from marked trial. Still off until the unmarked comparison and integrated checks.
 
 T128 planes experiment after pulse (.35 agent h estimated, .05 board h). Move selected low-plane expert traffic from weight workers to activation workers after the initial five groups. Estimated 0–1.3 ms at 460 GB/s. 75 offline builds, 262 short and 1018 long snapshots, 953 worker bodies and 2016 mappings preserved. 112 actors, 47 plans and five dropped signals per candidate tested the new handoff.
+
+### Native exponent history with corrected projection rounding
+
+423 + 8 CPU checks on a36d1a3625f. Reuse the 10-fraction-bit SFPU nearest-even operation on each active W1 destination tile before binary16 packing. Swap convolution operands, retaining ten significant fraction bits of the W1 signal while multiplying by an exact BF16 tap. Checkpoint bounds and exponent rescaling unchanged. No weight, tensor or packet growth. Expected precision gain conditional on the normal probe in both directions. Tiny binary16 inputs can still flush, so the model also needs direct validation. Expect an added 32 vectors per projection tile, about 0.15–0.30 µs per tile at 6–12 instructions per vector and 1.35 GHz, roughly 20–50 µs across 32 GDP layers at 4–5 W1 tiles apiece in decode before overlap. Estimate .12 h CPU. 72 Blackhole builds passed in 24 pack/math/unpack triplets, including cached, unpaired, short, B1, B16 and the paired history reader. Off by default.
+
+1797684131 (.0247 h) twin-pack on recorded 811008, eight layers, all heads and rank-local IDs exact versus single-sender full selection. 6.9617 ms per 512 rows including index readback. Mesh last index arrivals 4.502–5.391 ms dominate. 1797684248 (.0386 h), paired direct rank windows T4096 split at 512, 35 exact update, residual and normalized comparisons across seven prefixes 32768–1044480. Continue long-window checks.
+
+1797684220 (.0076 h) B16 sender releases L70 and L36 with exact controls and unchanged inactive lanes. Staging (2) 100.103/100.119 µs vs 101.322/101.543 before and 101.693/101.469 after. Direct (1) 100.972/101.113, gather (3) 100.492/100.698. Push (4) 110.481/110.523 and replicate (5) 114.175/114.595 lose. Projected .045 ms gain per step, test unmarked against the 40-step route snapshot.

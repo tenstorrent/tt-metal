@@ -147,6 +147,11 @@ void kernel_main() {
                 }
             }
 #endif
+#if NEMO_GDP_HALF == 3
+            if (!pass) {
+                nearest_history(groups);
+            }
+#endif
             tile_regs_commit();
 #ifdef NEMO_FLUSH_COLS
             cb_reserve_back(y, groups);

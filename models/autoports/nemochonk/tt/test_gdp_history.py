@@ -54,7 +54,7 @@ class HistoryTest(unittest.TestCase):
             self.assertIs(history.unpack(t), t)
             self.assertIs(history.tap_parameters(t), t)
             self.assertEqual(history.flags(), [])
-        for mode, value in [("native", "1"), ("explicit", "2")]:
+        for mode, value in [("native", "1"), ("explicit", "2"), ("nearest", "3")]:
             with patch.dict(os.environ, NEMO_GDP_HISTORY=mode):
                 self.assertEqual(history.flags(), [("NEMO_GDP_HALF", value)])
         with patch.dict(os.environ, NEMO_GDP_HISTORY="auto"):

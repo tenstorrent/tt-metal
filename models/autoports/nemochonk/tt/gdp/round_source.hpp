@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(NEMO_ROUND_SOURCES) && defined(TRISC_MATH)
+#if (defined(NEMO_ROUND_SOURCES) || NEMO_GDP_HALF == 3) && defined(TRISC_MATH)
 // As in ckernel_sfpu_conversions.h, round ties to even before the
 // next unpack. FPU source registers retain 10 fraction bits.
 template <uint32_t steps>

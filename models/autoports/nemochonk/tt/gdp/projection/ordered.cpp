@@ -110,6 +110,9 @@ void kernel_main() {
 #endif
                 cb_pop_front(w, chunk);
             }
+#if NEMO_GDP_HALF == 3
+            nearest_history(m * (c + 1 < up ? columns_per_slice : 1));
+#endif
             tile_regs_commit();
 #if defined(NEMO_OVERLAP_X) || defined(NEMO_PUBLISH_X)
             if (!c) {

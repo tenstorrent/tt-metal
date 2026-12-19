@@ -306,7 +306,7 @@ class TestDispatch(unittest.TestCase):
 
         with patch.dict(os.environ, NEMO_GDP_HISTORY="native"):
             self.assertEqual(weight_environment(options([]))["NEMO_GDP_HISTORY"], "off")
-        for mode in ("off", "native", "explicit"):
+        for mode in ("off", "native", "explicit", "nearest"):
             cfg = options(flags(options(["--gdp-history", mode])))
             self.assertEqual(cfg.gdp_history, mode)
             self.assertEqual(weight_environment(cfg)["NEMO_GDP_HISTORY"], mode)

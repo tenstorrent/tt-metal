@@ -57,6 +57,9 @@ void kernel_main() {
             }
             cb_pop_front(2, m * chunk);
         }
+#if NEMO_GDP_HALF == 3
+        nearest_history(m * up);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t c = 0; c < up; ++c) {
