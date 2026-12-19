@@ -198,7 +198,7 @@ class LocalTopK:
         # grammar fold (FoldedMask, version 3 only): the packed mask the next call applies (consumed by that call)
         self.pending_mask = None
         # TTSampling may call (x, k, packed=True) -> (values and indices in one bf16 [1,1,32,64], None), gathered once
-        # (NEMOCHONK_SAMPLER_AG=one, version 3 only; opt-in until its device check passes)
+        # (NEMOCHONK_SAMPLER_AG=one, the default since job ag1; version 3 only)
         self.packed = ag_one_enabled() and self.version == 3
 
     def _program(self, tiles, masked=False, packed=False):
@@ -288,8 +288,10 @@ class LocalTopK:
 
 
 def ag_one_enabled() -> bool:
-    # NEMOCHONK_SAMPLER_AG=one: LocalTopK values + indices in one tensor, one all-gather (opt-in)
-    return os.environ.get("NEMOCHONK_SAMPLER_AG", "two") == "one"
+    # LocalTopK values + indices in one tensor, one all-gather; default since job ag1 (08c4ed5dbaf: packed output
+    # bit-exact on 7 cases, same tokens as two gathers over 10 sets, test_sampler_card PASS alone and with the fold,
+    # test_draw PASS; traced step 99.3 -> 93.0 us). NEMOCHONK_SAMPLER_AG=two keeps two all-gathers
+    return os.environ.get("NEMOCHONK_SAMPLER_AG", "one") == "one"
 
 
 def topk_enabled() -> bool:
