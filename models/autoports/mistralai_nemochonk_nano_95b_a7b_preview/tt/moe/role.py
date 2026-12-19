@@ -55,6 +55,8 @@ SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS", 
 # moe_tailag (bf2f649: test_moe_ffn B=1 PASS, z identical, 93.1 -> 90.5 us/program), moe_rows2 (with SFPU rows 87.9) and
 # moe_stepab (b404fa1: test_decode_step B=1 accuracy identical, 5.469 -> 5.309 ms/step). NEMO_MOE_TAIL_AG=0 turns it off.
 TAIL_AG = os.environ.get("NEMO_MOE_TAIL_AG", "1") == "1"
+# NEMO_MOE_PHASE_PROF=1 (diagnostic): the expert TRISCs record per-thread phase cycles (moe_expert_role.cpp)
+PHASE_DEFINES = [("MOE_PHASE_PROF", "1")] if os.environ.get("NEMO_MOE_PHASE_PROF", "0") == "1" else []
 
 
 def tail_ag(R, RT, TP):
@@ -451,7 +453,7 @@ class MoEDecode:
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING},
-            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES),
+            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES,
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
         # ---- COMBINE

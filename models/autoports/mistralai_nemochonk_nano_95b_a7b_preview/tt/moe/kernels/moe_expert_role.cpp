@@ -264,6 +264,20 @@ void kernel_main() {
     cb_reserve_back(cb_y, RT * K);
     tr.mark(0x301);
     uint32_t wwait = 0;
+#ifdef MOE_PHASE_PROF
+    // per-thread phase cycles (value records after the weight wait): W1 + activation + pack a, y += a W2, time in
+    // tile_regs_acquire (math waiting for the packer), time in tile_regs_wait (packer waiting for math)
+    uint32_t p_w1 = 0, p_w2 = 0, p_acq = 0, p_rw = 0, p_t = 0;
+#define MOE_T0() (p_t = ncf::wall_clock_lo())
+#define MOE_ACC(v) (v += ncf::wall_clock_lo() - p_t)
+#define MOE_ACQ() do { const uint32_t q0 = ncf::wall_clock_lo(); tile_regs_acquire(); p_acq += ncf::wall_clock_lo() - q0; } while (0)
+#define MOE_RWAIT() do { const uint32_t q0 = ncf::wall_clock_lo(); tile_regs_wait(); p_rw += ncf::wall_clock_lo() - q0; } while (0)
+#else
+#define MOE_T0() ((void)0)
+#define MOE_ACC(v) ((void)0)
+#define MOE_ACQ() tile_regs_acquire()
+#define MOE_RWAIT() tile_regs_wait()
+#endif
     for (uint32_t k = 0; k < nu; ++k) {
         cb_wait_front(cb_ctl, 1);
         const uint32_t mask = read_tile_value(cb_ctl, 0, 0);
@@ -275,6 +289,7 @@ void kernel_main() {
             wwait += ncf::wall_clock_lo() - t0;
         }
         // ---- a = act(x W1^T) * w  (per row tile, both units)
+        MOE_T0();
         cb_reserve_back(cb_a, U * RT);
         pack_reconfig_data_format(cb_a);
         for (uint32_t rt = 0; rt < RT; ++rt) {
@@ -286,7 +301,7 @@ void kernel_main() {
             if constexpr (HIFI) {
                 MATH((ncf_mm::pm_init<true>(1)));
             }
-            tile_regs_acquire();
+            MOE_ACQ();
             for (uint32_t u = 0; u < U; ++u) {
                 if constexpr (HIFI) {
                     UNPACK((llk_unpack_AB_custom_mm<false>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, K, 1)));
@@ -303,7 +318,7 @@ void kernel_main() {
                 MATH(moe_sfpu::act_w_round<moe_sfpu::it_for<R>>(u, U));
             }
             tile_regs_commit();
-            tile_regs_wait();
+            MOE_RWAIT();
             for (uint32_t u = 0; u < U; ++u) {
                 pack_tile<true>(u, cb_a, rt * U + u);
             }
@@ -311,6 +326,8 @@ void kernel_main() {
         }
         cb_push_back(cb_a, U * RT);
         cb_wait_front(cb_a, U * RT);
+        MOE_ACC(p_w1);
+        MOE_T0();
         // ---- y += a W2^T
         pack_reconfig_data_format(cb_y);
         for (uint32_t rt = 0; rt < RT; ++rt) {
@@ -342,13 +359,13 @@ void kernel_main() {
                 custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
                 pack_reconfig_l1_acc(1);
                 for (uint32_t hf = 0; hf < 2; ++hf) {
-                    tile_regs_acquire();
+                    MOE_ACQ();
                     for (uint32_t u = 0; u < U; ++u) {
                         custom_mm_block<CMP>(cb_a, cb_w, rt * U + u, u * nemo_moe::UNIT_TILES + K + hf * HALF, 0, 1,
                                              HALF);
                     }
                     tile_regs_commit();
-                    tile_regs_wait();
+                    MOE_RWAIT();
                     for (uint32_t t = 0; t < HALF; ++t) {
                         pack_tile<true>(t, cb_y, rt * K + hf * HALF + t);
                     }
@@ -358,6 +375,7 @@ void kernel_main() {
                 custom_mm_block_uninit<CMP>(cb_y);
             }
         }
+        MOE_ACC(p_w2);
         cb_pop_front(cb_a, U * RT);
         cb_pop_front(cb_wt, RT);
         cb_pop_front(cb_w, BLK);
@@ -365,5 +383,11 @@ void kernel_main() {
     cb_push_back(cb_y, RT * K);
     tr.mark(0x302);
     tr.mark(0x10000000u | (wwait >> 4));  // value record: weight wait, 16-cycle units
+#ifdef MOE_PHASE_PROF
+    tr.mark(0x10000000u | (p_w1 >> 4));
+    tr.mark(0x10000000u | (p_w2 >> 4));
+    tr.mark(0x10000000u | (p_acq >> 4));
+    tr.mark(0x10000000u | (p_rw >> 4));
+#endif
 #endif
 }
