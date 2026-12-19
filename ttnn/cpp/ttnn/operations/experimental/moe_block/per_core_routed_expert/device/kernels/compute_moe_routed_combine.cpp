@@ -17,6 +17,7 @@
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
 #include "combine_order.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -50,7 +51,10 @@ void kernel_main() {
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {
-        cbmeta.wait_front(1);
+        {
+            DeviceZoneScopedN("CC-META");
+            cbmeta.wait_front(1);
+        }
         uint32_t kq = 0;
         UNPACK(({
             asm volatile("fence" ::: "memory");  // Blackhole: the meta page was written by the reader (another RISC)
@@ -69,7 +73,11 @@ void kernel_main() {
             tilize_init(cb_rows, DB, cb_y);
             cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
             for (uint32_t q = 0; q < kq; ++q) {
-                cbrows.wait_front(DB);
+                {
+                    DeviceZoneScopedN("CC-ROWS");
+                    cbrows.wait_front(DB);
+                }
+                DeviceZoneScopedN("CC-TIL");
                 tilize_block(cb_rows, DB, cb_y, 0, q * DB);
                 cbrows.pop_front(DB);
             }
@@ -80,6 +88,7 @@ void kernel_main() {
             reconfig_data_format(cb_y, cb_weights);
             pack_reconfig_data_format(cb_out);
             matmul_init(cb_weights, cb_y);
+            DeviceZoneScopedN("CC-MM");
             cbo.reserve_back(DB);
             tile_regs_acquire();
             for (uint32_t q = 0; q < kq; ++q) {

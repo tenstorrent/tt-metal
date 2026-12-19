@@ -23,6 +23,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "combine_order.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -282,7 +283,11 @@ void kernel_main() {
         const uint32_t kq = npairs == 0 ? 1 : (npairs + 31) / 32;
         const bool ahead = kq * NB <= ROW_SLOTS;  // all of tile n's K tiles fit in the row CB at once
         if (ahead) {
-            cbrows.reserve_back(kq * NB * DB);
+            {
+                DeviceZoneScopedN("CR-RES");
+                cbrows.reserve_back(kq * NB * DB);
+            }
+            DeviceZoneScopedN("CR-ISSUE");
             const auto& cb = get_local_cb_interface(cb_rows);
             uint32_t dst = cbrows.get_write_ptr();
             for (uint32_t b = 0; b < NB; ++b) {
@@ -310,9 +315,13 @@ void kernel_main() {
             read_routing(n % 2);
         }
         if (n + 1 < total) {
+            DeviceZoneScopedN("CR-BUILD");
             npairs = build(n + 1);
         }
-        noc.async_read_barrier();
+        {
+            DeviceZoneScopedN("CR-BAR");
+            noc.async_read_barrier();
+        }
         asm volatile("fence" ::: "memory");
         if (ahead) {
             for (uint32_t k = 0; k < kq * NB; ++k) {  // a push wraps only when it ends at the CB's end

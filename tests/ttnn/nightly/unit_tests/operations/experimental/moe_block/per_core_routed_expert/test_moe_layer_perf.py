@@ -307,6 +307,11 @@ def test_moe_back_perf(mesh_device, device_params, rows):
         host = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
         return hashlib.sha1(host.view(torch.int16).numpy().tobytes()).hexdigest()[:16]
 
+    if os.environ.get("MOE_BACK_EAGER"):  # device-profiler runs: plain calls, no trace
+        for fn in (combine, back, combine, back):
+            fn()
+            ttnn.synchronize_device(mesh_device)
+        return
     sums = {"combine": digest(combine()), "back": digest(back())}
     ms_c = traced_ms(mesh_device, combine)
     ms_b = traced_ms(mesh_device, back)
