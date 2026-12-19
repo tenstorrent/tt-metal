@@ -636,3 +636,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   1600 B=2 steps from 21400, no hang; the pre-fix root 8aff7cec027 hangs on demand at B=1 44100 with the served
   signature. A CPU audit of every per-core protocol decision in the QSA kernel found no other group-disagreement
   hazard. QSA_HUBZLATE (hub zeroes its gather buffer after GO) bit-identical, −3 to −6 µs per QSA program.
+- 00:30Z served root 867fed8083b (hang fix, KVSTATE, HUBZLATE, prefill GDN prologue + owned all-reduce semaphores;
+  max-model-len 122880, buckets 1, 32) validated: time_decoder B=1 4K 11.65 ms traced / 12.02 served loop, B=32 4K
+  39.64 / 36.40, B=1 at 44100 (old hang window) 12.12 / 12.46; cold warm-up 427 s; **128/128 TTFT 0.16 s, 85.1
+  tok/s/user**; tokenization parity 0 mismatches; churn coherent; L1 margin 14.9 KB. deepswe-short #3 running on it.
