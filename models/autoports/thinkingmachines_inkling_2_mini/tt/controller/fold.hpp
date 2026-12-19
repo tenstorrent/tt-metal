@@ -61,6 +61,9 @@ static __attribute__((noinline)) void fold_terms(
                 auto skip = __riscv_vmsne_vx_u16m8_b2(col, lane, n);
                 auto data = __riscv_vmerge_vxm_u16m8(v, 0, skip, n);
                 __riscv_vse16_v_u16m8(dst + lane / 4 * 1024 + lane % 4 * n, data, n);
+                // Keep one m8 result live at a time. Overlapping two
+                // here spills a predicate and reloads it on every face.
+                asm volatile("" ::: "memory");
             }
 #else
             for (unsigned r = 0; r < rows; ++r) {

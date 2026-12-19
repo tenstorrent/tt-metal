@@ -1407,3 +1407,14 @@ first controlled visit, two other controlled visits, two early plain
 visits and two late visits in the scaled compact decoder comparison.
 Estimate 0.12 agent h and 0.025 device h. Host checks cover 5,760
 schedule combinations and all 56 planned decoder launches.
+
+Assembly check for the B2 and B4 path found a predicate spill in both
+mask builders. The 24-tile WO and two 36-tile down projections reloaded
+the eighth mask 384 times per controlled visit on down owners. A
+compiler store barrier keeps only one m8 result live and removes the
+vsm.v and vlm.v instructions without a hardware fence. This also
+removes two vector configuration changes per face. Estimate up to
+1–3 µs from 1,152 avoided issues and the shorter setup per block.
+The multirow trial includes this change. Thirty offline builds and
+ten more after the barrier passed, plus eight PACK assembly variants.
+About 0.10 agent h for integration, inspection and checks.
