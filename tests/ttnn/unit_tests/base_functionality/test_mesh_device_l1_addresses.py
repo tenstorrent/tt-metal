@@ -8,6 +8,7 @@ the L1 allocator base (ttnn.get_allocator_base_address)."""
 import torch
 
 import ttnn
+from conftest import requires_hybrid_allocator
 
 
 def _l1_tensor(device, width):
@@ -44,4 +45,25 @@ def test_lowest_occupied_compute_l1_address(device):
     ttnn.deallocate(b)
     assert device.lowest_occupied_compute_l1_address() == low_a
     ttnn.deallocate(a)
+    assert device.lowest_occupied_compute_l1_address() == before
+
+
+@requires_hybrid_allocator
+def test_lowest_occupied_compute_l1_address_includes_per_core_allocation(device):
+    core = ttnn.CoreCoord(1, 0)
+    shape = (1, 1024)
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), list(shape), ttnn.ShardOrientation.ROW_MAJOR
+    )
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    memory_config.experimental_set_per_core_allocation(True)
+
+    before = device.lowest_occupied_compute_l1_address()
+    tensor = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, device, memory_config)
+    (coord,) = tensor.device_coords()
+    address = tensor.experimental_per_core_buffer_address(coord, core)
+    assert before is None or address < before
+    assert device.lowest_occupied_compute_l1_address() == address
+
+    ttnn.deallocate(tensor)
     assert device.lowest_occupied_compute_l1_address() == before
