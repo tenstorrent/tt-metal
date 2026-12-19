@@ -276,6 +276,18 @@ class Gemma4Prefill:
                 None if L is None else {k: self.pf_norm.gamma_tile(L[k]) for k in ("post_attn", "post_ff")}
                 for L in self.w.layers
             ]
+        # q/k/v epilogue as one row-local op (tt/pf_qkv.py, kernels/pf_qkv_*): heads, per-head RMSNorm, RoPE in fp32,
+        # one rounding to bf16; replaces nlp_create_qkv_heads, 3 rms_norms, 2 rotary_embedding_hf and the casts. Off by
+        # default (GEMMA4_PREFILL_PF_QKV=1); needs bf16 q/k/v and a bf16 KV cache (falls back otherwise)
+        self.pf_qkv = None
+        if os.environ.get("GEMMA4_PREFILL_PF_QKV", "0") == "1" and self.qkv_dtype == ttnn.bfloat16:
+            from .pf_qkv import PrefillQKV
+
+            self.pf_qkv = PrefillQKV(dev, self.cfg.eps)
+            self.qkv_g = [
+                None if L is None else {k: self.pf_qkv.gamma_tile(L[k]) for k in ("q_norm", "k_norm")}
+                for L in self.w.layers
+            ]
         self._views = {}
         self._whole_tabs = {}  # per pass: whole-pass fill tables, keyed by the segments' tables
         # restore of the cached rows below a segment's start in its first tiles: the head-tile patch kernel
@@ -569,7 +581,9 @@ class Gemma4Prefill:
         return out
 
     def _rope(self, positions):
-        kw = dict(dtype=self.qkv_dtype, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+        # the fused q/k/v epilogue reads fp32 tables (exact HF cos/sin)
+        dt = ttnn.float32 if self.pf_qkv is not None else self.qkv_dtype
+        kw = dict(dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
         return {full: tuple(ttnn.from_torch(t, **kw) for t in cs) for full, cs in self._rope_host(positions).items()}
 
     # ------------------------------------------------------------------ layer
@@ -600,6 +614,18 @@ class Gemma4Prefill:
         self._t("norm_in")
         q = self._mm(xn, L["wq"], dtype=self.qkv_dtype)
         k = self._mm(xn, L["wk"], dtype=self.qkv_dtype)
+        kv_dtype = kv_i[0].dtype  # the cache's dtype (bf16 or bfloat8_b)
+        if self.pf_qkv is not None and kv_dtype == ttnn.bfloat16:
+            v = k if full else self._mm(xn, L["wv"], dtype=self.qkv_dtype)
+            self._t("qkv_mm")
+            ttnn.deallocate(xn)
+            cos, sin = rope[full]
+            G = self.qkv_g[i]
+            qr, k8, v8 = self.pf_qkv(q, k, v, G["q_norm"], G["k_norm"], cos, sin, nq, nkv, hd)
+            for t in (q, k) if full else (q, k, v):
+                ttnn.deallocate(t)
+            self._t("qkv_epilogue")
+            return self._attn_ffn(i, x, segs, kv_i, tables, qr, k8, v8)
         if full:
             self._t("qkv_mm")
             ttnn.deallocate(xn)
@@ -628,6 +654,8 @@ class Gemma4Prefill:
         ttnn.deallocate(vh)
         self._t("qkv_norm")
         cos, sin = rope[full]
+        if cos.dtype != qn.dtype:  # fp32 tables of the fused epilogue (bfloat8_b cache falls back here)
+            cos, sin = ttnn.typecast(cos, qn.dtype), ttnn.typecast(sin, qn.dtype)
         qr = ttnn.experimental.rotary_embedding_hf(qn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(qn)
         if qr.dtype != ttnn.bfloat16:
@@ -637,7 +665,6 @@ class Gemma4Prefill:
         kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(kn)
         self._t("rope")
-        kv_dtype = kv_i[0].dtype  # the cache's dtype (bf16 or bfloat8_b)
         k8 = self._to_cache_dtype(kr, kv_dtype)
         if k8 is not kr:
             ttnn.deallocate(kr)
@@ -645,7 +672,18 @@ class Gemma4Prefill:
         if v8 is not vn:
             ttnn.deallocate(vn)
         self._t("kv_cast")
+        return self._attn_ffn(i, x, segs, kv_i, tables, qr, k8, v8)
 
+    def _attn_ffn(self, i, x, segs, kv_i, tables, qr, k8, v8):
+        """Rest of layer i from the attention inputs: K/V fill, SDPA, o projection, residual norms, MLP."""
+        cfg = self.cfg
+        L = self.w.layers[i]
+        V = self.vec[i]
+        full = cfg.is_full(i)
+        hd = cfg.head_dim(i)
+        nkv = cfg.kv_heads(i)
+        nq = cfg.n_heads
+        pfn = self.pf_norm
         kc, vc, fk, fv, bs = self._views_for(kv_i, full)
         multi = len(segs) > 1
         outs = []
