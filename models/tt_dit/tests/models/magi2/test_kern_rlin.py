@@ -216,8 +216,8 @@ def _agmm_sweep(b, name, kl, n, glu, cs, candidates):
     ref0 = [dev0(t) for t in ref]
     b.free(ref)
     results = []
-    for mb, kb, nb, mcast, gy in candidates:
-        sh, sw = subblock(mb, nb)
+    for mb, kb, nb, mcast, gy, *sub in candidates:
+        sh, sw = sub[0] if sub else subblock(mb, nb)
         cfg = mm_config(mb, kb, nb, sh, sw, grid.x, gy)
         tag = f"agmm {name} blocks ({mb},{kb},{nb}) sub ({sh},{sw}) grid {grid.x}x{gy} mcast {mcast}"
         try:
@@ -280,7 +280,9 @@ def test_rlin_agmm_sweep(mesh_device, precision, linear):
         cands = [(mb, kb, nb, mc, 9) for mb in (4, 8, 10, 16) for kb in (4, 8, 16) for nb in (3, 6) for mc in (False, True)]
         _agmm_sweep(b, "qkv", *QKV, False, [1536, 32], cands)
     else:  # 172 N tiles (86 swiglu pairs): 20 a core on 9 rows
-        cands = [(mb, kb, nb, mc, 9) for mb in (2, 4, 6, 8) for kb in (4, 8) for nb in (4, 10, 20) for mc in (False, True)]
+        # a core's whole N width (20) in one block: in0 read once (first sweep: (8, 8, 20) sub (1, 4) best)
+        cands = [(mb, kb, 20, mc, 9, sub) for mb in (8, 10, 12, 16) for kb in (4, 8) for mc in (False, True)
+                 for sub in ((1, 4), (2, 2))]  # fmt: skip
         _agmm_sweep(b, "upgate", *UPGATE, True, None, cands)
 
 
