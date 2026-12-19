@@ -17150,6 +17150,50 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
   tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
+- **GCL5-FB (2026-12-18, §2.76): the full-b addcmul on the Galaxy at S 4096 (release blocker).** Galaxy 291967 (tree
+  c0c563062ae, ABBA one process per side): flux_o_n8_full (axis 0, K 3072, N' 384, b full [S, N'], s 0.5, no bias) at S
+  4096: bf8_b weight 440.6 us vs tt_dit's 414.6 (1.063); bf16 441.6 vs tt_dit 442.5 (0.998) but vs the head's route
+  (all_gather_matmul then ttnn.addcmul) 412.1 (1.072), the one cell above the route (every other bf16 cell 0.93-0.98;
+  on bf8 the route crashes: ttnn.addcmul takes one dtype). The plan is the same with and without the addcmul (FusedAG
+  6 x 8, one chunk) and cost2d prices the addcmul at about +1 us, so the full-b reads (a and b [4096, 384] per die, in
+  <= 1 KiB NoC1 pieces on the in0 RISCs during the gather) cost some 30-50 us cost2d does not see. Landing decision
+  (coordinator, 2026-12-18): item 41 landed (9f59aa13f42) with this cell, since the head's route breaks the native bar
+  and crashes on bf8; the cell must reach <= tt. Next: Galaxy 295308 (the same shapes at S 1024 / 2048 / 4096, with and
+  without the addcmul) splits the plain AG's gap from the addcmul's cost; then the in0 RISC's full-b reads during the
+  gather priced from first principles (issue rate, NoC1 pieces, DRAM share) and the pick or the kernel fixed.
+  Diagnosis (Galaxy 295321 / 295535 / 295752, bh-glx-110-a09u14, trees 3be9bc1e4f7 / 3aaf5503051 with timing hooks
+  TERN_NORD / TERN_NOPASS and the plan log CCL_PLAN_LOG): the addcmul's own cost is small (reads ~6 us, pass 3-9 us;
+  about +12 us in either plan); the gap is the FusedAG plan. The device picks one of two: A, 2D grid 6 x 8 (pcn 2, sh 1
+  sw 2) leaving a free column, gather senders on NoC0 (t_pkt 0.210); B, 12 x 8 (pcn 1, sh 4 sw 1), senders on NoC1 (t_pkt
+  0.227). B is taken for every bf8 arm and for bf16 with s != 1, A for bf16 plain / s 1 (the planner's t_amm of the two
+  within 2-10 us). Forced (AMM_2D_FORCE, 295752): B costs a constant 48-52 us over A in every arm (bf16 plain 381.1 vs
+  433.0, the cell 392.7 vs 441.5; bf8 plain 380.7 vs 432.4, the cell 393.1 vs 441.0); with A the cell is 0.917 (bf16) /
+  0.940 (bf8) x tt_dit and 0.952 x the head's route, and bf8 plain 0.930 x tt_dit_plain. Not harvest-dependent (the
+  plan is the same offline under four Galaxy column maps; geometry and choose_workers take the model columns); the
+  device ranks A and B differently from the offline harness through the die's calibrated clock contour (§2.10, by
+  design). Cause: B's NoC1 senders share NoC1 with the 2D program's own flows (the in0 senders' x reads, 25 MB per die
+  in <= 1 KiB pieces, the row multicast, the addcmul reads), which choose_workers does not count (its shared-link check
+  covers the RX doors' links only). The term (the 2D program's NoC1 flows in the sender NoC's max-min fill, capped at
+  bytes per call / t_matmul) is owned by GCL8 (GCL6's formulation, the same mechanism as GCL6-1's q_gdn_out); GCL5
+  verifies this cell on the Galaxy when it lands (the M1 price: release blocker, target B >= A + ~52 us on this cell).
+  GCL5-FB-2 (offline vs device agreement; resolved): the offline harness planned 6 x 8 everywhere because its ccl
+  ring kept the default compute grid fx = 11 on the Galaxy (ring.fx / fy unset for plat=glx) and synthetic eth
+  channels; the device's grid is 12 x 10 (compute_with_storage_grid_size). With cfx / cfy 12 x 10 and the real axis-0
+  channels (ceth from the cluster yaml; GCL8's scratchpad/gcl8/krn/krn_audit_hall.cpp) the harness reproduces the
+  device's plan logs exactly (A 6 x 8 NoC0 0.2100, B 12 x 8 NoC1 0.2270; the unforced bf8 pick B, priced 330.5 vs A's
+  396.9). The clock contour was not the cause (the harness's 75 W and default contours both kept 6 x 8 with fx = 11);
+  the harness can also load a die's cached contour (contour=<file>) where one is captured.
+  CLOSED (2026-12-19, tcheda/automatmul-gcl5fb2 64b2f5bd5e4 = 04e032f8060 + GCL8's ef4f112fc9e): the fused addcmul is
+  offered on the transposed FusedAG (ccl plan_2d's kw.tr no longer excludes epi.tern; amm_tern.h reads its block from
+  runtime args and mm2d's add_tern uses the logical block; in the transposed program the in0 senders' operand reads
+  stay on NoC1 in <= 1 KiB pieces (AMM_RD1) and the receivers read whole tiles on NoC0, which carries no acked write:
+  RVL SAFE fabric on), with GCL8's Galaxy rule (no shared sender placement on either NoC). The cell picks transposed
+  12 x 4 / 12 x 6 with NoC0 senders. Galaxy 295964 (bh-glx-110-a09u08): flux_o_n8_full S 4096 bf16 367.3 us (0.812 x
+  tt_dit 452.1, 0.935 x the route 392.8), bf8 361.7 (0.849 x tt_dit 425.8); S 1024 0.72 / 0.73 x tt_dit; wan_o_n8 0.65 -
+  0.79 x tt_dit, 0.91 - 0.93 x the route; the addcmul +1.6 - 4.5 us over plain. Under CCL_TR=2 (debug hook: the
+  transposed plan wherever one exists) test_automatmul_ccl_addcmul.py's fused ring cases 44 passed and the 100k race
+  (fused_flux_full, fused_row; axes 0 and 1; both NoCs, planted check) clean. Audit 40 cases / 246 programs (10
+  transposed) doors OK, RVL SAFE, K18 OK; INT gates vs head 47dc62b97b8: 0 / 332, 0 / 498, 551 identical, krn diff 0.
 
 ## 5. Contradictions between sources (latest state)
 
