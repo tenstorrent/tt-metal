@@ -17,7 +17,6 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "combine_order.hpp"
-#include "api/debug/kernel_profiler.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
@@ -87,11 +86,7 @@ void kernel_main() {
             for (uint32_t j = start; j < start + count; ++j) {
                 const uint32_t u = Order::unit(ring_index, k, j);
                 for (uint32_t b = 0; b < DT / DB; ++b) {
-                    {
-                        DeviceZoneScopedN("CW-WAIT");
-                        cbo.wait_front(DB);
-                    }
-                    DeviceZoneScopedN("CW-WR");
+                    cbo.wait_front(DB);
                     for (uint32_t i = 0; i < DB; ++i) {
                         noc.async_write(
                             cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
@@ -127,11 +122,7 @@ void kernel_main() {
     for (uint32_t batch = 0; batch < num_batches; ++batch) {
         for (uint32_t u = batch * UB + start; u < batch * UB + start + count; ++u) {
             for (uint32_t b = 0; b < DT / DB; ++b) {
-                {
-                    DeviceZoneScopedN("CW-WAIT");
-                    cbo.wait_front(DB);
-                }
-                DeviceZoneScopedN("CW-WR");
+                cbo.wait_front(DB);
                 for (uint32_t i = 0; i < DB; ++i) {
                     noc.async_write(cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
                 }
