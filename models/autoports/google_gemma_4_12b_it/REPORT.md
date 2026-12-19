@@ -155,6 +155,7 @@ preemptions and 0 host-sampled decode steps):
 | GPQA-198 (027c884b645) | 3796 s | 15.7 (mean batch per step) / 16 | 42.4 | 647 | 0% | 0.3% |
 | tau2, 3 domains, thinking kept (027c884b645) | 5822 s | 9.1 (mean batch per step) / 10 | 36.5 | 320 | 85.6% | 20.2% |
 | MMLU-Pro 800 (c651c24e994) | 7830 s | 15.7 (mean batch per step) / 16 | 43.1 | 677 | 0.1% | 0.6% |
+| AIME 2026 x4 (c651c24e994) | 3232 s | up to 16 (120 requests) | 42.8 | 600 | 0.8% | |
 
 Per running request the evals run at 38-42 tok/s with 9-16 requests (the 16-user bucket's ~21 ms step plus prefill
 chunks between steps) and 63.5 tok/s with 1-2 (swe-short), against 64.6 tok/s at 1 user in the benchmark.
