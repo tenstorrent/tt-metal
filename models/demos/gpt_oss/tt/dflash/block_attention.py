@@ -22,7 +22,7 @@ while QKV runs) with the rows sharing the reads:
     (kv head, slice) on one core (ba_compute_ba3.cpp): each K / V tile is read once and unpacked once for both tiles (no
     partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 chunks per group
     (BA3_G, default 8).
-  - BA_PIPE (with BA_FIXM): the compute kernel issues group g + 1's scores / exps before group g's P . V,
+  - BA_FIXM (the narrow lanes and the batch-1 verify): the compute kernel issues group g + 1's scores / exps before group g's P . V,
     so the pack thread's SFPU exps overlap the P . V matmuls (cb_p holds 2 groups); the same results bit for bit.
 """
 
@@ -219,20 +219,14 @@ class BlockAttention:
         lane_pipe = getattr(
             self, "lane_pipe", False
         )  # (DFLASH_BA_LANE_PIPE: narrow lanes use the FIXM / PIPE base kernel)
-        fixm = os.environ.get("BA_FIXM", "0") == "1" or lane_pipe  # (fixed score reference after group 0)
-        # (img_ba3) BA_FIXM_GUARD: the ba3 overflow guard (BA3_MARGIN, BA3_NORM) on the base kernel's FIXM / PIPE path
-        fixm_guard = os.environ.get("BA_FIXM_GUARD", "0") == "1" or (
-            lane_pipe and os.environ.get("DFLASH_BA_LANE_PIPE_GUARD", "1") == "1"
-        )
-        # (tq2: always pipelined; img_ba3: the windowed / drafter instances ignore BA_PIPE instead of asserting)
-        pipe = (
-            (os.environ.get("BA_PIPE", "0") == "1" or lane_pipe) and not self.tq2 and not self.swin and not self.uniform
-        )
+        # (fixed score reference after group 0, raised by a margin of 32, partials re-referenced before the merge
+        # tree; pipelined: group g + 1's scores / exps before group g's P . V)
+        fixm = pipe = lane_pipe
         if self.b1att is not None:  # (img_b1att, DFLASH_B1ATT=1)
             assert not self.tq2 and not self.swin and not self.uniform and not self.tt_users and user is None
             cap, G = self.b1att["cap"], self.b1att["G"]
-            fixm = fixm_guard = pipe = True
-        assert not pipe or fixm, "BA_PIPE: needs BA_FIXM"
+            fixm = pipe = True
+        assert not fixm or not (self.tq2 or self.swin or self.uniform), "the fixed-reference loop: full-attention base kernel"
         # DFLASH_BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
         # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
         # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
@@ -386,10 +380,6 @@ class BlockAttention:
             reader_common += [pn[w] | (pn[w + 1] << 16) for w in range(0, len(pn), 2)]
         writer_common = [out.buffer_address()] + idx_words + noc_words
         defines = [("BA_WAIT_SEM", str(wait[0])), ("BA_WAIT_N", str(wait[1])), ("BA_TREE_SEM", str(TREE_SEM))]
-        if ba3 and os.environ.get("BA3_TREE_TILE", "1") == "1":  # (img_ba3: the merge tree pipelined per Q tile)
-            defines.append(("BA_TREE_TILE", "1"))
-        if ba3 and os.environ.get("BA3_QFIRST", "1") == "1":  # (img_ba3: Q read ahead of further K / V issues)
-            defines.append(("BA_Q_FIRST", "1"))
         if self.spec_tree:
             defines.append(("BA_SPEC_TREE", "1"))
         if getattr(self, "lane_tree", False):  # (DFLASH_LANE_TREE: flagged users' tree masks, dflash/batched.py)
@@ -468,30 +458,9 @@ class BlockAttention:
                 defines=[
                     (k, v)
                     for k, v in defines
-                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_TREE_TILE")
+                    if k in ("BA_UNIFORM", "BA_SWIN")
                 ]
-                + ([("BA_FIXM", "1")] if fixm else [])
-                + ([("BA_PIPE", "1")] if pipe else [])
-                + (
-                    [("BA3_NORM", "1")]
-                    if (ba3 or (fixm_guard and fixm and not self.tq2)) and os.environ.get("BA3_NORM", "1") == "1"
-                    else []
-                )
-                + (
-                    [("BA3_NORM2", "1")] if ba3 and os.environ.get("BA3_NORM2", "1") == "1" else []
-                )  # (both tiles per pass)  # (img_ba3: partials re-referenced before the merge)
-                # (img_ba3: the fixed reference raised by BA3_MARGIN, default 32; 0 = off)
-                + (
-                    [
-                        (
-                            "BA3_MARGIN",
-                            str(struct.unpack("<I", struct.pack("<f", float(os.environ.get("BA3_MARGIN", "32"))))[0]),
-                        )
-                    ]
-                    if (ba3 or (fixm_guard and fixm and not self.tq2))
-                    and float(os.environ.get("BA3_MARGIN", "32")) != 0
-                    else []
-                ),
+                + ([("BA_FIXM", "1")] if fixm else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("BA_FID", "HiFi2")),
                     fp32_dest_acc_en=os.environ.get("BA_FP32", "1") == "1",

@@ -28,7 +28,7 @@
 //     of being copied back into DST each group (2 unpack reconfigs + 6 FP32 unpacks per group gone; O no longer passes
 //     SrcA's TF32 on the way back: at least as precise);
 //   - P . V and the row sum as matmul_block over both Q tiles (rt 2): each V tile unpacked once for both tiles;
-//   - G = BA3_G chunks per group (default 8).
+//   - G = 4 chunks per group (block_attention.py G_BA3).
 // DST is FP32 (4 tiles per half): a QK block is 2 chunks x 2 Q tiles (4 tile-chunks, as tq2).
 #include <cstdint>
 
@@ -48,8 +48,8 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
-#include "api/compute/compute_kernel_api.h"  // (log_tile: BA3_NORM)
-#if defined(TRISC_PACK) && defined(BA3_MARGIN)  // (the reference margin: an SFPU scalar add issued by PACK)
+#include "api/compute/compute_kernel_api.h"  // (log_tile: the partials' re-reference)
+#ifdef TRISC_PACK  // (the reference margin: an SFPU scalar add issued by PACK)
 #include "ckernel_sfpu_binop_with_unary.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
@@ -75,6 +75,7 @@ constexpr uint32_t M = get_compile_time_arg_val(16);
 constexpr uint32_t G = get_compile_time_arg_val(17);
 constexpr uint32_t cb_maskm = get_compile_time_arg_val(19);
 constexpr uint32_t cb_mr = get_compile_time_arg_val(20);
+constexpr uint32_t ba_margin = 0x42000000;  // 32.0f: the fixed reference's overflow margin
 constexpr uint32_t Tt = 2;  // Q tiles on this core
 static_assert(M == 8, "BA_TQ2: the 8-row block's 2 packed Q tiles");
 #if defined(BA_SWIN) || defined(BA_UNIFORM)
@@ -313,17 +314,15 @@ void kernel_main() {
         cb_pop_front(cm, 1);
         cb_reserve_back(cb_mr, 1);
         tile_regs_wait();
-#ifdef BA3_MARGIN
-        // overflow guard: the fixed reference is group 0's max (with the sink on slice 0) + BA3_MARGIN (FP32 bits; 32:
+        // overflow guard: the fixed reference is group 0's max (with the sink on slice 0) + ba_margin (FP32 bits of 32:
         // exp(S - ref) overflows only for S > max0 + 120; terms below max0 - 55 flush to 0, weight < e^-55 of the max
         // term). On the pack thread (the SFPU's owner from here on: no math-thread SFPU op until the merge); cm, the
         // masks and every exp use the same raised reference, so O / l are unchanged up to rounding.
         PACK(SFPU_UNARY_INIT(unused));
         PACK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binop_with_scalar, (false, 0 /*ADD*/, 8, DST_ACCUM_MODE), 0,
-            VectorMode::RC, BA3_MARGIN));
+            VectorMode::RC, ba_margin));
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-#endif
         pack_tile(0, cb_mr);
         tile_regs_release();
         cb_push_back(cb_mr, 1);
@@ -557,16 +556,14 @@ void kernel_main() {
 
     // the children's partials (merge's and the root's SFPU ops on the math thread: the pack thread's last SFPU op, the
     // last group's exps, precedes the release of the DST halves the final P . V passes take)
-#ifdef BA3_NORM
-    // BA3_NORM: each slice's partial re-referenced to (about) its log-sum-exp before the merge tree: m_hat = bf16(m +
+    // each slice's partial re-referenced to (about) its log-sum-exp before the merge tree: m_hat = bf16(m +
     // ln l), f = exp(m - m_hat), l *= f, O *= f (l becomes ~1). The fixed reference m (group 0's max + margin) can sit
     // far below the slice's true max; merging raw partials then computes exp(m_child - m') < e^-87 = 0 for a child
     // whose l is huge and drops it (a late key > 87 above another slice's reference). (scratch: cb_mr, free after the loop; not cb_out, which the data-movement kernels drain) m_hat is BF16 so the merge's
     // copies of m (through SrcA) stay exact.
     if (rounds > 0 || !root) {
-#ifdef BA3_NORM2
-        // (BA3_NORM2: steps 1 and 2 for both tiles in one DST pass each; same ops, same order per tile)
-        static_assert(Tt == 2, "BA3_NORM2: both Q tiles");
+        // (steps 1 and 2 for both tiles in one DST pass each; same ops, same order per tile)
+        static_assert(Tt == 2, "both Q tiles");
         for (uint32_t t = 0; t < Tt; ++t) {
             cb_wait_front(cb_m + t, 1);
             cb_wait_front(cb_l + t, 1);
@@ -648,75 +645,8 @@ void kernel_main() {
             cb_push_back(cl, 1);
         }
         cb_pop_front(cb_ab, 2);
-#else
-        for (uint32_t t = 0; t < Tt; ++t) {
-            const uint32_t cm = cb_m + t, cl = cb_l + t, co = cb_o + t;
-            cb_wait_front(cm, 1);
-            cb_wait_front(cl, 1);
-            cb_wait_front(co, 2);
-            cfg(cl, cm, cb_mr);
-            tile_regs_acquire();
-            copy_init(cl);
-            copy_tile(cl, 0, 0);
-            copy_tile(cm, 0, 1);
-            log_tile_init();
-            log_tile(0);
-            add_binary_tile_init();
-            mt_add_c(0, 1, 0);
-            tile_regs_commit();
-            cb_reserve_back(cb_mr, 1);
-            tile_regs_wait();
-            pack_tile(0, cb_mr);
-            tile_regs_release();
-            cb_push_back(cb_mr, 1);
-            cb_wait_front(cb_mr, 1);
-            cfg(cm, cb_mr, cb_ab);
-            tile_regs_acquire();
-            copy_init(cm);
-            copy_tile(cm, 0, 0);
-            reconfig_data_format_srca(cm, cb_mr);
-            copy_init(cb_mr);
-            copy_tile(cb_mr, 0, 1);
-            sub_binary_tile_init();
-            mt_sub_c(0, 1, 0);
-            exp_accurate_init();
-            exp_accurate(0);
-            tile_regs_commit();
-            cb_pop_front(cm, 1);
-            cb_reserve_back(cm, 1);
-            cb_reserve_back(cb_ab, 1);
-            tile_regs_wait();
-            pack_tile(0, cb_ab);
-            pack_tile(1, cm);
-            tile_regs_release();
-            cb_push_back(cb_ab, 1);
-            cb_push_back(cm, 1);
-            cb_pop_front(cb_mr, 1);
-            cb_wait_front(cb_ab, 1);
-            cfg(co, cb_ab, co);
-            tile_regs_acquire();
-            mul_bcast_cols_init(co, cb_ab);
-            mul_tiles_bcast_cols(co, cb_ab, 0, 0, 0);
-            mul_tiles_bcast_cols(co, cb_ab, 1, 0, 1);
-            mul_tiles_bcast_cols(cl, cb_ab, 0, 0, 2);
-            tile_regs_commit();
-            cb_pop_front(co, 2);
-            cb_pop_front(cl, 1);
-            cb_reserve_back(co, 2);
-            cb_reserve_back(cl, 1);
-            tile_regs_wait();
-            pack_tile(0, co);
-            pack_tile(1, co);
-            pack_tile(2, cl);
-            tile_regs_release();
-            cb_push_back(co, 2);
-            cb_push_back(cl, 1);
-            cb_pop_front(cb_ab, 1);
-        }
-#endif
     }
-#endif
-    // (BA_TREE_TILE) tile t's state to the parent: cb_send pages 4 t .. (the writer sends them as one transfer)
+    // tile t's state to the parent: cb_send pages 4 t .. (the writer sends them as one transfer)
     auto send_tile = [&](uint32_t t) {
         cb_reserve_back(cb_send, 4);
         const uint32_t cm = cb_m + t, cl = cb_l + t, co = cb_o + t;
@@ -742,9 +672,8 @@ void kernel_main() {
         cb_pop_front(co, 2);
         cb_push_back(cb_send, 4);
     };
-#ifdef BA_TREE_TILE
     // cb_recv slot (r, t) = pages 8 r + 4 t (the reader pushes them in that order as each child's tile lands)
-    static_assert(Tt == 2, "BA_TREE_TILE: both Q tiles");
+    static_assert(Tt == 2, "the per-tile merge tree: both Q tiles");
     constexpr bool tree_tile = true;
     // round by round as before; in the last round tile 0 goes to the parent before tile 1 merges
     for (uint32_t r = 0; r < rounds; ++r) {
@@ -764,16 +693,6 @@ void kernel_main() {
     if (rounds) {
         cb_pop_front(cb_recv, 8 * rounds);
     }
-#else
-    constexpr bool tree_tile = false;
-    for (uint32_t r = 0; r < rounds; ++r) {
-        cb_wait_front(cb_recv, 4 * Tt);
-        for (uint32_t t = 0; t < Tt; ++t) {
-            merge(t, cb_recv, 4 * t);
-        }
-        cb_pop_front(cb_recv, 4 * Tt);
-    }
-#endif
     if (root) {
         // out = O / l, per tile: cb_out pages 2 t + d
         cb_reserve_back(cb_out, 2 * Tt);

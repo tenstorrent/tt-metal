@@ -716,8 +716,8 @@ void kernel_main() {
         issued = n_groups;
     }
     while (pushed < n_groups) {
-#if defined(BA_Q_FIRST) && !defined(BA_DYN)
-        // (BA_Q_FIRST: Q ahead of further K / V issues: the compute's first op waits for it)
+#if defined(BA_TQC) && !defined(BA_DYN)
+        // (the two-tile kernel: Q ahead of further K / V issues: the compute's first op waits for it)
         if (!q_done && kv_ready()) {
             read_q();
         }
@@ -787,7 +787,7 @@ void kernel_main() {
     noc_async_read_barrier();
     // the children's partials (their writers fill slot r of cb_recv and set bit r of the tree semaphore)
     volatile tt_l1_ptr uint32_t* tree_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_TREE_SEM));
-#if defined(BA_TREE_TILE) && !defined(BA_DYN)
+#if defined(BA_TQC) && !defined(BA_DYN)  // (the two-tile kernel's per-tile merge tree)
     for (uint32_t i = 0; i < sl.recv_rounds; ++i) {
         for (uint32_t t = 0; t < 2; ++t) {
             cb_reserve_back(cb_recv, 4);

@@ -31,10 +31,10 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
-#if defined(BA_FIXM) && defined(BA3_NORM)
-#include "api/compute/compute_kernel_api.h"  // (log_tile: BA3_NORM)
+#ifdef BA_FIXM
+#include "api/compute/compute_kernel_api.h"  // (log_tile: the partial's re-reference)
 #endif
-#if defined(TRISC_PACK) && defined(BA_FIXM) && defined(BA3_MARGIN)  // (the reference margin: an SFPU scalar add by PACK)
+#if defined(TRISC_PACK) && defined(BA_FIXM)  // (the reference margin: an SFPU scalar add by PACK)
 #include "ckernel_sfpu_binop_with_unary.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
@@ -65,6 +65,7 @@ constexpr uint32_t M = get_compile_time_arg_val(16);
 constexpr uint32_t G = get_compile_time_arg_val(17);
 constexpr uint32_t cb_maskm = get_compile_time_arg_val(19);  // (BA_FIXM) aux mask tiles minus the reference m (BF16)
 constexpr uint32_t cb_mr = get_compile_time_arg_val(20);     // (BA_FIXM) m rounded to BF16
+constexpr uint32_t ba_margin = 0x42000000;  // 32.0f: the fixed reference's overflow margin (BA_FIXM)
 constexpr uint32_t Tt = 1;  // this core's packed Q tiles (of M / 4): one
 static_assert(
     M == 16 || M == 8 || M <= 4,
@@ -76,9 +77,6 @@ constexpr uint32_t NM = 2;
 #endif
 constexpr uint32_t mask_sink = NM * Tt + 1, tile_sink = NM * Tt + 2, tile_zero = NM * Tt + 3;  // cb_aux tiles
 constexpr uint32_t tile_ones = NM * Tt + 4, n_aux_c = NM * Tt + 5;  // (a BF16 ones tile: the row sum of P as P . ones)
-#if defined(BA_PIPE) && !defined(BA_FIXM)
-#error "BA_PIPE pipelines the BA_FIXM loop (cb_p sized for 2 groups by the host)"
-#endif
 
 // formats for the next op: SrcA, SrcB operands and the pack output (compute_kernel_hw_startup runs once, at the start)
 inline void cfg(uint32_t a, uint32_t b, uint32_t out) {
@@ -485,14 +483,12 @@ void kernel_main() {
         cb_pop_front(cm, 1);
         cb_reserve_back(cb_mr, 1);
         tile_regs_wait();
-#ifdef BA3_MARGIN
-        // (img_ba3, as ba_compute_ba3.cpp) overflow guard: the fixed reference = group 0's max + BA3_MARGIN (FP32 bits)
+        // (img_ba3, as ba_compute_ba3.cpp) overflow guard: the fixed reference = group 0's max + 32 (FP32 bits of ba_margin)
         PACK(SFPU_UNARY_INIT(unused));
         PACK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binop_with_scalar, (false, 0 /*ADD*/, 8, DST_ACCUM_MODE), 0,
-            VectorMode::RC, BA3_MARGIN));
+            VectorMode::RC, ba_margin));
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-#endif
         pack_tile(0, cb_mr);
         tile_regs_release();
         cb_push_back(cb_mr, 1);
@@ -572,8 +568,7 @@ void kernel_main() {
         mx(n0 + (sink ? 1 : 0), true);
         fixm_setup();
     }
-#ifdef BA_PIPE
-    // BA_PIPE: group g + 1's scores and P before group g's P . V (cb_p holds 2 groups): the math / unpack threads run
+    // pipelined: group g + 1's scores and P before group g's P . V (cb_p holds 2 groups): the math / unpack threads run
     // the next group's QK while the pack thread's SFPU runs this group's last exps, and P . V (FPU only) while the
     // SFPU runs the next group's exps (in the order above, P . V waits for the group's last exp block and the SFPU
     // idles during P . V). The same ops on the same values: bitwise the same results.
@@ -592,22 +587,6 @@ void kernel_main() {
         }
         const uint32_t n = group_n(gi);
         pv(n, n + ((sink && gi == 0) ? 1 : 0), gi == 0);
-    }
-    if (false)
-#endif
-    for (uint32_t gi = 0; gi < n_groups; ++gi) {
-        const uint32_t n = group_n(gi);
-        const uint32_t ns = n + ((sink && gi == 0) ? 1 : 0);
-        if (gi == 0) {
-            for (uint32_t jb = 0; jb < ns; jb += 4) {
-                p_block(jb, ns);
-            }
-        } else {
-            for (uint32_t jb = 0; jb < n; jb += 4) {
-                qkp_block(gi, jb, n);
-            }
-        }
-        pv(n, ns, gi == 0);
     }
     cb_pop_front(cb_maskm, tile_zero + 1);
     cb_pop_front(cb_mr, 1);
@@ -639,7 +618,7 @@ void kernel_main() {
     // the children's partials: [m, l, O_0, O_1] per Q tile (merge's and the root's SFPU ops run on the math thread:
     // the pack thread issues no SFPU op after the loop, and its last one precedes the release of the DST half that
     // merge's first acquire takes)
-#if defined(BA_FIXM) && defined(BA3_NORM)
+#ifdef BA_FIXM
     // (img_ba3, as ba_compute_ba3.cpp) the partial re-referenced to m_hat = bf16(m + ln l) before the merge tree:
     // f = exp(m - m_hat), l *= f, O *= f (scratch cb_mr: popped after the loop)
     if (rounds > 0 || !root) {

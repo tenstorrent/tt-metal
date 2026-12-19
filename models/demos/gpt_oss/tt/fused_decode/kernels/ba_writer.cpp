@@ -229,7 +229,7 @@ void kernel_main() {
         const uint32_t px = (nw >> 8) & 0xFF, py = nw & 0xFF;
         const uint32_t slot = r;
         const uint32_t dst = get_write_ptr(cb_recv) + slot * partial_tiles * fp32_tile;  // (no push on this RISC)
-#if defined(BA_TREE_TILE) && !defined(BA_DYN)
+#if defined(BA_TQC) && !defined(BA_DYN)  // (the two-tile kernel's per-tile merge tree)
         // per Q tile t: pages 4 t .. of slot r, semaphore bit 2 r + t
         for (uint32_t t = 0; t < 2; ++t) {
             cb_wait_front(cb_send, 4);
