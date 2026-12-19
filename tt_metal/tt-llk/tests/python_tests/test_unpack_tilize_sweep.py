@@ -53,12 +53,13 @@ def _narrow_path(
         .flatten()
         .to(torch_format)
     )
-    num_narrow_tiles = input_dimensions[0] // tile_dimensions[0]
+    num_narrow_rtiles = input_dimensions[0] // tile_dimensions[0]
+    num_narrow_ctiles = input_dimensions[1] // tile_dimensions[1]
     input_dim_runtime = INPUT_DIMENSIONS(
-        full_rt_dim=num_narrow_tiles,
-        full_ct_dim=1,
-        block_ct_dim=1,
-        block_rt_dim=num_narrow_tiles,
+        full_rt_dim=num_narrow_rtiles,
+        full_ct_dim=num_narrow_ctiles,
+        block_ct_dim=num_narrow_ctiles,
+        block_rt_dim=num_narrow_rtiles,
     )
     stimuli_extra = {
         "tile_dimensions": tile_dimensions,
@@ -83,7 +84,6 @@ def _regular_path(src_A, input_dimensions, formats, num_faces, torch_format):
 
 
 # narrow_tile=Yes covers [32, 16] tiles (2 vertical 16x16 faces, num_faces=2).
-# BH narrow_tile unimplemented for non-8-bit formats (tt-llk#1281).
 @parametrize(
     # Int32 is Int32→Int32 only (unpacker constraint); concatenated via same=True.
     # Intentionally added to both narrow and non-narrow sweeps to exercise the
@@ -103,7 +103,7 @@ def _regular_path(src_A, input_dimensions, formats, num_faces, torch_format):
     input_dimensions=lambda narrow_tile: (
         [[32, 32], [64, 64], [32, 64], [32, 128], [128, 32], [128, 256]]
         if narrow_tile == NarrowTile.No
-        else [[32, 16], [64, 16], [128, 16], [1024, 16]]
+        else [[32, 16], [64, 16], [128, 16], [1024, 16], [32, 32], [64, 64]]
     ),
 )
 def test_unpack_tilize_comprehensive(
@@ -120,10 +120,6 @@ def test_unpack_tilize_comprehensive(
     # Get architecture for architecture-specific skips
     arch = get_chip_architecture()
 
-    # BH narrow_tile unimplemented for non-8-bit formats (tt-llk#1281).
-    if narrow_tile == NarrowTile.Yes and arch == ChipArchitecture.BLACKHOLE:
-        pytest.skip("BH narrow_tile unimplemented for non-8-bit formats (tt-llk#1281)")
-
     # BFP8_b input format not supported by tilize unpacker
     # Tilize unpacker cannot correctly read row-major BFP8_b data with shared exponents
     # Note: BFP8_b input works in regular unpack mode (test_eltwise_unary_datacopy with tilize_en=false)
@@ -131,19 +127,6 @@ def test_unpack_tilize_comprehensive(
         pytest.skip(
             "BFP8_b input format not supported by tilize unpacker: "
             "cannot read row-major BFP8_b shared exponent data"
-        )
-
-    # Blackhole BFP8_b output fails for num_faces=1,2 due to hardcoded tilize packer values
-    # Root cause: llk_pack.h has hardcoded MOP_OUTER_LOOP=2, PACK_INTF_SEL for 4-face tiles
-    # The packer tries to process 2+ faces even when only 1-2 faces exist, corrupting BFP8_b output
-    if (
-        arch == ChipArchitecture.BLACKHOLE
-        and formats.output_format == DataFormat.Bfp8_b
-        and num_faces in [1, 2]
-    ):
-        pytest.skip(
-            "Blackhole BFP8_b output fails for num_faces=1,2: tilize packer has hardcoded "
-            "MOP_OUTER_LOOP=2 and PACK_INTF_SEL values that don't adapt to tiny tiles"
         )
 
     # BH unpack_tilize does not support num_faces=1 (LLK asserts num_faces in {2, 4}).
