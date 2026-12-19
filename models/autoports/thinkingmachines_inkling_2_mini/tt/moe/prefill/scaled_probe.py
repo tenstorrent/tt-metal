@@ -37,12 +37,14 @@ def decode(
     mask_low=False,
     signed_w13=False,
     fold=False,
+    schedule=(),
 ):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     all_partials = []
     all_records = []
+    elapsed = []
     for i in range(0, len(hi), 16):
         n = min(len(hi) - i, 16)
         packed = torch.zeros(32, 2304, dtype=torch.bfloat16)
@@ -64,7 +66,8 @@ def decode(
                 n,
                 3,
                 precision=mode.replace("S", ""),
-                diagnostic=flags,
+                diagnostic=(*flags, *schedule),
+                early=bool(schedule),
                 planes=planes,
                 fine_a=fine_a,
                 route_sum=route_sum,
@@ -73,9 +76,26 @@ def decode(
             ),
         )
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+        if schedule:
+            timing = (
+                data[:, 72:].reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 1024).view(torch.int32).long()
+            )
+            elapsed.append(float(((timing[:, :, 823] - timing[:, :, 768]) % 2**32).median()) / 1350)
         all_partials.append(data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :n])
         records = data[:, 72].reshape(4, 2, 16, 2, 16).transpose(2, 3).reshape(4, 64, 16)
         all_records.append(records[:, 16 : 16 + n].view(torch.int32))
+    if schedule:
+        print(
+            "decoder",
+            "+".join(schedule),
+            "length",
+            len(hi),
+            "calls",
+            len(elapsed),
+            "stage median us",
+            round(float(torch.tensor(elapsed).median()), 2),
+            flush=True,
+        )
     return torch.cat(all_partials, 1), torch.cat(all_records, 1)
 
 
@@ -222,6 +242,7 @@ def check(
     mask_bench=False,
     signed_w13=False,
     fold=False,
+    compare_decode=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -266,6 +287,40 @@ def check(
             fold,
         )
         assert torch.equal(reference, reference[0].expand_as(reference))
+        if compare_decode:
+            for batched, wide in mask_schedules:
+                schedule = ("ROUTE", "SINGLE", "BLOCK")
+                if fold:
+                    schedule += ("FOLD_PAIR", "FOLD_ACT")
+                else:
+                    schedule += ("PUSH", "CACHE", "AHEAD", "WEIGHT_MASK")
+                    if separate_low:
+                        schedule += ("SEPARATE_LOW",)
+                    if batched:
+                        schedule += ("MASK_BATCH",)
+                    if wide:
+                        schedule += ("WIDE_LOAD",)
+                for length in sorted({min(k, len(hi)) for k in (1, 3, 7, 15, len(hi))}):
+                    alt, record = decode(
+                        mesh,
+                        weights,
+                        hi[:length],
+                        lo[:length],
+                        mode,
+                        precise_situ,
+                        precise_norm,
+                        planes,
+                        fine_a,
+                        route_sum,
+                        expert_sum,
+                        mask_low,
+                        signed_w13,
+                        fold,
+                        schedule,
+                    )
+                    assert torch.equal(record, reference[:, :length])
+                    torch.testing.assert_close(alt, expected[:, :length], rtol=0, atol=0)
+                    assert torch.equal(alt.view(torch.int32), expected[:, :length].view(torch.int32))
         variants = [configured]
         if sweep and mode == "S":
             variants = [
@@ -462,7 +517,21 @@ def main():
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument(
+        "--compare-decode",
+        action="store_true",
+        help="Match optimized decode at four short lengths and over the complete input",
+    )
+    ap.add_argument(
+        "--both-terms",
+        action="store_true",
+        help="Compare high-only and fully masked schedules against their separate references",
+    )
     args = ap.parse_args()
+    if args.compare_decode and not (args.fold or (args.weight_mask and (args.mask_low != args.separate_low))):
+        ap.error("--compare-decode needs either folded rows or sparse masked weights")
+    if args.both_terms and (not args.weight_mask or not args.separate_low or args.mask_low):
+        ap.error("--both-terms requires --weight-mask --separate-low without --mask-low")
     if args.mask_bench and (args.mask_batch or args.wide_load or not args.weight_mask):
         ap.error("--mask-bench compares all mask schedules with --weight-mask")
     if args.signed_w13 and args.expert_sum not in (2, 3):
@@ -478,7 +547,9 @@ def main():
     try:
         extended = args.wide_grid or args.fast5 or any("T" in code for code in args.experiments)
         validate_grid(mesh, root, extended=extended)
-        for visit in args.visits:
+        for visit, masked in itertools.product(args.visits, (False, True) if args.both_terms else (False,)):
+            if args.both_terms:
+                print("low product", "masked" if masked else "separate", flush=True)
             check(
                 mesh,
                 root,
@@ -503,14 +574,15 @@ def main():
                 args.fine_a,
                 args.route_sum,
                 args.expert_sum,
-                args.mask_low,
+                args.mask_low or masked,
                 args.weight_mask,
-                args.separate_low,
+                args.separate_low and not masked,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,
                 args.signed_w13,
                 args.fold,
+                args.compare_decode,
             )
     finally:
         ttnn.close_mesh_device(mesh)

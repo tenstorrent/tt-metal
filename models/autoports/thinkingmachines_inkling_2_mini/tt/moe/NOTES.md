@@ -118,6 +118,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:48 | d3f0c39c41 W2 snapshots | 0.02 | 0.0064 | SUM=1,2 failed in the first running sum. Direct per-expert dots 0.47–1.36 ppm. SUM=0,3 controls passed. |
 | 00:49 | Explicit initial down accumulator | 0.07 | 0.043 | Five native builds pass and disabled instructions match. Check all snapshots, including each expert and intermediate sum. |
 | 00:52 | Preserve unmasked low products with sparse RHS | 0.12 | 0.034 | Verified 6,000 ring slots and each high and low product on host. Five RISC builds passed narrow and wide and ten disabled streams matched. |
+| 01:04 | c08572b850, B1 and B16 sparse RHS batching and loads | 0.025 | 0.0183 | 100 schedule comparisons passed at five visits with direct and quartered W13. |
+| 01:06 | Validate narrow buckets against the same 2048-token prefill reference | 0.05 | 0.022 | Argument binding and Python compilation passed. |
 
 ### Device results on 8f3296e606b
 
@@ -707,3 +709,17 @@ On the first wave, destination 0 had received neither matrix work nor explicit d
 For the high-only arithmetic, combine eight RHS masks with a ninth unmasked product on the low faces. Every K step still generates one low contribution and the same ordered high contributions. This is a distinct numerical control from masking both terms and from grouping sparse token rows. Use SEPARATE_LOW with WEIGHT_MASK, CACHE and AHEAD in the decoder. Use --separate-low with --weight-mask and TMXACDO89 in grouped prefill. Both require ordinary low terms and leave MASK_LOW absent.
 
 The high and low halves are copied once into separate zero-padded tiles. The 24-page decode ring holds two 12-page slots. Paired prefill uses two 20-page slots, adding 16 KiB per worker compared with ordinary weight masks. Full decode wave math rises from 81.92 to 92.16 µs. The paired 2048-row matrix floor increases from 8.2 to 9.2 ms. The X split traffic adds 0.44 MB of writes per B16 wave and 22.0 MB per 2048-row visit per worker at the previous 10,746-tile estimate.
+
+### Sparse weight load ablation
+
+In c08572b850, the end of the isolated stage was the timestamp at output availability on each worker. The values are median microseconds over five visits. All variants were bit-identical to the corresponding original input masks. With ungrouped W13 and B16 the mean additive error was 2.526 ppm of reference RMS and 1.464 ppm when compared to rank partials using device routes. W13 quarters gave the same additive error at B16.
+
+| Mask schedule | Ordinary B1 | Ordinary B16 | Quartered B1 | Quartered B16 |
+|---|---:|---:|---:|---:|
+| Input masks with row trimming | 139.83 | 4656.70 | 140.64 | 4581.05 |
+| WEIGHT_MASK | 242.93 | 1442.77 | 243.78 | 1445.72 |
+| WEIGHT_MASK + MASK_BATCH | 242.70 | 1441.99 | 243.16 | 1449.95 |
+| WEIGHT_MASK + WIDE_LOAD | 192.17 | 1146.52 | 194.08 | 1153.23 |
+| WEIGHT_MASK + both | 192.75 | 1151.00 | 192.53 | 1143.87 |
+
+WIDE_LOAD alone improved the ordinary B16 median by 20.5%. The two issue modes were within 1% on all B16 schedules using identical loads. For direct comparisons in tt.moe.prefill.scaled_probe, --compare-decode adds exact optimized narrow checks at lengths 1, 3, 7 and 15 and in 16-row steps over the whole prefix. With --weight-mask --separate-low, --both-terms also checks the fully masked schedules against their independent decoder reference. --mask-bench crosses batching and load width.
