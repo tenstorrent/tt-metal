@@ -41,7 +41,19 @@ def compare(fn, args, modes, common, failures):
 
 
 def decode(
-    mesh, checkpoint, directory, failures, large, small, plain, ninth_bit, offset_kv, physical, carry=False, heads=False
+    mesh,
+    checkpoint,
+    directory,
+    failures,
+    large,
+    small,
+    plain,
+    ninth_bit,
+    offset_kv,
+    physical,
+    carry=False,
+    heads=False,
+    saturate=False,
 ):
     common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
     common.update(fast=True, teams=True, pipeline=True, dual=True, grouped_prologue=True, timing=True, repeated=True)
@@ -86,6 +98,10 @@ def decode(
                     modes.append(
                         dict(extra=BASE + cached_dense + extras + opts, byte_kv=compact, byte_reference=not compact)
                     )
+            if saturate:
+                control = modes[4]
+                test = dict(control, extra=control["extra"] + ("INK_SAT_BYTES",))
+                modes = [modes[0], control, test]
         compare(
             narrow,
             args,
@@ -139,11 +155,14 @@ def main():
     parser.add_argument("--narrow", action="store_true")
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--heads", action="store_true")
+    parser.add_argument("--saturate", action="store_true")
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--ninth-bit", action="store_true")
     parser.add_argument("--offset-kv", action="store_true")
     parser.add_argument("--physical", action="store_true")
     args = parser.parse_args()
+    if args.saturate and not args.heads:
+        parser.error("Use --saturate with --heads")
     if args.heads and (
         args.carry or args.small or args.plain or not (args.narrow and args.ninth_bit and args.offset_kv)
     ):
@@ -184,6 +203,7 @@ def main():
                 args.physical,
                 args.carry,
                 args.heads,
+                args.saturate,
             )
         if not args.narrow:
             prefill(mesh, checkpoint, directory, failures, args.cross, args.ninth_bit, args.offset_kv, args.physical)

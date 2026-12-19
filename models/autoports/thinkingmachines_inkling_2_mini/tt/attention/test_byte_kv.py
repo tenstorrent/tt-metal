@@ -105,6 +105,7 @@ def test_offset():
         assert ((values - reconstructed).abs() <= values.abs() * (8e-6 if ninth else 16e-6) + 1.2e-7).all()
         tiny = values.abs() < 2**-14
         assert torch.count_nonzero(low[tiny]) == 0
+        assert torch.count_nonzero(code[tiny]) == 0
         unit = ((high.view(torch.int16).int() & 0x7C00) << 13) + (94 << 23)
         frac = (high.float().abs() / 512 - values.abs()).view(torch.int32)
         assert ((frac[~tiny] & 0x7F800000) == unit[~tiny]).all()
@@ -134,6 +135,22 @@ def test_carry():
         assert torch.equal((expanded & 0xFFFE).short(), low.view(torch.int16))
 
 
+def test_saturate():
+    # For all normal corrections check all 512 codes. The encoder stores
+    # zero in both parts of the code on the tiny path (test_offset).
+    for sign in (0, 32768):
+        word = torch.arange(31 << 10, dtype=torch.int32)[:, None] + sign
+        tiny = (word & 0x7C00) < (10 << 10)
+        high = torch.where(tiny, word & 0xFFFE, word)
+        byte = torch.arange(256, dtype=torch.int32)[None, :].masked_fill(tiny, 0)
+        base = (high & 0xFC01) + (23 << 10) + 1
+        control = (base + 4 * byte).masked_fill(tiny, 0) & 0xFFFE
+        magnitude = ((high & 0x7C01) - ((9 << 10) - 1)).clamp_min(0)
+        actual = (magnitude + (32768 - sign) + 4 * byte) & 0xFFFE
+        assert torch.equal((actual & 0x7FFF).masked_fill(~tiny, 0), torch.zeros_like(actual))
+        assert torch.equal(actual.masked_fill(tiny, 0), control)
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     test_all_codes()
@@ -143,4 +160,5 @@ if __name__ == "__main__":
     test_ninth_bit()
     test_offset()
     test_carry()
+    test_saturate()
     print("All cache byte checks passed")

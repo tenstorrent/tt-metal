@@ -20,6 +20,18 @@ constexpr unsigned group_size = 32;
 inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16_t* low) {
     auto code = __riscv_vle8_v_u8m4(reinterpret_cast<const uint8_t*>(packed), group_size);
     auto h = __riscv_vle16_v_u16m8(high, group_size);
+#ifdef INK_SAT_BYTES
+#ifndef INK_CARRY_BYTES
+#error "Saturating the magnitude requires offset-nine carry codes"
+#endif
+    // Tiny inputs have zero correction code, including the high LSB.
+    // Saturating e - 9 leaves zero for e < 9 and only bit zero for
+    // e == 9. SrcA discards bit zero. A zero can have either sign.
+    auto pos = __riscv_vmsgt_vx_i16m8_b2(__riscv_vreinterpret_v_u16m8_i16m8(h), -1, group_size);
+    auto mag = __riscv_vand_vx_u16m8(h, 0x7c01, group_size);
+    mag = __riscv_vssubu_vx_u16m8(mag, (9 << 10) - 1, group_size);
+    auto base = __riscv_vadd_vx_u16m8_mu(pos, mag, mag, 0x8000, group_size);
+#else
     auto doubled = __riscv_vsll_vx_u16m8(h, 1, group_size);
     auto tiny = __riscv_vmsltu_vx_u16m8_b2(doubled, 10 << 11, group_size);
     // Adding 23 modulo 64 flips the sign and lowers the exponent by 9.
@@ -37,8 +49,11 @@ inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16
     base = __riscv_vor_vv_u16m8(base, __riscv_vand_vx_u16m8(doubled, 2, group_size), group_size);
 #endif
 #endif
+#endif
     auto value = __riscv_vwmaccu_vx_u16m8(base, 4, code, group_size);
+#ifndef INK_SAT_BYTES
     value = __riscv_vmerge_vxm_u16m8(value, 0, tiny, group_size);
+#endif
     __riscv_vse16_v_u16m8(low, value, group_size);
 }
 // Use the next E5M9 word in magnitude, plus one more unit. The gap
