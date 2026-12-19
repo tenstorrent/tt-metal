@@ -853,6 +853,10 @@ class Gemma4Model:
                 layer.self_attn.kv_cache = kv_cache
             self.layers.append(layer)
 
+        # Only vLLM (create_kv_cache=False) reserves block 0 as a null block; the demos' page tables keep the prompt's
+        # first tokens there.
+        self._null_block_reserved = not create_kv_cache
+
         # GEMMA4_KV_PAIR_SHARD (tt/kv_pair_shard.py): the global layers whose KV head sits on a chip pair (the
         # pair-split view) keep half of every logical block per chip; their cache writes go through per-chip
         # write tables, persistent device buffers beside the read tables (_attach_kv_write_tables), keyed by the
@@ -2671,6 +2675,7 @@ class Gemma4Model:
                 legacy_table=page_table,
                 legacy_mapper=pt_mapper,
                 max_seq_len=getattr(self, "max_seq_len", None),
+                null_block_reserved=self._null_block_reserved,
             )
 
         self._prefill_input_ids_torch = tokens_torch
