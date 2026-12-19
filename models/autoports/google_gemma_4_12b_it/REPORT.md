@@ -99,7 +99,21 @@ sliding SDPA 94, binary eltwise 80, RMSNorm 62, full SDPA 49, RoPE 30, typecasts
 Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 0.545 s (util 0.54), norms/eltwise
 0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
 
-### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py; final commit dcf77205c21, bf16 KV)
+### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py, bf16 KV)
+**Release commit ab8a44d1adb** (work/final/ab8a44d1adb/bench2, 09:40Z on 12-19, kernel cache warm):
+
+| case | TTFT (s) | tok/s per user | tok/s total (steady) |
+|---|---|---|---|
+| 128 in / 128 out, 1 user, warm (3 runs: TTFT 0.0706 / 0.0703 / 0.0700 s) | **0.070** | **34.9** (28.6 ms/token) | 35.2 |
+| 4096 in / 256 out, 1 user | **0.97** | 32.3 | 32.3 |
+| 32768 in / 256 out, 1 user | **10.37** | 31.1 | 31.1 |
+| 4096 in / 512 out, 16 users (arriving together) | 8.44 mean (prefill queue) | 20.6 steady | **330** steady |
+
+The first bench on this commit (work/final/ab8a44d1adb/bench) showed TTFT 2.10 s at 4096 and 13.8 s at 32768: the
+first served use of the narrowed sliding SDPA compiled its kernels (once per kernel cache; the two remaining
+program-cache misses per server, SDPA page-table width classes not covered by the eager warmup, then cost only a
+decode-trace recapture). Earlier commits, for comparison:
+
 Fresh random token prompts (no prefix-cache hits), ignore_eos, greedy on the device sampler (host-sampled share 0%);
 each case waits for an idle server first. Per-user tok/s = 1000 / mean ms per token after the first; "steady" = the
 window in which every request decodes. work/final/dcf77205c21/bench/served_bench.json (01:15Z on 12-19).
@@ -142,7 +156,16 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-**Long, release commit ab8a44d1adb (prefill package on)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts the fused epilogue + HiFi3 is the best of the three (table above). Kept as the package: the agentic text, the served workload closest to its bound, improves the most (0.0265 → 0.0195), and long stays within bounds. **Long, before the package (dcf77205c21 and 71997481125, identical numbers; bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
+**Long, release commit ab8a44d1adb (prefill package on)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts (prefill model KL, positions after a full-text prefill; mean / p95 / top-1):
+
+| text | before (HiFi2, ttnn q/k/v chain) | HiFi3 only | package (fused epilogue + HiFi3) |
+|---|---|---|---|
+| agentic | 0.0265 / 0.0991 / 95.4% | 0.0257 / 0.1073 / 95.2% | **0.0195 / 0.0885 / 95.8%** |
+| code | 0.0037 / 0.0115 / 98.3% | 0.0079 / 0.0103 / 98.4% | 0.0085 / 0.0099 / 98.6% |
+| reasoning | 0.0462 / 0.0485 / 96.2% | 0.0384 / 0.0492 / 96.9% | **0.0381 / 0.0454 / 97.4%** |
+| window1536 | 0.0682 / 0.1584 / 94.1% | 0.0662 / 0.1764 / 93.6% | 0.0640 / 0.1588 / 93.8% |
+
+ Kept as the package: the agentic text, the served workload closest to its bound, improves the most (0.0265 → 0.0195), and long stays within bounds. **Long, before the package (dcf77205c21 and 71997481125, identical numbers; bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
 (rerun on the final setup pending).
 
 What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
