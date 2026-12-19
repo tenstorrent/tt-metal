@@ -51,10 +51,17 @@ constexpr uint32_t chunks_per_channel = get_named_compile_time_arg_val("chunks_p
 constexpr bool step_signals = get_named_compile_time_arg_val("step_signals") != 0;
 // The input comes from the producer's L1 staging buffer (ReduceScatterFusedOpSignaler::input_staging): group
 // g = i * B + b (ring step i, batch b) in buffer g % staging_buffers, this direction's slice at its half of the group.
-constexpr bool input_staging = get_named_compile_time_arg_val("input_staging") != 0;
+#ifdef RS_INPUT_STAGING
+constexpr bool input_staging = true;
 constexpr uint32_t staging_buffers = get_named_compile_time_arg_val("staging_buffers");
 constexpr uint32_t staging_group_pages = get_named_compile_time_arg_val("staging_group_pages");
 constexpr uint32_t staging_progress_page = get_named_compile_time_arg_val("staging_progress_page");
+#else
+constexpr bool input_staging = false;
+constexpr uint32_t staging_buffers = 1;
+constexpr uint32_t staging_group_pages = 0;
+constexpr uint32_t staging_progress_page = 0;
+#endif
 
 // Tile id of the first tile of `slice_idx` in a tensor laid out like the input tensor.
 FORCE_INLINE uint32_t slice_base_tile_id(uint32_t slice_idx) {

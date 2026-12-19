@@ -870,11 +870,11 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         reader_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         reader_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
         reader_named_compile_args["step_signals"] = step_signals ? 1 : 0;
-        reader_named_compile_args["input_staging"] = input_staging ? 1 : 0;
-        reader_named_compile_args["staging_buffers"] = input_staging ? fused_op_signaler->staging_buffers : 1;
-        reader_named_compile_args["staging_group_pages"] = input_staging ? fused_op_signaler->staging_group_pages : 0;
-        reader_named_compile_args["staging_progress_page"] =
-            input_staging ? fused_op_signaler->staging_progress_page : 0;
+        if (input_staging) {  // only with input staging (RS_INPUT_STAGING): other callers' arguments unchanged
+            reader_named_compile_args["staging_buffers"] = fused_op_signaler->staging_buffers;
+            reader_named_compile_args["staging_group_pages"] = fused_op_signaler->staging_group_pages;
+            reader_named_compile_args["staging_progress_page"] = fused_op_signaler->staging_progress_page;
+        }
     }
     if (input_staging) {
         TT_FATAL(
@@ -921,6 +921,9 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         reader.core_ranges = sender_worker_core_range_set;
         reader.compile_time_args = reader_compile_args;
         reader.named_compile_time_args = sorted_named_args(reader_named_compile_args);
+        if (input_staging) {
+            reader.defines.emplace_back("RS_INPUT_STAGING", "1");
+        }
         reader.config = tt::tt_metal::ReaderConfigDescriptor{};
         desc.kernels.push_back(std::move(reader));
     }
