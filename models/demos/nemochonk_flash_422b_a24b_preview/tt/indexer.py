@@ -62,7 +62,16 @@ def block_cyclic_positions(sp: int, local: int, blk: int) -> torch.Tensor:
 
 class TtDsaIndexer:
     def __init__(
-        self, mesh, cfg: dict, w: dict, chunk: int, max_seq: int, slots: int = 1, sp_axis: int = 0, tp_axis: int = 1
+        self,
+        mesh,
+        cfg: dict,
+        w: dict,
+        chunk: int,
+        max_seq: int,
+        slots: int = 1,
+        sp_axis: int = 0,
+        tp_axis: int = 1,
+        cache=None,
     ):
         assert (sp_axis, tp_axis) == (0, 1), "mesh [SP, TP]"
         self.mesh, self.sp_axis, self.tp_axis = mesh, sp_axis, tp_axis
@@ -121,22 +130,26 @@ class TtDsaIndexer:
         self.cache_mc = cache_memory_config(mesh, self.dim)
         self.pos = block_cyclic_positions(sp, self.local, self.blk)
         self.offsets = RowOffsets(mesh, chunk, sp_axis)
-        self.cache = None
-        self.reset()
+        # the served index_key cache: the engine's (tt/kv_cache.py, never reallocated), else the module's own
+        self.cache = cache
+        if cache is not None:
+            self.slots = int(cache.shape[0])
+        else:
+            self.reset()
 
     # ---------------------------------------------------------------- state (harness boundary / runtime setup)
     def _upload_cache(self, host: torch.Tensor) -> None:
-        """host [slots, 1, sp x local, dim]: SP row r's block at rows [r local, (r + 1) local)."""
-        if self.cache is not None:
-            ttnn.deallocate(self.cache)
-        self.cache = ttnn.from_torch(
-            host.to(torch.bfloat16),
+        """host [slots, 1, sp x local, dim]: SP row r's block at rows [r local, (r + 1) local). An existing cache is
+        written in place (its address is in the KV table)."""
+        kw = dict(
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=self.cache_mc,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=self.shape, dims=(2, None)),
         )
+        if self.cache is None:
+            self.cache = ttnn.from_torch(host.to(torch.bfloat16), device=self.mesh, memory_config=self.cache_mc, **kw)
+        else:
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(host.to(torch.bfloat16), **kw), self.cache)
 
     def reset(self) -> None:
         self._upload_cache(torch.zeros(self.slots, 1, self.sp * self.local, self.dim))

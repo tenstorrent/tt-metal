@@ -13,9 +13,10 @@ from the embedding to the final norm, every block through ``run_block`` on the r
     final_norm  the wide-residual readout + RMSNorm -> the full row [1, 1, blk, H] (tt/norm.py)
     logits      the LM head on chosen rows: output.weight vocab-sharded over the 32 chips, fp32 out
 
-The state is the served cache (TtModelState): the DSA layers' key / value (bfp8) and index_key (bf16) caches,
-ND-sharded [1, 1, 32, width] ROUND_ROBIN_1D in DRAM (tt/indexer.py:cache_memory_config), and the GDP layers'
-gdp_state (fp32) / conv_state (bf16) in DRAM; the modules own the buffers, one slot.
+The state is the served cache (tt/kv_cache.py, the prefill adapter's allocate_kv_cache; the model allocates a one-slot
+one when it runs alone): the DSA layers' key / value (bfp8) and index_key (bf16) caches, ND-sharded [1, 1, 32, width]
+ROUND_ROBIN_1D in DRAM, and the GDP layers' gdp_state (fp32) / conv_state (bf16) per slot with their bf16 snapshot
+exports. Every write is in place, so the KV address table stays valid. A TtModelState is one slot's view.
 """
 
 from __future__ import annotations
@@ -84,8 +85,10 @@ def is_gdp(cfg, layer: int) -> bool:
     return cfg["layer_types"][layer] == "linear_attention"
 
 
-def build_module(mesh, ck, layer: int, step: str, chunk: int, max_seq: int):
-    """The device module of one block step of ``layer`` (weights from the checkpoint ``ck``)."""
+def build_module(mesh, ck, layer: int, step: str, chunk: int, max_seq: int, cache=None):
+    """The device module of one block step of ``layer`` (weights from the checkpoint ``ck``). ``cache``: the layer's
+    served cache (tt/kv_cache.py: {key, value, index_key} or the GDP slot states); None: the module allocates its own.
+    """
     c = ck.config
     if step in WRITES:
         from .residual import TtWideWrite
@@ -119,17 +122,22 @@ def build_module(mesh, ck, layer: int, step: str, chunk: int, max_seq: int):
 
         assert not is_gdp(c, layer), f"layer {layer}: no DSA indexer"
         p = sublayer_prefix(c, layer, "attn") + "attention.indexer."
-        return TtDsaIndexer(mesh, c, {n: ck[p + n] for n in INDEXER_NAMES}, chunk, max_seq)
+        return TtDsaIndexer(
+            mesh, c, {n: ck[p + n] for n in INDEXER_NAMES}, chunk, max_seq, cache=cache and cache["index_key"]
+        )
     if step == "attention":
         p = sublayer_prefix(c, layer, "attn") + "attention."
         if is_gdp(c, layer):
             from .gdp import TtGdpAttention
 
-            return TtGdpAttention(mesh, c, {n: ck[p + n] for n in GDP_NAMES}, chunk)
+            return TtGdpAttention(mesh, c, {n: ck[p + n] for n in GDP_NAMES}, chunk, states=cache)
         from .dsa_attention import TtDsaAttention
 
         names = ("wq.weight", "wk.weight", "wv.weight", "wo.weight")
-        return TtDsaAttention(mesh, c, {n: ck[p + n] for n in names}, chunk, max_seq)
+        kv = cache or {}
+        return TtDsaAttention(
+            mesh, c, {n: ck[p + n] for n in names}, chunk, max_seq, key=kv.get("key"), value=kv.get("value")
+        )
     if step == "router":
         from .router import TtRouter
 
@@ -176,10 +184,14 @@ class TtBlock:
     """One layer's steps on the device, run by ``run_block`` on the reference's graph. Each step is fn(ctx, *inputs);
     ctx.start / ctx.extra["end"] are the chunk's start and actual_end."""
 
-    def __init__(self, mesh, ck, layer: int, chunk: int, max_seq: int):
+    def __init__(self, mesh, ck, layer: int, chunk: int, max_seq: int, cache=None):
         self.layer = layer
         self.steps = block_graph(ck.config, layer)
-        self.mods = {s.name: build_module(mesh, ck, layer, s.name, chunk, max_seq) for s in self.steps}
+        stateful = ("attention", "indexer")
+        self.mods = {
+            s.name: build_module(mesh, ck, layer, s.name, chunk, max_seq, cache if s.name in stateful else None)
+            for s in self.steps
+        }
         m = self.mods
         self.fns = {}
         for s in self.steps:
@@ -203,6 +215,12 @@ class TtBlock:
     def gdp(self):
         return None if "indexer" in self.mods else self.mods["attention"]
 
+    def set_slot(self, slot: int) -> None:
+        """The cache slot the stateful steps read and write."""
+        for name in ("attention", "indexer"):
+            if name in self.mods:
+                self.mods[name].slot = slot
+
     def __call__(self, ctx: Ctx, h: ttnn.Tensor) -> ttnn.Tensor:
         made = []
         out = run_block(self.steps, lambda n: self.fns[n], ctx, h, rec=lambda name, t: made.append((name, t)))
@@ -217,19 +235,24 @@ class TtBlock:
 class TtModelState:
     """The served cache of one slot: the modules' DSA caches and GDP states (module docstring)."""
 
-    def __init__(self, model, max_seq: int):
-        self.model, self.max_seq = model, max_seq
+    def __init__(self, model, max_seq: int, slot: int = 0):
+        self.model, self.max_seq, self.slot = model, max_seq, slot
+
+    def _blk(self, layer: int):
+        blk = self.model.blocks[layer]
+        blk.set_slot(self.slot)
+        return blk
 
     def formats(self) -> dict:
         out = {}
-        for blk in self.model.blocks.values():
-            for name, t in self._caches(blk).items():
+        for i in self.model.blocks:
+            for name, t in self._caches(self._blk(i)).items():
                 out[name] = t.dtype
         return out
 
     def _caches(self, blk) -> dict:
         if blk.gdp is not None:
-            st = blk.gdp.state if blk.gdp.state is not None else blk.gdp.zero
+            st = blk.gdp.state
             return {"gdp_state": st.gdp, "conv_state": st.conv}
         return {
             "key": blk.mods["attention"].key,
@@ -239,15 +262,14 @@ class TtModelState:
 
     def cache(self, layer: int) -> dict:
         """{name: the device tensor} of ``layer``'s state."""
-        return self._caches(self.model.blocks[layer])
+        return self._caches(self._blk(layer))
 
     def to_torch(self, layer: int, length: int) -> dict:
         """The reference's names and layouts: key / value / index_key rows [0, length); gdp_state [40, 64, 128] and
         conv_state [28160, 3] as they stand."""
-        blk = self.model.blocks[layer]
+        blk = self._blk(layer)
         if blk.gdp is not None:
-            st = blk.gdp.state if blk.gdp.state is not None else blk.gdp.zero
-            return st.to_torch()
+            return blk.gdp.state.to_torch()
         att = blk.mods["attention"]
         return {
             "key": att.cache_to_torch("key", length),
@@ -257,7 +279,7 @@ class TtModelState:
 
     def load_prefix(self, layer: int, tensors: dict, length: int) -> None:
         """A golden state as of position ``length`` (the next chunk's start)."""
-        blk = self.model.blocks[layer]
+        blk = self._blk(layer)
         if blk.gdp is not None:
             blk.gdp.load_state(tensors, length)
             return
@@ -265,11 +287,12 @@ class TtModelState:
         blk.mods["attention"].load_state(tensors, length)
 
     def free(self) -> None:
-        pass  # the buffers belong to the modules (reset by the next new_state)
+        pass  # the buffers are the served cache's (reset by the next new_state)
 
 
 class TtNemoChonkModel:
-    def __init__(self, mesh, ck, layers, chunk: int, max_seq: int, lm_head: bool = True):
+    def __init__(self, mesh, ck, layers, chunk: int, max_seq: int, lm_head: bool = True, caches=None):
+        """``caches``: the served cache (tt/kv_cache.py:allocate, the prefill adapter's); None allocates one slot."""
         t0 = time.time()
         c = ck.config
         self.mesh, self.chunk, self.max_seq = mesh, chunk, max_seq
@@ -298,7 +321,16 @@ class TtNemoChonkModel:
 
         self.offsets = RowOffsets(mesh, chunk)
         self.readout = TtWideRead(mesh, ck["wide_residual_readout.read_logit"], ck["norm.weight"], c["rms_norm_eps"])
-        self.blocks = {i: TtBlock(mesh, ck, i, chunk, max_seq) for i in self.layers}
+        if caches is None:
+            from .kv_cache import allocate
+
+            caches = allocate(mesh, c, self.layers, chunk, max_seq, slots=1)
+        self.caches = caches
+
+        def layer_cache(i):
+            return caches.dsa[i] if i in caches.dsa else caches.gdp[i]
+
+        self.blocks = {i: TtBlock(mesh, ck, i, chunk, max_seq, layer_cache(i)) for i in self.layers}
         self.head = None
         if lm_head:
             w = ck["output.weight"]  # [V, H]
@@ -317,15 +349,17 @@ class TtNemoChonkModel:
         self.load_seconds = time.time() - t0
 
     # ---------------------------------------------------------------- serving entry points
-    def new_state(self, max_seq: int) -> TtModelState:
+    def new_state(self, max_seq: int, slot: int = 0) -> TtModelState:
+        """A new sequence on ``slot``: its GDP states zero; the DSA caches (every slot) zero."""
         assert max_seq <= self.max_seq and max_seq % self.chunk == 0, (max_seq, self.max_seq, self.chunk)
         for blk in self.blocks.values():
+            blk.set_slot(slot)
             if blk.gdp is not None:
                 blk.gdp.reset()
             else:
                 blk.mods["indexer"].reset()
                 blk.mods["attention"].reset()
-        return TtModelState(self, max_seq)
+        return TtModelState(self, max_seq, slot)
 
     def embed(self, tokens, start: int = 0) -> ttnn.Tensor:
         """One chunk of tokens (natural order, PAD_ID past the prompt) at absolute ``start`` -> the residual."""
@@ -344,6 +378,21 @@ class TtNemoChonkModel:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
         )
         return self._embed(dev, start, n)
+
+    def embed_device(self, ids: ttnn.Tensor, start: int, n: int) -> ttnn.Tensor:
+        """The engine's chunk input (per chip [1, 1, blk] uint32 ROW_MAJOR, the SP row's positions, PAD_ID past the
+        prompt) with n real tokens at absolute ``start`` -> the residual; ``ids`` is not freed."""
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        t = ttnn.to_layout(ttnn.reshape(ids, (1, self.blk)), ttnn.TILE_LAYOUT, memory_config=dram)
+        # PAD_ID is past the vocab: fold it into range (the row is zeroed as pad by _embed)
+        if self.V & (self.V - 1) == 0:
+            m = ttnn.bitwise_and(t, self.V - 1, memory_config=dram)
+        else:
+            m = ttnn.minimum(t, self.V - 1, memory_config=dram)
+        ttnn.deallocate(t)
+        rm = ttnn.to_layout(m, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        ttnn.deallocate(m)
+        return self._embed(rm, start, n)
 
     def _embed(self, ids: ttnn.Tensor, start: int, n: int) -> ttnn.Tensor:
         """ids per chip [1, blk] uint32 (no pad ids) -> [1, 1, blk, S x H/TP] bf16, rows past n zero."""
@@ -365,7 +414,9 @@ class TtNemoChonkModel:
         end = start + self.chunk if end is None else end
         assert start < end <= start + self.chunk and end <= state.max_seq, (start, end, state.max_seq)
         ctx = Ctx(i, start, self.chunk, state=state, extra={"end": end})
-        return self.blocks[i](ctx, h)
+        blk = self.blocks[i]
+        blk.set_slot(state.slot)
+        return blk(ctx, h)
 
     def final_norm(self, h: ttnn.Tensor) -> ttnn.Tensor:
         return self.readout(h)

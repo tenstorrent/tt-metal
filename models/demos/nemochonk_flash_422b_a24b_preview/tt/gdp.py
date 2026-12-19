@@ -28,13 +28,14 @@ Per chip: the SP row's 640 positions of one chunk, the TP column's 10 of 40 head
                                                                 -> [640, 1408] (the column's hidden slice), bf16
 
 The op's state is [K, V] per head (key x value), the transpose of the reference's gdp_state [40, 64, 128].
-The served state (TtGdpState) lives on the device: gdp_state [10, 128, 64] fp32 per chip (TP-sharded by head) and
-conv_state [1, 3, 7040] bf16 ROW_MAJOR (TP-sharded by channel), identical on the 8 SP rows; forward() replaces both.
+The served state (tt/kv_cache.py:TtGdpState, one per slot) lives on the device: gdp_state [10, 128, 64] fp32 per chip
+(TP-sharded by head) and conv_state [1, 3, 7040] bf16 ROW_MAJOR (TP-sharded by channel), identical on the 8 SP rows;
+forward() writes both in place (and their snapshot exports when the slot has them). ``slot`` selects the slot.
 Chunk starts must be multiples of the SP row length (640): a start inside a row would split that row's sequence
 into a head and a tail, which the per-row transform does not model.
 Pad rows (positions >= ``end``, the server's actual_end) never enter the state: g = 0 and beta = 0 there (an identity
-transform), and the conv tail is the last three pre-conv rows before ``end``. ``pos`` is the position the state
-stands at (None after a harness load_state without a length).
+transform), and the conv tail is the last three pre-conv rows before ``end``. ``pos`` is the position the slot's
+state stands at (None after a harness load_state without a length).
 """
 
 from __future__ import annotations
@@ -43,10 +44,11 @@ import torch
 
 import ttnn
 
+from .kv_cache import TtGdpState
+from .kv_layout import CONV_HISTORY, GdpGeometry  # noqa: F401  (GdpGeometry: the module's geometry, re-exported)
 from .positions import RowOffsets
 from .settings import settings
 
-CONV_HISTORY = 3  # kernel 4: three preceding pre-conv rows
 EXP_FLOOR = -80.0  # the exact chunk transform's log-decay floor before exp (fp32's normal range ends at ~-87)
 
 
@@ -68,99 +70,11 @@ def conv_channel_chunk(channels: int, cap: int = 512) -> int:
     raise ValueError(f"no tile-aligned channel chunk divides {channels}")
 
 
-class GdpGeometry:
-    """Head and channel bookkeeping of one TP column (checkpoint indices of what the chip holds, in chip order)."""
-
-    def __init__(self, cfg: dict, tp: int):
-        self.nh_all = cfg["linear_num_value_heads"]
-        assert cfg["linear_num_key_heads"] == self.nh_all
-        self.dk, self.dv = cfg["linear_key_head_dim"], cfg["linear_value_head_dim"]
-        self.nhh, self.kernel = cfg["linear_num_householder"], cfg["linear_conv_kernel_dim"]
-        assert self.kernel == CONV_HISTORY + 1, "qkv_causal_conv1d_silu is a 4-tap conv"
-        self.tp = tp
-        self.nh = self.nh_all // tp  # heads per column
-        self.q_all, self.k_all = self.nh_all * self.dk, self.nh_all * self.nhh * self.dk
-        self.v_all = self.nh_all * self.nhh * self.dv
-        self.qw, self.kw, self.vw = self.nh * self.dk, self.nh * self.nhh * self.dk, self.nh * self.nhh * self.dv
-        self.conv_w = self.qw + self.kw + self.vw  # conv channels per chip
-        self.gw = self.nh * self.dv  # gate / o_norm / wo input width per chip
-
-    def channels(self, c: int) -> torch.Tensor:
-        """Checkpoint q|k|v channel ids (0 .. 28160) of column c in chip order: q (head, d), k (j, head, d),
-        v (j, head, dv)."""
-        h = torch.arange(self.nh) + c * self.nh
-        q = (h[:, None] * self.dk + torch.arange(self.dk)).flatten()
-        j = torch.arange(self.nhh)
-        k = ((h[None, :, None] * self.nhh + j[:, None, None]) * self.dk + torch.arange(self.dk)).flatten()
-        v = ((h[None, :, None] * self.nhh + j[:, None, None]) * self.dv + torch.arange(self.dv)).flatten()
-        return torch.cat([q, self.q_all + k, self.q_all + self.k_all + v])
-
-    def heads(self, c: int) -> torch.Tensor:
-        return torch.arange(self.nh) + c * self.nh
-
-    def gate_cols(self, c: int) -> torch.Tensor:
-        return torch.arange(self.gw) + c * self.gw
-
-
-class TtGdpState:
-    """One sequence slot's GDP state on the device: gdp [nh, dk, dv] fp32 TILE per chip, conv [1, 3, conv_w] bf16
-    ROW_MAJOR per chip; TP-sharded, replicated over the SP rows."""
-
-    def __init__(self, mesh, geo: GdpGeometry, gdp: ttnn.Tensor, conv: ttnn.Tensor):
-        self.mesh, self.geo, self.gdp, self.conv = mesh, geo, gdp, conv
-
-    @classmethod
-    def from_torch(cls, mesh, geo: GdpGeometry, tensors: dict | None) -> "TtGdpState":
-        """From the reference layout (gdp_state [40, 64, 128], conv_state [28160, 3]); zeros when None."""
-        tp = geo.tp
-        if tensors is None:
-            gdp = torch.zeros(geo.nh_all, geo.dk, geo.dv)
-            conv = torch.zeros(1, CONV_HISTORY, tp * geo.conv_w)
-        else:
-            gdp = tensors["gdp_state"].float().transpose(-1, -2)  # [40, dk, dv]: the op's key x value
-            cs = tensors["conv_state"].float()  # [28160, 3], oldest first
-            conv = torch.cat([cs[geo.channels(c)] for c in range(tp)], 0).t().reshape(1, CONV_HISTORY, -1)
-        shape = tuple(mesh.shape)
-        g = ttnn.from_torch(
-            gdp.contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(None, 0)),
-        )
-        h = ttnn.from_torch(
-            conv.to(torch.bfloat16).contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(None, 2)),
-        )
-        return cls(mesh, geo, g, h)
-
-    def to_torch(self) -> dict:
-        """Reference layout from SP row 0's chips: gdp_state [40, 64, 128], conv_state [28160, 3] (fp32)."""
-        geo, tp, shape = self.geo, self.geo.tp, tuple(self.mesh.shape)
-        g = ttnn.to_torch(self.gdp, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(1, 0)))
-        g = g[:, : geo.dk, :].transpose(-1, -2).float()  # [40, SP x dk, dv]: SP row 0's copy
-        h = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(0, 2)))
-        h = h[0].float().reshape(CONV_HISTORY, tp, geo.conv_w)
-        conv = torch.zeros(tp * geo.conv_w, CONV_HISTORY)
-        for c in range(tp):
-            conv[geo.channels(c)] = h[:, c].t()
-        return {"gdp_state": g.contiguous(), "conv_state": conv}
-
-    def free(self) -> None:
-        ttnn.deallocate(self.gdp)
-        ttnn.deallocate(self.conv)
-
-
 class TtGdpAttention:
     """GDP attention of one layer. ``w``: the layer's attention tensors by their checkpoint names under
     ``attention.`` (wq, wk, wv, wo_gate, w_decay, w_beta, q/k/v_conv1d, decay.A_log, decay.dt_bias, o_norm, wo)."""
 
-    def __init__(self, mesh, cfg: dict, w: dict, chunk: int, sp_axis: int = 0, tp_axis: int = 1):
+    def __init__(self, mesh, cfg: dict, w: dict, chunk: int, states=None, sp_axis: int = 0, tp_axis: int = 1):
         self.mesh, self.sp_axis, self.tp_axis = mesh, sp_axis, tp_axis
         shape = tuple(mesh.shape)
         self.sp, tp = shape[sp_axis], shape[tp_axis]
@@ -327,30 +241,39 @@ class TtGdpAttention:
         self.wy = getattr(ttnn.ChunkGdnWyInverse, settings.get("GDP_WY_INVERSE"))
         self.offsets = RowOffsets(mesh, chunk, sp_axis)
         self.zero = TtGdpState.from_torch(mesh, g, None)
-        self.state = None
-        self.pos = 0
+        # one state per slot: the engine's (tt/kv_cache.py, with snapshot exports), else one of the module's own
+        self.states = list(states) if states is not None else [TtGdpState.from_torch(mesh, g, None)]
+        self.slot = 0
+        self._pos = [0] * len(self.states)
 
     # ------------------------------------------------------------------ state
+    @property
+    def state(self) -> TtGdpState:
+        return self.states[self.slot]
+
+    @property
+    def pos(self):
+        return self._pos[self.slot]
+
+    @pos.setter
+    def pos(self, value) -> None:
+        self._pos[self.slot] = value
+
     def reset(self) -> None:
-        """Start a new sequence: the state is the zero state."""
-        self._set_state(None)
+        """Start a new sequence on the slot: its state becomes the zero state (in place)."""
+        self.state.write(self.zero.gdp, self.zero.conv)
         self.pos = 0
 
     def load_state(self, tensors: dict, length: int | None = None) -> None:
-        """Harness boundary: the reference-layout state as of position ``length`` (the chunk start)."""
-        self._set_state(TtGdpState.from_torch(self.mesh, self.geo, tensors))
+        """Harness boundary: the reference-layout state as of position ``length`` (the chunk start), in place."""
+        self.state.load(tensors)
         self.pos = length
-
-    def _set_state(self, st) -> None:
-        if self.state is not None and self.state is not self.zero:
-            self.state.free()
-        self.state = st
 
     # ------------------------------------------------------------------ forward
     def __call__(self, x: ttnn.Tensor, start: int, end: int | None = None) -> ttnn.Tensor:
         """x: attn_norm [1, 1, rows, H] bf16 (the SP row's positions, full width). Returns attn_out [1, 1, rows, H/TP]
-        bf16 and replaces self.state with the state as of ``end`` (default: the chunk's end). start 0 starts from the
-        zero state; any other start must be the position the state stands at."""
+        bf16 and writes the slot's state as of ``end`` (default: the chunk's end) in place. start 0 starts from the
+        zero state; any other start must be the position the slot's state stands at."""
         g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
         rows = x.shape[2]
         assert rows == self.rows, f"{rows} rows per SP row, built for {self.rows}"
@@ -362,9 +285,7 @@ class TtGdpAttention:
                 f"chunk start {start} but the GDP state stands at {self.pos}: a pulled-back chunk (rows below the "
                 "state position not fed again) is not built; the server sends none with prefix reuse off"
             )
-        if start == 0 or self.state is None:
-            self.reset()
-        st = self.state if self.state is not None else self.zero
+        st = self.zero if start == 0 else self.state  # start 0: a new request, whatever the slot held
         first = (start // self.rows) % self.sp
         tail = (first + self.sp - 1) % self.sp
         actual_start = self.starts[first]
@@ -587,7 +508,9 @@ class TtGdpAttention:
         out = ttnn.typecast(red, ttnn.bfloat16, memory_config=dram)
         ttnn.deallocate(red)
 
-        self._set_state(TtGdpState(self.mesh, g, final, new_conv))
+        self.state.write(final, new_conv)
+        ttnn.deallocate(final)
+        ttnn.deallocate(new_conv)
         return out
 
     # ------------------------------------------------------------------ per-chunk transforms + exact scan

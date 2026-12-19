@@ -31,6 +31,7 @@ properties that import lazily.
 from __future__ import annotations
 
 import importlib
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -216,6 +217,10 @@ class PrefillModelAdapter(ABC):
         """Load (and normalize) the HF config from PREFILL_HF_MODEL (falling back
         to ``hf_model_default``). The runner sets ``max_seq_len`` on the result."""
 
+    def hf_model_path(self) -> str:
+        """Where the HF checkpoint / config lives: PREFILL_HF_MODEL, else ``hf_model_default``."""
+        return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
+
     @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
         """Semantic primary-cache format used when the runner builds ``PrefillRunParams``.
@@ -373,6 +378,10 @@ ADAPTER_PATHS = {
     # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; test-only (sparse-MLA module tests, serving not wired).
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.sparse_mla:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
+    # NemoChonk-Flash-422B-A24B-Preview: GDP linear attention (Snapshot state configs) + DSA sparse MQA; single rank.
+    "nemochonk_flash_422b_a24b_preview": (
+        "models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter:NemoChonkPrefillAdapter"
+    ),
     # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
     "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
 }

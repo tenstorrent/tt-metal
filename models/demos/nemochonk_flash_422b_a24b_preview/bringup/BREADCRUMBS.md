@@ -331,3 +331,27 @@
   version (`2c0166b5`), which gates index_key on `kv_dtype`. The overseer's per-tensor `<name>_dtype` fix was never
   committed, and attempt 5's settle reverted it as out of scope. The fix has to land in the workspace's git
   history; the model keeps index_key bf16 (owner answer `index_key_dtype: bf16`).
+
+## K.1 (adapter, served cache, KV table)
+- `tt/kv_cache.py`: the engine-owned cache (`allocate`, the adapter's allocate_kv_cache; the device model allocates a
+  one-slot one when run alone). DSA layer: key / value [slots, 1, 7040, 256] bfp8, index_key [slots, 1, 7040, 128]
+  bf16, ND [1, 1, 32, w] ROUND_ROBIN_1D. GDP layer, per slot (`TtGdpState`): gdp fp32 [10, 128, 64], conv bf16 RM
+  [1, 3, 7040], and bf16 snapshot exports gdp_x (TILE, interleaved, 80 tile pages per chip) and conv_x [110, 192] RM
+  (384 B pages: the 3 rows of 64 channels). Nothing is reallocated after allocation: modules write in place
+  (update_padded_kv_cache, `ttnn.copy`, `typecast(output_tensor=)`, `copy_host_to_device_tensor` for harness loads).
+- Modules take the engine's tensors (`TtDsaIndexer(cache=)`, `TtDsaAttention(key=, value=)`,
+  `TtGdpAttention(states=)`) and a `slot` attribute; `TtBlock.set_slot`, `TtModelState(model, max_seq, slot)`. GDP
+  keeps `pos` per slot; start 0 reads the zero state without writing.
+- `tt/kv_layout.py` (torch only): record addresses and host decoders. Table configs: 0 gdp_state (Snapshot, 320 x
+  2048 B, extent 10240), 1 conv_state (Snapshot, 440 x 384 B, extent 14080), 2 key / 3 value (8704 B), 4 index
+  (8192 B), chunk_n_tokens 32 for all. Snapshot segment G = TP column x pages + page; device group = the column's 8
+  SP chips; DSA record's group = its SP row's 4 chips. Decode must publish the same snapshot geometry.
+- `tt/runtime.py`: eager, one chunk per forward; engine input masked on device (`bitwise_and(V - 1)`), per layer a
+  device sync then one ack. `tt/adapter.py`: registered in ADAPTER_PATHS; `snapshot_state`, `cache_kind`,
+  `read_slot_kv_and_check_pcc` (the producer now calls an adapter's hook first, no name branch);
+  `PrefillModelAdapter.hf_model_path()` (PREFILL_HF_MODEL, else the default) added to the common adapter.
+- `bringup/hooks.py:contract_state_pcc` reads the served exports.
+- Gate: PASS. contract_checks_failed 0, acks_early 0, layout_failures 0, producer KV PCC key 0.99988 / value
+  0.99993 / index_key 0.99999; contract state >= 0.99983. Runner test (tt-d-gen engine feeder): KV >= 0.99994, GDP
+  state >= 0.99978, replicas equal, byte-identical over [0, 5088).
+- Re-run: `bfw job check --task K.1 --gate-only`.

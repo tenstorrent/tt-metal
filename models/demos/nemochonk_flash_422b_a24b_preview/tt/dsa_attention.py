@@ -45,7 +45,17 @@ PAD_SCORE = -1e9  # added to a pad column's score (fp32): exp underflows to exac
 
 class TtDsaAttention:
     def __init__(
-        self, mesh, cfg: dict, w: dict, chunk: int, max_seq: int, slots: int = 1, sp_axis: int = 0, tp_axis: int = 1
+        self,
+        mesh,
+        cfg: dict,
+        w: dict,
+        chunk: int,
+        max_seq: int,
+        slots: int = 1,
+        sp_axis: int = 0,
+        tp_axis: int = 1,
+        key=None,
+        value=None,
     ):
         assert (sp_axis, tp_axis) == (0, 1), "mesh [SP, TP]"
         self.mesh, self.sp_axis, self.tp_axis = mesh, sp_axis, tp_axis
@@ -86,26 +96,29 @@ class TtDsaAttention:
         self.k_mc, self.v_mc = cache_memory_config(mesh, self.dim), cache_memory_config(mesh, self.vdim)
         self.pos = block_cyclic_positions(sp, self.local, self.blk)
         self.offsets = RowOffsets(mesh, chunk, sp_axis)
-        self.key = self.value = None
-        self.reset()
+        # the served key / value caches: the engine's (tt/kv_cache.py, never reallocated), else the module's own
+        self.key, self.value = key, value
+        if key is not None:
+            self.slots = int(key.shape[0])
+        else:
+            self.reset()
 
     # ---------------------------------------------------------------- state (harness boundary / runtime setup)
-    def _upload(self, host: torch.Tensor, mc) -> ttnn.Tensor:
-        """host [slots, 1, sp x local, width]: SP row r's block at rows [r local, (r + 1) local)."""
-        return ttnn.from_torch(
-            host.float(),
+    def _upload(self, host: torch.Tensor, mc, cache) -> ttnn.Tensor:
+        """host [slots, 1, sp x local, width]: SP row r's block at rows [r local, (r + 1) local). An existing cache is
+        written in place (its address is in the KV table)."""
+        kw = dict(
             dtype=ttnn.bfloat8_b,
             layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=mc,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=self.shape, dims=(2, None)),
         )
+        if cache is None:
+            return ttnn.from_torch(host.float(), device=self.mesh, memory_config=mc, **kw)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(host.float(), **kw), cache)
+        return cache
 
     def _set(self, key: torch.Tensor, value: torch.Tensor) -> None:
-        for t in (self.key, self.value):
-            if t is not None:
-                ttnn.deallocate(t)
-        self.key, self.value = self._upload(key, self.k_mc), self._upload(value, self.v_mc)
+        self.key, self.value = self._upload(key, self.k_mc, self.key), self._upload(value, self.v_mc, self.value)
 
     def _block_cyclic(self, rows: torch.Tensor, length: int, width: int) -> torch.Tensor:
         host = torch.zeros(self.slots, 1, self.sp, self.local, width)

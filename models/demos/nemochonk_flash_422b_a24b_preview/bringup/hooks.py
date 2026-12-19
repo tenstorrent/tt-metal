@@ -252,6 +252,23 @@ def device_component(mesh, spec, layer, step):
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 
+def contract_state_pcc(spec, runtime, kv, slot, length, golden):
+    """The serving contract's fixed-size state check: every GDP layer's served snapshot exports of ``slot`` (what the
+    KV table publishes, bf16) vs the golden's gdp_state / conv_state as of ``length``; {name: min PCC}."""
+    import torch
+
+    out = {}
+    for layer, states in kv.gdp.items():
+        got = states[slot].export_to_torch()
+        want = golden.state(layer, at=length)
+        for name in ("gdp_state", "conv_state"):
+            a, b = got[name].flatten().float(), want[name].flatten().float()
+            p = float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+            print(f"contract state layer {layer} {name} slot {slot} at {length}: pcc {p:.6f}", flush=True)
+            out[name] = min(out.get(name, 1.0), p)
+    return out
+
+
 def device_model(mesh, spec, layers, lm_head=True):
     """The all-device model (tt/model.py): embedding -> every layer -> final norm on the device, the served cache as
     its state."""
