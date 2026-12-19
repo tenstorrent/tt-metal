@@ -116,6 +116,26 @@ def run_case(url, model, P, O, C, rng):
     }
 
 
+def wait_idle(url, timeout=1800):
+    """Block until the server runs and queues no request (vllm:num_requests_running/waiting == 0 on /metrics), so a
+    case never shares the device with leftovers from an earlier client (e.g. an API suite stopped by its timeout)."""
+    u = urllib.parse.urlparse(url)
+    t0 = time.time()
+    while True:
+        c = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
+        c.request("GET", "/metrics")
+        busy = 0.0
+        for line in c.getresponse().read().decode().splitlines():
+            if line.startswith(("vllm:num_requests_running", "vllm:num_requests_waiting")):
+                busy += float(line.rsplit(" ", 1)[1])
+        c.close()
+        if busy == 0:
+            return time.time() - t0
+        if time.time() - t0 > timeout:
+            raise RuntimeError(f"server still busy ({busy:.0f} requests) after {timeout} s")
+        time.sleep(5)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
@@ -142,6 +162,9 @@ def main():
     results = []
     for case in a.cases:
         P, O, C = (int(v) for v in case.split("x"))
+        waited = wait_idle(a.url)
+        if waited > 1:
+            print(f"{case}: waited {waited:.0f} s for the server to go idle", flush=True)
         if case == "128x128x1":
             run_case(a.url, a.model, P, O, 1, rng)  # warmup (discarded)
             reps = [run_case(a.url, a.model, P, O, 1, rng) for _ in range(a.repeats)]

@@ -3,7 +3,7 @@
 # (served_check.py) and tt-inference-server's API parameter suite, then stop the server it started.
 #
 #   scripts/served_check.sh [--standin] [--name TAG] [--long-tokens N] [--skip-probe] [--skip-api] [--keep]
-#                           [--snapshot COMMIT] [--timeout S]   (server job limit, default 600 s: the shared device queue takes jobs of <= 10 min; API_TIMEOUT env bounds the API suite, default 420 s)
+#                           [--snapshot COMMIT] [--timeout S]   (server job limit, default 600 s: the shared device queue takes jobs of <= 10 min; API_TIMEOUT env bounds the API suite, default 1200 s; it took 697 s on the fused core)
 #
 # Results: $LOGDIR/served_check.json, $LOGDIR/api/parameter_report_vllm_chat_completions.json, $LOGDIR/api/pytest.log,
 # $LOGDIR/summary.json ($LOGDIR is the server run's log directory, see serve.sh).
@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TT_METAL=$(cd "$HERE/../../../.." && pwd)
 PY=$TT_METAL/python_env/bin/python
 SUITE=/home/ttuser/bringup-gemma4-12b-p150/work/tt-inference-server
-NAME=check; STANDIN=(); SNAP=(); LONG=10000; PROBE=1; API=1; KEEP=0; TIMEOUT=600; API_TIMEOUT=${API_TIMEOUT:-420}
+NAME=check; STANDIN=(); SNAP=(); LONG=10000; PROBE=1; API=1; KEEP=0; TIMEOUT=600; API_TIMEOUT=${API_TIMEOUT:-1200}
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=(--standin) ;;
