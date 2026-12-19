@@ -542,7 +542,7 @@ inline void compute(
 #if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
     // The folded down operands use a different zero pattern. Each
     // owner must clear its up masks before the first up product.
-    fill_up |= count == 1 && local < 8;
+    fill_up |= count <= control::fold_rows && local < 8;
 #endif
 #elif defined(INK_LOCAL_CTRL)
     [[maybe_unused]] constexpr bool fill_down = true, fill_up = true;
@@ -723,7 +723,7 @@ inline void compute(
             pack_reconfig_data_format(16);
 #ifdef INK_LOCAL_CTRL
 #if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
-            if (count == 1) {
+            if (count <= control::fold_rows) {
                 control::folded_projection<9, 15, 60, 16, 36>(count);
             } else
 #endif

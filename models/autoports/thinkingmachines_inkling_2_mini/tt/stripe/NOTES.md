@@ -1376,3 +1376,34 @@ group of four partials in FP32 with the same pairwise signs and scales
 before comparing with the streamed kernel. Six synthetic replay tests
 covered both sign conventions and BF16 plus both scaled variants.
 Estimate 0.15 agent h and 0.03 device h including the first comparison.
+
+## Decoder gate input masks and multirow projection plan
+
+Log `41bb226092-1797650048`, 0.0137 device h. Under the ordinary
+paired schedule, all 30 UP_INPUT comparisons matched at visits 18, 23
+and 41, including common rows across widths, rank replicas and traces.
+The table gives the median whole-visit saving against masking the
+weights, in µs. The three-visit timing spread was large at B1, with
+11.74–47.16 µs saved by plain UP_INPUT.
+
+| Rows | UP_INPUT | UP_INPUT + UP_BLOCK |
+| ---: | ---: | ---: |
+| 1 | 27.76 | 25.92 |
+| 2 | 20.58 | 14.64 |
+| 4 | 13.13 | 8.03 |
+| 8 | 13.28 | 28.13 |
+| 16 | 18.00 | 13.03 |
+
+A decoder-only INK_MASK_FOLD_ROWS option keeps INK_CTRL_FOLD and
+INK_WO_FOLD at two and four rows. Both remain individually selectable.
+B1 retains the original expansion. Widths 8 and 16 still use the
+ordinary products, and late visits follow their own mask guards. At
+B2, standalone folding with individual row stores saved about 9 µs on
+WO and 8 µs on down. At B4 the same schedule lost about 4 and 12 µs.
+For the vectorized layout, target 10–25 µs per complete controlled
+visit from one WO and two down projections at either width. The three
+B4 write floors total 20.48 µs. The FPU floor is 9.10 µs. Keep the
+first controlled visit, two other controlled visits, two early plain
+visits and two late visits in the scaled compact decoder comparison.
+Estimate 0.12 agent h and 0.025 device h. Host checks cover 5,760
+schedule combinations and all 56 planned decoder launches.

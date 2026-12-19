@@ -7,7 +7,7 @@
 #endif
 
 namespace ink::control {
-#ifdef INK_MASK_FOLD_FEW
+#if defined(INK_MASK_FOLD_FEW) || defined(INK_MASK_FOLD_ROWS)
 constexpr unsigned fold_rows = 4;
 #else
 constexpr unsigned fold_rows = 1;

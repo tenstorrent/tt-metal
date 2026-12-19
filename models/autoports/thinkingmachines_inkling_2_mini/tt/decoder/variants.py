@@ -74,6 +74,7 @@ VARIANTS = (
     "INK_CTRL_SPLIT_DOWN",
     "INK_CTRL_FOLD",
     "INK_WO_FOLD",
+    "INK_MASK_FOLD_ROWS",
     "INK_CTRL_UP_BLOCK",
     "INK_CTRL_UP_INPUT",
     "INK_CTRL_UP_VECTOR",
@@ -352,9 +353,15 @@ def schedule(variant, rows):
         needed = {lower, "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_PLANES"}
         if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
+    if "INK_MASK_FOLD_ROWS" in variant:
+        if not {"INK_CTRL_FOLD", "INK_WO_FOLD"}.intersection(variant):
+            raise ValueError("Vector masks need folded controller or WO projections")
+        for projection in ("CTRL", "WO"):
+            if f"INK_{projection}_FOLD" in variant and f"INK_LOCAL_{projection}" not in variant:
+                raise ValueError(f"Folded {projection} needs local masks")
     skip = set() if rows == 1 else expansion
     if rows not in (2, 4):
-        skip.update(("INK_FOLD_BATCH", "INK_FOLD_COMPACT", "INK_BATCH_STRIPES", "INK_BATCH_READ"))
+        skip.update(("INK_FOLD_BATCH", "INK_FOLD_COMPACT", "INK_BATCH_STRIPES", "INK_BATCH_READ", "INK_MASK_FOLD_ROWS"))
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
@@ -373,7 +380,9 @@ def schedule(variant, rows):
             )
         )
     else:
-        skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV", "INK_CTRL_FOLD", "INK_WO_FOLD"))
+        skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV"))
+        if rows not in (2, 4) or "INK_MASK_FOLD_ROWS" not in variant:
+            skip.update(("INK_CTRL_FOLD", "INK_WO_FOLD"))
         skip.update(
             (
                 "INK_PULL_STRIPES",
@@ -597,6 +606,8 @@ def visit_schedule(variant, visit):
         drop.difference_update(("INK_LOCAL_WO", "INK_WO_FOLD"))
     if "INK_POST_CTRL" in variant:
         drop.difference_update(("INK_LOCAL_CTRL", "INK_CTRL_FOLD", "INK_CTRL_UP_INPUT", "INK_CTRL_UP_VECTOR"))
+    if not any(k in variant and k not in drop for k in ("INK_CTRL_FOLD", "INK_WO_FOLD")):
+        drop.add("INK_MASK_FOLD_ROWS")
     if not retain or dense:
         drop.update(
             {

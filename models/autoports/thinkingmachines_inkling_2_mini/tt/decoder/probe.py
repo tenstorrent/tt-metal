@@ -316,7 +316,7 @@ if __name__ == "__main__":
                 paired="INK_LOW_REL" in args.variant,
                 signs="INK_TP_SIGNS" in args.variant,
             )
-            if args.half_qkv or (args.qkv_words and "INK_QKV_SIGNS" in args.variant):
+            if args.half_qkv or "INK_QKV_SIGNS" in args.variant:
                 from ..packing import projection
                 from .planes import half_weights, signed_projection
 
