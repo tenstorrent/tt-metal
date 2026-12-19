@@ -34,26 +34,28 @@
   team: models
   budget_type: device_perf
 
-- name: Llama 3.3-70B two DRAM readers accuracy
+- name: Qwen3-32B two DRAM readers accuracy
   cmd: |
-    export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct
-    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
-    out=$PWD/generated/test_reports/ds_acc_llama3_70b
-    for arm in base ds2; do
-      unset TT_TRIAL_DS_WORKERS
-      if [ $arm = ds2 ]; then export TT_TRIAL_DS_WORKERS=2; fi
+    export HF_MODEL=Qwen/Qwen3-32B
+    out=$PWD/generated/test_reports/ds_acc_qwen3_32b
+    for arm in base pr prpad; do
+      unset TT_TRIAL_DS_WORKERS PAD_MLP_CORES
+      export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
+      if [ $arm = base ]; then export TT_TRIAL_DS_WORKERS=1; fi
+      if [ $arm = prpad ]; then export PAD_MLP_CORES=16 TT_CACHE_PATH=$PWD/generated/qcache_pad; mkdir -p $TT_CACHE_PATH; fi
       mkdir -p $out/$arm
       for t in performance-ci-token-matching performance-ci-eval-32; do
         tt-smi -r > /dev/null 2>&1 || true
-        TT_METAL_CACHE=/tmp/cache_acc_$arm timeout -k 30 2400 pytest --timeout 2300 models/ttt_compat/demo/simple_text_demo.py -k "$t" > $out/$arm/$t.log 2>&1 || true
-        echo "=== arm $arm test $t"; grep -E "Top1 Accuracy|t/s/u|tok/s/user|TTFT|passed|failed|Error" $out/$arm/$t.log | tail -15
+        TT_METAL_CACHE=/tmp/cache_q_$arm timeout -k 30 3000 pytest --timeout 2900 models/ttt_compat/demo/simple_text_demo.py -k "$t" > $out/$arm/$t.log 2>&1 || true
+        echo "=== arm $arm test $t"; grep -oE "TRIAL_DS .*" $out/$arm/$t.log | sort | uniq -c; grep -E "Top1 Accuracy|t/s/u|tok/s/user|TTFT|passed|failed|Error|padding hidden" $out/$arm/$t.log | tail -15
       done
     done
+    rm -rf $PWD/generated/qcache_pad
     ls -R $out
   model: llk-sweep-ds
   skus:
     bh_quietbox_2:
-      timeout: 120
+      timeout: 180
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf

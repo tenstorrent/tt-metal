@@ -3997,21 +3997,27 @@ class ModelArgs:
         return 1  # Fallback to 1 if no divisor found
 
     def get_dram_sharded_matmul_num_workers(self, tensor_group: TensorGroup, n: int) -> int:
-        """Return the validated P150 reader count for a Llama 3.1 8B decode projection."""
-        # Trial only: TT_TRIAL_DS_WORKERS forces the reader count of the decode MLP matmuls on any model and device.
-        forced = int(os.environ.get("TT_TRIAL_DS_WORKERS", "0"))
-        if forced and tensor_group in (TensorGroup.FF1_FF3, TensorGroup.FF2):
-            shard_width_tiles = math.ceil(n / (ttnn.TILE_SIZE * self.dram_grid_size.x))
-            return forced if shard_width_tiles % forced == 0 else 1
-        if self.base_model_name != "Llama-3.1-8B" or self.device_name != "P150":
-            return 1
-
-        if tensor_group not in (TensorGroup.FF1_FF3, TensorGroup.FF2, TensorGroup.WQKV, TensorGroup.WO):
-            return 1
-
+        """Return the validated Blackhole reader count for a decode projection."""
+        validated = {
+            ("Llama-3.1-8B", "P150"): (TensorGroup.FF1_FF3, TensorGroup.FF2, TensorGroup.WQKV, TensorGroup.WO),
+            ("Llama-3.3-70B", "P150x4"): (TensorGroup.FF1_FF3, TensorGroup.FF2),
+            ("Qwen3-32B", "P150x4"): (TensorGroup.FF1_FF3, TensorGroup.FF2),
+        }
         num_workers = 2
         shard_width_tiles = math.ceil(n / (ttnn.TILE_SIZE * self.dram_grid_size.x))
-        return num_workers if shard_width_tiles % num_workers == 0 else 1
+        # Trial only: TT_TRIAL_DS_WORKERS forces the reader count of the decode MLP matmuls.
+        forced = os.environ.get("TT_TRIAL_DS_WORKERS")
+        if forced is not None:
+            num_workers = int(forced) if tensor_group in (TensorGroup.FF1_FF3, TensorGroup.FF2) else 1
+            result = num_workers if shard_width_tiles % num_workers == 0 else 1
+        elif tensor_group not in validated.get((self.base_model_name, self.device_name), ()):
+            result = 1
+        else:
+            result = num_workers if shard_width_tiles % num_workers == 0 else 1
+        logger.info(
+            f"TRIAL_DS {self.base_model_name} {self.device_name} {tensor_group} n={n} banks={self.dram_grid_size.x} shard_tiles={shard_width_tiles} readers={result}"
+        )
+        return result
 
     def dram_matmul_config(
         self,
