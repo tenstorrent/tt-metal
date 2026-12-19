@@ -1,4 +1,4 @@
-Current item: fix FP16 tie rounding across the precision transition at visit 24 | started 2026-12-19 00:53:15 UTC | next: repeat full-pool and all-logit checks after the fix | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: align half-word conversion and check signed halfway values | started 2026-12-19 00:54:07 UTC | next: measure the paired-row QKV issue and packed loads separately | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2991,3 +2991,7 @@ On 32K, measure the 326955009f8 arithmetic again with schedule-only changes (gro
 The second 40ccc1a3e16 run (.0255 device h) scored .001172/.003582/99.64% on 553 short positions with 525 changed sets and .50243 s at 579. It then failed the exact chunk check on 3200717 of 3200928 logits of the first 16 tokens, peak .0247802, despite all expert sets matching. Do not use this result as a passing configuration. The 1M feedback benchmark waits on this defect.
 
 Found a concrete schedule error. At visit 24 the split discarded the alignment flag but kept the native conversion. This selected exactly the shifts that missed 148/146 even ties per chip at cf0381d4da4 while the wide path uses the explicit conversion. Keep both flags together on paired visits and drop both on the late ordinary schedule. Also fix the fallback when only a subset of cache banks is compact. Require both or neither for integrated plans. Estimate .025 h patch and .036 h device for a direct rerun.
+
+#### Projection conversion ties
+
+The new projection encoder also uses narrowing shifts 13 and 17. Standardize these on the verified 16-bit rounding instruction. Shift the first left three places and the second right one with a sticky bit so exact halfway cases remain distinct from adjacent values. This adds at most three vector instructions for each leading term and one for the residual, about 576 instructions per 2304 inputs divided among 24 producers. Expect less than .04 ms per step. Estimate .04 h implementation and .006 h device. Compare all 147456 raw words per chip and format with the CPU mantissa/exponent calculation, including both sides of all ties, at scale pairs 6/16, 6/13 and 11/18. No default uses these experimental operands.

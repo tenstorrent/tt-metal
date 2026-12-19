@@ -16,7 +16,16 @@ inline vuint16m2_t projection_half(Vec x) {
     auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
     auto scaled = __riscv_vsub_vx_u32m4(mag, bias, lanes);
     scaled = __riscv_vmerge_vxm_u32m4(scaled, 0, tiny, lanes);
-    auto value = __riscv_vnclipu_wx_u16m2(scaled, 13 + Padding, __RISCV_VXRM_RNE, lanes);
+    // Blackhole preserves even ties for a 16-bit narrowing shift.
+    // For a 17-bit cut, OR the discarded bit into the new sticky bit.
+    static_assert(Padding == 0 || Padding == 4);
+    if constexpr (Padding == 0) {
+        scaled = __riscv_vsll_vx_u32m4(scaled, 3, lanes);
+    } else {
+        const auto sticky = __riscv_vand_vx_u32m4(scaled, 1, lanes);
+        scaled = __riscv_vor_vv_u32m4(__riscv_vsrl_vx_u32m4(scaled, 1, lanes), sticky, lanes);
+    }
+    auto value = __riscv_vnclipu_wx_u16m2(scaled, 16, __RISCV_VXRM_RNE, lanes);
     if constexpr (Padding > 0) {
         value = __riscv_vsll_vx_u16m2(value, Padding, lanes);
     }

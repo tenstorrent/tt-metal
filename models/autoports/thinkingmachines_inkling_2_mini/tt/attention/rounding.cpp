@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "softmax.hpp"
+#ifdef INK_CHECK_PROJECTION
+#include "../kernels/half_pair.hpp"
+#endif
 
 void kernel_main() {
     DataflowBuffer src(0), out(16);
@@ -14,7 +17,9 @@ void kernel_main() {
     for (unsigned j = 0; j < 1024; j += lanes) {
         auto x = read(input + j);
         auto dst = reinterpret_cast<uint16_t*>(packed + j);
-#ifdef INK_CHECK_HALF
+#ifdef INK_CHECK_PROJECTION
+        ink::rv::store_pair<INK_CHECK_HIGH, INK_CHECK_LOW, INK_CHECK_PAD>(dst, x, lanes);
+#elif defined(INK_CHECK_HALF)
         half_store<false>(dst, x);
         half_store<true>(dst + lanes, x);
 #else
