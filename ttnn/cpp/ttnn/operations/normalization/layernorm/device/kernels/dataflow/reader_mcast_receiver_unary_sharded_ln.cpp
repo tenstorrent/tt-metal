@@ -42,18 +42,21 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     // Compile-time arguments
     // ---------------------------------------------------------------------------
-    constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
-    constexpr bool is_all_to_all_worker = get_arg(args::is_all_to_all_worker) == 1;
     constexpr auto num_all_to_all_workers = get_arg(args::num_all_to_all_workers);
     constexpr auto num_tiles_per_worker = get_arg(args::num_tiles_per_worker);
     constexpr auto num_tiles_per_worker_last = get_arg(args::num_tiles_per_worker_last);
+#ifdef IS_ALLGATHER_WORKER
     constexpr bool row_major = static_cast<bool>(get_arg(args::row_major));
     constexpr auto num_x = get_arg(args::num_x);
     constexpr auto num_y = get_arg(args::num_y);
     constexpr bool use_two_stage_reduce = static_cast<bool>(get_arg(args::use_two_stage_reduce));
     constexpr auto num_blocks_first_stage = get_arg(args::num_blocks_first_stage);
     constexpr auto num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
+#else
+    constexpr uint32_t num_x = 1;
+    constexpr uint32_t num_y = 1;
+#endif
 #ifdef USE_WELFORD
     constexpr bool use_welford = true;
 #else
@@ -63,15 +66,18 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     // Runtime arguments
     // ---------------------------------------------------------------------------
+#ifdef IS_ALLGATHER_WORKER
     const bool is_last_all_to_all_worker = get_arg(args::is_last_all_to_all_worker) == 1;
     const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
     const bool is_second_stage_reader = get_arg(args::is_second_stage_reader) == 1;
     const uint32_t start_x = get_arg(args::start_x);
     const uint32_t start_y = get_arg(args::start_y);
+    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
+#endif
 
     // The NOC coordinates of this core's remote peers arrive as a positional block: num_x X
-    // coordinates followed by num_y Y coordinates. A core that only waits for the multicast is given
-    // a 1 x 1 grid, so its block is just the sender's coordinate pair. Copy them into locals so the
+    // coordinates followed by num_y Y coordinates. A core that only waits for the multicast has a
+    // 1 x 1 grid, so its block is just the sender's coordinate pair. Copy them into locals so the
     // coordinate-walk helpers below keep taking a pointer into memory.
     uint32_t remote_noc_x[num_x];
     uint32_t remote_noc_y[num_y];
@@ -93,7 +99,6 @@ void kernel_main() {
     Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
     const UnicastEndpoint remote_ep;
 
-    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
     // RMSNorm only allocates the Var[x] partial buffer; the host skips the E[x] one.
 #ifndef RMSNORM
     DataflowBuffer dfb_ex_partial_obj(dfb::ex_partial);
@@ -125,33 +130,28 @@ void kernel_main() {
     const bool read_half_tiles = split_exchange && single_tile_size_bytes == 2048;
     constexpr uint32_t partial_push_blocks = 3;
 
+#ifdef IS_ALLGATHER_WORKER
     // Compute the NOC coordinates for remote cores that interact with this core
-    constexpr df::NumNocAddrs num_remote_noc_addrs_first_stage = is_all_to_all_worker ? num_blocks_first_stage : 1;
+    constexpr df::NumNocAddrs num_remote_noc_addrs_first_stage = num_blocks_first_stage;
     // Single-stage reduce has num_blocks_second_stage = 0; keep the (unused) array non-zero-length
     constexpr df::NumNocAddrs num_remote_noc_addrs_second_stage = use_two_stage_reduce ? num_blocks_second_stage : 1;
     df::RemoteNocCoords<num_remote_noc_addrs_first_stage> remote_coords_first_stage{};
     df::RemoteNocCoords<num_remote_noc_addrs_second_stage> remote_coords_second_stage{};
-    if constexpr (is_all_to_all_worker) {
-        if constexpr (use_two_stage_reduce) {
-            df::compute_two_stage_noc_addrs<
-                row_major,
-                num_remote_noc_addrs_first_stage,
-                num_remote_noc_addrs_second_stage>(
-                remote_coords_first_stage,
-                remote_coords_second_stage,
-                in0_remote_noc_x,
-                in0_remote_noc_y,
-                start_x,
-                start_y,
-                num_x,
-                num_y);
-        } else {
-            df::compute_single_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage>(
-                remote_coords_first_stage, in0_remote_noc_x, in0_remote_noc_y, start_x, start_y, num_x, num_y);
-        }
+    if constexpr (use_two_stage_reduce) {
+        df::compute_two_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage, num_remote_noc_addrs_second_stage>(
+            remote_coords_first_stage,
+            remote_coords_second_stage,
+            in0_remote_noc_x,
+            in0_remote_noc_y,
+            start_x,
+            start_y,
+            num_x,
+            num_y);
     } else {
-        remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
+        df::compute_single_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage>(
+            remote_coords_first_stage, in0_remote_noc_x, in0_remote_noc_y, start_x, start_y, num_x, num_y);
     }
+#endif
 
     // ============================================================================
     // Main kernel worker function
@@ -184,133 +184,129 @@ void kernel_main() {
         // buffer, as it will contain the combined results from the first stage.
         // Combined results written to the E[x] buffer.
         // ============================================================================
-        if constexpr (is_all_to_all_worker) {
-            uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
-            l1_read_addr_ex_par += all_to_all_tile_offset_bytes * num_tiles_scaler;
-            uint32_t l1_read_addr_ex = 0;
-            if constexpr (use_two_stage_reduce) {
-                l1_read_addr_ex = dfb_reduce_first_stage_obj.get_read_ptr();
-            }
-            // The reads start at this core's own block to spread them over the NoC, but each partial lands
-            // in its block's slot, so compute combines the blocks in width order on every worker: the sum's
-            // rounding does not depend on which worker combines a row (on the shard height), and Welford
-            // weighs each slot as that block. The split exchange (Wormhole, not Welford) pushes the partials
-            // a few at a time and keeps the read order.
-            const uint32_t first_block =
-                df::first_remote_block<row_major, use_two_stage_reduce>(start_x, start_y, num_x, num_y);
-            const uint32_t partial_bytes = num_tiles_scaler * single_tile_size_bytes;
-            for (uint32_t i = 0; i < num_tiles_to_read; i++) {
-                dfb_external_obj.reserve_back(static_cast<uint16_t>(num_blocks_first_stage * num_tiles_scaler));
-                uint32_t write_offset = 0;
-                uint32_t num_pushed = 0;
-                uint32_t num_read = 0;
-                uint32_t slot = first_block;
-                for (const auto& coord : remote_coords_first_stage) {
-                    if constexpr (!split_exchange) {
-                        write_offset = slot * partial_bytes;
-                        if (++slot == num_blocks_first_stage) {
-                            slot = 0;
-                        }
+#ifdef IS_ALLGATHER_WORKER
+        uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
+        l1_read_addr_ex_par += all_to_all_tile_offset_bytes * num_tiles_scaler;
+        uint32_t l1_read_addr_ex = 0;
+        if constexpr (use_two_stage_reduce) {
+            l1_read_addr_ex = dfb_reduce_first_stage_obj.get_read_ptr();
+        }
+        // The reads start at this core's own block to spread them over the NoC, but each partial lands
+        // in its block's slot, so compute combines the blocks in width order on every worker: the sum's
+        // rounding does not depend on which worker combines a row (on the shard height), and Welford
+        // weighs each slot as that block. The split exchange (Wormhole, not Welford) pushes the partials
+        // a few at a time and keeps the read order.
+        const uint32_t first_block =
+            df::first_remote_block<row_major, use_two_stage_reduce>(start_x, start_y, num_x, num_y);
+        const uint32_t partial_bytes = num_tiles_scaler * single_tile_size_bytes;
+        for (uint32_t i = 0; i < num_tiles_to_read; i++) {
+            dfb_external_obj.reserve_back(static_cast<uint16_t>(num_blocks_first_stage * num_tiles_scaler));
+            uint32_t write_offset = 0;
+            uint32_t num_pushed = 0;
+            uint32_t num_read = 0;
+            uint32_t slot = first_block;
+            for (const auto& coord : remote_coords_first_stage) {
+                if constexpr (!split_exchange) {
+                    write_offset = slot * partial_bytes;
+                    if (++slot == num_blocks_first_stage) {
+                        slot = 0;
                     }
-                    if (read_half_tiles) {
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            face_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
-                            {.offset_bytes = write_offset});
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            face_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par + 2 * face_bytes},
-                            {.offset_bytes = write_offset + 2 * face_bytes});
+                }
+                if (read_half_tiles) {
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        face_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
+                        {.offset_bytes = write_offset});
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        face_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par + 2 * face_bytes},
+                        {.offset_bytes = write_offset + 2 * face_bytes});
 #ifdef ARCH_WORMHOLE
-                        const uint32_t l1_write_addr = dfb_external_obj.get_write_ptr() + write_offset;
-                        noc_async_read(zeros_noc_addr, l1_write_addr + face_bytes, face_bytes);
-                        noc_async_read(zeros_noc_addr, l1_write_addr + 3 * face_bytes, face_bytes);
+                    const uint32_t l1_write_addr = dfb_external_obj.get_write_ptr() + write_offset;
+                    noc_async_read(zeros_noc_addr, l1_write_addr + face_bytes, face_bytes);
+                    noc_async_read(zeros_noc_addr, l1_write_addr + 3 * face_bytes, face_bytes);
 #endif
-                    } else {
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            partial_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
-                            {.offset_bytes = write_offset});
-                    }
-                    ++num_read;
-                    if constexpr (split_exchange) {
-                        write_offset += partial_bytes;
-                        if (num_read % partial_push_blocks == 0 && num_read < num_blocks_first_stage) {
-                            noc.async_read_barrier();
-                            dfb_external_obj.push_back(static_cast<uint16_t>(partial_push_blocks * num_tiles_scaler));
-                            num_pushed += partial_push_blocks;
-                            write_offset = 0;
-                        }
-                    }
+                } else {
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        partial_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
+                        {.offset_bytes = write_offset});
                 }
-                l1_read_addr_ex_par += num_tiles_scaler * single_tile_size_bytes;
-                noc.async_read_barrier();
-                dfb_external_obj.push_back(
-                    static_cast<uint16_t>((num_blocks_first_stage - num_pushed) * num_tiles_scaler));
-
-                // ---------------------------------------------------------------------------
-                // Handle the two-stage reduce
-                // ---------------------------------------------------------------------------
-                if constexpr (use_two_stage_reduce) {
-                    if (is_second_stage_reader) {
-                        if (i == 0) {
-                            reduce_second_stage_sem.wait(num_blocks_second_stage - 1);
-                            reduce_second_stage_sem.set(0);
-                        }
-
-                        dfb_external_obj.reserve_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                        write_offset = 0;
-                        for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
-                            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                                remote_ep,
-                                dfb_external_obj,
-                                num_tiles_scaler * single_tile_size_bytes,
-                                {.noc_x = remote_coords_second_stage[block + 1].x,
-                                 .noc_y = remote_coords_second_stage[block + 1].y,
-                                 .addr = l1_read_addr_ex},
-                                {.offset_bytes = write_offset});
-                            write_offset += num_tiles_scaler * single_tile_size_bytes;
-                        }
-                        l1_read_addr_ex += num_tiles_scaler * single_tile_size_bytes;
+                ++num_read;
+                if constexpr (split_exchange) {
+                    write_offset += partial_bytes;
+                    if (num_read % partial_push_blocks == 0 && num_read < num_blocks_first_stage) {
                         noc.async_read_barrier();
-                        dfb_external_obj.push_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                    } else {
-                        // If we're not a second stage reader (i.e. we're not in the top
-                        // row of cores), we don't do any additional combines, so we just
-                        // do a dummy push so that we move in lockstep with the other cores
-                        dfb_external_obj.reserve_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                        dfb_external_obj.push_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                        dfb_external_obj.push_back(static_cast<uint16_t>(partial_push_blocks * num_tiles_scaler));
+                        num_pushed += partial_push_blocks;
+                        write_offset = 0;
                     }
                 }
             }
+            l1_read_addr_ex_par += num_tiles_scaler * single_tile_size_bytes;
+            noc.async_read_barrier();
+            dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_first_stage - num_pushed) * num_tiles_scaler));
 
             // ---------------------------------------------------------------------------
-            // Wait for all final combined results to be ready and notify sender
+            // Handle the two-stage reduce
             // ---------------------------------------------------------------------------
             if constexpr (use_two_stage_reduce) {
                 if (is_second_stage_reader) {
-                    dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                    reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
+                    if (i == 0) {
+                        reduce_second_stage_sem.wait(num_blocks_second_stage - 1);
+                        reduce_second_stage_sem.set(0);
+                    }
+
+                    dfb_external_obj.reserve_back(
+                        static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                    write_offset = 0;
+                    for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
+                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                            remote_ep,
+                            dfb_external_obj,
+                            num_tiles_scaler * single_tile_size_bytes,
+                            {.noc_x = remote_coords_second_stage[block + 1].x,
+                             .noc_y = remote_coords_second_stage[block + 1].y,
+                             .addr = l1_read_addr_ex},
+                            {.offset_bytes = write_offset});
+                        write_offset += num_tiles_scaler * single_tile_size_bytes;
+                    }
+                    l1_read_addr_ex += num_tiles_scaler * single_tile_size_bytes;
+                    noc.async_read_barrier();
+                    dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
                 } else {
-                    dfb_reduce_first_stage_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                    reduce_second_stage_sem.up(
-                        noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
+                    // If we're not a second stage reader (i.e. we're not in the top
+                    // row of cores), we don't do any additional combines, so we just
+                    // do a dummy push so that we move in lockstep with the other cores
+                    dfb_external_obj.reserve_back(
+                        static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                    dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
                 }
-            } else {
-                dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
             }
         }
+
+        // ---------------------------------------------------------------------------
+        // Wait for all final combined results to be ready and notify sender
+        // ---------------------------------------------------------------------------
+        if constexpr (use_two_stage_reduce) {
+            if (is_second_stage_reader) {
+                dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+                reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
+            } else {
+                dfb_reduce_first_stage_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+                reduce_second_stage_sem.up(noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
+            }
+        } else {
+            dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+            reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
+        }
+#endif
 
         // ============================================================================
         // Receive the multicasted final results into the global buffer
@@ -328,18 +324,18 @@ void kernel_main() {
         // balanced.
         dfb_partial_obj.pop_front(static_cast<uint16_t>(block_h * num_tiles_scaler));
 
+#ifdef IS_ALLGATHER_WORKER
         // Pop the same count that was waited for, in the same branch, to leave the buffer balanced.
-        if constexpr (is_all_to_all_worker) {
-            if constexpr (use_two_stage_reduce) {
-                if (is_second_stage_reader) {
-                    dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                } else {
-                    dfb_reduce_first_stage_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                }
-            } else {
+        if constexpr (use_two_stage_reduce) {
+            if (is_second_stage_reader) {
                 dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+            } else {
+                dfb_reduce_first_stage_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
             }
+        } else {
+            dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
         }
+#endif
     };
 
     // RMSNorm has no mean to reduce, so its buffers are not declared and the call is compiled out.
