@@ -115,8 +115,8 @@ class DecodeStep:
         forced = mqa or os.environ.get("NEMO_DECODE_MQA")
         if forced:
             self.mqa, why = forced, "forced"
-        else:  # fused only on the checked placement (whole rows MQA_ROWS); the free-core placement (B=8, 16) is
-            # opt-in (NEMO_DECODE_MQA=fused) until test_mqa_decode on its rects and a decode step pass
+        else:  # fused on the checked placements: whole rows MQA_ROWS, and the free-core placement at B=16; B=8's
+            # free-core placement is opt-in (NEMO_DECODE_MQA=fused) until test_mqa_decode on its rects and a step pass
             try:
                 rows_ok = decode_layout(mesh, batch, upc=upc or (1 if batch <= 8 else 2), mqa=True)["mqa_rows"]
             except RuntimeError:
@@ -125,6 +125,10 @@ class DecodeStep:
                 self.mqa, why = "fused", f"rows {MQA_ROWS} place at B={batch}"
             elif rows_ok is None:
                 self.mqa, why = "interim", f"fused MQA does not place at B={batch}"
+            elif batch == 16:  # free-core placement, default at B=16 after jobs decode_mqaf_b16g2d (405b19b: PASS,
+                # 16.35 vs interim 19.40 ms/step, KL max 0.0211) and l1ctx3 (33f8077: 1M build + traced step PASS,
+                # static-CB margin 20.6 KB); B=8 stays interim (unchecked)
+                self.mqa, why = "fused", "free-core placement, default at B=16"
             else:
                 self.mqa, why = "interim", (f"fused MQA rows {MQA_ROWS} do not place at B={batch}; free-core "
                                             "placement not yet validated (NEMO_DECODE_MQA=fused forces)")

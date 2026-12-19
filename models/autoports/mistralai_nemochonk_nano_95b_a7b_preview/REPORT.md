@@ -225,7 +225,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   above 1.75 x 2^e (192 of 480 boundary rows); the device uses the exact ceil. Output differs in 2 of 192 rows.
 - **Padded vs unpadded prefill** is rounding, not a leak: GDP padded state is never worse vs fp32; the MQA
   difference comes from the SDPA k-chunk order (KL 4.4e-3 at 300+1500, greedy identical).
-- **B=16 decode MQA uses the interim mixer** at 1M max context until fused B=16 fits the L1 line with margin.
+- **B=16 fused MQA fits 1M max context with 20.6 KB to spare** (l1ctx3: highest static-CB end 1199552 vs the
+  1220608 line, mqa.land on the MQA mixer cores): further MQA L1 growth at 1M needs trims first. The build-time
+  check asserts on any overrun (no silent L1 overlap); NEMO_DECODE_MQA=interim is the fallback (19.40 ms/step).
 - **Penalties** (presence / frequency / repetition) run on the host sampler.
 - **The model always reasons**: reasoning_effort accepts only low / high / max.
 - **fp32 reference**: CPU, layer-streamed; long-context references are limited by CPU time.
