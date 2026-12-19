@@ -51,6 +51,9 @@ RECT = ((0, 0), (9, 9))
 F_CORE = (10, 4)
 R_CORE = (10, 5)
 G_CORE = (10, 6)
+# x1 / h multicasts split over both NoCs (a second gather kernel on G's NCRISC, NOC0): -0.17 to -0.21 ms/step, but
+# hung once served (val22: the NOC0 half stuck mid-multicast on one chip); off by default
+GSPLIT = os.environ.get("GEMMA4_P4_GSPLIT", "0") == "1"
 
 (
     CB_A,
@@ -440,6 +443,8 @@ def build_program(
     g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th, 0, SEM_GH]
     g_ct += ta(prof) if prof is not None else []
     g1_ct = g_ct[:10] + [1, SEM_GH] + g_ct[12:]
+    if not GSPLIT:
+        g_ct[10] = 2  # whole buffer from BRISC on NOC1, no NCRISC gather kernel
     g_rt = ttnn.RuntimeArgs()
     g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
         [prof.buffer_address(), NW + 1] if prof is not None else []
@@ -562,6 +567,10 @@ def build_program(
                 config=cfg_c,
             ),
         ]
+        if not GSPLIT:  # one gather kernel (BRISC, ROLE 2): drop the NCRISC half
+            kernels = [
+                k for k in kernels if not (k.kernel_source.endswith("p4_gather.cpp") and k.compile_time_args[10] == 1)
+            ]
         if not full:  # no all-gathers: drop the gather hub (it would wait forever)
             kernels = [k for k in kernels if not k.kernel_source.endswith("p4_gather.cpp")]
         prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)

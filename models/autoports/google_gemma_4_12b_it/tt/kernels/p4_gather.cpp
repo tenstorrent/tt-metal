@@ -23,11 +23,13 @@ constexpr uint32_t T16 = TH * 64, KTX = 120, KTH = 240;
 // ROLE 0 (BRISC, NOC1): first half of each buffer, then the semaphore multicast once both halves landed.
 // ROLE 1 (NCRISC, NOC0): second half of each buffer, then sets the local sem_gh to the round (1: x, 2: h).
 // One multicast per NoC: the two halves travel on separate links (one NoC's multicast measured ~24 GB/s).
+// ROLE 2 (BRISC alone, default): the whole buffer on one NoC. The split (GEMMA4_P4_GSPLIT=1, -0.2 ms/step) hung once
+// served (val22, 2026-12-19: chip 1's NCRISC half stuck in noc_cmd_buf_ready mid-multicast, ~22M P4 runs in).
 constexpr uint32_t ROLE = get_compile_time_arg_val(10);
 constexpr uint32_t sem_gh_id = get_compile_time_arg_val(11);
 #ifdef P4_PROF
 #define STAMP(i)                       \
-    if constexpr (ROLE == 0) {         \
+    if constexpr (ROLE != 1) {         \
         prof[i] = get_timestamp_32b(); \
     }
 #else
@@ -43,7 +45,7 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 
 FORCE_INLINE void bcast(
     uint32_t src, uint32_t bytes, uint32_t sem_id, uint64_t mc_data, uint64_t mc_sem, uint32_t n, uint32_t round) {
-    const uint32_t half = bytes / 2;
+    const uint32_t half = ROLE == 2 ? bytes : bytes / 2;
     volatile tt_l1_ptr uint32_t* gh = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_gh_id));
     if constexpr (ROLE == 1) {
         noc_async_write_multicast(src + half, mc_data + half, bytes - half, n);
@@ -53,7 +55,9 @@ FORCE_INLINE void bcast(
     }
     noc_async_write_multicast(src, mc_data, half, n);
     noc_async_write_barrier();
-    noc_semaphore_wait_min(gh, round);
+    if constexpr (ROLE == 0) {
+        noc_semaphore_wait_min(gh, round);
+    }
     const uint32_t s = get_semaphore(sem_id);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s) = 1;
     noc_semaphore_set_multicast(s, mc_sem, n);
@@ -105,7 +109,7 @@ void kernel_main() {
         2);
     STAMP(5);
 #ifdef P4_PROF
-    if constexpr (ROLE == 0) {
+    if constexpr (ROLE != 1) {
         constexpr auto prof_args = TensorAccessorArgs<12>();
         const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
         noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
