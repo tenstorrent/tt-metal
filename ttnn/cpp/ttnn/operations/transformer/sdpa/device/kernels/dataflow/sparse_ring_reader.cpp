@@ -22,6 +22,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_chain_layout.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_prof.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
@@ -133,6 +134,8 @@ SPARSE_RING_HOT uint32_t row_cost(
 // union), streams the pieces (own DRAM read, chain, or the head group's multicast), and on the first active iteration
 // the pooled K/V entries with their generated column bias.
 void kernel_main() {
+    SRP_INIT();
+    SRP_BEGIN(8);
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
     constexpr uint32_t NHK = get_compile_time_arg_val(2);
@@ -545,6 +548,7 @@ void kernel_main() {
         pooled_pending = true;
         for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
             const bool ring_iter_is_active = ((active_ring_iter_mask >> ring_iter) & 1u) != 0;
+            SRP_BEGIN(4);
             const uint32_t ring_id = [&]() -> uint32_t {
                 if (q_pass > 0) {
                     // Every shard arrived (and was read) in the first pass: replay the ring order without waits.
@@ -557,6 +561,7 @@ void kernel_main() {
                 return ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
                     fused_op_receiver.get_next_ring_id_and_sync(), mesh_rows, mesh_cols, snake_orientation);
             }();
+            SRP_END(4);
             // Host precomputes which ring iterations have useful SDPA work; sync/ring-id sequencing
             // still advances above so reader stays aligned with compute, writer, and all-gather.
             if (!ring_iter_is_active) {
@@ -611,6 +616,7 @@ void kernel_main() {
             }
             const auto imported = [&](uint32_t i) { return ((res_imported >> i) & 1u) != 0; };
             // 1. Q, once per pass. The reserve waits until compute has popped the previous pass's Q.
+            SRP_BEGIN(5);
             if (!q_pushed) {
                 for (uint32_t i = 0; i < n_res; ++i) {
                     const bool is_side = side_on && res_qc[i] >= side_first;
@@ -645,6 +651,8 @@ void kernel_main() {
                 }
                 q_pushed = true;
             }
+            SRP_END(5);
+            SRP_BEGIN(6);
             // 2. Kept bits and plans. The plan page's scratch (past its header) holds one mask read at a time: a
             //    chunk's shard slice here, its whole row (n_blocks_pad words) for the pooled bias.
             CircularBuffer cb_plan(cb_sparse_plan);
@@ -805,12 +813,16 @@ void kernel_main() {
                     k_addr = k_armed_addr;
                     k_armed = false;
                 } else {
+                    SRP_BEGIN(0);
                     cb_k.reserve_back(k_chunk_tiles);
+                    SRP_END(0);
                     k_addr = cb_k.get_write_ptr();
                     if (k_rx) {
                         k_chain.signal_ready(noc);
                     }
                 }
+                SRP_BEGIN(1);
+                SRP_ADD(7, 1);
                 if (k_rx) {
                     k_chain.wait_data();
                 } else if (source_is_local) {
@@ -818,6 +830,7 @@ void kernel_main() {
                 } else {
                     fetch_block(gathered_k_generator, k_slice, end_seq_tile, cb_k_in, k_addr, k_tile_bytes, true);
                 }
+                SRP_END(1);
                 // Safe to push before forwarding: the page is not reused before piece p+2's reserve.
                 cb_k.push_back(k_chunk_tiles);
                 // Arm V(p) (reserve its page, signal ready) before forwarding K(p) when the page is free.
@@ -835,12 +848,15 @@ void kernel_main() {
                     k_chain.forward_at(noc, k_addr, k_chunk_tiles, k_tile_bytes);
                 }
                 if (!v_reserved) {
+                    SRP_BEGIN(2);
                     cb_v.reserve_back(v_chunk_tiles);
+                    SRP_END(2);
                     v_addr = cb_v.get_write_ptr();
                     if (v_rx) {
                         v_chain.signal_ready(noc);
                     }
                 }
+                SRP_BEGIN(3);
                 if (v_rx) {
                     v_chain.wait_data();
                 } else if (source_is_local) {
@@ -848,6 +864,7 @@ void kernel_main() {
                 } else {
                     fetch_block(gathered_v_generator, v_slice, end_seq_tile, cb_v_in, v_addr, v_tile_bytes, false);
                 }
+                SRP_END(3);
                 cb_v.push_back(v_chunk_tiles);
                 // Arm K(p+1) before forwarding V(p) when there is a next piece and its page is free.
                 if (k_rx && has_next && cb_k.pages_reservable_at_back(k_chunk_tiles)) {
@@ -891,6 +908,7 @@ void kernel_main() {
                     kb_pos = kb_pos + n == key_bias_tiles ? 0 : kb_pos + n;
                 }
             };
+            SRP_END(6);
             uint32_t n_pieces = 0;  // pieces streamed this iteration (the first pass counts them)
             // Group delivery args (after the chain members): role (0 = none, reads its own K/V; 1 = producer;
             // 2 = consumer), producer NoC x, y, receiver count, rectangle count, then per rectangle (x_start,
@@ -1162,4 +1180,6 @@ void kernel_main() {
             pooled_pending = false;
         }
     }
+    SRP_END(8);
+    SRP_EMIT();
 }
