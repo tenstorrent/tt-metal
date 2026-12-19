@@ -240,9 +240,10 @@ class Gemma4Prefill:
         # SDPA chunk sizes per layer kind (q x k), fixed (resumed == fresh prefill). Sweep (prefill_sdpa_sweep.py):
         # sliding 256x256 beats 128x128 (1024-row parts); full (head dim 512) fits L1 only at q128.
         sl_chunks = "128x256" if self.sliding_narrow else "256x256"
+        fa_chunks = "64x128" if os.environ.get("GEMMA4_PREFILL_SDPA_FP32_STATE", "0") == "1" else "128x128"
         self.sdpa_chunks = {
             False: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_SL_CHUNKS", sl_chunks).split("x")),
-            True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", "128x128").split("x")),
+            True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", fa_chunks).split("x")),
         }
         self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
         # fp32 online-softmax state (GEMMA4_PREFILL_SDPA_FP32_STATE=1, off): the legacy kernel keeps the running output,
@@ -251,8 +252,11 @@ class Gemma4Prefill:
         # to 24576: output gain 0.990, rel err 3.4e-2, against 0.9996 / 3.4e-3 with fp32 state). The stack's
         # TTNN_NANBEIGE_PRECISION switch builds the flexible-start chunked kernel with that state in fp32
         # (SDPA_FP32_ONLINE_STATE, exact fp32 row max); it is read when a program is built and is not in the program
-        # hash, so it is set around every prefill SDPA call only (_sdpa), never process-wide (it also changes norms,
-        # RoPE and cache-update ops).
+        # hash, so it is set around every full-layer prefill SDPA call only (_sdpa), never process-wide (it also
+        # changes norms, RoPE and cache-update ops). Full layers only: on the sliding-window calls it returns NaN
+        # (sdpa_sliding_probe, every case with a masked K chunk), and they walk at most ~5 K chunks. Full layers at
+        # q128 overflow L1 with it (1.71 MB), so their q chunk drops to 64. Device (sdpa_chain_probe, random q/k/v,
+        # HiFi3): 512@32768 output gain 1.045 / rel err 5.0e-2 stock, 0.9996 / 1.8e-3 with it, 11.4 -> 26.6 ms.
         self.sdpa_fp32_state = os.environ.get("GEMMA4_PREFILL_SDPA_FP32_STATE", "0") == "1"
         # full-attention SDPA: K/V read once per chain of cores instead of once per (q chunk, head) unit (ttnn SDPA's
         # causal K/V chains for chunked calls, TTNN_SDPA_CHUNKED_KV_CHAINS; bit-identical outputs, resume and KL
@@ -374,8 +378,8 @@ class Gemma4Prefill:
             )
         return self._sdpa_progs[key]
 
-    def _sdpa(self, *args, **kw):
-        if not self.sdpa_fp32_state:
+    def _sdpa(self, full, *args, **kw):
+        if not (full and self.sdpa_fp32_state):
             return ttnn.transformer.chunked_scaled_dot_product_attention(*args, **kw)
         old = os.environ.get("TTNN_NANBEIGE_PRECISION")
         os.environ["TTNN_NANBEIGE_PRECISION"] = "1"
@@ -776,6 +780,7 @@ class Gemma4Prefill:
                 )
                 dev_start = isinstance(start, ttnn.Tensor)  # traced pass: start read on device
                 a = self._sdpa(
+                    full,
                     qs,
                     kc,
                     vc,
@@ -1147,6 +1152,7 @@ class Gemma4Prefill:
                 q_by_shape[(full, rows)] = q
             table = self._i32(torch.full((1, width), int(kc.shape[0]) - 1))  # the spare block
             a = self._sdpa(
+                full,
                 q,
                 kc,
                 vc,
