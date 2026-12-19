@@ -53,8 +53,7 @@ class Profile:
             "--row-decode",
             "--early-experts",
         ]
-        if self.name != "million":
-            args += ["--gate-fraction", "3", "--rms-scale", "both"]
+        args += ["--gate-fraction", "3", "--rms-scale", "both"]
         if self.users == 16:
             args += [
                 "--batch-route",

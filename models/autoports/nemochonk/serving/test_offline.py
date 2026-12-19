@@ -54,6 +54,14 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                extra = mode in ("paired", "pilot", "paired_adjacent", "pilot_adjacent")
+                self.assertEqual(getattr(stage, "mask_pairs", False), extra)
+                self.assertEqual(getattr(stage, "relay_pilot", False), mode in ("pilot", "pilot_adjacent"))
+                self.assertEqual(getattr(stage, "overlap_projections", False), mode.endswith("_adjacent"))
+                if mode.endswith("_adjacent"):
+                    self.assertEqual(stage.pull_rows, 8)
+                if extra:
+                    mode = "peers_hand"
                 self.assertEqual(getattr(stage, "pilot_bins", False), mode != "striped")
                 self.assertEqual(getattr(stage, "balance_tail", False), mode == "balanced")
                 ring = mode in ("ring", "handoff", "flow", "isolated", "peers", "peers_hand")

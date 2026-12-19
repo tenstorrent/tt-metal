@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configure the six-shard 512-row windows on a BF16 million-token server."""
 
-MODES = ("striped", "bins", "balanced", "ring", "handoff", "flow", "isolated", "peers", "peers_hand")
+# The last two schedules combine adjacent projections with the same
+# six-shard transport. Each long window remains exactly 512 rows.
+EXTRA = {
+    "paired": (False, False),
+    "pilot": (True, False),
+    "paired_adjacent": (False, True),
+    "pilot_adjacent": (True, True),
+}
+
+MODES = (*EXTRA, "striped", "bins", "balanced", "ring", "handoff", "flow", "isolated", "peers", "peers_hand")
 
 
 def peer_packets(destinations, peers):
@@ -21,6 +30,14 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode in EXTRA:
+        pilot, adjacent = EXTRA[mode]
+        stage.mask_pairs = True
+        stage.relay_pilot = pilot
+        if adjacent:
+            stage.overlap_projections = True
+            stage.pull_rows = 8
+        mode = "peers_hand"
     stage.striped_tail = True
     if mode == "striped":
         return

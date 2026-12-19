@@ -1,4 +1,4 @@
-Current item: Validate combined accuracy defaults across all 16 request slots | Started 2026-12-19T00:26:21Z | Next: Qualify on-chip prompt reuse and long attention schedules | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Qualify gate correction at million capacity and wire long window scheduling | Started 2026-12-19T00:27:44Z | Next: Measure late-position accuracy, cache safety and HTTP speed | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1818,3 +1818,25 @@ Million remains on the existing arithmetic pending validation. Compare
 16-user concurrent teachers, with moving indices, to job 1797639210
 that used the same arithmetic before the two bit-preserving scheduling
 changes. Keep the exact-logit check and run on the final commit too.
+
+00:27 UTC. 1797639862 e622db89d7 (125 s), conversation, BF16
+983040-token pool and 32 snapshots. After 128 .0012651/.0039381/
+98.87%, after 32768 .0020268/.0041155/98.13%, agent .0022905/
+.0081773/99.02%. Each restore matched its respective cold logits
+exactly, including all 170+311+512+512+512 rows on five real SWE turns.
+Free DRAM 731748352 B per chip at B16 capture. Trace margin 25452544 B.
+Session planning and cross-check .036 h board + .004 h CPU.
+
+Expose paired masks with optional relay pilot through the million
+service for timing on long inputs. Estimate .045 h host, .12 h full
+carry test. At 811008 the measured 0.374 µs saving per query projects
+to an optimistic ~3.1 s across 8 attention layers at 1M.
+
+00:28 UTC. 1797639987 at 768aa12da7 62 s, BF16 million-slot arena,
+gate fraction 3 and both full scalar paths, five protected GDP layers.
+All four fp32 checks recomputed. Cold .0015371/.0048560/98.76%,
+after 128 .0009605/.0043442/98.02%, 32K .0018646/.0054014/98.13%,
+agent .0020857/.0072976/99.61%. Apply the same correction as standard.
+Retain BF16 on the five extra layers pending a speed and KL comparison.
+Implementation for paired, pilot and adjacent options 0.015 h plus
+259+7 CPU tests.
