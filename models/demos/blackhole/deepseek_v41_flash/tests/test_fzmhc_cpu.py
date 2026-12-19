@@ -161,6 +161,8 @@ def test_flag_default_off(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     assert MP.fzmhc_flags(2, True, False, False, False) is None
     monkeypatch.setenv("DSV41_FZMHC", "1")
+    assert MP.fzmhc_flags(2, True, False, False, False) == {"xs": True, "gs": False, "ae": True}
+    monkeypatch.setenv("DSV41_FZMHC_GS", "1")
     assert MP.fzmhc_flags(2, True, False, False, False) == {"xs": True, "gs": True, "ae": True}
     assert MP.fzmhc_flags(1, True, False, False, False)["gs"] is False
     # only the FRONT_FAST stock-order reader with interleaved fp32 weights
@@ -237,6 +239,9 @@ def test_fpf_job_twins(monkeypatch):
         job = kft_fpf.front_job(M(), T)
         assert sorted(job["bases"]) == sorted(AVAIL[:40]) and job["count"] == 16
     monkeypatch.setenv("DSV41_FZMHC", "1")
+    for T in (8, 16):
+        assert sorted(kft_fpf.front_job(M(), T)["bases"]) == sorted(AVAIL[:40])  # gs off by default: no twins
+    monkeypatch.setenv("DSV41_FZMHC_GS", "1")
     assert sorted(kft_fpf.front_job(M(), 4)["bases"]) == sorted(AVAIL[:40])  # one group: no twins
     for T in (6, 8, 12, 16, 24):
         b = kft_fpf.front_job(M(), T)["bases"]
