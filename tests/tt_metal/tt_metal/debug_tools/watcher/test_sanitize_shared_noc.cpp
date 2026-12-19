@@ -60,7 +60,6 @@ void RunSharedNocCmdBufTest(
         GTEST_SKIP() << "Sharing a dedicated NOC is a TT-1.x.x data movement option";
     }
 
-    auto* device = mesh_device->get_devices()[0];
     auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -77,7 +76,7 @@ void RunSharedNocCmdBufTest(
     // L1, so they run on bank 0's core.
     const auto& allocator = *brisc_src->device()->allocator();
     const CoreCoord core = allocator.get_logical_core_from_bank_id(0);
-    const CoreCoord virtual_core = device->worker_core_from_logical_core(core);
+    const CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
     const auto l1_addr = [&](const std::shared_ptr<distributed::MeshBuffer>& buffer) {
         return static_cast<uint32_t>(buffer->address() + allocator.get_bank_offset(BufferType::L1, 0));
     };
@@ -190,7 +189,7 @@ void RunSharedNocCmdBufTest(
     const std::string expected = fmt::format(
         "Device {} worker core(x={:2},y={:2}) virtual(x={:2},y={:2}): {} issued a NoC command on noc0 command "
         "buffer {}, which {} has also used on it",
-        device->id(),
+        mesh_device->get_device_ids()[0],
         core.x,
         core.y,
         virtual_core.x,

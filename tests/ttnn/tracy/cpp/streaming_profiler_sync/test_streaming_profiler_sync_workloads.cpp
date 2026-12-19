@@ -182,8 +182,8 @@ int run() {
     const WorkerL1 worker_l1 = reserve_worker_l1(*mesh_device);
     const CoreCoord core(0, 0);
     std::vector<FlagCore> cores;
-    for (IDevice* device : mesh_device->get_devices()) {
-        cores.push_back({device, core});
+    for (const auto device_id : mesh_device->get_device_ids()) {
+        cores.push_back({tt::tt_metal::internal::get_device(*mesh_device, device_id), core});
     }
     clear_flags(worker_l1, cores);
 
@@ -431,7 +431,8 @@ void run(distributed::MeshDevice& mesh, uint32_t runtime_id) {
     const CoreRange cores = worker_grid(mesh);
     const WorkerL1 worker_l1 = reserve_worker_l1(mesh);
     std::vector<FlagCore> flag_cores;
-    for (IDevice* device : mesh.get_devices()) {
+    for (const auto device_id : mesh.get_device_ids()) {
+        IDevice* device = tt::tt_metal::internal::get_device(mesh, device_id);
         for (const CoreCoord& core : cores) {
             flag_cores.push_back({device, core});
         }
@@ -445,7 +446,7 @@ void run(distributed::MeshDevice& mesh, uint32_t runtime_id) {
         cores.grid_size().y,
         kRounds,
         kRounds / 2,
-        mesh.get_devices().size());
+        mesh.get_device_ids().size());
 }
 
 // Returns whether every core on all `num_chips` chips received every round, and whether on each chip the cores' mean
@@ -820,7 +821,7 @@ public:
     void run(distributed::MeshDevice& mesh, std::string_view name) {
         const auto runtime_id = static_cast<uint32_t>(phases_.size() + 1);
         cores_ = worker_grid(mesh);
-        num_chips_ = mesh.get_devices().size();
+        num_chips_ = mesh.get_device_ids().size();
         multicast::run(mesh, runtime_id);
         phases_.push_back({std::string(name), pingpong::run(mesh, runtime_id)});
         std::fflush(stdout);

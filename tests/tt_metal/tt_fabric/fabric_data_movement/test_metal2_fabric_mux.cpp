@@ -238,10 +238,9 @@ MeshWorkload MakeReceiverWorkloadForTest(MeshDevice& device, const GlobalSemapho
 // Not a public API: fills the receiver's report with kReportNotWritten, enqueues the receiver, then the clients, and
 // waits for both.
 void RunReceiverThenClientsForTest(const NeighbourPairForTest& pair, MeshWorkload& receiver, MeshWorkload& clients) {
-    tt::tt_metal::IDevice* receiver_chip = pair.dst_device->get_devices().at(0);
     tt::tt_metal::MetalContext::instance().get_cluster().write_core(
-        receiver_chip->id(),
-        receiver_chip->worker_core_from_logical_core(kReceiverNode),
+        pair.dst_device->get_device_ids().at(0),
+        pair.dst_device->worker_core_from_logical_core(kReceiverNode),
         std::vector<uint32_t>{kReportNotWritten, kReportNotWritten},
         ReceiverReportAddressForTest(*pair.dst_device));
     tt::tt_metal::distributed::EnqueueMeshWorkload(pair.dst_device->mesh_command_queue(), receiver, false);
@@ -252,10 +251,9 @@ void RunReceiverThenClientsForTest(const NeighbourPairForTest& pair, MeshWorkloa
 
 // Not a public API: the receiver's report: {increments it took, semaphore value left after it took them}.
 std::vector<uint32_t> ReadReceiverReportForTest(MeshDevice& device) {
-    tt::tt_metal::IDevice* chip = device.get_devices().at(0);
     return tt::tt_metal::MetalContext::instance().get_cluster().read_core(
-        chip->id(),
-        chip->worker_core_from_logical_core(kReceiverNode),
+        device.get_device_ids().at(0),
+        device.worker_core_from_logical_core(kReceiverNode),
         ReceiverReportAddressForTest(device),
         2 * sizeof(uint32_t));
 }

@@ -177,22 +177,6 @@ public:
     void begin_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id);
     void end_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id);
     void replay_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trace_id, bool blocking);
-    [[deprecated(
-        "Use begin_mesh_trace(MeshCommandQueue&) instead. begin_mesh_trace(uint8_t) will be removed after September "
-        "9th, 2026.")]]
-    MeshTraceId begin_mesh_trace(uint8_t cq_id);
-    [[deprecated(
-        "Use begin_mesh_trace(MeshCommandQueue&, const MeshTraceId&) instead. begin_mesh_trace(uint8_t, const "
-        "MeshTraceId&) will be removed after September 9th, 2026.")]]
-    void begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
-    [[deprecated(
-        "Use end_mesh_trace(MeshCommandQueue&, const MeshTraceId&) instead. end_mesh_trace(uint8_t, const "
-        "MeshTraceId&) will be removed after September 9th, 2026.")]]
-    void end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
-    [[deprecated(
-        "Use replay_mesh_trace(MeshCommandQueue&, const MeshTraceId&, bool) instead. replay_mesh_trace(uint8_t, const "
-        "MeshTraceId&, bool) will be removed after September 9th, 2026.")]]
-    void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
     void release_mesh_trace(const MeshTraceId& trace_id);
     std::shared_ptr<MeshTraceBuffer> get_mesh_trace(const MeshTraceId& trace_id);
     uint32_t get_trace_buffers_size() const override;
@@ -236,14 +220,6 @@ public:
     bool is_remote_only() const;
     std::shared_ptr<distributed::MeshDevice> get_mesh_device() override;
 
-    // A MeshDevice is a collection of devices arranged in a 2D grid.
-    // The type parameter allows the caller to specify how to linearize the devices in the mesh.
-
-    // Returns the devices in the mesh in row-major order.
-    [[deprecated(
-        "Deprecated, retrieving physical devices can fail in distributed contexts. Iterate over MeshCoordinates or use "
-        "get_device_ids instead. This will be removed after 2026-11-19.")]]
-    std::vector<IDevice*> get_devices() const;
     tt_fabric::FabricNodeId get_fabric_node_id(const MeshCoordinate& coord) const;
 
     // Sub-context over the ranks driving this mesh's devices, or nullopt when this rank drives all of them. Created on
@@ -259,8 +235,6 @@ public:
     // TODO: #17477 - Remove the methods that assume 2D mesh.
     size_t num_rows() const;
     size_t num_cols() const;
-    [[deprecated("Deprecated, use get_device(const MeshCoordinate&) instead. This will be removed after 2026-11-19.")]]
-    IDevice* get_device(size_t row_idx, size_t col_idx) const;
 
     // Returns true if the coordinate is local to this mesh device.
     // Throws if the coordinate is out of bounds of this mesh device.
