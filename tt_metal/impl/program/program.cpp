@@ -286,7 +286,11 @@ void generate_kernel_source_files(
                           .build_env_manager()
                           .get_device_build_env(device->build_id())
                           .build_env;
-    jit_build_genfiles_descriptors(env, build_options);
+    if (!kernel->omits_hlk_desc()) {
+        jit_build_genfiles_descriptors(env, build_options);
+    } else {
+        std::filesystem::create_directories(build_options.path);
+    }
     if (kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE) {
         jit_build_genfiles_triscs_src(env, *kernel, kernel->kernel_source());
     } else {
@@ -477,7 +481,11 @@ std::optional<std::string> ensure_kernel_binaries(
 
     auto build = [&] {
         try {
-            jit_build_genfiles_descriptors(build_env.build_env, build_options);
+            if (!kernel->omits_hlk_desc()) {
+                jit_build_genfiles_descriptors(build_env.build_env, build_options);
+            } else {
+                std::filesystem::create_directories(build_options.path);
+            }
             kernel->generate_binaries(device, build_options);
         } catch (std::runtime_error& ex) {
             TT_THROW("Failed to generate binaries for {} {}", kernel->name(), ex.what());
@@ -621,6 +629,7 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                         .named_compile_args = std::move(named_compile_args),
                         .opt_level = kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
                         .compiler_include_paths = std::move(compiler_include_paths),
+                        .dtype_invariant = dm_descriptor.dtype_invariant,
                     };
                 },
                 [&](const ComputeConfigDescriptor& compute_descriptor)

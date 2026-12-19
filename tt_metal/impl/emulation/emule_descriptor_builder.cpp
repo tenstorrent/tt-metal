@@ -97,6 +97,9 @@ ProcIdList compute_proc_ids_and_thread_count(
 // The kernel's chlkc_descriptors.h as a silicon build generates it (Program::compile's prep_kernel), from its DFBs.
 // prep_kernel also applies set_cb_data_fmt_and_tile; a Quasar compute kernel has no legacy CBs, so that adds nothing.
 std::string generate_chlkc_descriptors(detail::ProgramImpl& impl, IDevice& device, Kernel& kernel) {
+    if (kernel.omits_hlk_desc()) {
+        return {};
+    }
     const auto& env = MetalContext::instance(impl.get_context_id())
                           .build_env_manager()
                           .get_device_build_env(device.build_id())

@@ -685,10 +685,11 @@ uint32_t ComputeKernel::get_kernel_processor_type(int index) const {
 
 std::string DataMovementKernel::config_hash() const {
     return fmt::format(
-        "{}_{}_{}",
+        "{}_{}_{}{}",
         enchantum::to_string(this->config_.processor),
         enchantum::to_string(this->config_.noc),
-        enchantum::to_string(this->config_.noc_mode));
+        enchantum::to_string(this->config_.noc_mode),
+        this->config_.dtype_invariant ? "_dtype_inv" : "");
 }
 
 std::string DramKernel::config_hash() const { return fmt::format("dram_{}", enchantum::to_string(this->config_.noc)); }
@@ -1777,7 +1778,8 @@ std::string QuasarDataMovementKernel::config_hash() const {
     // DataMovementProcessor values must be sorted to ensure consistent ordering for hash generation
     TT_ASSERT(std::is_sorted(this->dm_processors_.begin(), this->dm_processors_.end()));
     const char* suffix = config_.is_legacy_kernel ? "_legacy" : "_shared";
-    return fmt::format("{}{}", fmt::join(this->dm_processors_, "_"), suffix);
+    return fmt::format(
+        "{}{}{}", fmt::join(this->dm_processors_, "_"), suffix, config_.dtype_invariant ? "_dtype_inv" : "");
 }
 
 uint8_t QuasarDataMovementKernel::expected_num_binaries() const {

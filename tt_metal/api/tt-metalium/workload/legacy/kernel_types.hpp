@@ -50,6 +50,11 @@ struct DataMovementConfig {
     KernelBuildOptLevel opt_level = KernelBuildOptLevel::O2;
     // Provide include paths for the kernel compiler (-I)
     std::vector<std::filesystem::path> compiler_include_paths;
+    // Opt-in: omit chlkc_descriptors.h and exclude hlk_desc from KernelCompileHash so a single DM
+    // ELF can be shared across CB/DFB data formats. Kernels setting this must use runtime page/entry
+    // sizes (e.g., DataflowBuffer::get_entry_size() or runtime args) rather than get_tile_size() /
+    // get_dataformat(), which will fail to compile when chlkc_descriptors.h is omitted.
+    bool dtype_invariant = false;
 };
 
 struct ReaderDataMovementConfig : public DataMovementConfig {

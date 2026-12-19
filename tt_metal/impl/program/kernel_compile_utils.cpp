@@ -27,7 +27,10 @@ std::size_t KernelCompileHash(
     // watcher/dprint enabled are accounted for in the build key.
     tt::StableHasher hasher;
     hasher.update(build_key);
-    hasher.update(stable_hash_hlk_desc(build_options.hlk_desc));
+    const std::size_t hlk_desc_hash = kernel->omits_hlk_desc() ? 0 : stable_hash_hlk_desc(build_options.hlk_desc);
+    if (!kernel->omits_hlk_desc()) {
+        hasher.update(hlk_desc_hash);
+    }
     hasher.update(kernel->compute_hash());
     std::size_t compile_hash = static_cast<std::size_t>(hasher.digest());
 
@@ -36,7 +39,7 @@ std::size_t KernelCompileHash(
     static std::mutex mutex_;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        f << kernel->name() << " :: " << build_key << "::" << stable_hash_hlk_desc(build_options.hlk_desc)
+        f << kernel->name() << " :: " << build_key << "::" << hlk_desc_hash
           << " :: " << kernel->compute_hash() << " :: " << compile_hash << std::endl
           << std::flush;
     }
