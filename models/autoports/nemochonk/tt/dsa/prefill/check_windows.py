@@ -153,6 +153,7 @@ def check(mesh, ckpt, args):
             pair.stage.hit_path = False
             pair.stage.idle_bins = False
             pair.stage.pilot_pool = False
+            pair.stage.pilot_tiles = False
             pair.stage.pilot_lanes = False
             pair.stage.band_cutoff = False
             pair.stage.sparse_table = False
@@ -312,7 +313,7 @@ def check(mesh, ckpt, args):
         with patch.object(DSA, "score_ahead", 0):
             sibling.append(setup(rows, False))
     if args.paired_pilot:
-        with patch.multiple(DSA, pilot_lanes=False, pilot_pool=False, band_cutoff=False):
+        with patch.multiple(DSA, pilot_lanes=False, pilot_pool=False, pilot_tiles=False, band_cutoff=False):
             sibling.append(setup(rows, False))
     if args.paired_bins:
         with patch.object(DSA, "idle_bins", False):

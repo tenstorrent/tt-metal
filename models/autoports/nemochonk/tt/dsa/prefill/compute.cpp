@@ -480,6 +480,23 @@ ALWI void rank_scores(
     [[maybe_unused]] bool from_ring = false) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
+#ifdef NEMO_PILOT_TILES
+    if (width) {
+        // The first 64 tiles of PILOT_TABLE hold two live 64 KiB
+        // histogram buffers. PACK writes only the upper half before
+        // the reader announces availability to its fifteen peers.
+        configure(PILOT_RING, PILOT_RING, PILOT_TABLE);
+        cb_wait_front(PILOT_RING, 64);
+        cb_reserve_back(PILOT_TABLE, 128);
+        tilize_init(PILOT_RING, 4, PILOT_TABLE);
+        for (uint32_t i = 0; i < PILOT_SHARED / (READERS * 32); ++i) {
+            tilize_block(PILOT_RING, 4, PILOT_TABLE, i * 4, 64 + i * 4);
+        }
+        tilize_uninit(PILOT_RING, PILOT_TABLE);
+        cb_pop_front(PILOT_RING, 64);
+        cb_push_back(PILOT_TABLE, 128);
+    }
+#endif
 #if defined(NEMO_FOUR_CONSUME) && (defined(TRISC_PACK) || defined(TRISC_UNPACK))
     four_consume::Previous previous{};
 #endif
@@ -544,7 +561,7 @@ ALWI void rank_scores(
 #endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto tiled = shared_lo <= k && k < shared_hi;
-#ifdef NEMO_PILOT_BURST
+#if defined(NEMO_PILOT_BURST) || defined(NEMO_PILOT_TILES)
         const bool sample = k - sample_begin < width;
         const auto source = tiled ? RING_INPUT : sample ? PILOT_RING : IK;
 #elif defined(RELAY_PILOT)
@@ -1123,7 +1140,22 @@ void kernel_main() {
 #else
             constexpr uint32_t mask_total = 0;
 #endif
-#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
+#ifdef NEMO_PILOT_TILES
+            const auto width = tiled_pilot(start, live) ? PILOT_SHARED : 0;
+            const auto offset =
+                width ? pilot_origin(start + TOKENS, id % SHARDS, pilot) - pilot_origin(end, id % SHARDS, pilot) : 0;
+            rank_scores(
+                s.hi - s.lo + pilot,
+                true,
+                first,
+                first + span,
+                mask_total,
+                pilot,
+                offset,
+                0,
+                width,
+                id % SHARDS != SHARDS - 1);
+#elif defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
             const auto stream = shared_stream(start, live, id % SHARDS);
             const auto sample_begin = stream.width ? stream.sample - pilot_origin(end, id % SHARDS, pilot) : 0;
             rank_scores(

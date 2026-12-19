@@ -186,6 +186,7 @@ def bind(
     idle_bins=False,
     pilot_lanes=False,
     pilot_pool=False,
+    pilot_tiles=False,
     band_cutoff=False,
     sparse_table=False,
     team_refine=False,
@@ -344,6 +345,10 @@ def bind(
         assert relay_ring and window_stream and sample_threshold == 4
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert not (local_index or local_kv or relay_pilot or share_startup)
+    if pilot_tiles:
+        assert pilot_pool and pilot_lanes and short_packet
+        assert not (fast_tiles or pilot_pair or relay_pilot or pilot_burst)
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
     if pilot_pool:
         assert not (pilot_burst or relay_pilot or share_startup or peer_index or local_index)
         assert not (local_kv or retained_pairs or paired or cache.TILED_INDEX)
@@ -597,7 +602,11 @@ def bind(
     # scores through softmax, then reuses the allocation for value tiles.
     # All three stages finish before BRISC consumes the last output.
     aliases = {16: [33, 13], 18: [8]}
-    if pilot_burst:
+    if pilot_tiles:
+        # PACK stages each reader's fifteen pages above the two
+        # histogram halves of CUTOFF before the first score.
+        aliases[16].append(59)
+    if pilot_burst or pilot_tiles:
         # Pilot histograms live in CUTOFF. Reuse the inactive 128 KiB
         # SORT/PROBS region until the pilot's last raw score has drained.
         aliases[18].append(57)
@@ -1331,7 +1340,9 @@ def bind(
                 defines.append(("NEMO_IDLE_BINS", "1"))
             if hit_path:
                 defines.append(("NEMO_HIT_PATH", "1"))
-        if pilot_pair and name == "compute.cpp":
+        if pilot_tiles and name in ("read.cpp", "compute.cpp"):
+            defines.append(("NEMO_PILOT_TILES", "1"))
+        if (pilot_pair or pilot_tiles) and name == "compute.cpp":
             defines.append(("NEMO_PILOT_PAIR", "1"))
         if relay_prefetch and name == "read.cpp":
             defines.append(("RELAY_PREFETCH", "1"))

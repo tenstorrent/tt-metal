@@ -226,8 +226,13 @@ constexpr uint32_t pilot_origin(uint32_t total, uint32_t shard, uint32_t n) {
 constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
 #ifdef RING_PAIRS
 constexpr uint32_t RING_INPUT = 43;
-#ifdef NEMO_PILOT_BURST
+#if defined(NEMO_PILOT_BURST) || defined(NEMO_PILOT_TILES)
 constexpr uint32_t PILOT_RING = 57;
+#endif
+#ifdef NEMO_PILOT_TILES
+constexpr uint32_t PILOT_TABLE = 59, PILOT_SHARED = 8192 - TOKENS;
+constexpr bool tiled_pilot(uint32_t start, uint32_t live) { return start >= 262144 && live == TOKENS; }
+static_assert(TOKENS == 512 && PILOT_SHARED == 15 * 16 * 32 && TOKENS == EPOCH);
 #endif
 #ifdef DUAL_RING
 constexpr uint32_t EVEN_RM = 49, ODD_RM = 50, EVEN_TILES = 51, ODD_TILES = 52;

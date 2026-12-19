@@ -1,4 +1,4 @@
-Current item: Pin common serving and validation schedules for a release candidate | Started 2026-12-19T13:40:34Z | Next: Compare agent logits and expert routing at worst positions | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
+Current item: Reduce duplicated work in the long attention pilot | Started 2026-12-19T13:46:31Z | Next: Test NoC paths for prompt experts | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2413,3 +2413,12 @@ The validation option in serving.release builds the prior HTTP combination from 
 | 34003 | .03365 / .00718 | 17 19 58 67 / none | .000085 |
 
 Top predictions agree on all eight. reference.ingress_report reproduces every expert set using the observed scores. All 15 + 6 changes already occur with FP32 gate and normalization on the device residual. Zero additional set changes at normalization or final scoring. Relative residual L2 error through layer 15 below .0038 in both. Chunked final relative error at these four .0750/.0330/.0756/.1130, sequential .0373/.0261/.0367/.0589. Continue investigating the earlier residuals. 1797687782 (.0120 h), four consumer layout loses at five of six prefixes, projected 8 ms slower through 36864 tokens. Drop.
+
+266afbb4b25, common opt-in schedules .098 h through commit, 437 + 8 CPU. C1 waiter resubmitted from the saved arguments. The coverage check on the lock queue at 13:46 UTC showed no additional missing commands.
+
+- Paired check 1797687826 (.0444 board h) ran the rank window with shared pilot lanes and pool vs original using exactly the same KV. All residual and normalized input checks passed, including sparse and tied inputs. At 262144/811008/1044480 saved 1176/1452/1190 µs per layer of 4096 tokens. Below the 262144 switch P32768/81920/196608/200704 gave +13/−59/−45/−10 µs. Trapezoid projection +2.072 s over a million tokens. Retest with the chosen relay and score pipeline before adoption.
+- Router replay 1797687985 (.0058 h) on L5/27/66 B2/4/8/16. All 12 diagnostic rows match the FP32 expected top ten in order, including device sorting. Saved 12 gate tensors. 1797688007 (.0043 h) B1 parallel gains with near values. All 24 device snapshots matched compact, three-layer means 66.95/63.84 µs without/with a mixed replica. Timing includes the replica difference. Compare at fixed placement in trace. 1797688022 (.0096 h) local KV and implicit first assignment. All 11 T384 output and rank index checks through P60032 exact. With index readback 1.033–3.913 ms.
+
+### Convert the common pilot stripes once per shard
+
+Estimate .45–.80 agent h, .185 h CPU implementation plus .05–.10 h integration, .07 h per device leg. Sharing BF16 pages still converts them once per query. Let each reader fetch and convert fifteen pages to tiled layout into its existing table, then issue eight at once to consumers. Reuse the old pilot FIFO, preserve out-of-interval reads and pair boundaries. Avoiding the duplicate conversions could save a further .95–1.63 s per 1M, possible regression .84 s for congestion. Compared 2.53M shared pages and 481M histogram, mask and carry words in 150 simulations with 288 actors. All exact, 56 BH object checks including seven unchanged disabled cases. Verify the real cache and the combined rolling path on hardware.

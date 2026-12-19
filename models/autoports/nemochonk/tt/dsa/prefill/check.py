@@ -303,6 +303,7 @@ def run(
     regions,
     replay,
     decode_workspace=False,
+    pilot_tiles=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -571,6 +572,7 @@ def run(
         idle_bins=idle_bins,
         pilot_lanes=pilot_lanes,
         pilot_pool=pilot_pool,
+        pilot_tiles=pilot_tiles,
         band_cutoff=band_cutoff,
         sparse_table=sparse_table,
         team_refine=team_refine,
@@ -838,6 +840,7 @@ def run(
                     "idle_bins": False,
                     "pilot_lanes": False,
                     "pilot_pool": False,
+                    "pilot_tiles": False,
                     "band_cutoff": False,
                     "score_ahead": 0,
                     "feed_ahead": False,
@@ -1201,6 +1204,7 @@ def check_case(mesh, args, ckpt, path):
                 regions,
                 replay,
                 decode_workspace=a.decode_workspace,
+                pilot_tiles=a.pilot_tiles,
             )
 
 
@@ -1322,6 +1326,7 @@ def main():
     parser.add_argument("--idle-bins", action="store_true")
     parser.add_argument("--pilot-lanes", action="store_true")
     parser.add_argument("--pilot-pool", action="store_true")
+    parser.add_argument("--pilot-tiles", action="store_true")
     parser.add_argument("--band-cutoff", action="store_true")
     parser.add_argument("--hit-path", action="store_true")
     parser.add_argument("--sparse-table", action="store_true")

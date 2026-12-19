@@ -124,6 +124,7 @@ def main():
         "idle_bins",
         "pilot_lanes",
         "pilot_pool",
+        "pilot_tiles",
         "band_cutoff",
         "sparse_table",
         "team_refine",

@@ -137,6 +137,7 @@ class DSA:
     idle_bins = False
     pilot_lanes = False
     pilot_pool = False
+    pilot_tiles = False
     band_cutoff = False
     sparse_table = False
     team_refine = False
@@ -371,6 +372,7 @@ class DSA:
                     idle_bins=self.idle_bins,
                     pilot_lanes=self.pilot_lanes,
                     pilot_pool=self.pilot_pool,
+                    pilot_tiles=self.pilot_tiles,
                     band_cutoff=self.band_cutoff,
                     sparse_table=self.sparse_table,
                     team_refine=self.team_refine,
