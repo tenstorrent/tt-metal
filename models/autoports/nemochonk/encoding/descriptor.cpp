@@ -9,4 +9,10 @@ NB_MODULE(_nemo_expert_format, module) {
         return tt::tt_metal::CBFormatDescriptor{
             .buffer_index = index, .data_format = tt::DataFormat::Bfp2_b, .page_size = 320};
     });
+    // A raw 16-bit page has no TTNN tensor conversion. The Blackhole JIT
+    // uses the A-family format for a raw word at both pack and unpack.
+    module.def("raw16", [](uint8_t index, uint32_t bytes) {
+        return tt::tt_metal::CBFormatDescriptor{
+            .buffer_index = index, .data_format = tt::DataFormat::RawUInt16, .page_size = bytes};
+    });
 }

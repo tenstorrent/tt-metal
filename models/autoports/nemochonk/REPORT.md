@@ -1,4 +1,4 @@
-Current item: Cross-check all 512 positions at 245248 against the new FP32 reference | Started 2026-12-19T10:37:51Z | Next: Choose precision transport in GDP from component measurements | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Probe 16-bit hardware transport for GDP projections and history | Started 2026-12-19T10:39:52Z | Next: Compare with software precision and integrate passing format | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2435,3 +2435,11 @@ Follow-on to local route delivery. Instead of pushing the score fragments to DRA
 Disk-backed FP32 at 245248 completed 10:36:55, 16904.83 s (4.696 h in loop, ~4.70 h overall), 15c49205985. Verified 512 consecutive positions through 245759 inclusive, each with 262144 finite FP32 logits. Run extended-profile cold, restored and all physical batches. Expect similar KL to 32768 from both the 1M and 33811 checks. Estimate .08 h board.
 
 Independent W1 precision study from 10:36:39, estimate .05 h CPU. The 128-token tool-control simulator with input and output matmuls at ten fraction bits gave KL .001018/.005161. Reducing GDP W1 alone to seven gave .002791/.015943, Wo alone .003164/.013358 and restoring the V-protected BFP8 approximation alone .003206/.017182. Prioritize GDP. A GDP rank payload study projects .2525% → .2385% local RMS by increasing just the W2 partial precision, at .16–.19 ms B1 and .20–.24 ms B16 if exposed. Agent estimate .85 h.
+
+#### 10:39 UTC • GDP projection history representation
+
+1797676640 (.0581 h) exact on all 28 TT layers. T4096 expert replays prefix32 first/repeat 212.875/212.608 ms vs columns_peer16 191.594, 28/28 wins vs first, projected 21.15 ms. This is close to 192.522 ms from front_peer on 1797670143. Compare against same peer and early-odd settings before deciding.
+
+W1 CPU .071 h, estimated .05 h. Use five layers (34/32/29/25/36) from tool-control, tool-reply, stagger-0 and short, RMS across the 20 relative post-attention RMS values. Recomputed FP32 error .000017%. Mixed W1 .248914%, BF16 weights .176663%. With BF16 weights and input, increasing gate and TP precision together to ten bits leaves .131439%. Also improving W1 projection results before convolution leaves .049646%. IEEE binary16 cast reproduces this RMS. Restoring only the gate to seven fraction bits raises RMS to .090115%, only V to .088332%, and only beta to .052448%. Further improving normalized W1 input reduces the all-ten-bit result to .022049%.
+
+Test keeping all four history taps and the projected gate in 16-bit pages to avoid 1408 B extra per head per tap. Existing raw-word format maps to A-family at both pack and unpack in this Blackhole JIT. Use pairs with matched exponent families for both arithmetic phases. Probe product packing, multiplication of known CPU words and roundtrip separately with 8192 values each at TP4. Require exact independent controls, judge both native and explicitly specified pack source. 11 synthetic objects plus nanobind descriptor built after correcting LLK namespace. Estimated .07 agent h + .01 h hardware.
