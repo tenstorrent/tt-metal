@@ -856,8 +856,9 @@ def test_mhc_mix_norm(mesh_device):
 @GALAXY
 @pytest.mark.timeout(900)
 def test_mhc_speed(mesh_device):
-    """Device time per call of the mHC boundary ops at the full-size row-split shape (3,648 rows per device), 20 calls
-    queued back to back (logged, MHC SPEED lines)."""
+    """Time per call of the mHC boundary ops at the full-size row-split shape (3,648 rows per device), 20 calls queued
+    back to back (logged, MHC SPEED lines; host time: under the device profiler refs/job/mhc_prof.py reads the device
+    times, the cases separated by an add)."""
     gen = torch.Generator().manual_seed(44)
     n, c, t, w = tm.MHC_STREAMS, tm.HIDDEN, 3648, 24
     put = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
@@ -904,7 +905,9 @@ def test_mhc_speed(mesh_device):
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
             inv_dim=1.0 / c, norm_eps=norm.eps)
     grid = mesh_device.compute_with_storage_grid_size()
+    marker = put(torch.zeros(32, 32))
     for name, fn in cases.items():
+        ttnn.add(marker, marker)  # a case boundary in a device profile (refs/job/mhc_prof.py)
         for _ in range(2):
             outs = fn()
         ttnn.synchronize_device(mesh_device)
@@ -915,6 +918,10 @@ def test_mhc_speed(mesh_device):
             del outs
         ttnn.synchronize_device(mesh_device)
         logger.info(f"MHC SPEED {name}: {(time.perf_counter() - t0) / 20 * 1e6:.1f} us per call (grid {grid.x}x{grid.y})")
+    ttnn.add(marker, marker)
+    if os.environ.get("TTNN_OP_PROFILER"):
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
 
 
 @GALAXY
