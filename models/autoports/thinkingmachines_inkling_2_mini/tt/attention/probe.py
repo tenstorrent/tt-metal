@@ -168,6 +168,7 @@ def check(
     final_page_start=False,
     physical_kv=False,
     paired_physical=False,
+    correction_physical=False,
     float_attn=False,
     byte_kv=False,
     byte_reference=False,
@@ -268,6 +269,11 @@ def check(
         assert final_page_start and batch == 1 and paired and not physical_kv
         logical, total = edge.physical_table(pages, n_pages)
         print("physical paired KV pages", logical.unique().numel(), flush=True)
+    if correction_physical:
+        assert final_page_start and batch == 1 and paired and not paired_physical and not physical_kv
+        assert byte_kv or byte_reference
+        logical, total = edge.physical_table(pages, n_pages)
+        print("physical correction pages", logical.unique().numel(), flush=True)
     table = upload(logical, ttnn.int32)
     kv = upload(
         [
@@ -294,6 +300,8 @@ def check(
         kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]))
     if paired_physical:
         kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]), paired=True)
+    if correction_physical:
+        kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]), paired=True, byte_kv=byte_kv)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch + (72 if clocks else 0), 128, dtype=torch.bfloat16))
@@ -332,6 +340,8 @@ def check(
         spread.transfer(kv, compact, n_pages, n_pages)
     if paired_physical:
         spread.transfer(kv, compact, n_pages, n_pages, paired=True)
+    if correction_physical:
+        spread.transfer(kv, compact, n_pages, n_pages, paired=True, byte_kv=byte_kv)
     if byte_kv:
         # Compare the packed high words before stripping their metadata
         # for the numeric checks and comparison with the expanded control.
@@ -471,6 +481,10 @@ def check(
             / 512000
         )
         print("timing", visit, batch, measured_position, us, "us", floor, "us useful KV floor", flush=True)
+        if float_attn and not {"INK_HEAD_WORKERS", "INK_HEAD_SHORT", "INK_TINY_HEADS"}.intersection(extra):
+            from .work import decode_costs
+
+            print("decode costs", decode_costs(measured_position, batch, full, byte_kv=byte_kv), flush=True)
         if clocks:
             clocked = build(mesh, batch, full, *tensors, sdpa, clocks=True, **timed_options)
             ttnn.generic_op(tensors, clocked)

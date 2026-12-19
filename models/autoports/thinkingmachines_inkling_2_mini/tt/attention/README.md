@@ -503,3 +503,20 @@ The initial e57f541557a compact check stopped before dispatch. A ttnn shape perm
 To make the compact-cache reader cheaper, `INK_OFFSET_KV` (wide `offset_kv=True`) selects a different physical encoding at the same six matrices per page. It requires the compact cache or the expanded reference and optionally accepts the ninth bit. The writer chooses the first E5M9 magnitude at least as large as the input, then advances by one more unit. It skips the first word of a new exponent range if the advance would land there. In units of the **stored** high term, the residual then has magnitude in [1,2), even across a power of two. Its sign opposes the high term and its exponent is nine smaller. This leaves only eight or nine unsigned fraction bits to store. Tiny values where that exponent would be subnormal use a rounded high with no low term. The reader adds 23 modulo 64 to the six high bits to obtain the new sign and biased exponent, zeroes underflows and inserts the fraction using only integer RVV operations.
 
 Test `check_bytes --offset-kv --compare-bits --timing` and `byte_speed --offset-kv --ninth-bit`. Keep the format fixed per allocation. CPU short-context measurements varying only the K/V representation yielded 1.366 ppm mean relative context error with eight fraction bits and .749 ppm with nine, close to the signed code. The CPU tests exercise both signs around rounding boundaries and powers of two, underflow and zero, and placement in a three-page cache. Narrow and wide compute compiled offline without vector spills. Estimate .13 h, actual .08 h for design, implementation and offline checks.
+
+### Physical pages and cost bounds
+
+Add `--physical` to `byte_speed` to include standalone paired attention with 8192 distinct page addresses. The prefixes repeat one read-only page's contents. B1 measures the first query on the final page and wide measures the final 512 queries, both against the expanded control. This exercises page addressing, real DRAM payload volume and scaling. It does not measure end-to-end model accuracy or the whole model's memory footprint.
+
+The table gives idealized times in µs for the paired precision control at 1.35 GHz and 512 GB/s per chip. For decode use the critical physical stripe and the full-page read volume with relative vectors. For wide use all 96 workers at perfect balance and count the profile output. KV reads assume an independent read for each wide GQA head and one shared read per three decode heads. The bounds exclude synchronization, softmax, vector conversion and reduction tails.
+
+| Query | FPU | DRAM expanded | DRAM compact |
+|---|---:|---:|---:|
+| B1 local at 2048 | 18.20 | 4.90 | 3.74 |
+| B1 global at 32768 | 151.70 | 131.87 | 98.98 |
+| B1 global at 1048448 | 4273.49 | 4194.59 | 3146.02 |
+| Local 512 at 2048 | 162.32 | 250.15 | 194.34 |
+| Global 512 at 32768 | 4325.83 | 6382.39 | 4793.66 |
+| Global 512 at 1048064 | 136690.35 | 201325.17 | 151002.23 |
+
+The decode count uses 352 tile products per 128-key page plus 32 for every page overlapping the learned bias. Python enumeration of the schedule agreed on each batch 1–16, both attention scopes, 11 absolute positions, including boundaries and the final page. This bound applies to 32-row operands. The 8-row option uses a different issue schedule. Estimate .07 h, actual .05 h for physical expansion, accounting, CPU sanity checks and offline compilation.

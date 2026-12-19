@@ -38,7 +38,7 @@ def compare(fn, args, modes, common, failures):
             print("expansion failure", i, str(exc), flush=True)
 
 
-def decode(mesh, checkpoint, directory, failures, large, small, plain, ninth_bit, offset_kv):
+def decode(mesh, checkpoint, directory, failures, large, small, plain, ninth_bit, offset_kv, physical):
     common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
     common.update(fast=True, teams=True, pipeline=True, dual=True, grouped_prologue=True, timing=True, repeated=True)
     cases = ((0, 2048, 1), (5, 4096, 16), (5, 32768, 1))
@@ -69,26 +69,38 @@ def decode(mesh, checkpoint, directory, failures, large, small, plain, ninth_bit
             narrow,
             args,
             modes,
-            dict(**common, final_page_start=edge, ninth_bit=ninth_bit, offset_kv=offset_kv),
+            dict(
+                **common,
+                final_page_start=edge,
+                correction_physical=edge and physical,
+                ninth_bit=ninth_bit,
+                offset_kv=offset_kv,
+            ),
             failures,
         )
 
 
-def prefill(mesh, checkpoint, directory, failures, cross, ninth_bit, offset_kv):
-    for visit in (5, 0):
+def prefill(mesh, checkpoint, directory, failures, cross, ninth_bit, offset_kv, physical):
+    cases = [(5, False), (0, False)]
+    if physical:
+        cases.append((5, True))
+    for visit, edge in cases:
         data = torch.load(
             directory / "prefill_34816" / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu"
         )
         print("prefill case", visit, flush=True)
-        args = mesh, checkpoint, data, visit, 32768, 512
+        args = mesh, checkpoint, data, visit, 128 if edge else 32768, 512
         modes = [dict(byte_reference=True)]
-        for opts in ((), ("wide",), ("wide", "pipe")):
+        combos = (("wide", "pipe"),) if edge else ((), ("wide",), ("wide", "pipe"))
+        for opts in combos:
             modes.append(dict(byte_kv=True, byte_options=opts))
         options = OPTIONS + (("tile", "bias", "fold", "cross") if cross else ())
         common = dict(
             **CONTROL,
             profile=True,
-            repeats=6,
+            repeats=2 if edge else 6,
+            tail=edge,
+            correction_physical=edge,
             ninth_bit=ninth_bit,
             offset_kv=offset_kv,
             precise_tau=True,
@@ -107,7 +119,12 @@ def main():
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--ninth-bit", action="store_true")
     parser.add_argument("--offset-kv", action="store_true")
+    parser.add_argument("--physical", action="store_true")
     args = parser.parse_args()
+    if args.physical and args.plain:
+        parser.error("--physical measures correction formats")
+    if args.physical:
+        args.large = True
     if (args.ninth_bit or args.offset_kv) and args.plain:
         parser.error("The correction format requires compact measurements")
     if args.narrow and args.wide:
@@ -135,9 +152,10 @@ def main():
                 args.plain,
                 args.ninth_bit,
                 args.offset_kv,
+                args.physical,
             )
         if not args.narrow:
-            prefill(mesh, checkpoint, directory, failures, args.cross, args.ninth_bit, args.offset_kv)
+            prefill(mesh, checkpoint, directory, failures, args.cross, args.ninth_bit, args.offset_kv, args.physical)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

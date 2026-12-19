@@ -78,6 +78,7 @@ def check(
     edge_pages=edge.PAGES,
     tail=False,
     physical_kv=False,
+    correction_physical=False,
     float_attn=False,
     contexts=None,
     direct=(),
@@ -95,6 +96,8 @@ def check(
     w = checkpoint.layer(visit, experts=None)
     if edge_pages != edge.PAGES and not last_position:
         raise ValueError("Shorter aliased prefixes require the final-row fixture")
+    if correction_physical:
+        assert tail and paired and dynamic and not physical_kv and (byte_kv or byte_reference)
     if last_position:
         assert dynamic and start == edge.ROW and valid == 1
         g = edge.reference(g, w, full, pages=edge_pages)
@@ -140,6 +143,9 @@ def check(
             assert tail and not paired
             logical, total = edge.physical_table(page_ids, n_pages, valid // 128)
             print("physical KV pages", logical.unique().numel(), flush=True)
+        if correction_physical:
+            logical, total = edge.physical_table(page_ids, n_pages, valid // 128)
+            print("physical correction pages", logical.unique().numel(), flush=True)
         controls = torch.nn.functional.pad(logical, (0, 16))
         controls[0, -2:] = torch.tensor([measured_start, valid])
     table = upload(mesh, controls, ttnn.int32)
@@ -167,6 +173,8 @@ def check(
     compact = kv
     if physical_kv:
         kv = spread.expand(mesh, compact, n_pages, total, int(page_ids[0, 0]))
+    if correction_physical:
+        kv = spread.expand(mesh, compact, n_pages, total, int(page_ids[0, 0]), paired=True, byte_kv=byte_kv)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     out = upload(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
@@ -308,6 +316,8 @@ def check(
     assert torch.count_nonzero(result[valid:]) == 0
     if physical_kv:
         spread.transfer(kv, compact, n_pages, n_pages)
+    if correction_physical:
+        spread.transfer(kv, compact, n_pages, n_pages, paired=True, byte_kv=byte_kv)
     if byte_kv:
         cached = torch.stack(
             [

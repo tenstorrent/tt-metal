@@ -22,7 +22,14 @@ void kernel_main() {
     constexpr unsigned terms = 1;
 #endif
     for (unsigned term = 0; term < terms; ++term) {
+#ifdef INK_COMPACT_SPREAD
+        if (term && worker >= 32) {
+            continue;
+        }
+        auto tile_of = [&](unsigned index) { return 96 * index + 64 * term + worker; };
+#else
         auto tile_of = [&](unsigned index) { return 64 * (index * terms + term) + worker; };
+#endif
         for (unsigned i = 0; i < count; ++i) {
             unsigned tile = tile_of(i);
             noc_async_read(input.get_noc_addr(tile), slot, 2048);

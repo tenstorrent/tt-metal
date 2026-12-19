@@ -65,3 +65,30 @@ def costs(
         kv_read_bytes=kv_bytes,
         dram_us=(kv_bytes + query_bytes + cache_bytes) / 512000,
     )
+
+
+def decode_costs(position, batch, full, *, byte_kv=False):
+    """HiFi4 and page-transfer bounds for paired, three-head, 32-row decode."""
+    if not 0 <= position < 1048576 or not 1 <= batch <= 16:
+        raise ValueError((position, batch))
+    first = 0 if full else max(0, position - 1023) // 128
+    last = position // 128
+    pages = last - first + 1
+    # Every group of three Q heads shares a K/V pair. A worker handles
+    # pages newest to oldest, stepping by the physical split count.
+    splits = 32 // (1 << ((batch - 1).bit_length()))
+    relative = min(pages, (1150 - position % 128) // 128 + 1)
+    groups = batch * 2
+    per_page = 2 * 16 * 11
+    per_relative = 4 * 8
+    max_pages = (pages + splits - 1) // splits
+    max_relative = (relative + splits - 1) // splits
+    # Count reads of the whole first and final pages, even when masked.
+    payload = groups * pages * 2 * 128 * 128 * (3 if byte_kv else 4)
+    profile = groups * relative * 4 * 2048
+    return dict(
+        tile_matmuls=groups * (pages * per_page + relative * per_relative),
+        critical_fpu_cycles=(max_pages * per_page + max_relative * per_relative) * 64,
+        kv_read_bytes=payload,
+        page_dram_us=(payload + profile) / 512000,
+    )
