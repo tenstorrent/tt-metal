@@ -527,6 +527,7 @@ def main():
     ap.add_argument("--layers", type=int, nargs="+", default=[0, 5])
     ap.add_argument("--cases", default="short", help="short | long | bench | all | smoke")
     ap.add_argument("--max-pos", type=int, default=40960)
+    ap.add_argument("--bench-pos", type=int, nargs="+", default=[32767], help="b1perf: B=1 positions")
     args = ap.parse_args()
     if os.environ.get("ATTN_PYSTACK_S"):  # print the Python stacks of a hang before the watchdog kills the job
         import faulthandler
@@ -627,6 +628,12 @@ def main():
                             ("PASS" if same else "FAIL"),
                             f"invariance layer {li} P={P} B={B} slot {slot}: bitwise {same} ({nd} differ, max {(o - base).abs().max().item():.3g}) lat {r['lat_us']} {r['phases']}",
                         )
+        if args.cases == "b1perf":
+            for li in args.layers:
+                for p in args.bench_pos:
+                    r = run_case(H, li, 1, [p], "random", iters=5, check=False)
+                    r.pop("_out", None)
+                    log(f"BENCH layer {li} B=1 pos={p}: {r}")
         if args.cases == "b16perf":
             for li in args.layers:
                 bl = [(16, [4095] * 16)] + ([(16, [32767] * 16)] if cfg.is_full(li) else [])
