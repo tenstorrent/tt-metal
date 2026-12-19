@@ -48,6 +48,10 @@ struct SDPAProgramConfig {
     // softmax skip the running row max. A score past B gives wrong results without an error. Leave it unset (online
     // softmax) without such a bound, e.g. without q/k norms.
     std::optional<float> score_bound;
+    // Ring joint SDPA with score_bound only: run each row group's softmax @ V inside the QK^T phase, one row group
+    // behind, so the pack thread's exp overlaps those matmuls. Byte-identical outputs; faster where the pack thread
+    // limits the QK^T phase (low math fidelity).
+    bool interleave_pv = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

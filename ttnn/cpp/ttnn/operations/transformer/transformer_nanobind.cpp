@@ -41,7 +41,8 @@ void py_module(nb::module_& mod) {
                 std::optional<uint32_t>,
                 bool,
                 std::optional<uint32_t>,
-                std::optional<float>>(),
+                std::optional<float>,
+                bool>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
             nb::arg("sub_core_grids") = nb::none(),
@@ -55,7 +56,8 @@ void py_module(nb::module_& mod) {
             nb::arg("min_blocked_pack_tiles") = nb::none(),
             nb::arg("streaming_fp32_dest") = false,
             nb::arg("ccl_row_sdpa_start_x") = nb::none(),
-            nb::arg("score_bound") = nb::none())
+            nb::arg("score_bound") = nb::none(),
+            nb::arg("interleave_pv") = false)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -77,12 +79,20 @@ void py_module(nb::module_& mod) {
             error is raised (the op cannot check it cheaply). Leave it unset (online softmax) without such a bound,
             e.g. without q/k norms.
             )doc")
+        .def_rw(
+            "interleave_pv",
+            &SDPAProgramConfig::interleave_pv,
+            R"doc(
+            Ring joint SDPA with score_bound only: run each row group's softmax @ V inside the QK^T phase, one row
+            group behind, so the exp overlaps those matmuls. Outputs are byte-identical; faster where the exp limits
+            the QK^T phase (e.g. LoFi).
+            )doc")
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
                 "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
-                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={})",
+                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={}, interleave_pv={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -95,7 +105,8 @@ void py_module(nb::module_& mod) {
                 config.min_blocked_pack_tiles,
                 config.streaming_fp32_dest,
                 config.ccl_row_sdpa_start_x,
-                config.score_bound);
+                config.score_bound,
+                config.interleave_pv);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

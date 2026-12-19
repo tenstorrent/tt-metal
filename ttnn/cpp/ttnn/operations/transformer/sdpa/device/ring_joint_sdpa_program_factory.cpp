@@ -2551,6 +2551,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
             std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));
     }
+    if (args.program_config.has_value() && args.program_config->interleave_pv) {
+        TT_FATAL(args.program_config->score_bound.has_value(), "interleave_pv needs score_bound");
+        defines["SDPA_FIXED_MAX_IL"] = "1";
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";
