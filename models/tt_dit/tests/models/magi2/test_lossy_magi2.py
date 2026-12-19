@@ -309,7 +309,7 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
 
 
 @MESH_PRODUCTION
-@pytest.mark.timeout(3600)
+@pytest.mark.timeout(7200)
 def test_lossy_setup(mesh_device):
     """Loads every model once, writing the DiT tensor caches and the text encoder's weight cache on a node that lacks
     them (a cold load takes longer than test_lossy_candidates allows); quick on a warm node."""
