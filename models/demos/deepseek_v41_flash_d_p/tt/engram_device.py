@@ -57,6 +57,8 @@ ROWS_PER_PAGE = 64
 PAGE = ROW * ROWS_PER_PAGE  # 17408 B
 PAGE_WORDS = PAGE // 4
 SLOT_PADDING = 128
+SELECTIVE = False
+PREFIX = 96
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
 HASH_CORES = 32
@@ -753,6 +755,7 @@ void kernel_main() {
 #if PIPELINE
     const uint32_t early_sem = get_arg_val<uint32_t>(a++);
 #endif
+    const uint32_t count_hash = get_arg_val<uint32_t>(a++);
     const size_t hash_xy = a;
     a += n_hash;
     const uint32_t n_node = get_arg_val<uint32_t>(a++);  // fabric node of every chip (mesh << 16 | chip)
@@ -808,7 +811,7 @@ void kernel_main() {
         }
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, n_hash * (PIPELINE ? 2 : 1));
+    const bool ok = wait_min(done, count_hash * (PIPELINE ? 2 : 1));
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     // rows -> the owner chip's inbox region of this chip: entries (STAGE_BYTES windows, the row at its 16 B offset)
     // in packets of RPP, then the index words (meta) with the arrival increment; my destinations in item order
@@ -1641,7 +1644,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
-                "#define PREFIX_TOKENS 96u\n#define PREFIX_ROWS 104u\n"
+                f"#define PREFIX_TOKENS {PREFIX}u\n#define PREFIX_ROWS {104 if PREFIX==96 else 65}u\n"
                 f"#define SPLIT {int(self.split_sender)}u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
@@ -1839,6 +1842,12 @@ class EngramLookup:
                 )
                 # hash cores (kernel 1)
                 send_xy = [_xy(mesh, send_cores[k]) for k in range(len(dirs))]
+                needed = [
+                    {e[0] for d in destinations for layer in self.layers for e in self.owned(d, layer)}
+                    if SELECTIVE
+                    else set(range(HASH_CORES))
+                    for destinations in assigned
+                ]
                 lay = []
                 for layer in self.layers:
                     own = self.owned(q, layer)
@@ -1848,6 +1857,7 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 step = self.chunk // HASH_CORES
                 for k, cc in enumerate(hash_cores):
+                    notify = [xy for xy, slots in zip(send_xy, needed) if k in slots]
                     if self.direct:
                         lay = []
                         for layer in self.layers:
@@ -1866,9 +1876,9 @@ class EngramLookup:
                             (k + 1) * step,
                             0,
                             1,
-                            len(send_xy),
+                            len(notify),
                         ]
-                        + send_xy
+                        + notify
                         + ([1] if self.direct else [n])
                         + ([q] if self.direct else dest_sender)
                         + lay
@@ -1983,6 +1993,7 @@ class EngramLookup:
                         if self.pipeline:
                             args.append(int(ttnn.get_global_semaphore_address(self.early_sem)))
                         mine = [self.routes[d] for d in mine]
+                    args.append(len(needed[k]))
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
                     if fabric:
                         port = self.ports[ch][key[0]]

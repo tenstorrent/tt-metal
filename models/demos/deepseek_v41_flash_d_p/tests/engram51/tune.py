@@ -204,6 +204,8 @@ def tune(name, patch):
     assert flags <= {
         "flow",
         "single",
+        "select",
+        "short",
         "early",
         "map",
         "window",
@@ -266,3 +268,5 @@ def tune(name, patch):
     if "wide" in flags:
         key = "                for (uint32_t k = 0; k < 8; ++k)"
         patch.setattr(ed, "_CONV", ed._CONV.replace(key, "                #pragma GCC unroll 4\n" + key, 1))
+    patch.setattr(ed, "SELECTIVE", "select" in flags)
+    patch.setattr(ed, "PREFIX", 64 if "short" in flags else 96)
