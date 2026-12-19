@@ -5,6 +5,30 @@
 #include "local.hpp"
 #include "../kernels/residual.hpp"
 
+#ifdef INK_FOLD_RUN
+namespace ckernel {
+// UNPACK keeps the two operands for each weight adjacent in time.
+// The two masks of WO and down are consecutive tiles. QKV uses the
+// same offset in two distinct banks. MATH sees one K run in either case.
+template <unsigned X, unsigned Y, unsigned W, unsigned Block>
+ALWI void folded_run(unsigned first, uint32_t call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(W, X, call_line);
+    if constexpr (X != Y) {
+        state_configure(W, Y, call_line);
+    }
+    UNPACK(({
+        for (unsigned j = 0; j < Block; ++j) {
+            const unsigned offset = first + (X == Y ? 2 * j : j);
+            llk_unpack_AB_matmul(X, W, offset, j, 1, 1, 1);
+            llk_unpack_AB_matmul(Y, W, offset + (X == Y), j, 1, 1, 1);
+        }
+    }));
+    MATH((matmul_block_math_dynamic_throttle<true>(X, W, 0, 0, 1, 1, 2 * Block)));
+}
+}  // namespace ckernel
+#endif
+
 namespace ink::local {
 #ifdef INK_QKV_PIPE
 // Each 24-tile interval of CB2 receives its own eight compact
@@ -302,7 +326,11 @@ inline void folded_product() {
     x.wait_front(72);
 #endif
     reconfig_data_format<SrcOrder::Reverse>(0, 48);
+#ifdef INK_FOLD_RUN
+    matmul_block_init<true>(0, 48);
+#else
     matmul_block_init(0, 48);
+#endif
 #ifdef INK_HALF_QKV
     attn::half_inputs<false>();
 #endif
@@ -312,10 +340,14 @@ inline void folded_product() {
         x.wait_front(k + 24);
 #endif
         w.wait_front(24);
+#ifdef INK_FOLD_RUN
+        ckernel::folded_run<0, 2, 48, 24>(k);
+#else
         for (unsigned j = 0; j < 24; ++j) {
             matmul_block(0, 48, k + j, j, 0, 0, 1, 1, 1);
             matmul_block(2, 48, k + j, j, 0, 0, 1, 1, 1);
         }
+#endif
         w.pop_front(24);
     }
     x.pop_front(72);

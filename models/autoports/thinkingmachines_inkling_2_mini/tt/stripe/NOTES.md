@@ -1576,3 +1576,21 @@ INK_CTRL_SPLIT_DOWN, INK_CTRL_BLOCK or INK_CTRL_REUSE. Keep the same
 signed scaled QKV, input masks and nonrepeating rows. In 64 simulated
 runs the extra check caught a forced mismatch shared by both candidate
 kernels. Preserve all prior tolerances and instrumented replays.
+
+## Folded projection math dispatch
+
+Estimate 0.08 agent h and 0.015 device h in the same comparison as
+the pipeline. INK_FOLD_RUN keeps UNPACK's two tile pairs per weight.
+With a single destination, the row MOP can retain its destination
+offset across a full weight bank. Issue 48 matrix operations per
+math call for QKV, 16 for WO and 12 for controller down. On a
+controlled visit the three stages plus a second down projection
+use 18 math calls for 336 matrix operations. The 15.93 µs aggregate
+math floor is unchanged. At 8–25 saved cycles per removed dispatch
+the exposed gain is bounded by 1.88–5.89 µs before PACK overlap.
+
+Host checks covered 3,840 schedules and preserved the order, operand
+bank, offset and destination of all 264 matrix operations of one QKV,
+WO and down product. Forty-five offline builds passed with and without
+the QKV pipeline, without PACK vector spills or row-mask predicate
+spills. About 0.07 agent h through the offline checks.

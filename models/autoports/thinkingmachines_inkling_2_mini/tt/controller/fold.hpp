@@ -111,7 +111,11 @@ inline void folded_projection(unsigned active) {
     [[maybe_unused]] const auto src = x.get_tile_address(0);
     reconfig_data_format<SrcOrder::Reverse>(S, W);
     pack_reconfig_data_format(11);
+#ifdef INK_FOLD_RUN
+    matmul_block_init<true>(S, W);
+#else
     matmul_block_init(S, W);
+#endif
 #ifdef INK_HALF_WO
     if constexpr (K == 24) {
         attn::half_inputs<false>();
@@ -129,10 +133,14 @@ inline void folded_projection(unsigned active) {
         masks.push_back(step);
         masks.wait_front(step);
         w.wait_front(block);
+#ifdef INK_FOLD_RUN
+        ckernel::folded_run<S, S, W, block>(0);
+#else
         for (unsigned j = 0; j < block; ++j) {
             matmul_block(S, W, 2 * j, j, 0, 0, 1, 1, 1);
             matmul_block(S, W, 2 * j + 1, j, 0, 0, 1, 1, 1);
         }
+#endif
         w.pop_front(block);
         masks.pop_front(step);
     }
