@@ -404,8 +404,9 @@ class PrefillModel:
         """Row-parallel projection summed over the two chips: fused matmul + reduce-scatter + all_gather for chunks
         of at least min_rows rows (PREFILL_RS), else matmul + all_reduce."""
         if PREFILL_RS and x.shape[-2] >= min_rows:
+            w2 = w if len(w.shape) == 2 else ttnn.reshape(w, (w.shape[-2], w.shape[-1]))  # the op takes a 2D weight
             r = ttnn.experimental.matmul_reduce_scatter_prefill(
-                x, w, cluster_axis=1, scatter_dim=-2, topology=ttnn.Topology.Linear, compute_kernel_config=self.rs_ck
+                x, w2, cluster_axis=1, scatter_dim=-2, topology=ttnn.Topology.Linear, compute_kernel_config=self.rs_ck
             )
             o = ttnn.all_gather(r, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear)
             ttnn.deallocate(r)
