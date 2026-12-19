@@ -24,10 +24,10 @@ The capture never falls back to default board facts: without a capture there is 
 Options:
   --mock-warm-descriptor=<path>  use this descriptor (its .snapshot.yaml beside it) instead of a capture
   --mock-warm-dir=<dir>          the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
-  --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); its batched build then runs to its end,
+  --mock-warm-timeout=<s>        limit of capture and the warm's tests (default 1200 s); its batched build runs to its end,
                                  unless the tests do not stop within STOP_GRACE_S
   --mock-warm-job-timeout=<min>  the CI job's own timeout: without --mock-warm-timeout the limit is a third of it
-Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
+Inert in a process that already runs on a mock, on a simulator or Emule, in a pytest-xdist worker, and with --collect-only.
 """
 
 import json
@@ -51,6 +51,7 @@ WARM_ARGS = [
 OPEN_FILES = 65536
 # The warm's limit when neither --mock-warm-timeout nor --mock-warm-job-timeout is given.
 DEFAULT_LIMIT_S = 1200
+DEFAULT_TEST_LIMIT_S = 30
 # After the warm's limit: how long its tests may take to stop (the plugin then starts the batched build, which is let
 # run to its end: the real run would build those kernels itself). A warm whose tests do not stop is killed.
 STOP_GRACE_S = 120
@@ -70,7 +71,7 @@ def pytest_addoption(parser):
     group = parser.getgroup("mock warm", "kernel cache warm on a mock before the real run")
     group.addoption("--mock-warm-descriptor", help="descriptor to warm on (its .snapshot.yaml beside it), no capture")
     group.addoption("--mock-warm-dir", help="the warm directory (default generated/mock_warm/<time>_<pid>)")
-    group.addoption("--mock-warm-timeout", type=float, help="limit of the warm's tests, s (default 1200 s)")
+    group.addoption("--mock-warm-timeout", type=float, help="limit of capture and the warm's tests, s (default 1200 s)")
     group.addoption(
         "--mock-warm-job-timeout",
         type=float,
@@ -81,10 +82,12 @@ def pytest_addoption(parser):
 
 
 def _inert_reason(config):
+    if "TT_METAL_SIMULATOR" in os.environ:
+        return "simulator run"
+    if "TT_METAL_EMULE_MODE" in os.environ:
+        return "Emule run"
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         return "this process already runs on a mock"
-    if os.environ.get("TT_METAL_SIMULATOR"):
-        return "simulator run"
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return "pytest-xdist worker"
     if config.option.collectonly:
@@ -108,7 +111,7 @@ def _capture(config, warm_dir):
             [sys.executable, str(CAPTURE_TOOL), "--out", str(out), "--name", "captured"],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=min(300, _warm_limit(config)),
         )
     except (OSError, subprocess.SubprocessError) as error:
         _say(config, f"board capture failed ({error!r}): no warm")
@@ -150,10 +153,17 @@ def _raise_open_file_limit():
     resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
 
 
-def _run_warm(config, warm_dir, ids_file, descriptor):
+def _run_warm(config, warm_dir, ids_file, descriptor, limit):
     env = dict(os.environ)
     env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = descriptor
-    env.pop("TT_VISIBLE_DEVICES", None)
+    for key in (
+        "TT_METAL_SIMULATOR",
+        "TT_METAL_EMULE_MODE",
+        "TT_METAL_EMULE_SOC_DESC_PATH",
+        "TT_METAL_VISIBLE_DEVICES",
+        "TT_VISIBLE_DEVICES",
+    ):
+        env.pop(key, None)
     (warm_dir / "mock_warm.json").unlink(missing_ok=True)
     build_started = warm_dir / "mock_warm.json.build_started"
     build_started.unlink(missing_ok=True)
@@ -161,7 +171,6 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
     files = sorted({line.split("::", 1)[0] for line in ids_file.read_text().splitlines()})
     command = [sys.executable, "-m", "pytest", *files, *WARM_ARGS, f"--junitxml={warm_dir / 'junit.xml'}"]
     command += [f"--mock-warm-node-ids={ids_file}", f"--mock-warm-report={warm_dir / 'mock_warm.json'}"]
-    limit = _warm_limit(config)
     _say(config, f"warm on the mock: {' '.join(command)}; log {warm_dir / 'warm.log'}; limit {limit:.0f} s")
     t0 = time.time()
     with open(warm_dir / "warm.log", "w") as log:
@@ -251,9 +260,10 @@ def pytest_collection_modifyitems(session, config, items):
         config.hook.pytest_deselected(items=deselected)
     items[:] = selected
     for item in selected:
-        limit = _warm_mark(item).get("timeout")
-        if limit is not None:
-            item.add_marker(pytest.mark.timeout(limit), append=False)
+        # A test's real-run timeout marker overrides CLI settings. Replace it for discovery, including thread mode,
+        # which would kill the child before its queued builds can run.
+        limit = _warm_mark(item).get("timeout", DEFAULT_TEST_LIMIT_S)
+        item.add_marker(pytest.mark.timeout(limit, method="signal"), append=False)
     missing = len(wanted) - len(collected)
     left_out = len(collected) - len(selected)
     _say(
@@ -278,14 +288,19 @@ def pytest_collection_finish(session):
         config.getoption("mock_warm_dir")
         or config.rootpath / "generated" / "mock_warm" / f"{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
     )
-    warm_dir.mkdir(parents=True, exist_ok=True)
-    ids_file = warm_dir / "node_ids.txt"
-    ids_file.write_text("".join(f"{item.nodeid}\n" for item in session.items))
-    _say(config, f"{len(session.items)} tests collected; warm directory {warm_dir}")
     try:
+        deadline = time.monotonic() + _warm_limit(config)
+        warm_dir.mkdir(parents=True, exist_ok=True)
+        ids_file = warm_dir / "node_ids.txt"
+        ids_file.write_text("".join(f"{item.nodeid}\n" for item in session.items))
+        _say(config, f"{len(session.items)} tests collected; warm directory {warm_dir}")
         descriptor = _capture(config, warm_dir)
         if descriptor is not None:
-            _run_warm(config, warm_dir, ids_file, descriptor)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                _run_warm(config, warm_dir, ids_file, descriptor, remaining)
+            else:
+                _say(config, "capture used the warm's time budget: no warm")
     except Exception as error:  # best effort: the real run goes on
         _say(config, f"warm failed: {error!r}")
     _say(config, "real run starts")

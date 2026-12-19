@@ -41,20 +41,36 @@ def test_fails():
 """
 
 
-def _run(tmp_path, mock):
+def _run(tmp_path, mock, backend=None):
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "test_failing.py").write_text(FAILING_TEST if mock else FAILING_TEST_WITHOUT_A_DEVICE)
     env = dict(os.environ, TT_METAL_CACHE=str(tmp_path / "cache"))
+    for key in (
+        "TT_METAL_SIMULATOR",
+        "TT_METAL_EMULE_MODE",
+        "TT_METAL_EMULE_SOC_DESC_PATH",
+        "TT_METAL_VISIBLE_DEVICES",
+        "TT_VISIBLE_DEVICES",
+    ):
+        env.pop(key, None)
     if mock:
         env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = str(N150)
     else:
         env.pop("TT_METAL_MOCK_CLUSTER_DESC_PATH", None)
+    if backend is not None:
+        env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = str(N150)
+        env[backend] = "1"
     command = [sys.executable, "-m", "pytest", str(tmp_path / "test_failing.py"), "-c", str(tmp_path / "pytest.ini")]
     command += ["-p", "tests.plugins.mock_warm", "-p", "no:cacheprovider", "-s"]
     return subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
 
 
-def test_mock_warm_catches_a_failure_and_builds_its_kernels(tmp_path):
+def test_mock_warm_catches_a_failure_and_builds_its_kernels(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_METAL_SIMULATOR", "/unused/simulator")
+    monkeypatch.setenv("TT_METAL_EMULE_MODE", "1")
+    monkeypatch.setenv("TT_METAL_EMULE_SOC_DESC_PATH", "/unused/soc.yaml")
+    monkeypatch.setenv("TT_METAL_VISIBLE_DEVICES", "99")
+    monkeypatch.setenv("TT_VISIBLE_DEVICES", "99")
     result = _run(tmp_path, mock=True)
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
     assert "1 passed" in result.stdout
@@ -64,8 +80,9 @@ def test_mock_warm_catches_a_failure_and_builds_its_kernels(tmp_path):
     assert elfs, "no kernel binary in the cache after the warm"
 
 
-def test_without_a_mock_the_failing_test_still_fails(tmp_path):
-    result = _run(tmp_path, mock=False)
+@pytest.mark.parametrize("backend", [None, "TT_METAL_SIMULATOR", "TT_METAL_EMULE_MODE"])
+def test_without_a_mock_the_failing_test_still_fails(tmp_path, backend):
+    result = _run(tmp_path, mock=False, backend=backend)
     assert result.returncode == 1, result.stdout[-3000:] + result.stderr[-3000:]
     assert "MOCK_WARM: inert" in result.stdout
     assert "1 failed" in result.stdout
