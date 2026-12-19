@@ -813,9 +813,13 @@ VALID_MASK = os.environ.get("NEMO_MOE_VALID_MASK", "1") == "1"
 
 def valid_mask(mesh, v):
     """v: torch bool/int [T] (T % 32 == 0), nonzero = real token -> replicated uint32 [T/32, 32] row-major DRAM
-    tensor (page = tile row), for moe_prefill(valid=...). Build once per prefill call and reuse it for every block."""
+    tensor (page = tile row), for moe_prefill(valid=...). Build once per prefill call and reuse it for every block.
+    None when every row is valid: moe_prefill(valid=None) runs the unmasked programs exactly as before (the mask
+    variant is only for calls that have masked rows)."""
     T = v.numel()
     assert T % 32 == 0
+    if bool((v != 0).all()):
+        return None
     return ttnn.from_torch((v.reshape(T // 32, 32) != 0).to(torch.int32), dtype=ttnn.uint32,
                            layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
