@@ -88,6 +88,14 @@ constexpr uint32_t NO_SLOT = 0xFFFF;
 constexpr uint32_t SKIP = 0xFFFFFFFFu;
 
 FORCE_INLINE uint32_t owner(uint32_t g) { return (g / D) % R; }
+
+// The per-pair loops' lookups and counters in the RISC's local data RAM (2-cycle loads, 1-cycle stores; L1 loads take
+// 8 or more cycles and stall the in-order core) when they fit: the expert -> slot map, the chunk's counts (copied to
+// L1 after the scan, where the other workers read them) and the running position per slot.
+constexpr bool LOCAL_MAPS = G * 2 + W * 4 + L * 4 <= 4096;
+uint16_t local_slot_of[LOCAL_MAPS ? G : 1];
+uint32_t local_counts[LOCAL_MAPS ? W : 1];
+uint32_t local_run[LOCAL_MAPS ? L : 1];
 FORCE_INLINE uint32_t round16(uint32_t n) { return (n + 15) & ~15u; }
 
 }  // namespace
@@ -116,18 +124,19 @@ void kernel_main() {
         const uint32_t xy = get_common_arg_val<uint32_t>(CORE_ARGS + v / 2);
         return get_noc_addr(xy & 0xFFFF, xy >> 16, base0 + (v % 2) * SCRATCH_BYTES + at);
     };
-    uint32_t* counts = reinterpret_cast<uint32_t*>(base + O_COUNTS);
+    uint32_t* counts_l1 = reinterpret_cast<uint32_t*>(base + O_COUNTS);
+    uint32_t* counts = LOCAL_MAPS ? local_counts : counts_l1;
     uint32_t* starts = reinterpret_cast<uint32_t*>(base + O_STARTS);
     uint16_t* lists = reinterpret_cast<uint16_t*>(base + O_LISTS);
     uint16_t* pslot = reinterpret_cast<uint16_t*>(base + O_PSLOT);
-    uint16_t* slot_of = reinterpret_cast<uint16_t*>(base + O_MAP);
+    uint16_t* slot_of = LOCAL_MAPS ? local_slot_of : reinterpret_cast<uint16_t*>(base + O_MAP);
     const uint32_t* table = reinterpret_cast<const uint32_t*>(base + O_TABLE);
     const uint32_t* before = reinterpret_cast<const uint32_t*>(base + O_BEFORE);
     const uint32_t* total = reinterpret_cast<const uint32_t*>(base + O_TOTAL);
     uint32_t* col = reinterpret_cast<uint32_t*>(base + O_COLUMN);
     uint32_t* here = reinterpret_cast<uint32_t*>(base + O_SLOTS);  // pairs of the slot computed on this device
     uint32_t* offset = here + L;                                   // the slot's region
-    uint32_t* run = offset + L;                                    // a running position per slot
+    uint32_t* run = LOCAL_MAPS ? local_run : offset + L;           // a running position per slot
     uint32_t* order = run + L;                                     // the ring plan's experts
     uint32_t* gather_out = reinterpret_cast<uint32_t*>(base + O_GATHER_OUT);
 
@@ -188,8 +197,12 @@ void kernel_main() {
         for (uint32_t i = 0; i < n; ++i) {
             const uint16_t* ids = reinterpret_cast<const uint16_t*>(
                 IDS_FACES ? base + O_IDS + i * 32 : base + O_IDS + i * ROW_STRIDE + ((r + i) % IDS_T % 2) * 32);
+            uint32_t gs[K];
             for (uint32_t j = 0; j < K; ++j) {
-                const uint32_t g = ids[j];
+                gs[j] = ids[j];
+            }
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t g = gs[j];
                 uint32_t s = NO_SLOT;
                 if (g < G) {
                     if constexpr (R > 1) {
@@ -204,6 +217,11 @@ void kernel_main() {
             }
         }
     }
+    if constexpr (LOCAL_MAPS) {  // the counts where the other workers read them
+        for (uint32_t w = 0; w < W; ++w) {
+            counts_l1[w] = counts[w];
+        }
+    }
     // the lists: slot after slot, each slot's rows in order
     for (uint32_t s = 0, p = 0; s < L; ++s) {
         starts[s] = p;
@@ -211,8 +229,12 @@ void kernel_main() {
         p += counts[s];
     }
     for (uint32_t o = 0; o < rows; ++o) {
+        uint32_t ss[K];
         for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t s = pslot[o * K + j];
+            ss[j] = pslot[o * K + j];
+        }
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t s = ss[j];
             if (s != NO_SLOT) {
                 lists[run[s]++] = o;
             }
@@ -411,26 +433,41 @@ void kernel_main() {
 
     // ---- combine_row_index: this chunk's pairs, in the same order as the lists
     DeviceTimestampedData("IX-CRI", 1);
+    // per slot its next row in the region, or SKIP when the slot's pairs are computed on another device
     for (uint32_t s = 0; s < L; ++s) {
-        run[s] = offset[s] + before[s];
+        run[s] = here[s] > 0 ? offset[s] + before[s] : SKIP;
     }
     const uint32_t staging = base + O_OUT_ROWS;
+    if constexpr (IDS_FACES) {  // columns K-15 of the staging rows: SKIP, written once
+        for (uint32_t o = 0; o < 32; ++o) {
+            uint32_t* out = reinterpret_cast<uint32_t*>(staging + o * ROW_STRIDE);
+            for (uint32_t j = K; j < 16; ++j) {
+                out[j] = SKIP;
+            }
+        }
+    }
     for (uint32_t o = 0; o < rows; ++o) {
         if (o % 32 == 0) {
-            noc.async_write_barrier();  // the previous batch's rows have left the staging rows
+            noc_async_writes_flushed();  // the previous batch's rows have left the staging rows
         }
         const uint32_t staged = staging + (o % 32) * ROW_STRIDE;
         uint32_t* out = reinterpret_cast<uint32_t*>(staged);
+        uint32_t ss[K];
         for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t s = pslot[o * K + j];
-            out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+            ss[j] = pslot[o * K + j];
+        }
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t s = ss[j];
+            uint32_t v = SKIP;
+            if (s != NO_SLOT) {
+                v = run[s];
+                run[s] = v == SKIP ? SKIP : v + 1;
+            }
+            out[j] = v;
         }
         const uint32_t row = row0 + o;
         if constexpr (IDS_FACES) {
             // whole tile-aligned batches: rows 0-15 to face 0, 16-31 to face 2 (columns K-15: SKIP)
-            for (uint32_t j = K; j < 16; ++j) {
-                out[j] = SKIP;
-            }
             if (o % 32 == 31) {
                 asm volatile("fence" ::: "memory");
                 const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
