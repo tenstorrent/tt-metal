@@ -269,7 +269,14 @@ def main():
                     )
                 )
                 print(
-                    "    HC wp flushed min/max %d/%d, HC h max %d, hub xf mcast %d"
+                    "    proj TRISC in med/max %d/%d, done med/max %d/%d; "
+                    % (
+                        r(np.median(st[PROJ, 1, 110])),
+                        r(st[PROJ, 1, 110].max()),
+                        r(np.median(st[PROJ, 1, 111])),
+                        r(st[PROJ, 1, 111].max()),
+                    )
+                    + "HC wp flushed min/max %d/%d, HC h max %d, hub xf mcast %d"
                     % (r(st[HC, 0, 7].min()), r(st[HC, 0, 7].max()), r(st[HC, 0, 13].max()), r(st[HUB, 1, 3]))
                 )
             np.save(

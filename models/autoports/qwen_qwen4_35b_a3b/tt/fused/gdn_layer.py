@@ -322,6 +322,7 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
     named += [("wo_late", int(os.environ.get("GDN_WO_LATE", "1" if B <= 8 else "0")))]
     named += [("conv_early", int(os.environ.get("GDN_CONV_EARLY", "1")))]  # HC cores: conv inputs read at GO
     named += [("wo_after_xf", int(os.environ.get("GDN_WO_AFTER_XF", "1")))]  # wo_late: wo reads after xf lands
+    named += [("proj_send_first", int(os.environ.get("GDN_PROJ_SEND_FIRST", "0")))]  # proj: sends before cs writes
     named += [("xf_split", int(os.environ.get("GDN_XF_SPLIT", "0")))]  # hub xf multicast in 2 halves, both NOCs
     # xf_direct / h_direct: HC cores multicast mixed x, reducers multicast h, without the hub hop (moe_layer pattern)
     named += [

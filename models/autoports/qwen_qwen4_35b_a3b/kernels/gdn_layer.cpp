@@ -82,6 +82,9 @@ constexpr bool XF_SPLIT = NCT("xf_split") != 0;
 // not load the NOC during the hub's xf multicast.
 constexpr bool CONV_EARLY = NCT("conv_early") != 0;
 constexpr bool WO_AFTER_XF = NCT("wo_after_xf") != 0;
+// proj_send_first: projection BRISC sends its tiles to the GDN cores before the conv-state DRAM writes (else each
+// tile's send waits behind its 3 DRAM writes in the same write barrier, under the wo / refill read stream)
+constexpr bool PROJ_SEND_FIRST = NCT("proj_send_first") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -492,6 +495,7 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
         cb_wait_front(cb_pcs, 3 * nconv);
         cb_wait_front(cb_pcw, 4 * nconv);
     }
+    Q4_TS(10);  // proj inputs in (TRISC); 11: matmuls + conv done
     uint32_t ci = 0;
     for (uint32_t i = 0; i < nt; i++) {
         cb_reserve_back(cb_po, 1);
@@ -525,6 +529,7 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
             conv1(i, ci++);
         }
     }
+    Q4_TS(11);
 }
 
 // ys = yp + rr; yi_s = ys * inj_s[col 0]; hn_s = x_s + yi_s
@@ -1041,6 +1046,24 @@ void kernel_main() {
         RowRuns rr;
         make_runs(inact, rr);
         uint32_t ci = 0;
+        auto cs_write = [&](uint32_t i, uint32_t ci, uint32_t n) {
+            // conv state shift: tap0 <- old tap1, tap1 <- old tap2, tap2 <- x
+            if (inact) {
+                // inactive rows keep their old taps: merge in L1, then full-tile writes (the conv of this tile
+                // is done: cb_py has it). tap2' = x|T2, tap1' = T2|T1, tap0' = T1|T0, in that order (in place).
+                const uint32_t t0 = get_read_ptr(cb_pcs) + ci * 3 * 2048, xa = get_read_ptr(cb_po) + i * 2048;
+                copy_rows(t0 + 2 * 2048, xa, rr);
+                write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+                copy_rows(t0 + 2048, t0 + 2 * 2048, rr);
+                write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
+                copy_rows(t0, t0 + 2048, rr);
+                write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
+            } else {
+                write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
+                write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
+                write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+            }
+        };
         for (uint32_t i = 0; i < nt; i++) {
             const uint32_t n = proj_n(idx, i);
             uint32_t src, dst0, tsz;
@@ -1049,22 +1072,9 @@ void kernel_main() {
                 src = get_read_ptr(cb_py) + ci * 4096;
                 dst0 = raddr(NCT("off_gy"));
                 tsz = 4096;
-                // conv state shift: tap0 <- old tap1, tap1 <- old tap2, tap2 <- x
                 cb_wait_front(cb_po, i + 1);
-                if (inact) {
-                    // inactive rows keep their old taps: merge in L1, then full-tile writes (the conv of this tile
-                    // is done: cb_py has it). tap2' = x|T2, tap1' = T2|T1, tap0' = T1|T0, in that order (in place).
-                    const uint32_t t0 = get_read_ptr(cb_pcs) + ci * 3 * 2048, xa = get_read_ptr(cb_po) + i * 2048;
-                    copy_rows(t0 + 2 * 2048, xa, rr);
-                    write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
-                    copy_rows(t0 + 2048, t0 + 2 * 2048, rr);
-                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
-                    copy_rows(t0, t0 + 2048, rr);
-                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
-                } else {
-                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
-                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
-                    write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+                if constexpr (!PROJ_SEND_FIRST) {
+                    cs_write(i, ci, n);
                 }
                 ci++;
             } else if (n >= 192) {  // ba: fp32 (the decay is sensitive to a) -> gy slot 12
@@ -1105,6 +1115,15 @@ void kernel_main() {
             for (uint32_t h = h0; h < h1; h++) {
                 noc_semaphore_inc(get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), s_gx), 1);
             }
+        }
+        if constexpr (PROJ_SEND_FIRST) {
+            for (uint32_t i = 0, c = 0; i < nt; i++) {
+                const uint32_t n = proj_n(idx, i);
+                if (n < 128) {
+                    cs_write(i, c++, n);
+                }
+            }
+            noc_async_write_barrier();
         }
         noc_async_atomic_barrier();
         stamp<cb_ts>(2);
