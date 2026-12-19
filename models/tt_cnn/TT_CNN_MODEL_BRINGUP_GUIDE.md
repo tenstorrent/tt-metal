@@ -12,11 +12,11 @@ Each module is documented and illustrated with working examples. To dive deeper 
 - **Builder API, configuration patterns, and layer composition**, refer to the [README.md](README.md) "Builder" section.
 
 Throughout this document we will refer to the Vanilla UNet implementation as a concrete example of how to use the available TT-CNN modules to create a model. Take a look at the implementation:
-- [UNet README](../demos/vanilla_unet/README.md)
-- [Reference PyTorch Model](../demos/vanilla_unet/reference/model.py)
-- [TT-NN Implementation](../demos/vanilla_unet/tt/model.py)
-- [Configuration Builder](../demos/vanilla_unet/tt/config.py)
-- [Weight Preprocessing](../demos/vanilla_unet/tt/common.py)
+- [UNet README](../demos/vision/segmentation/vanilla_unet/README.md)
+- [Reference PyTorch Model](../demos/vision/segmentation/vanilla_unet/reference/model.py)
+- [TT-NN Implementation](../demos/vision/segmentation/vanilla_unet/tt/model.py)
+- [Configuration Builder](../demos/vision/segmentation/vanilla_unet/tt/config.py)
+- [Weight Preprocessing](../demos/vision/segmentation/vanilla_unet/tt/common.py)
 
 For further details, practical tips, and reference patterns, please explore the in-depth documentation in [README.md](README.md).
 
@@ -129,7 +129,7 @@ class UNet(nn.Module):
         self.pool1 = nn.MaxPool2d(kernel_size=2, stride=2)
 
         # ... more encoder/decoder blocks abbreviated ...
-        # See full implementation: ../demos/vanilla_unet/reference/model.py
+        # See full implementation: ../demos/vision/segmentation/vanilla_unet/reference/model.py
 ```
 
 ## 3. Weight Preprocessing
@@ -208,7 +208,7 @@ def create_unet_preprocessor(device, mesh_mapper=None):
                 }
 
             # Process decoder blocks similarly (bottleneck, decoder4-1)
-            # Full preprocessing: ../demos/vanilla_unet/tt/common.py:82-156
+            # Full preprocessing: ../demos/vision/segmentation/vanilla_unet/tt/common.py
 
             # Process upconv layers (no batch norm to fold)
             for i in range(4, 0, -1):
@@ -311,7 +311,7 @@ class TtUNetConfigBuilder:
                 enable_weights_double_buffer=True,
             ),
             # ... encoder2-4, bottleneck, decoder, upconv configs ...
-            # Full configuration: ../demos/vanilla_unet/tt/config.py:104-347
+            # Full configuration: ../demos/vision/segmentation/vanilla_unet/tt/config.py
         )
 
     def _create_conv_config_from_params(
@@ -404,7 +404,7 @@ class TtUNet:
             device
         )
         # ... encoder2-4, bottleneck, decoder blocks ...
-        # Full model: ../demos/vanilla_unet/tt/model.py:112-141
+        # Full model: ../demos/vision/segmentation/vanilla_unet/tt/model.py
 
     def __call__(self, input_tensor: ttnn.Tensor) -> ttnn.Tensor:
         # Convert input format from CHW to HWC
@@ -421,7 +421,7 @@ class TtUNet:
         dec4 = transpose_conv2d(bottleneck, self.upconv4_config)
         dec4 = concatenate_skip_connection(dec4, skip4)
         # ... dec3, dec2, dec1, final_conv processing ...
-        # Full forward pass: ../demos/vanilla_unet/tt/model.py:149-184
+        # Full forward pass: ../demos/vision/segmentation/vanilla_unet/tt/model.py
 
         # Convert output format back to CHW for PyTorch compatibility
         return ttnn.experimental.convert_to_chw(output, dtype=ttnn.bfloat16)
@@ -463,11 +463,11 @@ For architectures with skip connections (ResNet, UNet, etc.), you may need to:
 This is a common pattern for any architecture with residual connections or feature fusion.
 
 See the UNet implementation:
-- [concatenate_skip_connection()](../demos/vanilla_unet/tt/model.py:10-53)
+- [concatenate_skip_connection()](../demos/vision/segmentation/vanilla_unet/tt/model.py)
 
 ## 6. Put it all Together
 
-Here's how everything comes together in the demo (adapted from [demo.py](../demos/vanilla_unet/demo/demo.py:97-162)):
+Here's how everything comes together in the demo (adapted from [demo.py](../demos/vision/segmentation/vanilla_unet/demo/demo.py)):
 
 ```python
 # demo/demo.py
@@ -578,7 +578,7 @@ config = PipelineConfig(
 
 ### Implementation Example
 
-See [test_unet_perf.py](../demos/vanilla_unet/tests/test_unet_perf.py:72-177) for complete example.
+See [test_unet_perf.py](../demos/vision/segmentation/vanilla_unet/tests/test_unet_perf.py) for complete example.
 
 ```python
 # test_perf.py
