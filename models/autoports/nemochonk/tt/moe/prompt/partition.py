@@ -287,6 +287,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     assert rows == 4096 and lane_plan == 3 and full.tilize_latent and not full.front_replica
                     slots, column_bytes = 3, 65536
                 columns = [(column_bytes, [23, 25, 28])]
+                if full.pair_columns & 2:
+                    # CB4 streams two 24-tile K pieces. Its storage
+                    # becomes CB25 after projection. Keep CB28 disjoint.
+                    assert column_bytes == 131072 and not full.front_replica
+                    columns = [(98304, [23, 25, 4]), (32768, [28])]
                 if full.front_replica:
                     # No immutable column in the tilized path. Leave
                     # 16 tiles for CB28 then CB25, and reserve 256 rows
@@ -308,6 +313,19 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                             ],
                         )
                     )
+            elif full and full.pair_columns & 1 and k == 24:
+                # The gate gathers on NCRISC. Independent CB4 cursors
+                # let BRISC use the same 48 pages as CB0 after routing.
+                assert m == 32 and slots == 2
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        core_ranges=active,
+                        total_size=slots * k * page,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=page) for i in (0, 4)
+                        ],
+                    )
+                )
             else:
                 cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
         if k == 24 and Pipeline.assemble_up:
@@ -578,6 +596,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
+        if full and full.pair_columns & (1 if k == 24 else 2):
+            assert len(movers) == 1 and full.gate_readers == 2
+            for op in kernels[-3:]:
+                op.defines = [*op.defines, ("NEMO_PAIR_COLUMNS", str(1 + (full.projection_overlap & 1)))]
         pack_activation = 2 if full and (full.short_pack or full.local_pack) else Pipeline.pack_activation
         if full and full.group_batch:
             batch = full.group_batch[0 if k == 24 else 1]

@@ -15,10 +15,10 @@ from .. import ranges
 from .grouped import Pipeline, expert_parts, kernel, placement, raw
 
 
-def buffers(grid, k, partition=False, l1=False):
+def buffers(grid, k, partition=False, l1=False, double_output=False):
     return [
         cb(grid, [i], n, ttnn.float32 if i == 28 and k == 24 else BF16)
-        for i, n in ((25, 16 if l1 else 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
+        for i, n in ((25, 16 if l1 else 32), (26, 96), (27, 192), (28, 4 if k == 0 or double_output else 2))
         if (not k or i != 27) and not (partition and i == 26)
     ]
 
@@ -118,6 +118,8 @@ class Prompt:
     front_half = False
     front_gate = False
     front_probe = False
+    pair_columns = 0
+    projection_overlap = 0
     tagged_input = 0
     input_mix = 0
     register_rms = (0, 0)  # shortcut and shared worker schedules
@@ -217,6 +219,8 @@ class Prompt:
             "front_half",
             "front_gate",
             "front_probe",
+            "pair_columns",
+            "projection_overlap",
             "tagged_input",
             "input_mix",
             "register_rms",
@@ -473,7 +477,17 @@ class Prompt:
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.precise_read and self.precise_stat
             assert not (self.projection_lead or self.prefetch or self.plane_issue or self.fused_mix)
-        if self.front_replica or self.front_half or self.front_gate or self.front_probe:
+        if self.projection_overlap:
+            assert self.projection_overlap in (1, 2, 3) and self.hidden_l1 and self.hidden_reader
+            assert self.w1_pieces == 4 and self.lane_reuse and self.compact_split
+            if self.projection_overlap & 1:
+                assert self.pair_columns == 3
+        if self.pair_columns:
+            assert self.pair_columns in (1, 2, 3) and layer.dual and self.tilize_latent
+            assert self.projection_ahead == 4 and not self.steady_projection
+            assert not (self.push_w1 or self.front_replica or Pipeline.assemble_up or self.reader_store)
+            assert not (self.row_gather or self.short_tilize or self.slot_reuse or self.share_tiles)
+        if self.front_replica or self.front_half or self.front_gate or self.front_probe or self.pair_columns:
             assert self.front_replica in (0, 1, 2)
             assert rows == 4096 and self.expanded_l1 and self.hidden_reader and self.tilize_latent
             assert self.packed_split and self.lane_reuse and self.gate_readers == 2
@@ -986,7 +1000,7 @@ class Prompt:
         for grid, k in [(self.up, 24), (self.down, 32)]:
             # Large W2 windows reuse CB23 for both projection buffers.
             if k != 32 or self.rows <= 2048:
-                cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1))
+                cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1, self.projection_overlap & 1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)
@@ -1119,6 +1133,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
                     k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
+        if self.projection_overlap & 2:
+            for k in ks:
+                if role(k) == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "1":
+                    k.defines = [*k.defines, ("NEMO_HIDDEN_PANEL", "1")]
         if self.front_replica or self.front_half or self.front_gate:
             for k in ks:
                 op = role(k)

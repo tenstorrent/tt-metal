@@ -126,6 +126,30 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"columns-{name}": (dict(handoff, norm_prefix=32, front_probe=True, pair_columns=mode, **opts), 2, 128)
+            for name, mode, opts in (
+                ("gate", 1, {}),
+                ("latent", 2, {}),
+                ("both", 3, {}),
+                ("half", 3, dict(front_half=True, front_gate=True)),
+                ("mix", 3, dict(input_mix=2)),
+                ("early", 3, dict(input_mix=2, front_half=True, front_gate=True)),
+                ("shared", 0, dict(projection_overlap=2)),
+                ("replica", 0, dict(projection_overlap=2, front_half=True, front_gate=True, front_replica=2)),
+                (
+                    "replica-mix",
+                    0,
+                    dict(projection_overlap=2, front_half=True, front_gate=True, front_replica=1, input_mix=2),
+                ),
+                ("plain", 3, dict(projection_overlap=3)),
+                ("plain-early", 3, dict(projection_overlap=3, front_half=True, front_gate=True)),
+                ("shared-mix", 3, dict(input_mix=2, projection_overlap=2)),
+                ("overlap", 3, dict(input_mix=2, projection_overlap=1)),
+                ("full", 3, dict(input_mix=2, projection_overlap=3)),
+                ("full-early", 3, dict(input_mix=2, projection_overlap=3, front_half=True, front_gate=True)),
+            )
+        },
+        **{
             f"front-{name}": (dict(handoff, norm_prefix=32, front_probe=True, **opts), 2, 128)
             for name, opts in (
                 ("control", {}),

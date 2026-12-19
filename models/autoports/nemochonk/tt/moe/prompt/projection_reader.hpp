@@ -13,8 +13,20 @@ void read_projection() {
     if (role == 24 && r >= 2) {
         return;
     }
+#ifdef NEMO_PAIR_COLUMNS
+    // Both readers of a pair keep the even and odd columns, including
+    // the latent pair that spans two consecutive DRAM banks.
+    static_assert(role == 24 || role == 32);
+    constexpr uint32_t per_bank = role == 24 ? 2 : 3;
+    const auto column = (bank * per_bank + r) & ~1u;
+    auto source = [&](uint32_t j) {
+        return get_noc_addr_from_bank_id<true>(j / per_bank, get_arg_val<uint32_t>(10)) + j % per_bank * 96 * 2048;
+    };
+    const auto base = source(column);
+#else
     const auto base =
         get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(10)) + r * (role == 0 ? 264 : 96) * 2048;
+#endif
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
         if (!owns_projection(pass)) {
             continue;
@@ -36,7 +48,19 @@ void read_projection() {
             const auto dst = offset < 72 * 2048 ? get_write_ptr(26) + offset : get_write_ptr(3) + offset - 72 * 2048;
             noc_async_read_one_packet(base + offset, dst, 8192);
         }
+#ifdef NEMO_PAIR_COLUMNS
+        // CB27 shares storage with the expert columns (CB16). The last
+        // paired output retires both weights before planner release.
+        cb_reserve_back(27, 96);
+        const auto second = source(column + 1);
+        for (uint32_t offset = 0; offset < 96 * 2048; offset += 8192) {
+            noc_async_read_one_packet(second + offset, get_write_ptr(27) + offset, 8192);
+        }
+#endif
         noc_async_read_barrier();
+#ifdef NEMO_PAIR_COLUMNS
+        cb_push_back(27, 96);
+#endif
         cb_push_back(26, 72);
         cb_push_back(3, 30);
 #else

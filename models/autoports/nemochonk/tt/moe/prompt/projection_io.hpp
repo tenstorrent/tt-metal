@@ -225,9 +225,15 @@ void collect(uint32_t start, uint32_t index) {
     // two-slot path its alias CB16 is untouched throughout projection.
 #ifdef NEMO_PROJECTION_PIECES
     // CB16 aliases the panel base of CB27 but its pointer is untouched
-    // until the expert phase. The CB27 write pointer advances per piece.
+    // until the expert phase. Advance just the activation CB per piece.
     constexpr uint32_t lanes = 16 / NEMO_PROJECTION_PIECES;
+#ifdef NEMO_PAIR_COLUMNS
+    constexpr uint32_t step = 64, operand = 4;
+    const uint32_t row = start + (index & 1) * 32;
+#else
+    constexpr uint32_t step = 32, operand = 27;
     const uint32_t row = fetch_row(start, index);
+#endif
     const uint32_t src = get_write_ptr(16) + (row / 32 % 16) * 6 * 2048;
 #ifdef NEMO_FRONT_REPLICA
     const auto mirror = replica_base(row / 256 % 2) + replica_offset(row);
@@ -245,8 +251,8 @@ void collect(uint32_t start, uint32_t index) {
     });
 #else
     for (uint32_t begin = 0; begin < 16; begin += lanes) {
-        cb_reserve_back(27, lanes * 6);
-        const uint32_t buf = get_write_ptr(27);
+        cb_reserve_back(operand, lanes * 6);
+        const uint32_t buf = get_write_ptr(operand);
         for (uint32_t t = 0; t < lanes; ++t) {
             uint32_t lane = (t + index) % lanes;
 #ifdef NEMO_FRONT_REPLICA
@@ -263,10 +269,11 @@ void collect(uint32_t start, uint32_t index) {
             noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
         }
         noc_async_read_barrier();
-        cb_push_back(27, lanes * 6);
+        cb_push_back(operand, lanes * 6);
     }
 #endif
 #else
+    constexpr uint32_t step = 32;
     cb_reserve_back(27, 96);
     const uint32_t buf = get_write_ptr(27);
 #ifdef NEMO_PROJECTION_AHEAD
@@ -282,7 +289,7 @@ void collect(uint32_t start, uint32_t index) {
     noc_async_read_barrier();
     cb_push_back(27, 96);
 #endif
-    if ((start + 32) % input_panel == 0 || start + 32 >= batch) {
+    if ((start + step) % input_panel == 0 || start + step >= batch) {
         const uint32_t panel = start / input_panel;
 #ifdef NEMO_FRONT_HALF
         for (uint32_t i = 0; i < 16; ++i) {
@@ -296,6 +303,52 @@ void collect(uint32_t start, uint32_t index) {
 #else
         signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #endif
+    }
+}
+#endif
+#ifdef NEMO_PAIR_COLUMNS
+inline void paired_columns(uint32_t index) {
+    static_assert((role == 24 || role == 32) && batch == 4096 && NEMO_PROJECTION_PIECES == 4);
+    static_assert(input_panel % 64 == 0);
+    constexpr uint32_t bytes = role == 24 ? 256 : 128;
+    const auto dst = TensorAccessor(accessor, arg(37), role == 24 ? 2048 : 1536);
+    constexpr uint32_t step = 64 * NEMO_PAIR_COLUMNS;
+    static_assert((step == 64 || step == 128) && input_panel % step == 0);
+    for (uint32_t start = 0; start < batch; start += step) {
+        if (start % input_panel == 0) {
+#ifdef NEMO_FRONT_HALF
+            await_panel(start, 8, 16);
+#else
+            await_panel(start, 12, 16);
+#endif
+        }
+        // When CB28 holds four output pages the next gather can
+        // proceed while the preceding pair still uses the FPU.
+        for (uint32_t i = 0; i < step; i += 64) {
+            collect(start + i, index);
+        }
+        for (uint32_t i = 0; i < step; i += 64) {
+            cb_wait_front(28, 2);
+            const auto tile = get_read_ptr(28);
+            const auto row = start + i + (index & 1) * 32;
+            for (uint32_t j = 0; j < 32; ++j) {
+                noc_async_write_one_packet(tile + j * bytes, dst.get_noc_addr(row + j) + index / 2 * bytes, bytes);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(28, 2);
+        }
+#ifdef NEMO_FRONT_CLOCK
+        stamp_input(start + step);
+#endif
+        if constexpr (role == 24) {
+            // Both parities acknowledge the entire batch. The
+            // original 16-producer counter still guards every slice.
+            constexpr uint32_t n = route_slice::release;
+            const auto ready = start + step == batch ? (batch + n - 1) / n : (start + step) / n;
+            for (uint32_t p = start / n; p < ready; ++p) {
+                signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
+            }
+        }
     }
 }
 #endif
@@ -339,6 +392,10 @@ void run() {
         }
         index = index / 4 * 2 + index % 4;
     }
+#ifdef NEMO_PAIR_COLUMNS
+    paired_columns(index);
+    return;
+#endif
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
         if (!owns_projection(pass)) {
             continue;
@@ -726,6 +783,19 @@ void run() {
             constexpr uint32_t output = 28;
 #endif
             for (uint32_t c = 0; c < cols; c += packed) {
+#ifdef NEMO_HIDDEN_PANEL
+                // Gather the next W1 input while the previous block
+                // computes. CB28 holds three full panels. The existing
+                // W2 fence protects each one until all readers finish.
+                static_assert(NEMO_SPLIT_SHARED == 1 && hidden_l1::stripes == 4 && first_cols == 2 && blocks == 1);
+                if (!pass) {
+                    if ((start + 32) % hidden_l1::panel == 0) {
+                        cb_wait_front(output, 8);
+                        cb_pop_front(output, 8);
+                    }
+                    continue;
+                }
+#endif
                 cb_wait_front(output, blocks * packed);
 #if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 1
                 if (!pass) {

@@ -14,6 +14,50 @@ constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t blocks = kind == 0 ? 2 / shared_pairs : 1;
 constexpr uint32_t input = 25, weights = 26, tilized = 27, result = 28;
 
+#ifdef NEMO_PAIR_COLUMNS
+// Two adjacent columns use one copy of each K piece. Even and odd
+// workers consume disjoint 32-row blocks from each 64-row pair.
+inline void paired_columns() {
+    static_assert((kind == 24 || kind == 32) && batch == 4096 && NEMO_PROJECTION_PIECES == 4);
+    constexpr uint32_t x = 4, second = 27;
+    compute_kernel_hw_startup(x, weights, result);
+    cb_wait_front(weights, 72);
+    cb_wait_front(3, 30);
+    cb_wait_front(second, 96);
+    for (uint32_t row = 0; row < batch; row += 64) {
+        matmul_block_init<true>(x, weights, 0, 1, 1, 96);
+        pack_untilize_dest_init<2>(result);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < 96; k += 24) {
+            cb_wait_front(x, 24);
+            for (uint32_t c = 0; c < 2; ++c) {
+                const auto w = c ? second : (k < 72 ? weights : 3u);
+                const auto index = c || k < 72 ? k : 0u;
+                for (uint32_t off = 0; off < 24; off += 8) {
+                    matmul_block_k<true>(x, w, off, index + off, c, 0, 1, 1, 96, 8, 1);
+                }
+            }
+            cb_pop_front(x, 24);
+        }
+        if constexpr (kind == 24) {
+            sigmoid_tile_init();
+            sigmoid_tile(0);
+            sigmoid_tile(1);
+        }
+        tile_regs_commit();
+        cb_reserve_back(result, 2);
+        tile_regs_wait();
+        pack_untilize_dest<2>(result);
+        tile_regs_release();
+        cb_push_back(result, 2);
+        pack_untilize_uninit(result);
+    }
+    cb_pop_front(weights, 72);
+    cb_pop_front(3, 30);
+    cb_pop_front(second, 96);
+}
+#endif
+
 void run() {
     if (!get_arg_val<uint32_t>(0)) {
 #ifdef NEMO_L1_PROJECTION
@@ -30,6 +74,10 @@ void run() {
 #endif
         return;
     }
+#ifdef NEMO_PAIR_COLUMNS
+    paired_columns();
+    return;
+#endif
     compute_kernel_hw_startup(input, weights, tilized);
     for (uint32_t pass = 0; pass < (kind == 0 ? 3 : 1); ++pass) {
         if (!owns_projection(pass)) {
