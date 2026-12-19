@@ -1981,9 +1981,9 @@ TEST_F(LLKMeshDeviceFixture, TensixComputePackUntilizeDst) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeFastUntilize) {
-    // {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the non-Blackhole fallback
-    // splits the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks
-    // (32-bit full sync), or one 16-tile block (16-bit full sync).
+    // Wormhole: {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the fallback splits
+    // the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks (32-bit
+    // full sync), or one 16-tile block (16-bit full sync). Blackhole packs them on its native fast-untilize path.
     vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
         for (bool fp32_dest_acc_en : {true, false}) {
