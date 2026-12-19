@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import re
 import shutil
 import subprocess
 from functools import lru_cache
@@ -12,6 +13,7 @@ from typing import Dict
 
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
+from helpers.profiler import Profiler
 
 from .arch_common import sfpu_common
 from .base_sfpu import Sfpu
@@ -19,6 +21,70 @@ from .fuser_config import FuserConfig
 from .sfpu_node import SfpuNode
 
 FUSED_TESTS_DIR = Path("sources/fused_tests")
+
+# A profiler marker id is a 16-bit hash of "LLK_PROFILER:<__FILE__>:<__LINE__>:<name>" (profiler.h), and the host
+# rejects two different markers sharing one. Across the ~2700 generated perf sources about one such pair is expected,
+# so render() moves a colliding marker down a line, deterministically, until the ids are distinct.
+_MARKER = re.compile(r'\b(?:ZONE_SCOPED|TIMESTAMP|TIMESTAMP_DATA)\(\s*"([^"]+)"')
+_MARKER_PADDING = (
+    "// Line padding: keeps the next profiler marker's 16-bit id distinct."
+)
+# Compiled into every TRISC with the fused kernel, so its markers share the id space.
+_SHARED_MARKER_SOURCES = ("helpers/src/trisc.cpp",)
+
+
+def _markers(text: str):
+    for line, code in enumerate(text.split("\n"), start=1):
+        for marker in _MARKER.findall(code):
+            yield line, marker
+
+
+def _marker_id(file: str, line: int, marker: str) -> int:
+    return Profiler._hash_meta(f"LLK_PROFILER:{file}:{line}:{marker}")
+
+
+@lru_cache(maxsize=1)
+def _shared_marker_ids() -> Dict[int, tuple]:
+    tests_dir = Path(os.environ.get("LLK_HOME")) / "tests"
+    ids = {}
+    for source in _SHARED_MARKER_SOURCES:
+        file = f"tests/{source}"
+        for line, marker in _markers((tests_dir / source).read_text()):
+            ids[_marker_id(file, line, marker)] = (file, marker)
+    return ids
+
+
+def separate_marker_ids(
+    common: str, kernels: Dict[str, str], file: str, shared_ids: Dict[int, tuple]
+) -> Dict[str, str]:
+    """kernels, with padding lines before any marker whose id another marker of a different name or file holds.
+
+    The source is common + the kernels in order, compiled as file; same-name markers of one file may share an id.
+    """
+    kernels = dict(kernels)
+    for _ in range(64):
+        owners = dict(shared_ids)
+        offset = common.count("\n")
+        collision = None
+        for name, kernel in kernels.items():
+            for line, marker in _markers(kernel):
+                owner = owners.setdefault(
+                    _marker_id(file, offset + line, marker), (file, marker)
+                )
+                if owner != (file, marker):
+                    collision = name, line
+                    break
+            if collision:
+                break
+            offset += kernel.count("\n")
+        if collision is None:
+            return kernels
+        name, line = collision
+        lines = kernels[name].split("\n")
+        code = lines[line - 1]
+        lines.insert(line - 1, code[: len(code) - len(code.lstrip())] + _MARKER_PADDING)
+        kernels[name] = "\n".join(lines)
+    raise RuntimeError(f"{file}: could not separate the profiler marker ids")
 
 
 @lru_cache(maxsize=4)
@@ -170,6 +236,14 @@ class FusedKernelGenerator:
         if not self.config.global_config.regenerate_cpp:
             return
 
+        source, kernel_sources = self.render(test_name)
+        cpp_path = Path(os.environ.get("LLK_HOME")) / "tests" / f"{test_name}"
+        cpp_path.parent.mkdir(parents=True, exist_ok=True)
+        cpp_path.write_text(source)
+        return kernel_sources
+
+    def render(self, test_name: str):
+        """The fused source written at tests/<test_name>, and each thread's standalone source (common + kernel)."""
         kernels = generate_kernels(self.config)
 
         profiler_include = ""
@@ -219,20 +293,17 @@ class FusedKernelGenerator:
             f"{operands}"
             f"\n"
         )
-        test_cpp_dir = Path(os.environ.get("LLK_HOME")) / "tests"
-
-        fused_test_cpp_dir = test_cpp_dir / FUSED_TESTS_DIR
-        fused_test_cpp_dir.mkdir(parents=True, exist_ok=True)
-
-        cpp_path = test_cpp_dir / f"{test_name}"
-        cpp_path.parent.mkdir(parents=True, exist_ok=True)
-
+        source_dir = (Path(os.environ.get("LLK_HOME")) / "tests" / test_name).parent
         format_cache = self.config.ARTEFACTS_DIR / "fused-format"
-        common = format_cpp(common, cpp_path.parent, format_cache)
+        common = format_cpp(common, source_dir, format_cache)
         kernels = {
-            name: format_cpp(kernel, cpp_path.parent, format_cache)
+            name: format_cpp(kernel, source_dir, format_cache)
             for name, kernel in kernels.items()
         }
-        cpp_path.write_text(common + "".join(kernels.values()))
-
-        return {name: common + kernel for name, kernel in kernels.items()}
+        if self.config.global_config.profiler_enabled:
+            kernels = separate_marker_ids(
+                common, kernels, f"tests/{test_name}", _shared_marker_ids()
+            )
+        return common + "".join(kernels.values()), {
+            name: common + kernel for name, kernel in kernels.items()
+        }
