@@ -259,7 +259,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         kernel.core_ranges = cores;
         kernel.compile_time_args = std::move(ct);
         kernel.named_compile_time_args = std::move(named);
-        kernel.config = config;
+        kernel.config = std::move(config);
         return common.kernels.size() - 1;
     };
     using tt::tt_metal::DataMovementConfigDescriptor;
