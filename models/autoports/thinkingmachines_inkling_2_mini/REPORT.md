@@ -1,4 +1,4 @@
-Current item: integrate saturating byte corrections into the twelve-visit candidate | started 2026-12-19 05:43:04 UTC | next: profile signed routing with six ordered visits on real text | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: compare signed router with twelve or eighteen expanded KV visits | started 2026-12-19 05:48:31 UTC | next: inspect isolated projection and expert timing, then consolidate defaults | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -8,7 +8,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 - Host qb2-120-p02t05, four p300c chips with firmware 19.15.0.0 on two cards. Slurm reports this exact node allocated in job 294137 (vk-release) since 14:43:17 UTC, before checkout preparation at 15:05. The run service uses the local ttuser account, distinct from the allocation owner. Treat the supplied whole-node target as scoped to that active allocation. Verify it remains active and check the four nodes for other holders before every device job. No scheduler or other session changes.
 - At entry, 224 GiB available RAM and 1.2 TiB local free disk. All four device nodes idle. Idle AICLK 800 MHz.
-- Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty, installed version file has no commit. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
+- Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty installed by uv. Neither the installed version file nor distribution metadata gives the source commit. The SHA-256 of the installed RECORD manifest is 8adf642c1cd6bb19ec455baf71313cc6e01f91192f985e97d13dadfde3a8e438. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
 - No changes outside this model directory.
 
 ## Measured checkpoints
@@ -73,35 +73,35 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 473 completed jobs through 2026-12-19 05:33:28 UTC. Total 12.9870 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 476 completed jobs through 2026-12-19 05:48:02 UTC. Total 13.2295 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 05:23:15 UTC
+## Run cost at 2026-12-19 05:48:31 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,225.4756 API-equivalent · 2,312,611,597 tokens
+$1,238.8215 API-equivalent · 2,338,771,963 tokens
 
-14.0122 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+14.4336 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2302043496 | 2284480504 | 0 | 4247928 | 2306291424 | 1224.2133 | 68.6132 |
+| gpt-6.3-astra | 2328162332 | 2310436550 | 0 | 4289458 | 2332451790 | 1237.5592 | 70.5147 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
+| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 933507915 | 926411011 | 0 | 1610448 | 935118363 | 491.7576 | 14.0122 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 486621477 | 482801632 | 0 | 913016 | 487534493 | 260.2001 | 14.0016 |
+| main | 952542320 | 945310741 | 0 | 1642572 | 954184892 | 501.6798 | 14.4336 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 489881250 | 486051961 | 0 | 917783 | 490799033 | 261.7664 | 14.4023 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 520223214 | 516357048 | 0 | 1001513 | 521224727 | 277.5327 | 13.8167 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 522014332 | 518133203 | 0 | 1004733 | 523019065 | 278.4916 | 14.1345 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 247847025 | 245913604 | 0 | 531495 | 248378520 | 135.0926 | 9.8158 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.9980 |
-| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 249880565 | 247943436 | 0 | 532914 | 250413479 | 135.9910 | 10.2597 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.3158 |
+| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -470,8 +470,21 @@ $1,225.4756 API-equivalent · 2,312,611,597 tokens
 | check arithmetic, memory and trace sizing for the release candidate | 8862316 | 8805707 | 0 | 10050 | 8872366 | 4.3772 | 0.0399 |
 | verify worst-case hybrid page usage at the largest independent served points | 1289798 | 1277104 | 0 | 3219 | 1293017 | 0.7412 | 0.0129 |
 | check the 42-visit replay and choose wide attention options | 5599024 | 5554369 | 0 | 8781 | 5607805 | 2.9302 | 0.0404 |
-| bind the real-history benchmark to the serving configuration and trace size | 5383926 | 5342196 | 0 | 6904 | 5390830 | 2.7469 | 0.0843 |
-| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
+| bind the real-history benchmark to the serving configuration and trace size | 5383926 | 5342196 | 0 | 6904 | 5390830 | 2.7469 | 0.0844 |
+| compare direct ordered experts and post-projection corrections at 32K | 2731514 | 2702032 | 0 | 5875 | 2737389 | 1.5517 | 0.0166 |
+| test signed routing with twelve ordered visits and one compact input load | 796002 | 779716 | 0 | 2363 | 798365 | 0.5367 | 0.0108 |
+| audit exact greedy prefixes between precision settings | 339235 | 334708 | 0 | 2275 | 341510 | 0.2611 | 0.0192 |
+| measure the precision contribution of late control and output projections | 3422957 | 3389691 | 0 | 6490 | 3429447 | 1.8816 | 0.0681 |
+| align single-engine replay and validation commands with serving memory | 657552 | 652856 | 0 | 1990 | 659542 | 0.3783 | 0.0115 |
+| check for earlier expert cutoff effects on the first 128 decisions at 32K | 1733162 | 1724259 | 0 | 2342 | 1735504 | 0.8546 | 0.0490 |
+| validate direct ordered products in the one-million-token pool | 826948 | 816643 | 0 | 1655 | 828603 | 0.4753 | 0.0092 |
+| bound native PACK integration to compact decode visits | 1708442 | 1696848 | 0 | 2715 | 1711157 | 0.8801 | 0.0212 |
+| prepare all nine Terminal-Bench task images and bound concurrency at 900 seconds | 1438252 | 1430736 | 0 | 2762 | 1441014 | 0.7429 | 0.0201 |
+| audit the 1M allocation and five resumed fixture comparisons | 4205042 | 4192836 | 0 | 4865 | 4209907 | 1.9694 | 0.0746 |
+| measure native PACK saturation on compact KV corrections | 2318731 | 2312510 | 0 | 2662 | 2321393 | 1.0813 | 0.0310 |
+| integrate saturating byte corrections into the twelve-visit candidate | 2124146 | 2117344 | 0 | 1863 | 2126009 | 0.9759 | 0.0204 |
+| profile signed routing and six ordered visits on a real 32K history | 3816853 | 3805867 | 0 | 3673 | 3820526 | 1.7572 | 0.0698 |
+| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
 
 <!-- /measured-costs -->
 
@@ -3539,3 +3552,15 @@ Compare expanded, compact carry and compact carry plus saturation on exactly the
 | Global | 1 | 1048448 | 5233.862 | 14685.273 | 13810.539 |
 
 At 20 compact sliding and four compact global visits the projected B1/B16 gain at 32K is .160/2.107 ms per step vs the .17/1.87 forecast. At B1 on the last physical page the saving projects to 3.55 ms. .016 h analysis including waiting for the edge measurements. Keep the exact faster mode in the candidate. Estimate .02 h to combine with direct ordered experts and single-load compact local prefill, .06 h hardware to compare all 48 visits and prompt logits on short reasoning and the first SWE request. Leave the production generator unchanged until the final measurements.
+
+At 49fd36dad82 all 26 mixed and paired cache tests passed. With 157 active options the proposed schedule was validated at every visit and bucket, both storage layouts and each batch limit 1–16. The ten mocked hybrid adapter tests and separate worker counter test passed. The golden hardware run is in the queue. Integration and checks .020 h.
+
+**Signed router at 42 corrected visits.** Measure the 6/36/6 layout on the same real history, retaining 1M capacity, then project the SWE wall time from measured step and prompt costs. The expected cost is an additional .8 ms per B1 step vs 12/24/12. Require exact restored prefixes. Estimate .03 h analysis and .10 device h.
+
+### Signed routing on 42 corrected visits at c5c3def23c5
+
+[Per-stage measurements including shared and restored positions](PRECISION.md#six-ordered-visits-with-signed-routing-across-42-corrected-visits-at-c5c3def23c5). Device .0888 h. All 15 restored and 15 shared checks and three resumed pages were exact. The 32K reasoning continuation matched 422/436 (96.79%, KL .0031784/.0125684). In bucket order 1/1, 117/128, 127/128, 126/127 and 51/52. First full bucket p95 .03134. The signed transform recovered six matches vs the same layout with ordinary routing at 6b37d53f71f. It remains two matches below the twelve-ordered baseline and six short of 98%.
+
+B1 at 32K was 17.5899 ms (33.57%), +1.370 ms vs 3b861876e8d, of which +1.219 ms was attention. At B16, 110.0655 ms (25.48%), attention +12.736 ms and experts −1.801 ms. The 128/4096/32768 prompts took .1731/2.9402/25.3142 s. Experts used 13.108 s of the last, attention 4.797 s and QKV plus front 4.166 s. For 100 SWE trials at 1/2/4/8/16 users, this predicts 24.79/18.15/16.32/14.15/12.34 h using 12 widths. At four users p90 reaches 2864 s. At eight users half the scenarios exceed 3000 s. Drop this layout. Analysis and scheduling .021 h.
+
+**Upcoming comparisons.** 910328133b9 holds direct ordered low products on the first six visits, with signed routing. Compare more expanded banks and ordinary late attention at fixed capacity, 12/24/12 or 18/12/18. Aim for the .8 ms predicted attention reduction without losing matches. Estimate .09 h device, .025 h analysis.
