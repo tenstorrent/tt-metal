@@ -927,3 +927,8 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   - Fix: every core decides from the group's largest page count. Outside the window it is bit-identical to before.
   - No QSA program keeps per-user state across steps beyond qsa_pos, the page table, the caches and idx_rawbuf, so bucket switches are safe.
   - Verification: logs/qsa/r84.log. The served root for the rerun must be at or after 9c99f39b9ac.
+
+### 7.12 Served root for the deepswe-short rerun: 867fed8083b (frozen 00:07Z)
+- Contains the QSA hang fix 9c99f39b9ac (r84b: B=1 44032..46900 and B=2 21504..22900 pass; 3500 steps from 43900 without a hang; 8aff7cec027 reproduces the hang at 44100), KVSTATE for B >= 2 (d0ce231c94a, verified), HUBZLATE (verified in r84b), MOE_TK_MERGE (verified job23), GDN inactive skip + HC memo (verified job18).
+- Env overrides (unverified defaults off): `QWEN4_PF_GDNPRO=0 QWEN4_PF_ARSEM=0` (pf_job82 passed at max_ctx 8192; the 122880 0-compile probe pf_job84 pending), `QSA_STREAM=0` (= auto at 122880), and the new default-off flags pinned `MOE_XM_DIRECT=0 MOE_H_DIRECT=0 GDN_XF_DIRECT=0 GDN_H_DIRECT=0 GDN_WO_LATE=0`. Server: max-model-len 122880, `QWEN4_DECODE_BUCKETS=1,32`, KV pool 395,264 tokens.
+- Session (logs/served_ds3.log): time_decoder HOST=300 at B=1 / 32 CTX 4096 and B=1 CTX 44100; served 128/128, parity, churn; deepswe-short (runs/deepswe_short_fused3_122880).
