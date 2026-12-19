@@ -45,7 +45,7 @@ class Profile:
             "4096",
             "--local-plans",
             "--expert-read",
-            "reuse96",
+            "prefer4",
             "--ring-kib",
             "117",
             "--rolling-gdp",
@@ -53,6 +53,8 @@ class Profile:
             "--row-decode",
             "--early-experts",
         ]
+        if self.name != "million":
+            args += ["--gate-fraction", "3", "--rms-scale", "both"]
         if self.users == 16:
             args += [
                 "--batch-route",

@@ -45,6 +45,7 @@ def options(argv=None):
     p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Model data directory in the checkout")
     p.add_argument("--cache", type=Path, help="Override the packed weight cache location")
     p.add_argument("--load-log", type=Path, help="Saved SWE job for trajectory and teacher session replay")
+    p.add_argument("--concurrent", type=Path, help="For standard accuracy, compare 16 users against this solo job")
     p.add_argument("--task-id", default="pydata__xarray-3993")
     p.add_argument("--dry-run", action="store_true", help="Show resolved arguments without importing the device stack")
     a = p.parse_args(argv)
@@ -53,6 +54,8 @@ def options(argv=None):
         a.profile = allowed[0]
     if a.profile not in allowed:
         p.error(f"{a.action} requires one of {', '.join(allowed)}")
+    if a.concurrent and (a.action != "accuracy" or a.profile != "standard"):
+        p.error("--concurrent needs standard accuracy and a previous solo job")
     if a.port is not None and a.action != "serve":
         p.error("--port applies to serve")
     if a.action == "turns" and not a.load_log:
@@ -139,6 +142,8 @@ def command(a):
         if profile == CONVERSATION:
             kind = "session"
         measurement = [str(gold / name) for name in ("short", "long_32768", "agent_33811")] + replay
+    if a.concurrent:
+        measurement.extend(["--concurrent", str(a.concurrent.resolve())])
     return "offline", [kind, *profile.server(), *cache, "--", *measurement]
 
 

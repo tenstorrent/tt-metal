@@ -39,13 +39,25 @@ class Release(unittest.TestCase):
         for action in (*release.GPQA, *release.SWE):
             self.assertEqual(release.options([action]).profile, "conversation" if action in release.SWE else "standard")
 
+    def test_concurrent(self):
+        opt = release.options(["accuracy", "--concurrent", "prior"])
+        mod, cmd = release.command(opt)
+        self.assertEqual(mod, "offline")
+        _, test = offline.resolve(cmd)
+        self.assertEqual(test[test.index("--concurrent") + 1], str(Path("prior").resolve()))
+        for action in (["prompt"], ["accuracy", "--profile", "million"], ["accuracy", "--profile", "conversation"]):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                release.options([*action, "--concurrent", "prior"])
+
     def test_shapes(self):
         for profile in PROFILES.values():
             opt = launch.options(profile.server())
             self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
-            self.assertEqual(opt.expert_read, "reuse96")
+            self.assertEqual(opt.expert_read, "prefer4")
+            self.assertEqual(opt.gate_fraction, 3 if profile != MILLION else None)
+            self.assertEqual(opt.rms_scale, "both" if profile != MILLION else None)
             self.assertEqual(opt.ring_kib, 117)
             self.assertEqual(bool(opt.four_scatter), opt.users == 16)
             self.assertEqual(opt.batch_route, "both14" if profile.users == 16 else None)

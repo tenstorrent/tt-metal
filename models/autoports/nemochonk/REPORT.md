@@ -1,4 +1,4 @@
-Current item: Pipeline the two eight-row groups entering B16 expert routing | Started 2026-12-19T00:23:34Z | Next: Measure L1 buffer tradeoffs and qualify full precision defaults | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Validate combined accuracy defaults across all 16 request slots | Started 2026-12-19T00:26:21Z | Next: Qualify on-chip prompt reuse and long attention schedules | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1808,3 +1808,13 @@ notification counts and CB credits. No time or message interleaving
 in the mock. GDP additional diagnostic estimate 0.20–0.35 h, 0.15 h
 agent implementation. 105.1 µs W1 per 128 rows vs 94.8 µs for scan,
 target 95 µs. Measure the entry and exit stages per 64 rows.
+
+00:26 UTC. Assembly of validation commands 0.02 h planned, 0.012 h
+actual, CPU 259+7 passed. Standard and conversation now request
+three-bit high and signed residual only for gate input (latent still
+BF16), full normalization scalars on both prompt and decode, and all
+profiles select the exact prefer4 schedule for physical 4096 rows.
+Million remains on the existing arithmetic pending validation. Compare
+16-user concurrent teachers, with moving indices, to job 1797639210
+that used the same arithmetic before the two bit-preserving scheduling
+changes. Keep the exact-logit check and run on the final commit too.

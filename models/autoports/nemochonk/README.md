@@ -162,6 +162,7 @@ and [evaluation notes](eval/notes.md) describe those inputs.
 run_nemochonk() {
     python "$MODEL_DIR/job.py" --timeout 3600 --stall 600 serving.release "$@"
 }
+run_nemochonk layers
 run_nemochonk accuracy
 run_nemochonk accuracy --profile million
 run_nemochonk decode-one
@@ -176,6 +177,14 @@ run_nemochonk api
 run_nemochonk gpqa10
 run_nemochonk swe-short
 ```
+
+The `layers` check injects the isolated FP32 reference residuals at
+each of the 72 boundaries. It checks each TP rank at decode position
+zero with all physical batch sizes and at T128 and T4096 for prefill.
+For the concurrent teacher replay, use
+`run_nemochonk accuracy --concurrent "$SOLO_JOB"` with the full path
+to the first standard accuracy job. All four teachers share a physical
+batch with twelve additional users. Request order changes during decode.
 
 The standard HTTP sweep launches at full service capacity. The million
 HTTP prompt uses 1,048,448 tokens to leave room for 128 outputs. The
