@@ -196,7 +196,7 @@
   release_ready: false
 
 # ----------------------------------------------------------------------------
-# Multihost runtime: per-mesh heterogeneous fabric config, then MPI teardown.
+# Multihost runtime: per-mesh heterogeneous fabric config, MPI transport, then MPI teardown.
 #
 # Heterogeneous: the llama8b-audio 4-mesh line MGD's dim_types imply a
 # different config per mesh (4x8 meshes -> FABRIC_2D_TORUS_Y, 4x2 meshes ->
@@ -207,11 +207,51 @@
 # runs every per-mesh group: unicast neighbor_exchange + all_to_all (intra &
 # inter mesh) plus multicast all_to_all (intra only).
 #
+# MPI transport: does data arrive between hosts over each transport (tcp, roce)? Layer 1 is raw mpirun
+# (mpi_transport_raw_tests), layer 2 is tt-run --transport (mpi_transport_distributed_context_tests); each case
+# checks the transport it ran on. On the plain SC4 pool roce stays optional (--roce-optional: a host without RoCE is
+# reported, not failed); the bh_sc4_roce entry below runs on the RDMA workers and requires every roce case.
+#
 # Teardown (plan tt-metal #56902, lane L1c): a fault on a remote host. Needs more
 # than one host, so it cannot run in the single-host lane. It runs last because
 # it injects faults and cards are not reset between sections.
 # ----------------------------------------------------------------------------
-- name: "Fabric multihost runtime: per-mesh heterogeneous config + MPI teardown (SC4)"
+- name: "SC4 MPI transport over RoCE: tcp and roce across the quad, RoCE required (SC4, RDMA workers)"
+  cmd: |
+    source tests/scripts/multihost/fabric_exabox_sections.sh
+
+    mpi_transport_roce() {
+      # the hosts come from the hostfile the RoCE SC4 pool provisions for this job (/etc/ttop/hostfile); every
+      # worker has /dev/infiniband (tenstorrent/tt-orchestration#670), so a host without RoCE fails the run
+      local hosts
+      hosts=$(awk 'NF {print $1}' /etc/ttop/hostfile 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
+      if [ -z "${hosts}" ]; then
+        echo "::error::could not resolve the hosts from /etc/ttop/hostfile"; return 1
+      fi
+      export MPI_TRANSPORT_REMOTE_USER=user
+      export MPI_TRANSPORT_TTRUN="python3 ${TTRUN_PY}"
+      ./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts "${hosts}" 2>&1 \
+        | tee "${PIPELINE_DIR}/mpi_transport_roce.log"
+      # the script checks each case's transport itself (the UCX PML and an rc transport for the roce cases); here
+      # only that both roce cases ran and passed, so "not tested" can never pass on this pool
+      for c in raw_mpi_roce raw_mpi_roce_ulfm tt_metal_roce tt_metal_roce_relaxed tt_metal_roce_ucx; do
+        grep -qE "PASS +${c}\b" "${PIPELINE_DIR}/mpi_transport_roce.log" \
+          || { echo "::error::${c} did not pass on the RoCE pool"; return 1; }
+      done
+    }
+
+    run_section --timeout 12 "MPI transport tests over RoCE" mpi_transport_roce
+    finish_sections
+  skus:
+    bh_sc4_roce:
+      timeout: 15  # one section: 12, plus the RDMA checks over ssh
+  owner_id: U08RRAU5E15 # Ridvan Song
+  team: scaleout
+  budget_type: e2e
+  sp_config: sc4
+  release_ready: false
+
+- name: "Fabric multihost runtime: per-mesh heterogeneous config + MPI transport + MPI teardown (SC4)"
   cmd: |
     source tests/scripts/multihost/fabric_exabox_sections.sh
 
@@ -236,6 +276,20 @@
       fi
     }
 
+    mpi_transport() {
+      local hosts
+      hosts=$(awk 'NF {print $1}' /etc/ttop/hostfile 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
+      if [ -z "${hosts}" ]; then
+        echo "::error::could not resolve the hosts from /etc/ttop/hostfile"; return 1
+      fi
+      export MPI_TRANSPORT_REMOTE_USER=user
+      export MPI_TRANSPORT_TTRUN="python3 ${TTRUN_PY}"
+      # The regular SC4 pool has no RDMA, so RoCE is reported as not tested here; the RoCE pool entry below
+      # (bh_sc4_roce) requires it.
+      ./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts "${hosts}" --roce-optional 2>&1 \
+        | tee "${PIPELINE_DIR}/mpi_transport_multihost.log"
+    }
+
     mpi_teardown() {
       # the hosts come from the hostfile SC4 provisions for this job (/etc/ttop/hostfile)
       local hosts
@@ -254,11 +308,12 @@
     }
 
     run_section --timeout 20 "Per-mesh heterogeneous-config sanity" heterogeneous_sanity
+    run_section --timeout 10 "MPI transport tests" mpi_transport
     run_section --timeout 12 "MPI teardown tests" mpi_teardown
     finish_sections
   skus:
     bh_sc4:
-      timeout: 32  # 2 sections: 20 + 12 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
+      timeout: 42  # 3 sections: 20 + 10 + 12 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar (heterogeneous); teardown: U08RRAU5E15 Ridvan Song
   team: scaleout
   budget_type: e2e

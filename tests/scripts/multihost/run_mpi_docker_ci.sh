@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 # With a build archive, layer this commit's binaries onto the matching development image.
 # Locally, supply an already prepared image with /opt/tt/build and the checkout links.
@@ -27,12 +27,14 @@ trap 'exit 143' TERM
 
 if [[ -n $archive ]]; then
     tar --zstd -xf "$archive" -C "$work" \
-        build/tools/scaleout/tt-run-rank build/tools/scaleout/tt-run-guard build/test/tt_metal/distributed/teardown_mpi_probe
+        build/tools/scaleout/tt-run-rank build/tools/scaleout/tt-run-guard build/test/tt_metal/distributed/teardown_mpi_probe \
+        build/test/tt_metal/multihost/mpi_transport_distributed_context_tests build/lib
     docker build -q -t "$test_image" --build-arg "DEV_IMAGE=$image" -f - "$work" <<'DOCKERFILE'
 ARG DEV_IMAGE
 FROM ${DEV_IMAGE}
 COPY build /opt/tt/build
 WORKDIR /opt/tt
+ENV LD_LIBRARY_PATH="/opt/tt/build/lib:${LD_LIBRARY_PATH}"
 RUN ln -s /checkout/tests /checkout/ttnn /checkout/tt_metal .
 DOCKERFILE
     image=$test_image
@@ -74,3 +76,5 @@ on_node_a() {
 }
 [[ $(on_node_a ssh -o BatchMode=yes -o ConnectionAttempts=5 node-b hostname) == node-b ]]
 on_node_a bash "/checkout/$driver" --group teardown-sanity-daemon --hosts node-a,node-b
+on_node_a env 'MPI_TRANSPORT_TTRUN=python3 /checkout/ttnn/ttnn/distributed/ttrun.py' \
+    bash /checkout/tests/scripts/multihost/run_mpi_transport_tests.sh --hosts node-a,node-b --case tt_metal_tcp

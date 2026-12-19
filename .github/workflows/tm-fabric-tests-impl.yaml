@@ -35,6 +35,11 @@ on:
         type: boolean
         default: true
         description: "Run the hardware fabric matrix from fabric_tests.yaml"
+      run-mpi-roce-sc4:
+        required: false
+        type: boolean
+        default: false
+        description: "Run the MPI transport tests over RoCE on an SC4 quad of the RoCE pool (opt-in: it takes a quad)"
       enabled-skus:
         required: false
         type: string
@@ -58,6 +63,63 @@ jobs:
       build-artifact-name: ${{ inputs.build-artifact-name }}
       wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
 
+  mpi-roce-sc4:
+    name: MPI transport over RoCE across an SC4 quad (RDMA workers)
+    # The RoCE pool (tenstorrent/tt-orchestration#670): ttop-ssh workers with /dev/infiniband, reached from the
+    # runner through the hostfile, like the SC4 fabric lane. Opt-in: the regular pools have no RDMA.
+    if: ${{ inputs.run-mpi-roce-sc4 }}
+    runs-on: exabox-multihost-roce-ci-sc4-8kw
+    # One RoCE quad per size: queue behind the SC4 lane's RoCE job (same group) instead of failing container init.
+    concurrency:
+      group: exabox-roce-sc4-8kw
+      cancel-in-progress: false
+    timeout-minutes: 120
+    env:
+      PATH: "/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      VIRTUAL_ENV: /opt/venv
+      HOME: /home/user
+      TT_METAL_HOME: /home/user/tt-metal
+      LD_LIBRARY_PATH: /home/user/tt-metal/build/lib
+      PYTHONPATH: /home/user/tt-metal
+      PIPELINE_DIR: /ci/tm-fabric-roce-${{ github.run_id }}
+      TTRUN_CWD: /ci/tm-fabric-roce-${{ github.run_id }}/ttrun-cwd
+      TTRUN_PY: /home/user/tt-metal/ttnn/ttnn/distributed/ttrun.py
+    container:
+      image: ${{ inputs.docker-image }}
+    steps:
+      - name: Checkout repository
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
+        timeout-minutes: 20
+      - name: Setup multihost job
+        uses: ./.github/actions/setup-multihost-job
+        timeout-minutes: 90
+        with:
+          build-artifact-name: ${{ inputs.build-artifact-name }}
+          wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
+          check-mnt-models: "false"
+      - name: MPI transport tests, RoCE required on every host
+        timeout-minutes: 15
+        shell: bash -e {0}
+        working-directory: /home/user/tt-metal
+        run: |
+          mkdir -p "$PIPELINE_DIR"
+          hosts=$(awk 'NF {print $1}' /etc/ttop/hostfile | awk '!seen[$0]++' | paste -sd, -)
+          [ -n "$hosts" ] || { echo "::error::could not resolve the hosts from /etc/ttop/hostfile"; exit 1; }
+          export MPI_TRANSPORT_REMOTE_USER=user MPI_TRANSPORT_TTRUN="python3 ${TTRUN_PY}"
+          ./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts "$hosts" 2>&1 | tee "$PIPELINE_DIR/mpi_transport_roce.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: tm-fabric-roce-sc4-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: ${{ env.PIPELINE_DIR }}/
+      - name: Clean up the pipeline directory
+        if: always()
+        run: sudo rm -rf "$PIPELINE_DIR"
+
   mpi-docker-teardown:
     name: MPI Docker teardown (single-host CPU)
     if: ${{ inputs.run-fabric-cpu-only-unit-tests }}
@@ -74,6 +136,7 @@ jobs:
           sparse-checkout: |
             tests/scripts/multihost
             tools/scaleout/exabox
+            tests/tt_metal/distributed/config
             ttnn/ttnn/distributed
             tests/tt_metal/distributed/multiprocess/teardown_sanity
             tt_metal/fabric/mesh_graph_descriptors
