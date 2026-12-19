@@ -1,4 +1,4 @@
-Current item: separate router sign effects from the 42-visit precision boundary | started 2026-12-19 05:11:32 UTC | next: review independent per-layer path errors and 32K replay evidence | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: check arithmetic, memory and trace sizing for the release candidate | started 2026-12-19 05:12:35 UTC | next: analyze signed BF16 and paired-tile controls at 32K | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3377,3 +3377,73 @@ Uninstrumented 1.714512 s, 2.578% useful FPU utilization. The second replay took
 </details>
 
 **Paired visit boundary.** At 0c106bf5a12 on the short sample there was no route mismatch before the switch to ordinary visits. From visit 35 to 36 the median output error rose from 4.631 to 510.858 ppm. The signed router and six ordered visits at 42 corrected visits reduced the number of short set changes to one in ae24f213a50. Hold the same router and early six, and check the long 36 and 30 paired schedules alongside c5c3def23c5 at 42. This distinguishes a sign change from the effect of shifting the precision boundary. The measured 32K elapsed difference between 30 and 36 corrected visits at 6b50464382d was 1.963 s. A 12-ordered signed run with 18 expanded visits already failed SWE agreement early, before the expanded boundary, so retain six for this comparison. The shorter paired schedules may stay only with sufficient agreement and the corresponding independent controls. Estimate .02 h setup, .12 device h.
+
+#### Per-layer replay at 0c106bf5a12
+
+Device .0484 h. Teacher-forced logits and full expert sets were identical between wide prefill and all decode chunks for the 579 and 1066 positions. All independent branches agreed with the individual controls. Warm 608- and 1088-row prefill times were .49589 and .83608 s. B1/B16 at 512 took 13.6752/60.5871 ms, at 1024 took 13.7993/64.3861 ms. These measurements use the six-ordered 12/24/12 path.
+
+Routing started to differ from FP32 at (36,8) on the reasoning text and (25,712) in the SWE request. There were 84 and 343 changed sets. At 36, with the switch to the ordinary tail, median layer output error rose from 4.631 to 510.858 ppm on reasoning and 9.216 to 519.453 ppm on SWE. The earlier SWE difference shows that the tail transition alone cannot explain every mismatch.
+
+<details><summary>All 48 layer comparisons on both inputs</summary>
+
+Each row gives changed top-eight expert sets, median relative attention residual error, median relative
+layer output error and largest relative layer output error. Errors are parts per million against FP32.
+The reasoning and SWE prompts have 579 and 1066 input positions respectively. Visits start at zero.
+
+- short mean KL / p95 KL / top-1 percent 0.00046033 / 0.00047508 / 100.00
+- agent_first mean KL / p95 KL / top-1 percent 0.0052848 / 0.0059383 / 99.34
+
+| Visit | Sets | Residual | Output | Peak | SWE sets | SWE residual | SWE output | SWE peak |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 1.607 | 2.077 | 11.3 | 0 | 1.649 | 2.243 | 8.9 |
+| 1 | 0 | 2.004 | 1.957 | 7.0 | 0 | 2.039 | 2.048 | 8.0 |
+| 2 | 0 | 1.807 | 1.851 | 5.1 | 0 | 1.852 | 1.903 | 5.3 |
+| 3 | 0 | 1.742 | 1.796 | 5.8 | 0 | 1.749 | 1.873 | 7.4 |
+| 4 | 0 | 1.682 | 1.705 | 4.8 | 0 | 1.718 | 1.751 | 10.4 |
+| 5 | 0 | 1.743 | 1.671 | 5.9 | 0 | 1.736 | 1.758 | 8.4 |
+| 6 | 0 | 1.407 | 1.513 | 2.8 | 0 | 1.469 | 1.601 | 4.4 |
+| 7 | 0 | 1.838 | 1.884 | 4.6 | 0 | 1.929 | 2.019 | 6.0 |
+| 8 | 0 | 2.131 | 2.250 | 6.2 | 0 | 2.117 | 2.293 | 7.6 |
+| 9 | 0 | 2.429 | 2.649 | 8.4 | 0 | 2.406 | 2.667 | 9.2 |
+| 10 | 0 | 2.684 | 2.618 | 9.6 | 0 | 2.568 | 2.579 | 11.3 |
+| 11 | 0 | 3.202 | 3.123 | 17.2 | 0 | 2.913 | 2.968 | 18.5 |
+| 12 | 0 | 4.003 | 4.139 | 18.4 | 0 | 3.901 | 4.236 | 26.7 |
+| 13 | 0 | 4.405 | 4.259 | 19.7 | 0 | 4.275 | 4.184 | 32.3 |
+| 14 | 0 | 4.391 | 4.207 | 17.5 | 0 | 4.145 | 4.168 | 45.8 |
+| 15 | 0 | 4.132 | 3.897 | 18.6 | 0 | 3.972 | 3.880 | 48.7 |
+| 16 | 0 | 3.533 | 3.277 | 18.5 | 0 | 3.429 | 3.299 | 42.3 |
+| 17 | 0 | 3.009 | 1.974 | 15.4 | 0 | 3.030 | 2.000 | 25.3 |
+| 18 | 0 | 1.877 | 2.148 | 19.8 | 0 | 2.013 | 2.299 | 41.3 |
+| 19 | 0 | 2.177 | 2.285 | 29.5 | 0 | 2.290 | 2.419 | 46.0 |
+| 20 | 0 | 2.491 | 2.686 | 51.0 | 0 | 2.522 | 2.685 | 78.7 |
+| 21 | 0 | 2.849 | 3.076 | 67.6 | 0 | 2.785 | 3.124 | 129.5 |
+| 22 | 0 | 3.255 | 3.353 | 67.5 | 0 | 3.196 | 3.444 | 144.5 |
+| 23 | 0 | 3.975 | 4.519 | 86.8 | 0 | 3.858 | 4.519 | 178.4 |
+| 24 | 0 | 5.022 | 5.353 | 80.3 | 0 | 5.037 | 5.702 | 161.2 |
+| 25 | 0 | 5.055 | 5.147 | 92.0 | 1 | 5.256 | 5.530 | 126301.0 |
+| 26 | 0 | 5.244 | 5.145 | 145.3 | 0 | 7.845 | 8.537 | 95845.8 |
+| 27 | 0 | 4.796 | 4.545 | 168.8 | 0 | 8.448 | 8.183 | 74013.3 |
+| 28 | 0 | 4.095 | 3.851 | 156.5 | 0 | 7.368 | 7.408 | 56828.5 |
+| 29 | 0 | 3.283 | 2.923 | 121.0 | 1 | 5.827 | 4.818 | 49186.1 |
+| 30 | 0 | 2.221 | 2.406 | 129.8 | 4 | 3.595 | 4.266 | 94136.6 |
+| 31 | 0 | 2.412 | 2.542 | 112.8 | 4 | 4.410 | 4.720 | 67575.0 |
+| 32 | 0 | 2.695 | 2.859 | 107.8 | 8 | 4.890 | 5.289 | 74772.9 |
+| 33 | 0 | 2.932 | 3.148 | 115.9 | 9 | 5.661 | 6.420 | 90893.5 |
+| 34 | 0 | 3.256 | 3.382 | 118.6 | 8 | 6.386 | 7.323 | 120915.0 |
+| 35 | 0 | 4.060 | 4.631 | 191.3 | 5 | 7.721 | 9.216 | 205891.8 |
+| 36 | 5 | 587.027 | 510.858 | 124157.7 | 11 | 568.819 | 519.453 | 169912.5 |
+| 37 | 7 | 620.740 | 576.048 | 126235.2 | 14 | 491.063 | 474.275 | 166658.9 |
+| 38 | 7 | 888.021 | 805.306 | 121535.2 | 14 | 592.353 | 576.923 | 200677.8 |
+| 39 | 8 | 840.695 | 788.245 | 104531.5 | 12 | 555.115 | 535.456 | 245071.7 |
+| 40 | 2 | 858.960 | 792.126 | 88701.4 | 26 | 573.295 | 555.114 | 287782.2 |
+| 41 | 10 | 942.981 | 793.685 | 101521.5 | 25 | 687.073 | 609.769 | 490459.5 |
+| 42 | 5 | 824.013 | 915.666 | 81229.2 | 17 | 690.164 | 873.031 | 431469.0 |
+| 43 | 8 | 889.400 | 970.512 | 110829.2 | 26 | 818.267 | 928.143 | 366338.2 |
+| 44 | 7 | 912.794 | 939.413 | 180662.4 | 32 | 952.098 | 1019.025 | 269978.6 |
+| 45 | 5 | 964.248 | 1046.387 | 167471.5 | 38 | 1026.149 | 1107.159 | 334922.0 |
+| 46 | 9 | 1172.544 | 1086.887 | 152120.4 | 41 | 1112.821 | 1005.698 | 709957.8 |
+| 47 | 11 | 1486.888 | 1311.513 | 298945.4 | 47 | 1683.062 | 1646.476 | 708994.8 |
+
+</details>
+
+**Constructor check.** The previous 4b7a2a12817 engine allocated exactly 9232 GPU blocks at 1048576 configured tokens. The physical 12/24/12, 6/36/6 and 18/12/18 layouts all use 48 FP16 planes per page ID across grouped banks, with 19058393088 B payload per rank including convolution rings. The constructor should compute these same values, force no extra weight copies and support every decode bucket. Estimate .055 h for independent CPU metadata and trace schedule checks across the remaining configurations.
