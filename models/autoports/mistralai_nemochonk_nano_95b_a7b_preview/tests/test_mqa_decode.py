@@ -4,7 +4,8 @@ Caches sharded by sequence over the mesh line (cache.py). Per case (batch, posit
 caches with the history 0..t-1 (golden projections), run one decode step at position t, then check
   - appends: cache row t (K|V) and indexer key t (gathered across the chips),
   - selection (union of the chips' sets): a valid top-2048 of the device's 16-bit order keys (no unselected key
-    above the threshold, exactly 2048), and a top-2048 of the fp32 scores up to rounding (margin <= 1e-3),
+    above the threshold, exactly 2048); past 2048 keys scored end to end vs fp32 attention over the fp8 e4m3 indexer
+    selection (golden.fp8_indexer: |gain - 1| < 1e-3, also through wo; REF8 lines; the fp32-score margin printed),
   - attention output vs attention over the device's set with the device's bf16 K/V (stage arithmetic, PCC >= 0.999)
     and with fp32 Q/K/V (end-to-end, PCC >= 0.99; the set itself is checked against the fp32 scores above).
 Mode "time": per-step time over context and batch (traced replay), random cache contents.
@@ -236,8 +237,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             margin = float(sc[~m].max() - sc[m].min()) if (~m).any() else 0.0
             nzero = int((sc == 0).sum())
             kinfo += f" | fp32 margin(max unsel - min sel)={margin:.2e}, exact-zero scores={nzero}"
-            if margin > 1e-3:
-                valid = False
+            # past TOPK keys the selection is scored against the checkpoint config's fp8 e4m3 indexer (golden
+            # .fp8_indexer, reference act_quant; lead): the end-to-end gain vs fp32 attention over the fp8 selection
+            # (bound 1e-3, below); the fp32-score margin is printed alongside (it gated here before)
         Qb = bf(P["Q"][t])
         nh = out.shape[1] // 256  # heads covered by the mesh (4 per chip)
         o_dev = out[u].reshape(nh, 256)
@@ -260,6 +262,26 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         wo = W["wo"].double()[:, : nh * 256]
         yd, ys = wo @ o64.reshape(-1), wo @ s64.reshape(-1)
         gain_y = float((yd * ys).sum() / (ys * ys).sum()) if n_dev else 1.0
+        g8 = g8y = None
+        if t + 1 > D.TOPK:
+            q8, k8 = G.fp8_indexer(P["qI"][t : t + 1], P["kI"][: t + 1])
+            sc8 = G.index_scores(q8, P["wI"][t : t + 1], k8)[0]
+            sel8 = torch.sort(torch.topk(sc8, D.TOPK).indices).values
+            ov8 = len(set(sel_dev.tolist()) & set(sel8.tolist())) / len(sel8)
+            m8 = torch.zeros(t + 1, dtype=torch.bool)
+            m8[sel_dev] = True
+            margin8 = float(sc8[~m8].max() - sc8[m8].min()) if (~m8).any() else 0.0
+            r8 = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel8)[:nh].double()
+            g8 = float((o64 * r8).sum() / (r8 * r8).sum())
+            y8 = wo @ r8.reshape(-1)
+            g8y = float((yd * y8).sum() / (y8 * y8).sum())
+            g32 = float((o64 * o_ref.double()).sum() / (o_ref.double() ** 2).sum())
+            y32 = wo @ o_ref.double().reshape(-1)
+            g32y = float((yd * y32).sum() / (y32 * y32).sum())
+            print(f"REF8 b{batch} u{u} t={t}: vs fp8-indexer golden: overlap={ov8:.4f} margin8={margin8:.2e} pcc="
+                  f"{pcc(o_dev, r8.float()):.5f} gain {g8:.5f} wo-gain {g8y:.5f} | fp32-select: overlap={ov:.4f} "
+                  f"margin={margin:.2e} gain {g32:.5f} wo-gain {g32y:.5f} | fp8 vs fp32 selection overlap "
+                  f"{len(set(sel8.tolist()) & set(sel_ref.tolist())) / len(sel8):.4f}", flush=True)
         if t + 1 <= D.TOPK:
             valid = torch.equal(sel_dev, sel_ref)
         print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} {n_chip} "
@@ -271,6 +293,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             fails.append((batch, u, t, "append"))
         if not valid:
             fails.append((batch, u, t, "select"))
+        if g8 is not None and not (abs(g8 - 1) < 1e-3 and abs(g8y - 1) < 1e-3):
+            fails.append((batch, u, t, f"fp8-sel gain {g8:.5f} wo-gain {g8y:.5f}"))
         if not (p1 >= 0.999 and p2 >= 0.99) or not torch.isfinite(o_dev).all():  # NaN fails too
             fails.append((batch, u, t, "out"))
         if not (abs(gain - 1) <= 1e-3 and abs(gain_y - 1) <= 1e-3):
