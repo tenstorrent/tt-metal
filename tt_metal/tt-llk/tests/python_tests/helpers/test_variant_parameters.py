@@ -2984,8 +2984,8 @@ class TWO_PASS_STATS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_two_pass_quasar_test.cpp.
 
     two_pass_mode: 0 STREAM, 1 COMBINE, 2 SWITCH, 3 WIDTH_SHARD; two_pass_finalize: 0 row, 1 raw,
-    2 split, 3 combined, 4 row w/o mean. WIDTH_SHARD reads two_pass_block_tiles as the longest
-    shard's tiles; two_pass_short_shards and two_pass_num_rows then make the others uneven.
+    2 split, 3 combined, 4 row w/o mean. WIDTH_SHARD takes its shard count and per-shard tile
+    counts from two_pass_shard_tiles; two_pass_num_rows then shortens the last shard's last tile.
     """
 
     two_pass_mode: int = 0
@@ -3002,8 +3002,8 @@ class TWO_PASS_STATS(TemplateParameter):
     two_pass_partial_last_tile: bool = False
     two_pass_start_row: int = 0
     two_pass_num_rows: int = 32
-    two_pass_shards: int = 1
-    two_pass_short_shards: int = 0
+    # WIDTH_SHARD only: tiles each shard folds, in Dest order.
+    two_pass_shard_tiles: tuple[int, ...] = (1,)
 
     def convert_to_cpp(self) -> str:
         def b(value: bool) -> str:
@@ -3024,8 +3024,9 @@ class TWO_PASS_STATS(TemplateParameter):
             f"constexpr bool TWO_PASS_PARTIAL_LAST_TILE = {b(self.two_pass_partial_last_tile)};",
             f"constexpr std::uint32_t TWO_PASS_START_ROW = {self.two_pass_start_row};",
             f"constexpr std::uint32_t TWO_PASS_NUM_ROWS = {self.two_pass_num_rows};",
-            f"constexpr std::uint32_t TWO_PASS_SHARDS = {self.two_pass_shards};",
-            f"constexpr std::uint32_t TWO_PASS_SHORT_SHARDS = {self.two_pass_short_shards};",
+            "constexpr std::uint32_t TWO_PASS_SHARD_TILES[] = {"
+            + ", ".join(str(tiles) for tiles in self.two_pass_shard_tiles)
+            + "};",
         ]
         return "\n".join(lines)
 

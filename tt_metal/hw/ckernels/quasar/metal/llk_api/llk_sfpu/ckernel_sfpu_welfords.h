@@ -669,7 +669,9 @@ inline void _two_pass_finish_shifted_mean_(const std::uint32_t reciprocal_bits) 
  * @brief Finish a shard's shifted sum as a mean offset, keeping the shared anchor out of the rounding.
  *
  * Shards of one row share an anchor, so a shard must not fold it back into its mean before the merge.
- * Leaves the offset in LREG4 and the anchor in LREG7.
+ * Leaves the offset in LREG4 and the anchor in LREG7. Nothing downstream adds the anchor back: the
+ * merge consumes LREG7 as scratch, so its result is still an offset. Variance and standard deviation
+ * do not need the anchor; a caller that wants the mean itself has to reload it and add it afterwards.
  * @note Use the dual accumulators for every shifted update of the shard, anchor initialisation included.
  *       Uses LREG0 as scratch for the reciprocal.
  * @param reciprocal_bits: FP32 bit pattern for the reciprocal of the shard's sample count.
@@ -768,7 +770,10 @@ inline void _two_pass_store_mean_m2_to_dst_() {
     _two_pass_zero_<TWO_PASS_ACC2_REG>();
 }
 
-/** @brief Restore the mean offset and M2 that @ref _two_pass_store_mean_m2_to_dst_ left in one tile. */
+/**
+ * @brief Restore the mean offset and M2 that @ref _two_pass_store_mean_m2_to_dst_ left in one tile.
+ * @note The mean is the shard's offset from the shared anchor; see @ref _two_pass_finish_mean_offset_.
+ */
 inline void _two_pass_load_compact_state_() {
     TTI_SFPLOAD(TWO_PASS_MEAN_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
     TTI_SFPLOAD(TWO_PASS_ACC_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TWO_PASS_COMPACT_M2_OFFSET);
@@ -777,8 +782,7 @@ inline void _two_pass_load_compact_state_() {
 /**
  * @brief Chan-combine the block state in LREG4/LREG5 with the spill at this tile, in place and in LREG4/5.
  * @note Takes fp32 bits of 1 / (n_a + n_b) and of n_b, so the RISC-V never divides.
- * @note Quasar still squares delta before weighting. Wormhole and Blackhole weight it first to avoid
- *       underflow for small deltas. Check this case on Quasar before aligning the multiplication order.
+ * @note Scrambles LREG7, which the anchored M2 pass uses as its anchor.
  */
 template <bool dual_m2>
 inline void _two_pass_combine_block_to_dst_(
@@ -801,7 +805,7 @@ inline void _two_pass_combine_block_to_dst_(
     TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, TWO_PASS_ACC_REG, TWO_PASS_ACC_REG, 0 /* instr_mod1 */);
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG2, p_sfpu::LREG0, TWO_PASS_MEAN_REG, 0 /* instr_mod1 */);
     // Weight delta before squaring it: delta^2 can flush to zero while the weighted M2 correction
-    // (n_a n_b / (n_a + n_b)) * delta^2 is still a normal fp32. Same instruction count either way.
+    // (n_a n_b / (n_a + n_b)) * delta^2 is still a normal fp32.
     TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG3, 0 /* instr_mod1 */);
     TTI_SFPSTORE(TWO_PASS_MEAN_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
     TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG7, 0 /* instr_mod1 */);

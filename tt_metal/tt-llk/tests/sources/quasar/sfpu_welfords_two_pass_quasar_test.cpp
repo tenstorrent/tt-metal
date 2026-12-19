@@ -79,6 +79,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_sfpu_common.h"
 #include "params.h"
 
+// The width-shard helpers each have an llk_math_two_pass_sfpu_* entry point, which welford.h is the
+// only other caller of, so WIDTH_SHARD goes through those rather than the sfpu:: helpers under them.
+// Those entry points read DST_SYNC_MODE and DST_ACCUM_MODE, which the metal build supplies as macros
+// and params.h gives under its own names.
+#define DST_SYNC_MODE  dest_sync
+#define DST_ACCUM_MODE is_fp32_dest_acc_en
+#include "llk_sfpu/llk_math_welfords_sfpu_entry.h"
+#undef DST_SYNC_MODE
+#undef DST_ACCUM_MODE
+
 using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
@@ -111,13 +121,27 @@ RowWindow tile_window(std::uint32_t tile, std::uint32_t last_tile)
     return {0, TILE_R_DIM};
 }
 
-// A sharded width is rarely a whole number of tiles per core: the first TWO_PASS_SHORT_SHARDS shards
-// carry one tile fewer, and the last shard's final tile holds only TWO_PASS_TAIL_ROWS rows.
+// A sharded width is rarely a whole number of tiles per core, so each shard names its own tile count
+// and the last shard's final tile holds only TWO_PASS_TAIL_ROWS rows.
+constexpr std::uint32_t TWO_PASS_SHARDS    = sizeof(TWO_PASS_SHARD_TILES) / sizeof(TWO_PASS_SHARD_TILES[0]);
 constexpr std::uint32_t TWO_PASS_TAIL_ROWS = TWO_PASS_PARTIAL_LAST_TILE ? TWO_PASS_NUM_ROWS : TILE_R_DIM;
 
 constexpr std::uint32_t shard_tiles(std::uint32_t shard)
 {
-    return TWO_PASS_BLOCK_TILES - (shard < TWO_PASS_SHORT_SHARDS ? 1 : 0);
+    return TWO_PASS_SHARD_TILES[shard];
+}
+
+// An empty shard would make its mean offset 0 * inf, since 1 / 0 rows is the reciprocal passed in.
+constexpr bool every_shard_has_a_tile()
+{
+    for (std::uint32_t shard = 0; shard < TWO_PASS_SHARDS; ++shard)
+    {
+        if (shard_tiles(shard) == 0)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 constexpr std::uint32_t shard_rows(std::uint32_t shard)
@@ -229,22 +253,6 @@ void finalize(std::uint32_t dst_index, std::uint32_t rows)
             VectorMode::RC_custom,
             recip);
     }
-}
-
-void fold_block(std::uint32_t scratch_dst_index, bool first, bool last)
-{
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(dest_sync, is_fp32_dest_acc_en, _two_pass_fold_accumulator_block_, scratch_dst_index, VectorMode::RC_custom, first, last);
-}
-
-void store_compact_state(std::uint32_t state_dst, std::uint32_t shard)
-{
-    SFPU_UNARY_CALL(
-        dest_sync, is_fp32_dest_acc_en, _two_pass_store_mean_m2_to_dst_, (false /* dual_m2 */, true /* compact */), state_dst + shard, VectorMode::RC_custom);
-}
-
-void load_compact_state(std::uint32_t state_dst, std::uint32_t shard)
-{
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(dest_sync, is_fp32_dest_acc_en, _two_pass_load_compact_state_, state_dst + shard, VectorMode::RC_custom);
 }
 
 // LREG7 is cleared between each store and load, so the split output proves both round trips.
@@ -375,7 +383,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Guarded as implications: a discarded if-constexpr branch of a non-template still asserts.
         static_assert(TWO_PASS_MODE != 3 || TWO_PASS_DUAL, "width shards fold two accumulators per block");
         static_assert(TWO_PASS_MODE != 3 || TWO_PASS_SHARDS >= 2, "the merge needs at least two shard states");
-        static_assert(TWO_PASS_MODE != 3 || TWO_PASS_SHORT_SHARDS < TWO_PASS_SHARDS, "every shard needs a tile");
+        static_assert(TWO_PASS_MODE != 3 || every_shard_has_a_tile(), "every shard needs a tile");
         static_assert(
             TWO_PASS_MODE != 3 || !TWO_PASS_PARTIAL_LAST_TILE || TWO_PASS_START_ROW == 0, "a width shard's short tile is its tail, counted from row 0");
         static_assert(TWO_PASS_MODE != 3 || TWO_PASS_TAIL_ROWS > 0, "the last shard needs a non-empty tail tile");
@@ -392,53 +400,32 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t block = 0; block < tiles; ++block)
             {
                 pass_one<false>(dst + first_tile + block, RowWindow {0, shard_tile_rows(shard, block)});
-                fold_block(scratch, block == 0, block + 1 == tiles);
+                llk_math_two_pass_sfpu_fold_accumulator_block(scratch, block == 0 /*first*/, block + 1 == tiles /*last*/);
             }
             // The offset must not round back onto the shared anchor before the merge weighs it.
-            _two_pass_finish_mean_offset_(fp32_reciprocal_bits(shard_rows(shard)));
+            llk_math_two_pass_sfpu_finish_mean_offset(fp32_reciprocal_bits(shard_rows(shard)));
             for (std::uint32_t block = 0; block < tiles; ++block)
             {
-                SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-                    dest_sync,
-                    is_fp32_dest_acc_en,
-                    _two_pass_accumulate_anchored_m2_tile_,
-                    dst + first_tile + block,
-                    VectorMode::RC_custom,
-                    shard_tile_rows(shard, block));
-                fold_block(scratch, block == 0, block + 1 == tiles);
+                llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(dst + first_tile + block, shard_tile_rows(shard, block));
+                llk_math_two_pass_sfpu_fold_accumulator_block(scratch, block == 0 /*first*/, block + 1 == tiles /*last*/);
             }
-            store_compact_state(dst + TWO_PASS_STATE_DST, shard);
+            llk_math_two_pass_sfpu_store_compact_state<false /*dual_m2*/>(dst + TWO_PASS_STATE_DST + shard);
             first_tile += tiles;
         }
 
-        load_compact_state(dst + TWO_PASS_STATE_DST, 0);
-        SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, _two_pass_store_mean_m2_to_dst_, (false /* dual_m2 */), scratch, VectorMode::RC_custom);
+        llk_math_two_pass_sfpu_load_compact_state(dst + TWO_PASS_STATE_DST + 0 /*shard*/);
+        llk_math_two_pass_sfpu_store_mean_m2_to_dst<false /*dual_m2*/>(scratch);
         std::uint32_t merged_rows = shard_rows(0);
         for (std::uint32_t shard = 1; shard < TWO_PASS_SHARDS; ++shard)
         {
             merged_rows += shard_rows(shard);
-            load_compact_state(dst + TWO_PASS_STATE_DST, shard);
-            SFPU_UNARY_CALL(
-                dest_sync,
-                is_fp32_dest_acc_en,
-                _two_pass_combine_block_to_dst_,
-                (false /* dual_m2 */),
-                scratch,
-                VectorMode::RC_custom,
-                fp32_reciprocal_bits(merged_rows),
-                fp32_bits(shard_rows(shard)));
+            llk_math_two_pass_sfpu_load_compact_state(dst + TWO_PASS_STATE_DST + shard);
+            llk_math_two_pass_sfpu_combine_block_to_dst<false /*dual_m2*/>(scratch, fp32_reciprocal_bits(merged_rows), fp32_bits(shard_rows(shard)));
         }
 
         // Unit scale keeps the second output row as M2 itself: a variance divide here would flush
         // the small-delta correction the merge has to keep.
-        SFPU_UNARY_CALL(
-            dest_sync,
-            is_fp32_dest_acc_en,
-            _two_pass_store_mean_var_to_dst_row_,
-            (false /* dual_m2 */, true /* store_mean */),
-            scratch,
-            VectorMode::RC_custom,
-            __builtin_bit_cast(std::uint32_t, 1.0f));
+        llk_math_two_pass_sfpu_store_mean_var_to_dst_row<false /*dual_m2*/, true /*store_mean*/>(scratch, __builtin_bit_cast(std::uint32_t, 1.0f));
         _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
     }
     else

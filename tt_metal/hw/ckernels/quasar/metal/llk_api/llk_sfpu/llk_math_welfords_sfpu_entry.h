@@ -258,23 +258,6 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(const std::uint32_t recip
     sfpu::_two_pass_finish_shifted_mean_<dual_sum, retain_anchor>(reciprocal_bits);
 }
 
-// Shared kernels can include welford.h, but using a width-shard helper must fail even without LLK assertions.
-[[gnu::error("two_pass_stats_finish_mean_offset is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_bits);
-
-[[gnu::error("two_pass_stats_accumulate_anchored_m2_tile is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx, std::uint32_t num_rows);
-
-[[gnu::error("two_pass_stats_fold_accumulator_block is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last);
-
-template <bool dual_m2>
-[[gnu::error("two_pass_stats_save_compact_state is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_store_compact_state(std::uint32_t state_dst_idx);
-
-[[gnu::error("two_pass_stats_restore_compact_state is not supported on Quasar")]]
-void llk_math_two_pass_sfpu_load_compact_state(std::uint32_t state_dst_idx);
-
 /**
  * @brief Finish a shard's shifted sum as a mean offset and keep the shared anchor for pass two.
  *
@@ -283,6 +266,10 @@ void llk_math_two_pass_sfpu_load_compact_state(std::uint32_t state_dst_idx);
  * @note Use dual accumulators for every shifted update of the shard, anchor initialisation included.
  *       Follow with @ref llk_math_two_pass_sfpu_accumulate_anchored_m2_tile;
  *       @ref llk_math_two_pass_sfpu_finish_shifted_mean would leave a full mean instead.
+ * @note Nothing on this path ever adds the anchor back: the mean stays an offset from it through the
+ *       spill, the reload and the merge. Variance and standard deviation do not need the anchor, but a
+ *       caller that wants the mean itself must reload the anchor (input row 0) and add it to the offset
+ *       after the merge, not before: adding it earlier rounds the offset away at the anchor's exponent.
  */
 inline void llk_math_two_pass_sfpu_finish_mean_offset(const std::uint32_t reciprocal_bits) {
     sfpu::_two_pass_finish_mean_offset_(reciprocal_bits);
@@ -351,6 +338,9 @@ inline void llk_math_two_pass_sfpu_store_compact_state(const std::uint32_t state
  * @brief Restore a shard's mean offset and folded M2 for merging.
  *
  * @param state_dst_idx: Source tile written by @ref llk_math_two_pass_sfpu_store_compact_state.
+ *
+ * @note The restored mean is the shard's offset from the shared anchor, not its mean; see
+ *       @ref llk_math_two_pass_sfpu_finish_mean_offset.
  */
 inline void llk_math_two_pass_sfpu_load_compact_state(const std::uint32_t state_dst_idx) {
     SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
@@ -438,6 +428,11 @@ inline void llk_math_two_pass_sfpu_load_anchor_from_state_dst(const std::uint32_
  * @param mean_dst_idx: First of the consecutive statistics DST tiles.
  * @param total_reciprocal_bits: FP32 bits for the reciprocal combined population.
  * @param block_n_bits: FP32 bits for the active block population.
+ *
+ * @note This scrambles the anchor register, so it must follow every
+ *       @ref llk_math_two_pass_sfpu_accumulate_anchored_m2_tile of every shard. Merging compact shard
+ *       states therefore leaves an anchor-relative mean with no anchor left to add back; see
+ *       @ref llk_math_two_pass_sfpu_finish_mean_offset.
  */
 template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_combine_block_to_dst(

@@ -29,6 +29,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import result_tensor
+from helpers.welfords_two_pass import row_slot, tile_view
 
 # Float32 Dest in SyncFull holds eight 32x32 tiles.
 DEST_TILES = 8
@@ -37,23 +38,25 @@ FORMAT = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
 
 @dataclass(frozen=True)
 class Scenario:
-    shards: int
-    # Tiles in the longest shard; the first short_shards carry one fewer.
-    shard_tiles: int
+    # Tiles each shard folds, in Dest order. A sharded width is rarely a whole number of tiles per core.
+    shard_tiles: tuple
     # The mean/M2 pair, which is also the per-pass fold scratch, then one state tile per shard.
     final_dst: int
     state_dst: int
-    short_shards: int = 0
     # Valid rows in the final tile of the last shard.
     tail_rows: int = TILE_DIM
     # Exact only when every merge reciprocal 1 / (rows merged so far) is a power of two.
     rtol: float = 0.0
 
+    @property
+    def shards(self):
+        return len(self.shard_tiles)
+
     def tiles_in(self, shard):
-        return self.shard_tiles - (1 if shard < self.short_shards else 0)
+        return self.shard_tiles[shard]
 
     def first_tile_of(self, shard):
-        return sum(self.tiles_in(s) for s in range(shard))
+        return sum(self.shard_tiles[:shard])
 
     def rows_in(self, shard):
         full = self.tiles_in(shard) * TILE_DIM
@@ -68,12 +71,11 @@ class Scenario:
 
     @property
     def input_tiles(self):
-        return sum(self.tiles_in(shard) for shard in range(self.shards))
+        return sum(self.shard_tiles)
 
     def validate(self):
         assert self.shards >= 2, "the merge needs at least two shard states"
-        assert self.short_shards < self.shards, "every shard needs a tile"
-        assert self.tiles_in(0) >= 1, "a short shard still needs a tile"
+        assert all(tiles >= 1 for tiles in self.shard_tiles), "every shard needs a tile"
         assert 0 < self.tail_rows <= TILE_DIM, "the tail tile holds 1 to 32 rows"
         assert (
             self.input_tiles <= self.final_dst
@@ -88,29 +90,29 @@ class Scenario:
 
 SCENARIOS = {
     # Blackhole's shape: two shards of two tiles, so each pass folds two blocks.
-    "2x2_exact": Scenario(shards=2, shard_tiles=2, final_dst=4, state_dst=6),
+    "2x2_exact": Scenario(shard_tiles=(2, 2), final_dst=4, state_dst=6),
     # Three shards run the merge loop twice; one tile per shard folds a single block per pass.
     # 1 / 96 is not an exact float, so this case is checked relatively.
     "3x1_merge_loop": Scenario(
-        shards=3, shard_tiles=1, final_dst=3, state_dst=5, rtol=1e-6
+        shard_tiles=(1, 1, 1), final_dst=3, state_dst=5, rtol=1e-6
     ),
     # Pass two stops mid-tile on a shard that still folds two blocks. Populations 64 and 52.
     "2x2_tail_rows": Scenario(
-        shards=2, shard_tiles=2, final_dst=4, state_dst=6, tail_rows=20, rtol=1e-6
+        shard_tiles=(2, 2), final_dst=4, state_dst=6, tail_rows=20, rtol=1e-6
     ),
     # Uneven by a whole tile and by part of one at once. Populations 32 and 52.
     "uneven_tiles_and_tail": Scenario(
-        shards=2,
-        shard_tiles=2,
-        final_dst=3,
-        state_dst=5,
-        short_shards=1,
-        tail_rows=20,
-        rtol=1e-6,
+        shard_tiles=(1, 2), final_dst=3, state_dst=5, tail_rows=20, rtol=1e-6
     ),
     # A short tail through the merge loop: populations 32, 32 and 16.
     "3x1_tail_merge_loop": Scenario(
-        shards=3, shard_tiles=1, final_dst=3, state_dst=5, tail_rows=16, rtol=1e-6
+        shard_tiles=(1, 1, 1), final_dst=3, state_dst=5, tail_rows=16, rtol=1e-6
+    ),
+    # Three blocks in one shard are the only way to reach the middle of a fold, where the block is
+    # neither the first (so it reads the running total) nor the last (so it writes it back).
+    # Four input tiles is all the two state tiles and the mean/M2 pair leave, hence the lopsided split.
+    "1_and_3_middle_fold": Scenario(
+        shard_tiles=(1, 3), final_dst=4, state_dst=6, rtol=1e-6
     ),
 }
 
@@ -133,10 +135,6 @@ def make_stimuli(scenario):
     return torch.cat(tiles, dim=1)
 
 
-def tile_view(block, tile):
-    return block[:, tile * TILE_DIM : (tile + 1) * TILE_DIM]
-
-
 def golden_mean_m2(block, scenario):
     """Per-column mean and M2 of the shifted samples, in the kernel's anchor frame."""
     parts = []
@@ -152,13 +150,6 @@ def golden_mean_m2(block, scenario):
     shifted = samples - samples[0]
     mean = shifted.mean(dim=0)
     return mean, (shifted - mean).square().sum(dim=0)
-
-
-def row_slot(stat):
-    """The finaliser transposes one vector into tile row 0 and leaves the next three rows zero."""
-    golden = torch.zeros(4, TILE_DIM, dtype=torch.float64)
-    golden[0] = stat
-    return golden
 
 
 @pytest.mark.quasar
@@ -182,9 +173,7 @@ def test_sfpu_welfords_width_shard_quasar(scenario_name):
             TWO_PASS_STATS(
                 two_pass_mode=3,
                 two_pass_dual=True,
-                two_pass_shards=scenario.shards,
-                two_pass_short_shards=scenario.short_shards,
-                two_pass_block_tiles=scenario.shard_tiles,
+                two_pass_shard_tiles=scenario.shard_tiles,
                 two_pass_partial_last_tile=scenario.tail_rows < TILE_DIM,
                 two_pass_start_row=0,
                 two_pass_num_rows=scenario.tail_rows,
@@ -221,8 +210,8 @@ def test_sfpu_welfords_width_shard_quasar(scenario_name):
 
     mean, m2 = golden_mean_m2(block, scenario)
     checks = [
-        ("mean", row_slot(mean), tile_view(res, scenario.final_dst)[0:4]),
-        ("m2", row_slot(m2), tile_view(res, scenario.final_dst + 1)[0:4]),
+        ("mean", *row_slot(tile_view(res, scenario.final_dst), mean)),
+        ("m2", *row_slot(tile_view(res, scenario.final_dst + 1), m2)),
     ]
 
     failed = []
