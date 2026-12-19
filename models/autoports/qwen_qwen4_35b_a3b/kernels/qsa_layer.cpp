@@ -72,6 +72,12 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
 constexpr uint32_t NPROJ = 56;  // projection cores 0..55: N tiles n = core + 56 i (3 on cores 0..51, 2 on 52..55)
 constexpr uint32_t ATT0 = 66;   // first attention core
 constexpr uint32_t NATT = 43;   // attention cores 66..108
+// QSA_AOFF: the users' groups start at attention core QSA_AOFF (the spare cores first; qsa_layer.att_off: keeps the
+// leaders, and with them the fold buffer, off the HC-mix reducer cores 99..107)
+#ifndef QSA_AOFF
+#define QSA_AOFF 0
+#endif
+constexpr uint32_t ATTG0 = ATT0 + QSA_AOFF;  // first core of user 0's group
 FORCE_INLINE constexpr uint32_t proj_nt(uint32_t i) { return i < 164 - 2 * NPROJ ? 3 : 2; }
 
 // common args (DM)
@@ -289,7 +295,7 @@ FORCE_INLINE void read_mask(uint32_t ml) {
 // user (no cache writes, no attention); c.idle marks it, so that its leader core still reports to the hub.
 FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
     Att c;
-    c.a = idx - ATT0;
+    c.a = idx - ATTG0;  // cores before ATTG0 wrap to a huge index: u >= B, not valid
     c.G = CA(A_G);
     c.B = CA(A_B);
     c.u = c.a / c.G;
@@ -344,8 +350,8 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_SGSEL
 #define QSA_SGSEL 1
 #endif
-FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATT0 + a); }
-FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATT0 + a); }
+FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATTG0 + a); }
+FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATTG0 + a); }
 
 // k-th largest (1-based) of a[0..n-1] (reorders a): iterative quickselect, Hoare partition, median-of-3 pivot
 FORCE_INLINE uint32_t qsa_kth_largest(uint32_t* a, uint32_t n, uint32_t k) {
@@ -496,7 +502,7 @@ qsa_select_fr(uint32_t* a, uint32_t n, uint32_t k, uint32_t* h, uint32_t& gt, ui
 // to `dst` on each, then +1 on semaphore `sem`. Whole grid rows of the group (not the leader's row) by one multicast
 // rect, the rest by unicast (QSA_GRP_MCAST=0: all unicast). B=1: 33 cores by multicast + 10 unicast instead of 43.
 FORCE_INLINE void grp_send(uint32_t src, uint32_t bytes, uint32_t dst, uint32_t sem, uint32_t a0, uint32_t n) {
-    const uint32_t i0 = ATT0 + a0, i1 = i0 + n;
+    const uint32_t i0 = ATTG0 + a0, i1 = i0 + n;
     uint32_t r0 = (i0 + 10) / 11 * 11, r1 = (i1 - 1) / 11 * 11;  // rect rows [r0, r1) exclude the leader's row
     const bool mc = QSA_GRP_MCAST && r1 >= r0 + 22;
     if (!mc) {
