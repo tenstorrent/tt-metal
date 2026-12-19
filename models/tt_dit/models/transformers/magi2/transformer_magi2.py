@@ -293,10 +293,12 @@ class PreviewLayer(Module):
     Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics.
     fuse_pre_norm: the sublayer's pre-norm inside the pre-mix op (mhc_mix_norm, the norm's exact arithmetic);
     fuse_boundary (with it): post mix to the next sublayer's normed input as one op (mhc_boundary) where the
-    statistics take the deferred path (one-modality mHC norm)."""
+    statistics take the deferred path (one-modality mHC norm); fold_sinkhorn: the next sublayer's Sinkhorn inside it
+    (on the rows' leader cores) instead of a separate mhc_sinkhorn op."""
 
     fuse_pre_norm = True
     fuse_boundary = True
+    fold_sinkhorn = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -408,7 +410,7 @@ class PreviewLayer(Module):
         """s'_i = sum_j h_res_ij s_j + h_post_i * out; returns bf16 [1, 1, R, 12288]. Also leaves the statistics of s'
         for the next sublayer's _coefs (this layer's MLP after attention, the next layer's attention after the MLP);
         with fuse_boundary on the deferred path the next sublayer's normed input, h_pre | h_post and h_res instead
-        (mhc_boundary + mhc_sinkhorn; `masks`: the rows' modality masks for its pre-norm; `hc`: h_res / h_post as
+        (mhc_boundary, with mhc_sinkhorn unless fold_sinkhorn; `masks`: the rows' modality masks for its pre-norm; `hc`: h_res / h_post as
         compact tiles if the previous boundary made them)."""
         n, y = MHC_STREAMS, to_bf16(out)
         layer = self if where == "attn" else (self.next_layer[0] if self.next_layer else None)
@@ -423,12 +425,16 @@ class PreviewLayer(Module):
             if hc is None:
                 hc = mhc_compact(h_res, hp, post_off=n)
             codes = _row_codes(list(masks)[:nm]) if nm > 1 else None
+            sk = layer.sinkhorn[nxt]
             s_new, hp_n, hr, x, hc_n = mhc_boundary(s, hc, y, layer._phi_folded(phi), layer.coef_consts[nxt],
-                                                    nrm._weight_bcast(), codes, inv_dim=1.0 / nrm.dim,
-                                                    eps=nrm.eps)  # fmt: skip
+                                                    nrm._weight_bcast(), codes, inv_dim=1.0 / nrm.dim, eps=nrm.eps,
+                                                    sk=sk if self.fold_sinkhorn else None)  # fmt: skip
             ttnn.deallocate(hc)
-            h_res_n = mhc_sinkhorn(hr, layer.sinkhorn[nxt], hc_n)
-            ttnn.deallocate(hr)
+            if self.fold_sinkhorn:
+                h_res_n = hr
+            else:
+                h_res_n = mhc_sinkhorn(hr, sk, hc_n)
+                ttnn.deallocate(hr)
             layer._fused = (s_new, phi, x, hp_n, h_res_n, hc_n)
             return s_new
         s_new, *stats = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, defer=defer)

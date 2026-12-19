@@ -13,6 +13,7 @@
 //   S(i - 3)  leader: waits until the CT gathered pre-mix tiles have landed in CB_GX (sem GX), pushes them.
 //   A(i - 4)  waits for the row's rs tile in its CB_RS slot (sem RS), pushes it; the row's modality flag (CB_FLAG,
 //             from the row codes of mhc_row_codes) and per column the weight tile (CB_W) as reader_norm_apply.cpp.
+// MHC_B_SK: also the Sinkhorn's column-sum / row-sum matrices (CB_SK_K) once.
 // Cross-core arrivals are counted by monotonic semaphores (never reset: one launch's counts start at 0); each wait is
 // on work of an earlier iteration of every group core (compute_mhc_boundary.cpp), so the waits cannot cycle.
 
@@ -113,9 +114,24 @@ void kernel_main() {
     for (uint32_t i = 0; i < NC; ++i) {
         noc.async_read(s_cc, cbcc, FP, {.page_id = i}, {.offset_bytes = i * FP});
     }
+#ifdef MHC_B_SK
+    // the leaders' Sinkhorn: the column-sum and row-sum matrices (reader_mhc_sinkhorn.cpp)
+    constexpr uint32_t cb_sk_k = get_compile_time_arg_val(codes_args.next_compile_time_args_offset());
+    constexpr auto col_args = TensorAccessorArgs<codes_args.next_compile_time_args_offset() + 1>();
+    constexpr auto row_args = TensorAccessorArgs<col_args.next_compile_time_args_offset()>();
+    CircularBuffer cbskk(cb_sk_k);
+    cbskk.reserve_back(2);
+    noc.async_read(TensorAccessor(col_args, get_common_arg_val<uint32_t>(7)), cbskk, FP, {.page_id = 0},
+                   {.offset_bytes = 0});
+    noc.async_read(TensorAccessor(row_args, get_common_arg_val<uint32_t>(8)), cbskk, FP, {.page_id = 0},
+                   {.offset_bytes = FP});
+#endif
     noc.async_read_barrier();
     cbphi.push_back(N * CC * WT);
     cbcc.push_back(NC);
+#ifdef MHC_B_SK
+    cbskk.push_back(2);
+#endif
 
     // private scratch (reserved once, never pushed): the h_pre ring (written by the leaders), the mask / weight tiles
     cbhpre.reserve_back(3);
