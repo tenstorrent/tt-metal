@@ -8630,6 +8630,61 @@ def test_ring_joint_attention_score_bound_edge_cases(case, local_seq, pad_rows, 
         close_ring_joint_sdpa_runtime(runtime)
 
 
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"bf16": (ttnn.bfloat16, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            # q384: 12-tile Q chunks, several P@V row groups inside the QK^T phase (k256: bf16 K / V fit L1); padded: masked
+            # K chunks
+            {**NON_CAUSAL_SHAPE_AXIS, "q384": (1536, 0, 384, 256), "q384_padded": (1536, 45, 384, 256)},
+        ],
+        {"bf16-q384_padded", "bf8_kv_sink-q384"},
+    ),
+)
+def test_ring_joint_attention_score_bound_interleave_pv(
+    kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
+):
+    """interleave_pv only reorders the work and stream_scores only shrinks the score buffer: outputs byte-identical to
+    score_bound without them."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    bound = float(math.ceil(score_bound(*inputs[:2])))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+        )
+        off, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
+        on, _ = run_ring_joint_non_causal(
+            runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "interleave_pv": True}, **case
+        )
+        assert torch.equal(on, off)
+        streamed, _ = run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            program_config_kwargs={"score_bound": bound, "interleave_pv": True, "stream_scores": True},
+            **case,
+        )
+        assert torch.equal(streamed, off)
+        with expect_error(RuntimeError, "interleave_pv needs score_bound"):
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"interleave_pv": True}, **case)
+        with expect_error(RuntimeError, "stream_scores needs interleave_pv"):
+            run_ring_joint_non_causal(
+                runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "stream_scores": True}, **case
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize(
     "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",

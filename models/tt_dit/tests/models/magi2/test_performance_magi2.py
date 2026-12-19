@@ -31,6 +31,7 @@ from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2C
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
+    CLIP_FLOOR_IMAGES,
     MESH,
     PROMPT,
     PROMPT2,
@@ -260,10 +261,6 @@ STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_e
               "preview_denoise_s", "refiner_setup_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
 
 
-# Mean CLIP floor with reference images: the samples' prompts (written for those images) end on close-ups that CLIP
-# scores low against their core caption (e.g. 22.9 on the last frame of a clip that follows the prompt); the first
-# frame must match <Figure 1> instead (FIRST_FRAME_PCC).
-CLIP_FLOOR_IMAGES = 25.0
 FIRST_FRAME_PCC = 0.5
 
 
@@ -411,6 +408,13 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4"),
         }  # fmt: skip
         logger.info(f"MAGI2 RESULT {json.dumps(line)}")
+        if os.environ.get("MAGI2_SAVE_LATENT"):  # for comparing two code versions' latents (tagged by the model file)
+            from models.tt_dit.models.transformers.magi2 import transformer_magi2
+
+            with open(transformer_magi2.__file__, "rb") as f:
+                code = hashlib.sha1(f.read()).hexdigest()[:8]
+            name = f"latent_{tag}_{clip}_{code}.pt"
+            torch.save(result["video_latent"], os.path.join(os.environ["MAGI2_OUTPUT"], name))
         with open(results_path, "a") as f:
             f.write(json.dumps(line) + "\n")
         if refine:

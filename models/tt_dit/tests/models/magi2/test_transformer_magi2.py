@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -40,7 +41,7 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     qkv_heads_norm_rope,
     swiglu7,
 )
-from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_sk
+from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from models.tt_dit.models.transformers.magi2.mhc_stats import (
     coef_consts,
     mhc_coef,
@@ -740,6 +741,12 @@ def test_mhc_coef(mesh_device):
         # the finish op and mhc_fincoef both consume the partials: one deferred pass each
         pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
         _bitwise(mhc_fincoef(pending[0], consts), mhc_coef(*pending[1].finish(), consts))
+        # with the Sinkhorn in the coefficient op vs mhc_mix_sk's
+        pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
+        h_, hp_, hr_ = mhc_fincoef(pending[0], consts)
+        h_res_ref = mhc_mix_sk(xs, hp_, n, hr_, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                               tm.SINKHORN_CORES)[1]  # fmt: skip
+        _bitwise(mhc_fincoef(pending[1], consts, sk=sk), (h_, hp_, h_res_ref))
 
 
 @GALAXY
@@ -791,12 +798,131 @@ def test_mhc_mix_sk(mesh_device):
                                 tm.SINKHORN_CORES)  # fmt: skip
         _bitwise(mix, mhc_mix(xs, hpre, n, n_out=1))
         _bitwise(h_res, ttnn.typecast(sk_id(hr), ttnn.bfloat16))
+        # the row maxima made in the kernel (the model's path) vs MHCSinkhorn.row_max's ttnn ops
+        mix2, h_res2 = mhc_mix_sk(xs, hpre, n, hr, None, sk_id.col_sum, sk_id.row_sum, sk_id.num_iters, sk_id.eps,
+                                  n * n, tm.SINKHORN_CORES)  # fmt: skip
+        _bitwise(mix2, mix)
+        a, b = device0(h_res2).float(), device0(h_res).float()
+        logger.info(f"SK ROWMAX t={t}: bit-identical {(a == b).float().mean().item():.6f}, max |diff| "
+                    f"{(a - b).abs().max():.3g}, PCC {torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1]:.8f}")  # fmt: skip
+        assert_quality(b, a, **BF16)
         expected = ref_ops.sinkhorn_knopp_affine(hr_h[:, :16].view(t, n, n), 1.0, torch.zeros(n, n), 1.0)
         got = device0(h_res).float().reshape(t, -1)[:, :16].view(t, n, n)
         assert_quality(expected, got, **BF16)
         # rows end normalised; columns only as far as the reference's iterations take them
         assert (got.sum(-1) - 1).abs().max() < 2e-2
         assert (got.sum(-2) - expected.sum(-2)).abs().max() < 2e-2
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_mix_norm(mesh_device):
+    """mhc_mix_norm vs mhc_mix_sk + the pre-norm's exact ops (row_sumsq, norm_apply), one and three modalities (row
+    tiles of one modality, of none and mixed): bit-identical."""
+    gen = torch.Generator().manual_seed(43)
+    n, c = tm.MHC_STREAMS, tm.HIDDEN
+    sk = MHCSinkhorn(mesh_device, 0.7, torch.randn(n * n, generator=gen), 1.0)
+    for t in (928, 1888):
+        xh = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 2)
+        xh[-21:] = 0.0  # padding rows
+        xs = replicated(mesh_device, xh)
+        hpre = replicated(mesh_device, torch.rand(t, 24, generator=gen) * 2)
+        hr_h = torch.zeros(t, 32)
+        hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
+        hr = replicated(mesh_device, hr_h, ttnn.float32)
+        mix, h_res = mhc_mix_sk(xs, hpre, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                tm.SINKHORN_CORES)  # fmt: skip
+        # modalities: runs of rows (whole row tiles of one modality, mixed row tiles at the run ends, no-modality rows)
+        modality = torch.full((t,), -1)
+        bounds = [0, 300, 333, 700, t - 21]
+        for m, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
+            modality[a:b] = m % 3
+        masks = [replicated(mesh_device, (modality == m).float().view(t, 1), ttnn.float32) for m in range(3)]
+        for nm in (1, 3):
+            norm = lm.MultiModalityRMSNorm(c, num_modality=nm, mesh_device=mesh_device)
+            norm.load_torch_state_dict({"weight": torch.randn(nm * c, generator=gen) * 0.3})
+            mm = masks if nm > 1 else None
+            ref = norm.exact(mix, mm, dtype=ttnn.bfloat16)
+            got, h_res2 = mhc_mix_norm(xs, hpre, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                       tm.MIX_NORM_SK_CORES, norm._weight_bcast(), mm, inv_dim=1.0 / c,
+                                       norm_eps=norm.eps)  # fmt: skip
+            _bitwise((got, h_res2), (ref, h_res))
+            got3, none = mhc_mix_norm(xs, hpre, n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, 0,
+                                      norm._weight_bcast(), mm, inv_dim=1.0 / c, norm_eps=norm.eps)  # fmt: skip
+            assert none is None
+            _bitwise(got3, ref)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_speed(mesh_device):
+    """Time per call of the mHC boundary ops at the full-size row-split shape (3,648 rows per device), 20 calls queued
+    back to back (logged, MHC SPEED lines; host time: under the device profiler refs/job/mhc_prof.py reads the device
+    times, the cases separated by an add)."""
+    gen = torch.Generator().manual_seed(44)
+    n, c, t, w = tm.MHC_STREAMS, tm.HIDDEN, 3648, 24
+    put = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
+    xs, ys = put(torch.randn(t, n * c, generator=gen)), put(torch.randn(t, c, generator=gen))
+    res, hps = put(torch.rand(t, n * n, generator=gen)), put(torch.rand(t, w, generator=gen) * 2)
+    phi = put(torch.randn(n * c, w, generator=gen) / 100, ttnn.float32)
+    scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
+    scale[:8], factor[4:8] = 0.01, 2.0
+    sk = MHCSinkhorn(mesh_device, 0.7, torch.randn(n * n, generator=gen), 1.0 / math.sqrt(n * c))
+    consts = coef_consts(lambda a: put(a, ttnn.float32), 1.0 / (n * c), 1e-6, scale, bias, factor, sk.scale,
+                         sk.bias_host, off=2 * n)  # fmt: skip
+    hr_h = torch.zeros(t, 32)
+    hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
+    hr = put(hr_h, ttnn.float32)
+    norm = lm.MultiModalityRMSNorm(c, num_modality=1, mesh_device=mesh_device)
+    norm.load_torch_state_dict({"weight": torch.randn(c, generator=gen) * 0.3})
+    mix = ttnn.slice(xs, [0, 0, 0, 0], [1, 1, t, c])
+
+    def post():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        return [out, *mhc_fincoef(pend, consts)]
+
+    def post_only():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        ttnn.deallocate(pend.part)
+        return [out]
+
+    def post_sk():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        return [out, *mhc_fincoef(pend, consts, sk=sk)]
+
+    cases = {
+        "post_stats": post_only,
+        "post_stats+fincoef": post,
+        "post_stats+fincoef_sk": post_sk,
+        "mix_norm no sk": lambda: mhc_mix_norm(xs, hps, n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
+                                               n * n, 0, norm._weight_bcast(), inv_dim=1.0 / c, norm_eps=norm.eps),
+        "mix_sk": lambda: mhc_mix_sk(xs, hps, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                     tm.SINKHORN_CORES),
+        "norm_exact": lambda: [norm.exact(mix, dtype=ttnn.bfloat16)],
+    }
+    for skc in (16, 29):
+        cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
+            xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
+            inv_dim=1.0 / c, norm_eps=norm.eps)
+    grid = mesh_device.compute_with_storage_grid_size()
+    calls = 4 if os.environ.get("TTNN_OP_PROFILER") else 20  # the kernels' profiler zones fill the device log fast
+    marker = put(torch.zeros(32, 32))
+    for name, fn in cases.items():
+        ttnn.add(marker, marker)  # a case boundary in a device profile (refs/job/mhc_prof.py)
+        for _ in range(2):
+            outs = fn()
+        ttnn.synchronize_device(mesh_device)
+        del outs
+        t0 = time.perf_counter()
+        for _ in range(calls):
+            outs = fn()
+            del outs
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"MHC SPEED {name}: {(time.perf_counter() - t0) / calls * 1e6:.1f} us per call (grid {grid.x}x{grid.y})")
+    ttnn.add(marker, marker)
+    if os.environ.get("TTNN_OP_PROFILER"):
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
 
 
 @GALAXY
@@ -813,15 +939,16 @@ def test_mhc_determinism(mesh_device, rows):
     hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
     hr = dev(hr_h, ttnn.float32)
     sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
+    phi = dev(torch.randn(n * c, 24, generator=gen) / 100, ttnn.float32)
 
     def mix_sk():
-        mx = sk.row_max(hr)
-        return mhc_mix_sk(x, pre, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, tm.SINKHORN_CORES)
+        return mhc_mix_sk(x, pre, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, tm.SINKHORN_CORES)
 
     cases = {
         "mix_post": lambda: (mhc_mix(x, res, n, y=y, post=post),),
         "mix_pre": lambda: (mhc_mix(x, pre, n, n_out=1),),
         "mix_sk": mix_sk,
+        "post_stats": lambda: mhc_post_stats(x, res, y, post, phi, post_off=0, n=n),
         "sinkhorn": lambda: (sk(ttnn.slice(hr, [0, 0, 0, 0], [1, 1, t, 16])),),
     }
     first = {}

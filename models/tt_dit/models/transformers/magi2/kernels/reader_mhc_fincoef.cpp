@@ -4,6 +4,7 @@
 
 // mhc_stats.mhc_fincoef, reader: the NC constant tiles of mhc_coef once (reader_mhc_coef.cpp), then
 // per row tile r of this core the NQ chunks' U fp32 partial tiles of mhc_post_stats (reader_mhc_stats_fin.cpp).
+// MHC_SK: also the Sinkhorn's column-sum and row-sum matrices once (common args 2, 3).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -37,6 +38,21 @@ void kernel_main() {
     }
     noc.async_read_barrier();
     cbc.push_back(NC);
+#ifdef MHC_SK
+    {
+        constexpr uint32_t cb_k = get_compile_time_arg_val(c_args.next_compile_time_args_offset());
+        constexpr auto col_args = TensorAccessorArgs<c_args.next_compile_time_args_offset() + 1>();
+        constexpr auto row_args = TensorAccessorArgs<col_args.next_compile_time_args_offset()>();
+        const auto s_col = TensorAccessor(col_args, get_common_arg_val<uint32_t>(2));
+        const auto s_row = TensorAccessor(row_args, get_common_arg_val<uint32_t>(3));
+        CircularBuffer cbk(cb_k);
+        cbk.reserve_back(2);
+        noc.async_read(s_col, cbk, page, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read(s_row, cbk, page, {.page_id = 0}, {.offset_bytes = page});
+        noc.async_read_barrier();
+        cbk.push_back(2);
+    }
+#endif
     for (uint32_t r = start; r < start + count; ++r) {
         for (uint32_t q = 0; q < NQ; ++q) {
             cbp.reserve_back(U);

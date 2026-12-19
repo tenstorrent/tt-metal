@@ -5,6 +5,8 @@
 // mhc_stats.mhc_fincoef: compute_mhc_stats_fin.cpp then compute_mhc_coef.cpp per row tile, the finished ss / p
 // tiles passed through L1 (CB_IN, fp32, exact) instead of DRAM: the same tile ops, bit-identical.
 // U = 2 (one projection tile). Dest: full sync (8 fp32 tiles).
+// MHC_SK: then the row tile's Sinkhorn normalisation (compute_mhc_sinkhorn.cpp's steps, its two half token-tiles as
+// one batch) from the logits the writer hands back (CB_IN_MM / CB_IN_CP), the bf16 h_res packed to CB_OUT.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -22,6 +24,11 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#ifdef MHC_SK
+#include "api/compute/matmul.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/exp.h"
+#endif
 
 namespace {
 constexpr uint32_t CB_P = get_compile_time_arg_val(0);
@@ -37,6 +44,20 @@ constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4;
 constexpr uint32_t C_SRES = 5, C_BRES = 6;
 constexpr uint32_t CB_HR = get_compile_time_arg_val(8);
 constexpr uint32_t D_ACC = 0, D_T = U;
+#ifdef MHC_SK
+constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
+constexpr uint32_t CB_IN_MM = get_compile_time_arg_val(9);
+constexpr uint32_t CB_IN_CP = get_compile_time_arg_val(10);
+constexpr uint32_t CB_K = get_compile_time_arg_val(11);
+constexpr uint32_t CB_A_MM = get_compile_time_arg_val(12);
+constexpr uint32_t CB_A_CP = get_compile_time_arg_val(13);
+constexpr uint32_t CB_OUT = get_compile_time_arg_val(14);
+constexpr uint32_t STEPS = get_compile_time_arg_val(15);  // 2 * iterations
+constexpr uint32_t EPS_BITS = get_compile_time_arg_val(16);
+constexpr uint32_t BATCH = 2;  // the row tile's two half token-tiles
+#include "sinkhorn_steps.inc"
+#endif
 
 FORCE_INLINE void copy_c(uint32_t cb, uint32_t i, uint32_t d) {
     copy_init(cb);
@@ -57,8 +78,15 @@ void kernel_main() {
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbp(CB_P), cbc(CB_C), cbin(CB_IN), cbrs(CB_RS), cbh(CB_H), cbhp(CB_HP);
     cbc.wait_front(NC);
+#ifdef MHC_SK
+    CircularBuffer cbk(CB_K);
+    cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
+#endif
     for (uint32_t t = 0; t < count; ++t) {
         // ---- compute_mhc_stats_fin.cpp
+#ifdef MHC_SK
+        reconfig_data_format(CB_P, CB_P);  // the startup's source formats (the Sinkhorn's matmul changed them)
+#endif
         tile_regs_acquire();
         for (uint32_t q = 0; q < NQ; ++q) {
             cbp.wait_front(U);
@@ -168,6 +196,19 @@ void kernel_main() {
         tile_regs_release();
         cbrs.pop_front(1);
         cbin.pop_front(2);
+#ifdef MHC_SK
+        // ---- compute_mhc_sinkhorn.cpp, the two halves of this row tile
+        reconfig_data_format_srcb(CB_K);
+        for (uint32_t b = 0; b < BATCH; ++b) {
+            logits_to_m();
+        }
+        for (uint32_t k = 0; k < STEPS; ++k) {
+            step(BATCH, k & 1, k + 1 == STEPS);
+        }
+#endif
     }
+#ifdef MHC_SK
+    cbk.pop_front(2);
+#endif
     cbc.pop_front(NC);
 }

@@ -59,6 +59,10 @@ def clip_text(prompt: str) -> str:
 # Floor for the mean CLIP score (x100): the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
 CLIP_FLOOR = 30.0
+# Mean CLIP floor with reference images: the samples' prompts (written for those images) end on close-ups that CLIP
+# scores low against their core caption (e.g. 22.9 on the last frame of a clip that follows the prompt); the first
+# frame must match <Figure 1> instead (FIRST_FRAME_PCC).
+CLIP_FLOOR_IMAGES = 25.0
 SEED = 42
 TEST_SECONDS = 1.0
 
@@ -349,7 +353,7 @@ def test_pipeline_magi2_images(mesh_device, tmp_path):
     f0 = first_frame_pcc(first["video"], images["<Figure 1>"], pipe)
     logger.info(f"i2v: first frame vs <Figure 1> PCC {f0:.3f}")
     assert f0 > 0.5
-    assert check_frames(first["video"], out_dir, prompt) >= CLIP_FLOOR
+    assert check_frames(first["video"], out_dir, prompt) >= CLIP_FLOOR_IMAGES
     call("i2v_2", prompt + " The camera holds still.", images)
     programs = mesh_device.num_program_cache_entries()
     third = call("i2v_3", prompt, images)
@@ -359,13 +363,13 @@ def test_pipeline_magi2_images(mesh_device, tmp_path):
     square = call("i2v_square", prompt, images, "square")
     out_dir = output_dir(tmp_path, "i2v_square")
     write_video(square["video"], pipe.config.fps, out_dir)
-    assert check_frames(square["video"], out_dir, prompt) >= CLIP_FLOOR
+    assert check_frames(square["video"], out_dir, prompt) >= CLIP_FLOOR_IMAGES
 
     prompt2, images2 = ref2vid_inputs(1, 2)
     two = call("ref2vid", prompt2, images2)
     out_dir = output_dir(tmp_path, "ref2vid")
     write_video(two["video"], pipe.config.fps, out_dir)
-    assert check_frames(two["video"], out_dir, prompt2) >= CLIP_FLOOR
+    assert check_frames(two["video"], out_dir, prompt2) >= CLIP_FLOOR_IMAGES
     assert not torch.equal(two["video_latent"], first["video_latent"])
     assert not [k for k in pipe.timings if k.endswith("_load_s")], "a later call loaded a model"
 
