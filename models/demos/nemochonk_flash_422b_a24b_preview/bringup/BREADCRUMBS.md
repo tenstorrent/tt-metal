@@ -247,3 +247,28 @@
   ffn_residual takes the same branch.
 - Gate: pcc 0.9999959, auto_margin_min 2.00, 20 ttnn ops, host FLOPs 0.
 - Re-run: `bfw job check --task C.dsa_moe.ffn_residual --gate-only`.
+
+## S.linear_moe.03 (layer 4: attn_norm, shortcut_norm, attention on device)
+
+- Failing check before: swap_attention vs the CPU step rel 0.0285 (swap cap 0.02), worst row 0.079 (cap 0.05). The
+  same error as the module's own component gate (0.0286, whose limit is 0.047): the GDP module, not the swap.
+- Host prototype (layer-4 golden input, same algorithm in torch): exact per-chunk transforms with the device's bf16
+  q / k / v / o rounding and the bf16 SP-chain gather give rel 0.0026, so the error was the op's per-chunk
+  transforms (`chunk_gated_delta_rule`'s TF32 prep), compounded over ~480 chunk transforms per 5120 chunk.
+- `GDP_SCAN=exact` (new default, `tt/gdp.py:_chunks_exact`): every 32-step chunk's U, O0 and [A | B] from fp32
+  TTNN ops, no op call: gam = `ttnn.cumsum` of g, E = exp(clamp(gam_i - gam_j, -80, 0)) lower, N = -strict_lower(beta
+  k k^T E), T = (I - N)^-1 blockwise (T = I; T += T (N o m_b) T, b = 1 .. 16), u = T beta v, w = T beta e^gam k,
+  U = e^gam q - (q k^T o E) w, O0 = (q k^T o E) u, A = e^gam_C I - Kd^T w, B = Kd^T u. The scan / chain / output code
+  is shared with `chunk` (`_finish_scan`). `chunk` / `row` still run the op.
+- Device precision facts measured on this Blackhole (scratch tests): a bf16 x bf16 matmul at HiFi4 with fp32 acc and
+  fp32 out is ~3e-4 rel off exact (2 products per output already 1.3e-4), so the hi / lo split fixes only the TF32
+  operand read, not the accumulation. `ttnn.cumsum`, `ttnn.sum`, binary / clamp / exp / rsqrt on fp32 are exact to fp32
+  rounding. The WY inverse as a product of nilpotent powers amplified that matmul error to T rel 0.005 on the real
+  input; the blockwise form gives 3e-4 (per-chunk transforms 1e-4 .. 5e-4 vs fp64).
+- Gate: PASS, pcc_swap_out 0.999991, swap_attention vs CPU rel 0.0114 (<= 0.02), worst row 0.016, swap_margin_min
+  1.75, 529 attention ops, host FLOPs 0. Re-run after the change: C.linear_dense.attention rel 0.0089 (margin 2.81),
+  C.linear_none.attention 0.0126 (2.59), C.linear_moe.attention 0.0115 (2.64), S.linear_none.03 margin 1.58 (was
+  1.0085), S.linear_dense.03 2.03.
+- Not done: the remaining 0.0114 vs the 0.0026 prototype floor is in the scan / chain / U S_entry matmuls (each
+  ~3e-4); speed of `exact` vs `chunk` not measured (it adds ~250 ops per call).
+- Re-run: `bfw job check --task S.linear_moe.03 --gate-only`.

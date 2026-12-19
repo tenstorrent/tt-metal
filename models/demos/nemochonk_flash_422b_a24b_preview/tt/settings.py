@@ -30,10 +30,12 @@ TABLE = {
         "chunk_gated_delta_rule's WY inverse (AUTO: the SFPU forward substitution on Blackhole at chunk 32)",
     ),
     "GDP_SCAN": Setting(
-        "chunk",
-        ("chunk", "row"),
-        "chunk: per-chunk chunk_gated_delta_rule + exact matmul scan (the op's own chunk-to-chunk carry shrinks a "
-        "non-decaying state ~2^-11 per chunk); row: one op call per SP row (faster, loses that state)",
+        "exact",
+        ("exact", "chunk", "row"),
+        "exact: every 32-step chunk's transform composed from fp32 matmuls (bf16 hi + lo operands, no op) + the exact "
+        "matmul scan (S.linear_moe.03: the op's TF32 prep left the layer-4 attention at rel 0.0285, over the swap "
+        "cap 0.02); chunk: per-chunk chunk_gated_delta_rule + the same scan (the op's own chunk-to-chunk carry "
+        "shrinks a non-decaying state ~2^-11 per chunk); row: one op call per SP row (faster, loses that state)",
     ),
     "MLP_FIDELITY": Setting(
         "HiFi4",

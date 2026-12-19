@@ -17,11 +17,13 @@ Per chip: the SP row's 640 positions of one chunk, the TP column's 10 of 40 head
                 S_out = A S_in + B (final state [A | B]) and outputs o' = [U | O0]; the rows' [A - I | B] are
                 all_gathered over axis 0 (bf16) and chained from the served gdp_state (chain_affine_transforms) into
                 the row's entry state S_c and the chunk's final state; o = O0 + U S_c
-    GDP_SCAN  : "chunk" (default): the op runs each 32-step chunk of the row as its own sequence (batch 3 rows / 32),
-                and the per-chunk transforms are composed by a parallel-prefix scan of matmuls whose fp32 operands
-                are split into bf16 hi + lo parts (exact products). The op's scan carries its state between chunks
-                at TF32 (about -2^-11 per chunk: a non-decaying head's state shrinks 3 % over a 1920-step row);
-                one chunk from [I | 0] does not. "row": one op call per row (faster, that loss).
+    GDP_SCAN  : "exact" (default): every 32-step chunk's transform (U, O0, [A | B]) is composed from fp32 matmuls with
+                bf16 hi + lo operands (_chunks_exact: cumsum decay, WY inverse as a product of nilpotent powers), and
+                the per-chunk transforms are composed by a parallel-prefix scan of the same exact matmuls.
+                "chunk": the per-chunk transforms by chunk_gated_delta_rule (batch 3 rows / 32) from [I | 0], same
+                scan; its TF32 prep is ~0.4 % off per transform and compounds on non-decaying heads (layer-4 attention
+                rel 0.0285 vs 0.0025 exact). The op's own scan carries its state between chunks at TF32 (about
+                -2^-11 per chunk). "row": one op call per row (faster, both losses).
     out       = wo(rms_norm_head(o * silu(gate)) * o_norm)      fp32 partial [640, 5632], reduce_scatter over axis 1
                                                                 -> [640, 1408] (the column's hidden slice), bf16
 
@@ -41,6 +43,7 @@ import ttnn
 from .settings import settings
 
 CONV_HISTORY = 3  # kernel 4: three preceding pre-conv rows
+EXP_FLOOR = -80.0  # the exact chunk transform's log-decay floor before exp (fp32's normal range ends at ~-87)
 
 
 def compute_config(mesh, fidelity: str, fp32_acc: bool):
@@ -248,7 +251,26 @@ class TtGdpAttention:
             self.group = max(1, (grid.x * grid.y) // g.nh)  # chunks per op call: the phased scan needs a core per head
             sizes = {min(self.group, self.nc - c0) for c0 in range(0, self.nc, self.group)}
             self.ident_chunks = {n: rep(ident.expand(n, -1, -1, -1), ttnn.float32) for n in sizes}
+        if self.scan == "exact":
+            # the chunk transform's constants: lower masks, identities
+            C = 32
+            self.tril_c = rep(torch.tril(torch.ones(C, C)).reshape(1, 1, C, C), ttnn.float32)
+            self.neg_stril_c = rep(-torch.tril(torch.ones(C, C), -1).reshape(1, 1, C, C), ttnn.float32)
+            self.eye_c = rep(torch.eye(C).reshape(1, 1, C, C), ttnn.float32)
+            ii, jj = torch.arange(C)[:, None], torch.arange(C)[None, :]
+            self.wy_masks = [
+                rep(
+                    ((ii // (2 * b) == jj // (2 * b)) & ((ii // b) % 2 == 1) & ((jj // b) % 2 == 0))
+                    .float()
+                    .reshape(1, 1, C, C),
+                    ttnn.float32,
+                )
+                for b in (1, 2, 4, 8, 16)
+            ]
+            self.eye_k = rep(torch.eye(g.dk).reshape(1, 1, g.dk, g.dk), ttnn.float32)
+        if self.scan in ("chunk", "exact"):
             self.b_mask = rep((torch.arange(dkv) >= g.dk).float().reshape(1, 1, 1, dkv), ttnn.float32)
+        if self.scan in ("chunk", "exact"):
             # q / k L2 norm per head on the device (the op's in-kernel norm biases |k| low, which compounds through the
             # chunk transforms): 0/1 head-block matrices for the sum of squares and its broadcast back
             blk = torch.zeros(g.qw, g.nh)
@@ -385,8 +407,6 @@ class TtGdpAttention:
         q_s = interleave(q3, g.qw)
         k_s = interleave(k, g.qw)
         v_s = interleave(v, g.nh * g.dv)
-        v_aug = ttnn.matmul(v_s, self.place, dtype=ttnn.bfloat16, memory_config=dram, compute_kernel_config=self.mm_cfg)
-        ttnn.deallocate(v_s)
 
         # g = max(-exp(A_log) softplus(a + dt_bias), lower) on j = 0, 0 on j > 0; beta = sigmoid(b) (fp32)
         a = ttnn.slice(gb, [0, 0, 0, 0], [1, 1, rows, self.gbw], memory_config=dram)
@@ -403,8 +423,14 @@ class TtGdpAttention:
         g_s = ttnn.slice(interleave(gg, 32), [0, 0, 0], [1, steps, g.nh], memory_config=dram)
         beta_s = ttnn.slice(interleave(beta, 32), [0, 0, 0], [1, steps, g.nh], memory_config=dram)
 
+        if self.scan == "exact":
+            u, o0, fin = self._chunks_exact(q_s, k_s, v_s, g_s, beta_s)
+            return self._finish_scan(u, o0, fin, st, actual_start, gate, new_conv)
+        v_aug = ttnn.matmul(v_s, self.place, dtype=ttnn.bfloat16, memory_config=dram, compute_kernel_config=self.mm_cfg)
+        ttnn.deallocate(v_s)
         if self.scan == "chunk":
-            return self._finish_chunked(q_s, k_s, v_aug, g_s, beta_s, st, actual_start, gate, new_conv)
+            u, o0, fin = self._chunks_op(q_s, k_s, v_aug, g_s, beta_s)
+            return self._finish_scan(u, o0, fin, st, actual_start, gate, new_conv)
 
         # the row's transform: S'_0 = [I | 0] on v' = [0 | v] -> o' = [U | O0], final [A | B]
         o_aug, fin = ttnn.transformer.chunk_gated_delta_rule(
@@ -542,9 +568,9 @@ class TtGdpAttention:
         ttnn.deallocate(y)
         return out
 
-    def _l2norm_heads(self, x):
-        """x [1, S, nh dk] bf16 -> [nc, 32, nh, dk] bf16, every head's row divided by sqrt(sum x^2 + eps) in fp32
-        (squares and rsqrt on the SFPU, the head sums as exact hi / lo matmuls), rounded once to bf16."""
+    def _l2norm_heads(self, x, dtype=ttnn.bfloat16):
+        """x [1, S, nh dk] bf16 -> [nc, 32, nh, dk] ``dtype``, every head's row divided by sqrt(sum x^2 + eps) in fp32
+        (squares and rsqrt on the SFPU, the head sums as exact hi / lo matmuls), rounded once to ``dtype``."""
         g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
         xf = ttnn.typecast(x, ttnn.float32, memory_config=dram)
         ttnn.deallocate(x)
@@ -558,8 +584,11 @@ class TtGdpAttention:
         xn = ttnn.multiply(xf, rse, memory_config=dram)
         ttnn.deallocate(xf)
         ttnn.deallocate(rse)
-        x16 = ttnn.typecast(xn, ttnn.bfloat16, memory_config=dram)
-        ttnn.deallocate(xn)
+        if dtype == ttnn.float32:
+            x16 = xn
+        else:
+            x16 = ttnn.typecast(xn, dtype, memory_config=dram)
+            ttnn.deallocate(xn)
         r = ttnn.to_layout(x16, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
         ttnn.deallocate(x16)
         r = ttnn.reshape(r, (self.nc, 32, g.nh, g.dk))
@@ -580,7 +609,150 @@ class TtGdpAttention:
         ttnn.deallocate(bx)
         return out
 
-    def _finish_chunked(self, q_s, k_s, v_aug, g_s, beta_s, st, actual_start, gate, new_conv):
+    def _heads_major(self, x, width):
+        """[1, S, nh width] -> [nc, nh, 32, width] (chunk, head, step in chunk), same dtype."""
+        g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
+        r = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        ttnn.deallocate(x)
+        r = ttnn.reshape(r, (self.nc, 32, g.nh, width))
+        t = ttnn.to_layout(r, ttnn.TILE_LAYOUT, memory_config=dram)
+        ttnn.deallocate(r)
+        out = ttnn.permute(t, (0, 2, 1, 3), memory_config=dram)
+        ttnn.deallocate(t)
+        return out
+
+    def _per_step(self, x, col: bool):
+        """[1, S, nh] fp32 -> its rows [nc, nh, 1, 32], or columns [nc, nh, 32, 1] (one value per step in chunk)."""
+        g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
+        t = ttnn.reshape(x, (self.nc, 32, g.nh))
+        tr = ttnn.transpose(t, -2, -1, memory_config=dram)  # [nc, nh, 32]
+        row = ttnn.reshape(tr, (self.nc, g.nh, 1, 32))
+        if not col:
+            return row
+        out = ttnn.transpose(row, -2, -1, memory_config=dram)
+        ttnn.deallocate(row)
+        return out
+
+    def _chunks_exact(self, q_s, k_s, v_s, g_s, beta_s):
+        """Every 32-step chunk's transform from S_in in fp32 (exact hi / lo matmuls), per (chunk, head):
+            gam = cumsum(g), E_ij = exp(gam_i - gam_j) (i >= j), N = -strict_lower(beta_i k_i.k_j E_ij),
+            T = (I - N)^-1 blockwise: T = I; T += T (N o m_b) T for b = 1, 2, 4, 8, 16
+            u = T (beta v), w = T (beta e^gam k), M = (q k^T) * E (q scaled by dk^-1/2)
+            outputs o = O0 + U S_in: U = e^gam q - M w, O0 = M u
+            S_out = A S_in + B: A = e^gam_C I - Kd^T w, B = Kd^T u, Kd = e^(gam_C - gam) k
+        Returns U [nc, nh, 32, dk], O0 [nc, nh, 32, dv], [A | B] [nc, nh, dk, dk + dv] (all fp32)."""
+        g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
+        nc, C = self.nc, 32
+
+        def mul(a, b):
+            return ttnn.multiply(a, b, memory_config=dram)
+
+        def free(*ts):
+            for t in ts:
+                ttnn.deallocate(t)
+
+        q = self._l2norm_heads(q_s, ttnn.float32)  # [nc, 32, nh, dk]
+        k = self._l2norm_heads(k_s, ttnn.float32)
+        q = ttnn.permute(q, (0, 2, 1, 3), memory_config=dram)
+        k_ = ttnn.permute(k, (0, 2, 1, 3), memory_config=dram)  # [nc, nh, 32, dk]
+        ttnn.deallocate(k)
+        k = k_
+        qs = ttnn.multiply(q, float(g.dk**-0.5), memory_config=dram)
+        ttnn.deallocate(q)
+        v16 = self._heads_major(v_s, g.dv)
+        v = ttnn.typecast(v16, ttnn.float32, memory_config=dram)  # [nc, nh, 32, dv]
+        ttnn.deallocate(v16)
+
+        # gam = cumsum of g within the chunk, its columns, the decay matrix E. Not a matmul with upper ones: the
+        # FPU's accumulation keeps ~2^-13 of the partial sums, and gam reaches ~-200 (2.5 % in every decay)
+        g_row = self._per_step(g_s, col=False)
+        ttnn.deallocate(g_s)
+        gam_row = ttnn.cumsum(ttnn.reshape(g_row, (nc, g.nh, C)), dim=-1)  # [nc, nh, 32] fp32 adds
+        ttnn.deallocate(g_row)
+        gam_row = ttnn.reshape(gam_row, (nc, g.nh, 1, C))
+        gam_col = ttnn.transpose(gam_row, -2, -1, memory_config=dram)  # [nc, nh, 32, 1]
+
+        def exp_neg(t):
+            """exp of a log-decay (<= 0): a chunk's cumulative decay reaches ~-200 (g >= -20 per token), below fp32's
+            normal range, where the SFPU exp is not 0; floored at -80 (e^-80 ~ 2e-35, a zero in every use)."""
+            c = ttnn.clamp(t, min=EXP_FLOOR, max=0.0, memory_config=dram)
+            out = ttnn.exp(c, memory_config=dram)
+            ttnn.deallocate(c)
+            return out
+
+        d = ttnn.subtract(gam_col, gam_row, memory_config=dram)  # [nc, nh, 32, 32] gam_i - gam_j
+        ed = exp_neg(d)  # the upper triangle (> 0) clamps to 0 and is masked
+        ttnn.deallocate(d)
+        E = mul(ed, self.tril_c)
+        ttnn.deallocate(ed)
+        egam = exp_neg(gam_col)  # [nc, nh, 32, 1]
+        gam_last = ttnn.slice(gam_col, [0, 0, C - 1, 0], [nc, g.nh, C, 1], memory_config=dram)  # [nc, nh, 1, 1]
+        dl = ttnn.subtract(gam_last, gam_col, memory_config=dram)
+        edl = exp_neg(dl)  # e^(gam_C - gam) [nc, nh, 32, 1]
+        egl = exp_neg(gam_last)  # [nc, nh, 1, 1]
+        free(gam_row, gam_col, gam_last, dl)
+        beta = self._per_step(beta_s, col=True)  # [nc, nh, 32, 1]
+        ttnn.deallocate(beta_s)
+
+        # T = (I - N)^-1, N = -strict_lower(beta_i (k k^T)_ij E_ij)
+        kt = ttnn.transpose(k, -2, -1, memory_config=dram)  # [nc, nh, dk, 32]
+        kk = self._mm(k, kt)
+        ttnn.deallocate(kt)
+        n = mul(mul(kk, beta), mul(E, self.neg_stril_c))
+        ttnn.deallocate(kk)
+        # blockwise: with T the inverse of the diagonal b-blocks, the 2b-blocks' inverse is T + T (N o m_b) T (m_b: the
+        # lower-left b x b quarter of every 2b-block). Its intermediates stay bounded by |T|, unlike the product of
+        # nilpotent powers, whose cancelling terms amplify the matmuls' rounding (T rel 0.005 on the layer-4 input)
+        tinv = ttnn.clone(self.eye_c, memory_config=dram)
+        for m in self.wy_masks:
+            nm = mul(n, m)
+            tn = self._mm(tinv, nm)
+            ttnn.deallocate(nm)
+            tnt = self._mm(tn, tinv)
+            ttnn.deallocate(tn)
+            t2 = ttnn.add(tinv, tnt, memory_config=dram)
+            free(tinv, tnt)
+            tinv = t2
+        ttnn.deallocate(n)
+
+        bv = mul(v, beta)
+        ttnn.deallocate(v)
+        u = self._mm(tinv, bv)  # [nc, nh, 32, dv]
+        ttnn.deallocate(bv)
+        bek = mul(k, mul(beta, egam))
+        w = self._mm(tinv, bek)  # [nc, nh, 32, dk]
+        free(bek, tinv, beta)
+
+        # outputs: M = (q k^T) * E; U = e^gam q - M w; O0 = M u
+        kt = ttnn.transpose(k, -2, -1, memory_config=dram)
+        qk = self._mm(qs, kt)
+        ttnn.deallocate(kt)
+        M = mul(qk, E)
+        free(qk, E)
+        mw = self._mm(M, w)
+        eq = mul(qs, egam)
+        U = ttnn.subtract(eq, mw, memory_config=dram)
+        free(mw, eq, qs, egam)
+        O0 = self._mm(M, u)
+        ttnn.deallocate(M)
+
+        # the chunk's transform: A = e^gam_C I - Kd^T w, B = Kd^T u
+        kd = mul(k, edl)
+        free(k, edl)
+        kdt = ttnn.transpose(kd, -2, -1, memory_config=dram)  # [nc, nh, dk, 32]
+        ttnn.deallocate(kd)
+        kw = self._mm(kdt, w)
+        ei = mul(self.eye_k, egl)  # [nc, nh, dk, dk]
+        A = ttnn.subtract(ei, kw, memory_config=dram)
+        free(kw, ei, egl, w)
+        B = self._mm(kdt, u)
+        free(kdt, u)
+        fin = ttnn.concat([A, B], dim=3, memory_config=dram)
+        free(A, B)
+        return U, O0, fin
+
+    def _chunks_op(self, q_s, k_s, v_aug, g_s, beta_s):
+        """Every 32-step chunk's transform by chunk_gated_delta_rule from [I | 0] on v' = [0 | v]: U, O0, [A | B]."""
         g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
         nc, C, dkv = self.nc, 32, g.dk + g.dv
         # every 32-step chunk from [I | 0]: o' [nc nh, C, dk + dv] (chunk-major), its transform [nc, nh, dk, dk + dv];
@@ -620,8 +792,18 @@ class TtGdpAttention:
         if len(os_) > 1:
             for t in os_ + fins:
                 ttnn.deallocate(t)
+        o_c = ttnn.reshape(o_c, (nc, g.nh, C, dkv))
+        u = ttnn.slice(o_c, [0, 0, 0, 0], [nc, g.nh, C, g.dk], memory_config=dram)
+        o0 = ttnn.slice(o_c, [0, 0, 0, g.dk], [nc, g.nh, C, dkv], memory_config=dram)
+        ttnn.deallocate(o_c)
+        return u, o0, ttnn.reshape(fin, (nc, g.nh, g.dk, dkv))
+
+    def _finish_scan(self, u, o0, fin, st, actual_start, gate, new_conv):
+        """Per-chunk U, O0, [A | B] -> the scan over the row's chunks, the SP chain, the kept outputs, _output."""
+        g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
+        nc, dkv = self.nc, g.dk + g.dv
         # inclusive scan: P_n = T_n o ... o T_0 (Hillis-Steele, log2(nc) levels)
-        P = ttnn.reshape(fin, (nc, g.nh, g.dk, dkv))
+        P = fin
         d = 1
         while d < nc:
             later = ttnn.slice(P, [d, 0, 0, 0], [nc, g.nh, g.dk, dkv], memory_config=dram)
@@ -668,10 +850,6 @@ class TtGdpAttention:
         ttnn.deallocate(r)
         ttnn.deallocate(entry)
         # outputs: o = O0 + U S_entry per chunk, then the kept sub-steps (3t + 2)
-        o_c = ttnn.reshape(o_c, (nc, g.nh, C, dkv))
-        u = ttnn.slice(o_c, [0, 0, 0, 0], [nc, g.nh, C, g.dk], memory_config=dram)
-        o0 = ttnn.slice(o_c, [0, 0, 0, g.dk], [nc, g.nh, C, dkv], memory_config=dram)
-        ttnn.deallocate(o_c)
         us = self._mm(u, entries)
         ttnn.deallocate(u)
         ttnn.deallocate(entries)
