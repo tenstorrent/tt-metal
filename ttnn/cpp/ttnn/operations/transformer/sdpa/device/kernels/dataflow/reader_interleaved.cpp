@@ -750,7 +750,12 @@ void kernel_main() {
                 // Chunked: q_chunk already holds the chunk start offset; at a long prefix every Q chunk (light zigzag
                 // halves too) reads nearly the whole cache, so every one shares it.
                 const uint32_t chain_q_off = is_chunked ? chunked_q_chunk_offset : 0;
-                if (in_chain_head && !is_sink && q_iter < next_core_q_chunks) {
+                // Below a 16K-token prefix the relay costs more than the reads it saves (Blackhole, hd 512, 4096 rows:
+                // +0.6 ms at prefix 0, +0.4 at 4096, -0.9 at 20480, -4.3 at 61440). Sender and receiver see the same
+                // chunk start, so both skip together.
+                constexpr uint32_t kChunkedChainMinPrefixTiles = 16384 / tt::constants::TILE_HEIGHT;
+                const bool chain_this_chunk = !is_chunked || chain_q_off * Sq_chunk_t >= kChunkedChainMinPrefixTiles;
+                if (chain_this_chunk && in_chain_head && !is_sink && q_iter < next_core_q_chunks) {
                     const uint32_t q_next = decompose_global_q_index(
                                                 next_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
                                                 .q_chunk;
@@ -758,7 +763,7 @@ void kernel_main() {
                         fwd_chunks = std::min(needed(q_chunk), needed(q_next + chain_q_off));
                     }
                 }
-                if (in_chain_head && !is_injector && (is_chunked || q_chunk >= q_num_chunks / 2) &&
+                if (chain_this_chunk && in_chain_head && !is_injector && (is_chunked || q_chunk >= q_num_chunks / 2) &&
                     q_iter < prev_seg_count) {
                     const uint32_t q_prev = decompose_global_q_index(
                                                 prev_seg_global_start + q_iter, q_num_chunks, NQH, use_zigzag_balancing)
