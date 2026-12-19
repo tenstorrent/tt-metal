@@ -92,8 +92,8 @@ def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_pr
         dcp.step_dir_name(4, "run"),
         dcp.step_dir_name(9, "run"),
     ]
-    assert io.latest(str(tmp_path / "missing")) is None
-    assert io.latest(str(tmp_path), "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
+    assert io.latest(tmp_path / "missing") is None
+    assert io.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
 
 
 def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch, expect_error):
@@ -110,6 +110,11 @@ def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch,
 
     monkeypatch.setattr(dcp, "read_header", lambda _d: {"step": True})
     with expect_error(ValueError, "must be an int"):
+        io.load(trainer, tmp_path)
+    assert not loaded
+
+    monkeypatch.setattr(dcp, "read_header", lambda _d: {"step": -1})
+    with expect_error(ValueError, "non-negative"):
         io.load(trainer, tmp_path)
     assert not loaded
 
