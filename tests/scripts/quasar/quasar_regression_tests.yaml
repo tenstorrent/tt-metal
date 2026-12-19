@@ -1074,6 +1074,14 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Float32 col-broadcast subtract, then a multiply that reuses the 32-bit Dest result through SrcB,
+  # with the broadcast and SrcA operands loaded once for all 128 tiles.
+  - filter: "LLKMeshDeviceFixtureSlowDispatchOnly.TensixBinaryComputeColBroadcastThenDestReuseSrcB"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite
   # and the tiny-tile matmul suite (every shape through the MOP and no-MOP kernels). MxFp4x2 is on
   # LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block single-tile matmul skip on Quasar.
