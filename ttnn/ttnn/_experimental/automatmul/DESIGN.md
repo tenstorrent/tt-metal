@@ -15036,6 +15036,13 @@ captures (m2048's two ABBA records 556.1 / 500.8 in one run; dt_up 200.2 on 2961
 new are stable to 0.1 %): its to_layout's addresses against the matmul's output, not priced (§4 NAT21-2). Tiled alone
 prices within 2 % on the big cells (m2048 438.2 / 446.7, dt_up 172.8 / 170.5, m256 104.5 / 103.6).
 
+Debug hook 2D_NATW=force (NAT21, planner natw_forced; A / B and offline audits only): wherever R2D's natural-order read
+is planned (an L1-sharded output; nat20: a row-major output), it is taken whenever it has a plan. INT's krn audit never
+built a natw program (its chunk config dropped Cfg::natw, and the sharded calls passed no out_sg); the forced cases
+(scratchpad/nat21/krn/cases_natw.txt, harness scratchpad/nat21/krn_audit_rm.cpp: natw carried, out_sg passed, KRN_RM)
+build 6 / 8 natw programs on the head (fabric off / on) and 11 on nat20 3505d401ecc, the chunked rm_m2048 included: all
+doors OK, rvl SAFE, fence OK.
+
 Orders, new / old measured (296146 | 296287) against priced (offline rmr, harness pharn_hrv rm=1 rmroutes=1): m32
 0.993 | 0.998 / 0.972, m256 0.990 | 0.992 / 0.983, m2048 1.041 | 1.085 / 1.156, m1000 0.775 | 0.788 / 0.990, q27 1.009 |
 1.007 / 1.005, notra 0.992 | 0.992 / 0.952, dt_up 1.167 | 0.989 / 1.158, il_head 0.976 | 0.976 / 0.974, il_head prep

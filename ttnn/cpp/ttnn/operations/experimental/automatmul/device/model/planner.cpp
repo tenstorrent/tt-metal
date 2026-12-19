@@ -44,6 +44,17 @@ bool natw_enabled() {
     }
     return on;
 }
+// NAT21: debug hook 2D_NATW=force: wherever the natural-order read is planned, take it whenever it has a plan, not only
+// when it prices lower (the offline door audits' natw cases, scratchpad/nat21/krn/cases_natw.txt; A / B only)
+bool natw_forced() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_NATW", "") == "force";
+        gen = g;
+    }
+    return on;
+}
 // L1 bytes the 2D / 1D / ROWS circular buffers may use per core (the call's free CB room caps it further). Measured:
 // CAT L1-3, CB integrity verified at 512-1400 KB on all 110 cores. DESIGN §1.5, §2.3 "Budget 1400 KB".
 constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
@@ -298,7 +309,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
                                    cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget, w_.tb,
                                    bound, hw::act_cyc_arg(epi_.act), 1, kn);
-            if (rn && (!r || rn->first < r->first * (1.0 - TIE))) {
+            if (rn && (natw_forced() || !r || rn->first < r->first * (1.0 - TIE))) {
                 for (auto& ch : rn->second) {
                     ch.cfg.natw = true;
                 }
