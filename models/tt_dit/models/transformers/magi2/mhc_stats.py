@@ -174,7 +174,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     assert post.padded_shape[-2] == rp and post.padded_shape[-1] == TILE and post_off + n <= post.shape[-1]
     assert list(y.padded_shape)[-2:] == [rp, k // n], y.padded_shape
     rt, ct, wt = rp // TILE, k // (n * TILE), pp[-1] // TILE
-    assert 1 <= wt <= 3 and n == 4 and post_off % 2 == 0, (pp, n, post_off)  # the kernel's mix: 4 streams
+    # the kernel's mix: 4 streams, h_post's 4 columns within a face's 16 from a multiple of 4
+    assert 1 <= wt <= 3 and n == 4 and post_off % 4 == 0 and post_off + n <= 16, (pp, n, post_off)
     device = s.device()
     grid = device.compute_with_storage_grid_size()
     ncores = grid.x * grid.y

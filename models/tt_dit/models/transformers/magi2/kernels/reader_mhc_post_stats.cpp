@@ -15,12 +15,6 @@
 #include "work_split.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
-namespace {
-FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
-    return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
-}
-}  // namespace
-
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t y_addr = get_common_arg_val<uint32_t>(1);
@@ -122,19 +116,23 @@ void kernel_main() {
         const uint32_t col_base = get_write_ptr(cb_col);
         {
             DeviceZoneScopedN("PSR-BUILD");
+            // per row t: the 4 coefficients are columns off ... off + 3 of face (t / 16, 0) (off % 4 == 0, off + 3 < 16):
+            // two aligned 32-bit words (coefficients 0 | 1, 2 | 3), each stored 8 times into its face row (unrolled
+            // stores: the build is RISC-V instruction bound)
             for (uint32_t k = 0; k < N_COL; ++k) {
                 volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
                 const uint32_t off = (k < N) ? k * N : POST_OFF;
                 volatile tt_l1_ptr uint32_t* dst =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
                 for (uint32_t t = 0; t < 32; ++t) {
-                    for (uint32_t fc = 0; fc < 2; ++fc) {
-                        // columns off + 2 fc (even) and + 1: one aligned 32-bit word of the face row
-                        const uint32_t word = src[tile_word(t, off + 2 * fc) >> 1];
-                        const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
-                        for (uint32_t w = 0; w < 8; ++w) {
-                            dst[base + w] = word;
-                        }
+                    volatile tt_l1_ptr uint32_t* row = src + (((t >> 4) * 2 * 256 + (t & 15) * 16 + off) >> 1);
+                    const uint32_t w0 = row[0], w1 = row[1];
+                    volatile tt_l1_ptr uint32_t* d0 = dst + ((t >> 4) * 2) * 128 + (t & 15) * 8;
+                    volatile tt_l1_ptr uint32_t* d1 = d0 + 128;
+#pragma GCC unroll 8
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        d0[w] = w0;
+                        d1[w] = w1;
                     }
                 }
             }
