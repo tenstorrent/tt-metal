@@ -178,6 +178,7 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
 constexpr bool EXP_KLNX3 = NAMED("EXP_KLNX3") != 0;  // klnx with 3 bf16 parts (opt-in)
+constexpr bool EXP_KX = NAMED("EXP_KX") != 0;  // kring: spill only the keys past the ring (opt-in)
 // mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
 // fp32 (biased at t < 32). Default since mqa_r7e at 6be4517dda7 (NEMO_MQA_EXP=nor7even: the old rounding)
 constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
@@ -1195,10 +1196,14 @@ void kernel_main() {
         const uint32_t ntiles = (ngroups + 31) / 32;
         const bool nsp = EXP_NSPLIT && ngroups >= NSP_MIN;  // NCRISC takes key columns 16..31 (same test as NCRISC's)
         const bool spill = KRING && ngroups * 32 > KR;    // kring: this user's keys go through the ring to DRAM
+        // EXP_KX (spilled): score tiles 0 .. KXR / 1024 - 1 stay in the ring's first KXR keys; later tiles go through
+        // the last 1024 keys (one tile, then DRAM page offset b 1024), and the scans stream only those back
+        constexpr uint32_t KXR = KR - 1024;
+        constexpr uint32_t KXT = KXR / 1024;
         const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * KBY};
         const uint32_t kpage = u * G + g;
         for (uint32_t b = 0; b < ntiles; ++b) {
-            if (spill && b >= KR / 1024) {
+            if (spill && b >= (EXP_KX ? KXT + 1 : KR / 1024)) {
                 noc_async_writes_flushed();  // the ring slot's previous tile left for DRAM
             }
             cb_wait_front(cb_scores, 1);
@@ -1208,7 +1213,10 @@ void kernel_main() {
                 for (uint32_t r = 0; r < 16; ++r) {
                     const uint32_t i = b * 32 + (f >> 1) * 16 + r;
                     if (i >= ngroups) break;  // rows past the owned groups: no keys
-                    key_t* kr = keys + (spill ? ((i * 32) & (KR - 1)) : i * 32) + (f & 1) * 16;
+                    key_t* kr = keys +
+                                (spill ? (EXP_KX ? (b < KXT ? i * 32 : KXR + ((i * 32) & 1023)) : ((i * 32) & (KR - 1)))
+                                       : i * 32) +
+                                (f & 1) * 16;
                     const uint32_t* src = sp + f * 256 + r * 16;
                     const uint32_t lim = (g + i * G == jlast) ? lim_last : 32;
                     const uint32_t c0 = (f & 1) * 16;
@@ -1248,10 +1256,12 @@ void kernel_main() {
                 }
             }
             cbarrier();
-            if (spill) {  // this tile's 1024 keys -> the DRAM page (the stores have landed: read the last back)
-                const uint32_t src = reinterpret_cast<uint32_t>(keys) + ((b * 1024) & (KR - 1)) * KBY;
+            if (spill && !(EXP_KX && b < KXT)) {  // this tile's 1024 keys -> the DRAM page (the stores have landed:
+                                                  // read the last back)
+                const uint32_t slot = EXP_KX ? KXR : ((b * 1024) & (KR - 1));
+                const uint32_t src = reinterpret_cast<uint32_t>(keys) + slot * KBY;
                 const uint32_t il = (b * 32 + 31 < ngroups ? b * 32 + 31 : ngroups - 1) * 32 + 31;  // last key stored
-                (void)reinterpret_cast<volatile key_t*>(keys)[il & (KR - 1)];
+                (void)reinterpret_cast<volatile key_t*>(keys)[EXP_KX ? KXR + (il & 1023) : (il & (KR - 1))];
                 noc_async_write(src, dk.get_noc_addr(kpage, b * 1024 * KBY), 1024 * KBY);
             }
             if (nsp) {
@@ -1293,6 +1303,10 @@ void kernel_main() {
                 }
             }
         }
+        if (EXP_KX && KDUMP && carg(A_DBGK) && spill) {  // debug: the resident tiles into the page too
+            noc_async_write(dm(o_keys), dk.get_noc_addr(kpage), KXR * KBY);
+            noc_async_write_barrier();
+        }
         if (KDUMP && carg(A_DBGK) && !spill) {
             for (uint32_t n = ngroups * 32; n < KR; ++n) keys[n] = 0;  // not keys (debug dump only)
             if (keys != reinterpret_cast<key_t*>(dm(o_keys))) {
@@ -1324,6 +1338,30 @@ void kernel_main() {
         auto scan = [&](auto&& fn) {  // words of KPW keys (16-bit: 2, sel24: 1)
             if (!spill) {
                 run(keys32, 0, nkeys / KPW, fn);
+                return;
+            }
+            if constexpr (EXP_KX) {  // resident keys from L1, the rest streamed through the slot's halves
+                run(keys32, 0, KXR / KPW, fn);
+                constexpr uint32_t HX = 512;
+                const uint32_t slot = reinterpret_cast<uint32_t>(keys) + KXR * KBY;
+                const uint32_t nx = nkeys - KXR;
+                const uint32_t nch = (nx + HX - 1) / HX;
+                auto issue = [&](uint32_t c) {
+                    const uint32_t nk = (nx - c * HX) < HX ? (nx - c * HX) : HX;
+                    noc_async_read(dk.get_noc_addr(kpage, (KXR + c * HX) * KBY), slot + (c & 1) * HX * KBY, nk * KBY);
+                };
+                issue(0);
+                for (uint32_t c = 0; c < nch; ++c) {
+                    noc_async_read_barrier();
+                    if (smark) tr.mark(0x7C);
+                    if (c + 1 < nch) issue(c + 1);
+                    invalidate_l1_cache();
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(slot + (c & 1) * HX * KBY);
+                    const uint32_t nk = (nx - c * HX) < HX ? (nx - c * HX) : HX;
+                    run(w, (KXR + c * HX) / KPW, nk / KPW, fn);
+                }
+                if (smark) tr.mark(0x7D);
+                smark = false;
                 return;
             }
             constexpr uint32_t HK = KR / 2;
