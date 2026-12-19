@@ -4,6 +4,8 @@
 
 #include "moe_routing_device_operation.hpp"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -973,13 +975,22 @@ ProgramDescriptor routed_combine_descriptor(
         {"row_slots", 2 * row_chunks},
     };
 
-    auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});
+    // EXPERIMENT (per process, not hashed): MOE_COMBINE_NOC=1 swaps the reader's and writer's NoCs
+    const char* noc_env = std::getenv("MOE_COMBINE_NOC");
+    const bool swap_nocs = noc_env != nullptr && noc_env[0] == '1';
+    KernelDescriptor::ConfigDescriptor reader_config = ReaderConfigDescriptor{};
+    KernelDescriptor::ConfigDescriptor writer_config = WriterConfigDescriptor{};
+    if (swap_nocs) {
+        reader_config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0};
+        writer_config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1};
+    }
+    auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, reader_config);
     for (auto* b : {t.combine_row_index.buffer(), t.weights.buffer(), y.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
     reader.emplace_common_runtime_args({t.combine_row_index.buffer(), t.weights.buffer(), y.buffer()});
 
-    auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, WriterConfigDescriptor{});
+    auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, writer_config);
     TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(out.buffer());
