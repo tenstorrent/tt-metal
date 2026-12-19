@@ -342,6 +342,14 @@ prefill_batch_diag (c433b85): block 0's mixer output is identical; the first dif
 rounding (all-reduce: direct one-shot below 512 KB per chip vs ring), amplified by MoE routing. NEMOCHONK_PREFILL_ROWINV=1
 (opt-in, 095e683 + MoE c420fe0): ring all-reduce at every size, T-independent matmul K blocking (DenseFFN, MoE).
 Pending: pbatch_rowinv3. Also pending: the per-row mixer slice at offset o is keyed on o (a program per offset).
+Served gap (B=16 bench at the RC config): TTFT mean 1.70 s at 128-token prompts, serial per-row prefill
+(prefill_batch3: burst 16 x 128 per-row 1.30 s; a fresh 2048-token prefill 0.265 s). Floor of one batched
+16 x 128 call (tools/roofline.py prefill --len 2048): FPU 0.029 s (hifi2, 950 MHz), weights 25.1 GB/chip if every
+expert is touched -> 0.049 s, so ~0.05 s; per-row serial has 16 x 0.049 = 0.79 s of weight reads alone. Expected
+batched: ~0.3-0.4 s for 16 x 128 (the 2048-token time plus per-row mixer slices), TTFT mean ~0.5 s.
+Build estimate 6 h: row invariance (pbatch_rowinv4 decides ROWINV=1, 1 h), mixer slice offset as a runtime argument
+instead of a program per offset (1.5 h), adapter batches a prefill call's rows (total tokens bucketed, warm-up
+coverage, 0 post-warm-up programs; 2 h), served checks (batched vs solo bound, determinism probe, bench; 1.5 h).
 
 ## Decode B=16 inactive rows (rc_decode3)
 test_decode_step's inactive phase (free-running, odd rows -1 one step then resumed) failed its KL max < 0.05 bound at
