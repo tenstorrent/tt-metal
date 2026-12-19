@@ -322,7 +322,7 @@
 </dt>
 <dd>
 <p>Performs element-wise computation of sigmoid on each element of a tile in DST register at index tile_index. The DST register buffer must be in acquired state via <em>acquire_dst</em> call. This call is blocking and is only available on the compute engine.</p>
-<p>Call sigmoid_tile_init immediately before: another SFPU op’s init in between overwrites the programmable constants (vConstFloatPrgm0..2) this op reads.</p>
+<p>Call sigmoid_tile_init immediately before: another SFPU op’s init in between overwrites the programmable constants (vConstFloatPrgm0..2) this op reads. On Quasar the op reads no programmable constants; the init programs SFPLOADMACRO sequence 0, macro templates 4 and 5 and MACRO_CTRL, which the signbit and exp inits overwrite.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">

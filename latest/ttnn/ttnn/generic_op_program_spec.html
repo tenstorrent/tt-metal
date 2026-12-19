@@ -502,8 +502,9 @@ could give two different programs the same cache entry.</p>
 and arrays it declares, each array with its declared length, each tensor parameter gets a tensor from <code class="docutils literal notranslate"><span class="pre">io_tensors</span></code>
 that matches it, each GlobalSemaphore parameter gets a global semaphore on the MeshDevice the program runs on, and each
 dataflow buffer (DFB) size override names a buffer of the spec, at most once and with no size of 0. Whether every node
-got its values is checked on later calls only when <code class="docutils literal notranslate"><span class="pre">ttnn.CONFIG.validate_program_args</span></code> is on, which it is not by
-default; with it off, a node that a later call leaves out keeps its previous values. A DFB size override in
+got its values is checked on later calls only when <code class="docutils literal notranslate"><span class="pre">ttnn.CONFIG.validate_program_args</span></code> is on (on by default in
+builds with <code class="docutils literal notranslate"><span class="pre">DEBUG</span></code> defined, including <code class="docutils literal notranslate"><span class="pre">Debug</span></code> and <code class="docutils literal notranslate"><span class="pre">RelWithDebInfo</span></code>, off otherwise, including <code class="docutils literal notranslate"><span class="pre">Release</span></code>); with it off,
+a node that a later call leaves out keeps its previous values. A DFB size override in
 <code class="docutils literal notranslate"><span class="pre">ProgramRunArgs.dfb_run_overrides</span></code> stays in effect for later calls that reuse the cached program, including calls with
 an equal spec from other code, until a call changes it. <code class="docutils literal notranslate"><span class="pre">prepare_generic_op</span></code> with a program that is already cached
 applies its run args to it the same way, even if the preparation then fails.</p>

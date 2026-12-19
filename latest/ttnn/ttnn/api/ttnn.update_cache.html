@@ -346,10 +346,10 @@
 :param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input</span></code>: The token tensor to be written to the cache.
 :type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input</span></code>: ttnn.Tensor
 :param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">update_idx</span></code>: The cache sequence position, less than <code class="docutils literal notranslate"><span class="pre">cache.padded_shape[-2]</span></code>.
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">update_idx</span></code>: int
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">batch_offset</span></code>: The batch_offset into the cache tensor. Default = 0 .
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">batch_offset</span></code>: int</p>
-<p>:keyword * <code class="xref py py-attr docutils literal notranslate"><span class="pre">compute_kernel_config</span></code> Optional[DeviceComputeKernelConfig]:</p>
+:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">update_idx</span></code>: int</p>
+<p>:keyword * <code class="xref py py-attr docutils literal notranslate"><span class="pre">batch_offset</span></code>: The batch_offset into the cache tensor. Default = 0 .
+:kwtype * <code class="xref py py-attr docutils literal notranslate"><span class="pre">batch_offset</span></code>: int
+:keyword * <code class="xref py py-attr docutils literal notranslate"><span class="pre">compute_kernel_config</span></code> Optional[DeviceComputeKernelConfig]:</p>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
 <div class="doctest highlight-default notranslate">
