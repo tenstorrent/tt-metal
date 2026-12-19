@@ -726,3 +726,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   Tool output (unscored) 0.52 / 80 %, with fp32 predicting <|endoftext|> at 107/245 tool samples (text behaviour).
   Not yet measured on the long-eval configuration (QSA_STREAM=1, QWEN4_PF_ROUTE_TILE=0, root 9374bd2b5c1): the job
   had taken the device before the re-point request.
+- 03:21Z ~100K accuracy rerun on the long-eval configuration (root 9374bd2b5c1, QSA_STREAM=1, GDN prologue +
+  all-reduce semaphores on, route-tile off): prefill curve (847 positions) and 300-step decode at 100352
+  **bit-identical** to the a23cd945fec run above, so its numbers (non-tool KL 0.0093, top-1 97.5 %; 64K–100K KL
+  0.0050, top-1 98.5 %) are the served-configuration numbers too (logs/acc_long_swe100k_eval.log).
