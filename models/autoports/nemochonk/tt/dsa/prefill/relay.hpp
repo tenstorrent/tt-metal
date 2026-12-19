@@ -42,8 +42,13 @@ inline uint32_t staging(uint32_t block) { return get_read_ptr(58) + PAGE * slot(
 inline uint32_t staging(uint32_t block) { return get_read_ptr(SUMS) + OFFSET + PAGE * slot(block); }
 #endif
 
+#ifdef NEMO_SPLIT_FEED
+template <class Send, class Feed>
+inline void publish(uint32_t total, uint32_t peer_arg, Send send, Feed feed) {
+#else
 template <class Send>
 inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
+#endif
     const auto ready = get_semaphore(ARRIVED);
     const auto groups = blocks(total);
     auto notify = [&](uint32_t value) {
@@ -68,6 +73,16 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
 #ifdef SCAN_EVENTS
         const auto start = ring::now();
 #endif
+#ifdef NEMO_SPLIT_FEED
+        // Bootstrap the first helper group before waiting for output.
+        // Two slots fit in SUMS. Before posting i+1, output i-1 has
+        // already been published and its helper slot retired.
+        if (!block) {
+            feed(0, false);
+            feed(0, true);
+        }
+        feed(block + 1, false);
+#endif
         // SOURCE_TILES holds exactly three blocks of sixteen pages.
         cb_wait_front(SOURCE_TILES, n * 4);
 #ifdef SCAN_EVENTS
@@ -87,6 +102,11 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
             const auto xy = get_arg_val<uint32_t>(peer_arg + j);
             noc_async_write(src + j * PAGE, get_noc_addr(xy >> 16, xy & 65535, dst), PAGE);
         }
+#ifdef NEMO_SPLIT_FEED
+        // Commit the next four input pages while this block's
+        // peer writes are in flight. The write fence still follows.
+        feed(block + 1, true);
+#endif
         // This barrier also drains the preceding notification before
         // changing the source word. No payload is visible early.
         noc_async_write_barrier();

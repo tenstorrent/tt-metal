@@ -7,6 +7,9 @@
 #include "ring.hpp"
 #ifdef RELAY_RING
 #include "relay.hpp"
+#ifdef NEMO_SPLIT_FEED
+#include "split_feed.hpp"
+#endif
 #ifdef NEMO_CHAIN_RELAY
 #include "chain.hpp"
 #endif
@@ -152,6 +155,32 @@ void kernel_main() {
 #ifdef RELAY_RING
 #ifdef NEMO_CHAIN_RELAY
     chain::publish(2 * count_pairs, 6 + 3 * packets);
+#elif defined(NEMO_SPLIT_FEED)
+    const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
+    static_assert(ia.is_dram && !ia.is_sharded);
+    const split_feed::Plan plan(shard, 2 * count_pairs);
+    auto feed = [&](uint32_t group, bool commit) {
+        if (group >= plan.blocks) {
+            return;
+        }
+        constexpr auto tiles = split_feed::WIDTH * 4;
+        if (commit) {
+            noc_async_read_barrier();
+            cb_push_back(split_feed::SIDE, tiles);
+            return;
+        }
+        cb_reserve_back(split_feed::SIDE, tiles);
+        const auto base = get_write_ptr(split_feed::SIDE);
+        for (uint32_t i = 0; i < split_feed::WIDTH; ++i) {
+            const auto logical = stream_keys.logical(32 * (plan.secondary(group) + i));
+            const auto index = words(pt)[logical / block] * block + logical % block;
+            for (uint32_t j = 0; j < 8; ++j) {
+                const auto bank = (shard + j) & 7;
+                noc_async_read_one_packet(ik.get_noc_addr(index + bank), base + i * relay::PAGE + bank * 1024, 1024);
+            }
+        }
+    };
+    relay::publish(2 * count_pairs, 6 + 3 * packets, send, feed);
 #else
     relay::publish(2 * count_pairs, 6 + 3 * packets, send);
 #endif

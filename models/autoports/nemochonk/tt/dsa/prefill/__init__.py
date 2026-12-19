@@ -214,6 +214,7 @@ def bind(
     short_chain=False,
     feed_ahead=False,
     resident_four=False,
+    split_feed=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -316,6 +317,11 @@ def bind(
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
+    if split_feed:
+        assert feed_ahead and peer_signals and aligned_loaders and relay_ring
+        assert not (chain_relay or short_chain or dual_ring or relay_pilot or pilot_burst or share_startup)
+        assert (tokens, n, queries, shards, ring_pairs, ranks) == (512, 96, 8, 6, 3, 4)
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
     if feed_ahead:
         assert relay_ring and ring_pairs == 3 and shared_tiles
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
@@ -664,6 +670,11 @@ def bind(
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
+    if split_feed:
+        # On loaders SUMS is free until both inputs have been
+        # tilized and the last relay transfer has drained. The
+        # two raw slots and the subsequent W2 alias never overlap.
+        aliases[20].append(44)
     if resident_four:
         # After both private score readers drain, use the complete 144 KiB
         # table area and the inactive 32 KiB DATA area until the suffix.
@@ -1269,6 +1280,8 @@ def bind(
             defines.append(("NEMO_SCORE_AHEAD", str(score_ahead)))
         if quick_pull and name == "read.cpp":
             defines.append(("NEMO_QUICK_PULL", "1"))
+        if split_feed and name in ("multicast.cpp", "shared_fetch.cpp", "multicast_tilize.cpp"):
+            defines.append(("NEMO_SPLIT_FEED", "1"))
         if feed_ahead and name == "shared_fetch.cpp":
             defines.append(("NEMO_FEED_AHEAD", "1"))
         if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):

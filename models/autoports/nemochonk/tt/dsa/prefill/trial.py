@@ -112,6 +112,7 @@ def main():
         "quick_pull",
         "short_packet",
         "feed_ahead",
+        "split_feed",
         "pack_blend",
         "fold_mask",
         "relay_prefetch",

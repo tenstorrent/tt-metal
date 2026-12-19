@@ -125,6 +125,7 @@ class DSA:
     score_ahead = 0
     short_packet = False
     feed_ahead = False
+    split_feed = False
     pack_blend = False
     fold_mask = False
     relay_prefetch = False
@@ -358,6 +359,7 @@ class DSA:
                     score_ahead=self.score_ahead,
                     short_packet=self.short_packet,
                     feed_ahead=self.feed_ahead,
+                    split_feed=self.split_feed,
                     pack_blend=self.pack_blend,
                     fold_mask=self.fold_mask,
                     relay_prefetch=self.relay_prefetch,

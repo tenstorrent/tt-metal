@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef NEMO_SPLIT_FEED
+#include "split_feed.hpp"
+#endif
 #ifdef DSA_TAIL_SIX
 #include "overlay/weight.hpp"
 #endif
@@ -25,7 +28,11 @@ void kernel_main() {
 #endif
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
+#ifdef NEMO_SPLIT_FEED
+    const split_feed::PrimaryStream stream(shard, shared_stream(start, valid_rows(meta), shard));
+#else
     const auto stream = shared_stream(start, valid_rows(meta), shard);
+#endif
 #ifdef NEMO_FEED_AHEAD
     // SOURCE_RM has 48 tiles. Three slots of four pages let TRISC
     // tilize one while the two other slots receive tagged reads.

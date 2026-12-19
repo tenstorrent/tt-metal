@@ -142,6 +142,7 @@ def check(mesh, ckpt, args):
             pair.stage.score_ahead = 0
             pair.stage.short_packet = False
             pair.stage.feed_ahead = False
+            pair.stage.split_feed = False
             pair.stage.pack_blend = False
             pair.stage.fold_mask = False
             pair.stage.relay_prefetch = False
@@ -285,6 +286,9 @@ def check(mesh, ckpt, args):
     if args.paired_depth:
         with patch.object(DSA, "relay_depth", 1):
             sibling.append(setup(rows, False))
+    if args.paired_split_feed:
+        with patch.object(DSA, "split_feed", False):
+            sibling.append(setup(rows, False))
     if args.paired_feed:
         with patch.object(DSA, "feed_ahead", False):
             sibling.append(setup(rows, False))
@@ -389,6 +393,7 @@ def check(mesh, ckpt, args):
                 or args.paired_pilot
                 or args.paired_kv_phase
                 or args.paired_feed
+                or args.paired_split_feed
                 or args.paired_depth
                 or args.paired_chain
                 or args.paired_resident
@@ -450,6 +455,7 @@ def check(mesh, ckpt, args):
                             or args.paired_pilot
                             or args.paired_kv_phase
                             or args.paired_feed
+                            or args.paired_split_feed
                             or args.paired_depth
                             or args.paired_chain
                             or args.paired_resident
@@ -510,6 +516,8 @@ def check(mesh, ckpt, args):
                 tests.append(("ordinary key pulls", rows))
             elif args.paired_chain:
                 tests.append(("single-block relay" if DSA.short_chain else "three-block relay", rows))
+            elif args.paired_split_feed:
+                tests.append(("one loader input port", rows))
             elif args.paired_feed:
                 tests.append(("ordinary loader", rows))
             elif args.paired_depth:
@@ -640,6 +648,7 @@ def main():
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
     p.add_argument("--paired-resident", action="store_true", help="Compare four resident queries with the same relay")
     p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
+    p.add_argument("--paired-split-feed", action="store_true", help="Compare both loader input ports with one")
     p.add_argument("--paired-feed", action="store_true", help="Compare tagged feeder reads to the ordinary loader")
     p.add_argument(
         "--decode-workspace", action="store_true", help="Put all 15 relay blocks in the decode staging buffer"
@@ -649,8 +658,22 @@ def main():
         DSA.relay_depth == 3 and (args.paired_depth or args.roll_six) and not args.compressed
     ):
         p.error("--decode-workspace requires --relay-depth 3 with paired depth or rolling BF16")
-    if args.paired_feed and (
+    if args.paired_split_feed and (
         args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not (DSA.split_feed and DSA.feed_ahead)
+        or DSA.long_shards != 6
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_split_feed")
+    ):
+        p.error("--paired-split-feed needs --split-feed with --feed-ahead on six-shard BF16 T4096 alone")
+    if args.paired_feed and (
+        DSA.split_feed
+        or args.compressed
         or args.parts
         or args.time_pair
         or args.six_core

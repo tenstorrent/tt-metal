@@ -264,6 +264,7 @@ def run(
     score_ahead,
     short_packet,
     feed_ahead,
+    split_feed,
     pack_blend,
     fold_mask,
     relay_prefetch,
@@ -551,6 +552,7 @@ def run(
         score_ahead=score_ahead,
         short_packet=short_packet,
         feed_ahead=feed_ahead,
+        split_feed=split_feed,
         pack_blend=pack_blend,
         fold_mask=fold_mask,
         relay_prefetch=relay_prefetch,
@@ -832,6 +834,7 @@ def run(
                     "band_cutoff": False,
                     "score_ahead": 0,
                     "feed_ahead": False,
+                    "split_feed": False,
                     "pack_blend": False,
                     "fold_mask": False,
                     "twin_score": False,
@@ -1152,6 +1155,7 @@ def check_case(mesh, args, ckpt, path):
                 a.score_ahead,
                 a.short_packet,
                 a.feed_ahead,
+                a.split_feed,
                 a.pack_blend,
                 a.fold_mask,
                 a.relay_prefetch,
@@ -1297,6 +1301,7 @@ def main():
     parser.add_argument("--score-ahead", type=int, choices=(0, 24, 48, 96), default=0)
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--feed-ahead", action="store_true")
+    parser.add_argument("--split-feed", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--pack-blend", action="store_true")
     parser.add_argument("--fold-mask", action="store_true")
