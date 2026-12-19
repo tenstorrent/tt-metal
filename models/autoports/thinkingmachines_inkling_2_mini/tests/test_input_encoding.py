@@ -18,11 +18,17 @@ class EncodingTest(unittest.TestCase):
         expected = inputs @ weights.double()
         for w in (weights, weights.bfloat16()):
             signed = signed_projection(w)
+            self.assertEqual(signed.dtype, torch.bfloat16)
+            self.assertEqual(signed.element_size() * 32 * 32, 2048)
             self.assertTrue(torch.equal(w, signed_projection(signed)))
             for encoded in (signed.double(), half_weights(signed).view(torch.half).double() / 32768):
                 parts = [inputs[:, i::4] @ encoded[:, i::4] for i in range(4)]
                 actual = (parts[0] - parts[1]) + (parts[2] - parts[3])
                 self.assertTrue(torch.equal(actual, expected))
+
+    def test_signed_weight_precision(self):
+        with self.assertRaises(ValueError):
+            signed_projection(torch.full((1, 2304, 32), 1.0001))
 
     def test_outer_scale(self):
         factors = torch.arange(1024, dtype=torch.float32).reshape(32, 32)

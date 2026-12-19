@@ -37,7 +37,11 @@ def signed_projection(packed):
     """The four accumulators index K modulo four, so odd groups are subtracted."""
     if packed.shape[-2:] != (2304, 32):
         raise ValueError("Expected column-tiled projection")
-    result = packed.clone()
+    # The reference loader returns FP32 even for exactly BF16 weights.
+    # Keep the 2048-byte device page contract after changing signs.
+    result = packed.to(dtype=torch.bfloat16, copy=True)
+    if not torch.equal(result, packed):
+        raise ValueError("Expected exactly BF16 projection coefficients")
     result[..., 1::2, :].neg_()
     return result
 
@@ -85,6 +89,8 @@ def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False, signs=Fa
             qkv = [half_weights(projection(params, r)) for r in range(4)]
         else:
             qkv = [expand_projection(projection(params, r), planes) for r in range(4)]
+        if not all(matrix.dtype == torch.bfloat16 for matrix in qkv):
+            raise ValueError("Projection weight payloads must have two-byte elements")
         w["qkv"] = put(net.mesh, qkv, tile=True)
         if not 6 <= i < 18:
             w["controllers"] = w["qkv"]

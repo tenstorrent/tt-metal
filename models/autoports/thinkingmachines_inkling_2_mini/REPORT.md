@@ -1,4 +1,4 @@
-Current item: size the 1M candidate with complete trace and sampler allocations | started 2026-12-19 00:39:06 UTC | next: test per-bucket feedback across physical page changes | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: restore two-byte QKV weight pages and verify all 96 matrices | started 2026-12-19 00:43:28 UTC | next: rerun the all-rank and all-logit checks on signed QKV | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2943,3 +2943,11 @@ The paired QKV kernel compiled in all three TRISC modes. RVV group indices requi
 #### Full pool with sampler and prompt traces
 
 Estimate .07 h tooling plus .07 h for a warmup covering B1/2/4/8/16, seven prompt widths and ten sampler traces. At 3aa27256d62, DRAM allocated per chip was 28,501,103,616 B with 5,140,756,480 B free using a 512 MiB trace region. A 128 MiB region frees 402,653,184 B. Add 4,840,226,816 B for a correction byte per element on all banks (or two bytes on half the banks), 226,885,632 B for unrounded raw history, 99,090,432 B for eight router planes, ~27 MB of packed logits, and an extra term for 768-wide gated vectors (~6.2 MB). That leaves about 344 MB before other changes to weights, transient allocations, decode contexts, and fragmentation. Measure the actual payload using the logical page widths, allocator headroom before and after all traces, and an async boundary crossing on noncontiguous users in each bucket. Test-only selection of the candidate flags, weights and physical shapes leaves the server configuration unchanged.
+
+Estimate .04 h CPU for the FP32 score derivative at (15,839), then .02 h for fixed-input rounding contributions. The target is the first changed set on the signed TP four-lane projection, 326955009f8. At that visit the median relative post-layer error was 4.618 ppm and the maximum .10197 after a single change.
+
+#### Repair signed projection page size
+
+At f446f78709f (.0546 h) all 72 distributed comparisons and their instrumented replays matched. For the controlled 2048-row front, six-bit scaled leading terms at visits 18 and 23 took 7.330 and 7.467 ms vs 20.461 and 20.722 ms replicated. Per-rank peak relative errors 1.562 and 1.901 ppm (2.185 and 2.481 for ordinary BF16 pairs). Ordinary half pairs gave 3.105 and 3.607 ppm. This costs about .5 ms per controlled front beyond distributed BF16.
+
+5f403f527e6 (.0223 h) failed the all-rank routing check on the short prompt with 107960/222336 entries unequal. Traced this to the type of the signed projection matrices. All 96 rank-local matrices returned by the reference were FP32. Negating odd rows preserved this dtype and the resulting 4096-byte tile size instead of 2048. The device instructions read BF16. The values on all 24 layers are exactly representable as BF16 and must be stored that way. Add a payload check before every replacement upload and test both FP32 and BF16 sources, including rejection of a nonrepresentable coefficient. Estimate .025 h correction and .04 h for the same integrated check with strict identity tests intact. No arithmetic or floor change.
