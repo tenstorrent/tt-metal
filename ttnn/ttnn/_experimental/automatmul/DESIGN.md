@@ -14709,13 +14709,17 @@ absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under
 - fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
   alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
 
-**Ring vs line: no planner choice [D].** The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's
-fabric connects the group's ends, FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted
-and ignored (§2.52). Where the fabric is a ring the ring dominates for either gather: every ring link carries at most
-n / 2 - 0.5 slices against the line's n - 1 on its end link, and a ring worker's sequence is at most n / 2 segments, so
-a line schedule on a ring fabric never prices lower; on a FABRIC_1D mesh only the line exists. The planner therefore
-picks the gather kind, not the topology. Open for the coordinator: whether an explicit topology=Linear on a ring
-fabric should run the line schedule (tt-metal's semantics) although the ring computes the same result faster.
+**Ring vs line: the caller's topology (coordinator decision, 2026-12-19).** The planner does not choose the topology.
+tt-metal's signatures honour topology=Linear: a line even where the fabric closes the group into a ring (a caller may
+keep the wrap links for other traffic), so automatmul does too: the four tt-metal signatures pass it down
+(`_requested_topology`), and a ttnn weight read in place is wrapped with line=True (C++ wrap_ag_weight /
+wrap_rs_weight, CollectiveWeight.force_line, the same switch as the CCL_LINE hook), which runs every schedule of that
+call as a line (FusedAG multicast or store-and-forward by price, the split RS with tt-metal's Linear RS). None / Ring
+keep the fabric's topology (a ring where FABRIC_1D_RING closes the group; tt-metal's default is Ring); a prepared weight
+keeps the topology it was prepared under. Where the fabric is a ring the ring dominates for either gather (each ring
+link carries at most n / 2 - 0.5 slices against the line's n - 1), so honouring Linear costs speed, not the bar: the
+line multicast is under tt-metal's line (above). On QB2 a Linear caller now gets a line of 4 (the general gather
+kernels). Test: test_automatmul_ccl_io.py::test_requested_topology (ag and rs, Linear / Ring / None, both fabrics).
 
 **Offline checks (8cff764d9d2; 0a850d6933d: the collective audit again, every program identical, picks unchanged).**
 - Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
