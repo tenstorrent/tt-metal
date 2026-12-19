@@ -1,6 +1,8 @@
-# Sweep the unary SFPU operations every architecture registers: Float32
-# input unpacked to Dest, Float16_b/Float32 output. The Quasar-only
-# operations sweep in quasar/sfpu_unary_sweep.yaml.
+# Sweep the old Quasar unary SFPU sweep's operations that Wormhole and
+# Blackhole also register, in both approximation modes: Float32 input
+# unpacked to Dest, Float16_b/Float32 output. Exp sweeps in
+# sfpu_unary_exp.yaml (Wormhole, Blackhole) and quasar/sfpu_unary_sweep.yaml,
+# the other operations in quasar/sfpu_unary_sweep.yaml.
 
 dest_acc: true
 
@@ -34,11 +36,9 @@ operations:
         unpack_to_dest: true
         block_size: [32, 32]
       - type: "UnarySfpu"
-        # The float operations in the Wormhole, Blackhole and Quasar
-        # UnarySfpu lists that this [0.005, 10] sweep can test; `all`
-        # differs per architecture.
-        operation: [Abs, Exp, Gelu, Reciprocal, Rsqrt, Silu, Sqrt, Square,
-                    Tanh]
+        # The old Quasar sweep's operations that Wormhole and Blackhole also
+        # register, less Exp; `all` differs per architecture.
+        operation: [Abs, Gelu, Reciprocal, Rsqrt, Silu, Sqrt, Square, Tanh]
         approximation_mode: all
         iterations: 32
         block_size: [32, 32]
