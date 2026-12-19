@@ -67,6 +67,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
     device/l1s/l1s_geometry.cpp
     device/mlp/mlp_program.cpp
     device/model/noc.cpp
+    device/model/dram_door.cpp
     device/model/clock.cpp
     device/model/cost_bands.cpp
     device/model/cost_bands_sim.cpp

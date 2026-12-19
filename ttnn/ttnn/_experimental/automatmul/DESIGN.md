@@ -44,6 +44,7 @@ tags to list a file's fitted or unsourced terms. Every `debug::get_or` site name
 | `model/plan_bands.cpp/.hpp` | BANDS candidates, bound order, ties (vpref, wr_tie, l1b_tie) | §2.0, §2.3 |
 | `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking; in1_paths (held: 2D_RESP, 2D_QPATH) | §2.4, §2.18, §2.32, §2.37, §2.45 |
 | `model/cost1d.cpp/.hpp`, `cost1d_kresp.cpp` | 1D: strip closed form (P8), the il read (ILCF2 + IL0 + edge (a) + barrier tail), writer | §2.5, §2.30, §2.33 (r13-r19), §2.39 |
+| `model/dram_door.cpp/.hpp` | GDDR6 page locality at a door (reads + posted writes): address map, T_conf, conflict probability | §2.85 |
 | `model/il_req.hpp` | request-level il read (A / B only); IL_RT, IL_ISS0, HOP, DELIVER | §2.33 r9-r11, §4 IBW-1 |
 | `model/cost_rows.cpp` | ROWS | §2.6 |
 | `model/dispatch.cpp/.hpp`, `cost1d_dispatch.cpp` | launch and dispatch floors | §2.16, §2.27, §2.31 |
@@ -14908,6 +14909,71 @@ carries at most n / 2 - 0.5 slices against the line's n - 1).
   identical, plan time <= 73 ms; krn audit off / on clean and identical to the head's; collective audit 174 cases /
   2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
   -Werror, 0 warnings.
+
+### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
+A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
+another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
+wired into any price yet: the TINY successor (il reads) and NAT20 (row-major writes) call it.
+- **Address map (docs).** Rambus GDDR6 Controller V2 UG 1.03 §8.7.2: one l_addr = one BL16 word (64 B on the x32
+  channel); bank-group interleave puts BG0 at l_addr[2]. BH SOC MAS Table 4: 16 Gbps, 2 x 16, clamshell (x8 devices,
+  7 column bits, an 8 KB row per bank). Bank-local byte address: b6-7 col, b8 BG0, b9-13 col, b14 BA0, b15 BA1, b16 BG1,
+  b17+ row: the 16 banks repeat every 128 KB, a 2 KiB-aligned request opens one row of a BG0 bank pair, 16 KB of
+  consecutive address is one row of one pair. BH GDDR deck: no address hashing on BH ("memory hashing" = future).
+  Confirmed by GDDR 291878 E (64 B, one stream advancing S at the door): S 128 / 256 / 512 KB 68 cycles at 1.35 GHz
+  (one bank: tRC), 64 KB 34.6 (2 banks: tRC / 2); priced 66.2 / 33.1. (1 MB = 46 there is the probe's 8 MB wrap: each
+  source rereads one address.)
+- **Timing (datasheet).** Samsung K4ZAF325BC rev 1.4 Table 101 (14/16 Gbps): tRC 49, tRAS 32, tRCDRD 17, tRCDWR 17,
+  tRP 17, tWR 17, tWTR 9 ns; tRTP 2 tCK, tCCDS = tCCDL 2 tCK, tRRD max(2.5 ns, 4 tCK), tFAW max(10 ns, 16 tCK);
+  tCK 0.5 ns, BL16 = 1 ns. WL (MR0) is not documented for BH: 4 tCK, JESD250's minimum (a lower bound on the write term).
+- **Scheduler (docs).** Rambus UG §9.2: reorder queue, oldest page hit first, look-ahead ACT / PRE, aggressive
+  auto-precharge (close the row when no queued entry hits it). Queue depth: the GDDR6 regspec's AM_CTRLR_QUEUE_MIN resets
+  to 0x1f = 31 words (the BH configuration sheet was not found; this is the documented reset). So a request of >= 16
+  words (>= 1 KiB) has no other request to pick: requests leave in door-arrival order; smaller ones get a window of
+  W = 31 / words requests.
+- **The term.** Two requests conflict when they share a bank and open different rows. If service i conflicts with the
+  service k back, its ACT waits T_conf after that one's ACT:
+  read T_conf = max(tRC, tRCD + (t_bus - tBURST) + tRTP + tRP); write T_conf = max(tRC, tRCDWR + (t_bus - tBURST) + WL +
+  tBURST + tWR + tRP); the wait beyond the bus is bubble_k = max(0, T_conf - k t_bus). 2 KiB read: T_conf 66 ns, bubble
+  34 / 2 ns at k 1 / 2 (the data alone is 32 ns); 64 B: 49 ns (= tRC). 2 KiB write: 85 ns.
+  The door serves its s streams round robin (TINY9 295973: readers interleave at the door). (a) Another stream's head
+  (k % s != 0): heads are independent and uniform over each stream's in-flight window, so p_other = the conflicting
+  fraction of head pairs, exact over the finite in-flight sets (key histograms, O(K^2) in distinct (banks, rows) keys);
+  penalty = sum_k bubble_k pe prod_{j<k} (1 - pe), pe = p_other^W (the nearest conflict sets the wait). (b) A stream
+  with itself m requests back (door distance m s): periodic, so a rate bound: per request >= p_self(m) T_conf / (m s).
+  Per request = max(t_bus + (a), (b)); the term is that minus t_bus, in ns; callers add penalty x f cycles on top of
+  door_read_cycles / wr_door_cyc (which keep CH_GBPS's bytes, the per-request floor and the flits).
+- **Il read helper.** `il_door_streams(page, Nt, bank, depth)`: page p = kt Nt + nt in bank p % 8 at (p / 8) page;
+  each column with pages in the bank is a stream; depth = the block depth ibw (the reader issues its whole block; the
+  door's unequal shares spread the heads over it, TINY9). N2048 bf16 (Nt 64): stride 16 KB per kt, a bank pair recurs
+  every 8 kt on the next row, so heads conflict when their kt differ by a nonzero multiple of 8: depth 8 -> 0, 16 ->
+  p 0.0625, 32 -> 0.094. Rates (channel = 1): Nt 64 d 8 / 16 / 32: 1.000 / 0.935 / 0.905; Nt 128 (stride 32 KB, recurs
+  every 4 kt) d 4 / 8 / 16 / 32: 1.000 / 0.939 / 0.911 / 0.898. bfp8 1088 B: larger relative loss (bus 17 ns, same
+  reopen), Nt 64 d 32 0.814.
+- **Validation (offline, no device time).**
+  - DOOR2 296207 (Galaxy, p1, Nt 64, 2 KiB, 8 readers per door): single-NoC doors (banks 1 / 2 / 5 / 6) p1i32 over p1i8
+    1.200 / 1.070 / 1.095 / 1.206 cycles per request (mean 1.143); the term gives 1.105 (d 32 vs d 8): about 73 % of the
+    mean depth effect. Note: p1i8 bank 1's 39.5 cycles per 2 KiB is 63.3 GB/s only at f ~ 1.22 GHz, so the run's AICLK
+    was below the CSV's nominal 1350 MHz; ratios are clock-free, absolute rates are not.
+  - TINY9 295973 bank 6 p1i32: 0.876 of the 43.7-cycle reference; the term 0.905 (77 % of the loss). Of bank 6's 20.2k
+    cycle excess, >= 12.6k is "busy but slow"; the term accounts for 2048 x 3.36 ns x 1.35 = 9.3k of it. The rest is
+    TINY9's start-up starvation (uncovered time), not GDDR.
+  - TINY7 295720 M40 1D (price / measured, price at the channel): K8192 N2048 p1 i8 0.999 (term 1.000), i32 0.832 ->
+    0.919 with the term; K4096 N4096 p2 i8 1.007 -> 1.072 (over-priced: the uniform-head assumption over-spreads an i8
+    block at Nt 128), i16 0.879 -> 0.965; K3072 N4096 p2 i8 0.992 -> 1.056, i16 0.877 -> 0.963. The term closes 52-71 %
+    of the deep-block gap and keeps i8 as the pick at Nt 128; at K8192 N2048 p1 i32 stays marginally under i8 (87.6 vs
+    88.0 if the read is the whole time) and the pick does not move on this term alone.
+  - "Deeper blocks lose more": yes, monotone in depth until the in-flight span covers every pair (P -> 1/pairs).
+  - NAT20 writes (296146): 768-832 B writes spread over ~10-20 rows cost 0.2-1.1 cycles per write at 0.8 GHz (window 2,
+    p^2): GDDR locality does not explain the 2D row-write 39-64 cycles; 2 KiB writes over 16-32 rows 3.9-5.6 cycles.
+- **Not modelled / open.** The heads' spread is taken as uniform over the block (the real spread follows the door's
+  unequal NoC shares: under-spreads deep blocks, over-spreads Nt 128 i8). Doors fed from both NoCs (banks 0 / 3 / 4 / 7
+  here) run at 0.6-0.76: two AXI ports interleave at the controller, not priced here. Refresh (tRFCpb 65 ns per tREFIpb
+  119 ns) is hidden by the scheduler for these patterns and stays in CH_GBPS. Read <-> write mixing: door_mix_ns (W->R
+  WL + tBURST + tWTR) is separate; R->W needs the controller's CL (undocumented).
+- **Discriminating probe (designed, not run):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
+  8 sources at one door, 2 KiB at stride 16 KB, fixed kt offsets: lock (0) / near (r) / far8 (8 r) / half / u32 (spread 23,
+  no multiple of 8), plus 1088 B lock / far8. Fixed-offset predictions: 32 / 32 / 66 / 37.1 / 32 ns per request. far8 at
+  ~0.49 of lock and u32 at lock's rate = the GDDR term; no movement = the loss is NoC-side.
 
 ## 3. Rejected or removed: do not retry
 
