@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#ifdef INK_MOE_TEAM
+#ifdef INK_MOE_FOLD
+#include "../team/fold.hpp"
+#elif defined(INK_MOE_TEAM)
 #include "../team/down.hpp"
 #else
 #include "compact.hpp"
@@ -37,7 +39,9 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #ifdef INK_MOE_PHASES
     lap<1>();
 #endif
-#ifdef INK_MOE_PLANES
+#ifdef INK_MOE_FOLD
+    const bool retire = folded_gate(factors, i, load);
+#elif defined(INK_MOE_PLANES)
 #ifdef INK_MOE_W13_COLUMNS
     // Keep the same plane order in both FP32 projections.
     init_precise<0, 1, 2>();
@@ -181,7 +185,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     for (uint32_t i = 0; i < waves; ++i) {
         next_pair = gate_up(factors, i, next_pair);
     }
-#ifdef INK_MOE_TEAM
+#ifdef INK_MOE_FOLD
+    folded_down(meta, factors, plan_addr, blocks);
+#elif defined(INK_MOE_TEAM)
     project_pair(meta, factors, plan_addr, blocks);
 #else
     DataflowBuffer activation(56), weights(48), prior(51), partial(49), result(16), residual(17);

@@ -67,6 +67,7 @@ def program(
     weight_mask=False,
     mask_batch=False,
     signed_w13=False,
+    fold=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -90,6 +91,8 @@ def program(
     modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
     if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
+    if fold and (planes != 8 or experiment != "TMXACDO" or fine_a or expert_sum or mask_low or weight_mask):
+        raise ValueError("Folded prefill needs ordinary high-only planes and TMXACDO")
     if mask_batch and not weight_mask:
         raise ValueError("Batched masks require weight masks")
     if signed_w13 and expert_sum not in (2, 3):
@@ -131,6 +134,8 @@ def program(
         if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
             raise ValueError("Four router partials require eight planes with one input slab")
         flags.append(("INK_ROUTE_SUM", "1"))
+    if fold:
+        flags.append(("INK_MOE_FOLD", "1"))
     if weight_mask:
         flags.append(("INK_MOE_WEIGHT_MASK", "1"))
     if mask_batch:
@@ -252,7 +257,7 @@ def program(
         flags.append(("INK_MOE_TIMES", "1"))
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
-        unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
+        unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()) + ((62,) if fold else ()),
         math_approx_mode=False,
     )
     compute.enable_trisc2_rvv = True
@@ -307,7 +312,8 @@ def program(
         ],
         cbs=(
             resident_buffers(cores, times, team, transfer, router_pair, dual_route)
-            + ([buffer(cores, 60, ttnn.bfloat16, 32 if weight_mask else 16)] if planes == 8 else [])
+            + ([buffer(cores, 60, ttnn.bfloat16, 32 if weight_mask else 24 if fold else 16)] if planes == 8 else [])
+            + ([buffer(cores, i, ttnn.float32, 2) for i in (61, 62)] if fold else [])
             + ([buffer(cores, 4, ttnn.float32, 2)] if expert_sum >= 2 else [])
             if resident
             else [
@@ -359,6 +365,7 @@ def launch(
     weight_mask=False,
     mask_batch=False,
     signed_w13=False,
+    fold=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -393,6 +400,8 @@ def launch(
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
         if fast == 3 and low_x is not None and rows <= 1024:
             options.update(dual=True, spread=True)
+    if fold:
+        paired_gate = True
     if weight_mask:
         mask_cache = mask_ahead = paired_gate = True
     if planes != 8 and (mask_cache or mask_ahead or paired_gate):
@@ -416,6 +425,7 @@ def launch(
         weight_mask=weight_mask,
         mask_batch=mask_batch,
         signed_w13=signed_w13,
+        fold=fold,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

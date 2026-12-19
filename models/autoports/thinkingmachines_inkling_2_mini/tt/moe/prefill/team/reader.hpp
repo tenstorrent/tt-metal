@@ -51,6 +51,9 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         f[2 * i + 1] = f[513 + 2 * e];
         f[factors_flags + i] =
             (i + 1 == waves || e != plan->expert[start + wave_index(i + 1, worker, waves)]) ? 256u : 0u;
+#ifdef INK_MOE_FOLD
+        f[factors_flags + i] = f[factors_flags + i] | plan->length[start + wave_index(i, worker, waves)];
+#endif
     }
     auto expert = [&](uint32_t j) { return plan->expert[plan->list[part][j]]; };
     for (uint32_t g = 0; g < count; g += 4) {

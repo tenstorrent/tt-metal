@@ -36,6 +36,7 @@ def decode(
     expert_sum=0,
     mask_low=False,
     signed_w13=False,
+    fold=False,
 ):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -50,6 +51,8 @@ def decode(
             packed[16 : 16 + n] = lo[i : i + n]
         tensors = [upload(mesh, packed), *weights, out]
         flags = ("SITU",) if precise_situ else ()
+        if fold:
+            flags = (*flags, "FOLD")
         if signed_w13:
             flags = (*flags, "SIGNED_W13")
         if precise_norm:
@@ -215,6 +218,7 @@ def check(
     weight_mask=False,
     mask_batch=False,
     signed_w13=False,
+    fold=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -255,6 +259,7 @@ def check(
             expert_sum,
             mask_low,
             signed_w13,
+            fold,
         )
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
@@ -324,6 +329,7 @@ def check(
                             weight_mask=weight_mask,
                             mask_batch=mask_batch,
                             signed_w13=signed_w13,
+                            fold=fold,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -365,6 +371,7 @@ def check(
                     weight_mask=weight_mask,
                     mask_batch=mask_batch,
                     signed_w13=signed_w13,
+                    fold=fold,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -441,6 +448,7 @@ def main():
         default=["base"],
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
+    ap.add_argument("--fold", action="store_true")
     args = ap.parse_args()
     if args.signed_w13 and args.expert_sum not in (2, 3):
         ap.error("--signed-w13 requires W13 quarters")
@@ -484,6 +492,7 @@ def main():
                 args.weight_mask,
                 args.mask_batch,
                 args.signed_w13,
+                args.fold,
             )
     finally:
         ttnn.close_mesh_device(mesh)
