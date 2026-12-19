@@ -105,7 +105,6 @@ RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
 EARLY = os.environ.get("DFLASH_EARLY", "1") == "1"
 EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "1") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
-NPIDX = os.environ.get("DFLASH_NPIDX", "0") == "1"  # prompt-lookup index as a numpy hash array (_KeyIdx)
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane

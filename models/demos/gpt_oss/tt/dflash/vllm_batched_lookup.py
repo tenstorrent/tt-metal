@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-request token state: DFLASH_SAMPLE sampling parameters and seeds, the prompt-lookup history, its index (_KeyIdx
-with DFLASH_NPIDX) and lookup (DFLASH_LOOKUP), and the lookup diagnosis counters."""
+"""Per-request token state: DFLASH_SAMPLE sampling parameters and seeds, the prompt-lookup history, its index and
+lookup (DFLASH_LOOKUP), and the lookup diagnosis counters."""
 
 import os
 
@@ -25,58 +25,6 @@ from .vllm_batched_config import (
     USERS,
     _dbin,
 )
-
-
-class _KeyIdx:
-    """(DFLASH_NPIDX) prompt-lookup index of one request: a hash of every N-token window, by window end position e,
-    in a numpy array. Building it is vectorized (a 100K-token prompt: ~3 ms, vs ~70 ms for the dict it replaces on the
-    first decode step); get() scans the array (~40 us at 100K) and returns candidate ends, which the caller verifies
-    against the tokens (hash collisions are filtered there)."""
-
-    __slots__ = ("N", "keys", "n")
-
-    def __init__(self, N):
-        import numpy as np
-
-        self.N, self.keys, self.n = N, np.empty(4096, dtype=np.uint64), 0
-
-    @staticmethod
-    def _hash(win):
-        import numpy as np
-
-        h = np.zeros(win.shape[0], dtype=np.uint64)
-        for j in range(win.shape[1]):
-            h = h * np.uint64(1000003) + win[:, j]
-        return h
-
-    def set_from(self, h, done):
-        """Index the window ends e in (done, len(h)] (the ones up to done are kept)."""
-        import numpy as np
-
-        N, L = self.N, len(h)
-        start = max(N, done + 1)
-        self.n = min(self.n, max(0, start - N))
-        start = self.n + N
-        if L < start:
-            return
-        a = np.asarray(h[start - N : L], dtype=np.uint64)
-        k = self._hash(np.lib.stride_tricks.sliding_window_view(a, N))
-        need = self.n + k.shape[0]
-        if need > self.keys.shape[0]:
-            grown = np.empty(max(need, 2 * self.keys.shape[0]), dtype=np.uint64)
-            grown[: self.n] = self.keys[: self.n]
-            self.keys = grown
-        self.keys[self.n : need] = k
-        self.n = need
-
-    def get(self, key):
-        import numpy as np
-
-        hk = self._hash(np.asarray([key], dtype=np.uint64))[0]
-        pos = np.flatnonzero(self.keys[: self.n] == hk)
-        if pos.size == 0:
-            return None
-        return (pos[-16:] + self.N).tolist()
 
 
 class _LookupMixin:
@@ -185,10 +133,6 @@ class _LookupMixin:
             self._post[u] = True
         idx = self._lidx[u]
         d, done = idx[0], min(idx[1], p0)
-        if isinstance(d, _KeyIdx):
-            d.set_from(h, done)
-            idx[1] = len(h)
-            return
         N = LOOKUP_N
         for e in range(max(N, done + 1), len(h) + 1):
             key = tuple(h[e - N : e])

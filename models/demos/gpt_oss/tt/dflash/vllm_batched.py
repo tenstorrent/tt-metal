@@ -52,9 +52,7 @@ from .vllm_batched_config import (
     LANE_EARLY,
     LANES,
     LOOKUP,
-    LOOKUP_N,
     MAX_USERS,
-    NPIDX,
     PSEED,
     RELSNAP,
     SAMPLE,
@@ -67,7 +65,7 @@ from .vllm_batched_config import (
     SWR_SCR,
     USERS,
 )
-from .vllm_batched_lookup import _KeyIdx, _LookupMixin
+from .vllm_batched_lookup import _LookupMixin
 from .vllm_batched_prefill import _PrefillMixin
 from .vllm_batched_rounds import _RoundsMixin
 from .vllm_batched_steps import _StepMixin
@@ -345,9 +343,7 @@ class GptOssBatchedDFlashForCausalLM(
             for i, (s, n) in enumerate(zip(slots, prompt_lens)):
                 if int(s) < USERS:
                     self._hist[int(s)] = toks[i, : int(n)].tolist()
-                    self._lidx[int(s)] = (
-                        [_KeyIdx(LOOKUP_N), 0] if NPIDX else [{}, 0]
-                    )
+                    self._lidx[int(s)] = [{}, 0]
                     self._plen[int(s)] = int(n)
                     self._dema[int(s)], self._lema[int(s)], self._lskip[int(s)] = 3.0, [4.0, 4.0], 0
                     self._rq[int(s)] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
