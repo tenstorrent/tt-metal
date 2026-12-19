@@ -24,7 +24,7 @@ RING = int(
 # leaves the prefill ops ~913 KB of L1: the prefill norms then stream their rows (RMSNorm.set_small) and prefill SDPA
 # takes smaller chunks.
 B1 = True
-LANES = tuple(int(x) for x in os.environ.get("DFLASH_LANES", "4,8,12,16,32").split(","))
+LANES = (4, 8, 12, 16, 32)
 MAX_USERS = max(LANES)
 B1_ROWS = 3  # most live rows whose rounds run on the batch-1 runner
 # A prompt longer than the window: its drafter window (DRAFT_WINDOW + a block of positions from the window's first
@@ -32,8 +32,8 @@ B1_ROWS = 3  # most live rows whose rounds run on the batch-1 runner
 # shape, the rows picked are data) and the drafter's RoPE rows likewise, so the prompt adds no programme that depends
 # on its length or position (a new programme after capture re-captures every round trace, ~1 s). The prefill warmup
 # taps the padded lengths up to SEL_WARM, so their programmes exist before the traces are captured.
-SEL = os.environ.get("DFLASH_TAP_SEL", "1") == "1"
-SEL_WARM = int(os.environ.get("DFLASH_SEL_WARM", "16384"))
+SEL = True
+SEL_WARM = 16384
 # batch-1 rounds from the inputs the previous round's verify pass wrote on the device skip the host writes of them
 B1_DEVIN = True
 # exactly 2 live requests: one round advances both (dflash/two_user.py: both users' drafts, then one 8-row verify pass of
@@ -58,11 +58,11 @@ B2_DEVIN = True
 # as the host's commit is), then read and decode the result; the host checks the guess afterwards. The early round
 # has no lookup drafts (they need the accepted tokens): not after a round with lookup drafts, and not after the
 # host finds a lookup candidate for the early round's anchors (the next round then goes the host's way)
-LANE_EARLY = os.environ.get("DFLASH_LANE_EARLY", "1") == "1"
-# (DFLASH_INSKIP, with LANE_EARLY) a host-path lane round (lookup drafts) skips the input upload when the lane's previous
+LANE_EARLY = True
+# (INSKIP, with LANE_EARLY) a host-path lane round (lookup drafts) skips the input upload when the lane's previous
 # round, the last one enqueued on any lane since no prefill, had every row live and wrote on the device exactly the
 # (token, position) each row starts from now (as the early round would use them; rows keep that round's lane order)
-INSKIP = os.environ.get("DFLASH_INSKIP", "1") == "1"
+INSKIP = True
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
@@ -88,8 +88,8 @@ TABSTAT = B1TAB
 EARLY = True
 EARLY_B2 = True  # (EARLY) relaunch a finished two-user pair as a pair
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
-BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
-COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
+BA_SORT = True  # compacted lane rows by position, longest first
+COMPACT = True  # batched rounds pack the live rows into the smallest lane
 
 
 def _install_fastadd():
@@ -147,9 +147,7 @@ def _dbin(d):
     return len(DIST_EDGES)
 
 
-LANE4 = {
-    int(x) for x in os.environ.get("DFLASH_LANE4", "32").split(",") if x
-}  # lanes run with 4-row blocks (3 drafts)
+LANE4 = {32}  # lanes run with 4-row blocks (3 drafts)
 LOOKUP_GATE = 1.0  # a lookup round when its tokens per round beat GATE x the drafter's
 LOOKUP_N = 4  # the index's key length
 LOOKUP_MIN = 5  # the shortest suffix match a lookup round takes

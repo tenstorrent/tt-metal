@@ -38,10 +38,9 @@ MAX_SLOTS = 72  # sum over experts of ceil(count / 32) <= 256 x 5 / 32 + 32 (a B
 MAXS = 8  # slots per expert (256 rows); the down's A_g block (an expert with more: in groups of MAXS, gmoe_down_*)
 
 
-# DFLASH_COMBINE_1D_RT: passes of at most this many 32-row tiles run the combine as a 1D matmul (Pw multicast, the
-# hidden columns split over up to 90 cores) instead of the 10 x rows / 32 core 2D one (0: off, default; 2: lane 4 -1.7%,
-# lane 8 -2.5%, bit-identical)
-COMBINE_1D_MAX_RT = int(__import__("os").environ.get("DFLASH_COMBINE_1D_RT", "2"))
+# passes of at most this many 32-row tiles run the combine as a 1D matmul (Pw multicast, the hidden columns split over
+# up to 90 cores) instead of the 10 x rows / 32 core 2D one (0: off; 2: lane 4 -1.7%, lane 8 -2.5%, bit-identical)
+COMBINE_1D_MAX_RT = 2
 
 
 def max_slots(rows):

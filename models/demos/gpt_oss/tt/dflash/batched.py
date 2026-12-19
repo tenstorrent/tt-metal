@@ -32,11 +32,11 @@ from loguru import logger
 
 import ttnn
 
-# (vllm_batched.py DFLASH_LANE_EARLY) cap each user's accepted drafts at its last allocated KV position
-LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY", "1")) == "1"
+# (vllm_batched_config.LANE_EARLY) cap each user's accepted drafts at its last allocated KV position
+LANE_KCAP = True
 # the lane round's tail (input unpack, both argmax combines, draft -> verify glue, acceptance) as one-core programs
 # (fused_decode/kernels/tail_fuse.cpp, _tail_* below); off: the op chains
-TAIL_FUSE = os.environ.get("DFLASH_TAIL_FUSE", "1") == "1"
+TAIL_FUSE = True
 # temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
 SAMPLE = True
 # SAMPLE_LEV (with SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan speculative
@@ -845,9 +845,9 @@ def _all_reduce(x):
     return _TPAllReduce.get(x)(x)
 
 
-# DFLASH_MM1D_RT: passes of at most this many 32-row tiles run _mm_config_256's projections 1D over up to 96 cores
-# (tests/bench_mm_cfg.py MMCFG_ROWS=32: QKV 17.1 -> 14.3 us on 10 x 4, o_proj 13.2 -> 11.2 on 12 x 8; 0: off, default)
-MM1D_MAX_RT = int(os.environ.get("DFLASH_MM1D_RT", "2"))
+# passes of at most this many 32-row tiles run _mm_config_256's projections 1D over up to 96 cores
+# (QKV 17.1 -> 14.3 us on 10 x 4, o_proj 13.2 -> 11.2 on 12 x 8 at 32 rows; 0: off)
+MM1D_MAX_RT = 2
 
 
 def _mm_config_256(k, n, rows=256, allow_1d=True):
@@ -1048,9 +1048,9 @@ class _Argmax:
         mesh = logits.device()
         NT, NCH = logits.shape[-1] // TILE, self.NCH
         grid = mesh.compute_with_storage_grid_size()
-        # DFLASH_ARGMAX_FAST: the vocabulary over the whole grid and shorter reductions (b32_argmax_writer_fast.cpp; the
-        # same values and indices: 91 -> ~25 us per call, round -0.11..-0.19 ms)
-        fast = os.environ.get("DFLASH_ARGMAX_FAST", "1") == "1"
+        # fast: the vocabulary over the whole grid and shorter reductions (b32_argmax_writer_fast.cpp; the same values
+        # and indices: 91 -> ~25 us per call, round -0.11..-0.19 ms)
+        fast = True
         if fast:
             NCH = min(grid.x * grid.y // nrt, NT)
             assert NCH >= 8

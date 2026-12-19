@@ -4,7 +4,6 @@
 """Per-step bookkeeping around the rounds: slot_remap and page tables of a decode step, the plain decode for rows no
 round answers, the round queued ahead (_queue_next, _drop_ahead) and the KV-allocated draft count."""
 
-import os
 import time
 
 import torch
@@ -60,18 +59,8 @@ class _StepMixin:
                     setattr(self, name, [v[s] for s in remap] + v[len(remap) :])
                 inv = {o: i for i, o in enumerate(remap)}
                 ah = self._ahead
-                lane_ok_ = (
-                    ah is not None
-                    and not ah.get("b1")
-                    and not ah.get("b2")
-                    and os.environ.get("DFLASH_AHEAD_REMAP_LANE", "1") == "1"
-                )
-                if (
-                    ah is not None
-                    and (ah.get("b1") or lane_ok_)
-                    and all(u in inv for u in ah["rows"])
-                    and os.environ.get("DFLASH_AHEAD_REMAP", "1") == "1"
-                ):
+                lane_ok_ = ah is not None and not ah.get("b1") and not ah.get("b2")
+                if ah is not None and (ah.get("b1") or lane_ok_) and all(u in inv for u in ah["rows"]):
                     # (a round's result for a row depends only on that row's own inputs, and the remap moves no
                     # device data: rename its rows; a lane round's columns follow through its col map)
                     ah["rows"] = {inv[u]: v for u, v in ah["rows"].items()}
