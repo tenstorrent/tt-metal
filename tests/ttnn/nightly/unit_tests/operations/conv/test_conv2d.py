@@ -5326,6 +5326,52 @@ def test_conv2d_replicate_pad(
     )
 
 
+# kernel == stride with a host input: kernel-stride folding would turn on and pad with zeros, so it must stay off.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("kernel, padding", [(2, (1, 1)), (4, (2, 2))])
+def test_conv2d_replicate_pad_kernel_equals_stride(device, torch_tensor_map, kernel, padding):
+    run_conv2d_replicate_pad(
+        device,
+        torch_tensor_map,
+        batch_size=1,
+        output_channels=64,
+        input_channels=32,
+        input_height=32,
+        input_width=32,
+        filter_height=kernel,
+        filter_width=kernel,
+        stride_h=kernel,
+        stride_w=kernel,
+        padding=padding,
+        shard_layout=None,
+    )
+
+
+# Kernel-stride folding pads with zeros, so forcing it with replicate padding is an error.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_replicate_pad_forced_folding_raises(device):
+    tt_input_tensor = ttnn.from_torch(torch.randn((1, 32, 32, 32), dtype=torch.bfloat16), ttnn.bfloat16)
+    tt_weight_tensor = ttnn.from_torch(torch.randn((32, 32, 2, 2), dtype=torch.bfloat16), ttnn.bfloat16)
+    conv_config = ttnn.Conv2dConfig(
+        weights_dtype=ttnn.bfloat16, padding_mode=ttnn.PaddingMode.Replicate, enable_kernel_stride_folding=True
+    )
+    with pytest.raises(RuntimeError, match="doesn't support padding_mode Replicate"):
+        ttnn.conv2d(
+            input_tensor=tt_input_tensor,
+            weight_tensor=tt_weight_tensor,
+            in_channels=32,
+            out_channels=32,
+            device=device,
+            kernel_size=(2, 2),
+            stride=(2, 2),
+            padding=(1, 1),
+            batch_size=1,
+            input_height=32,
+            input_width=32,
+            conv_config=conv_config,
+        )
+
+
 # Width-sharded smoke test: replicate padding should work for WS halo as well.
 # WS needs enough channels per core; use larger input_channels and act_block_w.
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
