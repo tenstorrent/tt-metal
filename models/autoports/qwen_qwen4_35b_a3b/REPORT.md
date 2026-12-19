@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: long eval gpqa198 (conc 32, root 9374bd2b5c1, 262144, buckets 1,8,32; adapter) | started 2026-12-19T04:46Z | next: deepswe113 (conc 6) on the same root, then REPORT consolidation | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
+**Status:** current: long eval deepswe113 (conc 5, root 9374bd2b5c1, 262144, buckets 1,8,32; adapter) | started 2026-12-19T07:04Z | next: REPORT consolidation; after the evals, B=2 bucket with QSA_AOFF and further decode speed | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -76,8 +76,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 |---|---|---|---|---|
 | gpqa10 (short) | 10 / 10 | 72–100 % | — | 553 s wall |
 | deepswe-short | **2 / 2** at 122880 (an earlier 0/2 was the 65536 context cap) | 34–100 % | — | 1768 s wall, 74 tok/s aggregate |
-| gpqa198 (long) | pending | | 86.9 | |
-| deepswe113 (long) | pending | | 61.8 | |
+| gpqa198 (long) | **87.9 % (174 / 198)** | 82.6–91.7 % | 86.9 | +1.0, inside the interval; 8185 s wall, 250 tok/s mean (≈700 at 32 running), 50 preemptions |
+| deepswe113 (long) | running (conc 5, from 07:04Z) | | 61.8 | |
 
 ## API parameter tests: 21 / 22 pass; test_non_uniform_seeding fails, class: batch-composition numerics (see limits).
 
@@ -735,3 +735,11 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   **128/128 TTFT 0.16 s, 11.28 ms/token = 88.6 tok/s/user**; cold TTFT 2048 → 0.75 s, 8192 → 2.77 s, 100K fresh
   62.4 s (needle correct), 100K resume 0.54 s; tokenization parity 0 mismatches; churn coherent; burst of 28 × 500
   tokens in 23.1 s (607 tok/s aggregate), all coherent; L1 margin 16064 B after warm-up and after the burst.
+- 07:03Z **long eval gpqa198: 87.9 % (174 / 198), Wilson 95 % 82.6–91.7 %** vs card 86.9 (root 9374bd2b5c1,
+  262144, buckets 1,8,32, concurrency 32, card sampling, no max_tokens). By level: hard graduate 81.7 % (67/82), hard
+  undergraduate 95.2 % (59/62), easy undergraduate 88.5 % (46/52). By domain: physics 95.3 % (82/86), chemistry
+  82.8 % (77/93), biology 78.9 % (15/19). All 198 finished with stop; 0 errors, 0 unparsable, 0 at the cap; 8 answers
+  past 64K tokens (largest 184,674), none looping (8-gram distinct share 0.98–1.00, each ends in "Answer: X").
+  Wall 8185 s, 2.04M completion tokens (250 tok/s mean, ≈700 while 32 ran); 0 host-sampled steps. KV pool (395K
+  tokens) filled with 4–5 long answers: 50 preemptions, ≈1.25M recomputed prefill tokens (95 % of prefill, ≈780 s,
+  9.5 % of wall). Answers > 20K tokens scored 15/25 vs 159/173, confounded with difficulty (they are the hard ones).
