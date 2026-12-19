@@ -14,6 +14,13 @@
 #include "llk_defs.h"
 #include "llk_pack_common.h"
 
+// Writes a MOP of its own: default inits keep writing theirs.
+namespace ckernel::packer
+{
+template <>
+inline constexpr bool pack_init_writer<3> = true;
+} // namespace ckernel::packer
+
 using namespace ckernel;
 using namespace ckernel::packer;
 
@@ -228,6 +235,9 @@ inline void _llk_pack_block_contiguous_(
         program_packer_destination(address);
         ckernel::mop_sync();
         mop_cfg[0] = num_tiles;
+#if defined(TT_METAL_TTSIM)
+        ckernel::mop_last_outer_loop_len = num_tiles; // run_outer puts back the last outer loop count written to mop_cfg[0]
+#endif
         if (num_tiles > 1)
         {
             const std::uint32_t tile_bytes = tile_size << 4;
@@ -254,6 +264,9 @@ inline void _llk_pack_block_contiguous_(
         // Patch outer loop count to num_tiles before running the MOP.
         ckernel::mop_sync();
         mop_cfg[0] = num_tiles;
+#if defined(TT_METAL_TTSIM)
+        ckernel::mop_last_outer_loop_len = num_tiles; // run_outer puts back the last outer loop count written to mop_cfg[0]
+#endif
         TTI_MOP(1, 0, 0);
     }
 

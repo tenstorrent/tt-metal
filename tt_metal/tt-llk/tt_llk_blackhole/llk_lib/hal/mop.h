@@ -8,6 +8,9 @@
 #include <type_traits>
 
 #include "ckernel.h"
+#if defined(TT_METAL_TTSIM)
+#include "ckernel_template.h"
+#endif
 #include "llk_assert.h"
 #include "sync.h"
 #include "utils/helpers.h"
@@ -473,6 +476,9 @@ inline void program(const cfg<detail::Template1Plan<HasEndOp>> &config)
     hal::sync::wait::mop_expander_idle();
 
     mop_cfg[0] = config.outer_count;
+#if defined(TT_METAL_TTSIM)
+    ckernel::mop_last_outer_loop_len = config.outer_count; // run_outer puts back the last outer loop count written to mop_cfg[0]
+#endif
     mop_cfg[1] = config.inner_count;
     mop_cfg[2] = config.start_op;
     mop_cfg[3] = config.end_op;
@@ -517,6 +523,10 @@ inline __attribute__((always_inline)) void update(const Update<Words>... updates
     hal::sync::wait::mop_expander_idle();
 
     ((mop_cfg[Words] = updates.value), ...);
+#if defined(TT_METAL_TTSIM)
+    // run_outer puts back the last outer loop count written to mop_cfg[0]
+    ((void)(Words == detail::OUTER_COUNT_WORD ? (ckernel::mop_last_outer_loop_len = updates.value) : 0), ...);
+#endif
 }
 
 /**
