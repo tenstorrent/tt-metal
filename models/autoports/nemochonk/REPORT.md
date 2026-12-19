@@ -1,4 +1,4 @@
-Current item: Select short late2, verify 4096-row reads and long attention history | Started 2026-12-19T01:21:30Z | Next: Integrate the winning full expert schedule and time the release | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Compare 4096-row expert reads and TP history, then verify layers | Started 2026-12-19T01:24:40Z | Next: Collect release timings and FP32 gates | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1279,3 +1279,25 @@ Try 100k cycles with a 59 or 64k next gate. Target 1–3 µs net at
 39.178. Choose full64_late2. Staggered peer implementation .016 h,
 192 packet descriptor combinations and 274+7 CPU checks. The
 layer replay keeps the unchanged control on both measured paths.
+
+01:24 UTC. 1797643266 b3ea973901, 75 s. All 18 snapshots
+matched. At T4096, untagged both readers 7856/7611 µs at L5/27,
+transaction tags 1/2/3 took 7890/7602, 8104/7830, 8098/7848.
+RMS overlap saved 283/285 µs on normalization, 227/219 µs on W1
+but delayed planning 193/168 µs. Net 7922/7611, leave off.
+Check this on all 28 layers. Next hypothesis for the W1 path
+(.12 h coding and .03 h board) is notification after 32 rows.
+TP receipt trails last sum by 537/592 µs. Starting expansion
+during the 20–29 µs of normalization has a 14–16 µs/panel upper
+bound. Replaying the panel arrival times with a 125 µs minimum
+delay from sum to receipt projects 124–248 µs/layer if we can
+save 4–8 µs/panel.
+
+01:25 UTC. TP history 1797643341 c1df5e9c63, 149 s. All variants
+match terminal logits, tokens, positions and routes. B1 at 1048576,
+instrumented sampled 8.3546 → 8.3431/8.3383/8.3376/8.3399 ms at
+4/8/12/16 pages. The initial projection is 31.81 µs later at
+12 pages, consuming almost all the scoring gain (160.15 to
+126.99 µs). The 17 µs net trails the expected 40–100 µs.
+Check uninstrumented 84 steps each, repeat control at end. Allow
+.02 h coding, .05 h board. Select only if clear of the control spread.

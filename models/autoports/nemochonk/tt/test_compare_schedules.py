@@ -18,6 +18,7 @@ class Compare(unittest.TestCase):
         for mode, n, c in [
             ("keys", 1, 1048576),
             ("tp_history", 1, 1048576),
+            ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
             ("batch", 16, 32768),
             ("networks", 16, 32768),
@@ -75,6 +76,8 @@ class Compare(unittest.TestCase):
 
             def replay(model, args, verify):
                 self.assertTrue(args.folder.is_absolute() and args.compare_routes.is_absolute())
+                if mode == "tp_unmarked":
+                    self.assertEqual(args.profile, 0)
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])
                 for k, value in variants[verify.index][1].items():
                     symbol, field = k.split(".")

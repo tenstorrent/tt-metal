@@ -13,6 +13,7 @@ from .batch.mixed import TRIALS
 MODES = (
     "keys",
     "tp_history",
+    "tp_unmarked",
     "scan",
     "batch",
     "single",
@@ -41,9 +42,16 @@ def plan(mode, batch, contexts):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")
         return [("control", {}), *((f"scan{bits}", {"*.scan_trial": bits}) for bits in (1, 3, 7))]
-    if mode == "tp_history":
+    if mode in ("tp_history", "tp_unmarked"):
         if batch != 1 or max(contexts) != 1048576:
             raise ValueError("TP history requires a single million-token sequence")
+        if mode == "tp_unmarked":
+            return [
+                ("control", {}),
+                ("warm12", {"*.tp_history": 12}),
+                ("warm8", {"*.tp_history": 8}),
+                ("repeat", {}),
+            ]
         return [("control", {}), *((f"warm{n}", {"*.tp_history": n}) for n in (4, 8, 12, 16))]
     if mode == "keys":
         if batch != 1 or contexts != [1048576]:
@@ -312,7 +320,9 @@ def run(model, args, replay):
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
             case = copy(args)
-            if args.compare_schedules == "instrumentation" and name == "unmarked":
+            if args.compare_schedules == "tp_unmarked" or (
+                args.compare_schedules == "instrumentation" and name == "unmarked"
+            ):
                 case.profile = 0
             replay(model, case, verify)
             verify.finish()
