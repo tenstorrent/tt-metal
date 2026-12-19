@@ -1,4 +1,4 @@
-Current item: share the immutable router weights across prefill rows | started 2026-12-19 01:55:18 UTC | next: compare scaled transition accuracy and integrate folded expert paths | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: compare transition points on real 32K histories with identical weight allocation | started 2026-12-19 01:58:35 UTC | next: select schedules for 1M real-history and additional accuracy runs | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3462,3 +3462,7 @@ The dense post-boundary experiment passed all 13 host cache and weight layout te
 01e1de2cd90 completed in .0471 device h. The two independent page sets matched all prefill logits and all feedback comparisons at 127, 128 and 129 in each of the five buckets 1/2/4/8/16. At B16, 128 tokens each, packing 16 cold prompts took 1.30179 s vs 2.94580 s serial, saving 1.64401 s (55.8%). The following decode was exact. After capture DRAM free 309860352 bytes per rank, 78528512 trace bytes used. This validates allocation and short reuse at 1M capacity.
 
 **Router bank storage.** Checked 55296 packet mappings across 1/2/4 copies and all readers. On the 108-worker team CB47 is 116 pages with at most 67 half-kilobyte count records at its start until the dispatch barrier. The temporary uses pages 20–115 and no additional L1 allocation. Each of up to 64 consumers waits for all 96 staging workers before reading. Semaphore 5 belongs to the reader before its first W2 use.
+
+At fb750a17304 (.0120 device h), 30/30 full decoder comparisons with small-head tiles were exact vs the full tile baseline on visits 0,5,18,23,47 at B1 and B16. All three new modes were faster on average. Small, small+cached and small+cached+dense improved B1 by 4.40, 3.48 and 6.84 µs/visit at the short fixture, B16 by 2.86, 4.07, 5.59 µs/visit. Need a real 32K profile to confirm the 1.17 ms forecast.
+
+Estimate .055 h for a 32K transition sweep driver and .02–.04 device h per case. Reusing just the immutable weight bank saves roughly 30–45 s per additional case. Keep cache allocation, trace warmup, full-length prefill, route comparison, autoregressive teacher forcing, cold and resumed suffix checks separate. Compare against fully expanded with the same precision on the same 436 examples. Project ~.86 s for each dense 24-visit tail. Reducing precise coverage by another six visits saves at most one eighth of 1.24 s experts, .60 s attention and .10 s WO per 2048, at most 3.88 s per 32K before charging the faster substitutes.

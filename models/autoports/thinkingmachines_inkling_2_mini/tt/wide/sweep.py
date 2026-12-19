@@ -5,6 +5,7 @@
 import argparse
 import logging
 import os
+from copy import copy
 from pathlib import Path
 from time import perf_counter
 
@@ -28,16 +29,29 @@ from .sequence import Sequence
 CHUNK = 2048
 
 
+TRANSITIONS = {
+    "full": ("INK_PAIR_ALL",),
+    **{
+        f"{kind}{visits}": ("INK_PAIR_" + bank, "INK_LIGHT_POST") + extra
+        for kind, extra in (("split", ()), ("dense", ("INK_DENSE_POST",)))
+        for visits, bank in ((24, "FOUR"), (18, "THREE"), (12, "TWO"), (6, "FIRST"))
+    },
+    **{
+        f"mixed{visits}": (
+            "INK_PAIR_" + bank,
+            "INK_MIXED_CACHE",
+            "INK_BYTE_KV",
+            "INK_NINTH_BIT",
+            "INK_OFFSET_KV",
+            "INK_PIPE_BYTES",
+            "INK_WIDE_BYTES",
+        )
+        for visits, bank in ((18, "FIVE"), (12, "SIX"), (6, "SEVEN"))
+    },
+}
+
+
 def check(mesh, args, record=None):
-    root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts" / args.corpus
-
-    def read(k):
-        return torch.load(root / (k + ".pt"), map_location="cpu", weights_only=True)
-
-    ids = read("ids").int()
-    labels = read("positions").long()
-    length = int(labels[0]) + 1
-    assert torch.equal(labels, torch.arange(length - 1, len(ids)))
     net = Backbone(
         mesh,
         Checkpoint(CHECKPOINT),
@@ -64,6 +78,37 @@ def check(mesh, args, record=None):
         from ..controller.planes import configure as configure_dense
 
         configure_dense(net, Checkpoint(CHECKPOINT), args.dense_planes)
+    if not getattr(args, "transition", None):
+        _measure(mesh, args, record, net, "")
+        return
+    if not args.scheduled or not args.record_routing or args.compare_pipeline or record is not None:
+        raise ValueError("Transition sweep requires scheduled, independent recorded prompts")
+    required = {"INK_QKV_SIGNS", "INK_LANE_QKV", "INK_PAIR_ALL", "INK_LOCAL_QKV", "INK_LOW_QKV"}
+    conflicts = {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_BYTE_KV", "INK_HALF_WO", "INK_HALF_MLP"}
+    if not required.issubset(args.variant) or conflicts.intersection(args.variant):
+        raise ValueError("Start from a shared signed projection and all expanded visits")
+    if len(set(args.transition)) != len(args.transition):
+        raise ValueError("Duplicate transition")
+    for label in args.transition:
+        opts = copy(args)
+        opts.variant = tuple(k for k in args.variant if k != "INK_PAIR_ALL") + TRANSITIONS[label]
+        start = perf_counter()
+        print("start transition", label, flush=True)
+        _measure(mesh, opts, record, net, label)
+        ttnn.synchronize_device(mesh)
+        print("transition complete", label, perf_counter() - start, flush=True)
+
+
+def _measure(mesh, args, record, net, label):
+    root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts" / args.corpus
+
+    def read(k):
+        return torch.load(root / (k + ".pt"), map_location="cpu", weights_only=True)
+
+    ids = read("ids").int()
+    labels = read("positions").long()
+    length = int(labels[0]) + 1
+    assert torch.equal(labels, torch.arange(length - 1, len(ids)))
     pages = (args.context + BLOCK - 1) // BLOCK
     # In each sliding group, recycle only past the first query's local
     # window. The five rings and absolute global pages have disjoint IDs.
@@ -183,7 +228,8 @@ def check(mesh, args, record=None):
             dest = Path(os.environ["INKLING_LOCAL"]) / "scores"
             dest.mkdir(exist_ok=True)
             assert len(routes) * CHUNK == length
-            path = dest / (Path.cwd().name + "-routes.pt")
+            suffix = f"-{label}" if label else ""
+            path = dest / (Path.cwd().name + suffix + "-routes.pt")
             torch.save(torch.cat(routes, dim=1), path)
             print("recorded routes", path, flush=True)
         results = [y]
@@ -213,6 +259,7 @@ def check(mesh, args, record=None):
 def main(record=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--record-routing", action="store_true")
+    parser.add_argument("--transition", choices=TRANSITIONS, nargs="+")
     parser.add_argument("--compare-pipeline", action="store_true")
     parser.add_argument(
         "--scheduled", action="store_true", help="Apply the serving row-dependent kernel selection to all three plans"
