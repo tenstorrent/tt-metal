@@ -220,6 +220,8 @@ def bind(
     resident_early=False,
     dense_pages=False,
     resident_bins=False,
+    kv_workspace=None,
+    carry_kv=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -924,6 +926,18 @@ def bind(
         # KV copies. Neither the CB high water nor DRAM capacity changes.
         cbs.append(cb(52, 48 if kv_slots == 4 else 64))
         cache_options.append(("LOCAL_KV", "1"))
+    if carry_kv:
+        assert kv_workspace is not None and metadata is not None and row_offset in range(640, 4096, 384)
+    if kv_workspace is not None:
+        from ...moe.ahead import PAGES
+
+        assert local_kv and local_index == 4 and parallel_select and split_kv
+        assert not (cold_segments or kv_slots or spare_kv or multicast_index or paired)
+        assert direct_workspace is relay_workspace is overlay is None
+        assert PAGES == 80 and kv_workspace.dtype == ttnn.bfloat16
+        assert tuple(kv_workspace.shape) == (1, 1, 32, 32 * PAGES * grid.x * grid.y)
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(58, kv_workspace, 0, PAGES * 2048, cores))
+        cache_options.append(("NEMO_HELD_KV", "1"))
     if spare_kv:
         cbs.append(cb(56, 320))
         cache_options.append(("NEMO_SPARE_KV", "1"))
@@ -1308,6 +1322,8 @@ def bind(
 
     def kernel(name, args, config, grid=cores, extra=()):
         defines = cache_options + list(extra)
+        if carry_kv and name == "read.cpp":
+            defines.append(("NEMO_CARRY_KV", "1"))
         compile_args = ct
         # In window zero the relay releases W1 but has no preceding
         # attention result for W2. Leave both feeder kernels unchanged.
@@ -1585,6 +1601,8 @@ def bind(
         tensors.insert(-1, relay_workspace)
     if direct_workspace is not None:
         tensors.insert(-1, direct_workspace)
+    if kv_workspace is not None:
+        tensors.insert(-1, kv_workspace)
 
     def run(keepalive=exchange):
         # Hold the global entry semaphore across repeated calls.

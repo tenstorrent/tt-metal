@@ -1,4 +1,4 @@
-Current item: Preserve GDP rank products in long and short prompt windows | Started 2026-12-19T16:19:36Z | Next: Isolate and replay tool and horizon accuracy | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Retain sparse K and V rows across adjacent prompt windows | Started 2026-12-19T16:22:59Z | Next: Measure long attention and T4096 expert overlap | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2119,3 +2119,13 @@ Product addresses. Estimate .4–.9 agent h (.20 h to first patch), .04 h integr
 ### GDP prompt rank products
 
 Estimate .25–.50 h integration, .02 h isolated and .14 h paired accuracy. The four-rank CPU replay with binary16 W1 and W2 rank outputs and ten-bit normalized inputs projected .001846/.008930 on tool control and .001163/.005653 on tool reply. Existing --gdp-tp alters only decode. Cover the helper projections in the fused prompt as well. Same bytes and synchronization. SFPU costs at T4096, 32 workers, 1.35 GHz and about 20 instructions per 32 values for encoding are ~182 µs per layer, plus a four-input decode estimated at 40 instructions or 364 µs, ~17.5 ms across the 32 layers if fully exposed. Compare against unchanged prompt and decode separately. Leave disabled pending accuracy, cohort parity and throughput tests.
+
+461+8 CPU checks. GDP prompt partials added in helper-down kernels only. The SFPU encodes all four 16×16 faces before the existing untilize and decodes before either ordered pairwise sum. Preserve BF16 for non-helper diagnostics. Test against mixed and fully protected GDP W1. Integration .031 h. T128 1797697110 (.0500 h). All 28 low-plane cases improved over hold-early, sum 28.596 ms vs control 30.217, 1.621 ± .316 ms paired 95%. High plane under the same reuse and fast rank conditions cost 1.395 ± .080 ms. Keep low pending the packet and HTTP tests. The interim report before all 28 layers were present failed its completeness check as intended.
+
+### Adjacent K and V reuse
+
+Use the existing 80-page early-weight allocation while decode is idle for the first 15360 rows, and CB52 for the 12288 most recent rows. Every independent prompt chunk starts fresh. 28 synthetic Blackhole builds, 5632 mock descriptors and 970 schedules per gather with partial tails passed. Disabled binaries unchanged. Agent .425 h through the first patch. Owner review and integration estimate .06 h and isolated + paired .13 board h. Sum of reads across windows assuming uniform attention, 512 selected rows per token per chip, predicts a reduction of about 62 ms at T32768 before overlap, plus 5.67 ms from carrying contiguous prefixes across 384-token windows. The latter contributes just .236 ms at T4096. Check all IDs, cache and projections. Full-prompt probe requires model-owned scratch shared with the head and each decode projection, no borrowers between windows.
+
+1797697290 (.0253 device h) P811008, twin-pack relay depth 1 without resident-four. Eight exact heads and rank ID checks. Mean host 12.5361 µs/token and latest index arrival 8.6501. Adding resident-four alone in 1797690784 yielded 11.0320 and 7.1749. Confirm on rolling prefixes.
+
+d0acb661cb1 accepted. Both held and whole-prompt probe patches applied with recorded SHA256s. An interpolation mistake in the local command string dropped the end quote of the unit-test discovery expression. No tests started from that line. Using the intact discovery function gave 462+8 tests passed, including all twelve mandatory extra edges in held-window reports. Estimated .06 h integration, actual .033 h.

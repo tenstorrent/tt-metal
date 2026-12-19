@@ -51,7 +51,7 @@ def check(mesh, ckpt, args):
     arena = (blocks + 1) * 32
 
     workspace = None
-    if args.decode_workspace:
+    if args.decode_workspace or DSA.hold_kv:
         from ...moe.ahead import workspace as allocate_workspace
 
         workspace = allocate_workspace(mesh)
@@ -101,6 +101,7 @@ def check(mesh, ckpt, args):
             pair.stage.pipe_kv = False
             pair.stage.row_exp = False
             pair.stage.dense_pages = False
+            pair.stage.hold_kv = False
             pair.stage.local_index = 0
             pair.stage.kv_slots = 0
             pair.stage.fast_tiles = False
@@ -213,6 +214,9 @@ def check(mesh, ckpt, args):
             pair.stage.windows384 = False
             pair.stage.long_shards = None
             pair.stage.split_merge = False
+        if pair.stage.hold_kv:
+            assert workspace is not None and not args.decode_workspace and n == 4096
+            pair.stage.kv_workspace = workspace
         if workspace is not None and pair.stage.relay_depth == 3:
             pair.stage.relay_workspace = workspace
         if six:
@@ -360,6 +364,9 @@ def check(mesh, ckpt, args):
     if args.paired_zero:
         with patch.object(DSA, "zero_scatter", False), patch.object(DSA, "repeat_exit", True):
             sibling.append(setup(rows, False))
+    if args.paired_held_kv:
+        with patch.object(DSA, "hold_kv", False):
+            sibling.append(setup(rows, False))
     if args.paired_dense_pages:
         with patch.object(DSA, "dense_pages", False):
             sibling.append(setup(rows, False))
@@ -436,6 +443,7 @@ def check(mesh, ckpt, args):
                 or args.paired_first
                 or args.paired_tiles
                 or args.paired_adjacent
+                or args.paired_held_kv
                 or args.paired_dense_pages
             ):
                 assert len(values) == 4 and all(
@@ -457,6 +465,8 @@ def check(mesh, ckpt, args):
         lengths = {0, 1, min(rows, 513), rows - 7, rows}
         if args.paired_first or args.paired_tiles or args.paired_adjacent:
             lengths.update((255, 256, 640, 641, 3712, 3713))
+        if args.paired_held_kv:
+            lengths.update((255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049, 3712, 3713))
         if args.paired_dense_pages:
             lengths.update((255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049))
         if args.roll_six:
@@ -504,6 +514,7 @@ def check(mesh, ckpt, args):
                             or args.paired_first
                             or args.paired_tiles
                             or args.paired_adjacent
+                            or args.paired_held_kv
                             or args.paired_dense_pages
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
@@ -599,6 +610,8 @@ def check(mesh, ckpt, args):
                 tests.append(("scalar hits", rows))
             elif args.paired_zero:
                 tests.append(("repeat exit", rows))
+            elif args.paired_held_kv:
+                tests.append(("without decode workspace", rows))
             elif args.paired_dense_pages:
                 tests.append(("row-major dense K/V", rows))
             elif args.paired_gather:
@@ -677,6 +690,7 @@ def main():
         help="Compare retained and streamed output weights at all standard prompt sizes",
     )
     p.add_argument("--paired-spares", action="store_true", help="Time the original 96-way KV stripe beside --spare-kv")
+    p.add_argument("--paired-held-kv", action="store_true", help="Compare against the original local K/V capacity")
     p.add_argument("--paired-dense-pages", action="store_true", help="Compare against private dense K/V tilization")
     p.add_argument(
         "--paired-gather", action="store_true", help="Also time the baseline without --pipe-kv and --row-exp"
@@ -1019,6 +1033,22 @@ def main():
         p.error("--paired-zero needs --zero-scatter on the standard BF16 T4096 layout without other probes")
     if args.paired_scatter and DSA.zero_scatter:
         p.error("--paired-scatter does not use --zero-scatter")
+    if (args.paired_held_kv or DSA.hold_kv) and (
+        any(value for name, value in vars(args).items() if name.startswith("paired_") and name != "paired_held_kv")
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.decode_workspace
+        or args.rows != 4096
+        or args.piece != 512
+        or not (DSA.hold_kv and DSA.local_kv and DSA.windows384 and DSA.local_index == 4 and DSA.parallel_select)
+        or DSA.long_shards
+        or DSA.spare_kv
+        or DSA.kv_slots
+    ):
+        p.error("--paired-held-kv needs --hold-kv on the standard BF16 T4096 layout without other probes")
     if args.paired_dense_pages and (
         any(value for name, value in vars(args).items() if name.startswith("paired_") and name != "paired_dense_pages")
         or args.roll_six

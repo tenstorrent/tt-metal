@@ -187,6 +187,12 @@ class Prefill:
                     pair.stage.fast_scatter = True
                     pair.stage.prefetch_panels = True
                     pair.stage.local_kv = cache[i][0].shape[-1] == 512
+                    if rows == 4096 and pair.stage.hold_kv:
+                        # Decode projections and the vocabulary head share
+                        # these shards. Neither runs between DSA windows.
+                        assert model.bucket == 16 and model.early_weights is not None
+                        assert model.boundary.projection is model.early_weights is model.head_scratch
+                        pair.stage.kv_workspace = model.early_weights
                     if self.standard_dsa and pair.stage.local_kv:
                         # BF16 keys fit in the local gather layout. Keep projection
                         # and index workers busy across the 512-row windows.

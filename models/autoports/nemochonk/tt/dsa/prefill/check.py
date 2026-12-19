@@ -308,6 +308,7 @@ def run(
     resident_early=False,
     dense_pages=False,
     resident_bins=False,
+    hold_kv=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -481,6 +482,11 @@ def run(
         from ...moe.ahead import workspace
 
         direct_workspace = workspace(mesh)
+    kv_workspace = None
+    if hold_kv:
+        from ...moe.ahead import workspace
+
+        kv_workspace = workspace(mesh)
     op = bind(
         mesh,
         inputs,
@@ -527,6 +533,7 @@ def run(
         pipe_kv=pipe_kv,
         row_exp=row_exp,
         dense_pages=dense_pages,
+        kv_workspace=kv_workspace,
         local_index=local_index,
         kv_slots=kv_slots,
         fast_tiles=fast_tiles,
@@ -1218,6 +1225,7 @@ def check_case(mesh, args, ckpt, path):
                 pilot_tiles=a.pilot_tiles,
                 balance_readers=a.balance_readers,
                 dense_pages=a.dense_pages,
+                hold_kv=a.hold_kv,
                 resident_early=a.resident_early,
                 resident_bins=a.resident_bins,
             )
@@ -1293,6 +1301,7 @@ def main():
     parser.add_argument("--pipe-kv", action="store_true")
     parser.add_argument("--row-exp", action="store_true")
     parser.add_argument("--dense-pages", action="store_true")
+    parser.add_argument("--hold-kv", action="store_true")
     parser.add_argument("--kv-slots", type=int, nargs="+", choices=(0, 2, 4), default=[0])
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--fast-tiles", action="store_true")

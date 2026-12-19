@@ -418,6 +418,12 @@ def main():
     )
     from .dsa.prefill.stage import DSA
 
+    p.add_argument(
+        "--short-dsa",
+        nargs="+",
+        choices=("pipe-kv", "row-exp", "dense-pages", "hold-kv"),
+        help="Enable individual standard T4096 attention changes in a full worker measurement",
+    )
     p.add_argument("--paired-adjacent", choices=DSA.adjacent_choices, help="Compare T4096 adjacent DSA projections")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
@@ -499,6 +505,23 @@ def main():
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.short_dsa:
+        if not (
+            a.capacity == 16
+            and max(a.sizes) == a.chunk == 4096
+            and 32768 <= (a.context or max(a.lengths)) < 262144
+            and Prefill.standard_dsa
+            and os.getenv("NEMO_EXTENDED_SCAN") != "1"
+            and os.getenv("NEMO_EARLY_EXPERTS") == "1"
+            and os.getenv("NEMO_PROMPT_PRECISION", "standard") == "standard"
+            and any(n >= 4096 for n in a.lengths)
+        ):
+            p.error("--short-dsa requires a standard 16-user T4096 worker with --early-experts")
+        for option in a.short_dsa:
+            name = option.replace("-", "_")
+            assert hasattr(DSA, name), option
+            setattr(DSA, name, True)
+        print("short DSA", a.short_dsa, flush=True)
     if a.short_pipeline != "control" and (a.short_depth != 8 or a.compare_fourth):
         p.error("--short-pipeline requires --short-depth 8 without --compare-fourth")
     if a.compare_fourth and (a.short_depth is None or os.getenv("NEMO_SHORT_FOURTH") == "1"):

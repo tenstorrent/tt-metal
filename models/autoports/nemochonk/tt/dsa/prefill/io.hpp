@@ -73,14 +73,21 @@ struct Source {
 }  // namespace resident
 #endif
 #ifdef LOCAL_KV
-// One stripe across the 96 workers is contiguous in logical token
-// order. Place the first 4096 and the most recent 8192 rows in L1.
+// One stripe across the 96 workers is contiguous in logical token order.
+#ifdef NEMO_HELD_KV
+// Hold the first 15360 in the decode workspace. CB52 holds up to
+// 12288 recent rows. Only the intervening hole needs direct DRAM reads.
+constexpr uint32_t KV_ROWS = 52, KV_PREFIX = 58, RESIDENT_PREFIX = 160 * WORKERS;
+constexpr uint32_t RESIDENT = RESIDENT_PREFIX + 128 * WORKERS;
+#else
+// Place the first 4096 and the most recent 8192 rows in L1.
 // At shorter lengths the two ranges join without overlap.
 constexpr uint32_t KV_ROWS = 52, RESIDENT_PREFIX = 4096;
 #if NEMO_KV_SLOTS == 4
 constexpr uint32_t RESIDENT = 96 * WORKERS;
 #else
 constexpr uint32_t RESIDENT = 128 * WORKERS;
+#endif
 #endif
 static_assert(WORKERS == 96 && TOKENS == 384 && SHARDS == 4 && QUERIES == 4);
 constexpr uint32_t skip_rows(uint32_t end) { return end > RESIDENT ? end - RESIDENT : 0; }
@@ -93,7 +100,12 @@ constexpr uint32_t staged_index(uint32_t row, uint32_t skip) {
 #endif
 inline uint64_t peer_kv(uint32_t flat) {
     const auto xy = get_arg_val<uint32_t>(9 + flat % WORKERS);
+#ifdef NEMO_HELD_KV
+    const auto base = flat < RESIDENT_PREFIX ? get_read_ptr(KV_PREFIX) : get_read_ptr(KV_ROWS) - 160u * 1024;
+    return get_noc_addr(xy >> 16, xy & 65535, base + flat / WORKERS * 1024);
+#else
     return get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(KV_ROWS) + flat / WORKERS * 1024);
+#endif
 }
 #endif
 #ifdef SHORT_TIMING

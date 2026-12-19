@@ -254,8 +254,28 @@ void kernel_main() {
             // The current window is still in flight on other workers.
             // Read its K,V directly from the projections. The same bytes
             // are stored into the BF16 cache above without conversion.
+#ifdef NEMO_HELD_KV
+            const auto bound = end < RESIDENT_PREFIX ? end : RESIDENT_PREFIX;
+#ifdef NEMO_CARRY_KV
+            // A preceding grouped dense window populated the tiled page
+            // buffers instead of CB58. Refill on the first sparse window.
+            const auto first = start <= TOP ? 0u : (start < RESIDENT_PREFIX ? start : RESIDENT_PREFIX);
+#else
+            constexpr auto first = 0u;
+#endif
+            const auto stripe = (first + WORKERS - 1 - id) / WORKERS;
+            auto prefix = get_write_ptr(KV_PREFIX) + stripe * 1024;
+            for (uint32_t row = id + stripe * WORKERS; row < bound; row += WORKERS) {
+                const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
+                noc_async_read(src, prefix, 1024);
+                prefix += 1024;
+            }
+            constexpr auto suffix = RESIDENT_PREFIX;
+#else
+            constexpr auto suffix = 0u;
+#endif
             auto target = get_write_ptr(KV_ROWS);
-            for (uint32_t flat = id; flat < end - skip; flat += WORKERS) {
+            for (uint32_t flat = suffix + id; flat < end - skip; flat += WORKERS) {
                 const auto row = staged_token(flat, skip);
                 const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
                 noc_async_read(src, target, 1024);

@@ -69,6 +69,9 @@ class DSA:
     pipe_kv = False
     row_exp = False
     dense_pages = False
+    hold_kv = False
+    kv_workspace = None
+    _carry_kv = False
     local_index = 0
     kv_slots = 0
     fast_tiles = False
@@ -235,8 +238,19 @@ class DSA:
             sizes = ([tail] if tail else []) + [384] * count
         offset = 0
         ops = []
+        # Only a single contiguous T4096 invocation can carry CB58 across
+        # windows. Independent binds (including a trace replay's first
+        # T384 program) always initialize it from the current page table.
+        if self.kv_workspace is not None:
+            assert self.hold_kv and self.windows384 and not self.long_shards
+            assert sizes == [256] + [384] * 10 and self.sharing == "auto"
+            assert self.local_kv and self.local_index == 4 and self.parallel_select
         for size in sizes:
-            ops.append(piece(offset, size))
+            self._carry_kv = self.kv_workspace is not None and offset > 256
+            try:
+                ops.append(piece(offset, size))
+            finally:
+                self._carry_kv = False
             offset += size
 
         if len(ops) == 1:
@@ -448,6 +462,8 @@ class DSA:
                 pipe_kv=self.pipe_kv and parallel,
                 row_exp=self.row_exp and parallel,
                 dense_pages=self.dense_pages and parallel,
+                kv_workspace=self.kv_workspace if parallel else None,
+                carry_kv=self._carry_kv and parallel,
                 local_index=self.local_index if parallel else 0,
                 kv_slots=self.kv_slots if parallel else 0,
                 sfpu_keys=self.sfpu_keys and parallel,
