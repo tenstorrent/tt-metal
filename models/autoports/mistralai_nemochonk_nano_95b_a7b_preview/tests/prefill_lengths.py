@@ -2,7 +2,11 @@
 warm-up while 8192 took 0.84 s (served_fused3). Generator as served (caches, decode traces captured), then
 prefill + 2 decode steps per case, timing TTFT and the program-cache entries each case adds (a compile shows as
 new entries). Cases "a+b" are a prefill of a tokens then a continuation of b tokens (the prefix-cache split).
-python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.prefill_lengths [cases...]"""
+python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.prefill_lengths [cases...]
+NEMOCHONK_PL_CACHE_DIFF=1: per case, the ttnn ops that added program-cache entries (op, count, model call site, and the
+kernel sources of a generic_op), printed as CACHENEW lines.
+The padded == unpadded check also runs 300+1500 with the MQA SDPA chunks forced equal in both modes
+(NEMOCHONK_MQA_SDPA_CHUNKS=32,32): the decisive case for whether the KL of 300+1500 is k_chunk order alone."""
 import os
 import sys
 import time
@@ -13,6 +17,49 @@ import ttnn
 
 from ..tt.common import close_mesh, heartbeat, open_mesh
 from ..tt.generator import NemoGenerator
+
+
+def _site():
+    """The innermost two model frames (file:line) of the current call stack, skipping the fused-program helper."""
+    out, f = [], sys._getframe(2)
+    while f is not None and len(out) < 2:
+        fn = f.f_code.co_filename
+        if "mistralai_nemochonk" in fn and not fn.endswith(("fused/program.py", "prefill_lengths.py")):
+            out.append(f"{fn.split('mistralai_nemochonk_nano_95b_a7b_preview/')[-1]}:{f.f_lineno}")
+        f = f.f_back
+    return " < ".join(out) or "?"
+
+
+def cache_tracer(mesh):
+    """Wrap every ttnn op call: an op whose call (minus its nested ttnn op calls) adds program-cache entries is
+    logged as (name, added, call site, generic_op kernel sources). Returns the log list (caller clears it)."""
+    from ttnn.decorators import FastOperation
+
+    log, stack = [], []
+    orig = FastOperation.__call__
+
+    def call(self, *a, **k):
+        e0 = mesh.num_program_cache_entries()
+        stack.append(0)
+        try:
+            return orig(self, *a, **k)
+        finally:
+            nested = stack.pop()
+            d = mesh.num_program_cache_entries() - e0
+            if stack:
+                stack[-1] += d
+            if d - nested > 0:
+                extra = ""
+                if self.python_fully_qualified_name.endswith("generic_op") and len(a) > 1:
+                    try:
+                        extra = " kernels " + ",".join(sorted({str(kd.kernel_source).rsplit("/", 1)[-1][:60]
+                                                               for kd in a[1].kernels}))
+                    except Exception:  # noqa: BLE001
+                        extra = " kernels ?"
+                log.append(f"{self.python_fully_qualified_name} +{d - nested} @ {_site()}{extra}")
+
+    FastOperation.__call__ = call
+    return log
 
 
 def entries(mesh):
@@ -45,9 +92,14 @@ def main():
         # padded == unpadded: the same prompt (and a continuation) with buckets on and off; last-position logits and
         # 8 greedy decode tokens must agree (bucket padding is masked out, so only reduction-order noise may differ)
         if os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "0") != "0":
-            for c in ("1100", "300+1500"):
+            ids_of = {}
+            for c, chunks in (("1100", None), ("300+1500", None), ("300+1500", "32,32")):
                 parts = [int(x) for x in c.split("+")]
-                ids = torch.randint(1000, 100000, (1, sum(parts)), generator=gen)
+                if c not in ids_of:
+                    ids_of[c] = torch.randint(1000, 100000, (1, sum(parts)), generator=gen)
+                ids = ids_of[c]  # the matched rerun uses the same prompt
+                if chunks:
+                    os.environ["NEMOCHONK_MQA_SDPA_CHUNKS"] = chunks
                 res = {}
                 for mode in ("0", "1"):
                     os.environ["NEMOCHONK_PREFILL_BUCKETS"] = mode
@@ -65,15 +117,19 @@ def main():
                         toks.append(int(g._read0(g.tokens).flatten()[0]))
                     res[mode] = (lg, toks)
                 os.environ["NEMOCHONK_PREFILL_BUCKETS"] = "1"
+                os.environ.pop("NEMOCHONK_MQA_SDPA_CHUNKS", None)
                 (l0, t0), (l1, t1) = res["0"], res["1"]
                 p0, p1 = torch.log_softmax(l0, -1), torch.log_softmax(l1, -1)
                 kl = float((p0.exp() * (p0 - p1)).sum())
                 ok = kl < 1e-3 and t0 == t1
-                print(f"RES padded==unpadded case {c}: KL {kl:.2e} top1 {int(l0.argmax())}/{int(l1.argmax())} "
+                print(f"RES padded==unpadded case {c}{' mqa sdpa chunks ' + chunks if chunks else ''}: KL {kl:.2e} top1 {int(l0.argmax())}/{int(l1.argmax())} "
                       f"greedy {t0} vs {t1} {'PASS' if ok else 'FAIL'}", flush=True)
+        clog = cache_tracer(mesh) if os.environ.get("NEMOCHONK_PL_CACHE_DIFF", "0") != "0" else None
         for c in cases:
             parts = [int(x) for x in c.split("+")]
             n = sum(parts)
+            if clog is not None:
+                clog.clear()
             ids = torch.randint(1000, 100000, (1, n), generator=gen)
             e0 = entries(mesh)
             t0 = time.perf_counter()
@@ -94,6 +150,8 @@ def main():
             print(f"RES case {c:>10} ttft {ttft:7.3f}s new_cache_entries {e1 - e0:5d} "
                   f"decode2 {(time.perf_counter() - t1) * 1e3:7.1f} ms entries_after_decode {entries(mesh) - e1}",
                   flush=True)
+            for line in clog or ():
+                print(f"CACHENEW case {c}: {line}", flush=True)
         print("RES stats", {k: v for k, v in g.stats.items() if "trace" in k}, flush=True)
     finally:
         close_mesh(mesh)
