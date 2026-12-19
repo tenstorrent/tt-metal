@@ -65,6 +65,9 @@ struct Cfg {
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
     bool rm = false;    // NAT12b: a row-major output (the untilize pass after the K loop, row-page writes)
+    // NAT20: a row-major output's writer column map: the in-place weight's AMM_OUT_PERM_WB (0: natural columns). Each
+    // tile of a core's block is then its own output column run (one request per tile and datum row)
+    uint32_t rm_wb = 0;
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
@@ -208,18 +211,21 @@ double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm);
 // VC, a page write's issue C_WPG) and per datum row and column run one stateful request (C_ISS1_REQ, the strip reader's
 // stateful per-request issue) [K: DM s10B zones]
 double rm_row_issue_cycles(int64_t runs);
-// One DRAM door's time per row-segment write of seg_bytes (posted, one packet): the door's per-packet ingest
-// (noc::WR_DOOR_PKT + WR_DOOR_FLIT x flits, the WRDOOR probe, PWR) or the GDDR row-locality term, whichever binds.
-// regions: the distinct DRAM-row regions the concurrent writers' in-flight segments span in one bank (2D: one per
-// block row; BANDS: 1, every output core writes the same rows). The locality term is GDDR1's (DESIGN 2.82: a door's
-// rate by the DRAM rows its in-flight requests span, one term for reads and writes); until it lands door_loc_cyc
-// returns 0 (debug hook RM_DOORLOC=0 forces that).
+// One DRAM door's time per row-segment write of seg_bytes (posted, one packet): the door's write ingest as every
+// output's (noc::wr_door_cyc: the held N14 form, or the WRDOOR probe's per packet + per flit with debug hook WRDOOR=1)
+// plus GDDR1's row-locality wait (door_loc_cyc: the reopened-bank wait by the DRAM rows the in-flight writes span,
+// DESIGN 2.85; regions: 2D one per block row, BANDS / 1D 1, ROWS one per core). door_loc_cyc returns 0 until GDDR1's
+// term is on the head (it prices 0.2-1 cycles per 768 B write at the 2D cells' 10-32 rows; debug hook RM_DOORLOC=0).
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f);
 double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
 // The busiest door's time for rows datum rows of an output Nt tiles wide written as row segments by column blocks of
-// pcn tiles (nbx = ceil(Nt / pcn) segments per row, the last one narrower), ob bytes per datum, the rows over the eight
+// pcn tiles (nbx = ceil(Nt / pcn) segments per row, the last one narrower; perm: Nt one-tile requests), ob bytes per
+// datum, the rows over the eight
 // banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
-double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f);
+// perm: the writer's AMM_OUT_PERM_WB column map: every tile its own run (Nt requests of 32 datums per row)
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm);
+// the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
+inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
 // NAT19 (DESIGN.md 2.82): the 2D row assembly runs where the block row has more than one core and its CB (two slots of
 // ceil(32 / nbx) rows of the output's row bytes, Nt x 32 datums of ocb / 1024 bytes, 64 B-aligned) fits RMG_MAX_L1
 inline constexpr double RMG_MAX_L1 = 64.0 * 1024.0;

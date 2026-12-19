@@ -1633,11 +1633,13 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
     return 0.0;  // GDDR1's term (DESIGN 2.82 "Price"): not landed; RM_DOORLOC=0 keeps this when it is
 }
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
-    const double pkt = noc::WR_DOOR_PKT + noc::WR_DOOR_FLIT * noc::wr_flits(seg_bytes);
     const bool loc = debug::get_or("RM_DOORLOC", "1") != "0";
-    return std::max(pkt, loc ? door_loc_cyc(seg_bytes, regions, true, f) : 0.0);
+    return noc::wr_door_cyc(seg_bytes) + (loc ? door_loc_cyc(seg_bytes, regions, true, f) : 0.0);
 }
-double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f) {
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
+    if (perm) {
+        return double(internal::cdiv(rows, int64_t(8))) * double(Nt) * rm_door_seg_cycles(32.0 * ob, regions, f);
+    }
     const int64_t nbx = internal::cdiv(Nt, pcn), wl = Nt - (nbx - 1) * pcn;
     const double per_row = double(nbx - 1) * rm_door_seg_cycles(double(pcn * 32) * ob, regions, f) +
                            rm_door_seg_cycles(double(wl * 32) * ob, regions, f);
@@ -1700,6 +1702,7 @@ struct Blk {
     // segments' busiest door (rm_door_rows_cycles)
     bool rm = false;
     int64_t rm_nsr = 0;
+    uint32_t rm_wb = 0;
     double rm_u = 0;
 };
 
@@ -1944,7 +1947,8 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         b.rm_nsr = pcm / sh;
         const bool fast = b.osc <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn);
         p.rm_uc = rm_untilize_cycles(pcn, sh, fast, true);
-        p.wc = double(sh) * rm_row_issue_cycles(1);
+        b.rm_wb = cfg.rm_wb;
+        p.wc = double(sh) * rm_row_issue_cycles(rm_runs(pcn, cfg.rm_wb));
         p.odc = 0.0;  // (blk_at: the row segments' door at f)
     }
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
@@ -2050,7 +2054,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.fence = p.fencec / fk;
     if (b.rm) {  // NAT20: the untilize and the row segments' busiest door (DRAM output; L1 rows have no door)
         b.rm_u = p.rm_uc / fk;
-        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f) / fk : 0.0;
+        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f, b.rm_wb > 1) / fk : 0.0;
     }
     // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;
@@ -4513,6 +4517,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.l1shc = kw.l1shc;
                     c.tra = kw.tra;
                     c.rm = kw.rm;  // NAT12b
+                    c.rm_wb = kw.rm ? kw.out_perm : 0;  // NAT20: the writers' AMM_OUT_PERM_WB (0: a natural read, R2D)
                     c.bias_tb = kw.bias_tb;
                     c.tw = kw.tw;  // NAT8
                     c.tern = kw.tern;  // GCL5 (C9)
