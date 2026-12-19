@@ -117,6 +117,7 @@ def check(mesh, ckpt, args):
             pair.stage.relay_ring = False
             pair.stage.peer_signals = False
             pair.stage.relay_prefetch = False
+            pair.stage.relay_pilot = False
             pair.stage.mask_pairs = False
             pair.stage.window_stream = False
             pair.stage.pilot_bins = False

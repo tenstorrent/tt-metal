@@ -138,8 +138,23 @@ inline void fetch(uint32_t id, uint32_t first, uint32_t n, uint32_t pending = 0)
 #endif
 }
 
+#ifdef RELAY_PILOT
+// The pilot cannot use RING_INPUT. Its private endpoints and the
+// initial scan still need the original page table. Read the already
+// tiled page into the regular IK_RM queue, which has a two-page lead.
+inline void sample(uint32_t id, uint32_t offset, uint32_t dst) {
+    const auto page = offset / 32;
+    const auto block = page / READERS;
+    if (!(page % READERS)) {
+        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), block + 1);
+    }
+    const auto xy = get_arg_val<uint32_t>(9 + (page % READERS) * SHARDS + id % SHARDS);
+    noc_async_read(get_noc_addr(xy >> 16, xy & 65535, staging(block)), dst, PAGE);
+}
+#endif
+
 template <class Credit>
-inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledge) {
+inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledge, uint32_t first_page = 0) {
 #ifdef RELAY_PREFETCH
     // At the third page of group g, the two-page lookahead has
     // consumed all scores through g-1, so g+2 can reuse its slot.
@@ -157,11 +172,11 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
     }
     const auto page = delta / 32;
     const auto n = ring::page_count(page, total);
-    if (!page) {
+    if (page == first_page) {
 #ifdef RELAY_PREFETCH
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
 #endif
-        fetch(id, 0, n);
+        fetch(id, first_page, n);
     }
 #ifdef RELAY_PREFETCH
     noc_async_read_barrier_with_trid(tag(page));

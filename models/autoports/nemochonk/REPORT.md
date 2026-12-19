@@ -1,4 +1,4 @@
-Current item: Test deeper recurrent reads and on-chip expert input reuse | Started 2026-12-19T00:14:10Z | Next: Verify normalization and select the standard accuracy profile | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Measure pilot sharing across attention workers | Started 2026-12-19T00:15:31Z | Next: Gate all precision variants against cold and session references | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1711,3 +1711,17 @@ batched widths at L5 and L27, exact expert sets on full and traced
 paths. I supplied 67 as the last checkpoint index instead of 66.
 The type assertion rejected that index before running a layer.
 Recheck the whole matrix using checkpoint 66 (execution index 67).
+
+00:15 UTC. 1797639210 b5c31baa58 74 s, --gate-fraction 3 --rms-scale
+both at standard capacity. Recomputed all four saved teacher tests using
+report_accuracy.py. Cold mean .0017361 p95 .0050411 top-1 98.55%, after
+128 .0010805/.0041242/98.02%, 32K .0018706/.0060213/98.13%, agent
+.0023181/.0069832/99.22%. Compared with the isolated gate change, the
+32K mean fell 53%, agent p95 fell 31%. All four pass. Check this setup
+at million and conversation capacities and through HTTP.
+
+Relay pilot (0.18–0.32 h engineering estimate, plus 0.03 h for paired
+tests). Sharing 240 common pages across 16 receivers would eliminate
+176.95 MB/chip per 512 queries, 0.675 µs/query of peak DRAM time.
+Measured direct phase 1.439 µs/query. Estimate 0.3–0.55 µs/query
+saved from 256K on. Compare the 811K prefix, independent of mask pairs.

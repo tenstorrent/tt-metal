@@ -294,14 +294,22 @@ constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
 // regular interval. Keep the offsets distinct through the last ACK.
 struct SharedStream {
     uint32_t lo, hi;
-#ifdef SHARE_STARTUP
+#ifdef RELAY_PILOT
+    uint32_t sample, width;
+#elif defined(SHARE_STARTUP)
     uint32_t sample, initial, width;
 #else
     static constexpr uint32_t width = 0;
 #endif
+#ifdef RELAY_PILOT
+    constexpr uint32_t size() const { return width + hi - lo; }
+#else
     constexpr uint32_t size() const { return 2 * width + hi - lo; }
+#endif
     constexpr uint32_t logical(uint32_t offset) const {
-#ifdef SHARE_STARTUP
+#ifdef RELAY_PILOT
+        return offset < width ? sample + offset : lo + offset - width;
+#elif defined(SHARE_STARTUP)
         if (offset < width) {
             return sample + offset;
         }
@@ -324,7 +332,16 @@ struct SharedStream {
 constexpr SharedStream shared_stream(uint32_t start, uint32_t live, uint32_t shard) {
     const auto lo = shared_begin(start, shard);
     const auto hi = shared_end(start, live, shard);
-#ifdef SHARE_STARTUP
+#ifdef RELAY_PILOT
+    // Sixteen query groups on each of four ranks span 512 keys.
+    // The common 7680-key pilot is aligned to a whole number of
+    // sixteen-page relay blocks as well as six-page DMA groups.
+    static_assert(SAMPLE_THRESHOLD == 4 && TOKENS == 512 && SHARDS == 6 && QUERIES == 8);
+    if (start >= 262144 && live == TOKENS && hi > lo) {
+        return {lo, hi, pilot_origin(start + TOKENS, shard, 8192), 8192 - TOKENS};
+    }
+    return {lo, hi, 0, 0};
+#elif defined(SHARE_STARTUP)
     static_assert(QUERIES == 8 && SHARDS == 6 && READERS == 16 && TOKENS == 512);
     static_assert(SAMPLE_THRESHOLD == 4 && PAIRS == 3 && MULTICAST_AFTER == 32768);
     // The 64 possible origins move by at most 512 keys. Share 118

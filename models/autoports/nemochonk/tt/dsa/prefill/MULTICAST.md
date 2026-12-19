@@ -1241,3 +1241,44 @@ Require the original output, ID, cache and event validations.
 
 Estimated 0.30–0.45 h for the paired selector. Actual CPU work
 including diagnosis, wiring and checks was 0.14 h (00:02–00:10 UTC).
+
+## Pilot over the relay
+
+The six-shard pilot was private even on full million-token windows.
+At P811008 the direct interval, including the pilot and initial scan,
+took 1.439 µs/query in 1797637109. Sharing 7680 of 8192 pilot keys
+reduces index-cache DRAM reads by 90 × 7680 × 256 bytes per rank.
+At 512 GB/s that saves 0.675 µs/query of traffic. A 0.3–0.55 µs/query
+exposed saving would be useful even if the remaining histogram and
+synchronization work limits further gains.
+
+`--relay-pilot` requires the binned pilot and a peer-signaled relay.
+Each source prepends 240 pages to the ordinary stream on complete
+512-row windows starting at 262144 or more. Each pilot begins at the
+latest origin among 64 query groups. Across the window the origin
+moves at most 512 positions. Every group therefore sees exactly its
+original 8192 keys, in order, with private reads at the edges. The
+shared interval ends before the current window. Shorter and partial
+windows use the existing pilot.
+
+Readers register before the shared pilot and use the existing
+IK_RM queue for pretilized pages, leaving the entire page table live.
+After a read barrier, the next block can release its predecessor.
+The final pilot block is released after the histogram exchange.
+All readers can complete that exchange without the main stream.
+Fifteen whole relay blocks and forty six-page groups fit the pilot
+exactly. The main scan reuses the original staging and credit sequence
+at that offset and bootstraps its own first DMA after saving the
+suffix mapping. No new buffers or synchronization objects are needed.
+
+The host geometry test checked 302186880 combinations of absolute
+start, group and shard through start 1049088. The C++ loader and
+reader mocks passed 3066 randomized schedules with 32-, 64- and
+128-token blocks, including empty and partial launches. They delivered
+55360320 pages, of which 2327040 were shared pilot pages, and restored
+31728 tables. Across 256 rank programs the only descriptor change was
+the new define. Use the relay prefetch command above with
+`--relay-pilot` replacing `--relay-prefetch`. Keep the control validation
+and optionally combine with `--mask-pairs` in a separate run.
+
+Estimated 0.18–0.32 h. Actual CPU work was 0.08 h (00:10–00:15 UTC).

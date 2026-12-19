@@ -418,7 +418,9 @@ ALWI void rank_scores(
 #endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto tiled = shared_lo <= k && k < shared_hi;
-#ifdef FLOW_RING
+#ifdef RELAY_PILOT
+        const auto source = tiled ? RING_INPUT : (k - sample_begin < width ? IK_RM : IK);
+#elif defined(FLOW_RING)
         const auto source = tiled ? RING_INPUT : IK;
 #elif defined(RING_PAIRS)
         const auto source = tiled ? (from_ring ? RING_INPUT : IK_RM) : IK;
@@ -828,7 +830,12 @@ void kernel_main() {
 #else
             constexpr uint32_t mask_total = 0;
 #endif
-#ifdef RING_PAIRS
+#ifdef RELAY_PILOT
+            const auto stream = shared_stream(start, live, id % SHARDS);
+            const auto sample_begin = stream.width ? stream.sample - pilot_origin(end, id % SHARDS, pilot) : 0;
+            rank_scores(
+                s.hi - s.lo + pilot, true, first, first + span, mask_total, pilot, sample_begin, 0, stream.width);
+#elif defined(RING_PAIRS)
             rank_scores(
                 s.hi - s.lo + pilot, true, first, first + span, mask_total, pilot, 0, 0, 0, id % SHARDS != SHARDS - 1);
 #elif defined(SHARE_STARTUP)

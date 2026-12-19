@@ -162,6 +162,7 @@ def bind(
     relay_ring=False,
     peer_signals=False,
     relay_prefetch=False,
+    relay_pilot=False,
     mask_pairs=False,
     window_stream=False,
     pilot_bins=False,
@@ -238,6 +239,9 @@ def bind(
     if mask_pairs:
         assert relay_ring and pair_stream and window_stream and key_masks
         assert screen_rows and probe is None and not (relay_prefetch or preload_scores or split_suffix)
+    if relay_pilot:
+        assert relay_ring and peer_signals and window_stream and pilot_bins and key_masks
+        assert not (relay_prefetch or share_startup or pilot_histogram)
     if relay_prefetch:
         assert relay_ring and peer_signals and lookahead and prefetch_index
     if peer_signals:
@@ -659,6 +663,8 @@ def bind(
         cache_options.append(("OVERLAP_LOADER", "1"))
     if relay_ring:
         cache_options.append(("RELAY_RING", "1"))
+        if relay_pilot:
+            cache_options.append(("RELAY_PILOT", "1"))
     elif striped_tail:
         cache_options.append(("STRIPED_TAIL", "1"))
     if key_masks:

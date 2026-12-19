@@ -621,7 +621,30 @@ void kernel_main() {
 #endif
             };
 #ifdef SAMPLE_THRESHOLD
-#ifdef SHARE_STARTUP
+#ifdef RELAY_PILOT
+            // SUMS is now free above the IQ tiles. No shared read
+            // touches the page table before the usual suffix save.
+            if (stream.width) {
+                credit(REGISTER);
+            }
+            auto fetch_sample = [&](uint32_t k, uint32_t dst) {
+                const auto delta = k - stream.sample;
+                if (delta < stream.width) {
+                    // The pilot's per-page barrier drained the prior
+                    // block before its slot can be released.
+                    if (delta && !(delta % (32 * READERS))) {
+                        credit(relay::credit(delta / (32 * READERS) - 1));
+                    }
+                    relay::sample(id, delta, dst);
+                } else {
+                    fetch_page(k, dst);
+                }
+            };
+            pilot_bound<1>(id, end, nr, threshold, fetch_sample);
+            if (stream.width) {
+                credit(relay::credit(stream.width / (32 * READERS) - 1));
+            }
+#elif defined(SHARE_STARTUP)
             // Each replenishment follows the previous read barrier,
             // including the two initial requests and the binned path.
             // A private suffix guarantees a call after the last shared
@@ -740,7 +763,7 @@ void kernel_main() {
                 } else if (k == begin_shared) {
                     suffix_begin = end_shared;
                     ring::save_suffix(pt, end_shared, hi);
-                    if (!striped) {
+                    if (!striped && !stream.width) {
                         credit(REGISTER);
                     }
                 }
@@ -765,7 +788,9 @@ void kernel_main() {
 #ifdef MULTICAST_INDEX
 #ifdef FLOW_RING
                 if (from_ring) {
-#ifdef RELAY_RING
+#ifdef RELAY_PILOT
+                    relay::issue(id, stream.width + k - begin_shared, stream.size() / 32, credit, stream.width / 32);
+#elif defined(RELAY_RING)
                     relay::issue(id, k - begin_shared, stream.size() / 32, credit);
 #else
                     ring::issue_group(k - begin_shared, shared_pages, striped);
