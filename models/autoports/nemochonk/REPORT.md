@@ -1,4 +1,4 @@
-Current item: Validate million-client admission accounting and T128 route placement | Started 2026-12-19T15:48:00Z | Next: Measure B16 expert lead and sparse attention windows | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Validate six-shard pilot variants and wide GDP transport | Started 2026-12-19T15:52:01Z | Next: Check full six-teacher accuracy with rounded history | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1998,3 +1998,13 @@ Found a launch error during review. The release command for the million profile 
 458+8 CPU controls passed. The new single-slot accounting validates saved 1797629800 at T128/32768/1048448, 127 steps each, reconstructing 4.371200/4.532220/5.449407 ms DRAM time for those older weights. Missing steps, incorrect position, stale metadata, multi-row submissions, and host fallback all trigger errors in new tests. The tuned dry run for http-queue resolved 16 clients at 1048448 + 128 with a single 10737745920-byte pool per chip. .046 h host through validation. Measure the queue when release settings are fixed.
 
 1797695121 (.0408 h), local-split delivered a .825 ± .030 ms T128 gain over dot-five-all with its repeat (paired t, 28/28 wins). Route-only .285 ± .045, 27 wins. 31.142 ms vs 31.967 midpoint control. The later flow, plane and packet probes already include local-split.
+
+### Rolling DSA with pooled pilot reads
+
+39d53ec7d2d. Started DSA study at 15:49:24 UTC with a strong xhigh agent. Allow 2.6 agent h for a new exact plan using CPU checks only. The owner will test hardware.
+
+1797693845 saved an estimated 2.776 s for ordered rolling over 7 prefixes. 1797687826 separately projected 2.07 s benefit for the pooled pilot. 1797690784 estimates up to 4.78 s for four resident groups versus previous long-window controls, pending the paired result. These estimates overlap. Test pooling with the exact default candidate's twin score, six rolling scans and fused projection endpoints at full T4096. Forecast .07 h board, .06 h host. Preserve the current schedule for shorter layers.
+
+Three combinations added off by default. pooled_twin_adjacent uses the sample lanes and pool only. resident_twin_adjacent uses four resident groups, PACK, idle counters, hit path and early feed. resident_pool_adjacent combines them. Each uses the twin scan with one-deep relay and both rolling edges, no extra decode workspace. Run all across P0–1044480. Estimate .07 h each on hardware. .029 h host implementation and review through passing 458+8 CPU controls.
+
+1797695269 (.0664 h), B16 C32768. Reference 19.6667/19.6664 ms feedback. Earlier expansion slots cost .2272/.2320 ms. Split ranking plus earlier slots costs .1866/.1799 ms. Split fast alone 19.6507 ms, .01585 ms gain, .01135 ms forward cost. All 14 route checks against saved 179200 IDs and twelve paired exact logits, tokens and routes. Keep earlier choices.

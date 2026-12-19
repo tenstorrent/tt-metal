@@ -61,6 +61,14 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                pool = mode in ("pooled_twin_adjacent", "resident_pool_adjacent")
+                resident = mode in ("resident_twin_adjacent", "resident_pool_adjacent")
+                for key in ("pilot_lanes", "pilot_pool"):
+                    self.assertEqual(getattr(stage, key, False), pool)
+                for key in ("resident_four", "twin_pack", "feed_ahead", "hit_path"):
+                    self.assertEqual(getattr(stage, key, False), resident)
+                if pool or resident:
+                    mode = "fused_twin_adjacent"
                 edges = {
                     "fused_twin_adjacent": "twin_rolling_adjacent",
                     "fused_buffered_adjacent": "buffered_rolling_adjacent",
@@ -69,7 +77,7 @@ class Offline(unittest.TestCase):
                 mode = edges.get(mode, mode)
                 buffered = mode == "buffered_rolling_adjacent"
                 self.assertEqual(getattr(stage, "relay_depth", 1), 3 if buffered else 1)
-                self.assertEqual(getattr(stage, "idle_bins", False), buffered)
+                self.assertEqual(getattr(stage, "idle_bins", False), buffered or resident)
                 twin = buffered or mode == "twin_rolling_adjacent"
                 self.assertEqual(getattr(stage, "twin_score", False), twin)
                 self.assertEqual(getattr(stage, "short_packet", False), twin)

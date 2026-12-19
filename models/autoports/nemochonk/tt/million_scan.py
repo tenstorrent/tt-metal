@@ -43,6 +43,9 @@ EXTRA = {
     "twin_rolling_adjacent": (False, True),
     "buffered_rolling_adjacent": (False, True),
     "fused_twin_adjacent": (False, True),
+    "pooled_twin_adjacent": (False, True),
+    "resident_twin_adjacent": (False, True),
+    "resident_pool_adjacent": (False, True),
     "fused_buffered_adjacent": (False, True),
     "pilot_adjacent": (True, True),
     "team_adjacent": (False, True),
@@ -70,6 +73,16 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode in ("pooled_twin_adjacent", "resident_pool_adjacent"):
+        # The sampled prefix tiles share a read queue. The ordered
+        # refinement and all 2048 returned indices stay unchanged.
+        stage.pilot_pool = stage.pilot_lanes = True
+    if mode in ("resident_twin_adjacent", "resident_pool_adjacent"):
+        # Pair the four-group score kernel with its one-deep sender.
+        stage.resident_four = stage.twin_pack = True
+        stage.feed_ahead = stage.idle_bins = stage.hit_path = True
+    if mode in ("pooled_twin_adjacent", "resident_twin_adjacent", "resident_pool_adjacent"):
+        mode = "fused_twin_adjacent"
     if mode in ("fused_twin_adjacent", "fused_buffered_adjacent"):
         # Seven entries and six TP drains share the eight scans. Short
         # physical buckets use ordinary adjacent projections as before.
