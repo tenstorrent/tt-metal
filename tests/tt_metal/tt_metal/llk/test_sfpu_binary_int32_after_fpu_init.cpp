@@ -25,6 +25,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include "llk_device_fixture.hpp"
+#include "single_node_dfb_program.hpp"
 
 namespace tt::tt_metal {
 
@@ -80,9 +81,13 @@ std::vector<uint32_t> random_int32_words(size_t numel, const OpSpec& spec, uint3
     return words;
 }
 
-bool run(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const std::string& op_name, uint32_t num_tiles) {
-    const OpSpec& spec = op_specs().at(op_name);
-
+// Wormhole and Blackhole: circular buffers and data movement kernels.
+std::vector<uint32_t> run_on_circular_buffers(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const OpSpec& spec,
+    uint32_t num_tiles,
+    const std::vector<uint32_t>& src0,
+    const std::vector<uint32_t>& src1) {
     auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -140,9 +145,6 @@ bool run(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const std:
             .compile_args = {num_tiles},
             .defines = defines});
 
-    const size_t numel = dram_buffer_size / sizeof(uint32_t);
-    const std::vector<uint32_t> src0 = random_int32_words(numel, spec, /*seed=*/0x5f3759df);
-    const std::vector<uint32_t> src1 = random_int32_words(numel, spec, /*seed=*/0x2545f491);
     distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0, /*blocking=*/true);
     distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1, /*blocking=*/true);
 
@@ -155,6 +157,55 @@ bool run(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const std:
 
     std::vector<uint32_t> result;
     distributed::EnqueueReadMeshBuffer(cq, result, dst_dram_buffer, /*blocking=*/true);
+    return result;
+}
+
+// Quasar: dataflow buffers, with both Int32 operands unpacked straight to a 32-bit Dest.
+std::vector<uint32_t> run_on_dataflow_buffers(
+    distributed::MeshDevice& mesh_device,
+    const OpSpec& spec,
+    uint32_t num_tiles,
+    const std::vector<uint32_t>& src0,
+    const std::vector<uint32_t>& src1) {
+    namespace single_node_dfb = llk::single_node_dfb;
+    constexpr tt::DataFormat data_format = tt::DataFormat::Int32;
+    constexpr uint32_t num_entries = 2;
+    return single_node_dfb::run(
+        mesh_device,
+        single_node_dfb::Config{
+            .name = "sfpu_binary_int32_after_fpu_init",
+            .inputs =
+                {{.data = src0,
+                  .format = data_format,
+                  .num_tiles = num_tiles,
+                  .accessor = "in0",
+                  .num_entries = num_entries},
+                 {.data = src1,
+                  .format = data_format,
+                  .num_tiles = num_tiles,
+                  .accessor = "in1",
+                  .num_entries = num_entries}},
+            .output = {.format = data_format, .num_tiles = num_tiles, .accessor = "out", .num_entries = num_entries},
+            .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_binary_int32_after_fpu_init_2_0.cpp",
+            .compile_time_args = {{"num_tiles", num_tiles}},
+            .hw_config =
+                {.enable_32_bit_dest = true,
+                 .unpack_modes =
+                     {{single_node_dfb::input_dfb_name(0), UnpackMode::UnpackToDest},
+                      {single_node_dfb::input_dfb_name(1), UnpackMode::UnpackToDest}}},
+            .defines = {{"SFPU_OP_INIT_0", spec.init}, {"SFPU_OP_CHAIN_0", spec.call}}});
+}
+
+bool run(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const std::string& op_name, uint32_t num_tiles) {
+    const OpSpec& spec = op_specs().at(op_name);
+
+    const size_t numel = num_tiles * tt::tile_size(tt::DataFormat::Int32) / sizeof(uint32_t);
+    const std::vector<uint32_t> src0 = random_int32_words(numel, spec, /*seed=*/0x5f3759df);
+    const std::vector<uint32_t> src1 = random_int32_words(numel, spec, /*seed=*/0x2545f491);
+
+    const std::vector<uint32_t> result = (mesh_device->arch() == ARCH::QUASAR)
+                                             ? run_on_dataflow_buffers(*mesh_device, spec, num_tiles, src0, src1)
+                                             : run_on_circular_buffers(mesh_device, spec, num_tiles, src0, src1);
     EXPECT_EQ(result.size(), numel);
 
     constexpr size_t max_logged_mismatches = 8;
@@ -191,9 +242,6 @@ class SfpuBinaryInt32AfterFpuInitFixture : public LLKMeshDeviceFixture,
                                            public testing::WithParamInterface<std::string> {};
 
 TEST_P(SfpuBinaryInt32AfterFpuInitFixture, TensixSfpuBinaryInt32AfterFpuInit) {
-    if (this->arch_ == ARCH::QUASAR) {
-        GTEST_SKIP() << "Int32 copy_tile + FPU binary init path not validated on Quasar";
-    }
     const std::string& op_name = GetParam();
     EXPECT_TRUE(
         unit_tests::compute::sfpu::binary_int32_after_fpu_init::run(this->devices_.at(0), op_name, 1 /*num_tiles*/));
