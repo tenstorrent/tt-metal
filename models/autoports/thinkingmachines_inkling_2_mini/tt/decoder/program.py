@@ -32,6 +32,7 @@ def buffers(
     expert_planes=False,
     local_wo=False,
     fold=False,
+    expert_rows=False,
 ):
     if stripe:
         from ..stripe.program import buffers as front_buffers
@@ -67,6 +68,16 @@ def buffers(
     if tiny_heads:
         options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads, prefetch_heads=prefetch_heads)
     attention = attention_buffers(cores, fixed=fixed, **options)
+    if expert_rows:
+        # SDPA has released CB22 before the expert exchange starts.
+        # Keep two 9-tile rows available while CB60 reuses CB3.
+        attention[2] = ttnn.CBDescriptor(
+            total_size=32 * 2048,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (22, 55)
+            ],
+        )
     if fold:
         # SDPA releases CB31 after its four BF16 stripes have been
         # gathered into WO inputs. Its two FP32 tiles then stage the
@@ -143,6 +154,8 @@ def descriptor(
     save = index % 6 == 0
     full = index % 6 == 5
     batch = fabric.valid_rows
+    if fold and batch == 1:
+        variant = tuple(k for k in variant if k != "INK_MOE_ROWSEND")
     assert batch in (1, 2, 4, 8, 16) and (not chunk or batch > 1)
     if batch in (2, 4, 8):
         if not {"INK_STRIPE", "INK_DIRECT", "INKLING_FIXED_SPLITS"}.issubset(variant):
@@ -259,8 +272,11 @@ def descriptor(
         raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
     expert_planes = "INK_MOE_PLANES" in variant
-    if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
+    expert_rows = expert_planes and "INK_MOE_ROWSEND" in variant
+    if expert_planes and "INK_MOE_ROWCAST" in variant:
         raise ValueError("The row exchange and expert planes need the same workspace")
+    if expert_rows and not (fold and batch > 1):
+        raise ValueError("The extra row buffer is reserved for folded multirow experts")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
     if "INK_FOLD_COMPACT" in variant and not {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant):
         raise ValueError("Direct folding requires contiguous stripes and the two-bank projection")
@@ -410,6 +426,7 @@ def descriptor(
             expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
             local_wo=local_wo,
             fold=fold,
+            expert_rows=expert_rows,
         ),
         sem,
         extra_semaphores=semaphores(cores),
