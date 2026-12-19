@@ -106,8 +106,8 @@ ones this package applies (the ops' arguments):
   2D_BLKMAX=1         C++: a 2D K block = max(math chain, unpack chain + the per-block fixed work) where the math binds
                       (FIT4, DESIGN 2.48 piece 2; held until its exposed misses land, section 4 FIT4-1)
   1D_BLKMAX=1         C++: the same for the 1D price (held)
-  2D_I0STEP=0         C++: the 2D price with the no-prefetch in0 senders always at the duty-averaged read rate, not
-                      in step at the all-rows rate (FIT7, DESIGN 2.92; A / B only)
+  2D_I0STEP=1         C++: the no-prefetch in0 senders with equal pages read in step at the all-rows rate every block,
+                      not the duty-averaged one (FIT7, DESIGN 2.92; held: its move measured a close call)
   1D_FIT3=0           C++: the 1D price without FIT-3's mechanisms (the reader's preamble, the last-served reader on a
                       binding response link, the serial writer tail; DESIGN.md 2.48 FIT-3; A / B only)
   1D_OVH=1            C++: the 1D period with the per-op overhead lump OVH_A + OVH_B x cores instead of FIT-3b's parts

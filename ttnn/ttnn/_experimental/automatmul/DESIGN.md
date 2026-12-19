@@ -16052,6 +16052,39 @@ int-v only by XAG_PACE on the 55 line-multicast cases).
   736 vs route (551 + 195) = 746 us, a tie within the model's error, so no route pick is priced (a cell list is not a
   mechanism). Pacing 1D lines and CH 32 under 1D are not measured.
 
+### 2.92 The no-prefetch in0 senders in step (I0STEP), held; FIT4-1's tt-sender ibw moves closed as close calls (FIT7, 2026-12-19)
+
+- **Mechanism (Galaxy zones: FIT4 probe F 294970, FIT5 probe G 295425; read-window concurrency = senders reading at
+  once, per block).** Without the in0 prefetch (nslot0 = 2: the tt sender) each sender reads block k + 1 after its slot
+  frees and its multicast of block k ends; block 0 starts them together (IN0_FIRST_ALL). With every sender reading the
+  same pages nothing breaks the lockstep: trb_m1024 4/4 tt (8 senders, Mt 32 = 8 x 4) 7.5-7.9 of 8 in every block, the
+  chain at the all-rows rate (9.26 k a block measured, 9.75 k priced at tpg_first). A lighter sender (the remainder row)
+  breaks it: ttt8_qkv 7/4 (Mt 64 = 9 x 7 + 1: row 11 reads 1 of 7 tile rows, block-0 window 2.1 k vs 12.2 k) and
+  dt_dn_fp32 3/7 tr (column 14 reads 2 of 3: 6.2 k vs 9.2 k) read block 1 alone and the rest fall out of step: 6.1-7.4 of
+  10 (ttt ibw 16), 8.3 -> 5.5 over 16 blocks (ibw 8), 6.2-8.8 of 11 (dtf); the duty average 1 + (n - 1) rho gives 5.6-6.7.
+  The caps are right (probe G branch (A)): the miss is the lockstep, not the door caps.
+- **Closed form (cost2d simple_span, debug hook 2D_I0STEP=1):** tp = max(tpg_, tpg_first) when !prefetch, the input in
+  DRAM, nby > 1 and nby pcm nobm = Mt (no lighter sender); else the duty-averaged tpg_. No constant. Galaxy trb in place
+  tt 4/4 ibw 16 / 8: 189.7 / 207.5 us (1.094; measured 178.1 / 193.9, 1.089, 293691; head 168.3 / 171.0, 1.016). ttt8 /
+  dt_dn_fp32 keep the head's price (the I0SYNC trial's +0.15 on 551 is gone).
+- **Offline (column model, head 21c9bedb5d1; INT gates, scratchpad/fit7/gates_f7g.log):** one pick moves, Galaxy
+  trb_m1024 in place tt 4/4/16 -> amm 4/4/16 (priced 169.05: the amm sender's prefetch keeps the duty average; krn audit
+  also trb prep with the fabric bit); no other price (31 cells' rho only); 0 QB2 / per-die moves; 551 stamped -0.013 /
+  0.065 both (the three trb rows -0.053 -> +0.067); determinism, krn audit off / on, kspl / natw, lint clean; planning
+  max warm 0.073 s.
+- **Device (Galaxy 297220, bh-glx-110-a09u02 chip 6, tree 170c7118f38, ABBA, sustained us):** trb in place new (amm
+  4/4/16) 178.55 / 178.52 vs old (tt 4/4/16) 177.90 / 177.90: **1.0036**; tt-metal 202.57 (both picks 0.88 of tt). prep
+  (no fabric bit at runtime: same plan) 156.60 / 156.61 both. BLKMAX + I0STEP's pick (amm 4/4/8) 176.55 / 176.52 (0.992
+  of old). The truth is a tie between the two senders; I0STEP prices tt +6.6 % and amm -5.3 % (the amm sender's prefetched
+  reads are not at the duty average either), so it cannot order them.
+- **Decision: held (default off; hook 2D_I0STEP=1 opts in, identical to the head with it off).** Its only move is a close
+  call (+0.36 %) with no gain. FIT4-1's tt-sender ibw moves under BLKMAX: trb's is ordered by I0STEP but its BLKMAX pick
+  (amm ibw 8) gains only 0.8 %; ttt8_qkv's ibw 16 -> 8 (remainder row, out of step, compute-bound) stays priced 0.991 vs
+  measured 1.011 / 1.008, a 1-2 % ordering of the escape transient, and the right order gains nothing (ibw 16 stays). Per
+  the pricing policy both are closed as "held: close call, no gain worth the risk"; BLKMAX stays off for its other
+  owners' misses (section 4 FIT4-1). Kernel lever looked for: none with a measured gain (the amm sender is the lockstep-free
+  sender and ties on trb; ttt8's tt / amm prices are within 1-2 %, compute-bound).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18485,6 +18518,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   551 stamped -0.0112 / 0.0658 -> -0.0095 / 0.0679: ttt8_qkv_p2k and dt_dn_fp32_bf16 (tt, pcm 7 / tr 3 / 7) go from +0.03
   to +0.15. So the tt senders are partly, not fully, in step; the concurrency of slot-released readers is the next
   mechanism (with it, BLKMAX's ibw-8 moves).
+  **FIT7 (2026-12-19, §2.92): the tt-sender ibw moves closed as close calls.** Probe G 295425: lockstep holds unless a
+  lighter remainder sender breaks it (trb: no remainder, in step; ttt8 / dt_dn_fp32: remainder, duty average). The
+  closed form (I0STEP, hook 2D_I0STEP=1, held) orders trb's ibw 16 / 8 (1.094 vs 1.089 measured) but its one move (trb
+  tt -> amm 4/4/16) measured 1.0036 (Galaxy 297220); ttt8's BLKMAX move stays a 1-2 % close call with nothing to gain.
+  Held: close call, no gain worth the risk. BLKMAX's other misses (OWL1, R2D-1, tra, notra BANDS, q27_down tt -> amm,
+  l70_wo) keep it off.
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32

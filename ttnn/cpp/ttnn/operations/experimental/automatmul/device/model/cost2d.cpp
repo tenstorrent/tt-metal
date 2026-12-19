@@ -3467,8 +3467,9 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // (Galaxy 294970 / 295425 trb_m1024 4/4 tt: read-window concurrency 7.5-7.9 of 8 in every block). A lighter sender
     // (the remainder row: nby pcm nobm > Mt) finishes block 0 early, reads the next one alone and the rest fall out of
     // step (295425 ttt8_qkv 7/4 tt: 6.1-7.4 of 10 after block 0; dt_dn_fp32 3/7 tr rem: 6.2-8.8 of 11): the duty average.
-    // Debug hook 2D_I0STEP=0: the duty average always (A / B)
-    const bool i0step = !pf && b.din && b.nby > 1 && b.nby * b.pcm * b.nobm == b.Mt && debug::get_or("2D_I0STEP", "1") != "0";
+    // HELD (FIT7, Galaxy 297220): its one move (trb_m1024 in place tt -> amm 4/4/16) measured 1.0036 of the head's pick,
+    // a close call with no gain: default off, debug hook 2D_I0STEP=1 opts in (A / B)
+    const bool i0step = !pf && b.din && b.nby > 1 && b.nby * b.pcm * b.nobm == b.Mt && debug::get_or("2D_I0STEP", "") == "1";
     const double tp = i0step ? std::max(b.tpg_, tpf) : b.tpg_;
     const double npre = (pf && b.din && 0 < C::IN0_PFCAP && C::IN0_PFCAP < n && n > C::IN0_PFMIN) ? double(C::IN0_PFCAP)
                                                                                                       : n;
