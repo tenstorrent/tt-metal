@@ -78,13 +78,16 @@ def build_program(
     k_new=None,
     v_new=None,
     pre=None,
+    keep_blocks=0,
 ):
     """k_new / v_new: the step's new K / V rows as P1's bfp8 copies (pre_attn.kv8_tensors: [16, 32] tiles, page
     head * DHt + d, row = user). Given, the program also writes them into the cache (AT_KV_UPDATE, replaces
     paged_update_cache): needs V on the writer.
     pre: (W4, tag, k, tag_block): on the next P4's 24 weight-streaming cores (not P2 workers then) read the first k
     blocks of that P4's weight stream (post_attn weights W4) into its ring's L1, tag at block tag_block (at_reader.cpp
-    AT_PRE, p4_reader.cpp PRE_IN): P2 leaves DRAM mostly idle at small B."""
+    AT_PRE, p4_reader.cpp PRE_IN): P2 leaves DRAM mostly idle at small B.
+    keep_blocks: P1 left blocks of the next P4's weight stream in P4's ring on its 24 cores: P2 keeps off those cores
+    and its first CB covers keep_blocks ring blocks there (nothing of P2 is placed in them)."""
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
     DHt = hd // 32
@@ -108,7 +111,8 @@ def build_program(
     from . import post_attn as p4
 
     p4ws, p4banks = p4.workers()
-    workers = worker_cores(mesh, W, exclude=p4ws if pre is not None else ())
+    avoid = pre is not None or keep_blocks > 0
+    workers = worker_cores(mesh, W, exclude=p4ws if avoid else ())
     # The program spans the whole grid: one rectangle lets dispatch multicast binaries and config (a range per spread
     # worker made it unicast them to every core at each launch: +14 us per layer at B=1, measured); cores that are not
     # workers get w = IDLE and return at once.
@@ -138,10 +142,10 @@ def build_program(
             fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)
         cbs.append(ttnn.CBDescriptor(total_size=pg * ntiles, core_ranges=wcrs, format_descriptors=[fmt]))
 
-    if pre is not None:  # first: the L1 address of P4's weight ring
-        p4tb, p4bt, _, p4page, _ = p4.ring_geometry(pre[0].wdtype)
-        pre_tag_off = pre[3] * p4bt * p4tb
-        cb("pre", (pre_tag_off + 64) // 64, ttnn.uint32, page=64)
+    if avoid:  # first: the L1 address of P4's weight ring
+        p4tb, p4bt, _, p4page, _ = p4.ring_geometry(pre[0].wdtype if pre is not None else ttnn.bfloat8_b)
+        pre_tag_off = pre[3] * p4bt * p4tb if pre is not None else 0
+        cb("pre", (max(pre_tag_off + 64, keep_blocks * p4bt * p4tb) + 63) // 64, ttnn.uint32, page=64)
     cb("q", DHt)  # one (user, kv head) per worker: q is read once
     cb("k", 2 * CK * DHt, kv_df, tiny=False)
     cb("v", 2 * CK * DHt, kv_df, tiny=False)

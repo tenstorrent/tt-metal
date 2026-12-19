@@ -324,6 +324,7 @@ class DecodeLayer:
                     if self.pre2(bk.B)
                     else None
                 ),
+                keep_blocks=TAGR if self.pre14() else 0,
             )
             hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([k8, v8] if upd else []))
             if self.pre2(bk.B):

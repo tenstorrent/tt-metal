@@ -288,11 +288,21 @@ def rope_prep(mesh, ropes, pos, tiles, batch, th):
 
 def user_cores(mesh, batch, start=0):
     """Cores of the height-sharded q/k/v: one user per core, row-major over the grid from core index `start`
-    (each decode batch bucket owns its own range so their persistent L1 buffers stay small per core)."""
+    (each decode batch bucket owns its own range so their persistent L1 buffers stay small per core).
+    The cores skip P1 / P4's 24 weight-streaming workers: the stock paged_update_cache programs (B > 4) run on these
+    cores between P1 and P4, and P1 leaves P4's first weight blocks in L1 there (decode.PRE14_K)."""
     grid = mesh.compute_with_storage_grid_size()
-    cores = [((start + i) % grid.x, (start + i) // grid.x) for i in range(batch)]
-    full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-    crs_ = ttnn.num_cores_to_corerangeset_in_subcoregrids(ttnn.CoreCoord(*cores[0]), batch, full, row_wise=True)
+    avoid = set(map(tuple, workers()[0]))
+    free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in avoid]
+    cores = free[start : start + batch]
+    assert len(cores) == batch
+    runs = []
+    for c in cores:
+        if runs and runs[-1][1] == c[1] and runs[-1][2] == c[0] - 1:
+            runs[-1][2] = c[0]
+        else:
+            runs.append([c[0], c[1], c[0]])
+    crs_ = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y), ttnn.CoreCoord(x1, y)) for x0, y, x1 in runs])
     return crs_, cores
 
 

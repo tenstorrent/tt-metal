@@ -86,16 +86,25 @@ def main():
             ids = f.get_tensor("ids")
             role = torch.tensor(json.load(open(f"{GOLD}/{text}.json"))["role"])
             S = ids.shape[0] if not steps else min(int(steps), ids.shape[0])
-            nb, tabs = tables_for(mesh, 1, S + 64, cfg)
+            # DM_TEXT_B=B: the B-user bucket, every user its own cache pages and the same tokens; user 0 is scored
+            # and every other user's logits must equal it (batch invariance; preloads that L1 placement can break)
+            TB = int(os.environ.get("DM_TEXT_B", "1"))
+            nb, tabs = tables_for(mesh, TB, S + 64, cfg)
             cache = kvc.allocate(mesh, nb, cfg)
-            bk = M.bucket(1)
+            bk = M.bucket(TB)
             out = torch.zeros(S, cfg.vocab)
+            worst = 0.0
             t1 = time.time()
             for p in range(S):
-                M.set_inputs(bk, [int(ids[p])], [p])
+                M.set_inputs(bk, [int(ids[p])] * TB, [p] * TB)
                 M.step(bk, cache, tabs, sample=False)
-                out[p] = M.logits_host(bk)[0]
+                lg = M.logits_host(bk)
+                out[p] = lg[0]
+                if TB > 1:
+                    worst = max(worst, float((lg[1:TB].float() - lg[0:1].float()).abs().max()))
             print(f"teacher-forced {S} steps {time.time()-t1:.0f}s", flush=True)
+            if TB > 1:
+                print(f"batch {TB}: max |logit(user b) - logit(user 0)| over steps = {worst:.6f}", flush=True)
             ref = f.get_tensor("logits")[:S].float()
             rep = acc.compare_logits(out, ref, role=role, offset=0)
             print(acc.format_report(rep), flush=True)
