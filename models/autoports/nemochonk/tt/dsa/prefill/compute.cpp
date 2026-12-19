@@ -140,7 +140,7 @@ ALWI void pack_result() {
     tile_regs_release();
 }
 
-#ifdef TRISC_MATH
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && defined(NEMO_PROBE_PACK_BLEND))
 #ifdef SFPU_KEYS
 // Retire the second and third head slots after blending. The raw score
 // remains available to the partial-row, boundary and suffix selectors.

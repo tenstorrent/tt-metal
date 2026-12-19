@@ -1,4 +1,4 @@
-Current item: Audit six-block HTTP and DSA prompt windows | Started 2026-12-19T02:42:48Z | Next: Inspect the expert join and sparse handoff before GPQA-198 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
+Current item: Prepare the long evaluation cohort and qualify DSA projection reuse | Started 2026-12-19T02:44:58Z | Next: Measure expert join and sparse handoff, then GPQA-198 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2200,3 +2200,32 @@ paired .04 h planned. Parallel DSA score FIFO feasibility
 .356 h vs .40 including sparse table. Allow .38 h for
 PACK probe, predicted 0.94–1.15 µs/query with deeper FIFO
 and faster issue if 480–540 cycles/page at P811008.
+
+02:47 UTC. Tail-six 16 1797648181 at 10602953fa (55 s)
+gross 1.658/1.705/1.677 µs at P262144/811008/1044480 and
+all reference comparisons exact. Meets the integration gate.
+Estimate 1.3 agent h to wire the rolling projections.
+Relay skew 1797648237 892d155bf1 (83 s) 35 endpoints and
+7 cache pairs exact but +.072/.067/.058/.049/.101/.145/.226
+µs vs 1797640911 across increasing prefixes. Hold for
+real-capture and combination checks, do not enable from
+the first index-only gain. Isolated PACK blend engineering
+.14 h vs .22–.35 estimate. Synthetic -O3 builds, 14 mocks,
+70 rejected corruptions and 320 ownership schedules pass.
+A diagnostic -Os non-LTO build failed at the existing LLK
+datacopy in the control. Use the standard JIT for device
+probe, budget .03 h. B1 DSA decode study next .55 agent h
+and .025 h device to capture index timing at 4K/32K.
+
+1797648320 892d155bf1, 99 s. T4096 28-layer sum in ms
+213.946 reader plus gains and direct expansion. Join,
+join64, join_late, join64_late 212.582/211.960/212.621/
+211.855. Join64 late beats this control on 24 layers, only
+.657 ms ahead of separately timed prefix32 212.512.
+Use the same control in a later timing before replacing it.
+
+SWE-100 queued at 02:45 after release session checks. At
+02:44 matched all 26 environment and 100 instance IDs with
+the frozen image manifest. Docker 29.2.0, one bridge, 1.2 TiB
+free and 93 GiB available RAM for 12 concurrent agents.
+Image summary suite passed 5 tests. Check .02 agent h.

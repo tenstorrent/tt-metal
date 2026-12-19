@@ -51,8 +51,10 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds, retained=False):
+def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False):
     assert not retained or mode == 0
+    assert not pack_blend or (mode == 0 and not retained)
+    assert not switch or pack_blend
     workers = [[ttnn.CoreCoord(j % 8, 2 * s + j // 8) for j in range(LANES)] for s in range(SHARDS - 1)]
     workers.append([ttnn.CoreCoord(8 + j % 2, j // 2) for j in range(LANES)])
     assert len({(c.x, c.y) for group in workers for c in group}) == SHARDS * LANES
@@ -67,6 +69,10 @@ def plan(mesh, x, y, mode, rounds, retained=False):
         defines = ("OWN_QUERIES", "SPLIT_INDEX", "MAX_SCORES", "BLEND_AND_SCREEN", "KEY_MASKS")
         if retained and name == "math.cpp":
             defines += ("RETAINED_PAIRS",)
+        if pack_blend and name == "math.cpp":
+            defines += ("NEMO_PROBE_PACK_BLEND",)
+            if switch:
+                defines += ("NEMO_PROBE_PACK_SWITCH",)
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / name),
             config=config,
@@ -153,16 +159,23 @@ def verify(output, expected, mode, rounds, reference):
     return reference, error
 
 
-def run(mesh, retained_pairs=False):
+def run(mesh, retained_pairs=False, pack_blend=False):
+    assert not (retained_pairs and pack_blend)
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
     )
     reference = None
-    cases = [(i, name, False) for i, name in enumerate(MODES)]
+    cases = [(i, name, False, False, False) for i, name in enumerate(MODES)]
     if retained_pairs:
-        cases = [cases[0], (0, "retained pairs", True)]
-    for mode, name, retained in cases:
+        cases = [cases[0], (0, "retained pairs", True, False, False)]
+    if pack_blend:
+        cases = [
+            cases[0],
+            (0, "PACK blend", False, True, False),
+            (0, "PACK blend with transitions", False, True, True),
+        ]
+    for mode, name, retained, packed, switch in cases:
         times = []
         lengths = (24, 264)
         for rounds in lengths:
@@ -173,7 +186,7 @@ def run(mesh, retained_pairs=False):
                 mesh,
                 ttnn.DRAM_MEMORY_CONFIG,
             )
-            pd = plan(mesh, x, y, mode, rounds, retained)
+            pd = plan(mesh, x, y, mode, rounds, retained, pack_blend=packed, switch=switch)
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
             results = ttnn.get_device_tensors(y)
@@ -187,12 +200,14 @@ def run(mesh, retained_pairs=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--retained-pairs", action="store_true")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--retained-pairs", action="store_true")
+    probe.add_argument("--pack-blend", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(device, args.retained_pairs)
+        run(device, args.retained_pairs, args.pack_blend)
     finally:
         ttnn.close_mesh_device(device)

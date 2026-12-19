@@ -1616,3 +1616,56 @@ for flag in BASE RELAY_SKEW; do
     ../../../.work/next-scan/verify_sparse_table
 done
 ```
+
+## Running the paired score blend on the pack processor
+
+The paired control in 1797638775 took 695.53 cycles/page in isolation.
+At P811008 the 4160 shared pages include 1.54 µs/query of HiFi4
+products (256 cycles/page). The existing blend compiled to about
+272 SFPU instructions per page after replay expansion. Overlapping
+the two components could save up to roughly 1.54 µs/query before
+other waits. The event model based on eight host captures estimates
+0.53–0.60 µs/query at 540–480 cycles/page with the current readers,
+and 0.95–1.15 if deeper score buffering and faster peer issuance also
+work. Only the arithmetic overlap is being tested here.
+
+```sh
+python -B models/autoports/nemochonk/job.py --timeout 300 --stall 120 tt.dsa.prefill.resident.run --pack-blend
+```
+
+This isolated test compares the paired control against PACK blending
+and a separate test switching between MATH and PACK. All cases retain
+normal FP32 destination clears, the same two-page packet layout,
+HiFi4 reduction order, and paired weight and threshold copies.
+The pack processor waits for MATH_PACK on all instruction classes
+before addressing its half. It runs the existing score and mask body
+and stalls pack until the SFPU is done. Two empty exchanges at each
+ownership transition retire the previous packet without relying on
+a RISC polling loop. With two credits, by the time the second empty
+acquisition succeeds the first empty packet is the oldest possible
+one. Both releases clear normally. Retained pairs are excluded.
+
+The isolated harness checks the entire final packet and sampled words
+from every earlier page at 24 and 264 rounds on all four ranks. It
+retains its independent CPU check, including signed cutoff extremes.
+Require all comparisons and a sustained PACK-only result at or below
+540 cycles/page before integrating. Timing of the switching test
+includes two ownership fences per round.
+
+CPU checks under the in-tree Blackhole compiler with synthetic
+descriptor headers built UNPACK, MATH and PACK at both lengths
+using the compute default -O3. Disassembly matched all 441 SFPU
+and replay instruction words between the control MATH and both
+PACK cases. The mixed test also matched this sequence on MATH.
+The standalone kernel_main symbols for MATH/PACK measured
+2840/1144, 1028/2992 and 3028/3364 bytes respectively. These are
+object sizes before device linking. A diagnostic -Os non-LTO build
+failed in the control LLK datacopy immediate operands. The device
+compute JIT uses -O3. The host descriptor and numerical mocks covered
+14 configurations and rejected 70 one-bit corruptions plus five
+invalid flag combinations. A C++ ownership model with UBSan checked
+320 schedules starting in either half and 411648 packets. Hardware
+timing and synchronization still require the committed device replay.
+
+Estimated 0.22–0.35 agent h, actual 0.14 h through the host checks,
+excluding the earlier 0.36 h design study and the device test.

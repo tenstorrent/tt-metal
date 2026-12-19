@@ -45,6 +45,61 @@ inline void mask_resident() {
 }  // namespace pf::resident
 #endif
 
+#ifdef NEMO_PROBE_PACK_BLEND
+namespace pf::resident {
+
+static_assert(!INVERT && LANES == 16 && DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
+#ifdef RETAINED_PAIRS
+#error "PACK probe requires normal destination clears"
+#endif
+
+// The transition test runs a serial pair at slot 0 or 1. Over four
+// rounds the PACK runs have 7, 8, 7 and 6 pairs, covering both halves.
+constexpr bool on_pack(uint32_t round, uint32_t j) {
+#ifdef NEMO_PROBE_PACK_SWITCH
+    return j != ((round >> 1) & 1) * 2;
+#else
+    (void)round;
+    (void)j;
+    return true;
+#endif
+}
+
+#ifdef NEMO_PROBE_PACK_SWITCH
+// With two credits, the second dummy acquisition requires the last
+// old packet to have retired. Empty sections neither publish nor
+// consume payload. Both clears and the original half parity survive.
+ALWI void change_owner() {
+    for (uint32_t i = 0; i < 2; ++i) {
+        tile_regs_acquire();
+        tile_regs_commit();
+        tile_regs_wait();
+        tile_regs_release();
+    }
+}
+#endif
+
+ALWI void finish_on_pack() {
+    tile_regs_commit();
+#ifdef TRISC_PACK
+    // Like bmm_fused_activation.hpp, wait for the MATH packet before
+    // addressing the packer's half. Include SFPU and SYNC in the gate
+    // so no init, data access or pack mutex can advance independently.
+    TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
+    SFPU_UNARY_INIT(unused);
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom);
+    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+#endif
+    pack_tile(0, LOGITS);
+    pack_tile(1, LOGITS);
+    tile_regs_release();
+}
+
+}  // namespace pf::resident
+#endif
+
 void kernel_main() {
     using namespace pf;
     using namespace pf::resident;
@@ -58,6 +113,9 @@ void kernel_main() {
     if constexpr (!RAW) {
         cb_wait_front(IK, LANES * 4);
     }
+#ifdef NEMO_PROBE_PACK_SWITCH
+    bool pack_owner = false;
+#endif
     for (uint32_t round = 0; round < ROUNDS; ++round) {
         if constexpr (RAW) {
             tilize_rows<IK_RM, IK, 4>();
@@ -72,6 +130,12 @@ void kernel_main() {
             cb_reserve_back(LOGITS, 2);
             retained::acquire();
 #else
+#ifdef NEMO_PROBE_PACK_SWITCH
+            if (pack_owner != on_pack(round, j)) {
+                change_owner();
+                pack_owner = on_pack(round, j);
+            }
+#endif
             configure(IK, IQ, LOGITS);
             cb_reserve_back(LOGITS, 2);
             tile_regs_acquire();
@@ -97,6 +161,13 @@ void kernel_main() {
             } else {
                 copy_tile(WEIGHTS, lane, 2);
                 copy_tile(BOUNDS, lane, 3);
+#ifdef NEMO_PROBE_PACK_BLEND
+                if (on_pack(round, j)) {
+                    finish_on_pack();
+                    cb_push_back(LOGITS, 2);
+                    continue;
+                }
+#endif
                 binop_with_scalar_tile_init();
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom)));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom)));
