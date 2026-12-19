@@ -373,13 +373,21 @@ Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = 
 | A.5 RED TRISC: row sum as one kt=24 matmul, rs inside the norm passes (`NEMO_MOE_RED2=1`) | 4.3 -> ~1.5 | -0.8..-1.5 us | 1.5 | built (14e53b5e94f), moe_tail1 |
 | A.2 y slices: fewer combine cores at B=1 (`NEMO_MOE_NC1` 12 / 8) | send 1.9 + combine 1.9 -> ~1.6 | -0.3 (send -0.7, combine +0.4) | 0.2 | knob built, moe_tail1 |
 | A.2 stateful NoC commands for the y slices | send 1.9 -> ~1.4 | -0.3..-0.5 (the coordinate changes per write, the two barriers stay) | 0.5 | not built (revised down from -1.0) |
-| A.1 weights pushed per unit (last expert's compute overlaps its second unit's read) | 1.7 -> ~1.0 | -0.5 | 0.5 | not built |
-| A.6 rn to the streamers | 1.7 -> ~0.8 | -0.5 | ? | not built |
+| A.1 weights pushed per unit (last expert's compute overlaps its second unit's read; `NEMO_MOE_UPUSH=1`) | 1.7 -> ~1.0 | -0.3..-0.5 | 0.5 | built (0daed6433e0), moe_upush |
+| A.6 rn to the streamers (rn sent per 3-tile norm pass, the first half overlapping the second pass) | 0.5-0.8 -> ~0.4 | -0.2 | 1 | not built: re-bounded below |
 | A.7 NCF_W2UP_STAGE=1 (framework flag, W2s before rn) | w2up 2.9 -> ~1.1 | -1.8 (moe_w2gate4 standalone) | 0 | measured -0.053 ms/step, logits identical (moe_final2) |
 | norm after up: z = rs * W_up(gamma * s), W_up in parallel with the stats | ~2 off the chain | -2 | 2 framework + 0.5 | not built (needs a streamer epilogue scale; not bit-identical) |
 | B: next GDP mixer's first blocks prefetched by the MoE readers into GDP's ring during the tail | DRAM idle 20 us | <= -9.8 us per GDP after a MoE (12 blocks x 32 cores x 13 KB), <= -0.27 ms/step, realistic ~-0.18 | 6-8 + a shared resident arena (~6) | not done: the 156 KB/core resident ring does not fit the L1 contract next to bucket 16 (30.6 KB static-CB margin at 1M); pf_moe placed nothing because the GDP streamer cores are the MoE's own expert and streamer cores |
 
 The chain items together (A.1, A.2, A.5, A.6, A.7) bound at ~-5..-6.5 us/program, -0.14..-0.18 ms/step.
+
+A.6 re-bounded (moe_final2 trace, B=1 FINAL2): the "rn -> streamers 1.7 us" hop is mostly the RED TRISC's norm passes.
+The TRISCs' 0x304 mark (rn pushed, 75.0 us) is taken when the RISCs have issued the passes, not when the Tensix has
+finished them (the packer RISC does not block on tile_regs_wait). The RED BRISC starts its rn DEST at 75.7 us. The
+streamers' w2up writer sees the semaphore at 76.2 (first core) to 76.5 (last core). The send itself is 0.5-0.8 us:
+12 KB multicast to the streamer box, write barrier, semaphore multicast and the streamers' poll. Sending the first
+3-tile pass while the second is computed hides only the first half's write (~0.2 us). The barrier and the semaphore
+stay. -0.2 us/program x 28 = -0.006 ms/step for ~1 h (new RED op, per-pass cb_rn pushes): not built.
 
 ### B=16 in the whole step: compute-bound experts (moe_b16tr, moe_b16tr2)
 
