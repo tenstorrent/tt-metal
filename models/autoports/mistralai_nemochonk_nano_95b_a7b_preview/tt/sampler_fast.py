@@ -299,13 +299,16 @@ def topk_enabled() -> bool:
 
 
 def enabled() -> bool:
-    # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS.
-    # NEMOCHONK_SAMPLER_GMASK=fold: the mask folded into LocalTopK (FoldedMask), opt-in until its device check passes
-    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") in ("fused", "fold")
+    # the device grammar mask program (GrammarMask) since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the
+    # host on 5 masks, test_sampler_card PASS. NEMOCHONK_SAMPLER_GMASK=fused keeps GrammarMask; =ttnn the ttnn ops
+    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fold") in ("fused", "fold")
 
 
 def fold_enabled() -> bool:
-    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fold"
+    # the mask folded into LocalTopK v3 (FoldedMask; falls back to GrammarMask off that path), default since job fold
+    # (37f010b7177: exact vs torch.topk of the masked shards on 5 masks, test_sampler_card and test_draw PASS; traced
+    # grammar step 120.1 -> 106.5 us) and job ag1 (08c4ed5dbaf: test_sampler_card PASS with the fold + one all-gather)
+    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fold") == "fold"
 
 
 class FoldedMask(GrammarMask):
