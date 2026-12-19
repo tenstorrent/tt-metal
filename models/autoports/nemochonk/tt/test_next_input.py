@@ -25,17 +25,31 @@ class NextInputTest(unittest.TestCase):
             up_weight=weight,
         )
         shared = NS(workers=[NS(x=j % 8 + 1, y=j // 8) for j in range(32)], peers=list(range(32)))
-        for depth, mode in ((d, m) for d in (4, 6) for m in ("front", "spread", "tail")):
-            handoff = NextInput(NS(buffer_address=lambda: 0xC0000), shared, layer, (86000, depth, mode))
+        buf = NS(buffer_address=lambda: 0xC0000)
+        layer.staged_chunks = None
+        with self.assertRaises(AssertionError):
+            NextInput(buf, shared, layer, (100000, 6, "ring"))
+        short = {1, 2, 7, 10, 11, 12, 15, 16, 17, 22, 25, 26, 31}
+        layer.staged_chunks = tuple(32 if j in short else 40 for j in range(32))
+        cases = [(86000, d, m) for d in (4, 6) for m in ("front", "spread", "tail")]
+        cases.extend((100000, 6, m) for m in ("band", "spare", "stagger", "ring"))
+        for time, depth, mode in cases:
+            handoff = NextInput(buf, shared, layer, (time, depth, mode))
+            self.assertEqual(handoff.ring, mode == "ring")
             payload = 0
             for j in range(32):
                 base, slot, hi = source = weight(*divmod(j, 4))
                 dst, start, k, high, delay = handoff.written(j)
-                self.assertEqual((hi, delay), (high, 86000))
+                self.assertEqual((hi, delay), (high, time))
                 # Ordered columns: begin with the column transmitting the gate pair.
                 gate = next((g // 32 % 5 for g in range(704, 6 * 784, 784) if g // 160 == j), 0)
                 skip = handoff.skip(j)
-                self.assertLessEqual(skip + depth * (2 - hi), 40)
+                active = 32 if mode in ("spare", "stagger", "ring") and j in short else 40
+                self.assertLessEqual(skip + depth * (2 - hi), active)
+                if mode in ("tail", "spare"):
+                    self.assertEqual(skip + depth * (2 - hi), active)
+                if mode in ("band", "stagger", "ring"):
+                    self.assertEqual(skip, 10 if hi else min(active - 12, 16 + 4 * slot))
                 self.assertEqual(handoff.read(j, source, 96 * gate), [j, dst, 12 * skip])
                 with self.assertRaises(AssertionError):
                     handoff.read(j, source, 96 * ((gate + 1) % 5))

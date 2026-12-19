@@ -46,7 +46,14 @@ def run(mesh, args):
         adapter.configure_weights()
     # Active rows determine seeded KV traffic. The worker arena must
     # still support the largest bucket configured by the server.
-    model = Model(mesh, ckpt, args.capacity or batch, size, cache_dir=args.cache)
+    model = Model(
+        mesh,
+        ckpt,
+        args.capacity or batch,
+        size,
+        cache_dir=args.cache,
+        stage_spares=args.compare_schedules in compare_schedules.GDP_SPARE,
+    )
     if args.server_weights:
         adapter.verify_weights(model)
     for kind, layer in zip(model.pattern, model.layers):
@@ -538,6 +545,7 @@ def main():
             "tail_early",
             "sparse_unmarked",
             "dsa_unmarked",
+            "gdp_spare_unmarked",
             "shared_unmarked",
         )
         and a.dsa_timing

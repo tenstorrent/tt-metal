@@ -20,7 +20,9 @@ class NextInput:
 
     def __init__(self, buf, shared, layer, policy):
         self.delay, self.depth, self.mode = policy
-        assert self.mode in ("front", "spread", "tail")
+        self.rebalance = self.mode in ("spare", "stagger", "ring")
+        self.ring = self.mode == "ring"
+        assert self.rebalance or self.mode in ("front", "spread", "tail", "band")
         self.buf, self.shared = buf, shared
         assert self.depth in (4, 6) and 0 <= self.delay <= 110000
         assert layer.shadow_v and not layer.rebalance and not layer.head_waves
@@ -32,12 +34,31 @@ class NextInput:
         self.tensors = [layer.projection_weights[0], layer.projection_weights[2]]
         self.sources = [layer.up_weight(*divmod(k, 4)) for k in range(32)]
 
+        if self.rebalance or self.mode == "band":
+            assert self.depth == 6 and self.delay == 100000
+        if self.rebalance:
+            # Replicas replace entire, unrotated BFP8_B columns. The BF16
+            # stripe must still complete all 40 chunks before reusing CB19.
+            assert layer.staged_chunks is not None
+            self.chunks = layer.staged_chunks
+            assert len(self.chunks) == 32 and self.chunks.count(32) == 13
+            for i, count in enumerate(self.chunks):
+                assert count == 40 or (count == 32 and not self.sources[i][2] and not first_column(i))
+        else:
+            self.chunks = (40,) * 32
+
     def skip(self, stripe):
         if self.mode == "spread":
             return 8 * (stripe % 4)
-        if self.mode == "tail":
-            return 40 - self.depth * (1 if self.sources[stripe][2] else 2)
-        return 0
+        if self.mode == "front":
+            return 0
+        _, slot, high = self.sources[stripe]
+        last = self.chunks[stripe] - self.depth * (2 - high)
+        if self.mode in ("tail", "spare"):
+            return last
+        # Keep DRAM issuing while each reader consumes its own L1 window.
+        # Slot counts omit the BF16 stripe, independent of physical row order.
+        return min(last, 10 if high else 16 + 4 * slot)
 
     def written(self, stripe):
         pointer, slot, high = self.sources[stripe]

@@ -14,6 +14,38 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_spares(self):
+        stage = SimpleNamespace(
+            single_depth=12, value_depth=10, early_gate=True, single_row=True, single_notify=0, single_release=0
+        )
+        experts = [
+            SimpleNamespace(dual=True, next_input=(100000, 6, "tail"), ahead=(54000, 80, 2), sparse_ahead=None)
+            for _ in range(28)
+        ]
+        layers = [SimpleNamespace(stage=stage, staged_chunks=(40,) * 32, shadow_v=True) for _ in range(28)]
+        model = SimpleNamespace(pattern="EM" * 28, layers=[x for p in zip(experts, layers, strict=True) for x in p])
+        for mode in schedules.GDP_SPARE:
+            for n, c in ((16, 32768), (1, 1048576)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, n, [c])
+            runs = schedules.plan(mode, 1, [32768])
+            self.assertEqual(runs[0][1], runs[-1][1])
+            names = ("tail", "band", "spare", "stagger", "ring", "stagger", "ring", "ring", "ring", "tail")
+            for (_, changes), name, lead in zip(runs, names, (54, 54, 54, 54, 54, 50, 52, 50, 48, 54), strict=True):
+                with schedules.apply(model, changes):
+                    for layer in experts:
+                        self.assertEqual(layer.next_input, (100000, 6, name))
+                        self.assertEqual(layer.ahead, (1000 * lead, 80, 2))
+                        self.assertEqual(layer.sparse_ahead, (48000, 80, 2))
+                schedules.check_spares(model)
+        experts[7].next_input = (100000, 4, "tail")
+        with self.assertRaises(ValueError):
+            schedules.check_spares(model)
+        experts[7].next_input = (100000, 6, "tail")
+        layers[-1].staged_chunks = None
+        with self.assertRaises(ValueError):
+            schedules.check_spares(model)
+
     def test_batch_next(self):
         for mode in ("batch_next", "batch_next_unmarked"):
             for n, c in ((1, 32768), (8, 32768), (16, 1048576)):

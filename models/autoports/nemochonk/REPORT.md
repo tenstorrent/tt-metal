@@ -1,4 +1,4 @@
-Current item: Summarize paired trials, refresh the release checkpoint and device ledger | Started 2026-12-19T05:36:49Z | Next: Bound the remaining gap in 4k expert transfers | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Move gated delta projection stripes onto idle workers in single-user decode | Started 2026-12-19T05:38:44Z | Next: Review staged paired GDP prompt trial and test controls | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1540,3 +1540,9 @@ $2,621.4895 API-equivalent · 4,825,409,187 tokens
 Preparing per-commit timing and identity summaries for the next device queue. Estimate .08 h.
 
 05:37 UTC, .016 h. Updated costs and archived the prior experiment block. Local .work/digest.py recovers commits, exit status, times, exact-match markers and schedules from the serialized jobs.log and output.log, spot-checked against 1797654917, 1797655316 and 1797640911. After both new kernel trials were compiled synthetically the combined CPU suite passed 320 + 7. SWE100 partial 63 submitted, 2 context failures, no preemptions in 1454 requests, no host sampling in 123359 steps.
+
+05:38 UTC. T4096 W2 activation transfers cost ~2.1 µs exposed/group in 1797654917 or up to 30 ms across 28 layers at 512 groups/lane. Direct sends would add ≥.76 µs serial data per W1 at 64 B/cycle for 65536 B before acknowledgments, perhaps fitting in the 2.4 µs idle interval. Check lag, release order and CB feasibility before hardware. Planning .016 h plus .6–1.2 estimated CPU design.
+
+#### 05:39 UTC • GDP idle columns B1
+
+Move 13 W1 columns into the unused padding of the projected weight tensor in paired probes. Control ignores the padding. Avoid 38019072 physical bytes per step. For stagger and ring attribute an extra 10418688 B of useful work to E from GDP vs control. Keep total floor unchanged. The bank queue model estimates 37.82→31.90 µs W1. With 22 µs serial after W1 and E launch +17.72 µs, 20 interior and 8 last edges, the 54/52/50/48k E delays should save 56/86/115/132 µs before collisions. Earlier 1797647790 found a regression at <3 µs work margin. Forecast .07–.12 ms net with ring. Test paired routing vs 1797648419 early48_80 on all 28 edges, both directions of the step. Agent .374 h vs .60–.85 estimated. 25 CPU checks, 1728 B16 program descriptors, synthetic Blackhole builds and sanitizer traversal of 61440 peer packets, 246016 W1 packets and 2522112 matmuls. Ring static allocation 498944 B vs 409856. Integration .01 h. Estimate .05 h on device per sweep.

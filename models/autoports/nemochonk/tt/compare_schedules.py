@@ -10,7 +10,10 @@ import torch
 
 from .batch.mixed import TRIALS
 
+GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
+
 MODES = (
+    *GDP_SPARE,
     "keys",
     "tp_history",
     "tp_packets",
@@ -300,6 +303,21 @@ def plan(mode, batch, contexts):
             ),
             ("repeat", {}),
         ]
+    if mode in GDP_SPARE:
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("GDP replica staging needs the standard B1 programs")
+        # Keep the measured DSA to expert lead fixed. The last four
+        # trials retime the independent GDP to expert transfer.
+        current = {"E.sparse_ahead": (48000, 80, 2)}
+        return [
+            ("control", current),
+            *((name, {**current, "E.next_input": (100000, 6, name)}) for name in ("band", "spare", "stagger", "ring")),
+            *(
+                (f"{name}{t}", {**current, "E.next_input": (100000, 6, name), "E.ahead": (t * 1000, 80, 2)})
+                for name, t in (("stagger", 50), ("ring", 52), ("ring", 50), ("ring", 48))
+            ),
+            ("repeat", current),
+        ]
     if mode == "tail_early":
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Early tail timing needs the standard B1 programs")
@@ -509,11 +527,32 @@ class Mirror:
             out.flush()
 
 
+def check_spares(model):
+    pairs = [
+        (model.layers[i], model.layers[i + 1]) for i in range(len(model.pattern)) if model.pattern[i : i + 2] == "EM"
+    ]
+    if len(pairs) != 28 or not all(
+        expert.next_input == (100000, 6, "tail")
+        and expert.ahead == (54000, 80, 2)
+        and layer.shadow_v
+        and layer.staged_chunks is not None
+        and layer.stage.early_gate
+        and layer.stage.single_row
+        and layer.stage.single_depth == 12
+        and layer.stage.value_depth == 10
+        and not (layer.stage.single_notify or layer.stage.single_release)
+        for expert, layer in pairs
+    ):
+        raise ValueError("Replica staging needs all 28 protected EM edges with --row-decode and --stage-input 6")
+
+
 def run(model, args, replay):
     if args.compare_schedules is None:
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
+    if args.compare_schedules in GDP_SPARE:
+        check_spares(model)
     if args.compare_schedules in ("batch_next", "batch_next_unmarked"):
         if model.early_weights is None or model.boundary.mixed_w1 != "row12_tall" or model.boundary.batch_next_w1:
             raise ValueError("Staging requires --early-experts --batch-projection row12_tall and no prior staging")
@@ -546,6 +585,7 @@ def run(model, args, replay):
                 "dsa_unmarked",
                 "shared_unmarked",
                 "batch_next_unmarked",
+                "gdp_spare_unmarked",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)

@@ -70,7 +70,12 @@ void stream() {
 #else
     constexpr uint32_t staged_count = chunk * NEMO_STAGED * (protect ? 1 : 2);
 #endif
+#ifdef NEMO_REBALANCE
+    // The B1 replica reader has one extra argument, the active W1 length.
+    constexpr uint32_t coord = protect ? 12 : 9;
+#else
     constexpr uint32_t coord = protect ? 11 : 8;
+#endif
     const uint32_t xy = get_arg_val<uint32_t>(coord);
     const auto peer = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(coord + 1));
     const uint32_t start = get_arg_val<uint32_t>(coord + 2);

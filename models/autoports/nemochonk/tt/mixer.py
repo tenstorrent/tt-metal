@@ -41,6 +41,23 @@ def input_columns(bank, slot, split, rebalance):
     return 4 if rebalance and 5 * (4 * bank + slot) + 4 in SPARE_COLUMNS else 5
 
 
+def mixed_ring(workers):
+    # Each worker reads W1 in exactly one format. The shared
+    # allocation gives 32 low or 17 high slots. W2 can arrive
+    # before all W1 inputs have been consumed, so keep it separate.
+    return [
+        ttnn.CBDescriptor(
+            total_size=384 * 1088,
+            core_ranges=workers.cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=1088),
+                ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
+            ],
+        ),
+        workers._cb(3, BF16, 2048, 36),
+    ]
+
+
 class GDP:
     round_compact = False
     short_compact = False
@@ -123,7 +140,7 @@ class GDP:
 
 
 class Mixer(stream._BankStreamOp):
-    def __init__(self, mesh, ckpt, index, stage=GDP, readers=4, *, rebalance=False):
+    def __init__(self, mesh, ckpt, index, stage=GDP, readers=4, *, rebalance=False, stage_spares=False):
         super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE, *stage.excluded))
         prefix = f"layers.{index}."
         self.wide = Wide(mesh, lambda k: ckpt(prefix + k), "attention")
@@ -136,7 +153,14 @@ class Mixer(stream._BankStreamOp):
         up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
 
         self.rebalance = stage is GDP and (GDP.rebalance or rebalance)
-        if self.rebalance:
+        self.staged_chunks = None
+        if stage_spares:
+            # Only the B1 paired trial uses these padded slots. Its control
+            # consumes the original columns, ignoring everything past 146.
+            assert stage is GDP and stage.uses_bfp8(index) and stage.protect_v and stage.shadow_v
+            assert not (self.rebalance or stage.head_waves or stage.split_values)
+            self.staged_chunks = tuple(8 * input_columns(*divmod(i, 4), False, True) for i in range(32))
+        if self.rebalance or stage_spares:
             assert readers == 4 and self.cols == 5
             blocks = up.view(4, 160, 32, 3072)
             blocks[:, 147:] = blocks[:, list(SPARE_COLUMNS)]
@@ -273,9 +297,12 @@ class Mixer(stream._BankStreamOp):
                 if pace and high:
                     tail.extend(low_cores[bank])
             if staged is not None:
-                assert self.shadow_v and not (split or rebalance or waves or defer)
+                assert self.shadow_v and not (split or waves or defer)
                 assert pace and early is not None and panels == 1 and chunk == 12
-                assert len(tail) == (8 if high else 5)
+                if rebalance:
+                    assert staged.rebalance and staged.chunks is self.staged_chunks
+                    assert tail[5] == staged.chunks[bank * 4 + slot] * chunk
+                assert len(tail) == (8 if high else 5) + int(rebalance)
                 tail.extend(staged.read(bank * 4 + slot, (base, index, high), tail[4]))
             rt[c.x][c.y] = [base, bank, vc, *tail]
         return (
@@ -324,7 +351,7 @@ class Mixer(stream._BankStreamOp):
                 # and decay therefore fit within one 32-wide column.
                 owner, column = divmod((h * 784 + 704) // 32, self.cols)
                 early[owner] = (column, xy)
-        rebalance = self.rebalance and early is not None
+        rebalance = (self.rebalance and early is not None) or (staged is not None and staged.rebalance)
         defer = rebalance and not self.bfp8 and self.stage.defer_w2
         split = self.protect_v and early is not None and self.stage.split_values
         pace = self.protect_v and early is not None and self.stage.pace_output
@@ -438,6 +465,12 @@ class Mixer(stream._BankStreamOp):
             reader, wcbs = self.weight_reader(
                 layout, depth, early=early, split=split, pace=pace, rebalance=rebalance, defer=defer, staged=staged
             )
+            ring_flags = []
+            if staged is not None and staged.ring:
+                assert rebalance and pace and chunk == 12 and down_cols * down_k == 36
+                wcbs = mixed_ring(layout)
+                ring_flags = [("NEMO_BATCH_RING", "3")]
+                reader.defines = [*reader.defines, *ring_flags]
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
@@ -463,7 +496,10 @@ class Mixer(stream._BankStreamOp):
                 ),
                 core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
-                defines=self.projection_defines + divide + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
+                defines=self.projection_defines
+                + divide
+                + ring_flags
+                + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
                 runtime_args=self.projection_args(layout, split=split, rebalance=rebalance),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False

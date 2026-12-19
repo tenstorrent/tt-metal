@@ -11,7 +11,7 @@ from ..attention import Attention
 from ..dense import BF16, coords, flat, stream
 from ..gdp import op as gdp
 from ..gdp.prefill_op import cb
-from ..mixer import SPARE_COLUMNS, input_columns
+from ..mixer import SPARE_COLUMNS, input_columns, mixed_ring
 from ..terminal.head import compute
 from .mixed import TRIALS, near_values
 
@@ -287,20 +287,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             reader.defines = [*reader.defines, ("NEMO_STAGED_PAIR", "1")]
         if ring:
             assert pace and chunk == 12 and down * dk == 36
-            # Each worker reads W1 in exactly one format. The shared
-            # allocation gives 32 low or 17 high slots. W2 can arrive
-            # before all W1 inputs have been consumed, so keep it separate.
-            wcbs = [
-                ttnn.CBDescriptor(
-                    total_size=384 * 1088,
-                    core_ranges=workers.cores,
-                    format_descriptors=[
-                        ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=1088),
-                        ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
-                    ],
-                ),
-                workers._cb(3, BF16, 2048, down * dk),
-            ]
+            wcbs = mixed_ring(workers)
             reader.defines = [*reader.defines, *ring]
         if trial and trial.placement != "default":
             # A different logical BF16 slot changes which physical cores
