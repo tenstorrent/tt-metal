@@ -31,7 +31,7 @@ constexpr uint32_t WMIN_UNITS = 5;  // weighted split only when there are >= WMI
 constexpr uint32_t MROUND = 128;    // pieces per dealing round
 
 struct Plan {
-    uint32_t B, G, N, KB, npu, psmin, taper;
+    uint32_t B, G, N, KB, npu, psmin, taper, ps2;
     uint32_t ntot, M, nblk;       // pieces (all groups), round size, stack blocks (per group)
     const volatile uint32_t* cw;  // cumulative core weights (or nullptr: even split)
     bool sliding;
@@ -51,8 +51,10 @@ struct Plan {
         uint32_t npu_,
         uint32_t psmin_,
         const volatile uint32_t* cw_ = nullptr,
-        uint32_t taper_ = 0) {
+        uint32_t taper_ = 0,
+        uint32_t ps2_ = 0) {
         taper = taper_;
+        ps2 = ps2_;
         B = B_;
         G = G_;
         N = N_;
@@ -79,6 +81,12 @@ struct Plan {
             nch[b] = (nt[b] + KB - 1) / KB;
             uint32_t s = (nch[b] + npu - 1) / npu;
             ps[b] = s > psmin ? s : psmin;
+            // long segments (CT_PS2 = PSBIG << 16 | NPU2): pieces above PSBIG chunks split into ~NPU2 pieces instead
+            // (more pieces than cores, so the claims balance cores that read at different rates)
+            if (ps2 != 0 && ps[b] > (ps2 >> 16)) {
+                const uint32_t s2 = (nch[b] + (ps2 & 0xFFFF) - 1) / (ps2 & 0xFFFF);
+                ps[b] = s2 > (ps2 >> 16) ? s2 : (ps2 >> 16);
+            }
             npc[b] = (nch[b] + ps[b] - 1) / ps[b];
             nbig[b] = npc[b];
             pss[b] = ps[b];

@@ -52,14 +52,17 @@ void kernel_main() {
 #ifdef ATTN_WEIGHTS
 #ifdef ATTN_STOP_ON
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY + 2 + N)),
-        get_compile_time_arg_val(CT_TAPER));
+        get_compile_time_arg_val(CT_TAPER),
+        get_compile_time_arg_val(CT_PS2));
 #else
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY + 1)),
-        get_compile_time_arg_val(CT_TAPER));
+        get_compile_time_arg_val(CT_TAPER),
+        get_compile_time_arg_val(CT_PS2));
 #endif
 #else
         nullptr,
-        get_compile_time_arg_val(CT_TAPER));
+        get_compile_time_arg_val(CT_TAPER),
+        get_compile_time_arg_val(CT_PS2));
 #endif
     constexpr bool DYN = get_compile_time_arg_val(CT_DYN) >= 1;
     // 2 (test only): the DYN hand-over to compute and writer, but each core takes its static pieces (no claims)

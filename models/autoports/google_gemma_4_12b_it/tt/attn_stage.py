@@ -101,11 +101,13 @@ NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ
 PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "4"))}  # fewest chunks per piece
 
 
-def max_pieces(npu, psmin, taper, nch_max):
+def max_pieces(npu, psmin, taper, nch_max, ps2=0):
     """Most pieces of one segment over nch = 1..nch_max (kernels/attn_plan.hpp Plan::init)."""
     best = 0
     for nch in range(1, nch_max + 1):
         ps = max(psmin, -(-nch // npu))
+        if ps2 and ps > (ps2 >> 16):
+            ps = max(ps2 >> 16, -(-nch // (ps2 & 0xFFFF)))
         npc = -(-nch // ps)
         if taper:
             pss = max(1, ps // (taper >> 8))
@@ -502,11 +504,17 @@ class AttnStage:
         npu, psmin = NPU[full], PSMIN[full]
         assert 1 <= npu <= RING * 32
         taper, tf, tt_ = taper_arg(full)
-        if taper:
+        # ATTN_PS2_FULL / ATTN_PS2_SLIDING = "PSBIG,NPU2": segments whose pieces would exceed PSBIG chunks split into
+        # ~NPU2 pieces (at most the stack ring; off when unset)
+        v = os.environ.get("ATTN_PS2_FULL" if full else "ATTN_PS2_SLIDING", "")
+        psbig, npu2 = (int(x) for x in v.split(",")) if v else (0, 0)
+        npu2 = min(npu2, RING * 32 - 8)
+        ps2 = (psbig << 16) | npu2 if v else 0
+        if taper or ps2:
             # pieces per segment stay within the reducer stack ring; dealt (non-DYN) pieces would overflow MAXP
             nch_max = -(-(1024 if not full else self.max_pos) // 32 // KB) + 1
-            assert max_pieces(npu, psmin, taper, nch_max) <= RING * 32, (npu, psmin, tf, tt_)
-            assert os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s"), "ATTN_TAPER needs ATTN_DYN"
+            assert max_pieces(npu, psmin, taper, nch_max, ps2) <= RING * 32, (npu, psmin, tf, tt_)
+            assert os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s"), "ATTN_TAPER / ATTN_PS2 need ATTN_DYN"
         cgrp = int(os.environ.get("ATTN_CGRP_FULL" if full else "ATTN_CGRP_SLIDING", "1"))
         pmax = PMAX
         qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
@@ -615,6 +623,7 @@ class AttnStage:
             ),  # 1 all, s sliding, f full; FAKE: static pieces through the DYN hand-over (test)
             taper,
             cgrp,  # per role below (1 unless the role's K/V depth is a multiple of it and >= 2 groups)
+            ps2,
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -635,7 +644,7 @@ class AttnStage:
             rcrs = rect_crs([self.cores[i] for i in idx])
             # chunk groups need a K/V depth that is a multiple of the group and holds a group plus a chunk in flight
             kvd_r = self.kv_depth(r, KB * HDT, kvdt)
-            ct_r = ct[:-1] + [cgrp if kvd_r % cgrp == 0 and kvd_r >= 2 * cgrp else 1]
+            ct_r = ct[:-2] + [cgrp if kvd_r % cgrp == 0 and kvd_r >= 2 * cgrp else 1] + ct[-1:]
             args = ttnn.RuntimeArgs()
             cargs = ttnn.RuntimeArgs()  # compute reads only RA_HKIND and RA_DBG
             for i in idx:
