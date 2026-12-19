@@ -38,6 +38,7 @@
 #include "weight_prep.hpp"
 #include "device/model/call_path.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/arg_tables.hpp"
 #include <nanobind/stl/map.h>
 #include "device/automatmul_program_factory.hpp"
@@ -926,9 +927,19 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("th"),
         R"doc(Rows of every output tile the epilogue covers when it may run on part of a tile, else 0 (hw::act_half).)doc");
     mod.def(
+        "automatmul_unary_name",
+        [](const std::string& activation) {
+            const auto k = prim::hw::act_key(activation);
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_op_name(*k) : std::string();
+        },
+        nb::arg("activation"),
+        R"doc(NAT12: a KEY:UNARY:... activation's ttnn UnaryOpType name (hw::unary_op_name; "" for any other key).)doc");
+    mod.def(
         "automatmul_act_defines",
         [](const std::optional<std::string>& activation, uint32_t half) {
-            return prim::hw::act_defines(prim::hw::act_key(activation), half);
+            const auto k = prim::hw::act_key(activation);  // (NAT12: a UNARY key's tt-metal defines, unpriced too)
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_act_defines(*k, prim::Dt::BF16)
+                                             : prim::hw::act_defines(k, half);
         },
         nb::arg("activation"),
         nb::arg("half") = 0,
