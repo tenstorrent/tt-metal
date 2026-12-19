@@ -20,7 +20,7 @@ namespace relay = lay::relay;
 namespace codec = lay::codec;
 constexpr uint32_t waves = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWaves);
 constexpr bool use_bfp8 = waves != 0;
-constexpr uint32_t prefix = S - waves * relay::kWorkers;
+constexpr uint32_t prefix = waves * relay::kWorkers >= S ? 0 : S - waves * relay::kWorkers;
 constexpr auto packet = use_bfp8 ? codec::packet_plan(
                                        get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes),
                                        get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPayloadBytes))

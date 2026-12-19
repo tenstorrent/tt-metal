@@ -31,7 +31,7 @@ constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names:
 constexpr uint32_t worker_x = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerX);
 constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerY);
 static_assert(
-    prefix > 0 && waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
+    waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
 
 // Every hop uses the same split between direct DRAM rows and staged BFP8 rows.
 constexpr bool is_encoded(uint32_t slot) { return use_bfp8 && slot % S >= prefix; }

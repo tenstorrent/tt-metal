@@ -109,7 +109,7 @@ Batches select_batches(
     const auto& plan = args.ports->plan;
     const auto& topo = plan.topo;
     const bool wide = dtype == DataType::BFLOAT16 && topo.R == 8 && topo.C == 4 && topo.wrap_x && topo.wrap_y &&
-                      plan.num_links == 2 && encoded.pieces == 2 && args.pack == 1;
+                      plan.num_links == 2 && encoded.pieces * encoded.half_tiles > wire::kMaxHalfTiles && args.pack == 1;
     if (!wide) {
         return {args.group, rows >= kLongRows ? kLongBatch : rows >= kMediumRows ? kMediumBatch : kDefaultBatch};
     }
@@ -118,7 +118,7 @@ Batches select_batches(
         return {args.group, rows < kMediumRows ? kDefaultBatch : kMediumBatch};
     }
     // The shortest two-piece rows switch batches at 160 rows/chip. Wider rows switch at 320.
-    const auto threshold = encoded.half_tiles == wire::kMinHalfTiles ? kMediumRows : kLongRows;
+    const auto threshold = encoded.pieces * encoded.half_tiles == 2 * wire::kMinHalfTiles ? kMediumRows : kLongRows;
     return {4, rows < threshold ? kEarlyBatch : kMediumBatch};
 }
 
@@ -220,6 +220,9 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         return worker_grid_issue(*t.arena, workers, port_set);
     }();
     const bool codec = raw_reason == nullptr;
+    TT_FATAL(codec && geometry.waves * relay::kWorkers >= S,
+             "Packed dispatch requires complete coverage: {} rows, {} waves, {} bytes of L1, {}",
+             S, geometry.waves, space, codec ? "worker limit" : raw_reason);
     log_debug(
         tt::LogOp,
         "sparse_dispatch_2d: {} ({}), rows/chip={}, row={} B, payload={} B, arena/core={} B, waves={}",
@@ -278,9 +281,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
             worker_args.end(),
             {{names::kIncomingCb, CB_INCOMING},
              {names::kInputCb, CB_INPUT},
-             {names::kQueueCb, CB_QUEUE},
-             {names::kEncodedCb, CB_ENCODED},
-             {names::kOutputCb, CB_OUTPUT}});
+             {names::kEncodedCb, CB_ENCODED}});
     }
     port_args.insert(
         port_args.end(),
@@ -356,8 +357,6 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
             add(CB_INCOMING, geometry.incoming_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
             add(CB_ENCODED, geometry.encoded_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
             add(CB_INPUT, geometry.input_bytes(), wire::kTileBytes, tt::DataFormat::Float16_b);
-            add(CB_OUTPUT, geometry.output_bytes(), wire::kTileBytes, tt::DataFormat::Float16_b);
-            add(CB_QUEUE, geometry.queue_bytes(), wire::kCommandBytes, tt::DataFormat::UInt32);
             TT_FATAL(offset == geometry.scratch_bytes(), "Inconsistent dispatch worker scratch size");
             add(CB_ARGS, sizes.args, sizes.args, tt::DataFormat::UInt32);
         }

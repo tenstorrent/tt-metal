@@ -23,7 +23,7 @@ namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 // every port core of every chip).
 inline constexpr uint32_t CB_ROWS = 0, CB_META = 1, CB_PLAN = 2, CB_STAGE = 3, CB_MANIFEST = 5;
 // Codec workers share CB_ARGS with the ports. Both worker kernels get the same CB bindings.
-inline constexpr uint32_t CB_INCOMING = 7, CB_INPUT = 8, CB_QUEUE = 9, CB_ENCODED = 16, CB_OUTPUT = 17;
+inline constexpr uint32_t CB_INCOMING = 7, CB_INPUT = 8, CB_ENCODED = 16;
 // The port kernels' per-core values (common/args_table.hpp): a CB of ARGS_BYTES on every port core, the reader's block
 // at ARGS_READER_OFF and the sender's at ARGS_SENDER_OFF (each at most ARGS_KERNEL_BYTES: the args, then the fixups).
 inline constexpr uint32_t CB_ARGS = 6, ARGS_KERNEL_BYTES = 128, ARGS_READER_OFF = 0, ARGS_SENDER_OFF = 128;

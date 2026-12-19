@@ -10,9 +10,7 @@ void kernel_main() {
     namespace arg = lay::land_arg;
     constexpr uint32_t cb_incoming = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kIncomingCb);
     constexpr uint32_t cb_input = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kInputCb);
-    constexpr uint32_t cb_queue = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kQueueCb);
     constexpr uint32_t cb_encoded = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kEncodedCb);
-    constexpr uint32_t cb_output = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kOutputCb);
     constexpr auto out_args = TensorAccessorArgs<accessor_offset>();
 
     moe_block_args::load();
@@ -22,13 +20,12 @@ void kernel_main() {
     const uint32_t ports = moe_block_args::arg(arg::kPorts);
     const uint32_t dir = relay::network(first);
 
-    // Reserve the indexed landing area once. The queue signals readiness per page.
+    // Reserve the indexed landing area once.
     cb_reserve_back(cb_incoming, incoming_tiles);
     const uint32_t base = get_write_ptr(cb_incoming);
-    // Unreceived pages occupy the front. Each completed page moves to the
-    // back, where we consume it in submission order without rereading popped commands.
+    // Keep only outstanding pages in the active part of the list.
     uint32_t page_order[worker_pages];
-    uint32_t pending = worker_pages, next_output = worker_pages;
+    uint32_t pending = worker_pages;
     for (uint32_t j = 0; j < worker_pages; j++) {
         page_order[j] = j;
         for (uint32_t part = 0; part < pieces; ++part) {
@@ -50,10 +47,13 @@ void kernel_main() {
     // Keep one wave in flight. Publish the preceding wave while the first
     // piece of the next one is coming from DRAM, then drain the last wave.
     for (uint32_t i = 0; i < waves; i++) {
-        const uint32_t slot = home * S + sparse_dispatch::prefix + first + relay::kWorkers * i;
+        const uint32_t row = sparse_dispatch::prefix + first + relay::kWorkers * i;
+        const uint32_t slot = home * S + (row < S ? row : 0);
         for (uint32_t part = 0; part < pieces; ++part) {
             cb_reserve_back(cb_input, piece_tiles);
-            noc_async_read(out.get_noc_addr(slot, part * piece_size), get_write_ptr(cb_input), piece_size);
+            if (row < S) {
+                noc_async_read(out.get_noc_addr(slot, part * piece_size), get_write_ptr(cb_input), piece_size);
+            }
             if (i != 0 && part == 0) {
                 publish(i - 1);
             }
@@ -64,24 +64,17 @@ void kernel_main() {
     publish(waves - 1);
     noc_async_atomic_barrier();
 
-    auto push = [](uint32_t page) {
-        cb_reserve_back(cb_queue, 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_queue)) = page;
-        cb_push_back(cb_queue, 1);
-    };
-    const auto write_next = [&]() {
-        const uint32_t page = page_order[--next_output];
-        const uint32_t slot = (page / waves) * S + sparse_dispatch::prefix + first + relay::kWorkers * (page % waves);
+    auto store = [&](uint32_t addr, uint32_t slot) {
         for (uint32_t part = 0; part < pieces; ++part) {
-            noc_async_write(
-                get_read_ptr(cb_output) + part * raw_stride,
-                out.get_noc_addr(slot, part * piece_size, dir),
-                piece_size,
-                dir);
+            noc_async_write(addr + part * landing_stride, out.get_noc_addr(slot, part * wire, dir), wire, dir);
         }
-        noc_async_writes_flushed(dir);
-        cb_pop_front(cb_output, piece_tiles * pieces);
     };
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        const uint32_t row = first + relay::kWorkers * wave;
+        if (row < S) {
+            store(get_read_ptr(cb_encoded) + wave * pieces * landing_stride, home * S + row);
+        }
+    }
     bool drained = false;
     for (;;) {
         if (!drained) {
@@ -95,26 +88,19 @@ void kernel_main() {
                 complete &= complete_piece(base + (page * pieces + part) * landing_stride);
             }
             if (complete) {
-                push(page);
+                const uint32_t slot = (page / waves) * S + first + relay::kWorkers * (page % waves);
+                store(base + page * pieces * landing_stride, slot);
                 page_order[pos] = page_order[--pending];
                 page_order[pending] = page;
             } else {
                 ++pos;
             }
         }
-        while (next_output > pending && cb_pages_available_at_front(cb_output, piece_tiles * pieces)) {
-            write_next();
-        }
         // Include a final scan after all incoming delivery fences.
         if (drained) {
             break;
         }
         drained = poll_counter() >= relay::kWorkers + ports;
-    }
-    push(worker_pages);
-    while (next_output > pending) {
-        cb_wait_front(cb_output, piece_tiles * pieces);
-        write_next();
     }
     noc_async_write_barrier(dir);
 }

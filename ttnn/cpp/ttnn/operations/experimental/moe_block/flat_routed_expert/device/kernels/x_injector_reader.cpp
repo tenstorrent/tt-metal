@@ -1,31 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-//
-// x_injector_reader: reads every active expert's token rows of x from DRAM into the tilizer's row-major CB
-// Runs on: x helper relays (p.relays[NR..], one per gate/up rectangle), RISCV_0 (BRISC), NoC 1
-// Responsibilities:
-//  - reads x rows (dispatch buffer, or rows token_index[r] of x: flat_options::x_indexed) from DRAM over NoC 1, every
-//    NR-th super-block from its offset; rows past an expert's token count are skipped
-//  - writes 32-row x super-block-wide chunks into the row-major CB (x_row_major_cb) and its super-block count into CB 6
-//  - syncs only through those CBs with x_injector_tilize_compute; the tiles go on via x_injector_helper_writer
-// Note: x reads on NoC 1, the relay's sends (x_injector_helper_writer) on NoC 0: one NoC per RISC (dedicated-NoC
-//       mode). NoC 1 is also the fabric routers' NoC that wrote the dispatch buffer.
 
-// Flat expert x injector reader (an x helper relay's BRISC). Extracts every expert's tokens from the row-major bf16
-// dispatch buffer (one row per page, interleaved) and stages them for tilizing: for each virtual expert (a sub-block of
-// XR row tiles of expert e), each super-block of 32 K tiles (1024 columns) and each row tile m, one chunk of 32 rows x
-// 2 KB goes into the row-major CB (32 pages of 2 KB = 32 rows of 1024 bf16). Rows at or past the expert's token count
-// are not read (their tiles are padding: their outputs are never written back). Named CT args: x_row_major_cb (RM_CB),
-// x_page_bytes (the token row's bytes / PPR), row_chunks_per_read_barrier (BATCH), token_index_arg (the runtime-arg
-// index of the token index address, x_indexed), x_pages_per_row (PPR); flat_options: NUM_EXPERTS = local_experts, XR =
-// x_row_tiles (an x block's row tiles), NSB = super_blocks_per_sub_block (super-blocks per row)
-// x_indexed: flat row r (region space) reads x row token_index[r] (x = the all-gathered tokens rather than a dispatch
-// buffer). Each sub-block's XR x 32 indices are read once (one small read + barrier) into this RISC's schedule scratch
-// (free after load_schedule).
-// RT: 0 dispatch buffer address, 1 STRIDE, 2 OFF (this relay takes super-blocks OFF, OFF + STRIDE, ... in stream
-// order),
-//     then per expert: region row offset, token count
+// Gather packed rows by expert index into the input CB.
+// Two 512-element Kimi rows share one physical tile. DRAM reads need 64-byte alignment,
+// so gather their exponent blocks separately and splice the relevant two halves in L1.
+// A 1024-element row segment already fills a whole tile.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -40,20 +20,11 @@ void kernel_main() {
     constexpr uint32_t num_e = flat_options::local_experts;
     constexpr uint32_t xr = flat_options::x_row_tiles;  // (the x path's sub-blocks: to_x_schedule)
     constexpr uint32_t nsb = flat_options::super_blocks_per_sub_block;
-    constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
     constexpr uint32_t sbt = flat_options::super_block_tiles;
-    constexpr uint32_t seg = sbt * 64;  // one row of a super-block: sbt tiles x 32 bf16
-    // x page = row_bytes (x_page_bytes) / pages per row (x_pages_per_row): a token row is PPR consecutive pages (PPR 8
-    // at H 4096 spreads every row over the 8 DRAM banks); a segment is one read (page >= seg) or seg / page reads
-    constexpr uint32_t ppr = get_named_compile_time_arg_val("x_pages_per_row");
-    constexpr uint32_t pread = row_bytes < seg ? row_bytes : seg;
+    constexpr uint32_t tile = flat_options::x_tile_bytes;
+    constexpr uint32_t gathered_tiles = 32;
+    static_assert(flat_options::x_indexed && tile == 1088 && (sbt == 32 || sbt == 16));
     const auto xg = TensorAccessor(flat_acc::x, moe_block_args::arg(0), row_bytes);
-    auto read_seg = [&](uint32_t row, uint32_t j, uint32_t dst) {
-        const uint32_t b = j * seg;
-        for (uint32_t q = 0; q < seg; q += pread) {
-            noc_async_read(xg.get_noc_addr(row * ppr + (b + q) / row_bytes, (b + q) % row_bytes), dst + q, pread);
-        }
-    };
     // x_indexed: one page holds the whole [1, rows] index row: address it as bank 0's page 0 plus a byte offset
     uint64_t idx_base = 0;
     if constexpr (flat_options::x_indexed) {
@@ -62,10 +33,17 @@ void kernel_main() {
     }
     // (XR x 32 words, <= 512 B: within this RISC's schedule scratch)
     const uint32_t idx_l1 = schedule_scratch(ScratchOwner::Brisc);
+    constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
+    // Multi-row activation blocks compete with the gate/up prefetch when it can issue
+    // multiple reads per core. In that configuration, break up each 32-row gather.
+    // Two waits at rows 12 and 24 suppressed long combine stalls on Blackhole.
+    // With one weight read in flight the same waits increase block latency.
+    constexpr bool limit_read_bursts = xr > 1 && flat_options::gate_up_reads_in_flight > 1;
+    constexpr uint32_t rows_per_burst = 12;
     uint32_t in_batch = 0, l1 = 0;
-    auto flush = [&]() {
+    const auto flush = [&]() {
         noc_async_read_barrier();
-        cb_push_back(rm_cb, 32 * in_batch);
+        cb_push_back(rm_cb, gathered_tiles * in_batch);
         in_batch = 0;
     };
     uint32_t stride = moe_block_args::arg(1), soff = moe_block_args::arg(2);
@@ -79,7 +57,7 @@ void kernel_main() {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
         cb_reserve_back(tt::CBIndex::c_6, 1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tt::CBIndex::c_6)) =
-            tot > soff ? (tot - soff + stride - 1) / stride : 0;
+            (tot > soff ? (tot - soff + stride - 1) / stride : 0) | (soff << 16) | (stride << 24);
         cb_push_back(tt::CBIndex::c_6, 1);
     }
     for (uint32_t a = 0; a < schedule.entries; ++a) {
@@ -106,13 +84,46 @@ void kernel_main() {
                 }
                 for (uint32_t m = 0; m < xr; ++m) {
                     if (in_batch == 0) {
-                        cb_reserve_back(rm_cb, 32 * batch);
+                        cb_reserve_back(rm_cb, gathered_tiles * batch);
                         l1 = get_write_ptr(rm_cb);
                     }
-                    const uint32_t dst = l1 + in_batch * 32 * seg;
+                    const uint32_t dst = l1 + in_batch * gathered_tiles * tile;
                     const uint32_t r0 = s * xr * 32 + m * 32;
-                    for (uint32_t r = 0; r < 32 && r0 + r < count; ++r) {
-                        read_seg(flat_options::x_indexed ? idx[m * 32 + r] : off + r0 + r, j, dst + r * seg);
+                    const uint32_t live = r0 >= count ? 0 : (count - r0 < 32 ? count - r0 : 32);
+                    const uint32_t start = j * sbt;
+                    const uint32_t at = (start / gathered_tiles) * tile;
+                    const uint32_t half = (start % gathered_tiles) * 32;
+                    if constexpr (limit_read_bursts) {
+                        const auto* rows = idx + m * 32;
+                        for (uint32_t r = 0; r < live; ++r) {
+                            if (r != 0 && r % rows_per_burst == 0) {
+                                noc_async_read_barrier();
+                            }
+                            const auto addr = xg.get_noc_addr(rows[r], at);
+                            noc_async_read_one_packet(addr, dst + r * 64, 64);
+                            noc_async_read_one_packet(
+                                addr + 64 + half, dst + gathered_tiles * 64 + r * 1024 + half, sbt * 32);
+                        }
+                    } else {
+                        const auto fetch = [&](uint32_t r, uint64_t addr) {
+                            noc_async_read_one_packet(addr, dst + r * 64, 64);
+                            noc_async_read_one_packet(
+                                addr + 64 + half, dst + gathered_tiles * 64 + r * 1024 + half, sbt * 32);
+                        };
+                        uint32_t r = 0;
+                        for (; r + 4 <= live; r += 4) {
+                            const uint64_t a = xg.get_noc_addr(idx[m * 32 + r], at);
+                            const uint64_t b = xg.get_noc_addr(idx[m * 32 + r + 1], at);
+                            const uint64_t c = xg.get_noc_addr(idx[m * 32 + r + 2], at);
+                            const uint64_t d = xg.get_noc_addr(idx[m * 32 + r + 3], at);
+                            fetch(r, a);
+                            fetch(r + 1, b);
+                            fetch(r + 2, c);
+                            fetch(r + 3, d);
+                        }
+                        for (; r < live; ++r) {
+                            fetch(r, xg.get_noc_addr(idx[m * 32 + r], at));
+                        }
                     }
                     if (++in_batch == batch) {
                         flush();

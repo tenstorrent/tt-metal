@@ -67,14 +67,11 @@ static_assert(valid_worker_map());
 namespace codec {
 constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
-constexpr uint32_t kCommandBytes = 16;
-constexpr uint32_t kCommandsPerLine = 64 / kCommandBytes;
-constexpr uint32_t kOutputPieces = 16;  // Whole rows for both one- and two-piece packets.
 // A piece contains whole or half tiles. Each BFP8_b tile starts with
 // 64 shared exponents, even when only the first two faces are sent.
 constexpr uint32_t kTileBytes = 32 * 32 * sizeof(uint16_t);
 constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
-// Production widths use 5 to 7 half-tiles per piece (2,560 to 3,584 values).
+// Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
 constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
 constexpr uint32_t kBfpExponents = 32 * 32 / 16;
 constexpr uint32_t kBfpTile = kBfpExponents + 32 * 32;
@@ -83,49 +80,54 @@ constexpr uint32_t wire_bytes(uint32_t half_tiles) {
     return tiles(half_tiles) * kBfpExponents + half_tiles * (kHalfTileBytes / sizeof(uint16_t));
 }
 
-// A packet can scatter into two distinct tile-aligned pieces at the receiver.
+// Keep complete BFP8 tiles contiguous across the row. Only split on a
+// whole-tile boundary, so the expert can address any tile directly.
 struct PacketPlan {
     uint32_t pieces, half_tiles, packets;
 };
 
 constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
-    const uint32_t pieces = row_bytes <= kMaxHalfTiles * kHalfTileBytes ? 1 : 2;
-    const uint32_t half_tiles = row_bytes / (pieces * kHalfTileBytes);
-    const auto bytes = wire_bytes(half_tiles);
-    if (half_tiles < kMinHalfTiles || half_tiles > kMaxHalfTiles || half_tiles * pieces * kHalfTileBytes != row_bytes ||
-        bytes > payload) {
+    if (row_bytes % kHalfTileBytes != 0) {
         return {};
     }
-    return {pieces, half_tiles, pieces * bytes <= payload ? 1u : pieces};
+    const uint32_t halves = row_bytes / kHalfTileBytes;
+    const uint32_t width = halves <= kMaxHalfTiles ? halves : halves / 2;
+    if (width < kMinHalfTiles || width > kMaxHalfTiles || (halves > kMaxHalfTiles && (halves & 1))) {
+        return {};
+    }
+    if (wire_bytes(halves) <= payload) {
+        return {1, halves, 1};
+    }
+    if (halves % 4 == 0 && wire_bytes(halves / 2) <= payload) {
+        return {2, halves / 2, 2};
+    }
+    return {};
 }
+static_assert(packet_plan(10240, 10304).half_tiles == 10);
+static_assert(packet_plan(14336, 14400).half_tiles == 14);
 static_assert(packet_plan(12288, 6528).packets == 1 && packet_plan(12288, 6527).packets == 2);
 static_assert(packet_plan(12288, 3263).packets == 0);
 
 struct Plan {
     uint32_t chips, pieces, piece_tiles, waves;
     constexpr uint32_t pages() const { return chips * waves; }
-    // One command per landing page plus the end marker, aligned to 64 bytes.
-    constexpr uint32_t queue_bytes() const {
-        return (pages() / kCommandsPerLine + 1) * kCommandsPerLine * kCommandBytes;
-    }
     constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
     constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
     // Only the packed pages must survive for forwarding. Double-buffer the input
     // so the next DRAM read can overlap conversion of the current piece.
     constexpr uint32_t input_bytes() const { return (waves * pieces == 1 ? 1 : 2) * piece_tiles * kTileBytes; }
-    constexpr uint32_t output_bytes() const { return kOutputPieces * piece_tiles * kTileBytes; }
     constexpr uint32_t scratch_bytes() const {
-        return incoming_bytes() + encoded_bytes() + input_bytes() + output_bytes() + queue_bytes();
+        return incoming_bytes() + encoded_bytes() + input_bytes();
     }
 };
 
-// Keep a direct prefix for overlap and bound worker stack and counter usage.
+// The final wave may have idle workers. All rows must fit the same packed layout.
 constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, uint32_t space) {
     if (!packet.pieces) {
         return {};
     }
     Plan p{chips, packet.pieces, tiles(packet.half_tiles), 0};
-    while (p.waves < kMaxWaves && (p.waves + 1) * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
+    while (p.waves < kMaxWaves && p.waves * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
         Plan next = p;
         ++next.waves;
         if (next.scratch_bytes() > space) {

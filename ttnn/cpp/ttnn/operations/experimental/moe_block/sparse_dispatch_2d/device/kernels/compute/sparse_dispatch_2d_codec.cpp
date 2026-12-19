@@ -30,11 +30,8 @@ inline void convert_piece(uint32_t src, uint32_t index, uint32_t dst) {
 
 void kernel_main() {
     using namespace sparse_dispatch;
-    constexpr uint32_t cb_incoming = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kIncomingCb);
     constexpr uint32_t cb_input = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kInputCb);
-    constexpr uint32_t cb_queue = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kQueueCb);
     constexpr uint32_t cb_encoded = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kEncodedCb);
-    constexpr uint32_t cb_output = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kOutputCb);
     compute_kernel_hw_startup(cb_input, cb_encoded);
     copy_init(cb_input);
     for (uint32_t i = 0; i < waves * pieces; ++i) {
@@ -43,22 +40,4 @@ void kernel_main() {
         cb_pop_front(cb_input, piece_tiles);
     }
 
-    // Hold the landing area at a fixed read pointer. Only queued pages are
-    // ready to unpack. read_tile_value broadcasts the page index to all TRISCs.
-    reconfig_data_format_srca(cb_input, cb_incoming);
-    pack_reconfig_data_format(cb_encoded, cb_output);
-    copy_init(cb_incoming);
-    cb_wait_front(cb_incoming, incoming_tiles);
-    for (;;) {
-        cb_wait_front(cb_queue, 1);
-        auto page = read_tile_value(cb_queue, 0, 0);
-        cb_pop_front(cb_queue, 1);
-        if (page >= worker_pages) {
-            break;
-        }
-        for (uint32_t part = 0; part < pieces; ++part) {
-            convert_piece(cb_incoming, piece_tiles * (page * pieces + part), cb_output);
-        }
-    }
-    cb_pop_front(cb_incoming, incoming_tiles);
 }
