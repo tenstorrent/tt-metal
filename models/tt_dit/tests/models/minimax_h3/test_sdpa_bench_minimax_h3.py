@@ -6,6 +6,9 @@
 
 Two modes, chosen by `H3_SDPA_ROWS` (padded rows per device; default 13664, the WH 15 s length):
   * timing: `H3_SDPA_REPEATS` (default 5) calls after one warm call, wall clock per call after a device sync.
+  * arms: `H3_SDPA_ARMS="q:k:extra:pack,..."` times each (Q chunk, K chunk, extra cores of the CCL column taken
+    from its bottom as the model's floor-rung table does, min_blocked_pack_tiles) in one process, the first arm
+    first; with `H3_SDPA_OUT` each arm's row is appended there as JSON.
   * accuracy: when the full sequence is small enough for a CPU reference (`H3_SDPA_CHECK=1`, default
     on below 2048 rows per device), PCC and max abs error against torch's SDPA in FP32.
 
@@ -21,6 +24,7 @@ all-gather included, on the preset's mesh and CCL setup, with no profiler.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -77,13 +81,27 @@ def test_h3_ring_sdpa_bench(mesh_device):
         q_chunk, k_chunk = MiniMaxH3Attention.measured_sdpa_chunk_sizes.get(rows, (256, 512))
     q_chunk = int(os.environ.get("H3_SDPA_Q", q_chunk))
     k_chunk = int(os.environ.get("H3_SDPA_K", k_chunk))
-    program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
-        q_chunk_size=q_chunk,
-        k_chunk_size=k_chunk,
-        exp_approx_mode=False,
-        min_blocked_pack_tiles=2,
-    )
+    arms = [
+        tuple(int(x) for x in a.split(":"))
+        for a in os.environ.get("H3_SDPA_ARMS", f"{q_chunk}:{k_chunk}:0:2").split(",")
+    ]
+
+    def program_config(q_chunk, k_chunk, extra, pack):
+        extra_cores = None
+        if extra:
+            column, rows_y = worker_grid[0], full_grid.y
+            extra_cores = ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(column, rows_y - extra), ttnn.CoreCoord(column, rows_y - 1))]
+            )
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
+            sub_core_grids=extra_cores,
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+            min_blocked_pack_tiles=pack,
+        )
+
     compute_kernel_config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -138,7 +156,7 @@ def test_h3_ring_sdpa_bench(mesh_device):
 
     local_shape = tt_k.shape
 
-    def run():
+    def run(program_config):
         out, _prompt, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
             tt_q,
             tt_k,
@@ -165,27 +183,43 @@ def test_h3_ring_sdpa_bench(mesh_device):
         )
         return out
 
-    out = run()
-    ttnn.synchronize_device(mesh_device)
-    times = []
-    for _ in range(repeats):
-        t0 = time.perf_counter()
-        out = run()
-        ttnn.synchronize_device(mesh_device)
-        times.append((time.perf_counter() - t0) * 1e3)
-    times.sort()
-    # Per-core steps: each core runs ceil(q chunks x heads / cores) q chunks, each against every k chunk
-    # of the gathered sequence; the median call over that is the inner-loop step period.
-    cores = worker_grid[0] * worker_grid[1]
-    rounds = math.ceil(math.ceil(rows / q_chunk) * local_heads / cores)
-    steps = rounds * math.ceil(seq / k_chunk)
-    median = times[len(times) // 2]
-    logger.info(
-        f"H3_SDPA rows/dev {rows} seq {seq} logical {logical} heads/dev {local_heads} q{q_chunk} k{k_chunk} "
-        f"dynamic_local_n {dynamic} links {ccl.num_links} {topology} "
-        f"grid {worker_grid}: median {median:.2f} ms, min {times[0]:.2f}, max {times[-1]:.2f}; "
-        f"{rounds} rounds x {steps // rounds} k chunks = {median * 1e3 / steps:.2f} us/step"
-    )
+    for q_chunk, k_chunk, extra, pack in arms:
+        config = program_config(q_chunk, k_chunk, extra, pack)
+        try:
+            out = run(config)
+            ttnn.synchronize_device(mesh_device)
+        except RuntimeError as e:  # a pair whose buffers do not fit L1 is refused at program build
+            logger.warning(f"H3_SDPA q{q_chunk} k{k_chunk} extra {extra} pack {pack}: refused: {str(e)[:300]}")
+            if os.environ.get("H3_SDPA_OUT"):
+                with open(os.environ["H3_SDPA_OUT"], "a") as f:
+                    f.write(
+                        json.dumps(dict(rows=rows, q=q_chunk, k=k_chunk, extra=extra, pack=pack, refused=str(e)[:300]))
+                        + "\n"
+                    )
+            continue
+        times = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            out = run(config)
+            ttnn.synchronize_device(mesh_device)
+            times.append((time.perf_counter() - t0) * 1e3)
+        times.sort()
+        # Per-core steps: each core runs ceil(q chunks x heads / cores) q chunks, each against every k chunk
+        # of the gathered sequence; the median call over that is the inner-loop step period.
+        cores = worker_grid[0] * worker_grid[1] + extra
+        rounds = math.ceil(math.ceil(rows / q_chunk) * local_heads / cores)
+        steps = rounds * math.ceil(seq / k_chunk)
+        median = times[len(times) // 2]
+        logger.info(
+            f"H3_SDPA rows/dev {rows} seq {seq} logical {logical} heads/dev {local_heads} q{q_chunk} k{k_chunk} "
+            f"extra {extra} pack {pack} dynamic_local_n {dynamic} links {ccl.num_links} {topology} "
+            f"grid {worker_grid}: median {median:.2f} ms, min {times[0]:.2f}, max {times[-1]:.2f}; "
+            f"{rounds} rounds x {steps // rounds} k chunks = {median * 1e3 / steps:.2f} us/step"
+        )
+        if os.environ.get("H3_SDPA_OUT"):
+            with open(os.environ["H3_SDPA_OUT"], "a") as f:
+                row = dict(rows=rows, q=q_chunk, k=k_chunk, extra=extra, pack=pack, rounds=rounds, times_ms=times)
+                f.write(json.dumps(row) + "\n")
 
     if check:
         got = ttnn.to_torch(
