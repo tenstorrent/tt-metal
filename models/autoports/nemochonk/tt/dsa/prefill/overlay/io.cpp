@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 
-template <uint32_t K, uint32_t Cols, uint32_t Stride>
-static inline void project() {
+template <uint32_t K, uint32_t Cols, uint32_t Stride, typename InputArgs, typename OutputArgs>
+static inline void project(InputArgs input_args, OutputArgs output_args) {
     constexpr uint32_t width = K * 64;
     constexpr uint32_t bytes = Cols * 64;
-    constexpr auto args = TensorAccessorArgs<0>();
     for (uint32_t wave = 0; wave < 4; ++wave) {
         const uint32_t stripe = get_arg_val<uint32_t>(5 + wave);
         const uint32_t normal = (16 <= stripe && stripe < 22);
-        const auto src = TensorAccessor(args, get_arg_val<uint32_t>(K == 96 ? normal : 3), width);
-        const auto dst = TensorAccessor(args, get_arg_val<uint32_t>(K == 96 ? 2 : 4), Stride);
+        const auto src = TensorAccessor(input_args, get_arg_val<uint32_t>(K == 96 ? normal : 3), width);
+        const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(K == 96 ? 2 : 4), Stride);
         // Same one-strip lookahead as the dedicated activation reader.
         auto load = [&](uint32_t start) {
             cb_reserve_back(0, K);
@@ -40,6 +39,9 @@ static inline void project() {
 }
 
 void kernel_main() {
-    project<96, 3, 4608>();
-    project<32, 4, 6144>();
+    constexpr auto wide = TensorAccessorArgs<0>();
+    constexpr auto projected = TensorAccessorArgs<wide.next_compile_time_args_offset()>();
+    constexpr auto mixed = TensorAccessorArgs<projected.next_compile_time_args_offset()>();
+    project<96, 3, 4608>(wide, projected);
+    project<32, 4, 6144>(mixed, wide);
 }

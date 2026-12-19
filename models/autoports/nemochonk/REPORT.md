@@ -1,4 +1,4 @@
-Current item: Verify packed 149 KiB capacity and update T128 schedules | Started 2026-12-19T00:56:42Z | Next: Check B16 split inputs and six-core interference | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Integrate T4096 shared memory schedules, rerun six-worker DSA | Started 2026-12-19T01:00:04Z | Next: Compare GDP cadence and million-profile accuracy | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2099,3 +2099,22 @@ prototype + .03 h device. At 1797641621 lag cost 10.27 µs per
 group plus 610 µs, queue 13.65 plus 575 vs the isolated 9.8. Try
 setting and restoring channel 1 and the late2 placement to recover
 50–120 µs/layer. The short trial previously inherited channels.
+
+00:59 UTC. 1797641805 4735ff82bb, 130 s. B16 C32768 sampled
+control 22.0302, split 21.8425, gate 21.8417 ms. Expert stage
+512.12, 505.37, 506.41 µs. Select split (2) in the early exchange
+comparison since the layer gain is larger and the step difference
+between the two candidates is under 1 µs. Short channel host prototype
+.04 h incl ASan/UBSan, 186 descriptor checks, 170 regression, 270+7
+CPU checks. Integrated estimate .04 h device for 11 schedules.
+
+01:00 UTC. 1797641943 b6fc710d30, 22 s. 48 B16 layer checks,
+all chips matched. The 14 network, split input, TP mask 7 at L5/66
+557.43/446.93 µs vs 564.86/454.35 split alone, 571.93/461.81 control.
+Projects .208 ms for TP and .412 ms including split, just below the
+.22–.39 ms TP estimate. Test full model. Six-worker probe 1797641936
+stopped before timing when the compile arguments differed across
+shapes. Pass metadata for all three distinct widths and verify each
+layout and the matching 3072 widths (correction .012 h CPU). If added
+contention stays below .25 µs/query, the projected saving is 2–3.3 ms
+per 4096 per attention layer vs adjacent for .35–.55 h integration.

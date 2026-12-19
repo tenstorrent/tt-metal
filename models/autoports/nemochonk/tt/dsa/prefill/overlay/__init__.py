@@ -34,8 +34,13 @@ class Overlay:
         vc = {(b, r): v for _, b, r, v in self.pair.layout.assignments}
         weights = self.pair.decode.weights
         addresses = [t.buffer_address() for t in self.tensors]
-        args = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in self.tensors]
-        assert all(a == args[0] for a in args)
+        args = [list(ttnn.TensorAccessorArgs(t).get_compile_time_args()) for t in self.tensors]
+        # Group only identical 3072-element row layouts. Projected and
+        # mixed rows have distinct page sizes and accessor metadata.
+        assert args[0] == args[1] == args[4]
+        assert all(t.memory_config() == ttnn.DRAM_MEMORY_CONFIG for t in self.tensors)
+        assert all(t.layout == ttnn.ROW_MAJOR_LAYOUT for t in self.tensors)
+        io_args = args[0] + args[2] + args[3]
         read, write = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         stripes = []
         for i, c in enumerate(spare):
@@ -60,7 +65,7 @@ class Overlay:
         )
         kernels = [
             kernel("read", ttnn.ReaderConfigDescriptor(), read),
-            kernel("io", ttnn.WriterConfigDescriptor(), write, args[0]),
+            kernel("io", ttnn.WriterConfigDescriptor(), write, io_args),
             kernel("compute", config, ttnn.RuntimeArgs()),
         ]
         sizes = ((0, 96), (1, 48), (2, 192), (16, 24))
