@@ -765,7 +765,7 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t teams = p.hidden_tiles / kc;
         TT_FATAL(
             p.hidden_tiles % kc == 0 && kc % ks == 0 && p.intermediate_tiles % ks == 0 && p.units_per_core == 0 &&
-                p.down_k_tiles % p.h_tiles_per_core == 0 && p.column_groups % ks == 0 && !cfg.y_row_major &&
+                p.down_k_tiles % p.h_tiles_per_core == 0 && p.column_groups % ks == 0 &&
                 all_down.size() >= teams * ks,
             "flat_routed_expert LAB K-split: k {} columns {} (H tiles {}, It {}, {} column groups, {} free cores)",
             ks,
@@ -1006,10 +1006,15 @@ FlatRoutedExpertPlan make_plan(
         p.down_h_buffers = std::min<uint32_t>(6, static_cast<uint32_t>(std::strtoul(e, nullptr, 10)));
     }
     p.down_output_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
-    p.down_partial_offset = p.down_output_offset + al(2 * out_tiles * kBfp8TileBytes);
-    p.down_reduce_offset =
-        p.down_partial_offset + al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * kBf16TileBytes);
-    const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, budget);
+    if (p.down_ksplit > 1) {  // (LAB K-split: partials and the reduce landing before the out CB, which row-major y
+                              // grows up to CBs 6 / 7)
+        p.down_partial_offset = p.down_output_offset;
+        p.down_reduce_offset = p.down_partial_offset + al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * kBf16TileBytes);
+        p.down_output_offset = p.down_reduce_offset + al(p.down_rs_depth * p.down_ksplit * out_tiles * kBf16TileBytes);
+    }
+    // (LAB K-split: the partials and the reduce landing sit before the out region, already in down_output_offset)
+    const uint32_t dn_bytes =
+        std::min(p.down_output_offset + out_bytes - (p.down_ksplit > 1 ? ks_bytes : 0) + kDownOutMarginBytes, budget);
     TT_FATAL(
         p.down_output_offset + al(pcd * kBf16TileBytes) + kDownOutMarginBytes <= budget,
         "flat_routed_expert: down core arena does not fit");

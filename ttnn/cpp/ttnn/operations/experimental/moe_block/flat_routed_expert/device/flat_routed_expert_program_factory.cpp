@@ -410,6 +410,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["reduce_free_sem2"] = 2;
     options["reduce_arrived_sem3"] = 4;
     options["reduce_depth"] = p.down_rs_depth;
+    options["rs_arg_base"] = 0;  // (LAB K-split: the reduce-scatter args, down_weight_reader's)
     options["lab_flags"] = [] {
         const char* e = std::getenv("FLAT_LAB_FLAGS");
         return e != nullptr && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
@@ -726,6 +727,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         // the y writer's (down_weight_reader) own args: down weights, bank, rotation, the schedule args, y, column 0;
         // then its writer index
         const uint32_t w_widx = 3 + static_cast<uint32_t>(dyn.v.size()) + 2;
+        // (LAB K-split: the reduce-scatter args after everything else the reader takes)
+        const uint32_t rs_base = 3 + static_cast<uint32_t>(dyn.v.size()) + (y_nc ? 2 : 0) +
+                                 (cfg.cmb_rt ? 1 + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0) : 0);
         // the column width's: the row-major out CB's row tiles, the down weight ring's blocks, the columns, the K tiles
         // and the tiles of a weight block
         const Options down_options = with(
@@ -757,7 +761,13 @@ FlatProgramHandles add_flat_routed_expert_program(
                DataMovementProcessor::RISCV_1,
                NOC::NOC_0,
                with_added(
-                   writer_options(down_options, w_widx),
+                   writer_options(
+                       KS > 1 ? with(down_options,
+                                     {{"down_columns", ow},
+                                      {"y_row_major_rows", yrm ? yrm_rows(ow) : 0u},
+                                      {"rs_arg_base", rs_base}})
+                              : down_options,
+                       w_widx),
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
                     {"down_weight_reads_per_barrier", down_reads_per_barrier}}));
@@ -795,16 +805,18 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes)
                 .cat(dyn);
             if (y_nc) {
-                w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
+                w.a(FlatAddr::Y).lit(KS > 1 ? p.down_out_first[d] : p.down_first_columns[d]);
             }
+            Args wr = y_nc ? add_writer_rt(kw, dc, w, w_widx) : w;
             if (KS > 1) {  // (LAB K-split: the reduce-scatter runs on the NCRISC: member, team xy, landing)
-                w.lit(p.down_member[d]);
+                TT_FATAL(wr.v.size() == rs_base, "flat_routed_expert LAB K-split: reader args {} != {}", wr.v.size(), rs_base);
+                wr.lit(p.down_member[d]);
                 for (uint32_t m : p.down_teams[p.down_team[d]]) {
-                    w.lit(pk(p.down_cores[m]));
+                    wr.lit(pk(p.down_cores[m]));
                 }
-                w.a(FlatAddr::Arena, p.down_reduce_offset);
+                wr.a(FlatAddr::Arena, p.down_reduce_offset);
             }
-            add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
+            add_rt(kw, dc, wr);
             set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
         }
     }

@@ -107,7 +107,7 @@ void kernel_main() {
     constexpr uint32_t ks = flat_options::down_ksplit;
     TeamReduceScatter<ks, flat_options::row_tiles_per_sub_block> rs;
     if constexpr (ks > 1) {
-        rs.init(schedule_args + kScheduleArgs, schedule.total_sub_blocks);
+        rs.init(flat_options::rs_arg_base, schedule.total_sub_blocks);
     }
     auto poll_y = [&]() {
         if constexpr (ks > 1) {
@@ -159,7 +159,7 @@ void kernel_main() {
     }
     if constexpr (ks > 1) {
         while (!rs.done()) {
-            rs.poll();
+            poll_y();  // (the y writer too: compute waits on both)
         }
         noc_async_write_set_trid(0);
     }
