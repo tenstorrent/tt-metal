@@ -328,6 +328,8 @@ class Prompt:
         self.score_l1 = 0
         self.short_hold = self.live_faces = 0
         self.short_twin = False
+        self.short_reuse = False
+        self.short_burst = ()
         self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
@@ -363,6 +365,8 @@ class Prompt:
                 "hold",
                 "live_faces",
                 "twin",
+                "reuse",
+                "burst",
                 "weight_noc1",
             }
             if "channel" in self.short_reads:
@@ -408,6 +412,14 @@ class Prompt:
             self.route_l1 = self.short_reads.get("route_l1", False)
             self.weight_noc1 = self.short_reads.get("weight_noc1", ())
             self.score_l1 = self.short_reads.get("score_l1", 0)
+            self.short_reuse = self.short_reads.get("reuse", False)
+            self.short_burst = self.short_reads.get("burst", ())
+            if self.short_reuse or self.short_burst:
+                assert self.short_route == 5 and self.short_dma == 1 and self.short_tail == 4
+                assert self.short_list == 2 and self.planner == 4 and self.plane_issue == 2
+                assert not (self.prefetch or self.slot_reuse or self.lane_reuse or Pipeline.balance)
+                if self.short_burst:
+                    assert len(self.short_burst) == 2 and all(n in (0, 2, 4, 8, 16) for n in self.short_burst)
             if self.short_hold or self.live_faces or self.short_twin:
                 # The low bit retains the latent projection on the 24 W2
                 # workers. The other bit uses the eight sum workers' CB1.

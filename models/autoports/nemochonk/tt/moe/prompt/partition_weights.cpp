@@ -223,7 +223,14 @@ void kernel_main() {
 #else
         const uint32_t id = records[(g + 1) * stride];
 #endif
+#ifdef NEMO_SHORT_REUSE
+        static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_COMPACT_DMA == 1 && NEMO_LANE_PLAN == 3);
+        // A hit has the exact same expert in the same high and low
+        // slots. Retire and publish both planes through normal credits.
+        const bool fetch = i < 5 || records[(i - 5 + 1) * stride] != id;
+#else
         constexpr bool fetch = true;
+#endif
 #endif
         const uint64_t src =
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 896;

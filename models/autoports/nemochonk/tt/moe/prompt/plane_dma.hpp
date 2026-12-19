@@ -52,6 +52,29 @@ inline void queue(uint32_t group, uint64_t src, Stalls& waits) {
 }
 #endif
 
+#ifdef NEMO_SHORT_BURST
+// Each expert spans 21 contiguous 4096 B blocks per bank. Use the
+// same dual-plane pages, splitting only the block at the plane seam.
+static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_COMPACT_DMA == 1 && NEMO_PLANE_ISSUE == 2);
+template <uint32_t tile>
+inline void burst(uint64_t src, uint32_t dst) {
+    constexpr uint32_t block = NEMO_SHORT_BURST * 1024;
+    constexpr uint32_t lead = tile == 320 ? 2048 : 0;
+    constexpr uint32_t bytes = tile * 96;
+    constexpr uint32_t tail = (bytes - lead) % block;
+    static_assert(block <= 16384 && block % 2048 == 0 && (tile == 320 || tile == 576));
+    if constexpr (lead) {
+        noc_async_read_one_packet(src, dst, lead);
+    }
+    for (uint32_t t = lead; t < bytes - tail; t += block) {
+        noc_async_read_one_packet(src + t, dst + t, block);
+    }
+    if constexpr (tail) {
+        noc_async_read_one_packet(src + bytes - tail, dst + bytes - tail, tail);
+    }
+}
+#endif
+
 template <typename Stalls>
 inline void submit(uint32_t group, uint64_t src, bool fetch, Stalls& waits) {
 #if NEMO_COMPACT_DMA == 2
@@ -69,9 +92,13 @@ inline void submit(uint32_t group, uint64_t src, bool fetch, Stalls& waits) {
         if constexpr (overlap) {
             noc_async_read_set_trid(1);
         }
+#ifdef NEMO_SHORT_BURST
+        burst<576>(src, get_write_ptr(1));
+#else
         for (uint32_t t = 0; t < 96; t += high_tiles) {
             noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, high_tiles * 576);
         }
+#endif
     }
     if constexpr (overlap) {
         waits.charge(1);
@@ -87,9 +114,13 @@ inline void submit(uint32_t group, uint64_t src, bool fetch, Stalls& waits) {
         if constexpr (overlap) {
             noc_async_read_set_trid(2);
         }
+#ifdef NEMO_SHORT_BURST
+        burst<320>(src + 96 * 576, get_write_ptr(2));
+#else
         for (uint32_t t = 0; t < 96; t += low_tiles) {
             noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, low_tiles * 320);
         }
+#endif
     }
     waits.charge(1);
     if constexpr (overlap) {

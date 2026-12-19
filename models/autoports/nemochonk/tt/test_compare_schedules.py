@@ -209,6 +209,8 @@ class Compare(unittest.TestCase):
             ("batch_front_unmarked", 16, 32768),
             ("batch_transfer", 16, 32768),
             ("batch_transfer_unmarked", 16, 32768),
+            ("batch_rank", 16, 32768),
+            ("batch_rank_unmarked", 16, 32768),
             ("gdp_sender", 16, 32768),
             ("gdp_sender_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
@@ -276,6 +278,8 @@ class Compare(unittest.TestCase):
                     batch_idle=0,
                     batch_startup=0,
                     batch_transfer=0,
+                    batch_bisect=False,
+                    batch_routing=0,
                     early_tp=0,
                     split_expansion=0,
                     cache_level=None,
@@ -328,6 +332,7 @@ class Compare(unittest.TestCase):
                     "batch_startup_unmarked",
                     "batch_front_unmarked",
                     "batch_transfer_unmarked",
+                    "batch_rank_unmarked",
                     "gdp_sender_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
@@ -369,6 +374,22 @@ class Compare(unittest.TestCase):
                 schedules.plan(mode, 16, [32768]),
                 [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
             )
+
+    def test_batch_rank(self):
+        for mode in ("batch_rank", "batch_rank_unmarked"):
+            for batch, context in ((1, 4096), (8, 32768), (16, 245761)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [context])
+            cases = schedules.plan(mode, 16, [32768])
+            self.assertEqual(
+                [(v["E.batch_bisect"], v["E.batch_routing"]) for _, v in cases],
+                [(False, 0), (True, 0), (False, 9), (True, 9), (False, 0)],
+            )
+            control = dict(schedules.plan("batch_front_unmarked", 16, [32768]))["norm_joined"]
+            for _, settings in cases:
+                self.assertEqual(
+                    {k: v for k, v in settings.items() if k not in ("E.batch_bisect", "E.batch_routing")}, control
+                )
 
     def test_batch_transfer(self):
         for mode in ("batch_transfer", "batch_transfer_unmarked"):

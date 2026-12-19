@@ -93,6 +93,58 @@ constexpr uint32_t offset(uint32_t group) {
 #endif
 }
 
+#if defined(NEMO_SHORT_REUSE) && defined(NEMO_PLANNER)
+// Reuse requires the same lane and the same circular-buffer slot.
+// The first five records on each lane have already been advertised.
+// Inserting a repeat at its predecessor plus fifteen preserves those
+// slots. A row in panel p may move only inside its new prefix.
+static_assert(rows == 128 && stride == 34 && lanes == 3 && marks == 9 && header == 1);
+static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_SHORT_LIST == 2 && NEMO_PLANNER == 4);
+template <typename Records, typename Table>
+__attribute__((noinline)) uint32_t
+insert_repeat(Records records, Table table, uint32_t previous, uint32_t fresh, uint32_t groups, uint32_t completed) {
+    const auto lane = previous / words;
+    const auto prior = (previous - lane * words) / stride - header;
+    const auto target = (prior + NEMO_SHORT_ROUTE) * lanes + lane;
+    if (target >= groups) {
+        return fresh;
+    }
+    auto move = [&](uint32_t to, uint32_t from) {
+        const auto e = records[from];
+        const auto length = records[from + 1];
+        const auto item = table[e];
+        records[to] = e;
+        records[to + 1] = length;
+        for (uint32_t j = 0; j < length; j += 4) {
+#pragma GCC unroll 4
+            for (uint32_t a = 0; a < 4; ++a) {
+                records[to + 2 + j + a] = records[from + 2 + j + a];
+            }
+        }
+        if ((item >> 6) == from) {
+            table[e] = (to << 6) | (item & 63);
+        }
+    };
+    // Carry one displaced record across each old boundary, starting
+    // at the open slot. Repeated boundaries need no additional move.
+    for (uint32_t p = completed; p; --p) {
+        const auto mark = records[p];
+        if (mark <= target) {
+            break;
+        }
+        records[p] = mark + 1;
+        const auto src = offset(mark);
+        if (fresh != src) {
+            move(fresh, src);
+            fresh = src;
+        }
+    }
+    const auto slot = offset(target);
+    move(fresh, slot);
+    return slot;
+}
+#endif
+
 // Each expert receives assignments in increasing (row, route) order.
 // Above 65535 their low halfwords wrap once. Save how many are high in
 // the six bits above the length. The high suffix may be the whole group.

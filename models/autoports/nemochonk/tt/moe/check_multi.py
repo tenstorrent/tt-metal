@@ -254,6 +254,7 @@ def main():
     p.add_argument(
         "--idle-sweep", type=int, choices=range(4), help="Bracket both B16 idle-row trials at a fixed startup mask"
     )
+    p.add_argument("--rank-sweep", action="store_true", help="Compare B16 serial and two-mover top-10")
     p.add_argument("--transfer-sweep", action="store_true", help="Compare B16 activation delivery and shared reads")
     p.add_argument("--startup-sweep", action="store_true", help="Overlap B16 top-k and cache setup")
     p.add_argument("--scale-sweep", action="store_true", help="Compare either exponent source on release B16")
@@ -265,7 +266,9 @@ def main():
         not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep or a.startup_sweep or a.first_stripe != [0]
     ):
         p.error("--idle-sweep needs --release-shared --shared-depth 1 3 without other sweeps or first stripe")
-    if a.transfer_sweep and (
+    if a.rank_sweep and (a.transfer_sweep or a.routing != [0]):
+        p.error("--rank-sweep fixes the routing modes and excludes --transfer-sweep")
+    if (a.rank_sweep or a.transfer_sweep) and (
         not a.release_shared
         or a.shared_depth != [1, 3]
         or a.scale_sweep
@@ -275,9 +278,9 @@ def main():
         or a.publish_activation != [0]
     ):
         p.error(
-            "--transfer-sweep requires --release-shared --shared-depth 1 3 without other sweeps or schedule overrides"
+            "Rank and transfer sweeps require --release-shared --shared-depth 1 3 without other sweeps or schedule overrides"
         )
-    if (a.transfer_sweep or a.startup_sweep or a.idle_sweep is not None) and (
+    if (a.rank_sweep or a.transfer_sweep or a.startup_sweep or a.idle_sweep is not None) and (
         a.evict != [1]
         or a.tagged_reads != [0]
         or a.plane_reads != [0]
@@ -307,6 +310,12 @@ def main():
         plans = [(*initial, 0), (*release, 0), *((*deep[:-1], 3, move) for move in transfers)]
     else:
         plans = [(*plan, 0) for plan in plans]
+    if a.rank_sweep:
+        initial, release, deep = plans
+        ranks = ((0, 0), (1, 0), (0, 9), (1, 9), (0, 0))
+        plans = [(*initial, None), (*release, None), *((*deep[:-2], 3, 0, rank) for rank in ranks)]
+    else:
+        plans = [(*plan, None) for plan in plans]
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
@@ -406,6 +415,7 @@ def main():
                             trial_tags,
                             startup,
                             transfer,
+                            rank,
                         ),
                         steady_up,
                         publish,
@@ -438,7 +448,11 @@ def main():
                         if a.transfer_sweep:
                             model.batch_transfer = transfer
                             print("transfer", transfer, flush=True)
-                        if a.startup_sweep or a.transfer_sweep:
+                        if a.rank_sweep:
+                            bisect, routing = rank or (0, 0)
+                            model.batch_bisect = bool(bisect)
+                            print("rank split", bisect, flush=True)
+                        if a.startup_sweep or a.transfer_sweep or a.rank_sweep:
                             model.batch_startup = startup
                             print("startup", startup, flush=True)
                         model.batch_native_w1 = native_w1
@@ -613,7 +627,7 @@ def main():
                                     idle=True,
                                 )
                             model.batch_startup = 0
-                        if (a.startup_sweep or a.transfer_sweep) and shared_depth == 3:
+                        if (a.startup_sweep or a.transfer_sweep or a.rank_sweep) and shared_depth == 3:
                             padded_check(
                                 model,
                                 b,

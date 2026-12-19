@@ -59,6 +59,9 @@ class Group:
         rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         row_xy = b.rows[:rows]
         parallel = self.shortcut is not None
+        bisect = rows == 16 and role == EXPERT and layer.batch_bisect
+        if bisect:
+            assert parallel and n == 1
         masked = parallel and positions is not None
         inactive = layer.skip_inactive and positions is not None and role != SHARED
         idle = layer.batch_idle if rows == 16 and role != SHARED else 0
@@ -296,7 +299,12 @@ class Group:
                     if idle == 2 or (idle == 1 and name == "traffic" and role == LATENT)
                     else []
                 )
-                + ([("NEMO_PADDED_ROUTE", "1")] if masked and name == "traffic" else [])
+                + ([("NEMO_BISECT", "1")] if bisect and name in ("traffic", "weight") else [])
+                + (
+                    [("NEMO_PADDED_ROUTE", "1")]
+                    if masked and (name == "traffic" or (bisect and name == "weight"))
+                    else []
+                )
                 + ([("NEMO_PARALLEL_SHORTCUT", "1"), ("NEMO_FP32_IN", "1"), ("EXACT_MIX", "1")] if parallel else []),
                 runtime_args=values,
                 config=config,
@@ -441,7 +449,11 @@ class Group:
                     cb(6, BF16, 2048, 1),
                 ]
             )
-            if up:
+            if bisect:
+                # The mover gathers exactly 16 raw 64 B weight blocks in CB7.
+                # Spend some of its spare KiB on one local request and reply.
+                cbs.extend([cb(7, ttnn.uint32, 1024, 1), cb(15, ttnn.uint32, 64, 1), cb(16, ttnn.uint32, 128, 1)])
+            elif up:
                 cbs.append(cb(7, BF16, 2048, 1))
         return cbs, kernels
 
@@ -652,7 +664,12 @@ def bind_moe(
                     desc.defines = [*desc.defines, ("NEMO_PRIME_CACHE", "1")]
         if layer.batch_routing:
             for desc in kernels:
-                if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):
+                if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")) or (
+                    batch == 16
+                    and layer.batch_bisect
+                    and desc.kernel_source == str(HERE / "multi_weight.cpp")
+                    and desc.compile_time_args[0] == EXPERT
+                ):
                     desc.defines = [*desc.defines, ("NEMO_MOE_SCHEDULE", str(layer.batch_routing << 21))]
         if profile or pipeline:
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]

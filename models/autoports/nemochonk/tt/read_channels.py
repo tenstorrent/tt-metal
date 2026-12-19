@@ -196,6 +196,23 @@ def short_hold():
     }
 
 
+def short_flow():
+    """Five-slot reuse and packet sizes for the existing high and low planes."""
+    base = short_hold()["hold-early"]
+    four = dict(base, burst=(4, 4))
+    return {
+        "flow-reuse": dict(base, reuse=True),
+        "flow-2": dict(base, burst=(2, 2)),
+        "flow-4": four,
+        "flow-8": dict(base, burst=(8, 8)),
+        "flow-16": dict(base, burst=(16, 16)),
+        "flow-mixed": dict(base, burst=(4, 8)),
+        "flow-both": dict(four, reuse=True),
+        "flow-up": dict(four, weight_noc1=(39,) * 8),
+        "flow-down": dict(four, weight_noc1=(57,) * 8),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

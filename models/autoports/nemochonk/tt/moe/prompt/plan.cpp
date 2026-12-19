@@ -175,7 +175,20 @@ void kernel_main() {
                         static_assert(
                             stride == lane_plan::stride && rows == lane_plan::rows && sum_panels::rows == 128);
 #endif
+#ifdef NEMO_SHORT_REUSE
+                        const auto previous = offset;
                         offset = local.take();
+                        if (previous) {
+                            offset = lane_plan::insert_repeat(records, table, previous, offset, groups, i / 16);
+                            // A displaced entry can belong to another
+                            // expert in the same five-ID batch.
+                            for (uint32_t r = lane + 1; r < batch; ++r) {
+                                prior[r] = table[expert[r]];
+                            }
+                        }
+#else
+                        offset = local.take();
+#endif
                         ++groups;
 #else
                         offset = ++groups * stride;
@@ -194,7 +207,7 @@ void kernel_main() {
 #else
                     records[offset + 1] = count + 1;
                     records[offset + 2 + count] = 10 * i + j;
-#ifdef NEMO_PREFER_LANE
+#if defined(NEMO_PREFER_LANE) || defined(NEMO_SHORT_REUSE)
                     // Reset the fill count at 32 and retain the six-bit
                     // shifted offset for the next group of this expert.
                     table[e] = (item + 1) & ~32u;
@@ -215,7 +228,7 @@ void kernel_main() {
                 }
             }
 #if NEMO_SHORT_ROUTE >= 3
-            // Later rows can append to a record, never replace its ID.
+            // Later rows can append to these records, never replace an advertised ID.
             // Advertise just those IDs while the rest of the list grows.
             if (i == 3) {
                 lane_plan::save_prefix(records, groups);

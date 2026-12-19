@@ -239,12 +239,25 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
             record[i] = 0;
         }
         asm volatile("fence" ::: "memory");
+#ifdef NEMO_BISECT
+        // The companion checks the same positions. An inactive lane
+        // still issues its single request and expects no reply.
+        cb_reserve_back(15, 1);
+        cb_push_back(15, 1);
+#endif
     } else
 #endif
     {
         noc_async_read(row(u, scores), buf + 2048, 2048);
         noc_async_read_barrier();
+#ifdef NEMO_BISECT
+        // Raw FP32 sigmoids and Q25 offsets in CB46. The B1 selector
+        // publishes CB15, ranks IDs 0..255 and stably merges CB16.
+        static_assert(batch == 16);
+        select_experts<0>(buf, []() {});
+#else
         select_experts(buf);
+#endif
     }
     noc_async_write(buf + 4096, row(u, selected), 128);
     noc_async_write_barrier();

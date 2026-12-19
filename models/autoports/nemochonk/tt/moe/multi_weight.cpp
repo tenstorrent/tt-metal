@@ -8,6 +8,37 @@
 
 #include "multi_pull.hpp"
 
+#ifdef NEMO_BISECT
+#include "topk.hpp"
+
+// While awaiting the first credit, rank the upper 256 IDs from the
+// same scratch as the traffic mover. CB46 remains allocated throughout.
+void upper_scores([[maybe_unused]] uint32_t u) {
+    static_assert(role == expert && batch == 16 && routers == 1 && NEMO_PARALLEL_SHORTCUT);
+    cb_wait_front(15, 1);
+    const auto buf = get_read_ptr(46);
+#ifdef NEMO_PADDED_ROUTE
+    invalidate_l1_cache();
+    if (reinterpret_cast<const volatile tt_l1_ptr int32_t*>(buf + 4224)[u] < 0) {
+        cb_pop_front(15, 1);
+        return;
+    }
+#endif
+    cb_reserve_back(16, 1);
+    BestTen list;
+    scan_half<0, 256>(buf, list);
+    auto keys = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(16));
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(16) + 64);
+    for (uint32_t i = 0; i < 10; ++i) {
+        keys[i] = list.best[i];
+        ids[i] = list.top[i];
+    }
+    asm volatile("fence" ::: "memory");
+    cb_push_back(16, 1);
+    cb_pop_front(15, 1);
+}
+#endif
+
 void kernel_main() {
     Timeline<28, role> tape;
     tape.mark(0);
@@ -53,6 +84,10 @@ void kernel_main() {
         // CB9 is private scratch. The activation and projection aliases
         // in CB3 and CB14 must still wait for the router's final join.
         clear_directory();
+#endif
+#ifdef NEMO_BISECT
+        upper_scores(2 * bank + r - 2);
+        tape.mark(1);
 #endif
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), routers);
         tape.mark(2);

@@ -302,6 +302,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down) + len(bonus)))]
     if lane_plan:
         kplan.defines = [*kplan.defines, *plan_flags]
+        if full.short_reuse:
+            kplan.defines = [*kplan.defines, ("NEMO_SHORT_REUSE", "1")]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
@@ -652,6 +654,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     if full.short_dma:
                         assert rows == 128 and full.plane_issue == 2 and not (full.lane_reuse or full.slot_reuse)
                         kernels[-2].defines = [*kernels[-2].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
+                        if full.short_reuse:
+                            kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_REUSE", "1")]
+                        if full.short_burst:
+                            kib = full.short_burst[int(k == 32)]
+                            if kib:
+                                kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_BURST", str(kib))]
             if full and full.reader_store and k == 32:
                 for op in kernels[-2:]:
                     op.defines = [
