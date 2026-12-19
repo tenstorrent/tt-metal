@@ -109,6 +109,7 @@ class Boundary:
         self.heartbeat_lead = 0
         self.dsa_exit64 = False
         self.next_entry = False
+        self.dsa_tiled_up = None
         self.extra_lag = 0
         self.entry_ahead = False
         self.mix_between = False
@@ -253,6 +254,7 @@ class Boundary:
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
                 + ([("DSA_NEXT_ENTRY", "1")] if self.next_entry else [])
+                + ([("DSA_TILED_UP", "1")] if self.dsa_tiled_up is not None else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
                 + ([("NEMO_X_STRIPES", str(self.sync.x_stripes))] if self.sync.x_stripes else [])
                 + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
@@ -337,7 +339,17 @@ class Boundary:
             # Adjacent DSA projections need a 32-row tilization buffer
             # on W1 even though CB4 only holds 12 or 16 rows per helper.
             depth = 32 if self.next_entry else self.depth
+            if self.dsa_tiled_up is not None:
+                # W1 reads tiles from CB2. CB52 only needs the 12 X rows
+                # per entry helper and 16 normalized rows per LayerNorm.
+                depth = 16
             cbs.insert(0, cb(self.reserved.merge(self.local_x), [52], 3 * depth, BF16))
+        if self.dsa_tiled_up is not None:
+            assert self.next_entry and self.local_x is not None and rows == 384
+            # CB2 starts at the same address on all producers and consumers.
+            # It holds immutable tiles on entry and norm, two slices on W1.
+            cbs.insert(0, cb(self.local_x.merge(self.dsa_tiled_up), [2], 48, BF16))
+            cbs.insert(2, cb(self.local_x, [14], 16, BF16))
         if self.tiled is not None:
             tensors.insert(0, self.tiled)
         if self.profile is not None:

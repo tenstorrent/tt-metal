@@ -88,6 +88,7 @@ def check(mesh, ckpt, args):
             pair.stage.prefetch_panels = False
             pair.stage.retain_down = False
             pair.stage.stash_up = 0
+            pair.stage.tiled_up = False
             pair.stage.share_short = False
             pair.stage.local_kv = False
             pair.stage.spare_kv = False
@@ -220,7 +221,17 @@ def check(mesh, ckpt, args):
         return src, dst, cache, run, (update, normalized)
 
     pair_probe = None
-    if args.time_pair:
+    if args.paired_tiles:
+        from . import adjacent
+        from .time_tiles import TimingTiles
+
+        pair_probe = TimingTiles()
+        with patch.object(adjacent, "bind", pair_probe.observe):
+            variants = [setup(piece, True), setup(rows, False)]
+        assert len(pair_probe.calls) == 9
+        with patch.object(DSA, "tiled_up", False):
+            sibling.append(setup(rows, False))
+    elif args.time_pair:
         from . import adjacent
         from .time_pair import TimingPair
 
@@ -325,6 +336,7 @@ def check(mesh, ckpt, args):
                 or args.paired_kv_phase
                 or args.paired_depth
                 or args.paired_fold
+                or args.paired_tiles
             ):
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
@@ -343,6 +355,8 @@ def check(mesh, ckpt, args):
             for op in [*variants[1][3].parts, probe.alone, sibling[0][3].parts[1]]:
                 traces.append(rt.capture(op))
         lengths = {0, 1, min(rows, 513), rows - 7, rows}
+        if args.paired_tiles:
+            lengths.update((255, 256, 640, 641, 3712, 3713))
         if args.roll_six:
             lengths.update((rows - WINDOW, rows - 128))
         for prefix in args.prefix:
@@ -377,6 +391,7 @@ def check(mesh, ckpt, args):
                             or args.paired_kv_phase
                             or args.paired_depth
                             or args.paired_fold
+                            or args.paired_tiles
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
@@ -429,6 +444,8 @@ def check(mesh, ckpt, args):
                 )
             elif args.paired_depth:
                 tests.append(("single-block credits", rows))
+            elif args.paired_tiles:
+                tests.append(("ordinary W1", rows))
             elif args.paired_kv_phase:
                 tests.append(("KV phase", rows))
             elif args.paired_ahead:
@@ -538,7 +555,25 @@ def main():
     p.add_argument("--paired-kv-phase", action="store_true", help="Compare ordinary and page-dependent BF16 KV banks")
     p.add_argument("--paired-bins", action="store_true", help="Time the cutoff with and without --idle-bins")
     p.add_argument("--paired-depth", action="store_true", help="Time three-block credits beside single-block credits")
+    p.add_argument("--paired-tiles", action="store_true", help="Time ordinary W1 beside --tiled-up")
     args = p.parse_args()
+    if args.paired_tiles and (
+        any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_tiles")
+        or args.time_pair
+        or args.roll_six
+        or args.six_core
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.tiled_up
+        or not DSA.overlap_projections
+        or DSA.long_shards
+        or not DSA.windows384
+    ):
+        p.error("--paired-tiles requires --tiled-up on standard BF16 T4096 without other probes")
+    if DSA.tiled_up and (args.time_pair or args.paired_down):
+        p.error("Use --paired-tiles to compare adjacent W1")
     if args.paired_depth and (
         args.compressed
         or args.parts

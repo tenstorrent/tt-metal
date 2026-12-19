@@ -51,9 +51,16 @@ void kernel_main() {
             noc_async_write(get_read_ptr(32), y.get_noc_addr(i), 6144);
             noc_async_write_barrier();
 #endif
+#ifdef DSA_TILED_UP
+            // The local BRISC reads a row after the LayerNorm pack completes.
+            // CB52 holds all 16 rows for the lifetime of this program.
+            static_assert(workers == 24 && tokens == 384 && output == 52);
+            cb_reserve_back(14, 1);
+            cb_push_back(14, 1);
+#endif
             cb_pop_front(output, 3);
         }
-#ifdef NEMO_GDP_PANELS
+#if defined(NEMO_GDP_PANELS) && !defined(DSA_TILED_UP)
         publish_panel(sync, 1 + base / 64);
 #endif
     }

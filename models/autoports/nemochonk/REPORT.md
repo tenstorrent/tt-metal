@@ -1,4 +1,4 @@
-Current item: Validate three-block credits in the index relay | Started 2026-12-19T07:28:17Z | Next: Test tiled resident DSA W1 and full tool response | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Keep DSA input weights resident across medium prompt windows | Started 2026-12-19T07:29:16Z | Next: Localize first tool control KL divergence | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1853,3 +1853,9 @@ Gates and top-k occupy the routed workers until ~1.36 of the 1.48 ms setup. No m
 9a36fa8f588 20-bit fraction control KL 4.76e−11/1.18e−10 100% in 96.08 s. This diagnostic isolates storage rounding. It cannot restore FP32 math by widening the residual. ee6e830e03d 345+8 host checks. Expert streaming agent actual .230 h.
 
 Optional three blocks per counter, 15 instead of five physical buffers. Additional 128 KiB keeps the W2 alias aligned. Depth alone saves a projected .09/.22 µs/query at 695/504 cycles. With lookahead 24 and idle histogram work project .66/.64 vs base. Three separate probes compare the real replay, seven full windows with/without extra relay credits, and rolling projection alias. Peak CB estimate 980992 B/rank worker at lead 24. Retain original slot and interval assertions as well as the deeper queue limits. CPU 9198 schedules, 155284032 deliveries, 3456 rank descriptors, 288 rolling, 26 synthetic Blackhole builds. Full geometry sweeps 786945 prefixes. Agent .63 h total on these three options, .09 h depth vs .20 estimated, integration .012 h. Estimate .08 h device.
+
+#### 07:29 UTC • Medium DSA projections
+
+1797665173 full framing, restored 192, all 128 rows and terminal state exact vs cold. FP32 teacher target text 126/128 (98.44%), KL .004900/.025881 above .003/.010. Divergent token indices 62 and 115. 18 individual KL above .01, maximum .06977 at output 119. Unlike the truncated case this has valid framing, so confirm with served history and isolate compression, even though top-1 passes. .0345 h device. Estimate .12 h CPU investigation plus .05 h device per configuration.
+
+At P0 nine adjacent W2/W1 launches per layer account for ~44/76 ms (1797646683,1797648161). 609 µs control to ~406 with both omitted, ~67 µs available from W2 retention alone. Keep 288 BF16 W1 tiles per worker in L1, 48 activation tiles at a time, with entry and norm helpers placing input tiles. Target 110–165 µs per pair, 8–12 ms at T4096, preserving K order. 1296 rank mock descriptors, 712704 B maximum, 169.9M BF16 gathers, 497664 ordered tile MACs and 1.03M semaphore checks with UBSan, nine synthetic Blackhole objects. First candidate .15 h agent plus .014 integration vs original 1.5–2.5 h allowance. Estimate .025 h board smoke and .06 h full validation.

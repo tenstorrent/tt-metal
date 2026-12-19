@@ -57,7 +57,13 @@ def bind(pair, args, wide, offset, *, diagnostic=None):
     norm = free[-24:]
 
     sync = Sync(mesh, counters=2)
-    sync.link("qnorm", norm, "up", pair.workers, 0)
+    tiled = rows == 384 and stage.tiled_up
+    if tiled:
+        from . import tiled_up
+
+        assert not (stage.long_shards or stage.stash_up or diagnostic)
+        raw, iq = tiled_up.split(pair)
+    sync.link("qnorm", norm, "up", iq if tiled else pair.workers, 0)
     edge = exchange.plan(
         pair.decode.wide,
         res,
@@ -79,14 +85,25 @@ def bind(pair, args, wide, offset, *, diagnostic=None):
     sync.pipeline("entry", edge.helpers, "qnorm")
     sync.pipeline("qnorm", norm, "up")
     sync.pipeline("down", down.workers, "publish")
+    if tiled:
+        edge.local_x = core_set(edge.helpers + norm)
+        edge.dsa_tiled_up = pair.layout.cores
+        sync.link("raw", edge.helpers, "regular", raw, 1, panels=True)
     # Register receive buffers before the entry helpers start. While
     # they normalize the next window the senders fill CB4 with rank
     # partials. The helpers then consume CB4 in the original rank order.
     parts = [
         stage.qnorm(x, rows, sync, row_offset=offset + rows, helpers=edge.helpers, workers=norm),
-        pair.fragment(*args, 0, 1, sync, helpers=edge.helpers, norm_helpers=norm, row_offset=offset + rows),
+        (
+            tiled_up.fragment(pair, args, edge.helpers, norm, sync)
+            if tiled
+            else pair.fragment(*args, 0, 1, sync, helpers=edge.helpers, norm_helpers=norm, row_offset=offset + rows)
+        ),
         down.fragment(*args, 1, 2, sync),
     ]
+    if tiled:
+        qreader = parts[0][0][0]
+        qreader.defines = [*qreader.defines, ("DSA_TILED_UP", "1")]
     if stage.stash_up:
         cache_stripes(pair, norm, rows, parts[1], stage.stash_up)
     if diagnostic is not None:

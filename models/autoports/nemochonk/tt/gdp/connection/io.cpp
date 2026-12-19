@@ -206,6 +206,11 @@ void kernel_main() {
             }
 #endif
             noc_async_write_barrier();
+#ifdef DSA_TILED_UP
+            // CB52 is immutable once written. Release this row to the local BRISC.
+            cb_reserve_back(14, 1);
+            cb_push_back(14, 1);
+#endif
             cb_pop_front(10, 3);
         };
 #ifdef NEMO_GDP_PANELS

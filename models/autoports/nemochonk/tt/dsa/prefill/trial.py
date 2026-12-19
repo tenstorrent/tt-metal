@@ -80,6 +80,7 @@ def main():
         "down128",
         "prefetch_panels",
         "retain_down",
+        "tiled_up",
         "row_max",
         "screen_bands",
         "early_stream",
@@ -206,6 +207,21 @@ def main():
     DSA.stash_up = a.stash_up
     if a.stash_up and not a.overlap_projections:
         p.error("Adjacent input weight caching requires --overlap-projections")
+    if a.tiled_up and (
+        not a.windows384
+        or not a.overlap_projections
+        or a.long_shards
+        or a.stash_up
+        or a.paired_up
+        or a.shared_strips
+        or a.down128
+        or a.dsa_publish_rows != 1
+        or a.dsa_exit_workers != 32
+        or a.dsa_pull_rows > 8
+        or a.l1_projections
+        or a.fast_projections
+    ):
+        p.error("--tiled-up needs standard adjacent W1/W2 with rowwise publication")
     DSA.publish_rows = a.dsa_publish_rows
     DSA.exit_workers = a.dsa_exit_workers
     DSA.local_index = a.local_index

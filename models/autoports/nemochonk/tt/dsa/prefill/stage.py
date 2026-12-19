@@ -83,6 +83,7 @@ class DSA:
     prefetch_panels = False
     retain_down = False
     stash_up = 0
+    tiled_up = False
     row_max = False
     screen_bands = False
     early_stream = False
