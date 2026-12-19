@@ -634,7 +634,7 @@ class DiffusionGemmaForCausalLM(HybridAttentionForCausalLM):
         (#47488).
         """
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer
 
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
@@ -679,14 +679,14 @@ class DiffusionGemmaForCausalLM(HybridAttentionForCausalLM):
                 # (allocate_slots needs 6 * cdiv(L/64) blocks and returns None). The spec is vLLM
                 # bookkeeping only; the model owns the physical contiguous cache (#47488). Mirrors
                 # models/demos/gemma4/tt/generator_vllm.py.
-                spec_per_layer[name] = FullAttentionSpec(
+                spec_per_layer[name] = full_attention_layer(
                     block_size=block_size,
                     num_kv_heads=sliding_kv_heads_per_dev,
                     head_size=sliding_head_dim,
                     dtype=dtype,
                 )
             elif lt == "full_attention":
-                spec_per_layer[name] = FullAttentionSpec(
+                spec_per_layer[name] = full_attention_layer(
                     block_size=block_size,
                     num_kv_heads=full_kv_heads_per_dev,
                     head_size=full_head_dim,

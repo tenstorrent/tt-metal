@@ -36,12 +36,17 @@ def _make_vllm_config(layer_types, sliding_window=1024, num_kv_heads=8, head_siz
     return cfg
 
 
+def _full_attention(num_kv_heads=8, head_size=128):
+    """The full-attention layer the hook declares for a ``_make_vllm_config`` config."""
+    from vllm_tt_plugin.kv_cache_layers import full_attention_layer
+
+    return full_attention_layer(block_size=64, num_kv_heads=num_kv_heads, head_size=head_size, dtype=torch.bfloat16)
+
+
 def test_spec_emits_one_entry_per_layer():
     """KV cache groups temporarily disabled: every layer is FullAttentionSpec
     regardless of layer_types entry. Reverts to one uniform spec until the
     bounded-sliding-cache decode bug is fixed."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
-
     from models.ttt_compat.tt.generator_vllm import HybridAttentionForCausalLM
 
     layers = ["sliding_attention"] * 5 + ["full_attention"] + ["sliding_attention"] * 5
@@ -51,49 +56,35 @@ def test_spec_emits_one_entry_per_layer():
     for i in range(len(layers)):
         name = f"model.layers.{i}.self_attn"
         assert name in spec
-        assert isinstance(spec[name], FullAttentionSpec)
-        assert not isinstance(spec[name], SlidingWindowSpec)
+        assert spec[name] == _full_attention()
 
 
 def test_spec_gemma3_27b_pattern():
     """All layers are FullAttentionSpec while kv cache groups are disabled."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
-
     from models.ttt_compat.tt.generator_vllm import HybridAttentionForCausalLM
 
     pattern = ["sliding_attention"] * 5 + ["full_attention"]
     layers = pattern * 10  # 60 layers
     spec = HybridAttentionForCausalLM.get_kv_cache_spec(_make_vllm_config(layers))
 
-    full_count = sum(isinstance(v, FullAttentionSpec) for v in spec.values())
-    sliding_count = sum(isinstance(v, SlidingWindowSpec) for v in spec.values())
-    assert full_count == 60
-    assert sliding_count == 0
+    assert list(spec.values()) == [_full_attention()] * 60
 
 
 def test_spec_gpt_oss_alternating_pattern():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
-
     from models.ttt_compat.tt.generator_vllm import HybridAttentionForCausalLM
 
     layers = ["sliding_attention", "full_attention"] * 12  # 24 layers
     spec = HybridAttentionForCausalLM.get_kv_cache_spec(_make_vllm_config(layers))
 
-    full_count = sum(isinstance(v, FullAttentionSpec) for v in spec.values())
-    sliding_count = sum(isinstance(v, SlidingWindowSpec) for v in spec.values())
-    assert full_count == 24
-    assert sliding_count == 0
+    assert list(spec.values()) == [_full_attention()] * 24
 
 
 def test_spec_uniform_full_attention_still_works():
     """All-full layer_types → single-type config; spec generation still succeeds."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
-
     from models.ttt_compat.tt.generator_vllm import HybridAttentionForCausalLM
 
     spec = HybridAttentionForCausalLM.get_kv_cache_spec(_make_vllm_config(["full_attention"] * 4))
-    assert all(isinstance(v, FullAttentionSpec) for v in spec.values())
-    assert not any(isinstance(v, SlidingWindowSpec) for v in spec.values())
+    assert list(spec.values()) == [_full_attention()] * 4
 
 
 def test_spec_propagates_kv_heads_and_head_size():
@@ -103,11 +94,7 @@ def test_spec_propagates_kv_heads_and_head_size():
         _make_vllm_config(["full_attention", "sliding_attention"], num_kv_heads=4, head_size=256)
     )
 
-    for layer_spec in spec.values():
-        assert layer_spec.num_kv_heads == 4
-        assert layer_spec.head_size == 256
-        assert layer_spec.block_size == 64
-        assert layer_spec.dtype == torch.bfloat16
+    assert list(spec.values()) == [_full_attention(num_kv_heads=4, head_size=256)] * 2
 
 
 def test_spec_missing_layer_types_raises():

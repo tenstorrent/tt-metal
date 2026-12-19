@@ -317,6 +317,8 @@ class Qwen36ForCausalLM(_Qwen36Generator):
         """vllm-tt-plugin hook: one FullAttentionSpec per attention layer and one MambaSpec per GDN layer, per device
         at the MESH_DEVICE TP degree (tt/kv_cache_spec.py). The attention block size is the smallest one, at least
         --block-size, whose K and V block holds one GDN state. Raises ValueError for an unsupported mesh."""
+        from vllm_tt_plugin.kv_cache_layers import layer_block_size, layer_page_size_bytes
+
         from models.demos.blackhole.qwen36.tt.kv_cache_spec import (
             kv_cache_bf8_enabled,
             mesh_tp_degree,
@@ -331,14 +333,14 @@ class Qwen36ForCausalLM(_Qwen36Generator):
             mesh_tp_degree(),
             kv_bf8=kv_cache_bf8_enabled(),
             mamba_block_size=getattr(cc, "mamba_block_size", None) or vllm_config.model_config.max_model_len,
-            mamba_cache_mode=getattr(cc, "mamba_cache_mode", None) or "none",
+            mamba_cache_mode="align" if getattr(cc, "enable_prefix_caching", False) else "none",
             min_block_size=getattr(cc, "block_size", None),
             num_speculative_blocks=cls._num_speculative_blocks(vllm_config),
         )
         attn = next(spec for name, spec in specs.items() if name.endswith(".self_attn"))
         logger.info(
-            f"Qwen GDN state in vLLM KV cache blocks: attention block size {attn.block_size} "
-            f"({attn.page_size_bytes} B per layer and block)"
+            f"Qwen GDN state in vLLM KV cache blocks: attention block size {layer_block_size(attn)} "
+            f"({layer_page_size_bytes(attn)} B per layer and block)"
         )
         return specs
 

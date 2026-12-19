@@ -83,7 +83,7 @@ class KolibriForCausalLM:
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer, sliding_window_layer
 
         cfg = vllm_config.model_config.hf_config
         block = vllm_config.cache_config.block_size
@@ -92,9 +92,9 @@ class KolibriForCausalLM:
         common = dict(block_size=32, num_kv_heads=4, head_size=128, dtype=torch.bfloat16)
         return {
             f"model.layers.{i}.self_attn": (
-                SlidingWindowSpec(**common, sliding_window=513)
+                sliding_window_layer(**common, sliding_window=513)
                 if kind == "sliding_attention"
-                else FullAttentionSpec(**common)
+                else full_attention_layer(**common)
             )
             for i, kind in enumerate(cfg.layer_types)
         }
