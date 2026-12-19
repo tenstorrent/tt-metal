@@ -112,6 +112,10 @@ void kernel_main() {
     // expert units -> cb_w ring (2 experts in flight on transaction ids 1/2); counts the cycles spent waiting for
     // ring room (compute-bound) for the trace
     constexpr uint32_t TBW = 1088, PKT = 12 * TBW, NPK = BLK / 12, UB = BLK * TBW;
+#ifdef MOE_UPUSH
+    constexpr uint32_t NPU = nemo_moe::UNIT_TILES / 12;
+    static_assert(nemo_moe::UNIT_TILES % 12 == 0 && 2 * U <= 15, "MOE_UPUSH: 12-tile packets per unit, 2U trids");
+#endif
     uint32_t stall = 0;
     {
         const uint64_t bank_noc = get_noc_addr_from_bank_id<true>(bank, w_base);
@@ -129,25 +133,53 @@ void kernel_main() {
                 stall += ncf::wall_clock_lo() - t0;
             }
             uint32_t src = list[i] * stride + unit_off;
-            noc_async_read_set_trid(trid);
             uint32_t dst = wr;
+#ifdef MOE_UPUSH
+            // one transaction id per (expert slot, unit): the previous expert's units are pushed one by one as they land
+            (void)trid;
+            for (uint32_t u = 0; u < U; ++u) {
+                const uint32_t tu = (i & 1) * U + u + 1;
+                noc_async_read_set_trid(tu);
+                for (uint32_t p = 0; p < NPU; ++p) {
+                    noc_async_read_one_packet_with_state_with_trid((uint32_t)bank_noc, src, dst, tu);
+                    src += PKT;
+                    dst += PKT;
+                }
+            }
+#else
+            noc_async_read_set_trid(trid);
             for (uint32_t p = 0; p < NPK; ++p) {
                 noc_async_read_one_packet_with_state_with_trid((uint32_t)bank_noc, src, dst, trid);
                 src += PKT;
                 dst += PKT;
             }
+#endif
             wr += UB;
             if (wr >= end) {
                 wr = base;
             }
             if (i > 0) {
+#ifdef MOE_UPUSH
+                for (uint32_t u = 0; u < U; ++u) {
+                    noc_async_read_barrier_with_trid(((i - 1) & 1) * U + u + 1);
+                    cb_push_back(cb_w, nemo_moe::UNIT_TILES);
+                }
+#else
                 noc_async_read_barrier_with_trid(((i - 1) & 1) + 1);
                 cb_push_back(cb_w, BLK);
+#endif
             }
         }
         if (nu > 0) {
+#ifdef MOE_UPUSH
+            for (uint32_t u = 0; u < U; ++u) {
+                noc_async_read_barrier_with_trid(((nu - 1) & 1) * U + u + 1);
+                cb_push_back(cb_w, nemo_moe::UNIT_TILES);
+            }
+#else
             noc_async_read_barrier_with_trid(((nu - 1) & 1) + 1);
             cb_push_back(cb_w, BLK);
+#endif
         }
     }
     tr.mark(0x103);
@@ -329,7 +361,11 @@ void kernel_main() {
         cb_wait_front(cb_wt, RT);
         {
             const uint32_t t0 = ncf::wall_clock_lo();
+#ifdef MOE_UPUSH
+            cb_wait_front(cb_w, nemo_moe::UNIT_TILES);  // the later units are waited for in the W1 loop
+#else
             cb_wait_front(cb_w, BLK);
+#endif
             wwait += ncf::wall_clock_lo() - t0;
         }
         // ---- a = act(x W1^T) * w  (per row tile, both units)
@@ -347,6 +383,13 @@ void kernel_main() {
             }
             MOE_ACQ();
             for (uint32_t u = 0; u < U; ++u) {
+#ifdef MOE_UPUSH
+                if (u > 0) {
+                    const uint32_t t0 = ncf::wall_clock_lo();
+                    cb_wait_front(cb_w, (u + 1) * nemo_moe::UNIT_TILES);
+                    wwait += ncf::wall_clock_lo() - t0;
+                }
+#endif
                 if constexpr (HIFI) {
                     UNPACK((llk_unpack_AB_custom_mm<false>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, K, 1)));
                     MATH((ncf_mm::pm_block(u, K)));
@@ -368,6 +411,9 @@ void kernel_main() {
             }
             tile_regs_release();
         }
+#ifdef MOE_UPUSH
+        cb_wait_front(cb_w, BLK);  // all units (no-op after a row tile's W1; keeps the pop below behind the pushes)
+#endif
         cb_push_back(cb_a, U * RT);
         cb_wait_front(cb_a, U * RT);
         MOE_ACC(p_w1);
