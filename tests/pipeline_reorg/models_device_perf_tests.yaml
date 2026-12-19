@@ -5,15 +5,14 @@
       if [ $model = llama70b ]; then export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct; fi
       if [ $model = qwen32b ]; then export HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B; fi
       for arm in main pr; do
-        if [ $arm = main ]; then git apply -R ds_pr.patch; fi
-        git diff --stat -- models/ttt_compat
+        if [ $arm = main ]; then cp ds_main_model_config.py models/ttt_compat/tt/model_config.py; else cp ds_pr_model_config.py models/ttt_compat/tt/model_config.py; fi
+        grep -c P150x4.*TensorGroup models/ttt_compat/tt/model_config.py || true
         mkdir -p $out/$model/$arm
         for t in performance-ci-token-matching performance-ci-eval-32; do
           tt-smi -r > /dev/null 2>&1 || true
           TT_METAL_CACHE=/tmp/cache_dspr_$model timeout -k 30 2700 pytest --timeout 2600 models/ttt_compat/demo/simple_text_demo.py -k "$t" > $out/$model/$arm/$t.log 2>&1 || true
           echo "=== $model arm $arm test $t"; grep -E "Top1 Accuracy|Average speed|TTFT|passed|failed|Error" $out/$model/$arm/$t.log | tail -8
         done
-        git checkout -- models/ttt_compat
       done
     done
   model: ds-readers-pr
