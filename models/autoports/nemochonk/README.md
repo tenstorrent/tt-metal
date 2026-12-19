@@ -274,10 +274,14 @@ run the CPU check from the original checkout with the original weight
 cache. It verifies the plugin revision, worker flags and the complete
 offline command or vLLM arguments. It accepts the offline measurements,
 HTTP sweeps and served evaluation jobs launched through `serving.release`.
-The output includes each job's actual commit. Check that any differences
-between those commits are unrelated to the measured paths.
+Use `--defaults` to reject historical presets, changes of evaluation profile,
+and tracked changes anywhere in the model folder apart from Markdown.
+It compares each recorded revision to the current working tree and checks
+that the frozen spec still matches the original. For historical comparisons
+without the source check, omit this option. Either mode rejects failed
+or incomplete launches. The output includes each job's actual commit.
 
 ```bash
-python -B -m models.autoports.nemochonk.serving.audit_release \
+python -B -m models.autoports.nemochonk.serving.audit_release --defaults \
     "$SOLO_JOB" "$HTTP_JOB" "$GPQA_JOB" "$SWE_JOB"
 ```

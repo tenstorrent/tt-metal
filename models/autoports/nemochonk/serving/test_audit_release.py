@@ -6,6 +6,7 @@ import shlex
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from . import audit_release as audit
 from . import launch, offline, release
@@ -52,6 +53,34 @@ class RecordedRun(unittest.TestCase):
         self.log.write_text(self.line + f"end {self.job.name} -9\n")
         with self.assertRaisesRegex(ValueError, "exited"):
             self.run_check()
+
+    def test_defaults(self):
+        for key in [*release.SWE, *release.GPQA, "http", "accuracy"]:
+            audit.check_defaults(release.options([key]))
+        for argv in (
+            ["gpqa198", "--profile", "standard"],
+            ["swe100", "--profile", "conversation"],
+            ["http", "--candidate"],
+            ["http", "--tuned"],
+            ["http", "--baseline"],
+            ["http", "--dry-run"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                audit.check_defaults(release.options(argv))
+
+    def test_frozen_model(self):
+        with patch.object(
+            audit.subprocess, "check_output", return_value=b"models/autoports/nemochonk/REPORT.md\0"
+        ), patch.object(Path, "read_bytes", return_value=b"{}"):
+            audit.default_source("a" * 40)
+        with patch.object(audit.subprocess, "check_output", return_value=b"models/autoports/nemochonk/tt/code.cpp\0"):
+            with self.assertRaisesRegex(ValueError, "sources"):
+                audit.default_source("a" * 40)
+        with patch.object(audit.subprocess, "check_output", return_value=b""), patch.object(
+            Path, "read_bytes", side_effect=[b"{}", b'{"other":1}']
+        ):
+            with self.assertRaisesRegex(ValueError, "frozen run spec"):
+                audit.default_source("a" * 40)
 
     def test_validators(self):
         for action, profile in (("api", "standard"), ("turns", "conversation"), ("stagger", "conversation")):

@@ -1,4 +1,4 @@
-Current item: Test register RMS and separate high and low plane credits in fused experts | Started 2026-12-19T17:07:54Z | Next: Evaluate B16 reader overlap and long-horizon setup | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Verify one-million seeded decode with current vocabulary, relay and packet settings | Started 2026-12-19T17:12:00Z | Next: Review expert read credits and active-row effects | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2284,3 +2284,15 @@ Expert study .15 agent h to first patch (.5–1 h forecast). C4096 M32 group tim
 Routed normalization: a second BF16 rounding of the 768-component sum before the FPU RMS introduced a gain bias in the CPU arithmetic model. Keep the sum, squares and reciprocal in FP32 registers and emit BF16. Preserve zero padding. Paired 100 layer/history cases, 58080 rows, 47120 scored. Default decode gain −318→−7 ppm, 387→308 scored routing disagreements. Prompt −323→−9 ppm, 410→339. Higher precision mode 7 −360→−7 ppm, 261→247. Avoid 20–24 KiB of L1 reads and writes, charge ~700–1200 SFPU cycles on the local worker, check wall cost before accepting. Forecast .01 device h isolated, .09 h for two full teacher jobs. No changes to release settings.
 
 Integrated both default-off changes. Host .045 h including patch review through 476+8 checks. Tool-control per-layer mismatches on the three RMS path models above changed 22→15, 22→16, 14→16. Mode 7 has mixed evidence on this teacher. Disabled RMS objects unchanged in 13 Blackhole build pairs. Device checks still required.
+
+### Release source audit and transfer controls
+
+d094e7a66f6. Queued RMS isolated, paired six-teacher and independent credit probes against the reviewed patch set. Also commissioned a CPU bound for retaining beta and decay beyond BF16 (estimate .15 agent h plus .5–.9 if useful). Check the format reset from 25e8e2ebd27 throughout.
+
+1797700047 (.0270 device h) six rolling extended prefixes exact, projection endpoints save .407 s projected from zero to 245760. Losses 3.585 ms per DSA at P0 and .098 at 32768. Win 1.36 ms at 196608. The extended scan remains off due to full-window precision. 1797700145 (.0069 h) T384 tied-index cases, pipe and exponential schedules. All heads, ordered ties and transport checks matched at P0/2027/2047/8192/16384/32384/32671.
+
+1797700170 (.0200 h), B16 C short. Sixty 16/16 expert-set checks and 624 padded measurements, including bypass on inactive rows. Layer 5/66 all-active control 524.22/416.29 µs averaged across two samples, mask 2 514.77/403.37 and mask 10 515.64/402.28. Mean gains versus both local controls over all 28 bypass cases for each mask are 9.55/9.03 µs for 2/10. Subset of partial batches 9.04/8.54, full 12.6/12.0. Difference small, prefer full-model results. Other bypass cases 1/4/5/6/8/9/12/13/14 save 2.20/−3.94/−1.37/5.39/.05/3.02/−7.30/−4.72/1.85 µs per layer. Review .015 h planned, .010 h actual.
+
+Allow .05 host h for a guard against mixed release settings and revision drift. Added --defaults to compare all tracked non-Markdown model files against each frozen job, reject experimental presets, verify the GPQA/SWE deployment profiles and compare the run specification byte for byte with bringup/run_spec.json. Failed jobs remain failures and require separate diagnostics.
+
+478+8 checks passed at 17:11 UTC. Frozen spec byte match confirmed. Host work .035 h including tests.

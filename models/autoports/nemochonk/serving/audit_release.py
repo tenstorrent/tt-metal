@@ -176,12 +176,36 @@ def check_swe(job, action):
     compare(expected, config["model"]["model_kwargs"], "SWE generation")
 
 
-def check(job, plugin):
+def default_source(revision):
+    """Allow reporting edits, but keep worker, kernels, harness and inputs at one revision."""
+    model = Path(__file__).resolve().parents[1]
+    paths = subprocess.check_output(
+        ["git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", revision, "--", "."],
+        cwd=model,
+    )
+    drift = [p for p in paths.decode().split("\0") if p and not p.endswith(".md")]
+    if drift:
+        raise ValueError(f"Model sources differ from {revision}: {drift}")
+    spec = model.parents[2] / "bringup/run_spec.json"
+    compare(spec.read_bytes(), (model / "run_spec.json").read_bytes(), "frozen run spec")
+
+
+def check_defaults(action):
+    if action.baseline or action.candidate or action.tuned or action.dry_run:
+        raise ValueError("Expected the default release schedule and a real launch")
+    if action.action in release.SWE + release.GPQA:
+        compare(release.options([action.action]).profile, action.profile, "evaluation profile")
+
+
+def check(job, plugin, *, defaults=False):
     job = job.resolve()
     rev, cmd = invocation(job)
     compare(["-m", release.__name__], cmd[1:3], "release entry point")
     compare(plugin, (job / "plugin_commit.txt").read_text().strip(), "plugin")
     action = release.options(cmd[3:])
+    if defaults:
+        check_defaults(action)
+        default_source(rev)
     module, args = release.command(action)
     if module == "offline":
         options, expected = offline.resolve(args)
@@ -220,11 +244,18 @@ def check(job, plugin):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("jobs", nargs="+", type=Path)
+    p.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Require release defaults, the original run spec and identical tracked model sources apart from Markdown",
+    )
     a = p.parse_args()
     plugin = subprocess.check_output(
         ["git", "-C", launch.SPEC["stack"]["vllm_tt_plugin_checkout"], "rev-parse", "HEAD"], text=True
     ).strip()
-    rows = [check(x, plugin) for x in a.jobs]
+    rows = [check(x, plugin, defaults=a.defaults) for x in a.jobs]
+    if a.defaults:
+        print("Verified the default schedule, task profiles, frozen run spec and tracked non-Markdown model files.\n")
     print(f"Worker settings verified against the release launcher and plugin `{plugin}`.\n")
     print("| Job | tt-metal revision | Profile | Measurement | Worker parameters |")
     print("|---|---|---|---|---:|")
