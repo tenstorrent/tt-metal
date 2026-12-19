@@ -47,6 +47,78 @@ def _variants() -> list[tuple[str, dict]]:
     return out
 
 
+def _side_spread(idx: int, nqc: int, nqh: int, side_first: int, group: int) -> tuple[int, int]:
+    """sparse_balance::gqa_side_spread: unit idx -> (q head, q chunk)."""
+    r = idx % (nqh * nqc)
+    n = group * nqc
+    rg = r % n
+    head0 = (r // n) * group
+    ns = group * (nqc - side_first)
+    before = 0
+    for j in range(ns):
+        p = ((2 * j + 1) * n) // (2 * ns)
+        if p == rg:
+            return head0 + j % group, side_first + j // group
+        before += 1 if p < rg else 0
+    t = rg - before
+    return head0 + t % group, t // group
+
+
+def work_model(layout, nqh: int, group: int, n_side: int, cores: int, slots: int, k_chunk: int, devices=None):
+    """Host model of sparse_ring_sdpa's work per core (GQA unit order with side spread, flat split, even passes of at
+    most `slots`): pieces streamed, steps (members of a kv head keeping a piece, by width, groups of <= 128 score
+    tiles) and score tiles. -> {device: [(pieces, steps, tiles, member_steps) per core]}."""
+    import torch
+
+    TILE = 32
+    bps, nb_pad, sp = layout.bps, layout.nb_pad, layout.sp
+    bpp = k_chunk // 128
+    nqc = bps + n_side
+    units = nqh * nqc
+    base, rem = divmod(units, cores)
+    counts = layout.counts.view(-1)  # [sp * nb_pad] real tokens per block
+    tiles = ((counts + TILE - 1) // TILE).view(sp, nb_pad)[:, :bps]
+    tiles = torch.nn.functional.pad(tiles, (0, (-bps) % bpp)).view(sp, -1, bpp)  # [shard, piece, block]
+    mask = layout.mask[:, 0].bool()  # [sp, rows, sp * nb_pad]
+    passes = -(-(base + (1 if rem else 0)) // slots)
+    unit_of = [_side_spread(u, nqc, nqh, bps, group) for u in range(units)]
+    out = {}
+    for d in devices if devices is not None else range(sp):
+        per_core = []
+        start = 0
+        for c in range(cores):
+            n = base + (1 if c < rem else 0)
+            pieces = steps = score = msteps = 0
+            for p in range(passes):
+                us = range(start + p * n // passes, start + (p + 1) * n // passes)
+                mem = [unit_of[u] for u in us]
+                kvh = torch.tensor([h // group for h, _ in mem])
+                rows = torch.stack([mask[d, qc] for _, qc in mem])  # [m, sp * nb_pad]
+                for s in range(sp):
+                    kept = rows[:, s * nb_pad : s * nb_pad + bps].int()
+                    kept = torch.nn.functional.pad(kept, (0, (-bps) % bpp)).view(len(mem), -1, bpp)
+                    w = (kept * tiles[s][None]).sum(-1)  # [m, pieces] kept width in tiles
+                    for h in kvh.unique().tolist():
+                        wh = w[kvh == h]
+                        live = (wh > 0).any(0)
+                        pieces += int(live.sum())
+                        for k in torch.nonzero(live).flatten().tolist():
+                            ws = sorted(x for x in wh[:, k].tolist() if x > 0)
+                            g = 0
+                            for x in ws:
+                                if g + 4 * x > 128:
+                                    steps += 1
+                                    g = 0
+                                g += 4 * x
+                                score += 4 * x
+                                msteps += 1
+                            steps += 1
+            per_core.append((pieces, steps, score, msteps))
+            start += n
+        out[d] = per_core
+    return out
+
+
 @MESH
 @pytest.mark.timeout(2400)
 def test_window_sdpa_kern(mesh_device):
@@ -81,6 +153,18 @@ def test_window_sdpa_kern(mesh_device):
     logger.info(f"KW geometry: {geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows "
                 f"{geometry.grid}, {layout.bps} blocks / {layout.rows_per_shard} rows per device, K chunk {k_chunk}, "
                 f"text blocks {layout.side_local} on shard {layout.side_shard}")  # fmt: skip
+    if os.environ.get("KW_MODEL", "1") == "1":
+        n_side = len(layout.side_local)
+        for slots in [int(x) for x in os.environ.get("KW_MODEL_SLOTS", "5,4").split(",")]:
+            t0 = time.time()
+            wm = work_model(layout, hq, hq // hkv, n_side, tr.WORKER_GRID[0] * tr.WORKER_GRID[1], slots, k_chunk,
+                            devices=[0, 3, layout.side_shard])  # fmt: skip
+            for d, pc in wm.items():
+                cols = list(zip(*pc))
+                stats = {nm: (round(sum(c) / len(c)), max(c)) for nm, c in zip(("pieces", "steps", "tiles", "msteps"), cols)}
+                busiest = max(range(len(pc)), key=lambda i: pc[i][2])
+                logger.info(f"KW MODEL slots {slots} device {d}: mean / max per core {stats}; busiest core {busiest} "
+                            f"{pc[busiest]} ({time.time() - t0:.0f} s)")  # fmt: skip
     gen = torch.Generator().manual_seed(5)
     q, k, v = attention_inputs(os.environ.get("KW_INPUTS", "structured"), hq, hkv, geometry.n_tokens, gen)
     axes = [SP_AXIS, None, None, None]
