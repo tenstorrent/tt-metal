@@ -38,6 +38,32 @@ void kernel_main() {
         uint32_t src = get_arg_val<uint32_t>(1 + pass * 2);
         uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
         cb_reserve_back(x, kt * groups);
+#if NEMO_BATCH_RETURN & 4
+        // One return packet per row, even for paused users. The receivers
+        // on slots 0..15 spread the four faces of each two-tile stripe
+        // directly into the W2 collectors. All W1 consumers are finished
+        // before any TP result and W2 uses a dedicated activation buffer.
+        static_assert(users == 16 && dk == 32 && (rows == 8 || rows == 16));
+        if (pass && slot < users) {
+            cb_reserve_back(18, 1);
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(14)), 1);
+            const auto row = get_write_ptr(18);
+            const auto tile = get_write_ptr(2) + (slot / rows) * dk * rows * 64 + (slot % rows) * 32;
+            for (uint32_t d = 0; d < users; ++d) {
+                const auto stripe = (slot + d) % users;
+                const auto xy = get_arg_val<uint32_t>(7 + users + stripe);
+                noc_async_write_one_packet_set_state(remote(xy, tile), 32);
+#pragma GCC unroll 4
+                for (uint32_t f = 4 * stripe; f < 4 * stripe + 4; ++f) {
+                    noc_async_write_one_packet_with_state(row + f * 32, tile + f * rows * 32);
+                }
+            }
+            noc_async_write_barrier();
+            // Only the source of the boundary's 16 notifications changes.
+            noc_semaphore_inc(remote(leader, get_semaphore(4)), 2);
+            noc_async_atomic_barrier();
+        }
+#endif
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), pass + 1);
         stamps.mark(1 + 5 * pass);
 #ifdef INDEXER
@@ -72,15 +98,29 @@ void kernel_main() {
         const uint32_t stripe = pass || !normalized ? slot : slot - 16;
         const uint32_t begin = stripe * tiles;
         if (begin < kt) {
-            for (uint32_t u = 0; u < users; ++u) {
-                const auto xy = get_arg_val<uint32_t>(7 + u);
-                const auto base = pass ? remote(leader, src + u * kt * 64) : remote(xy, src);
-                const auto tile = get_write_ptr(x) + (u / rows) * kt * rows * 64 + (u % rows) * 32;
-                for (uint32_t f = 2 * begin; f < (begin + tiles) * 2; ++f) {
-                    noc_async_read_one_packet(base + f * 32, tile + f * rows * 32, 32);
+#if NEMO_BATCH_RETURN & 4
+            if (!pass)
+#endif
+            {
+                for (uint32_t u = 0; u < users; ++u) {
+                    const auto xy = get_arg_val<uint32_t>(7 + u);
+                    const auto base = pass ? remote(leader, src + u * kt * 64) : remote(xy, src);
+                    const auto tile = get_write_ptr(x) + (u / rows) * kt * rows * 64 + (u % rows) * 32;
+#if NEMO_BATCH_RETURN & 8
+                    noc_async_read_one_packet_set_state(base, 32);
+#pragma GCC unroll 4
+                    for (uint32_t f = 2 * begin; f < (begin + tiles) * 2; ++f) {
+                        noc_async_read_one_packet_with_state(
+                            (pass ? src + u * kt * 64 : src) + f * 32, tile + f * rows * 32);
+                    }
+#else
+                    for (uint32_t f = 2 * begin; f < (begin + tiles) * 2; ++f) {
+                        noc_async_read_one_packet(base + f * 32, tile + f * rows * 32, 32);
+                    }
+#endif
                 }
+                noc_async_read_barrier();
             }
-            noc_async_read_barrier();
             auto target = [=](uint32_t i) { return pass || (i >= 16 && i < 22) == normalized; };
             for (uint32_t g = 0; g < groups; ++g) {
                 const auto p = get_write_ptr(x) + (g * kt + begin) * rows * 64;
@@ -122,12 +162,21 @@ void kernel_main() {
             uint32_t tile = get_read_ptr(y) + (u / rows) * rows * 64 + (u % rows) * 32;
             uint64_t base =
                 pass ? remote(xy, dst + slot * cols * 64) : remote(leader, dst + 2 * u * width + slot * cols * 64);
+#if NEMO_BATCH_RETURN & 8
+            noc_async_write_one_packet_set_state(base, 32);
+            const auto flat = dst + (pass ? 0 : 2 * u * width) + slot * cols * 64;
+#endif
             for (uint32_t c = 0; c < cols; ++c) {
                 if (!pass && (slot * cols + c) * 32 >= width) {
                     break;
                 }
                 for (uint32_t f = 0; f < 2; ++f) {
+#if NEMO_BATCH_RETURN & 8
+                    noc_async_write_one_packet_with_state(
+                        tile + c * 64 * users + f * 32 * rows, flat + c * 64 + f * 32);
+#else
                     noc_async_write(tile + c * 64 * users + f * 32 * rows, base + c * 64 + f * 32, 32);
+#endif
                 }
             }
         }

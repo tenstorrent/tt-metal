@@ -70,6 +70,10 @@ inline void share_table(uint32_t id, uint64_t src, uint32_t table, uint32_t byte
 }  // namespace dsa
 #endif
 
+#ifdef NEMO_BATCH_DUPLEX
+#include "duplex.hpp"
+#endif
+
 void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
@@ -657,6 +661,14 @@ void kernel_main() {
         if (local && count > TOPK) {
             cb_pop_front(SELECTED, 1);
         }
+#ifdef NEMO_BATCH_DUPLEX
+        wait_for(4, 3);
+        scatter_heads<false, 8>(id);
+        advance_duplex(4);
+        wait_for(4, 5);
+        scatter_heads<true, 8>(id);
+        advance_duplex(6);
+#endif
 #ifdef NEMO_DSA_DIRECT_TILES
         // Dense and inactive positions have no selector interval.
         if (expert(local && count > TOPK ? prefix : 0, 80)) {

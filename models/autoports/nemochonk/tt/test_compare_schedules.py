@@ -94,6 +94,7 @@ class Compare(unittest.TestCase):
             ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
             ("dsa_tall", 16, 32768),
+            ("dsa_return", 16, 32768),
             ("route_stage", 16, 32768),
             ("batch", 16, 32768),
             ("networks", 16, 32768),
@@ -141,6 +142,7 @@ class Compare(unittest.TestCase):
                     batch_digits=0,
                     scan_trial=0,
                     tall_projection=0,
+                    batch_return=0,
                 )
                 for _ in range(8)
             ]
@@ -215,6 +217,14 @@ class Compare(unittest.TestCase):
                         self.assertTrue(all(getattr(x, field) == original[id(x)][field] for x in by_kind[symbol]))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
+
+    def test_attention_return(self):
+        for context in (4096, 32768, 245760):
+            variants = schedules.plan("dsa_return", 16, [context])
+            self.assertEqual([v.get("*.batch_return", 0) for _, v in variants], [0, 1, 7, 15, 0])
+        for batch, ctx in ((8, 4096), (16, 1048576)):
+            with self.assertRaises(ValueError):
+                schedules.plan("dsa_return", batch, [ctx])
 
     def test_tall_projection(self):
         variants = schedules.plan("dsa_tall", 16, [32768])

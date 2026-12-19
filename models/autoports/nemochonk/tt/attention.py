@@ -48,6 +48,7 @@ class Attention:
     key_wave = 1
     scan_trial = 0
     kv_pipeline = 0
+    batch_return = 0
     batch_digits = 0
     compact_bins = False
     overlap_bins = False
@@ -194,6 +195,7 @@ class Attention:
             scan_trial=self.scan_trial,
             projection_peers=peers,
             direct=direct,
+            batch_return=self.batch_return if batch == 16 else 0,
             kv_pipeline=7 if overlap else self.kv_pipeline,
             # Retain the B16 lookup table beyond 128K. Use ordinary
             # histogram barriers there instead of compact phase tags.

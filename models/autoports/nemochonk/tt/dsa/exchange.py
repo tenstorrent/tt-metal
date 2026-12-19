@@ -8,6 +8,7 @@ from . import KERNELS
 
 
 class Exchange:
+    batch_return = 0
     _add_sender = ring.DecodeBoundary._add_sender
     _neighbor = ring.DecodeBoundary._neighbor
     cluster_axis = 1
@@ -43,6 +44,9 @@ class Exchange:
             defines.append(("NEMO_TP_PACKETS", str(self.packets)))
         if self.returns:
             defines = [("PARALLEL_USERS", "1")] if self.batch == 16 else []
+        if self.batch_return:
+            assert self.batch == 16 and self.owners and len(self.returns) == (19 if self.batch_return & 4 else 3)
+            defines.append(("NEMO_BATCH_RETURN", str(self.batch_return)))
         sender = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / ("head_sender.cpp" if self.returns else "exchange.cpp")),
             core_ranges=self.cores,

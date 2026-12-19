@@ -86,6 +86,10 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     # The paired recurrence still processes two users per worker. W1 and
     # W2 can use one 16-row activation tile and a 16-row collector stride.
     dsa_depth = stage.tall_projection if sparse and batch == 16 else 0
+    batch_return = stage.batch_return if sparse and batch == 16 else 0
+    if batch_return:
+        assert gather and stage.batch_mode == 2 and not layer.bfp8
+        assert layer.readers == layer.cols == 3 and stage.out_k == 32
     if dsa_depth:
         assert dsa_depth in (4, 6, 8) and gather and stage.batch_mode == 2
         assert not layer.bfp8 and layer.readers == 3 and layer.cols == 3 and stage.out_k == 32
@@ -308,6 +312,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             activation(16, up),
             activation(17, down),
         ]
+        if batch_return & 4:
+            # One common mailbox address on the fabric sender and the projection grid.
+            assert exchange is not None and exchange.returns[3:] == peers[:16]
+            assert [layer.logical_stripe(3 * b + r) for _, b, r, _ in order] == list(range(24))
+            cbs.insert(0, cb(workers.cores.merge(exchange.cores), [18], 1, BF16))
         if local:
             # The first allocation has a common address on both grids.
             cbs.insert(0, cb(workers.cores.merge(recurring), [56], 2, BF16))
@@ -332,6 +341,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
                 [("INDEXER", "1")]
                 + timing
                 + ([("DSA_GATHER", "1")] if gather else [])
+                + ([("NEMO_BATCH_RETURN", str(batch_return & 12))] if batch_return & 12 else [])
                 + ([("NEMO_DSA_TALL", "1")] if dsa_depth else [])
                 + ([("DSA_BATCH_NORM", "1")] if norm_peers else [])
                 if sparse
@@ -375,6 +385,8 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             extra.extend(bufs)
             kernels.extend(readers)
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in (1, 2)]
+        if batch_return & 4:
+            sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, workers.cores, 0) for i in (4, 14))
         return ttnn.ProgramDescriptor(
             kernels=[reader, writer, project, *fragment, *kernels], semaphores=sems + signals, cbs=cbs + mem + extra
         )

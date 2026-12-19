@@ -60,6 +60,7 @@ def bind(
     key_wave=1,
     log_key_vc=False,
     kv_pipeline=0,
+    batch_return=0,
     batch_digits=0,
     scan_trial=0,
     projection_peers=(),
@@ -299,6 +300,11 @@ def bind(
         cache_options.append(("LOCAL_RANGES", "1"))
     if filtered or batch_filter or local_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if batch_return:
+        assert batch_return in range(1, 16) and bins and heads and batch == 16 and groups == 4
+        assert len(projection_peers) == len(set(projection_peers)) == 24 and norm is not None
+        if batch_return & 1:
+            cache_options.append(("NEMO_BATCH_DUPLEX", "1"))
     if batch_digits:
         assert requested_index_mode == "heads_bins" and batch_digits in (1, 2)
         assert heads and batch == 16 and groups == 4 and not cache.TILED_INDEX
@@ -334,6 +340,10 @@ def bind(
             assert batch == 1 and groups == 1
         returns = [packed(boundary), q, y] if heads else []
         exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns, batch=batch, packets=tp_packets)
+        if batch_return & 6:
+            exchange.batch_return = batch_return & 6
+            if batch_return & 4:
+                exchange.returns = [*returns, *projection_peers[:16]]
         combined = cores.merge(exchange.cores)
         cbs.append(cb(49, 8 if heads else 2 if owners else 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))

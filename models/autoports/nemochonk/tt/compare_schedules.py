@@ -23,6 +23,7 @@ MODES = (
     "tp_balance",
     "tp_unmarked",
     "scan",
+    "dsa_return",
     "dsa_tall",
     "dsa_unmarked",
     "batch",
@@ -75,6 +76,14 @@ def plan(mode, batch, contexts):
             ("control", {}),
             ("tall4", {"*.tall_projection": 4}),
             ("tall6", {"*.tall_projection": 6}),
+            ("repeat", {}),
+        ]
+    if mode == "dsa_return":
+        if batch != 16 or max(contexts) > 245760:
+            raise ValueError("Attention return trials require B16 and a context up to 245760")
+        return [
+            ("control", {}),
+            *((f"return{mask}", {"*.batch_return": mask}) for mask in (1, 7, 15)),
             ("repeat", {}),
         ]
     if mode == "dsa_tall":

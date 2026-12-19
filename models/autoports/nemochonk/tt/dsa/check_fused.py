@@ -153,6 +153,7 @@ def run(mesh, args, order=None):
             batch_digits,
             scan_trial,
             tall_projection,
+            batch_return,
         ) in product(
             args.modes,
             indices,
@@ -170,7 +171,11 @@ def run(mesh, args, order=None):
             args.batch_digits,
             args.scan_trial,
             args.tall_projection,
+            args.batch_return,
         ):
+            layer.stage.batch_return = batch_return
+            if any(args.batch_return):
+                print("batch return", batch_return, flush=True)
             layer.stage.tall_projection = tall_projection
             if any(args.tall_projection):
                 print("tall projection depth", tall_projection, flush=True)
@@ -397,6 +402,14 @@ def main():
         default=[0],
         help="Bit mask for page table relays (1), W2 after scan (2, B1 only), and stripe unpack (4).",
     )
+    parser.add_argument(
+        "--batch-return",
+        type=int,
+        nargs="+",
+        choices=range(16),
+        default=[0],
+        help="B16 duplex probability/PV (1), paired TP reads (2), W2 row relays (4), projection packet state (8).",
+    )
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
@@ -413,6 +426,15 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.batch_return) and (
+        args.batch_return[0]
+        or args.batch != 16
+        or args.modes != ["heads_bins"]
+        or args.schedules != [2]
+        or not args.check_cache
+        or not args.profile
+    ):
+        parser.error("Use --batch-return 0 N with --batch 16 --modes heads_bins --schedules 2 --check-cache --profile")
     if any(args.tall_projection) and (
         args.tall_projection[0]
         or args.batch != 16

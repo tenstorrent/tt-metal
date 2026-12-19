@@ -3,6 +3,10 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
+#ifdef NEMO_BATCH_DUPLEX
+#include "duplex.hpp"
+#endif
+
 void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
@@ -156,6 +160,12 @@ void kernel_main() {
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
             prob = index_clock();
 #endif
+#ifdef NEMO_BATCH_DUPLEX
+            advance_duplex(3);
+            scatter_heads<false, 0>(id);
+            wait_for(4, 4);
+            cb_pop_front(PROBS, 2);
+#else
 #if !(NEMO_PROBABILITY & 1)
             const auto probs = get_read_ptr(PROBS);
             const auto dst = get_write_ptr(P) + id * 32;
@@ -176,6 +186,7 @@ void kernel_main() {
                 signal(peer(i), 6);
             }
             noc_async_atomic_barrier();
+#endif
         }
         // The unused rows of P cannot affect the active head rows of PV.
 #ifdef NEMO_PROBABILITY
@@ -221,6 +232,12 @@ void kernel_main() {
         const auto weighted = index_clock();
 #endif
         cb_reserve_back(PARTIALS, 8 * COMBINATIONS);
+#ifdef NEMO_BATCH_DUPLEX
+        advance_duplex(5);
+        scatter_heads<true, 0>(id);
+        wait_for(4, 6);
+        cb_pop_front(PV, 8 * GROUPS);
+#else
         // Group each quartet of heads exactly as in the B1 PV reduction.
         // Eight stripes fill a tile, ordered by stripe and then by head.
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
@@ -255,6 +272,7 @@ void kernel_main() {
             signal(peer(d), 7);
         }
         noc_async_atomic_barrier();
+#endif
         if (combines(id)) {
             wait_for(7, N * (t + 1));
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
