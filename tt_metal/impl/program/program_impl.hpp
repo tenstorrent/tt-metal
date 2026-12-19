@@ -668,6 +668,9 @@ public:
 
     // Ensures that statically allocated circular buffers do not grow into L1 buffer space
     void validate_circular_buffer_region(const IDevice* device);
+    // Where the statically allocated circular buffers end on each core that has one: where allocate_circular_buffers
+    // placed them, or, before it has, where it places them on `device` now.
+    std::unordered_map<CoreCoord, DeviceAddr> static_circular_buffer_ends(const IDevice* device) const;
     // True if any static CB region of this program covers a core claimed through ServiceCoreManager on
     // any physical device behind `device`. False (and cheap) when nothing is claimed.
     bool cb_regions_touch_service_cores(const IDevice* device) const;
