@@ -610,11 +610,7 @@ protected:
     // Both domains reconnect once per round without reopening either mesh.
     void run(Mode mode, uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2)) {
         if (mode == Mode::Routes) {
-            // the routers count packets only when built with telemetry on, which TT_METAL_FABRIC_TELEMETRY sets
-            const auto& rto = MetalContext::instance().rtoptions();
-            ASSERT_TRUE(
-                rto.get_enable_fabric_telemetry() && rto.get_fabric_telemetry_settings().enabled &&
-                rto.get_fabric_telemetry_settings().stats_mask != 0)
+            ASSERT_TRUE(telemetry_on())
                 << "AllAtOnce reads router bandwidth telemetry: set TT_METAL_FABRIC_TELEMETRY, e.g. "
                    "\"chips=all;eth=all;erisc=all;stats=BANDWIDTH\" (run_inter_domain_sanity.sh does when TEST "
                    "can select AllAtOnce)";
@@ -653,15 +649,19 @@ protected:
             protocol_.epoch,
             protocol_.peer_epoch);
         clear_local_rx_buffers();
-        const ChannelTelemetryMap before =
-            (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
+        const ChannelTelemetryMap before = telemetry_on() ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
         ASSERT_NO_FATAL_FAILURE(connect_peer_domain(round));
         const auto my_sent = enqueue_sends(mode, round, sends);
         stop_new_requests(round, my_sent, expected);
-        verify_received_sends(mode, round, expected, protocol_.timeout);
+        uint32_t failed = 0;
+        ASSERT_NO_FATAL_FAILURE(verify_received_sends(mode, round, expected, protocol_.timeout, failed));
+        if (failed != 0) {
+            log_failure_context(round, before);
+        }
         if (mode == Mode::Routes) {
             ASSERT_NO_FATAL_FAILURE(verify_vc2_routes(round, expected, before));
         }
+        ASSERT_EQ(failed, 0u) << "round " << round << ": pairs failed, each logged above";
 
         distributed::Finish(mesh_->mesh_command_queue(0));
         protocol_.announce(Lifecycle::Finished);
@@ -972,14 +972,51 @@ protected:
             relay_packet,
             peer_domain_,
             peer_payload);
-        // a plane down: a relaying router in either domain (a domain whose down links are past its chips' planes has no
-        // router on them, so none relays there)
+        auto find_port = [](const std::vector<RoutedPort>& v, uint64_t asic, uint32_t chan) -> const RoutedPort* {
+            const auto it =
+                std::find_if(v.begin(), v.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
+            return it == v.end() ? nullptr : &*it;
+        };
+        // Whether this host's wiring can show the scenario, decided from records every process holds alike, so every
+        // process skips or none does (a skip after a collective would leave the others waiting on the next).
+        const auto any = [&](auto pred) {
+            return std::any_of(domain_routed.begin(), domain_routed.end(), pred) ||
+                   std::any_of(peer_routed.begin(), peer_routed.end(), pred);
+        };
         if (planes_down) {
-            const auto relays = [](const std::vector<RoutedPort>& v) {
-                return std::any_of(v.begin(), v.end(), [](const RoutedPort& p) { return p.live == 0; });
+            // each end numbers its planes in its own link order: on wiring that doesn't keep that order across the
+            // cable (a cross-wired P300 QuietBox) the two ends take different links down
+            const bool ends_disagree =
+                std::any_of(domain_routed.begin(), domain_routed.end(), [&](const RoutedPort& p) {
+                    const auto* q = find_port(peer_routed, p.peer_asic, p.peer_chan);
+                    return q != nullptr && q->peer_asic == p.asic && q->peer_chan == p.chan && q->live != p.live;
+                });
+            if (ends_disagree) {
+                GTEST_SKIP() << "the two ends of a cable number their planes differently on this host's wiring, so "
+                                "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES takes down different links at each end";
+            }
+            // a domain whose down links are past its chips' planes has no router on them, so none relays there
+            if (!any([](const RoutedPort& p) { return p.live == 0; })) {
+                GTEST_SKIP() << "no relaying router in either domain: the down planes are past this host's links";
+            }
+        } else {
+            // scenarios 3 and 4: a side with more links than its domain's planes builds aux routers; on one plane the
+            // domain's mesh has no routers to carry an aux link's traffic
+            if (!any([](const RoutedPort& p) { return p.live != 0 && p.owned == 0; })) {
+                GTEST_SKIP() << "no aux router in either domain: no side has more links than its domain's planes";
+            }
+            const auto planes_of = [](const std::vector<RoutedPort>& v) {
+                std::set<uint32_t> planes;
+                for (const auto& p : v) {
+                    if (p.owned != 0) {
+                        planes.insert(p.plane);
+                    }
+                }
+                return planes.size();
             };
-            ASSERT_TRUE(relays(domain_routed) || relays(peer_routed))
-                << "no relaying router in either domain: is a plane down?";
+            if (std::min(planes_of(domain_routed), planes_of(peer_routed)) < 2) {
+                GTEST_SKIP() << "a domain routes on one plane: its mesh has no routers to carry an aux link's traffic";
+            }
         }
         // this process's port i sends into slots slot_base[i] + 0..2 (where it leads into the peer domain)
         std::vector<uint32_t> slot_base;
@@ -1023,11 +1060,6 @@ protected:
         // stay on the plane they land on, odd ones move to the scatter partner's plane (scenario 2, by chip; by
         // address, both) or, split off by the peer, arrive on its aux link's plane (scenario 3). Each domain plans the
         // probes into itself (it knows its routing); the peer sends them.
-        auto find_port = [](const std::vector<RoutedPort>& v, uint64_t asic, uint32_t chan) -> const RoutedPort* {
-            const auto it = std::find_if(
-                v.begin(), v.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
-            return it == v.end() ? nullptr : &*it;
-        };
         std::vector<Probe> probes_into_me;
         if (!MetalContext::instance().rtoptions().get_enable_fabric_telemetry()) {
             log_warning(
@@ -1921,6 +1953,78 @@ private:
         return route;
     }
 
+    // the routers count packets only when built with telemetry on, which TT_METAL_FABRIC_TELEMETRY sets
+    static bool telemetry_on() {
+        const auto& rto = MetalContext::instance().rtoptions();
+        return rto.get_enable_fabric_telemetry() && rto.get_fabric_telemetry_settings().enabled &&
+               rto.get_fabric_telemetry_settings().stats_mask != 0;
+    }
+
+    static std::string node_of(const RxMap& rx, uint64_t asic) {
+        const auto it = rx.find(asic);
+        return it == rx.end() ? fmt::format("asic {}", asic)
+                              : fmt::format("{}", FabricNodeId(MeshId{it->second.mesh}, it->second.chip));
+    }
+
+    // The host's route from a sender to its cable's exit chip: the first hop's direction and channels, then each
+    // (chip, channel) the packets arrive on.
+    std::string route_to_exit(const SendSpec& send) const {
+        const auto& exit = send.cable->exit;
+        const FabricNodeId src = chips_.at(send.from).node;
+        const FabricNodeId dst(MeshId{exit.mesh}, exit.chip);
+        if (src == dst) {
+            return "on the exit chip";
+        }
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        try {
+            const auto direction = control_plane.get_forwarding_direction(src, dst);
+            const auto chans = control_plane.get_forwarding_eth_chans_to_chip(src, dst);
+            std::vector<std::string> hops;
+            if (!chans.empty()) {
+                const chan_id_t first = chans[std::min<size_t>(exit.plane, chans.size() - 1)];
+                for (const auto& [node, chan] : control_plane.get_fabric_route(src, dst, first)) {
+                    hops.push_back(fmt::format("{} chan {}", node, chan));
+                }
+            }
+            return fmt::format(
+                "{}, first hop {} chans [{}], route {}",
+                exit.mesh == my_mesh_ ? "this mesh" : "another mesh",
+                direction ? enchantum::to_string(*direction) : std::string_view("none"),
+                fmt::join(chans, ","),
+                hops.empty() ? std::string("none") : fmt::format("{}", fmt::join(hops, " > ")));
+        } catch (const std::exception& e) {
+            return fmt::format("no host route: {}", e.what());
+        }
+    }
+
+    void log_send(const SendSpec& send, uint32_t route, uint32_t wave) const {
+        const auto& exit = send.cable->exit;
+        const auto& peer = send.cable->peer;
+        std::vector<std::string> to;
+        for (uint64_t asic : send.to) {
+            to.push_back(node_of(peer_rx_, asic));
+        }
+        log_info(
+            tt::LogTest,
+            "domain {}: {} sends {} via {} (wave {}, route {}): from {}, exit {} chan {} plane {} ({}) "
+            "to {} chan {}; {}; to [{}]",
+            domain_,
+            send.from,
+            send.to.size(),
+            peer.asic,
+            wave,
+            route,
+            chips_.at(send.from).node,
+            FabricNodeId(MeshId{exit.mesh}, exit.chip),
+            exit.chan,
+            exit.plane,
+            send.cable->port ? "router" : "no router",
+            FabricNodeId(MeshId{peer.mesh}, peer.chip),
+            peer.chan,
+            route_to_exit(send),
+            fmt::join(to, ", "));
+    }
+
     // Sanity dispatches one send at a time; AllPairs/Routes group per-chip sends into non-colliding waves so two
     // workers on one chip never contend for the same router worker channel.
     std::vector<SentRecord> enqueue_sends(Mode mode, uint32_t round, ttsl::Span<const SendSpec> sends) {
@@ -1936,16 +2040,7 @@ private:
                 Program single = CreateProgram();
                 std::vector<SentRecord> records;
                 const uint32_t route = add_sender_worker(single, 0, round, send, records);
-                log_info(
-                    tt::LogTest,
-                    "domain {}: {} sends {} via {} ({})",
-                    domain_,
-                    send.from,
-                    send.to.size(),
-                    send.cable->peer.asic,
-                    route == 0   ? "on the exit chip"
-                    : route == 1 ? "this mesh"
-                                 : "another mesh");
+                log_send(send, route, 0);
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(chips_.at(send.from).coord), std::move(single));
                 distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
@@ -1954,7 +2049,7 @@ private:
                 const uint32_t slot = cores_used[send.from]++;
                 const uint32_t wave = (mode == Mode::Routes) ? 0 : slot;
                 auto& batch = waves[wave];
-                add_sender_worker(batch.programs[send.from], slot, round, send, batch.records);
+                log_send(send, add_sender_worker(batch.programs[send.from], slot, round, send, batch.records), wave);
             }
         }
         for (auto& [_, batch] : waves) {
@@ -2012,14 +2107,137 @@ private:
         std::fflush(nullptr);
     }
 
+    // A failed pair: its words by kind, its landing chip's cables and VC2's path from there.
+    void log_failed_pair(
+        uint32_t round,
+        uint64_t from,
+        uint64_t via,
+        uint64_t to,
+        ttsl::Span<const uint32_t> got,
+        uint32_t increments,
+        uint32_t expected_increments) const {
+        auto previous = protocol_;
+        --previous.sequence;
+        uint32_t wrong = 0, zero = 0, stale = 0;
+        for (uint32_t i = 0; i < got.size(); ++i) {
+            if (got[i] == pattern(protocol_, peer_domain_, from, to, round, i)) {
+                continue;
+            }
+            ++wrong;
+            zero += got[i] == 0;
+            stale +=
+                got[i] != 0 && protocol_.sequence > 1 && got[i] == pattern(previous, peer_domain_, from, to, round, i);
+        }
+        std::vector<std::string> cables;
+        for (const auto& [_, cable] : cables_) {
+            if (cable.exit.asic == via) {
+                cables.push_back(fmt::format(
+                    "chan {} plane {} from {} chan {}{}",
+                    cable.exit.chan,
+                    cable.exit.plane,
+                    FabricNodeId(MeshId{cable.peer.mesh}, cable.peer.chip),
+                    cable.peer.chan,
+                    cable.port ? "" : " (no router)"));
+            }
+        }
+        std::string path;
+        try {
+            const auto& dm = MetalContext::instance().get_control_plane().get_fabric_context().get_inter_domain_mesh();
+            path = fmt::format("{}", fmt::join(vc2_path(dm, via, to), " > "));
+        } catch (const std::exception& e) {
+            path = fmt::format("unknown: {}", e.what());
+        }
+        log_error(
+            tt::LogTest,
+            "round {}: FAILED PAIR to {} from {} (asic {}) landing on {} [{}]: "
+            "{} of {} words wrong ({} zero, {} stale), increments {} of {}; VC2 path {}",
+            round,
+            node_of(local_rx_, to),
+            node_of(peer_rx_, from),
+            from,
+            node_of(local_rx_, via),
+            fmt::join(cables, "; "),
+            wrong,
+            got.size(),
+            zero,
+            stale,
+            increments,
+            expected_increments,
+            path);
+    }
+
+    // After a failed check: each cable router's flow counts against at rest (held packets), and with telemetry every
+    // router channel of this mesh that sent this round and where it leads.
+    void log_failure_context(uint32_t round, const ChannelTelemetryMap& before) const {
+        for (const auto& [_, cable] : cables_) {
+            if (!cable.port || !idle_) {
+                continue;
+            }
+            const auto now = read_router_flow_counts(*cable.port);
+            const auto& rest = idle_->at({cable.exit.asic, cable.exit.chan});
+            log_warning(
+                tt::LogTest,
+                "round {}: cable {} chan {} plane {} flow [{}], at rest [{}]{}",
+                round,
+                cable.port->node,
+                cable.exit.chan,
+                cable.exit.plane,
+                fmt::join(now, ","),
+                fmt::join(rest, ","),
+                now == rest ? "" : " HELD");
+        }
+        if (!telemetry_on()) {
+            return;
+        }
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const auto& dm = control_plane.get_fabric_context().get_inter_domain_mesh();
+        for (const auto& [key, count] : packets_sent(*mesh_, chips_)) {
+            const auto was = before.find(key);
+            const uint64_t sent = count - (was == before.end() ? 0 : was->second);
+            if (sent == 0) {
+                continue;
+            }
+            const auto& [node, chan] = key;
+            std::string to = "unconnected";
+            if (const auto live = control_plane.try_get_connected_mesh_chip_chan_ids(node, chan)) {
+                to = fmt::format("{} chan {}", live->first, live->second);
+            }
+            for (const auto& link : dm.vc2_links) {
+                if (link.a == node && link.a_chan == chan) {
+                    to = fmt::format("{} chan {} (VC2-only)", link.b, link.b_chan);
+                } else if (link.b == node && link.b_chan == chan) {
+                    to = fmt::format("{} chan {} (VC2-only)", link.a, link.a_chan);
+                }
+            }
+            for (const auto& [_, cable] : cables_) {
+                if (cable.port && cable.port->node == node && cable.exit.chan == chan) {
+                    to = fmt::format(
+                        "domain {} {} chan {} (cable)",
+                        peer_domain_,
+                        FabricNodeId(MeshId{cable.peer.mesh}, cable.peer.chip),
+                        cable.peer.chan);
+                }
+            }
+            log_warning(tt::LogTest, "round {}: {} chan {} -> {}: {} packets", round, node, chan, to, sent);
+        }
+    }
+
+    // Every pair's data and semaphore. A failed pair is logged and counted in `failed`, and the rest still checked.
     void verify_received_sends(
-        Mode mode, uint32_t round, const std::set<SentRecord>& expected, std::chrono::seconds timeout) const {
+        Mode mode,
+        uint32_t round,
+        const std::set<SentRecord>& expected,
+        std::chrono::seconds timeout,
+        uint32_t& failed) const {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         // a pair sent over several cables (Routes) lands in one slot: the same data, an increment per copy
         std::map<std::pair<uint64_t, uint64_t>, uint32_t> copies;
         for (const auto& [from, via, to] : expected) {
             ++copies[{from, to}];
         }
+        // ok and failed pairs by sending chip, landing chip and receiving chip
+        std::map<std::string, std::array<uint32_t, 2>> by_sender, by_landing, by_receiver;
+        failed = 0;
         uint32_t checked = 0;
         for (const auto& [from, via, to] : expected) {
             const auto chip_it = chips_.find(to);
@@ -2033,8 +2251,9 @@ private:
             const uint32_t expected_increments = fused_ ? kNumPackets * copies.at({from, to}) : 0;
             uint32_t wrong = 0;
             uint32_t increments = 0;
+            std::vector<uint32_t> got;
             while (true) {
-                const std::vector<uint32_t> got = read_worker_l1(chip_it->second.id, kCore, slot_addr, peer_bytes());
+                got = read_worker_l1(chip_it->second.id, kCore, slot_addr, peer_bytes());
                 increments = read_worker_l1(chip_it->second.id, kCore, sem_addr, sizeof(uint32_t))[0];
                 wrong = 0;
                 for (uint32_t i = 0; i < words; ++i) {
@@ -2049,15 +2268,44 @@ private:
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            ASSERT_EQ(wrong, 0u) << "round " << round << ": chip " << to << " " << chip_it->second.node << " from asic "
+            const bool ok = wrong == 0 && increments == expected_increments;
+            ++by_sender[node_of(peer_rx_, from)][ok ? 0 : 1];
+            ++by_landing[node_of(local_rx_, via)][ok ? 0 : 1];
+            ++by_receiver[node_of(local_rx_, to)][ok ? 0 : 1];
+            if (!ok) {
+                ++failed;
+                log_failed_pair(round, from, via, to, got, increments, expected_increments);
+            }
+            EXPECT_EQ(wrong, 0u) << "round " << round << ": chip " << to << " " << chip_it->second.node << " from asic "
                                  << from << " landing on " << via << ": " << wrong << " of " << words << " words wrong";
-            ASSERT_EQ(increments, expected_increments)
+            EXPECT_EQ(increments, expected_increments)
                 << "round " << round << ": chip " << to << " " << chip_it->second.node << " from asic " << from
                 << ": semaphore increments, one a fused packet sent";
             ++checked;
         }
         ASSERT_GT(checked, 0u) << "no verified transfers on rank " << *protocol_.world->rank();
         log_info(tt::LogTest, "domain {} mesh {} round {}: checked {} sends", domain_, my_mesh_, round, checked);
+        if (failed != 0) {
+            auto tally = [](const std::map<std::string, std::array<uint32_t, 2>>& counts) {
+                std::vector<std::string> out;
+                for (const auto& [node, n] : counts) {
+                    out.push_back(fmt::format("{} {} ok/{} failed", node, n[0], n[1]));
+                }
+                return fmt::format("{}", fmt::join(out, ", "));
+            };
+            log_error(
+                tt::LogTest,
+                "domain {} mesh {} round {}: FAILED {} of {} pairs; "
+                "by sender: {}; by landing chip: {}; by receiver: {}",
+                domain_,
+                my_mesh_,
+                round,
+                failed,
+                checked,
+                tally(by_sender),
+                tally(by_landing),
+                tally(by_receiver));
+        }
         if (mode != Mode::Routes) {
             std::set<uint64_t> senders;
             for (const auto& sent : expected) {
@@ -2068,9 +2316,8 @@ private:
         }
     }
 
-    // VC2 over the domain's mesh, Y then X from the landing chip: the packets each router forwards to a neighbour.
-    LinkPacketMap predict_vc2_routes(
-        const InterDomainMesh& dm, const std::set<SentRecord>& expected, uint32_t& longest_hops) const {
+    // VC2 over the domain's mesh, Y then X: the chips from the landing chip to the receiving one.
+    std::vector<FabricNodeId> vc2_path(const InterDomainMesh& dm, uint64_t via, uint64_t to) const {
         const uint32_t cols = dm.shape()[1];
         std::map<ChipId, FabricNodeId> at_domain_chip;
         for (const auto& [node, chip] : dm.domain_chip) {
@@ -2080,23 +2327,33 @@ private:
             const auto& rx = local_rx_.at(asic);
             return dm.domain_chip.at(FabricNodeId(MeshId{rx.mesh}, rx.chip));
         };
+        const ChipId a = domain_chip_of(via);
+        const ChipId b = domain_chip_of(to);
+        int y = a / cols, x = a % cols;
+        const int dy = b / cols, dx = b % cols;
+        std::vector<FabricNodeId> path{at_domain_chip.at(a)};
+        while (y != dy || x != dx) {
+            if (y != dy) {
+                y += dy > y ? 1 : -1;
+            } else {
+                x += dx > x ? 1 : -1;
+            }
+            path.push_back(at_domain_chip.at(y * cols + x));
+        }
+        return path;
+    }
 
+    // The packets each router forwards to a neighbour along VC2's paths.
+    LinkPacketMap predict_vc2_routes(
+        const InterDomainMesh& dm, const std::set<SentRecord>& expected, uint32_t& longest_hops) const {
         LinkPacketMap predicted;
         longest_hops = 0;
         for (const auto& [_, via, to] : expected) {
-            const ChipId a = domain_chip_of(via);
-            const ChipId b = domain_chip_of(to);
-            int y = a / cols, x = a % cols;
-            const int dy = b / cols, dx = b % cols;
-            longest_hops = std::max<uint32_t>(longest_hops, std::abs(y - dy) + std::abs(x - dx));
-            while (y != dy || x != dx) {
-                const int ny = y != dy ? y + (dy > y ? 1 : -1) : y;
-                const int nx = y != dy ? x : x + (dx > x ? 1 : -1);
+            const auto path = vc2_path(dm, via, to);
+            longest_hops = std::max<uint32_t>(longest_hops, path.size() - 1);
+            for (size_t i = 0; i + 1 < path.size(); ++i) {
                 // a peer packet larger than this domain's arrives as pieces
-                predicted[{at_domain_chip.at(y * cols + x), at_domain_chip.at(ny * cols + nx)}] +=
-                    kNumPackets * ((peer_payload_ + payload_ - 1) / payload_);
-                y = ny;
-                x = nx;
+                predicted[{path[i], path[i + 1]}] += kNumPackets * ((peer_payload_ + payload_ - 1) / payload_);
             }
         }
         return predicted;
