@@ -190,8 +190,6 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kStageCb);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t manifest_batch = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kManifestBatch);
-    static_assert(packet.packets == 1 || packet.packets == pieces);
-    constexpr uint32_t encoded_bytes = packet.packets == 1 ? pieces * wire : wire;
     const uint32_t ready_addr = args.ready_addr;
     const bool axis_x = args.dir < 2;
     const uint32_t hops = axis_x ? x_hops : y_hops;
@@ -260,8 +258,8 @@ void send(const SenderArgs& args, CONN& conn) {
             volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
             const uint32_t slot = lay::kSlot.get(w0);
             const uint32_t src = rows_l1 + i * packed_bytes;
-            for (uint32_t p = 0; p < packet.packets; ++p) {
-                if constexpr (packet.packets > 1) {
+            for (uint32_t p = 0; p < pieces; ++p) {
+                if constexpr (pieces > 1) {
                     if (used == group) {
                         noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
                         used = 0;
@@ -269,18 +267,9 @@ void send(const SenderArgs& args, CONN& conn) {
                     hdr = hdrs[used++];
                 }
                 const uint64_t dst = packet_address(args.man_addr, slot, false, p);
-                if constexpr (packet.packets < pieces) {
-                    // The reader has gathered both pieces contiguously. One Ethernet packet
-                    // scatters into the two tile-aligned L1 pages at every hop.
-                    hdr->to_noc_unicast_scatter_write(
-                        NocUnicastScatterCommandHeader({dst, dst + landing_stride}, {static_cast<uint16_t>(wire)}),
-                        encoded_bytes);
-                } else {
-                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, encoded_bytes);
-                }
+                hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, wire);
                 conn.wait_for_empty_write_slot();
-                conn.send_current_slot_stateful_non_blocking(
-                    src + p * encoded_bytes, encoded_bytes, reinterpret_cast<uint32_t>(hdr));
+                conn.send_current_slot_stateful_non_blocking(src + p * wire, wire, reinterpret_cast<uint32_t>(hdr));
             }
             follow(stager, neighbour, w0, m);
         }

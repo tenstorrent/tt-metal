@@ -12,7 +12,6 @@ inline constexpr const char* kMeshRows = "mesh_rows";
 inline constexpr const char* kMeshColumns = "mesh_columns";
 inline constexpr const char* kRowsPerChip = "rows_per_chip";
 inline constexpr const char* kPayloadBytes = "payload_bytes";
-inline constexpr const char* kWaves = "waves";
 inline constexpr const char* kWorkerX = "worker_x";
 inline constexpr const char* kWorkerY = "worker_y";
 inline constexpr const char* kXHops = "x_hops";

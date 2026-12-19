@@ -118,8 +118,8 @@ def _case(name, payload, widths, chunk=CHUNK):
     "mesh_device, device_params, widths, chunk",
     [
         _case("one-piece", 7232, (3584,)),
-        _case("scatter", 10304, (5120, 6144)),
-        _case("wide", 14400, (7168,)),
+        _case("wide-single-packet", 10304, (5120, 6144)),
+        _case("seven-tiles", 14400, (7168,)),
         _case("split", 6208, (6144,), chunk=10240 if _MESH == (8, 4) else CHUNK),
     ],
     indirect=["mesh_device", "device_params"],

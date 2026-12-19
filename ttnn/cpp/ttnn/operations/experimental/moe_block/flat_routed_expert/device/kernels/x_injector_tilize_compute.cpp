@@ -73,15 +73,16 @@ inline void tilize_packed_row(uint32_t m, uint32_t segment) {
 }
 
 void kernel_main() {
+    constexpr uint32_t meta_cb = get_named_compile_time_arg_val("x_meta_cb");
     constexpr uint32_t xr = flat_options::x_row_tiles;
-    cb_wait_front(tt::CBIndex::c_6, 1);
-    const uint32_t num_sb = read_tile_value(tt::CBIndex::c_6, 0, 0);
+    cb_wait_front(meta_cb, 1);
+    const uint32_t num_sb = read_tile_value(meta_cb, 0, 0);
     uint32_t first = 0, stride = 0;
     if constexpr (flat_options::x_packed && sbt < rows::kColumns) {
-        first = read_tile_value(tt::CBIndex::c_6, 0, 1);
-        stride = read_tile_value(tt::CBIndex::c_6, 0, 2);
+        first = read_tile_value(meta_cb, 0, 1);
+        stride = read_tile_value(meta_cb, 0, 2);
     }
-    cb_pop_front(tt::CBIndex::c_6, 1);
+    cb_pop_front(meta_cb, 1);
     compute_kernel_hw_startup(rm_cb, sb_cb);
     fast_tilize_init(rm_cb, sbt, sb_cb);
     if constexpr (flat_options::x_packed) {

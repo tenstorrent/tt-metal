@@ -92,7 +92,6 @@ void kernel_main() {
                 const uint32_t slot = (page / waves) * S + first + relay::kWorkers * (page % waves);
                 store(base + page * pieces * landing_stride, slot);
                 page_order[pos] = page_order[--pending];
-                page_order[pending] = page;
             } else {
                 ++pos;
             }

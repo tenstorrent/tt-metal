@@ -15,6 +15,7 @@
 namespace rows = packed_expert_rows;
 
 void kernel_main() {
+    constexpr uint32_t meta_cb = get_named_compile_time_arg_val("x_meta_cb");
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t rm_cb = get_named_compile_time_arg_val("x_row_major_cb");
     constexpr uint32_t row_bytes = get_named_compile_time_arg_val("x_page_bytes");
@@ -68,22 +69,21 @@ void kernel_main() {
     };
     uint32_t stride = moe_block_args::arg(1), soff = moe_block_args::arg(2);
     uint32_t g = 0;  // super-block index in stream order
-    // The schedule: the active experts' regions (RT 3.. are the expert_schedule.hpp args, CB 7 this RISC's scratch);
-    // the tilizer gets this relay's super-block count in CB 6.
+    // The tilizer consumes this relay's super-block count and optional segment selector.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
     to_x_schedule(schedule);
     {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
-        cb_reserve_back(tt::CBIndex::c_6, 1);
-        auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tt::CBIndex::c_6));
+        cb_reserve_back(meta_cb, 1);
+        auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(meta_cb));
         meta[0] = tot > soff ? (tot - soff + stride - 1) / stride : 0;
         if constexpr (packed && sbt < rows::kColumns) {
             // The unpacker needs the segment number to select the correct half.
             meta[1] = soff;
             meta[2] = stride;
         }
-        cb_push_back(tt::CBIndex::c_6, 1);
+        cb_push_back(meta_cb, 1);
     }
     for (uint32_t a = 0; a < schedule.entries; ++a) {
         const uint32_t off = schedule.first_row[a], count = schedule.tokens[a];

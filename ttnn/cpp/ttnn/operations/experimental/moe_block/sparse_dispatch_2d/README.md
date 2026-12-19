@@ -13,13 +13,12 @@ memory on each port RISC.
 
 - `xbuf` holds only the local BF16 owner rows in interleaved row-major DRAM, shape
   `[1, 1, S, W]`. Each chip owns S tokens of width W. The head writes local row t.
-- `route` `[1, 1, 1, RW * S]` uint32, per chip: a route word per own row. Up to 16 chips one word
-  (`mask | order << 16 | link << 17`), beyond two (`mask`, `order | link << 1`). `order` 0 sends the row along its
-  mesh row first (X), 1 along its column first (Y); `link` picks the fabric link of every hop.
-- `resources`: `MoEBlockResources`. The op takes from it the mesh plan (neighbours, links, torus wrap), the port
-  cores (the cells nearest their link's Ethernet core on NoC1), `plan_key()` and its persistent semaphore words (made
-  at the first call).
-
+- `route` contains S entries in a row-major uint32 tensor of shape `[1, 1, 1, RW * S]`.
+  With up to 16 chips, each entry uses one word, `mask | order << 16 | link << 17`.
+  Larger meshes use two words, `mask` and `order | link << 1`. Order 0 sends the row
+  along X first and order 1 along Y first. The link stays the same across hops.
+- `resources` supplies the mesh plan, port cores, persistent semaphore words and packed
+  DRAM storage. Dispatch creates the persistent buffers on the first call.
 - `arena` is the block's shared L1 allocation. It must cover all ports and the encoder grid.
 
 Dispatch leaves the head's BF16 input intact. It returns `PackedExpertRows` for
@@ -44,18 +43,17 @@ also serves other ops, so reducing this buffer need not reduce the arena allocat
 
 ## Program
 
-One program for the whole mesh (merged from every chip's descriptor). Per direction (X+, X-, Y+, Y-) with a neighbour and per link, one **port core** next to the
-link's Ethernet core runs two kernels:
+One program covers the mesh. Each chip uses an 8×8 worker grid to pack its own rows
+and store incoming rows. Each direction and link with a neighbour has a port core
+near its Ethernet core. Two kernels run on each port.
 
-- reader (RISCV_1, NoC0, `sparse_dispatch_2d_port_reader.cpp`): merges the port's own rows (those whose tree starts along
-  its direction) with up to three input manifest rings (0: rows continuing in its direction; 1 / 2: rows turning
-  into its axis that arrived moving + / -), reads each packed row from a worker slot and hands rows plus 16-byte entries to the
-  sender `group` at a time.
-- sender (RISCV_0, NoC1, `sparse_dispatch_2d_port_writer.cpp`): fences with the neighbour's opposite port, writes each
-  row one fabric hop to the neighbour, and stages
-  for the neighbour's ports the entries they need (continue / turn + / turn -), sent `manifest_batch` at a time
-  with a fused write + counter increment. The block's L1 plan caps the group size at 2, 4 or 8 rows.
-  Standalone dispatch can use up to 8 rows.
+- The **reader** (RISCV_1, NoC0) merges local rows with up to three incoming manifest
+  rings. Ring 0 carries rows continuing straight. Rings 1 and 2 carry turns from
+  the two directions on the other axis. The reader fetches packed rows from worker L1
+  and hands them to the sender in groups of 2, 4 or 8, with a 16-byte entry per row.
+- The **sender** (RISCV_0, NoC1) fences with the opposite port and sends each row one
+  hop. It batches forwarding instructions for the neighbour's ports, using a fused
+  write and counter increment to publish each batch.
 
 ### Completion on lines and rings
 
@@ -85,7 +83,7 @@ same BFP8 conversion in the original injector.
 
 #### How a row fits in a tile
 
-The sender reads consecutive values of **one token** into the native packer. A full tile
+Each worker feeds consecutive values of **one token** to the native packer. A full tile
 holds 1,024 values from that row. Its four faces contain 64 groups of 16 adjacent values.
 Each group has its own exponent. No other token participates in the conversion.
 
@@ -100,19 +98,19 @@ The native packer rounds each value to E8M6 before rounding at the group's share
 For example, with a group maximum of 1.0, 38.25/64 becomes 38.5/64 and then 39/64.
 Rounding directly would produce 38/64. The expert reader preserves the exponent groups when assembling compute tiles.
 
-The host, port kernels and codec workers use the same packet plan derived from the BF16
-row size and fabric payload. Each piece occupies three or four tiles. A half-full last tile
-sends the entire exponent section and only the two live faces. When two pieces fit in one
-packet, the receiver scatters them into separate tile-aligned pages. The fabric payload
-remains the model's configured size.
+Each piece travels in one fabric packet. If the packed row fits the configured payload,
+the owner sends the entire row. Otherwise it splits at the midpoint, which must be a
+whole-tile boundary. Both halves must fit. For instance, a GLM row contains six tiles
+and travels in two packets of 3,264 bytes each. A Kimi row ends in a half tile, so the
+last tile contributes 64 exponent bytes and 512 mantissa bytes.
 
 | Model | Values per row | Raw bytes | BFP8 bytes | Payload bytes | Packets per encoded row |
 |---|---:|---:|---:|---:|---:|
 | Kimi K3 and K3.1 | 3,584 | 7,168 | 3,840 | 7,232 | 1 |
-| DeepSeek V4.1 Flash | 5,120 | 10,240 | 5,504 | 10,304 | 1 |
+| DeepSeek V4.1 Flash | 5,120 | 10,240 | 5,440 | 10,304 | 1 |
 | GLM 5.3 and Mistral Large 4 stage | 6,144 | 12,288 | 6,528 | 6,208 | 2 |
 | MiniMax M3 and Mistral Large 4 whole mesh | 6,144 | 12,288 | 6,528 | 12,352 | 1 |
-| MiniMax M4 | 7,168 | 14,336 | 7,680 | 14,400 | 1 |
+| MiniMax M4 | 7,168 | 14,336 | 7,616 | 14,400 | 1 |
 
 #### Overlap and completion
 
@@ -123,8 +121,8 @@ Unsupported geometries fail at program creation.
 
 Only the packed pages need to stay live for forwarding. Each worker reuses up to two
 BF16 input pieces, so it can read the next piece while the packer converts the current one.
-Kimi uses 16 KiB per worker for these input pieces, regardless of the number of waves. The worker buffers
-fit inside the shared MoE arena. Forwarding reads the packed L1 pages directly.
+For Kimi, this FIFO uses 8 KiB per worker for one wave and 16 KiB for two or more waves.
+The worker buffers fit inside the shared MoE arena. Forwarding reads the packed L1 pages directly.
 
 Incoming pages precede the owner's encoded pages in each worker's arena. The worker marks
 the last word of each of four 16-byte NoC streams with `0x80808080`. The trailing bytes
@@ -142,7 +140,7 @@ the queue and fence their DRAM writes.
 |---|---|
 | Manifest rings (`manifest_layout(...).total_entries` x 16 B a port core) | a CB of the program (the first one, so at the CB base: the same address on every port core of every chip, which remote senders rely on). Contents need no zeroing (consumed by count). |
 | Ring counters x 3 + fence ready word | `MoEBlockResources.persistent_words("sparse_dispatch_2d/ports/sems")`, 16 B apart on every port cell of every chip, zero between calls (each call returns them to zero). |
-| Rows, metadata, plan, stage CBs | `2 × group × P`, `2 group 16`, `plan_bytes`, `3 x manifest_batch x 16`. |
+| Rows, metadata, plan, stage CBs | `2 × group × P`, `2 × group × 16`, `plan_bytes`, `3 × manifest_batch × 16`. |
 | Codec CBs | Incoming pages, encoded pages, BF16 input FIFO and args on 64 non-port workers in the same arena. |
 | Codec semaphores | Four program semaphores for readiness and completion, per-wave publication and their readbacks. |
 | Args CB (`CB_ARGS`) | 256 B a port core: the reader's and sender's blocks of values, copied in from the DRAM args table. |

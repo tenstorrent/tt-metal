@@ -61,10 +61,8 @@ constexpr bool valid_worker_map() {
 static_assert(valid_worker_map());
 }  // namespace relay
 
-// The codec uses the same workers and page-to-core mapping. Each worker
-// encodes its own rows in waves of 64 across the chip, then decodes its
-// share of the arriving pages. The two port-facing regions are at the
-// beginning of each worker's arena (incoming first, local encoded second).
+// Workers pack local rows and land incoming packets directly in packed DRAM pages.
+// Ports address the incoming and encoded regions at the start of each worker's arena.
 namespace codec {
 constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
@@ -83,7 +81,7 @@ constexpr uint32_t wire_bytes(uint32_t half_tiles) {
 // Keep complete BFP8 tiles contiguous across the row. Only split on a
 // whole-tile boundary, so the expert can address any tile directly.
 struct PacketPlan {
-    uint32_t pieces, half_tiles, packets;
+    uint32_t pieces, half_tiles;  // One fabric packet per piece, half_tiles per piece.
 };
 
 constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
@@ -96,20 +94,20 @@ constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
         return {};
     }
     if (wire_bytes(halves) <= payload) {
-        return {1, halves, 1};
+        return {1, halves};
     }
     if (halves % 4 == 0 && wire_bytes(halves / 2) <= payload) {
-        return {2, halves / 2, 2};
+        return {2, halves / 2};
     }
     return {};
 }
 static_assert(packet_plan(10240, 10304).half_tiles == 10);
 static_assert(packet_plan(14336, 14400).half_tiles == 14);
-static_assert(packet_plan(12288, 6528).packets == 1 && packet_plan(12288, 6527).packets == 2);
-static_assert(packet_plan(12288, 3263).packets == 0);
+static_assert(packet_plan(12288, 6528).pieces == 1 && packet_plan(12288, 6527).pieces == 2);
+static_assert(packet_plan(12288, 3263).pieces == 0);
 
 struct Plan {
-    uint32_t chips, pieces, piece_tiles, waves;
+    uint32_t chips, waves, pieces, piece_tiles;
     constexpr uint32_t pages() const { return chips * waves; }
     constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
     constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
@@ -121,21 +119,9 @@ struct Plan {
     }
 };
 
-// The final wave may have idle workers. All rows must fit the same packed layout.
-constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, uint32_t space) {
-    if (!packet.pieces) {
-        return {};
-    }
-    Plan p{chips, packet.pieces, tiles(packet.half_tiles), 0};
-    while (p.waves < kMaxWaves && p.waves * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
-        Plan next = p;
-        ++next.waves;
-        if (next.scratch_bytes() > space) {
-            break;
-        }
-        p = next;
-    }
-    return p;
+// Every worker participates in every wave, including a partially filled last wave.
+constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet) {
+    return {chips, (rows + relay::kWorkers - 1) / relay::kWorkers, packet.pieces, tiles(packet.half_tiles)};
 }
 }  // namespace codec
 

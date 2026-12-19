@@ -380,8 +380,8 @@ def test_moe_block_determinism(case, mesh_device, device_params):
     # (with the combine's snap: every routed term an int32 count of q, so its integer sums do not depend on the order
     # the rows land in - without it they do, and runs differ in the last bits)
     run = _setup(case, mesh_device, combine_snap=COMBINE_SNAP)
+    ttnn.deallocate(run())  # (weights, programs)
     det = DeterminismMarker(mesh_device)
-    ttnn.deallocate(run())  # Warm the weights and programs.
     for _ in range(case.calls):
         y = run()
         det.add({"y": y})

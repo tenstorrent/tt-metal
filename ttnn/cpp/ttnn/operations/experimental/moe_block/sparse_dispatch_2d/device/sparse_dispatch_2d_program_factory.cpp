@@ -107,10 +107,10 @@ Batches select_batches(const SparseDispatch2dParams& args, uint32_t rows, wire::
         return {args.group, rows >= kLongRows ? kLongBatch : rows >= kMediumRows ? kMediumBatch : kDefaultBatch};
     }
     // Keep split packets moving even on long streams. The larger group feeds both packets.
-    if (encoded.packets > 1) {
+    if (encoded.pieces > 1) {
         return {args.group, rows < kMediumRows ? kDefaultBatch : kMediumBatch};
     }
-    // The shortest two-piece rows switch batches at 160 rows/chip. Wider rows switch at 320.
+    // The shortest wide rows switch batches at 160 rows/chip. Wider rows switch at 320.
     const auto threshold = encoded.pieces * encoded.half_tiles == 2 * wire::kMinHalfTiles ? kMediumRows : kLongRows;
     return {4, rows < threshold ? kEarlyBatch : kMediumBatch};
 }
@@ -153,8 +153,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const auto& port_cores = args.ports->cores;
     const auto& topo = plan.topo;
     const uint32_t N = topo.num_chips();
-    const uint32_t RW = route_words(N);
-    const uint32_t S = static_cast<uint32_t>(t.route.logical_shape()[-1]) / RW;
+    const uint32_t S = t.xbuf.logical_shape()[-2];
     Buffer* input_buf = t.xbuf.buffer();
     Buffer* out_buf = t.packed.buffer();
     Buffer* plan_buf = t.route.buffer();
@@ -184,15 +183,21 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         batch.manifest = kDefaultBatch;
         sizes = size_for(batch);
     }
-    const auto geometry = wire::plan(N, S, encoded, space > sizes.args ? space - sizes.args : 0);
+    const auto geometry = wire::plan(N, S, encoded);
 
     const char* grid_error = worker_grid_issue(t.arena, workers, port_set);
     TT_FATAL(grid_error == nullptr, "Packed dispatch: {}", grid_error);
     TT_FATAL(
-        geometry.waves * relay::kWorkers >= S,
-        "Insufficient packed dispatch coverage for {} rows with {} waves and {} B per core",
-        S,
+        geometry.waves <= wire::kMaxWaves && geometry.pages() <= wire::kMaxPages,
+        "Packed dispatch needs {} waves and {} landing pages per worker, limits are {} and {}",
         geometry.waves,
+        geometry.pages(),
+        wire::kMaxWaves,
+        wire::kMaxPages);
+    TT_FATAL(
+        geometry.scratch_bytes() + sizes.args <= space,
+        "Packed dispatch needs {} B per worker, arena has {} B",
+        geometry.scratch_bytes() + sizes.args,
         space);
     const auto counter_cores = port_set.merge(workers);
     const auto arena_off = sizes.arena_offsets();
@@ -218,7 +223,6 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     mesh_args.insert(
         mesh_args.end(),
         {
-            {names::kWaves, geometry.waves},
             {names::kRowBytes, row_bytes},
             {names::kPayloadBytes, static_cast<uint32_t>(payload)},
             {names::kWorkerX, static_cast<uint32_t>(origin.x)},

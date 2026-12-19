@@ -467,6 +467,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
         return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
     };
+    constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1, META_CB = 6;
+    const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
     // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
     auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };
     auto rl_sb = [&](uint32_t idx) {
@@ -500,22 +502,17 @@ FlatProgramHandles add_flat_routed_expert_program(
                 seg_bytes);
         }
         // x reads on NOC1, the relays' sends on NOC0 (one RISC per NoC on a relay: dedicated-NoC mode)
-        const std::vector<CoreCoord> x_helper_cores(p.relay_cores.begin() + NR, p.relay_cores.end());
-        // the CB the reader fills with row-major chunks and the tilizer empties (x_row_major_cb), the CB of the tilized
-        // super-blocks (x_super_block_cb)
-        constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1;
-        const Options x_reader_options = with_added(
+        const Options x_options = with_added(
             options,
             {{"x_row_major_cb", X_ROW_MAJOR_CB},
+             {"x_super_block_cb", X_SUPER_BLOCK_CB},
+             {"x_meta_cb", META_CB},
              {"x_page_bytes", x_page_bytes},
              {"row_chunks_per_read_barrier", cfg.cmb_rt ? p.gather_batch() : kRmChunks / 2},
              {"token_index_arg", idx_arg}});
-        // (the helpers read / tilize all of x; the primaries only multicast it)
         const auto k_x_reader =
-            dm("x_injector_reader.cpp", x_helper_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_reader_options);
-        cp("x_injector_tilize_compute.cpp",
-           x_helper_cores,
-           with_added(options, {{"x_row_major_cb", X_ROW_MAJOR_CB}, {"x_super_block_cb", X_SUPER_BLOCK_CB}}));
+            dm("x_injector_reader.cpp", helper_relays, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_options);
+        cp("x_injector_tilize_compute.cpp", helper_relays, x_options);
         // one kernel per primary, its credits to the helpers on its own semaphore (5 / 6 there)
         std::vector<KernelHandle> k_x_injectors;
         k_x_injectors.reserve(NR);
@@ -805,19 +802,20 @@ FlatProgramHandles add_flat_routed_expert_program(
             kBf16TileBytes);
     };
     // (the read / tilize CBs on the helper relays only: the primaries read nothing - their arena there is free)
-    const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
-    if (cfg.cmb_rt) {
-        arena_cb(0, 0, p.gather_bytes(), helper_relays, xf, x_tile);
-    } else {
-        arena_cb(
-            0,
-            0,
-            kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
-            helper_relays,
-            tt::DataFormat::Float16_b,
-            p.row_segment_bytes);
-    }
-    arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, helper_relays, xf, x_tile);
+    arena_cb(
+        X_ROW_MAJOR_CB,
+        0,
+        cfg.cmb_rt ? p.gather_bytes() : kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
+        helper_relays,
+        cfg.cmb_rt ? xf : tt::DataFormat::Float16_b,
+        cfg.cmb_rt ? x_tile : p.row_segment_bytes);
+    arena_cb(
+        X_SUPER_BLOCK_CB,
+        p.super_block_offset,
+        kSbSlots * MT * p.super_block_tiles * x_tile,
+        helper_relays,
+        xf,
+        x_tile);
     arena_cb(1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, wf, w_tile);
     arena_cb(0, p.x_ring_offset, x_ring_bytes, p.gate_up_cores, xf, x_tile);
     arena_cb(3, p.h_local_offset, p.down_h_buffers * MT * p.h_tiles_per_core * h_tile, p.gate_up_cores, hf, h_tile);
@@ -844,7 +842,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         p.dynamic_counts_bytes);
     // (on the cores that run kernels: the idle / spare cores' arena is free - FlatRoutedExpertPlan::free_l1)
     const auto work_cores = p.work_cores();
-    arena_cb(6, p.schedule_page_offset, meta_bytes, work_cores, tt::DataFormat::UInt32, meta_bytes);
+    arena_cb(META_CB, p.schedule_page_offset, meta_bytes, work_cores, tt::DataFormat::UInt32, meta_bytes);
     arena_cb(7, p.dynamic_counts_offset, 4 * dyn_half, work_cores, tt::DataFormat::UInt32, 4 * dyn_half);
     return sv;
 }
