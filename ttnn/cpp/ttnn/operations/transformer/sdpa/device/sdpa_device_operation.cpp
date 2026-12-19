@@ -27,10 +27,10 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             "Non-MLA SDPA requires V tensor to be provided (Q, K, V). V tensor not provided in tensor_args.");
     }
     if (attrs.output_concat_heads) {
-        // Chunked (paged) calls write their chunk's rows: the writer places Q chunk rows by their local index.
         TT_FATAL(
-            (tensors.page_table.has_value() || !attrs.chunk_start_idx.has_value()) && !attrs.use_mla,
-            "output_concat_heads is supported for plain SDPA and chunked (paged) SDPA only");
+            !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
+                !tensors.chunk_start_idx_tensor.has_value(),
+            "output_concat_heads is supported for the plain (non-chunked, non-paged) SDPA only");
     }
 
     const Tensor& q = tensors.q;

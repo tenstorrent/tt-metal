@@ -39,10 +39,6 @@ from .model_config import Gemma4Config
 for _k in ("TTNN_GEMMA4_CHUNKED_SINGLE_Q", "TTNN_GEMMA4_CHUNKED_KV_CHAINS"):
     os.environ.setdefault(_k, "1")
 
-# chunked SDPA writes its output with the heads side by side ([1, 1, S, nh * hd], output_concat_heads: op change of
-# this branch) instead of [1, nh, S, hd] + nlp_concat_heads (one program and one DRAM round trip per layer)
-SDPA_CONCAT = os.environ.get("GEMMA4_PREFILL_SDPA_CONCAT", "1") == "1"
-
 CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
 ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
 # chunks up to this many rows use _cfg_1d. Its kernel's numerics (fused GELU: ~1 bf16 ulp) differ from minimal_matmul's,
@@ -479,14 +475,10 @@ class PrefillModel:
             program_config=self.sdpa_pc[kind],
             compute_kernel_config=self.sdpa_ck[kind],
             sliding_window_size=None if glob else cfg.window,
-            output_concat_heads=SDPA_CONCAT,
         )
         ttnn.deallocate(q)
         T.mark(f"{kind}.sdpa")
-        if not SDPA_CONCAT:
-            a2 = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(attn)
-            attn = a2
+        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         o = self._mm_ar(attn, w["wo"], RS_O_MIN)
         ttnn.deallocate(attn)
         T.mark(f"{kind}.o_mm+allreduce")

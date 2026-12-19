@@ -283,8 +283,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     std::optional<PagedCacheGeometryOverride> paged_cache_geometry,
     std::optional<uint32_t> sliding_window_size,
-    const std::optional<ttnn::Tensor>& attention_sink,
-    bool output_concat_heads) {
+    const std::optional<ttnn::Tensor>& attention_sink) {
     if (chunk_start_idx_tensor_opt.has_value()) {
         return ttnn::transformer::chunked_scaled_dot_product_attention(
             input_tensor_q,
@@ -298,8 +297,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
             compute_kernel_config,
             paged_cache_geometry,
             sliding_window_size,
-            attention_sink,
-            output_concat_heads);
+            attention_sink);
     }
     if (!chunk_start_idx_arg.has_value()) {
         throw std::runtime_error(
@@ -318,8 +316,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention_wrapper(
         compute_kernel_config,
         paged_cache_geometry,
         sliding_window_size,
-        attention_sink,
-        output_concat_heads);
+        attention_sink);
 }
 
 }  // namespace
@@ -570,11 +567,9 @@ void bind_sdpa(nb::module_& mod) {
                 at absolute position p attends to keys in (p - window, p]. Defaults to `None`.
             attention_sink (ttnn.Tensor, optional): Per-head learned sink logit [1 x nqh x 1 x 1],
                 as for `scaled_dot_product_attention`. Defaults to `None`.
-            output_concat_heads (bool): Defaults to `False`. Write the heads side by side as
-                [b x 1 x chunk_s x nqh*dh] (what `nlp_concat_heads` produces from the default layout) without that op.
 
         Returns:
-            ttnn.Tensor: the output tensor [b x nqh x s x dh] (or [b x 1 x s x nqh*dh] with output_concat_heads).
+            ttnn.Tensor: the output tensor [b x nqh x s x dh].
 
         )doc";
 
@@ -595,8 +590,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("compute_kernel_config").noconvert() = nb::none(),
         nb::arg("paged_cache_geometry").noconvert() = nb::none(),
         nb::arg("sliding_window_size") = nb::none(),
-        nb::arg("attention_sink").noconvert() = nb::none(),
-        nb::arg("output_concat_heads") = false);
+        nb::arg("attention_sink").noconvert() = nb::none());
 
     const auto* const chunked_ext_doc = R"doc(
         ``chunked_scaled_dot_product_attention`` (paged K/V, causal) with an optional additive mask and

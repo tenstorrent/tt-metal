@@ -67,9 +67,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
     // Sliding window over absolute positions (the kernels offset the window by chunk_start_idx)
     // and a per-head learned attention sink, both as in scaled_dot_product_attention.
     std::optional<uint32_t> sliding_window_size = std::nullopt,
-    const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
-    // Write the heads side by side as [b x 1 x chunk_s x nqh*dh] (what nlp_concat_heads makes of the default output).
-    bool output_concat_heads = false);
+    const std::optional<ttnn::Tensor>& attention_sink = std::nullopt);
 
 /// Flexible: chunk start index in device tensor [1] (int32). Read at runtime; use for trace.
 ttnn::Tensor chunked_scaled_dot_product_attention(
@@ -84,8 +82,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
     std::optional<operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     std::optional<uint32_t> sliding_window_size = std::nullopt,
-    const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
-    bool output_concat_heads = false);
+    const std::optional<ttnn::Tensor>& attention_sink = std::nullopt);
 
 /// Output of the *_ext / *_with_stats variants: the attention output alone, or (output, stats).
 using SdpaOutputOrWithStats = std::variant<ttnn::Tensor, std::tuple<ttnn::Tensor, ttnn::Tensor>>;
