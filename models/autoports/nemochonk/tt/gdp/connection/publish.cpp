@@ -162,15 +162,31 @@ void kernel_main() {
 #else
             const uint32_t barrier = sync;
 #endif
-            for (uint32_t j = 0; j < 2; ++j) {
-                hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
-                hdr[j]->to_noc_unicast_atomic_inc(
-                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, barrier, 0), 1, true});
+#ifdef NEMO_GDP_CAUSAL_TP
+            // Keep the first global rendezvous and every local credit check.
+            // On this streaming schedule the first CB15 pull for panel p
+            // waits for all 32 W2 writers. They have each consumed all ranks
+            // through p-d, with d=2 or 3. Those receives in turn required
+            // every peer's W2 and hence every peer's consumes through p-2d.
+            // The reuse distance of CB4 and CB53 is eight panels (> 2d).
+            static_assert(workers == 32 && links == 2 && payload_pages == 3 && NEMO_GDP_PUBLISH == 8);
+#if !defined(NEMO_LOCAL_W2) || !defined(NEMO_GDP_STREAM) || !defined(NEMO_ROW_READY) || !defined(NEMO_HEARTBEAT_LEAD)
+#error Causal TP requires the direct streaming GDP sender
+#endif
+            if (signal_row < links)
+#endif
+            {
+                for (uint32_t j = 0; j < 2; ++j) {
+                    hdr[j]->to_chip_multicast(
+                        tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
+                    hdr[j]->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+                        safe_get_noc_addr(sx, sy, barrier, 0), 1, true});
+                }
+                fwd.wait_for_empty_write_slot();
+                fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
+                bwd.wait_for_empty_write_slot();
+                bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
             }
-            fwd.wait_for_empty_write_slot();
-            fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
-            bwd.wait_for_empty_write_slot();
-            bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
 #ifdef NEMO_MOE_SENDER_STALLS
             stamps.sent();
 #endif
@@ -189,7 +205,7 @@ void kernel_main() {
             const uint32_t epoch = i / links / burst;
             ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(epoch % 2 ? alternate : sync);
             const uint32_t arrived = 3 * (1 + epoch / 2);
-            const bool last = (epoch + 2) * burst * links + link >= rows;
+            [[maybe_unused]] const bool last = (epoch + 2) * burst * links + link >= rows;
 #else
             const uint32_t epoch = (i / links) / burst + 1;
             const uint32_t arrived = 3 * epoch;
@@ -198,6 +214,12 @@ void kernel_main() {
 #ifdef NEMO_MOE_SENDER_STALLS
             stamps.waiting(i);
 #endif
+#ifdef NEMO_GDP_CAUSAL_TP
+            if (epoch == 0) {
+                noc_semaphore_wait_min(ready, arrived);
+                noc_semaphore_set(ready, 0);
+            }
+#else
             noc_semaphore_wait_min(ready, arrived);
 #ifdef NEMO_MOE_SENDER_STALLS
             stamps.heartbeat();
@@ -205,6 +227,7 @@ void kernel_main() {
             if (last) {
                 noc_semaphore_set(ready, 0);
             }
+#endif
 #ifdef NEMO_MOE_LOCAL_DELIVERY
             // Authorize local delivery only after the original credits
             // and heartbeat. One record per 32 link rows. CB15 is the
@@ -262,24 +285,30 @@ void kernel_main() {
 #endif
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
-#ifdef NEMO_MOE_HEADERS
+#if defined(NEMO_MOE_HEADERS) || defined(NEMO_GDP_HEADERS)
             // On the two *senders*, CB4 mirrors the address of each helper's
             // receive ring. Only helpers receive payloads. Use the sender's
             // private storage for disjoint packet headers. Heartbeats keep
             // the two packet-pool entries and their blocking send.
+#ifdef NEMO_GDP_HEADERS
+            static_assert(workers == 32 && links == 2 && NEMO_GDP_PUBLISH == 8 && payload_bytes == 6144);
+            constexpr bool persistent = true;
+#else
             static_assert(workers == 16 && links == 2 && NEMO_MOE_WINDOW == 128 && batch == 4 && payload_bytes == 8192);
             static_assert(NEMO_MOE_HEADERS == 1 || NEMO_MOE_HEADERS == 2);
+            constexpr bool persistent = NEMO_MOE_HEADERS == 2;
+#endif
             constexpr uint32_t parts = (payload_bytes + chunk - 1) / chunk;
-            constexpr uint32_t period = NEMO_MOE_HEADERS == 1 ? batch * links : workers * 16;
+            constexpr uint32_t period = persistent ? workers * 16 : batch * links;
             static_assert(chunk >= 2048 && chunk % 2048 == 0);
             static_assert(period / links * parts * 2 * sizeof(PACKET_HEADER_TYPE) <= 16 * 4 * payload_bytes);
             uint32_t packet = (i % period) / links * parts + offset / chunk;
             auto data = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(get_write_ptr(4)) + 2 * packet;
             volatile PACKET_HEADER_TYPE* pair[2] = {data, data + 1};
-            // Mode 1 rewrites only after the batch write barrier. Mode 2
-            // never rewrites: helper, slot, signal, size and direction
-            // repeat every 256 rows, including a partial last packet.
-            if (NEMO_MOE_HEADERS == 1 || i < period) {
+            // Persistent headers repeat after 256 MoE or 512 GDP rows.
+            // Helper, slot, signal, size and direction are identical.
+            // Otherwise rewrite only after the batch write barrier.
+            if (!persistent || i < period) {
 #else
             auto& pair = hdr;
             noc_async_writes_flushed();

@@ -930,6 +930,8 @@ class ProjectionPair:
                         if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64):
                             edge.mix_between = bool(self.mode & (1 << 67))
                             edge.defer_direct = bool(self.mode & (1 << 68))
+                            edge.causal_tp = bool(self.mode & (1 << 78))
+                            edge.tp_headers = bool(self.mode & (1 << 79))
                             # Split every 6144-byte normalized X run across
                             # two or three helpers. Only the two DM kernels
                             # need to know the resulting placement in CB52.

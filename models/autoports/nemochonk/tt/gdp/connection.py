@@ -115,6 +115,8 @@ class Boundary:
         self.entry_ahead = False
         self.mix_between = False
         self.defer_direct = False
+        self.causal_tp = False
+        self.tp_headers = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -229,6 +231,13 @@ class Boundary:
             else:
                 assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
             assert self.heartbeat_lead % self.publish_rows == 0
+        if self.causal_tp or self.tp_headers:
+            # W2 p is always after every helper's TP p-2 or p-3.
+            # Require one W2 per panel and complete direct rank slots.
+            assert rows == 4096 and self.streaming and self.entry and self.exit and self.local_w2
+            assert self.pair_entry and self.pull_rows == self.publish_rows == 8
+            assert self.heartbeat_lead in (8, 16, 24) and self.depth == 16
+            assert not self.mix_between and not self.combine_pipeline and not self.sync.counters
         if self.sync.x_stripes:
             assert self.sync.x_stripes in (2, 3) and rows == 4096 and self.streaming
             assert self.entry and self.exit and self.blocks and self.stateful_x and self.pair_entry
@@ -398,6 +407,10 @@ class Boundary:
             program = ttnn.MeshProgramDescriptor()
             if self.heartbeat_lead:
                 stream_flags.append(("NEMO_HEARTBEAT_LEAD", str(self.heartbeat_lead)))
+            if self.causal_tp:
+                stream_flags.append(("NEMO_GDP_CAUSAL_TP", "1"))
+            if self.tp_headers:
+                stream_flags.append(("NEMO_GDP_HEADERS", "1"))
             destinations = coords(self.mesh, self.helpers)
             if self.local_w2:
                 stream_flags.append(("NEMO_LOCAL_W2", "1"))
