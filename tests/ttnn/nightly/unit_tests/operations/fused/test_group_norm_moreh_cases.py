@@ -137,8 +137,6 @@ def test_group_norm_mean_rstd_memory_config(N, C, num_groups, H, W, memory_confi
 
 @pytest.mark.parametrize("offset", [50.0, 500.0])
 def test_group_norm_mean_far_from_zero(offset, device):
-    if device.arch() == ttnn.device.Arch.QUASAR:
-        pytest.skip("group_norm with use_welford=True is not supported on Quasar")
     torch.manual_seed(0)
     N, C, H, W, num_groups = 2, 32, 64, 64, 8
     x = (torch.randn(N, C, H, W) + offset).bfloat16().float()

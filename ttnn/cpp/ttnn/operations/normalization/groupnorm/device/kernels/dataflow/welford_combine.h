@@ -15,6 +15,28 @@
 #include <type_traits>
 
 #include "api/numeric/bfloat16.h"
+#if !defined(ARCH_QUASAR)
+// ckernel::load_blocking is WH/BH only. On Quasar, ckernel.h fails to build from a data-movement kernel
+// (it needs COMPILE_FOR_TRISC) and has no load_blocking.
+#include "ckernel.h"
+#endif
+
+/**
+ * @brief Make sure a RISC-V store to L1 has landed before the NoC (or another core) reads it.
+ *
+ * A store can retire before it reaches L1. On WH/BH, reading the word back with load_blocking waits for
+ * it. On Quasar the DFB pointers are the uncached L1 alias, so the stores already go to L1, and a fence
+ * orders them before the NoC command or semaphore write that follows.
+ */
+template <typename T>
+inline void welford_store_drain(volatile T* ptr) {
+#if defined(ARCH_QUASAR)
+    (void)ptr;
+    __asm__ __volatile__("fence" ::: "memory");
+#else
+    (void)ckernel::load_blocking(ptr);
+#endif
+}
 
 /**
  * @brief Struct to hold Welford stats for a single subgroup (mean, variance, count).
