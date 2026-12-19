@@ -220,6 +220,7 @@ DB_SCHEMA = [
     Column("blaze_compat", "bool", True, "configuration"),
     Column("chunk_base", "int64", True, "configuration"),
     Column("chunk_base_mode", "string", True, "configuration"),
+    Column("copy_only", "bool", True, "configuration"),
     Column("core_id", "int64", True, "configuration"),
     Column("cumsum_compensated", "bool", True, "configuration"),
     Column("first_chunk", "int64", True, "configuration"),
