@@ -27,6 +27,7 @@ from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, mat
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge, sum_parts
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
+    MAX_K_PIECES,
     RefinerWindowLayout,
     refiner_window_attention,
     window_k_chunk,
@@ -65,7 +66,7 @@ LATENT, N_TEXT = (16, 16, 24), 100
     [
         pytest.param(LATENT, N_TEXT, id="test-size"),
         pytest.param((63, 68, 120), 512, id="1088x1920", marks=FULL_SIZE),
-        # a prompt past 2,048 tokens (the reference repo's sample 1 with the image hint): 512-row K chunks
+        # a prompt past 2,048 tokens (the reference repo's sample 1 with the image hint): 260 K pieces per shard
         pytest.param((63, 68, 120), 2525, id="1088x1920-text2525", marks=FULL_SIZE),
     ],
 )
@@ -118,12 +119,12 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
 
 
 def test_window_k_chunk():
-    """Full size: 256-row K chunks up to 2,048 text tokens (the text bucket's blocks), 512-row ones past that."""
-    for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 512), (2525, 512), (7000, 512)):
+    """Full size: 256-row K chunks at every prompt length (past 2,048 text tokens a shard takes 260 pieces)."""
+    for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 256), (2525, 256), (7000, 256)):
         g = ref.RefinerWindowGeometry((63, 68, 120), tr.BLOCK_SIZES, tr.RADIUS, n_text)
         lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
         got = window_k_chunk(lay.rows_per_shard, tr.K_CHUNK)
-        assert got == k_chunk and lay.rows_per_shard // got <= 256, (n_text, lay.rows_per_shard, got)
+        assert got == k_chunk and lay.rows_per_shard // got <= MAX_K_PIECES, (n_text, lay.rows_per_shard, got)
 
 
 def test_window_layout():

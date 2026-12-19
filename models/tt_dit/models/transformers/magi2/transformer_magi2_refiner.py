@@ -57,7 +57,7 @@ VIDEO, TEXT = 0, 2  # modality ids (no audio tokens in the refiner)
 NUM_LAYERS = 30
 # configs/magi2_refiner.json attn_config: 8x4x4 window blocks, grid mode, radius 2 on each axis.
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
-K_CHUNK = 256  # the window attention's K chunk (larger only where a shard would need more than 256: window_k_chunk)
+K_CHUNK = 256  # the window attention's K chunk (larger only where a shard would need more than 512: window_k_chunk)
 # Fabric buffers per channel of the all-gather matmuls' muxes (the last core row): 16 keeps their circular buffers
 # (6 channels x 16 x 8 KB) below the window attention's L1 semaphores on that row; 24 reaches past them.
 AG_MUX_BUFFERS = 16
@@ -429,7 +429,7 @@ class RefinerSequence:
         text_rows = text_rows or text_slots(n_text)
         assert n_text <= text_rows, (n_text, text_rows)
         self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_rows // BLOCK))
-        self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 up to 2,048 text tokens at full size
+        self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 at full size
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row

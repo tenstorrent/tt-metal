@@ -1013,7 +1013,7 @@ def test_refiner_uncond_layouts(mesh_device):
     gen = torch.Generator().manual_seed(4)
     model, cfg = pipe.refiner, pipe.config
     thw = pipe.refiner_latent_shape(latent.shape[2])
-    for n in (2525, 7000):
+    for n in (2064, 7000):
         txt = (torch.randn(n, 5120, generator=gen) * 0.5).bfloat16()
         for equal in (False, True):
             pipe.refiner_config.equal_layouts = equal
@@ -1041,7 +1041,7 @@ def test_refiner_uncond_layouts(mesh_device):
         pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
         logger.info(f"UNCOND LAYOUT {n} tokens: uncond velocity own vs cond layout: PCC {pcc:.7f}, max diff "
                     f"{(a - b).abs().max():.3g}, equal {torch.equal(a, b)}")  # fmt: skip
-    pipe.refiner_config.equal_layouts = False
+    pipe.refiner_config.equal_layouts = True
 
 
 @MESH_PRODUCTION
