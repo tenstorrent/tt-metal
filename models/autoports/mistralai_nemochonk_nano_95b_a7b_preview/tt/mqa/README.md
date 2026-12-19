@@ -317,7 +317,10 @@ partials), e.g. a per-chip top-2048 candidate set merged in one exchange.
 - Host emulation (scratchpad lb/emu_mix.py, 10 dense rows, G=2 1x2, LSCALE): O, l~, W and the chip weights in bf16
   plus P in tf32 give max |gain-1| 1.9e-4 and rel 0.0028: the combine's mix-weight rounding is not the cause (an
   l / W hi-lo split would buy <= 2e-4; not built). The device's rel 0.0059 is ~2x the emulation's: an unmodelled
-  stage error. Next: the dbgo stage dumps on this row (MQA_DBGO_TMAX=2048: core partial, combiner, leader inputs).
+  stage error. Over the 32 dense B=16 rows-layout rows of mqa_l1t (G=2), the emulation including the output's bf16
+  chip rows and 1+6-bit rounding: std(gain-1) 1.74e-4, max 4.0e-4 (output rounding alone 1.16e-4 / 3.0e-4); device
+  2.57e-4 / 7.8e-4. Unexplained ~1.9e-4 std. Next: the dbgo stage dumps on this row (MQA_DBGO_TMAX=2048: core
+  partial, combiner, leader inputs; mqa_diag).
 - Rule incident (own): host emulation scripts imported tt.mqa.golden, whose package __init__ imports cache -> ttnn
   (05:29Z, and earlier host_kln_emu runs); no device opened (l1ctx3 running then passed). Scripts now stub the package
   and assert "ttnn" not in sys.modules.
