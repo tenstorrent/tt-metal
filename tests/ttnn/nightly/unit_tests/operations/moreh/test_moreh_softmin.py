@@ -52,19 +52,22 @@ def run_moreh_softmin_test(
 
     torch_output = F.softmin(torch_input, dim)
 
-    if use_optional_output_tensor == True:
-        optional_output = ttnn.from_torch(torch_input, dtype=ttnn_dtype, layout=layout, device=device)
-        ttnn_output = ttnn.operations.moreh.softmin(ttnn_input, dim, output_tensor=optional_output)
-    elif compute_kernel_options is not None:
-        compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
-        if strategy is None:
-            ttnn_output = ttnn.operations.moreh.softmin(ttnn_input, dim, compute_kernel_config=compute_kernel_config)
+    with pytest.warns(FutureWarning, match="moreh_softmin"):
+        if use_optional_output_tensor == True:
+            optional_output = ttnn.from_torch(torch_input, dtype=ttnn_dtype, layout=layout, device=device)
+            ttnn_output = ttnn.operations.moreh.softmin(ttnn_input, dim, output_tensor=optional_output)
+        elif compute_kernel_options is not None:
+            compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
+            if strategy is None:
+                ttnn_output = ttnn.operations.moreh.softmin(
+                    ttnn_input, dim, compute_kernel_config=compute_kernel_config
+                )
+            else:
+                ttnn_output = ttnn.operations.moreh.softmin(
+                    ttnn_input, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
+                )
         else:
-            ttnn_output = ttnn.operations.moreh.softmin(
-                ttnn_input, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
-            )
-    else:
-        ttnn_output = ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)
+            ttnn_output = ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)
 
     ttnn_output = ttnn.to_torch(ttnn_output).to(torch_dtype)
 
@@ -105,21 +108,24 @@ def run_moreh_softmin_backward_test(
 
     torch_y.backward(torch_dy)
 
-    if use_optional_output_tensor == True:
-        optional_output = ttnn.from_torch(torch_dy, dtype=ttnn_dtype, layout=layout, device=device)
-        ttnn_output = ttnn.operations.moreh.softmin_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=optional_output)
-    elif compute_kernel_options is not None:
-        compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
-        if strategy is None:
+    with pytest.warns(FutureWarning, match="moreh_softmin_backward"):
+        if use_optional_output_tensor == True:
+            optional_output = ttnn.from_torch(torch_dy, dtype=ttnn_dtype, layout=layout, device=device)
             ttnn_output = ttnn.operations.moreh.softmin_backward(
-                ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config
+                ttnn_y, ttnn_dy, dim, input_grad_tensor=optional_output
             )
+        elif compute_kernel_options is not None:
+            compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
+            if strategy is None:
+                ttnn_output = ttnn.operations.moreh.softmin_backward(
+                    ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config
+                )
+            else:
+                ttnn_output = ttnn.operations.moreh.softmin_backward(
+                    ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
+                )
         else:
-            ttnn_output = ttnn.operations.moreh.softmin_backward(
-                ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
-            )
-    else:
-        ttnn_output = ttnn.operations.moreh.softmin_backward(ttnn_y, ttnn_dy, dim, strategy=strategy)
+            ttnn_output = ttnn.operations.moreh.softmin_backward(ttnn_y, ttnn_dy, dim, strategy=strategy)
 
     ttnn_output = ttnn.to_torch(ttnn_output).to(torch_dtype)
 
@@ -229,7 +235,10 @@ def test_softmin_large_last_tile_subtracts_max(shape, dim, strategy, device):
 
     torch_output = F.softmin(torch_input, dim)
     ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    ttnn_output = ttnn.to_torch(ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)).to(torch.bfloat16)
+    with pytest.warns(FutureWarning, match="moreh_softmin"):
+        ttnn_output = ttnn.to_torch(ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)).to(
+            torch.bfloat16
+        )
 
     # atol=0.05 would accept an all-zero output on the constant (1/32) case.
     passing, out = comp_allclose_and_pcc(torch_output, ttnn_output, rtol=0.02, atol=1e-3)
@@ -636,12 +645,13 @@ def test_softmin_special_value_in_row(shape, dim, strategy, plant_pos, compute_k
     torch_input[tuple(plant_idx)] = special_value
 
     ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    ttnn_output = ttnn.operations.moreh.softmin(
-        ttnn_input,
-        dim,
-        strategy=strategy,
-        compute_kernel_config=get_compute_kernel_options(compute_kernel_options),
-    )
+    with pytest.warns(FutureWarning, match="moreh_softmin"):
+        ttnn_output = ttnn.operations.moreh.softmin(
+            ttnn_input,
+            dim,
+            strategy=strategy,
+            compute_kernel_config=get_compute_kernel_options(compute_kernel_options),
+        )
     ttnn_output = ttnn.to_torch(ttnn_output).to(torch.bfloat16)
 
     actual = ttnn_output.float()
@@ -702,7 +712,8 @@ def test_softmin_bfloat8_b_intermediates(shape, dim, strategy, device):
     rounded = ttnn.to_torch(ttnn.from_torch(torch_output, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
     rounding_floor = (rounded - torch_output).abs().max()
 
-    ttnn_output = ttnn.to_torch(ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)).float()
+    with pytest.warns(FutureWarning, match="moreh_softmin"):
+        ttnn_output = ttnn.to_torch(ttnn.operations.moreh.softmin(ttnn_input, dim, strategy=strategy)).float()
 
     passing, out = comp_allclose_and_pcc(torch_output, ttnn_output, rtol=0, atol=16 * rounding_floor)
     logger.debug(out)
