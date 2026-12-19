@@ -64,7 +64,45 @@ def stripe_timeline(stats, visit, batch, blocks, variant):
             print("stripe pack", visit, batch, "mlp" if mlp else "front", times)
 
 
-def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
+def decode_words(words, visit, variant):
+    # Each worker records its own stripe, two FP32 terms, final QKV
+    # and pre-TP WO. The first 24 also export one context tile each.
+    groups = 3 if 18 <= visit < 42 or VISITS[visit] % 6 == 5 else 1
+    stripe = words[:, : 24 * groups, 1024:1120].contiguous().view(torch.int16)
+    qkv = words[:, :70, 1120:1152].view(torch.float32)
+    raw = words[:, :70, 1152:1408].view(torch.float32).reshape(4, 70, 4, 4, 16)
+    if "INK_FOLD_QKV" in variant:
+        a, b, c, d = raw.unbind(3)
+        pair = torch.sub if "INK_QKV_SIGNS" in variant else torch.add
+        terms = pair(a, b) + pair(c, d)
+    else:
+        terms = raw[:, :, :, 0]
+    high, low = terms.reshape(4, 70, 2, 32).unbind(2)
+    if "INK_HALF_QKV" in variant:
+        high = high * 2**-21
+        low = low * (2**-28 if "INK_SIX_QKV" in variant else 2**-31)
+    context = words[:, :24, 1408:1472].reshape(4, 24, 4, 16)[..., :8].contiguous().view(torch.int16)
+    wo = words[:, :, 1472:1504].view(torch.float32)
+    return dict(stripe=stripe, high=high, low=low, qkv=qkv, context=context, wo=wo)
+
+
+def compare_words(reference, current, visit):
+    if not reference:
+        reference.update(current)
+    for name, tensor in current.items():
+        original = reference[name]
+        changed = tensor != original
+        if tensor.is_floating_point():
+            changed = tensor.view(torch.int32) != original.view(torch.int32)
+        counts = changed.flatten(1).sum(1).tolist()
+        locations = changed.nonzero()[:3].tolist()
+        print("qkv_words", visit, name, "changed per rank", counts, "first", locations, flush=True)
+    torch.testing.assert_close(current["high"] + current["low"], current["qkv"], atol=0, rtol=0)
+    for name, tensor in current.items():
+        torch.testing.assert_close(tensor, reference[name], atol=0, rtol=0, msg=lambda err: f"{name} {err}")
+
+
+def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False, qkv_words=None):
     mesh = fabric.mesh
     batch = fabric.valid_rows
     chunk = batch > 1
@@ -101,6 +139,41 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
     run()
     ttnn.synchronize_device(mesh)
     print("finished", visit, batch)
+    if qkv_words is not None:
+        required = {
+            "INK_STRIPE",
+            "INK_PULL_STRIPES",
+            "INK_STRIPE_LINEAR",
+            "INK_LOCAL_QKV",
+            "INK_LOW_QKV",
+            "INKLING_LOW_WO",
+        }
+        if batch != 1 or not required.issubset(variant):
+            raise ValueError("Word capture requires B1 linear, pulled stripes and corrected local QKV and WO")
+        initial = [torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(dev)]) for dev in (residual, output)]
+        stats = allocate(mesh, [72, 2048], ttnn.uint32)
+        traced, measured = descriptor(
+            fabric,
+            visit,
+            weights,
+            states,
+            prior,
+            positions,
+            pages,
+            cache,
+            residual,
+            output,
+            chunk=chunk,
+            stats=stats,
+            variant=(*variant, "INK_QKV_WORDS"),
+        )
+        ttnn.generic_op(traced, measured)
+        ttnn.synchronize_device(mesh)
+        words = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(stats)])
+        compare_words(qkv_words, decode_words(words, visit, variant), visit)
+        for dev, first in zip((residual, output), initial):
+            for t, expected in zip(ttnn.get_device_tensors(dev), first):
+                torch.testing.assert_close(ttnn.to_torch(t), expected, atol=0, rtol=0)
     samples = []
     for name, dev in (("residual", residual), ("output", output)):
         expect = d[name][:batch]
@@ -189,6 +262,7 @@ if __name__ == "__main__":
     ap.add_argument("--half-wo", action="store_true", help="Upload the scaled binary16 WO bank")
     ap.add_argument("--half-qkv", action="store_true", help="Upload scaled QKV and apply the graph schedule")
     ap.add_argument("--scheduled", action="store_true", help="Apply the graph schedule to each batch and visit")
+    ap.add_argument("--qkv-words", action="store_true", help="Compare B1 stripes, QKV terms, context and pre-TP WO")
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
         "--stripe-profile-space",
@@ -242,7 +316,7 @@ if __name__ == "__main__":
                 paired="INK_LOW_REL" in args.variant,
                 signs="INK_TP_SIGNS" in args.variant,
             )
-            if args.half_qkv:
+            if args.half_qkv or (args.qkv_words and "INK_QKV_SIGNS" in args.variant):
                 from ..packing import projection
                 from .planes import half_weights, signed_projection
 
@@ -251,8 +325,10 @@ if __name__ == "__main__":
                 if "INK_QKV_SIGNS" in args.variant:
                     banks = [signed_projection(bank) for bank in banks]
                     weights["qkv_signs"] = True
-                weights["qkv"] = put(mesh, [half_weights(bank) for bank in banks], tile=True)
-                weights["half_qkv"] = True
+                if args.half_qkv:
+                    banks = [half_weights(bank) for bank in banks]
+                    weights["half_qkv"] = True
+                weights["qkv"] = put(mesh, banks, tile=True)
                 if not 6 <= VISITS[visit] < 18:
                     weights["controllers"] = weights["qkv"]
             if args.half_wo:
@@ -273,6 +349,7 @@ if __name__ == "__main__":
                 configure_layer(mesh, ckpt, VISITS[visit], weights, args.dense_planes)
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
+            qkv_words = {} if args.qkv_words else None
             samples = [
                 check(
                     fabric,
@@ -281,6 +358,7 @@ if __name__ == "__main__":
                     visit,
                     probe_variant(args, visit, fabric.valid_rows),
                     stripe_profile=args.stripe_profile,
+                    qkv_words=qkv_words,
                 )
                 for fabric in fabrics
             ]
@@ -300,6 +378,7 @@ if __name__ == "__main__":
                         visit,
                         probe_variant(args, visit, fabric.valid_rows, candidate),
                         stripe_profile=args.stripe_profile,
+                        qkv_words=qkv_words,
                     )
                     for a, b in zip(original, result):
                         torch.testing.assert_close(a, b, atol=0, rtol=0)

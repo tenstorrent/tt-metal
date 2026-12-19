@@ -544,6 +544,26 @@ void kernel_main() {
         }
         mark(2);
     }
+#if defined(INK_PROFILE) && defined(INK_QKV_WORDS)
+    // The upper half of this probe's 8 KiB stats page is independent
+    // of CB42. At CB16 publication, CB17 has retired but cannot be
+    // overwritten until attention completes. Both are single pages.
+    constexpr auto words_args = TensorAccessorArgs<f.next_compile_time_args_offset()>();
+    const auto words = TensorAccessor(words_args, get_arg_val<uint32_t>(args + 27));
+    const auto snapshot = words.get_noc_addr(p.worker, 4096);
+    if (p.worker < 24 * p.groups()) {
+        noc_async_write<384>(DataflowBuffer(7).get_read_ptr(), snapshot, 384);
+    }
+    if (p.worker < 70) {
+        for (unsigned j = 0; j < 2; ++j) {
+            noc_async_write<64>(DataflowBuffer(16).get_read_ptr() + j * 1024, snapshot + 384 + j * 64, 64);
+        }
+        for (unsigned j = 0; j < 4; ++j) {
+            noc_async_write<256>(DataflowBuffer(17).get_read_ptr() + j * 1024, snapshot + 512 + j * 256, 256);
+        }
+    }
+    noc_async_write_barrier();
+#endif
     attn::prologue_write(grid, p.rows, raw, kv, p.chunk);
     mark(3);
 #ifdef INKLING_DUAL_KV
@@ -558,6 +578,20 @@ void kernel_main() {
     if constexpr (profile) {
         DataflowBuffer(16).wait_front(1);
     }
+#if defined(INK_PROFILE) && defined(INK_QKV_WORDS)
+    // Sample one copy of every multicast context tile. Include both
+    // corrected terms and each rank's local WO row before TP reduction.
+    if (p.worker < 24) {
+        const auto context = DataflowBuffer(3).get_read_ptr() + p.worker * 2048;
+        for (unsigned j = 0; j < 4; ++j) {
+            noc_async_write<32>(context + j * 512, snapshot + 1536 + j * 64, 32);
+        }
+    }
+    for (unsigned j = 0; j < 2; ++j) {
+        noc_async_write<64>(DataflowBuffer(16).get_read_ptr() + j * 1024, snapshot + 1792 + j * 64, 64);
+    }
+    noc_async_write_barrier();
+#endif
     mark(5);
     fabric_writer(link);
     mark(6);

@@ -1330,3 +1330,49 @@ and 4.58 µs against the 25.45 µs weight-mask stage.
 | 4 | 16.89 | 17.05 | 16.73 | 17.16 |
 | 8 | 18.00 | 19.05 | 17.50 | 18.61 |
 | 16 | 21.45 | 22.39 | 20.87 | 22.31 |
+
+## Signed scaled replay with direct controller weights
+
+Log `ba4001e329-1797649144`, 0.0073 device h. The e1d2907e9e options
+with INK_CTRL_UP_INPUT and the new --half-qkv upload completed at B1
+on visits 18 and 23. All six comparisons matched across ranks and
+trace replays. Compared with the FP32 reference, the residual and
+output errors were 1.637 and 1.301 ppm at 18, then 0.506 and 2.641
+ppm at 23. Keeping the down and WO folds, the complete decoder visit
+took the following times in µs.
+
+| Visit | UP_INPUT | + UP_VECTOR | + UP_BLOCK | + both |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | 304.44 | 309.51 | 301.84 | 308.88 |
+| 23 | 304.71 | 308.18 | 309.80 | 314.55 |
+
+The plain input-mask path was fastest on average. This test exercised
+the signed, folded and scaled QKV path. It compared each input mask
+variant with the others and with FP32, avoiding the stalled weight-mask
+configuration. A separate ordinary B1–16 trial compares both schedules
+directly. Estimate another 0.03 agent h and 0.02 device h.
+
+The isolated decoder probe now accepts --scheduled for any weight
+format. Apply the graph's width selection and then its visit selection
+to the full option set for each comparison. Direct mode stays the
+default for existing commands. Host checks covered the e055f7dd3a
+command's five visits, four widths and four schedules with and without
+selection. Of the 160 checks, the scheduled group retained compact
+reading at widths 2 and 4 and discarded it at 8 and 16. Head prefetch
+remained selected when requested at all four widths. About 0.025
+agent h for the extra option and the two analyses.
+
+## Localizing B1 projection differences
+
+The --qkv-words probe captures an additional measured run, including
+the initial linear stripes, both FP32 terms of the QKV projection,
+their sum, one copy of each context tile and the rank-local WO output
+before reduction. Each writer uses the upper half of an 8 KiB stats
+page. Total capture traffic is at most 1,920 bytes per worker, or
+138,240 bytes per rank, with two write barriers. This run does not
+contribute to the ordinary latency estimate. Every instrumented output
+must match its ordinary run. For folded QKV the host replays each
+group of four partials in FP32 with the same pairwise signs and scales
+before comparing with the streamed kernel. Six synthetic replay tests
+covered both sign conventions and BF16 plus both scaled variants.
+Estimate 0.15 agent h and 0.03 device h including the first comparison.
