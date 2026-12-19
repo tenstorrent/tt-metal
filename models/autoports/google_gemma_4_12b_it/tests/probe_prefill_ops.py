@@ -144,10 +144,11 @@ def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600, approx=False, acc=True
 
     try:
         o = back(f(), mesh)[0]
-        ref = ref_attn(q, Kf, Vf, start, win)
+        # GB_NOREF=1: timing only (the fp32 reference of a long prefix does not fit host RAM)
+        p = pcc(o, ref_attn(q, Kf, Vf, start, win)) if os.environ.get("GB_NOREF") != "1" else float("nan")
         t = tm(f, mesh, 3)
         print(
-            f"SDPA {kind} start={start} S={S} qc={qc} kc={kc}: {t*1e3:.2f} ms pcc {pcc(o, ref):.5f} nan {o.isnan().any().item()}",
+            f"SDPA {kind} start={start} S={S} qc={qc} kc={kc}: {t*1e3:.2f} ms pcc {p:.5f} nan {o.isnan().any().item()}",
             flush=True,
         )
     except Exception as e:
@@ -536,7 +537,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "gbound":
             if os.environ.get("GB_CFGS"):  # start:S:qc:kc,...
                 cfgs = [tuple(map(int, c.split(":"))) for c in os.environ["GB_CFGS"].split(",")]
             for start, S, qc, kc in cfgs:
-                probe_sdpa(mesh, "global", start, S, qc, kc, nblocks=140, acc=True)
+                probe_sdpa(mesh, "global", start, S, qc, kc, nblocks=max(140, (start + S) // 256 + 4), acc=True)
         else:
             for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
                 probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, acc=True)
