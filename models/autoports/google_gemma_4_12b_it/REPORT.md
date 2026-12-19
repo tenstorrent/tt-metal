@@ -459,6 +459,14 @@ next to this file.
   and speed second (−5% at 4096, −2% at 32768, +4% at 262144). The narrowing alone is bit-exact; HiFi3 alone is the
   best at long context; the fused epilogue alone at HiFi2 is worse (it removes a q/k gain bias that offset an SDPA
   bias), so it ships only with HiFi3.
+  The long32k difference is one position (33069, where fp32 itself gives the actual token 1.5%): without it the
+  package is 0.0062 vs 0.0051 for the ttnn chain at HiFi3; the spike follows the fused epilogue at every SDPA
+  precision (P30–P32). `GEMMA4_PREFILL_PF_QKV=0` removes it at ~+5% prefill time at 4096; kept on for the agentic gain.
+- fp32 online-softmax state in prefill SDPA (`GEMMA4_PREFILL_SDPA_FP32_STATE`) off: it removes the stock kernel's
+  +4.5% output bias at 32K (measured on device) but costs +13% prefill wall at 4096 and +25% at 32K (needs q64 to fit
+  L1) and gives NaN on sliding calls (limited to full layers).
+- Denied action, recorded: at 13:36Z on 12-19 a command of mine that began with a stray `git pull` was refused by
+  the permission classifier; the branch is local-only, so the pull was dropped and not retried in any form.
 - The release commit is ab8a44d1adb. The long evals (GPQA-198 ×2, tau2) ran on 8a9995326e1 / 71997481125 /
   3aba253de15, before the prefill package; the package's effect on them is bounded by the KL tables in section 4,
   and GPQA-10 on the release commit (7/10) is within the interval of the earlier GPQA-10 runs.
