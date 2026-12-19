@@ -153,7 +153,11 @@ PipePlan plan_pipe(const PipeShape& s) {
             const double gm_all = rt + std::max(double(s.R) * step + mcb, double(s.R) * mcb) + noc::lat_oneway(H);
             const double gm0 = rt + step + mcb + noc::lat_oneway(H);
             const double gm_res = std::max(gm0 + comp, gm_all + c_block) + pack;
-            const bool take = s.force_gmc >= 0 ? s.force_gmc == 1 : (gm_res <= res_cyc && gm_all <= in0_cyc);
+            // (Galaxy 295893: priced ahead of the direct gather on tg_ff2, measured behind it, 1.017 vs 1.0131 of
+            // tt-metal, with the layer bound by the dram_prefetcher: the mechanism by which the gather's timing moves
+            // the producer is not priced. Until it is, GMC is the A/B hook's only: DESIGN.md 2.88, section 4 GCB6-1)
+            (void)gm_res;
+            const bool take = s.force_gmc == 1;
             if (take) {
                 p.in0_gmc = 1;
                 in0_cyc = gm_all;

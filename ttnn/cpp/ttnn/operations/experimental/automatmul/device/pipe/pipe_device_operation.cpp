@@ -1031,8 +1031,17 @@ Tensor pipe_matmul(
         }
     }
     attrs.plan = plan_pipe(s);
-    if (const auto w = debug::get("PIPE_WIN"); w.has_value()) {  // GCB6 A/B hook: pipe_in1's window forced (1 or 2)
-        attrs.plan.win = *w == "1" ? 1u : 2u;
+    if (const auto w = debug::get("PIPE_WIN"); w.has_value()) {  // GCB6 A/B hook: pipe_in1's window forced (1, 2, or
+        // all: the whole layer held and acked once compute is done, tt-metal's K-order gather consumer; a ring that holds
+        // the layer only)
+        if (*w == "all") {
+            if (s.ring_blocks < s.NB) {
+                refuse("PIPE_WIN=all needs a pipe ring that holds the whole layer");
+            }
+            attrs.plan.win = s.NB;
+        } else {
+            attrs.plan.win = *w == "1" ? 1u : 2u;
+        }
     }
     attrs.workers = workers;
     attrs.prefetcher_pipes = pipes;
