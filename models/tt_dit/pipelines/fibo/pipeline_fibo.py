@@ -25,7 +25,13 @@ from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, submesh_s
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.fibo.text_encoder import TextEncoder
 from models.tt_dit.pipelines.fibo.vlm import Vlm, clean
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    build_pipeline_config,
+    fabric_config_for,
+    finish_device_params,
+)
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.mesh import reshape_for_factor
 from models.tt_dit.utils.tensor import from_torch, from_torch_to_devices
@@ -72,6 +78,7 @@ _PHOTO_NEGATIVE_PROMPT = "{'style_medium':'digital illustration','artistic_style
 #
 # ``sequence_lengths`` are the prompt lengths the encoder and the transformer are traced at; each
 # must be divisible by sp * 128.
+# Differences from BASE_PIPELINE_CONFIG_WH / _BH.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): {
         "cfg": (2, 1),
@@ -82,7 +89,6 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 0,
         "vae_w_axis": 1,
         "vlm_tp": (4, 0),
-        "num_links": 1,
         "sequence_lengths": (1024, 2048),
     },
 }
@@ -97,19 +103,16 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 0,
         "vae_w_axis": 1,
         "vlm_tp": (2, 0),
-        "num_links": 2,
         "sequence_lengths": (1024, 1536, 3072),
     },
     (4, 8): {
         "cfg": (2, 1),
-        "tp": (4, 0),
         "sp": (4, 1),
         "encoder_tp": (4, 0),
         "encoder_sp": (4, 1),
         "vae_h_axis": 0,
         "vae_w_axis": 1,
         "vlm_tp": (4, 0),
-        "num_links": 2,
         "sequence_lengths": (1024, 1536, 3072),
     },
 }
@@ -153,52 +156,45 @@ class FiboPipelineConfig:
     def default(
         cls,
         *,
-        mesh_shape: ttnn.MeshShape | None = None,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VaeHWParallelConfig | None = None,
-        vlm_parallel_config: EncoderParallelConfig | None = None,
+        cfg: tuple[int, int],
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        encoder_tp: tuple[int, int],
+        encoder_sp: tuple[int, int] | None,
+        vae_h_axis: int,
+        vae_w_axis: int,
+        vlm_tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
+        sequence_lengths: Sequence[int],
         use_torch_text_encoder: bool = False,
         use_torch_vae_decoder: bool = False,
         use_torch_vae_encoder: bool = False,
         height: int = 1024,
         width: int = 1024,
         cfg_enabled: bool = True,
-        sequence_lengths: Sequence[int] | None = None,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         vlm_checkpoint_name: str | None = _DEFAULT_VLM_CHECKPOINT,
         edit: bool,
     ) -> FiboPipelineConfig:
-        """Build a fully populated config, picking parallelism defaults from ``mesh_shape``."""
-        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {}) if mesh_shape is not None else {}
-
-        dit_parallel_config = dit_parallel_config or DiTParallelConfig.from_tuples(
-            cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"]
-        )
+        dit_parallel_config = DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp)
 
         return cls(
             topology=topology,
-            num_links=num_links or preset["num_links"],
+            num_links=num_links,
             dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=encoder_parallel_config
-            or EncoderParallelConfig.from_tuples(tp=preset["encoder_tp"], sp=preset["encoder_sp"]),
-            vae_parallel_config=vae_parallel_config
-            or VaeHWParallelConfig.from_axes(
-                submesh_shape(dit_parallel_config),
-                h_axis=preset["vae_h_axis"],
-                w_axis=preset["vae_w_axis"],
+            encoder_parallel_config=EncoderParallelConfig.from_tuples(tp=encoder_tp, sp=encoder_sp),
+            vae_parallel_config=VaeHWParallelConfig.from_axes(
+                submesh_shape(dit_parallel_config), h_axis=vae_h_axis, w_axis=vae_w_axis
             ),
-            vlm_parallel_config=vlm_parallel_config or EncoderParallelConfig.from_tuple(preset["vlm_tp"]),
+            vlm_parallel_config=EncoderParallelConfig.from_tuple(vlm_tp),
             use_torch_text_encoder=use_torch_text_encoder,
             use_torch_vae_decoder=use_torch_vae_decoder,
             use_torch_vae_encoder=use_torch_vae_encoder,
             height=height,
             width=width,
             cfg_enabled=cfg_enabled,
-            sequence_lengths=tuple(sequence_lengths) if sequence_lengths is not None else preset["sequence_lengths"],
+            sequence_lengths=tuple(sequence_lengths),
             checkpoint_name=checkpoint_name,
             vlm_checkpoint_name=vlm_checkpoint_name,
             edit=edit,
@@ -206,6 +202,22 @@ class FiboPipelineConfig:
 
 
 class FiboPipeline(PipelineAPIMixin):
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
+        params = base_device_params()
+        params.update(
+            fabric_config=fabric_config_for(config["topology"]), l1_small_size=32768, trace_region_size=256_000_000
+        )
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `FiboPipelineConfig.default`, with `overrides` on top."""
+        return build_pipeline_config(
+            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Fibo", consumer=FiboPipelineConfig.default
+        )
+
     @classmethod
     def create_pipeline(
         cls,
@@ -217,10 +229,13 @@ class FiboPipeline(PipelineAPIMixin):
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         vlm_checkpoint_name: str | None = _DEFAULT_VLM_CHECKPOINT,
         edit: bool = False,
+        pipeline_config: dict | None = None,
     ) -> FiboPipeline:
         """``vlm_checkpoint_name=None`` leaves the VLM out, for structured prompts only."""
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = FiboPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
+            **pipeline_config,
             checkpoint_name=checkpoint_name,
             vlm_checkpoint_name=vlm_checkpoint_name,
             edit=edit,
