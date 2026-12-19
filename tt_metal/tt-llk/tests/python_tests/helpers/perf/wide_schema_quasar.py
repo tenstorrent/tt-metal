@@ -134,6 +134,7 @@ DB_SCHEMA = [
     Column("quasar_variant", "string", True, "configuration"),
     Column("r_dimm", "int64", True, "configuration"),
     Column("reduce_block_ct_dim", "int64", True, "configuration"),
+    Column("reduce_reinit_per_block", "bool", True, "configuration"),
     Column("reduce_rows_per_dest", "int64", True, "configuration"),
     Column("reinit_after_copy", "bool", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
