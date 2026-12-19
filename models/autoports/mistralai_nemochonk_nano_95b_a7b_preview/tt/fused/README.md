@@ -367,3 +367,30 @@ measured with traces; the check runs before them). Lead (08:3xZ): known limit fo
 stable MQA path to ~128K keys, the key-chunked path beyond); after the RC, check_reserve moves after the warm-up decode
 traces. Per-phase peaks: not measured in this run (post-op hook skipped in fast runtime mode; fixed in bfd4af40096).
 128/128 at B=1: TTFT 145 ms, 5.91 ms/token, 1 re-capture (63 ms).
+
+## Served hang: fused B=16 MQA (rc_served, 02944439a60, 08:38Z)
+The fused free-core B=16 MQA hung a traced decode the first time it was served, about 1 min into the API tests. B=16
+is back on interim by default since 2458279b3ff. What the step log shows (tests/served_hang_repro.py logic, run as a
+host dry-run):
+* Plugin row order (vllm_tt_plugin model_runner, TT_DECODE_SLOT_ORDER off): a prefill step removes the decoders, the
+  new request takes row 0 and the decoders are re-added behind it, so a slot_remap gather follows every prefill.
+  Releasing oldest-first matches all 1649 active counts and slot_remap flags (youngest-first misses 2); this also uses
+  slot evidence (a fresh prefill into a slot a live request owns) and releases logged after their decode. The 15 block
+  crossings this model predicts are exactly the 15 logged page-table refreshes.
+* Last flushed step (1648; the log flushes every 0.5 s): rows [115, 125, 243, 306, 911], 11 rows at -1, all dense,
+  host-sampled, 5 active for 900+ steps. The last prefill, remap and re-capture were 3.7 s earlier. In the <= ~14
+  unflushed steps, row 1 crosses 128 (+3) and rows 0 and 2 cross 128 and 256 together (+13). 15 single and 6 multi-row
+  block crossings had passed earlier in the run. Nothing is new at the hang, so the cause is either a rare race (about
+  1 in 1000 fused B=16 steps) or a dependence on the data (MoE routes).
+* What only serving did: 88% of steps were host-sampled with reload_inputs every step (tokens and positions written
+  from the host before each trace replay) plus the async readback. Offline fused B=16 runs used device sampling. The
+  replay drives exactly that path and then mixes host- and device-sampled steps at bucket 16.
+* rc_served's tt-triage has no callstacks (inspector data None), so jobs that may hang set TT_METAL_INSPECTOR_RPC=1.
+* served_hang_r1: the whole log replayed through the adapter, the inferred end states swept, a 3000-step soak and
+  1500 mixed-sampling steps. inactive_ab2 runs after it with NEMO_DECODE_MQA=fused.
+
+## Post-warm-up compiles in serving (rc_served step log)
+After the warm-up, 32 prefill calls (fresh prompts of 21-43 tokens, 1-5 rows per call) added 0 programs, so
+served_warm's classes (b) and (c) do not appear, as warmcheck predicted. Still present: 37 programs at the first B=16
+decodes (+13 at 4 active, +8 at 11, +16 at 16, all with slot_remap; served_warm's class 1, sampling agent) and 12
+re-captures (one per remap or prefill transition, 66-78 ms each).

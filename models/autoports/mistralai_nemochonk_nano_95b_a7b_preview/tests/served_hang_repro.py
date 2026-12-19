@@ -9,11 +9,13 @@ every record after the log's warm-up in order:
   release_request    one live request leaves: the plugin's condense (the last row moves into the hole) and its slot_remap
                      gather at the next decode; which request is not logged: the first (NEMO_REPRO_RELEASE=old
                      (default: oldest first) | young) whose condense agrees with the next decode's slot_remap flag
-  decode_forward     the live rows at their positions (rows = plugin rows, compact), reload_inputs every step as served,
+  decode_forward     the live rows at their positions (rows = plugin rows, compact), reload_inputs every step as served
+                     (tokens / positions written from the host before each trace replay), the plugin's async readback,
                      host-sampled (logits read back, argmax) or deferred device sampling as the record says
 Rows' positions are not in the step log: they follow from the prefills and the decode steps; which request a release
 removes is the policy above. After the log, NEMO_REPRO_EXTRA (default 400) more steps of the last live set (the served hang
-was within ~14 steps after the last flushed record) come after NEMO_REPRO_SWEEP: the served end state from fresh requests
+was within ~14 steps after the last flushed record) and NEMO_REPRO_ALT (default 1500) steps mixing host- and deferred
+device-sampled steps at random come after NEMO_REPRO_SWEEP: the served end state from fresh requests
 (4 rows from 896, 1 from 100, the short one at each row index), 48 steps each.
 Every decode prints one STEP line (the job's stall watchdog sees the hang as silence); a watchdog thread prints HANG
 with the step's rows, positions and bucket after NEMO_REPRO_HANG_S (default 90) s without progress and then stays
@@ -162,6 +164,14 @@ class Replay:
             self.slot_of[r["id"]] = i
         return torch.tensor(remap, dtype=torch.int32)
 
+    def _read(self, out):
+        """The plugin's async decode readback: read_decode_output(async_read=True), then event_synchronize on each
+        read event before process_decode_output_host (vllm_tt_plugin async_decode)."""
+        host, events = self.ad.read_decode_output(out, async_read=True)
+        for ev in events or ():
+            ttnn.event_synchronize(ev)
+        return host
+
     def step(self, rec, dog):
         n = len(self.rows)
         if n == 0:
@@ -187,10 +197,10 @@ class Replay:
             payload = self.ad.decode_forward(tok, pos, self.table(bucket), None, defer_device_sampling=True,
                                              sampling_params=None, **kw)
             out = self.ad.sample_deferred_decode(payload, greedy(bucket))
-            nxt = self.ad.process_decode_output_host(self.ad.read_decode_output(out), is_tokens=True).reshape(-1)
+            nxt = self.ad.process_decode_output_host(self._read(out), is_tokens=True).reshape(-1)
         else:
             out = self.ad.decode_forward(tok, pos, self.table(bucket), None, sampling_params=None, **kw)
-            host = self.ad.process_decode_output_host(self.ad.read_decode_output(out), is_tokens=False)
+            host = self.ad.process_decode_output_host(self._read(out), is_tokens=False)
             nxt = host.reshape(host.shape[0], -1).float().argmax(-1)
         for i, r in enumerate(self.rows):
             r["tok"], r["pos"] = int(nxt[i]), r["pos"] + 1
@@ -292,6 +302,16 @@ def main():
         for _ in range(extra):
             rp.step(last, dog)
         print(f"RES +{extra} steps of the last live set ({len(rp.rows)} rows), no hang", flush=True)
+        # host- and deferred-device-sampled steps mixed at bucket 16 (in rc_served the device-sampled steps were all
+        # at bucket 1): the per-step input write against the fused program's start under both readbacks
+        alt = int(os.environ.get("NEMO_REPRO_ALT", "1500"))
+        g = torch.Generator().manual_seed(1)
+        prev = None
+        for _ in range(alt):
+            dev = bool(torch.rand(1, generator=g) < 0.5)
+            rp.step({"f": "decode_forward", "defer_device_sampling": dev, "reload_sampling_params": dev != prev}, dog)
+            prev = dev
+        print(f"RES +{alt} steps alternating host / deferred device sampling at random, no hang", flush=True)
         print("RESULT PASS (no hang)", flush=True)
     finally:
         close_mesh(mesh)
