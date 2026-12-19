@@ -84,6 +84,7 @@ class Book:
         self.count = {}
         self.rec = None
         self.depth = 0
+        self.keys = []  # (step tag, P chunk trace key or None, captured)
 
     def install(self):
         if REC:
@@ -146,6 +147,17 @@ class Book:
         for nm in ("chunk", "carries", "_final", "_tail_finish", "_bind_store", "_engram", "_input"):
             wrap(PW.PoneBackend, nm, lambda a, k, nm=nm: f"W.{nm}")
         wrap(PT.PTail, "finish", lambda a, k: "T.finish")
+        from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as RA
+
+        f_key = RA.DS41PrefillRuntime._ptrace_key
+
+        def key_w(rt, *a, **k):
+            key = f_key(rt, *a, **k)
+            ts = getattr(rt, "ptraces", None)
+            book.keys.append((book.tag, str(key), bool(key is not None and ts is not None and key in ts.traces)))
+            return key
+
+        RA.DS41PrefillRuntime._ptrace_key = key_w
 
 
 BOOK = Book()
@@ -185,7 +197,7 @@ class Driver:
         why0 = self._why()
         BOOK.tag = tag
         i0 = ORM.dev_id()
-        nrep0 = len(BOOK.replays)
+        nrep0, nkey0 = len(BOOK.replays), len(BOOK.keys)
         t0 = time.perf_counter()
         first = m.prefill_forward(
             toks,
@@ -221,6 +233,7 @@ class Driver:
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
+            keys=[(k_, c_) for _t, k_, c_ in BOOK.keys[nkey0:]],
             eager_why={k: v - why0.get(k, 0) for k, v in self._why().items() if v != why0.get(k, 0)},
             prof=prof,
         )
@@ -324,6 +337,7 @@ def test_pf_step_prof(mesh_device):
                 prof=PROF,
                 rec=REC,
                 req_walls={k: v[1] for k, v in reqs.items()},
+                boot_keys=sorted({k_ for t_, k_, c_ in BOOK.keys if t_ == "boot" and c_}),
                 env={
                     k: v
                     for k, v in os.environ.items()
