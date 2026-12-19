@@ -20,6 +20,9 @@
 
 using namespace ckernel;
 #include "round_source.hpp"
+#ifdef NEMO_EARLY_QK
+#include "../kernels/four_sum.hpp"
+#endif
 
 namespace {
 // Four active rows [K0, K1, K2, Q] on each upper face.
@@ -61,8 +64,21 @@ ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_release();
 }
 
+#ifdef NEMO_EARLY_QK
+// Hold the history tiles for both passes. The first current tile carries Q,K
+// only, the second has the full W1 result, including V and the readout gate.
+template <bool second = false>
 ALWI void conv() {
-#ifdef NEMO_PIPELINED
+    constexpr uint32_t current = second ? 4 : 3;
+#else
+ALWI void conv() {
+    constexpr uint32_t current = 3;
+#endif
+#ifdef NEMO_EARLY_QK
+    if constexpr (!second) {
+        cb_wait_front(data, 3);
+    }
+#elif defined(NEMO_PIPELINED)
     cb_wait_front(data, 3);
 #else
     cb_wait_front(data, 4);
@@ -74,23 +90,39 @@ ALWI void conv() {
     for (uint32_t i = 0; i < 4; ++i) {
 #ifdef NEMO_PIPELINED
         if (i == 3) {
-            cb_wait_front(data, 4);
+            cb_wait_front(data, current + 1);
         }
 #endif
-        mul_tiles(data, taps, i, i, i);
+        mul_tiles(data, taps, i == 3 ? current : i, i, i);
     }
+#ifdef NEMO_EARLY_QK
+    four_sum();
+    silu_tile_init();
+    if constexpr (second) {
+        silu_tile(0);
+    } else {
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), 0, VectorMode::R));
+    }
+#else
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
     silu_tile_init();
     silu_tile(0);
+#endif
     // SFPU mode rounds only Q and K. Packer mode also rounds the gate
     // and V on the lower faces before the FP32 innovation subtraction.
     round_source(0, true);
     emit<true>(activated, 1);
     cb_push_back(activated, 1);
+#ifdef NEMO_EARLY_QK
+    if constexpr (second) {
+        cb_pop_front(data, 5);
+    }
+#else
     cb_pop_front(data, 4);
+#endif
 }
 
 ALWI void gates(uint32_t base = 0) {
@@ -292,6 +324,9 @@ ALWI void system_matrices(uint32_t state) {
     transpose_unit();
 #endif
 
+#if NEMO_EARLY_QK == 2
+    conv<true>();
+#endif
     // C = -B tril(A A^T, -1), B = diag(beta0,beta1,beta2,1).
     cb_reserve_back(squares, 1);
     tile_regs_acquire();
@@ -320,6 +355,9 @@ ALWI void system_matrices(uint32_t state) {
     emit<true>(squares, 1);
     cb_push_back(squares, 1);
 
+#if NEMO_EARLY_QK == 1
+    conv<true>();
+#endif
     // R = B ([V;0] - A S), where S has already decayed.
     cb_wait_front(state, 8);
     cb_reserve_back(delta, 2);
@@ -343,6 +381,11 @@ ALWI void system_matrices(uint32_t state) {
     binop_with_scalar_tile_init();
     MATH((_llk_math_eltwise_unary_sfpu_params_(second_user_rows, 0, VectorMode::R)));
     cb_pop_front(58, 8);
+#endif
+#ifdef NEMO_EARLY_QK
+    // The value scatter overlaps the state read.
+    cb_wait_front(vectors, 10);
+    cb_wait_front(vector_exact, 10);
 #endif
     reconfig_data_format_srca(vector_exact);
     copy_init(vector_exact);
@@ -607,8 +650,13 @@ void kernel_main() {
             conv();
         }
 #endif
+#ifdef NEMO_EARLY_QK
+        static_assert(get_compile_time_arg_val(0) == 1 && NEMO_READOUT_MODE == 3);
+        cb_wait_front(vectors, 4);
+#else
         cb_wait_front(vectors, 10);
         cb_wait_front(vector_exact, 10);
+#endif
         system_matrices(state);
         solve();
         finish();

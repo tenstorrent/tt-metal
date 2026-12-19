@@ -584,6 +584,7 @@ def main():
             "sparse_unmarked",
             "dsa_unmarked",
             "gdp_spare_unmarked",
+            "early_qk_unmarked",
             "sampler",
             "shared_unmarked",
             "batch_idle_unmarked",

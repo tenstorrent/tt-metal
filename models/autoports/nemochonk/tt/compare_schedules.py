@@ -14,6 +14,8 @@ GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
 
 MODES = (
     *GDP_SPARE,
+    "early_qk",
+    "early_qk_unmarked",
     "em_notify",
     "em_release",
     "dsa_output",
@@ -73,6 +75,18 @@ MODES = (
 
 
 def plan(mode, batch, contexts):
+    if mode in ("early_qk", "early_qk_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Early QK requires the standard B1 program")
+        return [
+            ("control", {}),
+            *(
+                (f"qk{variant}_{t}", {"EM.early_qk": variant, "E.ahead": (t * 1000, 80, 2)})
+                for variant in (1, 2)
+                for t in (50, 48, 46)
+            ),
+            ("repeat", {}),
+        ]
     if mode in ("em_notify", "em_release"):
         base = "gdp_release" if mode == "em_release" else "direct_notify"
         return [
@@ -575,7 +589,7 @@ def apply(model, changes, *, sampler=None):
                 setattr(sampler, field, value)
                 continue
             if symbol == "EM":
-                if field not in ("single_release", "single_notify"):
+                if field not in ("single_release", "single_notify", "early_qk"):
                     raise ValueError(key)
                 # The four non-EM projections have BF16 replica columns.
                 # Their output owner mapping differs, so leave them unchanged.
@@ -657,13 +671,14 @@ class Mirror:
             out.flush()
 
 
-def check_spares(model):
+def check_spares(model, *, stagger=False):
     pairs = [
         (model.layers[i], model.layers[i + 1]) for i in range(len(model.pattern)) if model.pattern[i : i + 2] == "EM"
     ]
     if len(pairs) != 28 or not all(
-        expert.next_input == (100000, 6, "tail")
-        and expert.ahead == (54000, 80, 2)
+        expert.next_input == (100000, 6, "stagger" if stagger else "tail")
+        and expert.ahead == (50000 if stagger else 54000, 80, 2)
+        and (not stagger or expert.sparse_ahead == (48000, 80, 2))
         and layer.shadow_v
         and layer.staged_chunks is not None
         and layer.stage.early_gate
@@ -681,6 +696,10 @@ def run(model, args, replay, *, sampler=None):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
+    if args.compare_schedules in ("early_qk", "early_qk_unmarked"):
+        if not model.stagger_input:
+            raise ValueError("Early QK needs --stagger-input")
+        check_spares(model, stagger=True)
     if args.compare_schedules in GDP_SPARE:
         check_spares(model)
     if args.compare_schedules in ("batch_next", "batch_next_unmarked"):
@@ -725,6 +744,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_idle_unmarked",
                 "batch_startup_unmarked",
                 "gdp_spare_unmarked",
+                "early_qk_unmarked",
                 "sampler",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0

@@ -75,9 +75,12 @@ def stage(
     routing=(),
     collectors=(),
     reverse_noc=False,
+    early_qk=0,
 ):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
+    if early_qk:
+        assert rows == 1 and compact and not (head_waves or both_gates or paired_conv or collectors)
     workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
     groups = len(workers) // 6
     if collectors:
@@ -105,7 +108,7 @@ def stage(
     cbs = [
         cb([20], 3, BF16),
         cb([21], 4, BF16),
-        cb([22], 8 if head_waves or paired_conv else 4, BF16),
+        cb([22], 8 if head_waves or paired_conv else 5 if early_qk else 4, BF16),
         cb([23], 2 if paired_conv else 1),
         cb([24, 39], 10 if compact else 26),
         cb([25], 12 if both_gates else 6, BF16),

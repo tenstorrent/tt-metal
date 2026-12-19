@@ -40,6 +40,50 @@ class Compare(unittest.TestCase):
                 pass
             layers[-1].rebalance = False
 
+    def test_early_qk(self):
+        pattern = "M-" * 4 + "*EM" * 28
+        layers = []
+        for _ in pattern:
+            stage = SimpleNamespace(
+                early_gate=True,
+                single_row=True,
+                single_depth=12,
+                value_depth=10,
+                single_notify=0,
+                single_release=0,
+                early_qk=0,
+                split_values=False,
+            )
+            layer = SimpleNamespace(
+                shadow_v=True,
+                rebalance=False,
+                head_waves=False,
+                stage=stage,
+                staged_chunks=(40,) * 32,
+                dual=True,
+                next_input=(100000, 6, "stagger"),
+                ahead=(50000, 80, 2),
+                sparse_ahead=(48000, 80, 2),
+            )
+            layers.append(layer)
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for mode in ("early_qk", "early_qk_unmarked"):
+            for n, length in ((16, 32768), (1, 1048576)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, n, [length])
+            cases = schedules.plan(mode, 1, [32768])
+            self.assertEqual(cases[0][1], cases[-1][1])
+            self.assertEqual(len(cases), 8)
+            for i, (_, changes) in enumerate(cases[1:-1]):
+                with schedules.apply(model, changes):
+                    self.assertEqual([lay.stage.early_qk for lay in layers], [0] * 8 + [0, 0, 1 + i // 3] * 28)
+                    self.assertEqual(layers[9].ahead, (50000 - 2000 * (i % 3), 80, 2))
+                self.assertFalse(any(lay.stage.early_qk for lay in layers))
+                schedules.check_spares(model, stagger=True)
+        layers[9].next_input = (100000, 6, "tail")
+        with self.assertRaises(ValueError):
+            schedules.check_spares(model, stagger=True)
+
     def test_spares(self):
         stage = SimpleNamespace(
             single_depth=12, value_depth=10, early_gate=True, single_row=True, single_notify=0, single_release=0

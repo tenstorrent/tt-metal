@@ -64,6 +64,7 @@ def main():
     parser.add_argument(
         "--mixed-replicas", action="store_true", help="Compare mixed W1 with and without replica columns"
     )
+    parser.add_argument("--early-qk", type=int, choices=(1, 2), help="Split the B1 convolution around the W1 join")
     parser.add_argument("--bank-profile", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
@@ -74,6 +75,10 @@ def main():
         if args.split_values:
             parser.error("--value-depth is incompatible with --split-values")
         args.bank_profile = True
+    if args.early_qk and not (
+        args.mixed_replicas and args.gdp_readout == 3 and not (args.split_values or args.register_solve)
+    ):
+        parser.error("--early-qk requires --mixed-replicas --gdp-readout 3 and the standard solve")
     if args.register_solve and (args.gdp_readout != 3 or not args.control or GDP.round_compact):
         parser.error("--register-solve requires --gdp-readout 3 --control and standard sources")
     args.rebalance |= args.defer_w2
@@ -135,6 +140,7 @@ def main():
                     assert layer.stage.compact
                     layer.wide.retain_mode = 0
                     layer.stage.defer_w2 = False
+                    layer.stage.early_qk = 0
                     layer.stage.early_gate = layer.stage.pipelined = False
                     base, x0, y0 = layer.bind(b, 0, res, out)
                     base()
@@ -144,6 +150,7 @@ def main():
                     layer.stage.pipelined = args.pipelined
                 layer.wide.retain_mode = args.wide_retain
                 layer.stage.defer_w2 = args.defer_w2
+                layer.stage.early_qk = args.early_qk if args.early_qk and replicas else 0
                 layer.stage.readout_mode = args.gdp_readout | (4 if args.register_solve else 0)
                 op, x, update = layer.bind(b, 0, res, out)
                 op()

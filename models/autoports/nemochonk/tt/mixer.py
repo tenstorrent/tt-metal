@@ -63,6 +63,7 @@ class GDP:
     single_w1_vc = 0  # Keep the placement's channels on the projection readers.
     single_row = False
     single_notify = 0
+    early_qk = 0
     single_release = 0
     defer_w2 = True
     readout_mode = 0
@@ -129,6 +130,7 @@ class GDP:
                 round_sources=self.round_compact,
                 short_rows=self.short_compact and self.early_gate,
                 routing=self.routing,
+                early_qk=self.early_qk,
             ),
             [*tensors, *self.routing],
         )
@@ -401,6 +403,16 @@ class Mixer(stream._BankStreamOp):
         if release:
             assert 1 <= release <= 5 and early is not None and not (split or rebalance)
             assert len(targets) == len(layout.assignments) == len(set(targets)) == 32 and all(targets)
+        early_qk = 0 if indexer else self.stage.early_qk
+        if early_qk:
+            from .gdp.notify import query_key_signals
+
+            assert early_qk in (1, 2) and self.shadow_v and rebalance and pace
+            assert self.stage.pipelined and self.stage.readout_mode == 3
+            assert not (notify or release or split or self.head_waves) and self.cols == 5
+            rotations = [early.get(i, (0, 0))[0] for i in range(32)]
+            qk_targets, qk_counts = query_key_signals(self.stage.ready, SPARE_COLUMNS, rotations)
+            qk_flag = ("NEMO_EARLY_QK", str(early_qk))
         for ordinal, (core, bank, r, vc) in enumerate(layout.assignments):
             aux = split and r == self.readers
             slot = VALUE_SLOTS[bank] if aux else r
@@ -422,6 +434,8 @@ class Mixer(stream._BankStreamOp):
                 if rebalance:
                     # Real output coordinates of this worker's five logical columns.
                     gate.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * 5, idx * 5 + 5))
+                    if early_qk:
+                        gate.extend(qk_targets[idx])
             wt[core.x][core.y] = [
                 *b.noc_xy,
                 self.stage.normalized.buffer_address() if indexer and 16 <= idx < 22 else x.buffer_address(),
@@ -446,6 +460,9 @@ class Mixer(stream._BankStreamOp):
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1")]
                 if self.stage.pipelined:
                     kernel.defines = [*kernel.defines, ("NEMO_PIPELINED", "1")]
+            if early_qk:
+                fragment[0].defines = [*fragment[0].defines, qk_flag, ("NEMO_QK_COUNTS", str(qk_counts))]
+                fragment[1].defines = [*fragment[1].defines, qk_flag]
             if self.stage.readout_mode:
                 assert self.stage.pipelined
                 fragment[1].defines = [*fragment[1].defines, ("NEMO_READOUT_MODE", str(self.stage.readout_mode))]
@@ -546,6 +563,9 @@ class Mixer(stream._BankStreamOp):
                     assert ahead.buf is staged.buf and staged.reserved.isdisjoint(c for c, *_ in ahead.lanes)
                     excluded = (*excluded, *staged.reserved)
                 kernels.append(ahead.producer(layout, excluded))
+            if early_qk:
+                writer.defines = [*writer.defines, qk_flag]
+                sems.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, gate_cores, 0))
             if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(

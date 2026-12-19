@@ -60,6 +60,15 @@ void kernel_main() {
                 col = get_arg_val<uint32_t>(11 + col);
 #endif
                 noc_async_write_one_packet(get_read_ptr(output) + 64 * i, dst + 64 * col, 64);
+#ifdef NEMO_EARLY_QK
+                static_assert(up == 5);
+                // Replicas from the last bank can contribute to several heads.
+                const uint32_t target = get_arg_val<uint32_t>(16 + i);
+                if (target) {
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(get_noc_addr(target >> 16, target & 65535, get_semaphore(7)), 1);
+                }
+#endif
                 if (!i && peer) {
                     noc_async_write_barrier();
                     noc_semaphore_inc(get_noc_addr(peer >> 16, peer & 65535, get_semaphore(5)), 1);

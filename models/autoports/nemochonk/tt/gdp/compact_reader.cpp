@@ -112,6 +112,8 @@ void kernel_main() {
         if (!u) {
             cb_reserve_back(22, 8);
         }
+#elif defined(NEMO_EARLY_QK)
+        cb_reserve_back(22, 5);
 #else
         cb_reserve_back(22, 4);
 #endif
@@ -150,6 +152,8 @@ void kernel_main() {
         if (!u) {
 #ifdef NEMO_PAIRED_CONV
             clear_tiles(src, 16384);
+#elif defined(NEMO_EARLY_QK)
+            clear_tiles(src, 5 * 2048);
 #else
             clear_tiles(src, 8192);
 #endif
@@ -312,6 +316,11 @@ void kernel_main() {
         if (!u)
 #endif
         {
+#ifdef NEMO_EARLY_QK
+            static_assert(get_compile_time_arg_val(0) == 1);
+            const uint32_t expected = (NEMO_QK_COUNTS >> (4 * head)) & 15;
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), expected);
+#else
 #ifdef NEMO_HEAD_NOTIFY
             static_assert(get_compile_time_arg_val(0) == 1);
             const auto producers = (head * 784 + 783) / 160 - head * 784 / 160 + 1;
@@ -320,6 +329,7 @@ void kernel_main() {
             noc_semaphore_wait(ready, 1);
 #endif
             noc_semaphore_set(ready, 0);
+#endif
         }
         stamps.mark(2 + u * 3);
 #ifdef NEMO_PAIRED_CONV
@@ -333,7 +343,11 @@ void kernel_main() {
             cb_push_back(22, 5);
         }
 #else
+#ifdef NEMO_EARLY_QK
+        noc_async_read(input, src + 3 * 2048, 1024);
+#else
         noc_async_read(input, src + 3 * 2048, 1568);
+#endif
         noc_async_read_barrier();
         stamps.mark(7 + u * 3);
 #ifdef NEMO_PIPELINED
@@ -350,11 +364,17 @@ void kernel_main() {
         auto write_history = [&](uint32_t from, Lane owner) {
             for (uint32_t t = 0; t < 3; ++t) {
                 if (owner.position >= 0) {
-                    noc_async_write(from + (t + 1) * 2048, hist.get_noc_addr(owner.id) + 1408 * t, 1408);
+#ifdef NEMO_EARLY_QK
+                    // Page three only has Q,K. Commit the full latest row.
+                    const uint32_t tile = t == 2 ? 4 : t + 1;
+#else
+                    const uint32_t tile = t + 1;
+#endif
+                    noc_async_write(from + tile * 2048, hist.get_noc_addr(owner.id) + 1408 * t, 1408);
                 }
             }
         };
-#if !defined(NEMO_HEAD_WAVES) && !defined(NEMO_PAIRED_CONV)
+#if !defined(NEMO_HEAD_WAVES) && !defined(NEMO_PAIRED_CONV) && !defined(NEMO_EARLY_QK)
         write_history(src, lane);
         noc_async_write_barrier();
         stamps.mark(8 + u * 3);
@@ -377,6 +397,24 @@ void kernel_main() {
             uint32_t dest = vec + (i % 8 / 2) * 4096 + (i % 2) * 1024 + ((i / 8 + 3) % 4) * 64;
             scatter(act + i * 64, dest);
         }
+#ifdef NEMO_EARLY_QK
+        noc_async_read_barrier();
+        cb_pop_front(23, 1);
+        cb_push_back(39, 4);
+        // W1 still joins on the boundary. Only this full release permits
+        // reading the value and gate columns or writing the new history.
+        noc_semaphore_wait(ready, 1);
+        noc_semaphore_set(ready, 0);
+        noc_async_read(input, src + 4 * 2048, 1568);
+        noc_async_read_barrier();
+        cb_push_back(22, 1);
+        write_history(src, lane);
+        noc_async_write_barrier();
+        stamps.mark(8);
+        cb_wait_front(23, 1);
+        act = get_read_ptr(23);
+        noc_async_read_one_packet_set_state(get_noc_addr(act), 64);
+#endif
         for (uint32_t i = 0; i < 12; ++i) {
             uint32_t dest = vec + (4 + i % 4 / 2) * 4096 + (i % 2) * 1024 + (i / 4) * 64;
             scatter(act + 2048 + i * 64, dest);
@@ -392,7 +430,11 @@ void kernel_main() {
 #endif
         {
             cb_push_back(24, 10);
+#ifdef NEMO_EARLY_QK
+            cb_push_back(39, 6);
+#else
             cb_push_back(39, 10);
+#endif
         }
         stamps.mark(3 + u * 3);
 #ifdef NEMO_PAIRED_CONV
