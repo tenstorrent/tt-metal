@@ -22,7 +22,8 @@ pytestmark = pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops
 HEAD_AXIS, RING_AXIS = 0, 1
 HEADS_PER_DEVICE, EXPERTS, TOP_K, D, HIDDEN, BLOCK = 3, 256, 6, 256, 1280, 128
 ROUTE_SCALE = 4.9
-SPLIT = 1  # heads of x gathered with the router scores (the rest with the routing index)
+# heads of x gathered with the router scores (the rest with the routing index); MOE_SPLIT for studies
+SPLIT = int(os.environ.get("MOE_SPLIT", "1"))
 
 ops = ttnn.experimental.moe_block
 GALAXY = [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")]
