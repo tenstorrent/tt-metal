@@ -114,13 +114,9 @@ void kernel_main() {
     constexpr bool shared = false;
 #else
     constexpr uint32_t Mp = M;
-#ifdef BA_NOSHARE
-    constexpr bool shared = false;  // (BA_NOSHARE: each tile group's core reads its own K / V from DRAM)
-#else
     // the NTG tile groups' cores share the K / V reads: NTG = 2 one leader / partner pair; NTG = 4 (M = 16,
     // DFLASH_B1_LOOK16 / DFLASH_B1_K15) one leader and 3 partners
     constexpr bool shared = NTG == 2 || NTG == 4;
-#endif
 #endif
     constexpr uint32_t tpb = block / 32;
     const auto s_q = TensorAccessor(q_args, q_addr, tile);
@@ -504,11 +500,7 @@ void kernel_main() {
             const uint32_t blk = static_cast<uint32_t>(pt[p / block - pt_first]);
             const uint32_t t0 = ((blk * nkv + g) * tpb + (p % block) / 32) * 2;
             for (uint32_t d = 0; d < 2; ++d) {
-#ifdef BA_MMBLOCK  // (K group layout [d][j]: the compute kernel's matmul_block reads a row of chunks per inner tile)
-                noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (d * G + (j - j0)) * kv_tile_bytes, kv_tile_bytes);
-#else
                 noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
-#endif
                 noc_async_read(s_v.get_noc_addr(t0 + d), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
             }
         }
@@ -632,11 +624,7 @@ void kernel_main() {
             for (uint32_t d = 0; d < 2; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t so = d * tile + src_off + f * 512, dof = (2 * j + d) * tile + dst_off + f * 512;
-#ifdef BA_MMBLOCK
-                    noc_async_read(get_noc_addr(x, y, k_src + so), kl1 + (d * G + j) * tile + dst_off + f * 512, 32);
-#else
                     noc_async_read(get_noc_addr(x, y, k_src + so), kl1 + dof, 32);
-#endif
                     noc_async_read(get_noc_addr(x, y, v_src + so), vl1 + dof, 32);
                 }
             }

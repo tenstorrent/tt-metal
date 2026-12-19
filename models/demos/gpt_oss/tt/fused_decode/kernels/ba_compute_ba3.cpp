@@ -391,15 +391,6 @@ void kernel_main() {
         }
         const uint32_t nb = jb + 2 < n ? 2 : n - jb;
         tile_regs_acquire();  // (BA3: formats set once for the loop, restored by pv3)
-#ifdef BA_TQ2_QKT  // (fallback: one matmul_tiles per (tile, d): K unpacked per tile)
-        matmul_init(cb_qs, cb_k, 1);
-        for (uint32_t b = 0; b < nb; ++b) {
-            for (uint32_t t = 0; t < Tt; ++t) {
-                matmul_tiles(cb_qs, cb_k, 2 * t, 2 * (jb + b), 2 * b + t);
-                matmul_tiles(cb_qs, cb_k, 2 * t + 1, 2 * (jb + b) + 1, 2 * b + t);
-            }
-        }
-#else
         // in0 = cb_qs [Q_0 d0, Q_0 d1, Q_1 d0, Q_1 d1] (rt = 2 rows at stride kt = 2), in1 = K tile (chunk, d) (ct = 1,
         // transposed): DST 2 b + t += Qs_t[:, d] . K_(chunk, d)^T
         matmul_block_init(cb_qs, cb_k, 1, 1, Tt, 2);
@@ -408,7 +399,6 @@ void kernel_main() {
                 matmul_block(cb_qs, cb_k, d, 2 * (jb + b) + d, 2 * b, 1, 1, Tt, 2);
             }
         }
-#endif
         add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_maskm);
         for (uint32_t b = 0; b < nb; ++b) {
             const int32_t e = mask_e(j0 + jb + b);

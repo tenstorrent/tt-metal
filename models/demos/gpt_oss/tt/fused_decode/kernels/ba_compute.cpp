@@ -64,9 +64,8 @@ constexpr uint32_t cb_lacc = get_compile_time_arg_val(14);  // the group's P til
 constexpr uint32_t scale_bits = get_compile_time_arg_val(15);
 constexpr uint32_t M = get_compile_time_arg_val(16);
 constexpr uint32_t G = get_compile_time_arg_val(17);
-constexpr uint32_t cb_smax = get_compile_time_arg_val(18);
 constexpr uint32_t cb_maskm = get_compile_time_arg_val(19);  // (BA_FIXM) aux mask tiles minus the reference m (BF16)
-constexpr uint32_t cb_mr = get_compile_time_arg_val(20);     // (BA_FIXM) m rounded to BF16  // (BA_SMAX) per 4-chunk block: the elementwise max of its S tiles
+constexpr uint32_t cb_mr = get_compile_time_arg_val(20);     // (BA_FIXM) m rounded to BF16
 constexpr uint32_t Tt = 1;  // this core's packed Q tiles (of M / 4): one
 static_assert(
     M == 16 || M == 8 || M <= 4,
@@ -297,35 +296,16 @@ void kernel_main() {
         if (jb == 0) {
             cb_wait_front(cb_k, 2 * G);
             cb_reserve_back(cb_s, G + 1);
-#ifdef BA_SMAX
-            cb_reserve_back(cb_smax, (G + 3) / 4);
-#endif
         }
         cfg(cb_k, cb_qs, cb_s);
         const uint32_t nb = jb + 4 < n ? 4 : n - jb;
         tile_regs_acquire();
-#ifdef BA_MMBLOCK
-        // S block = Qs [1 x 2 tiles] . K^T: one matmul_block per inner tile d over the block's nb chunks (K group
-        // layout [d][j]): Qs unpacked once per d instead of once per chunk
-        matmul_block_init(cb_qs, cb_k, 1, nb, 1, 2);
-        for (uint32_t d = 0; d < 2; ++d) {
-            matmul_block(cb_qs, cb_k, 2 * t + d, d * G + jb, 0, 1, nb, 1, 2);
-        }
-        for (uint32_t b = 0; b < 0; ++b) {
-#else
         matmul_init(cb_qs, cb_k, 1);
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
-            {
             matmul_tiles(cb_qs, cb_k, 2 * t, 2 * (jb + b), b);
             matmul_tiles(cb_qs, cb_k, 2 * t + 1, 2 * (jb + b) + 1, b);
-            }
         }
-#ifndef BA_MASK_SKIP
         add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_aux);
-#else
-        bool mask_init = false;  // (BA_MASK_SKIP: only the chunks with a mask tile get the add; the zero tile's is a no-op)
-#endif
         for (uint32_t b = 0; b < nb; ++b) {
             const int32_t e = static_cast<int32_t>(j0 + jb + b) - off;
             const uint32_t jg = j0 + jb + b;
@@ -334,15 +314,6 @@ void kernel_main() {
                                 : (ew == 0 || ew == 1)   ? 3 + NM * t + ew
                                 : (win_first && jg == 0) ? 1 + NM * t + 1
                                                          : tile_zero;
-#ifdef BA_MASK_SKIP
-            if (mk == tile_zero) {
-                continue;
-            }
-            if (!mask_init) {
-                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_aux);
-                mask_init = true;
-            }
-#endif
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_aux, mk, b);
         }
         tile_regs_commit();
@@ -350,23 +321,8 @@ void kernel_main() {
         for (uint32_t b = 0; b < nb; ++b) {
             pack_tile(b, cb_s);
         }
-#ifdef BA_SMAX
-        // the block's elementwise max into DST tile 0 (pack-thread SFPU, once the packer has read the S tiles), packed
-        // to cb_smax: mx reduces one tile per 4 chunks instead of one per chunk
-        if (nb > 1) {
-            PACK(TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK));
-            for (uint32_t b = 1; b < nb; ++b) {
-                pk_max_rc(0, b, 0);
-            }
-            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-        }
-        pack_tile(0, cb_smax);
-#endif
         tile_regs_release();
         if (jb + 4 >= n) {
-#ifdef BA_SMAX
-            cb_push_back(cb_smax, (G + 3) / 4);
-#endif
             if (extra) {
                 cfg(cb_aux, cb_aux, cb_s);
                 tile_regs_acquire();
@@ -395,25 +351,11 @@ void kernel_main() {
         cb_wait_front(cb_s, G + 1);
         cfg(cb_s, cb_aux, cm);
         tile_regs_acquire();
-#ifdef BA_SMAX
-        const uint32_t nch = (first && sink) ? ns - 1 : ns, nbt = (nch + 3) / 4;
-        cb_wait_front(cb_smax, (G + 3) / 4);
-        reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_smax, cb_aux, cm);
-        for (uint32_t j = 0; j < nbt; ++j) {
-            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_smax, cb_aux, j, 0, 0);
-        }
-        if (nch < ns) {  // (the sink tile: cb_s tile nch)
-            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, nch, 0, 0);
-        }
-        reduce_uninit(cb_smax);
-        cb_pop_front(cb_smax, (G + 3) / 4);
-#else
         reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, cm);
         for (uint32_t j = 0; j < ns; ++j) {
             reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, j, 0, 0);
         }
         reduce_uninit(cb_s);
-#endif
         if (!first) {
             cb_wait_front(cm, 1);
             reconfig_data_format_srca(cm);
@@ -454,9 +396,7 @@ void kernel_main() {
         }
         cfg(cb_s, cm, cb_p);
         sub_bcast_cols_init(cb_s, cm);
-#ifndef BA_SMAX
         if (jb == 0)
-#endif
         {  // (BA_SMAX: qk_block's max runs SFPU inits between the P blocks: init every block)
             exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         }
@@ -563,16 +503,7 @@ void kernel_main() {
 #endif
         }
         cfg(cb_v, cb_p, co);
-#ifdef BA_MMBLOCK
-        // O += P_j . V_j: one matmul_block per chunk (V_j's 2 tiles as the output columns): P_j unpacked once
-        matmul_block_init(cb_p, cb_v, 0, 2, 1, n);
-        for (uint32_t j = 0; j < n; ++j) {
-            matmul_block(cb_p, cb_v, j, 2 * j, 0, 0, 2, 1, n);
-        }
-        if (false)
-#else
         matmul_init(cb_p, cb_v, 0);
-#endif
         for (uint32_t j = 0; j < n; ++j) {
             matmul_tiles(cb_p, cb_v, j, 2 * j, 0);
             matmul_tiles(cb_p, cb_v, j, 2 * j + 1, 1);

@@ -234,7 +234,7 @@ class BlockAttention:
             cap, G = self.b1att["cap"], self.b1att["G"]
             fixm = fixm_guard = lmm = pipe = True
         assert not pipe or (fixm and lmm), "BA_PIPE: needs BA_FIXM and BA_LMM"
-        assert not self.tq2 or (lmm and os.environ.get("BA_MMBLOCK", "0") != "1"), "tq2: needs BA_LMM, no BA_MMBLOCK"
+        assert not self.tq2 or lmm, "tq2: needs BA_LMM"
         # DFLASH_BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
         # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
         # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
@@ -286,12 +286,8 @@ class BlockAttention:
                 ),  # [scaler, NM masks, sink mask, sink, zero]
                 cb(cb_scr, bf16, 256 + max(pt_page, 64), 1),
                 cb(cb_qs, bf16, 2048, 2),
-                (
-                    cb(cb_s, bf16, 2048, 2 * (G + 1))
-                    if os.environ.get("BA_S16", "0") == "1"  # (BA_S16: BF16 scores)
-                    # 2 groups: the next group's scores while P of this one runs (BA_PIPE, FIXM: group 0's scores only)
-                    else cb(cb_s, f32, 4096, (1 if pipe else 2) * (G + 1))
-                ),
+                # 2 groups: the next group's scores while P of this one runs (BA_PIPE, FIXM: group 0's scores only)
+                cb(cb_s, f32, 4096, (1 if pipe else 2) * (G + 1)),
                 cb(cb_p, bf16, 2048, (2 if pipe else 1) * (G + 1)),  # (BA_PIPE: 2 groups' P)
                 cb(cb_ab, f32, 4096, 2),
                 cb(cb_out, bf16, 2048, 2),
@@ -305,9 +301,6 @@ class BlockAttention:
                 cb(cb_o, f32, 4096, 4),
             ]
         )
-        smax = os.environ.get("BA_SMAX", "0") == "1" and not self.tq2  # (per 4-chunk block S max: 2 groups' worth)
-        if smax:
-            cbs.append(cb(20, f32, 4096, 2 * ((G + 3) // 4)))
         if fixm and not self.tq2:
             cbs.append(cb(21, bf16, 2048, (4 if self.swin else 2) + 4))  # aux masks minus the reference m
             cbs.append(cb(22, bf16, 2048, 1))  # m rounded to BF16
@@ -395,10 +388,6 @@ class BlockAttention:
             reader_common += [pn[w] | (pn[w + 1] << 16) for w in range(0, len(pn), 2)]
         writer_common = [out.buffer_address()] + idx_words + noc_words
         defines = [("BA_WAIT_SEM", str(wait[0])), ("BA_WAIT_N", str(wait[1])), ("BA_TREE_SEM", str(TREE_SEM))]
-        if os.environ.get("BA_NOSHARE", "0") == "1":  # (no leader / partner K / V sharing: both cores read DRAM)
-            defines.append(("BA_NOSHARE", "1"))
-        if os.environ.get("BA_MMBLOCK", "0") == "1":  # (matmul_block QK / PV; K groups laid out [d][j])
-            defines.append(("BA_MMBLOCK", "1"))
         if ba3 and os.environ.get("BA3_TREE_TILE", "1") == "1":  # (img_ba3: the merge tree pipelined per Q tile)
             defines.append(("BA_TREE_TILE", "1"))
         if ba3 and os.environ.get("BA3_QFIRST", "1") == "1":  # (img_ba3: Q read ahead of further K / V issues)
@@ -483,12 +472,10 @@ class BlockAttention:
                 defines=[
                     (k, v)
                     for k, v in defines
-                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_MMBLOCK", "BA_LMM", "BA_TREE_TILE")
+                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_LMM", "BA_TREE_TILE")
                 ]
-                + ([("BA_SMAX", "1")] if smax else [])
                 + ([("BA_FIXM", "1")] if fixm else [])
                 + ([("BA_PIPE", "1")] if pipe else [])
-                + ([("BA_TQ2_QKT", "1")] if self.tq2 and os.environ.get("BA_TQ2_QKT", "0") == "1" else [])
                 + (
                     [("BA3_NORM", "1")]
                     if (ba3 or (fixm_guard and fixm and not self.tq2)) and os.environ.get("BA3_NORM", "1") == "1"
@@ -508,8 +495,7 @@ class BlockAttention:
                     if (ba3 or (fixm_guard and fixm and not self.tq2))
                     and float(os.environ.get("BA3_MARGIN", "32")) != 0
                     else []
-                )
-                + ([("BA_MASK_SKIP", "1")] if os.environ.get("BA_MASK_SKIP", "0") == "1" else []),
+                ),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("BA_FID", "HiFi2")),
                     fp32_dest_acc_en=os.environ.get("BA_FP32", "1") == "1",
