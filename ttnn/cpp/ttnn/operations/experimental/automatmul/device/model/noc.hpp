@@ -358,16 +358,15 @@ std::vector<double> rule_run(const RulePrep& p, const Caps& cap = {});
 // The share one flow asking for everything gets when it water-fills cap with flows asking others_sorted.
 double level(double cap, const std::vector<double>& others_sorted);
 
-// FIT5 (DESIGN.md 2.84): the coupled per-reader DRAM door service, one formulation for every reader set (2D in0
-// senders, BANDS / GATHER weight readers, the 1D il read). Reader i reads the fraction frac[i][d] of its pages from door
-// d (EP_NOC0 / EP_NOC1 by `noc`), in issue order. Per door the door's page rate door_cap[d] is shared by router
-// input-port round robin up its request tree (rule_r: a port gets at most what arrives on it, the rest goes to the
-// other ports), each flow asking pace_i x frac_i(d); in-order issue couples a reader's doors (pace_i <= served_i(d) /
-// frac_i(d) at every door it uses) and pace_i <= own[i], its uncontended pace (+inf: backlogged). Iterated until no
-// pace falls (paces only fall: deterministic, terminates). Units: the caller's (pages per cycle, B/clk, ...), the same
-// for own and door_cap; only the doors are capacities (the request links are not the binding resource here). With every
-// reader on every door in equal parts the fixed point is fair (pace = sum C / N); unequal mixes or capped own paces give
-// the round-robin tree's inequality (rr_shares in the backlogged limit).
+// FIT5 (DESIGN.md 2.84; with SPM9's backpressure): the coupled per-reader DRAM door service, one formulation for every
+// reader set (2D in0 senders, BANDS / GATHER weight readers, the 1D il read, sparse readers). Reader i reads the fraction
+// frac[i][d] of its pages from door d (EP_NOC0 / EP_NOC1 by `noc`), in issue order, at most at its own pace own[i]
+// (+inf: backlogged). Per door, the door's rate door_cap[d] is water-filled down its request tree: each router output's
+// grant is split by round robin over its input ports (rr_shares' key), a port getting at most its subtree's demand, and
+// the port's grant caps its link one hop up (backpressure: deep readers starve while near ones run at their own pace).
+// In-order issue couples a reader's doors: pace_i = min(own_i, grant_i(d) / frac_i(d) over its doors). Exact and finite
+// (SPM9 run4): the doors in descending backlogged utilisation (sum own x frac / cap, ties by index), each filled once
+// with the demands the earlier doors left. Units: the caller's (the same for own and door_cap).
 struct Coupled {
     std::vector<double> pace;    // per reader, over all its doors
     std::vector<double> served;  // per door

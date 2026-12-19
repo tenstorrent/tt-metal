@@ -778,6 +778,66 @@ double level(double cap, const std::vector<double>& others) {
     return left;
 }
 
+// coupled_pace (FIT5 + SPM9's backpressure, DESIGN.md 2.84). tree_grant: one door's grant water-filled down its request
+// tree: at every router output, from the eject link up, the link's grant is split by round robin over the link's input
+// ports (key: the arriving link and its dateline bit, or the local injection; rr_shares' key), each port getting at most
+// what its subtree asks, and a port's grant becomes the capacity of its link one hop up (backpressure). One recursion
+// per door, no iteration.
+namespace {
+struct PortKey {
+    bool inj;
+    Link link;
+    int dl;
+    auto operator<=>(const PortKey&) const = default;
+};
+void tree_grant(
+    const std::vector<std::vector<PortKey>>& paths,  // per flow: its ports from the eject upwards
+    const std::vector<double>& dem,
+    const std::vector<size_t>& members,
+    size_t depth,
+    double cap,
+    std::vector<double>& g) {
+    std::vector<std::pair<PortKey, std::vector<size_t>>> ports;  // first-seen order (deterministic)
+    for (size_t i : members) {
+        const PortKey& k = paths[i][depth];
+        auto it = std::find_if(ports.begin(), ports.end(), [&](const auto& p) { return p.first == k; });
+        if (it == ports.end()) {
+            ports.push_back({k, {i}});
+        } else {
+            it->second.push_back(i);
+        }
+    }
+    std::vector<double> offer(ports.size(), 0.0);
+    for (size_t p = 0; p < ports.size(); ++p) {
+        for (size_t i : ports[p].second) {
+            offer[p] += dem[i];
+        }
+    }
+    std::vector<size_t> ord(ports.size());
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return offer[x] < offer[y]; });
+    double left = cap;
+    for (size_t j = 0; j < ord.size(); ++j) {
+        const size_t p = ord[j];
+        const double gr = std::min(offer[p], left / double(ord.size() - j));
+        left -= gr;
+        const auto& m = ports[p].second;
+        if (ports[p].first.inj) {  // the flows' source core: its readers share its grant by demand (equally if unbounded)
+            const bool unb = std::isinf(offer[p]);
+            for (size_t i : m) {
+                g[i] = unb ? (std::isinf(dem[i]) ? gr / double(std::count_if(m.begin(), m.end(), [&](size_t k) {
+                                                                  return std::isinf(dem[k]);
+                                                              }))
+                                                 : dem[i])
+                           : (offer[p] > 0.0 ? gr * dem[i] / offer[p] : 0.0);
+            }
+        } else {
+            tree_grant(paths, dem, m, depth + 1, gr, g);
+        }
+    }
+}
+}  // namespace
+
 Coupled coupled_pace(
     int noc,
     const std::vector<XY>& readers,
@@ -785,60 +845,55 @@ Coupled coupled_pace(
     const std::vector<double>& own,
     const std::vector<double>& door_cap) {
     const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
-    const size_t n = readers.size();
-    // a backlogged reader (own = +inf) starts at the sum of its doors' capacities (it can never get more)
-    double cap_all = 0.0;
-    for (double c : door_cap) {
-        cap_all += c;
-    }
-    Coupled o{std::vector<double>(n), std::vector<double>(ep.size(), 0.0)};
-    for (size_t i = 0; i < n; ++i) {
-        o.pace[i] = std::min(own[i], cap_all);
-    }
-    // per door: the routes of the readers that use it (built once)
-    std::vector<std::vector<size_t>> who(ep.size());
-    std::vector<RulePrep> prep(ep.size());
-    for (size_t d = 0; d < ep.size(); ++d) {
-        Flows fl;
+    const size_t n = readers.size(), nd = ep.size();
+    Coupled o{own, std::vector<double>(nd, 0.0)};
+    // SPM9 run4 (exact, finite): the doors in descending backlogged utilisation (sum own x frac / cap; ties by door
+    // index), each door's tree filled ONCE with the demands the doors before it left (pace x frac); pace_i = min(pace_i,
+    // grant / frac). Iterating instead (Jacobi on the potentials) oscillates; a decrease-only loop collapses (SPM9).
+    std::vector<std::pair<double, size_t>> util;
+    for (size_t d = 0; d < nd; ++d) {
+        double u = 0.0;
         for (size_t i = 0; i < n; ++i) {
-            if (frac[i][d] > 0.0) {
-                fl.push_back({route(noc, readers[i], ep[d]), 1.0});
-                who[d].push_back(i);
-            }
+            u += frac[i][d] > 0.0 ? own[i] * frac[i][d] : 0.0;
         }
-        prep[d] = rule_prep(fl);
+        util.push_back({door_cap[d] > 0.0 ? u / door_cap[d] : 0.0, d});
     }
-    for (size_t it = 0; it < 4 * n + 8; ++it) {
-        std::vector<double> np(n);
+    std::stable_sort(util.begin(), util.end(), [](const auto& x, const auto& y) {
+        return x.first > y.first || (x.first == y.first && x.second < y.second);
+    });
+    for (const auto& [u, d] : util) {
+        std::vector<size_t> idx;
+        std::vector<std::vector<PortKey>> paths;
+        std::vector<double> dem;
         for (size_t i = 0; i < n; ++i) {
-            np[i] = std::min(own[i], cap_all);
-        }
-        std::fill(o.served.begin(), o.served.end(), 0.0);
-        for (size_t d = 0; d < ep.size(); ++d) {
-            if (who[d].empty()) {
+            if (frac[i][d] <= 0.0) {
                 continue;
             }
-            RulePrep p = prep[d];
-            for (size_t j = 0; j < who[d].size(); ++j) {
-                p.dem[j] = o.pace[who[d][j]] * frac[who[d][j]][d];
+            const auto rt = route(noc, readers[i], ep[d]);
+            const auto dl = req_dateline(noc, rt);
+            std::vector<PortKey> p;
+            for (int k = static_cast<int>(rt.size()) - 2; k >= 0; --k) {  // the eject's input port first, up to the source
+                p.push_back(rt[k].kind == Link::Inject ? PortKey{true, Link::inj(0, rt[k].a), 0} : PortKey{false, rt[k], dl[k]});
             }
-            Caps cap;
-            cap.dflt = std::numeric_limits<double>::infinity();
-            cap.special[Link::ej(noc, ep[d])] = door_cap[d];
-            const auto r = rule_run(p, cap);
-            for (size_t j = 0; j < who[d].size(); ++j) {
-                const size_t i = who[d][j];
-                np[i] = std::min(np[i], r[j] / frac[i][d]);
-                o.served[d] += r[j];
-            }
+            idx.push_back(i);
+            paths.push_back(std::move(p));
+            dem.push_back(o.pace[i] * frac[i][d]);
         }
-        double ch = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            ch = std::max(ch, std::abs(np[i] - o.pace[i]) / std::max(1e-300, o.pace[i]));
+        if (idx.empty()) {
+            continue;
         }
-        o.pace = np;
-        if (ch < 1e-12) {
-            break;
+        std::vector<double> g(idx.size(), 0.0);
+        std::vector<size_t> all(idx.size());
+        std::iota(all.begin(), all.end(), 0);
+        tree_grant(paths, dem, all, 0, door_cap[d], g);
+        for (size_t j = 0; j < idx.size(); ++j) {
+            o.pace[idx[j]] = std::min(o.pace[idx[j]], g[j] / frac[idx[j]][d]);
+        }
+    }
+    // the doors' served rates at the final paces
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t d = 0; d < nd; ++d) {
+            o.served[d] += frac[i][d] > 0.0 ? o.pace[i] * frac[i][d] : 0.0;
         }
     }
     return o;
