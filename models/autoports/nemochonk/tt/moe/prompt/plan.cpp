@@ -42,12 +42,18 @@ void kernel_main() {
 #else
     constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
 #endif
-#ifndef NEMO_ROUTE_L1
+#if !defined(NEMO_ROUTE_L1) && !defined(NEMO_SELECTED_PANEL)
     constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
 #endif
     const uint32_t dst = get_write_ptr(20);
+#ifdef NEMO_SELECTED_PANEL
+    static_assert(rows == 4096 && NEMO_PLAN_WORKERS == 56 && NEMO_LANE_PLAN == 3 && NEMO_PLANNER == 4);
+    static_assert(lane_plan::lanes == 3 && 2 * lane_plan::words == 40384);
+    const uint32_t tmp = dst + 2 * lane_plan::lanes * lane_plan::words;
+#else
     const uint32_t tmp = get_write_ptr(22);
+#endif
 #ifdef NEMO_WIDE_PLAN
     constexpr uint32_t scratch_rows = route_slice::rows;
 #else
@@ -105,7 +111,7 @@ void kernel_main() {
 #endif
         stalls.charge(base ? 1 : 0);
         const uint32_t first_row = scratch_rows == rows ? 0 : base;
-#ifdef NEMO_ROUTE_L1
+#if defined(NEMO_ROUTE_L1) || defined(NEMO_SELECTED_PANEL)
         // The prefix wait already covers both writes of each selection.
         // No other writer may touch a released row.
         stalls.charge(2);

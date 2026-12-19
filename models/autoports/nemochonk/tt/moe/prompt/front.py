@@ -147,6 +147,7 @@ class Prompt:
     projection_lead = 0
     steady_projection = 0
     routing = 0
+    selector_schedule = ()  # Q25 mode, simultaneous loads, direct planner copy
     diagonals = 0
     route_rows = None
     share_tiles = False
@@ -223,6 +224,7 @@ class Prompt:
             "lane_reuse",
             "lane_drain",
             "partial_rows",
+            "selector_schedule",
             "peer_reads",
             "stream_groups",
             "triple_queue",
@@ -655,6 +657,15 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.selector_schedule:
+            assert rows == 4096 and not self.routing and len(self.selector_schedule) == 3
+            mode, loads, direct = self.selector_schedule
+            assert mode in (9, 13) and loads in (1, 4) and direct in (0, 1)
+            assert loads == 1 or mode == 9
+            assert self.front_gate and self.half_transport == 3 and self.peer_reads == (3, 3, 2)
+            assert self.lane_plan == 3 and self.prefer_lane == 4 and self.lane_reuse == 96 and self.planner == 4
+            assert not (self.cast_layout or self.assist_input or self.score_l1 or self.route_l1)
+            self.routing = mode
         if self.partial_rows:
             # Bits 0 and 1 select W1 and W2. Bit 2 narrows peer transfers too.
             assert self.partial_rows in (1, 2, 3, 5, 6, 7) and rows == 4096
@@ -1382,6 +1393,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_MOE_SCHEDULE", str(self.routing << 21))]
+        if self.selector_schedule and self.selector_schedule[1] == 4:
+            for k in ks:
+                if role(k) in {"exchange.cpp", "weights.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_BATCH_KEYS", "4")]
         if self.diagonals:
             assert self.l1 and self.partitioned and self.projection_ahead == 4 and self.gate_panels
             for k in ks:

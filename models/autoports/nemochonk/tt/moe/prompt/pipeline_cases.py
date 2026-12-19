@@ -117,6 +117,19 @@ def schedules():
                 ("faces", dict(lane_tilers=(16, 1), partial_rows=7)),
             )
         },
+        **{
+            f"rank-{name}": (dict(settings, early_odd=16, half_transport=3, norm_prefix=64, **opts), 2, 128)
+            for name, settings, opts in (
+                ("base", replica, {}),
+                ("peer", replica, dict(selector_schedule=(9, 1, 0))),
+                ("pair", columns, {}),
+                ("sort", columns, dict(selector_schedule=(9, 1, 0))),
+                ("unroll", columns, dict(selector_schedule=(13, 1, 0))),
+                ("block", columns, dict(selector_schedule=(9, 4, 0))),
+                ("push", columns, dict(selector_schedule=(9, 1, 1))),
+                ("block-push", columns, dict(selector_schedule=(9, 4, 1))),
+            )
+        },
         "cast-control": (columns, 2, 128),
         **{
             f"cast{layout}-{name}": (

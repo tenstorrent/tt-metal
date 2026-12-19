@@ -230,6 +230,14 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         raw(plan, 22, 128 * (full.route_rows if rows == 8192 else rows) + 2048),
         raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels or rows == 8192 else 8) * 16),
     ]
+    if full and full.selector_schedule and full.selector_schedule[2]:
+        # CB20 is the first allocation on the planner and its 56 peers.
+        # The planner alone extends it by the previous CB22 scratch size.
+        assert len(up) + len(down) == 56 and not bonus and not full.score_l1
+        assert rows == 4096 and lane_size == 40384 and lane_plan == 3 and lanes == 3
+        cbs[0] = raw(plan, 20, lanes * lane_size + 128 * rows + 2048)
+        del cbs[2]
+        plan_flags.append(("NEMO_SELECTED_PANEL", "1"))
     if full and full.score_l1:
         # Use a common CB22 base on all 72 selectors and the planner.
         # The planner keeps 128 rows and a table. Each selector needs

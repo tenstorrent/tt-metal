@@ -423,6 +423,7 @@ def main():
             "half",
             "triple",
             "partial",
+            "rank",
             "columns",
             "cast",
         ),

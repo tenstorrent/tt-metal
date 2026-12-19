@@ -436,6 +436,23 @@ def half_schedules():
     }
 
 
+def rank_schedules():
+    """T4096 selector and planner handoff with the half-panel TP schedule."""
+    half = half_schedules()["half_both"]
+    pair = dict(column_schedules()["columns_peer16"], half_transport=3, norm_prefix=64)
+    return {
+        "half_both": half,
+        "rank_peer": dict(half, selector_schedule=(9, 1, 0)),
+        "rank_pair": pair,
+        "rank_sort": dict(pair, selector_schedule=(9, 1, 0)),
+        "rank_unroll": dict(pair, selector_schedule=(13, 1, 0)),
+        "rank_block": dict(pair, selector_schedule=(9, 4, 0)),
+        "rank_push": dict(pair, selector_schedule=(9, 1, 1)),
+        "rank_block_push": dict(pair, selector_schedule=(9, 4, 1)),
+        "rank_repeat": half.copy(),
+    }
+
+
 def partial_schedules():
     """Keep the lane permutation and full tile stride for 1–16 live rows."""
     base = peer_schedules()["front_peer"]
@@ -592,6 +609,7 @@ def available():
         **residual_schedules(),
         **half_schedules(),
         **partial_schedules(),
+        **rank_schedules(),
         **triple_schedules(),
         **split_expansion_schedules(),
     }

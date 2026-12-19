@@ -5,7 +5,57 @@
 #ifdef MOE_PAYLOAD
 #include "projection_reader.hpp"
 #include "../topk.hpp"
+#ifdef NEMO_SELECTED_PANEL
+#include "lane_plan.hpp"
+#endif
 #include "events.hpp"
+
+#ifdef NEMO_BATCH_KEYS
+inline void select_blocks(uint32_t buffer) {
+    static_assert(NEMO_BATCH_KEYS == 4 && NEMO_RANK_MODE == 4 && (NEMO_MOE_SCHEDULE & (1 << 21)));
+    invalidate_l1_cache();
+    auto offsets = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buffer);
+    auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 2048);
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 4096);
+    BestTen list;
+    for (uint32_t first = 0; first < 512; first += 4) {
+        // Keep independent score and bias loads in flight. A block
+        // below the incoming threshold cannot change the top ten.
+        uint32_t raw[4];
+        int32_t key[4];
+#pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; ++j) {
+            raw[j] = scores[first + j];
+            key[j] = offsets[first + j];
+        }
+        bool any = false;
+#pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; ++j) {
+            key[j] += static_cast<int32_t>(fixed(raw[j]));
+            any |= key[j] > list.best[9];
+        }
+        if (any) {
+            // Recheck the current threshold in ascending ID order.
+#pragma GCC unroll 1
+            for (uint32_t j = 0; j < 4; ++j) {
+                list.insert(first + j, key[j]);
+            }
+        }
+    }
+    uint32_t sum = 0;
+    uint32_t weight[10];
+    for (uint32_t j = 0; j < 10; ++j) {
+        ids[j] = list.top[j];
+        weight[j] = fixed(scores[list.top[j]]);
+        sum += weight[j];
+    }
+    const ExpertQuotient divider(sum);
+    for (uint32_t j = 0; j < 10; ++j) {
+        ids[16 + j] = probability(weight[j], sum, &divider);
+    }
+    asm volatile("fence" ::: "memory");
+}
+#endif
 
 template <uint32_t base_arg = 11>
 void route_rows() {
@@ -54,10 +104,22 @@ void route_rows() {
         noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
 #endif
             noc_async_read_barrier();
+#ifdef NEMO_BATCH_KEYS
+            select_blocks(scratch);
+#else
             select_experts(scratch);
+#endif
             noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
 #ifdef NEMO_ROUTE_L1
             route_slice::deliver(planner, row, scratch + 4096);
+#elif defined(NEMO_SELECTED_PANEL)
+            static_assert(rows == 4096 && NEMO_LANE_PLAN == 3 && chunk == 224);
+            static_assert(lane_plan::lanes == 3 && 2 * lane_plan::words == 40384);
+            // Only the 10 IDs are needed by the planner. Keep the DRAM
+            // record for the downstream mixture. The existing barrier
+            // precedes every count, including the final partial batch.
+            const auto dst = get_write_ptr(20) + 2 * lane_plan::lanes * lane_plan::words + row * 128;
+            noc_async_write_one_packet(scratch + 4096, get_noc_addr(planner >> 16, planner & 65535, dst), 64);
 #endif
             noc_async_write_barrier();
         }
