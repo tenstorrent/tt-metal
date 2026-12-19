@@ -28,6 +28,7 @@ set(FABRIC_SOURCES
     erisc_datamover_builder.cpp
     fabric_router_builder.cpp
     compute_mesh_router_builder.cpp
+    saturn/saturn_router_builder.cpp
     fabric_builder.cpp
     builder/fabric_builder_config.cpp
     builder/fabric_builder_helpers.cpp

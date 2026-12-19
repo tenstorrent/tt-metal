@@ -64,6 +64,10 @@ HalCoreInfoType create_tensix_mem_map(IpVariant variant) {
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS)] =
         MEM_TENSIX_FABRIC_CONNECTIONS_BASE;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::FABRIC_CONNECTION_LOCK)] = MEM_FABRIC_CONNECTION_LOCK_BASE;
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::T6_NEO_WORKER_TXN_COUNTERS)] =
+        MEM_FABRIC_TXN_COUNTERS_REGION;
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::T6_NEO_WORKER_CONNECTIONS)] =
+        MEM_T6_NEO_WORKER_CONN_REGION;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)] =
         ((MEM_MAP_END + default_l1_kernel_config_size - 1) | (max_alignment - 1)) + 1;
 
@@ -94,6 +98,9 @@ HalCoreInfoType create_tensix_mem_map(IpVariant variant) {
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS)] =
         MEM_TENSIX_FABRIC_CONNECTIONS_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::FABRIC_CONNECTION_LOCK)] = MEM_FABRIC_CONNECTION_LOCK_SIZE;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::T6_NEO_WORKER_TXN_COUNTERS)] =
+        MEM_FABRIC_TXN_COUNTERS_SIZE;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::T6_NEO_WORKER_CONNECTIONS)] = MEM_T6_NEO_WORKER_CONN_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)] =
         l1_size - mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)];
 
