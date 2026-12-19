@@ -39,24 +39,23 @@ grid: finite values and +0, no -0, inf, or NaN. In-place ops share the range.
   logaddexp2            [-120, 120]                    [-120, 120]
   squared_difference    [-1e19, 1e19]                  [-1e19, 1e19]
   xlogy                 [-1e30, 1e30]                  positive normals, (0, max]
-  hypot                 ±[2^-62, 2^62], or 0           same as a
+  hypot                 full grid                      full grid
   bias_gelu             [-100, 100]                    [-100, 100]
   prelu                 full grid                      full grid, one per channel
 
   Outside that range the chain has already flushed or overflowed, and a
-  separate test pins it: ldexp for b < -126 and b > 127, hypot on the full
-  grid, xlogy for b <= 0. The others stop at the bound.
+  separate test pins it: ldexp for b < -126 and b > 127, xlogy for b <= 0.
+  The others stop at the bound.
 
 Most of these are lowered to a pre-op / binary / post-op chain rather than a
 single SFPU instruction (see OpConfig::OpConfig in binary_ng_utils.cpp), so
 they inherit the domain of their pre-op. ldexp cannot see a scale factor its
 EXP2 pre-op cannot represent; logaddexp cannot see a sum its EXP pre-op
-overflowed; hypot cannot see an operand its SQUARE pre-op flushed to zero. The
-sweeps below are therefore restricted to the domain where the chain is defined,
+overflowed. The sweeps below are therefore restricted to the domain where the chain is defined,
 and each op's boundary behavior is pinned by its own test instead of being
-folded into the accuracy threshold. The two exceptions are xlogy, which is one
-SFPU instruction, and prelu, which is a where() over a multiply; they are here
-because they carry the same absolute-error profile as the chains.
+folded into the accuracy threshold. The exceptions are xlogy, which is one
+SFPU instruction, prelu, which is a where() over a multiply, and hypot, a fused
+SFPU kernel that scales both operands by a power of two before squaring them.
 
 Accuracy criteria
 ─────────────────
@@ -65,7 +64,7 @@ Accuracy criteria
   logaddexp2         : ULP <= 2 for |golden| >= 1, else abs err <= 2^-5
   squared_difference : ULP <= 3; see test_squared_difference
   xlogy              : ULP <= 2 outside log's zero crossing, see test_xlogy
-  hypot              : ULP <= 1 where neither square under/overflows
+  hypot              : ULP <= 1 against torch.hypot, over the full grid
   bias_gelu          : bitwise accurate gelu(add(a, b)); allclose(rtol=.05, atol=.05)
   prelu              : exact, outside the product's underflow band
 
@@ -108,12 +107,6 @@ COMPOSITE_INTERMEDIATE_ULP = 3
 XLOGY_LOG_ATOL = 0.02
 XLOGY_NEAR_ONE_LOW = 0.25
 XLOGY_NEAR_ONE_HIGH = 4.0
-
-# sqrt(a**2 + b**2) squares both operands before the add. An operand below
-# 2^-63 squares to a subnormal that hardware flushes to zero, and one above
-# 2^63 overflows the square. One binade of margin on each side.
-HYPOT_MIN_OPERAND = 2.0**-62
-HYPOT_MAX_OPERAND = 2.0**62
 
 
 def _assert_nonfinite_match(golden, result, desc):
@@ -448,41 +441,80 @@ def test_xlogy_nonpositive(device):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# hypot — SQUARE on both operands, add, then a SQRT post-op
+# hypot — a fused SFPU kernel: both operands scaled by a power of two, then squared
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _hypot_exact(input_a, input_b):
+    """float64 hypot rounded once to bfloat16."""
+    return torch.hypot(input_a.double(), input_b.double()).to(torch.bfloat16)
+
+
 def test_hypot(device):
-    """Operands restricted to the magnitudes whose square stays a normal value,
-    [2^-62, 2^62] plus 0. Both squares, the add and the sqrt are exact enough
-    there that the sweep is within 1 ULP."""
-    values = binary_grid_values(-HYPOT_MAX_OPERAND, HYPOT_MAX_OPERAND, min_magnitude=HYPOT_MIN_OPERAND)
-    input_a, input_b = pairwise_from_values(values)
-    golden, result = run_binary(device, ttnn.hypot, input_a, input_b)
-
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
-
-
-def test_hypot_outside_square_range(device):
-    """Over the full grid hypot is not sqrt(a**2 + b**2) but sqrt of whatever
-    the SQUARE pre-ops left after flushing, and this pins that to 1 ULP.
-
-    An operand below 2^-63 squares to a subnormal that is flushed, so it drops
-    out of the sum entirely: hypot(2^-126, b) returns |b| exactly, and
-    hypot(2^-126, 2^-126) is 0 rather than 1.66e-38. An operand above 2^63
-    overflows the square, so the sum is +inf and so is the result, well before
-    |hypot| itself would overflow bfloat16.
-    """
+    """The full grid against torch.hypot, within 1 ULP. The squares are taken after scaling both operands by the
+    larger one's power of two, so an operand below 2^-63 or from 2^63 up, whose square alone flushes or overflows,
+    still counts: hypot(2^-126, 2^-126) is 1.66e-38, and the result overflows only where hypot itself does."""
     input_a, input_b = pairwise_from_values(binary_grid_values())
     result = ttnn.to_torch(ttnn.hypot(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = _hypot_exact(input_a, input_b)
 
-    squares = [x.float() * x.float() for x in (input_a, input_b)]
-    squares = [torch.where(s < SMALLEST_NORMAL_BF16, torch.zeros_like(s), s) for s in squares]
-    expected = torch.sqrt(squares[0] + squares[1]).to(torch.bfloat16)
+    tiny = input_a.abs() < 2.0**-63
+    huge = input_a.abs() >= 2.0**63
+    assert tiny.any() and huge.any(), "expected operands whose square alone flushes or overflows"
+    assert torch.isinf(golden).any(), "expected overflowing results in this sweep"
+    _assert_nonfinite_match(golden, result, "hypot")
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
 
-    assert (expected == 0).any() and torch.isinf(expected).any(), "expected both boundaries in this sweep"
-    _assert_nonfinite_match(expected, result, "hypot")
-    assert_with_ulp(expected_result=expected, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
+
+def test_hypot_nonfinite(device):
+    """hypot(±inf, x) is +inf for any x, and hypot(0, 0) is 0."""
+    inf = float("inf")
+    values = torch.tensor([0.0, -0.0, 1.0, -3.0, 2.0**-126, 3.0e38, inf, -inf], dtype=torch.bfloat16)
+    input_a, input_b = pairwise_from_values(values)
+    result = ttnn.to_torch(ttnn.hypot(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = _hypot_exact(input_a, input_b)
+    _assert_nonfinite_match(golden, result, "hypot non-finite")
+    assert torch.equal(result, golden), "hypot non-finite"
+
+
+def test_hypot_negative_nan(device):
+    """A -NaN (0xFFC0) is not finite whichever operand it is: its sign must not sort it below a zero."""
+    negative_nan = torch.tensor([0xFFC0 - 2**16], dtype=torch.int16).view(torch.bfloat16)
+    values = torch.cat([torch.tensor([0.0, -0.0, 1.0], dtype=torch.bfloat16), negative_nan])
+    input_a, input_b = pairwise_from_values(values)
+    result = ttnn.to_torch(ttnn.hypot(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    has_nan = torch.isnan(input_a) | torch.isnan(input_b)
+    assert not torch.isfinite(result[has_nan]).any(), "hypot with a -NaN operand"
+
+
+@pytest.mark.parametrize(
+    "dtype, rtol", [(ttnn.bfloat8_b, 2.0**-5), (ttnn.bfloat4_b, 2.0**-1)], ids=["bfloat8_b", "bfloat4_b"]
+)
+def test_hypot_block_float(device, dtype, rtol):
+    """Block-float operands take the same kernel through a bfloat16 unpack. Each row shares one scale, from 2^-120 to
+    2^120, so squares alone would flush or overflow; the result is within one block-float mantissa step of the
+    exact hypot of the values the operands hold."""
+    generator = torch.Generator().manual_seed(0)
+    scale = torch.exp2(torch.randint(-120, 120, (64, 1), generator=generator).double())
+    input_a = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
+    input_b = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
+    tt_a = ttnn.from_torch(input_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(input_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.hypot(tt_a, tt_b)).double()
+    golden = torch.hypot(ttnn.to_torch(tt_a).double(), ttnn.to_torch(tt_b).double())
+    assert (
+        (golden < 2.0**-63) | (golden >= 2.0**63)
+    ).any(), "expected operands whose squares alone flush or overflow"
+    assert torch.isfinite(result).all(), "hypot block float: non-finite result"
+    assert ((result - golden).abs() <= rtol * golden).all(), "hypot block float: beyond one mantissa step"
+
+
+def test_hypot_mixed_dtype_rejected(device):
+    """HYPOT takes same-dtype pairs only, so every accepted pair reaches the fused kernel."""
+    tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
+    tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
+    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+        ttnn.hypot(tt_a, tt_b)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
