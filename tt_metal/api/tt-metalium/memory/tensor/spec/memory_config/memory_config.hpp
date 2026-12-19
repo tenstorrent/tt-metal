@@ -32,8 +32,9 @@ class MemoryConfig final {
 public:
     MemoryConfig();  // Interleaved DRAM
 
-    /// Creates a config with the given layout, buffer type and shard spec, and default other settings. To change only
-    /// the shard spec of an existing config, use with_shard_spec, which keeps its other settings.
+    /// Creates a config with the given layout, buffer type and shard spec, and default other settings. Throws if an
+    /// INTERLEAVED layout comes with a shard spec. To change only the shard spec of an existing config, use
+    /// with_shard_spec, which keeps its other settings.
     explicit MemoryConfig(
         TensorMemoryLayout memory_layout,
         BufferType buffer_type = BufferType::DRAM,

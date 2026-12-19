@@ -391,7 +391,12 @@ def test_batch_norm_program_cache_and_default(input_shapes, mem_layout, prealloc
     shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), grid_coord)})
     shard_shape = N * H * W // grid_size.x, C // grid_size.y
     shard_spec = ttnn.ShardSpec(shard_grid, shard_shape, ttnn.ShardOrientation.COL_MAJOR)
-    sharded_mem_config = ttnn.MemoryConfig(mem_layout, ttnn.types.BufferType.L1, shard_spec)
+    # An INTERLEAVED config can't have a shard spec.
+    sharded_mem_config = ttnn.MemoryConfig(
+        mem_layout,
+        ttnn.types.BufferType.L1,
+        None if mem_layout == ttnn.TensorMemoryLayout.INTERLEAVED else shard_spec,
+    )
 
     if mem_layout is not ttnn.TensorMemoryLayout.INTERLEAVED:
         pytest.xfail("Input tensors to batch norm must be interleaved")
