@@ -340,7 +340,12 @@ class Prompt:
         self.workspace = Workspace(backbone.mesh, rows, variant, byte_workspace=byte_workspace)
         self.boundary = len(VISITS)
         self.first_compact = expanded_prefix(variant)
-        if self.first_compact:
+        self.early_end = self.first_compact
+        if "INK_ORDERED_EXPERTS_12" in variant:
+            if self.first_compact not in (0, 12):
+                raise ValueError("Expert and compact page transitions must share the same boundary")
+            self.early_end = 12
+        if self.early_end:
             self.early = copy(self.workspace)
             self.early.variant = visit_schedule(self.workspace.variant, 0)
             self.early.byte_workspace = None
@@ -350,8 +355,8 @@ class Prompt:
             # Only the per-kernel descriptors change across this visit.
             self.late = copy(self.workspace)
             self.late.variant = visit_schedule(self.workspace.variant, self.boundary)
-            if self.first_compact:
-                self.workspace.variant = visit_schedule(self.workspace.variant, self.first_compact)
+        if self.early_end:
+            self.workspace.variant = visit_schedule(self.workspace.variant, self.early_end)
         # Slots are assigned below by first-fit liveness, independently
         # of the number of spare tensors. The first seven suffice even
         # across the two visits that reinstate the saved loop entry.
@@ -437,7 +442,7 @@ class Prompt:
                 live.add(id(entry[0]))
             out = next(t for t in self.states if id(t) not in live)
             plan = self.workspace if visit < self.boundary else self.late
-            if visit < self.first_compact:
+            if visit < self.early_end:
                 plan = self.early
             plan.layer(
                 visit,

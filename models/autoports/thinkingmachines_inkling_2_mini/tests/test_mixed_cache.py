@@ -32,6 +32,28 @@ class MixedCache(unittest.TestCase):
         "INK_LOW_QKV",
     )
 
+    def test_early_experts(self):
+        for mode in (("INK_PAIR_SIX",), ("INK_PAIR_FOUR", "INK_LIGHT_POST")):
+            base = (
+                self.base
+                if len(mode) == 1
+                else tuple(
+                    k
+                    for k in self.base
+                    if k not in ("INK_MIXED_CACHE", "INK_BYTE_KV", "INK_OFFSET_KV", "INK_NINTH_BIT")
+                )
+            )
+            flags = (*base, *mode, "INK_ORDERED_EXPERTS_12", "INK_PROMPT_SLOTS", "INK_MOE_FOLD", "INK_WIDE_FOLD_DOWN")
+            for i in range(48):
+                use = visit_schedule(flags, i)
+                self.assertNotIn("INK_ORDERED_EXPERTS_12", use)
+                self.assertEqual("INK_MOE_SEPARATE_LOW" in use, i < 12)
+                self.assertEqual("INK_WIDE_FOLD_DOWN" in use, 12 <= i < paired_visits(flags))
+                self.assertEqual("INK_MOE_FOLD" in use, 12 <= i < paired_visits(flags))
+                single = visit_schedule((*flags, "INK_MOE_SINGLE"), i)
+                self.assertNotIn("INK_MOE_SEPARATE_LOW", single)
+                self.assertEqual("INK_MOE_CACHE" in single, i < 12)
+
     def test_transitions(self):
         for n, mode in enumerate(("FIVE", "SIX", "SEVEN"), 5):
             flags = (*self.base, "INK_PAIR_" + mode)

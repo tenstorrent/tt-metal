@@ -40,6 +40,7 @@ VARIANTS = (
     "INK_MOE_GROUP",
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
+    "INK_ORDERED_EXPERTS_12",
     "INK_MOE_FOLD",
     "INK_WIDE_FOLD_DOWN",
     "INK_MOE_ALL_ACT",
@@ -292,6 +293,8 @@ def expert_schedule(variant):
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_ORDERED_EXPERTS_12" in variant and rows == 1 and "INK_MOE_SINGLE" not in variant:
+        raise ValueError("Ordered single-row experts require the single-row dataflow")
     variant = expert_schedule(variant)
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
     if "INK_CTRL_UP_VECTOR" in variant and "INK_CTRL_UP_INPUT" not in variant:
@@ -544,6 +547,22 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
+    if "INK_ORDERED_EXPERTS_12" in variant:
+        if (
+            not {"INK_MOE_FOLD", "INK_PROMPT_SLOTS"}.issubset(variant)
+            or paired_visits(variant) < 24
+            or ("INK_BYTE_KV" in variant and expanded_prefix(variant) != 12)
+        ):
+            raise ValueError("Ordered experts require two initial expanded banks and folded later banks")
+        # Keep original reduction order through the first two KV banks.
+        drop = {"INK_ORDERED_EXPERTS_12"}
+        restore = ()
+        if visit < 12:
+            drop.update(("INK_MOE_FOLD", "INK_WIDE_FOLD_DOWN", "INK_MOE_ROWSEND", "INK_MOE_ALL_ACT"))
+            restore = ("INK_MOE_CACHE", "INK_MOE_AHEAD")
+            if "INK_MOE_SINGLE" not in variant:
+                restore += ("INK_MOE_WEIGHT_MASK", "INK_MOE_SEPARATE_LOW", "INK_MOE_WIDE_LOAD")
+        variant = (*(k for k in variant if k not in drop), *(k for k in restore if k not in variant))
     if "INK_COMPACT_PLAIN_MOE" in variant and "INK_MIXED_CACHE" not in variant:
         raise ValueError("A distinct middle expert path requires mixed KV")
     if {"INK_POST_WO", "INK_POST_CTRL", "INK_POST_EXPERT"}.intersection(variant):

@@ -1,4 +1,4 @@
-Current item: isolate the visit-10 routing error with folded experts | started 2026-12-19 03:17:47 UTC | next: score the ordinary 32K history and compare router signs | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: preserve the original expert reductions in the first two banks | started 2026-12-19 03:23:57 UTC | next: check scaled signs and mixed 32K suffixes with a common weight bank | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3754,3 +3754,174 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 | 47 | 30 | 7089.899 | 6322.097 | 485708.1 | 382 | 51610.239 | 55310.052 | 1601872.2 |
 
 </details>
+
+#### Mixed 1M capacity, ordinary input and folded experts
+
+20483a46a98, .0931 device h. The 9232-page pool left 495164416 bytes per rank after capture. All 15 shared rows and all 15 restored rows passed. At 32K gate-plus-QKV setup and projection cost 7.510 ms at B1 including both mixes, an increase from 5.935 at c97e3aa884e. Experts decreased from 6.028 to 4.849 ms. At B16 the 158.165 ms total decreased to 92.096 ms, of which 50.594 ms is attention including KV and output. Prefill 32.804 s vs 34.133. Largest excess is still experts at 16.808 s. The first 462 teacher positions including the prompt tail gave 436 scored positions at mean KL .005755, p95 .02494 and top-1 95.41%. This regressed 2.07 points vs 706ca7fb41b despite the improvement in mean KL. Do not ship. All three 128-row suffix re-entries were exact.
+
+The recorded waits and lengths simulator with 12 widths gives B1/2/4/8/16 27.783/18.388/15.360/13.176/11.550 hours for 100 runs of the two calibration tasks. The p90 time at 4 users is 2660 s. At 8 users 49 exceed 3000 seconds, all 100 at 16. Keep at most 4 concurrent until a new short calibration. This measurement predates short router columns and shared W2.
+
+**Device protocol incident.** At 03:21:59 UTC the attention agent used pytest for a NumPy-only scratch check. Repository discovery imported ttnn outside the job lock. No fixture, device request or board-opening log was reported. During the subsequent 32K replay lsof at 03:22:32 showed only PID 3123590, child of our active runner 3058684. The measurement and all state comparisons completed cleanly. CPU checks now use direct Python or unittest only. Treat timings in this sweep as developmental and rerun release measurements independently.
+
+<details><summary>Per-part floors, elapsed time and gaps at all 30 mixed-cache points plus cold and continued prompts</summary>
+
+## Mixed cache at 20483a46a98
+
+The buffer pool holds 9232 pages per group. QKV is streamed. Expert accumulation uses eight folded classes over the first 36 visits.
+
+### Shared prefixes
+
+The second table under each decode heading gives measured time, useful DRAM time and excess time in microseconds.
+
+| Batch | Cached tokens | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 17.6722 | 5.0150 | 28.38% |
+| 1 | 4,096 | 18.4685 | 5.2176 | 28.25% |
+| 1 | 32,768 | 20.5466 | 5.9058 | 28.74% |
+| 2 | 128 | 22.3427 | 6.8277 | 30.56% |
+| 2 | 4,096 | 23.5187 | 7.7928 | 33.13% |
+| 2 | 32,768 | 27.2182 | 8.2049 | 30.14% |
+| 4 | 128 | 27.8495 | 9.2478 | 33.21% |
+| 4 | 4,096 | 31.9780 | 10.5093 | 32.86% |
+| 4 | 32,768 | 38.8492 | 11.6833 | 30.07% |
+| 8 | 128 | 35.8232 | 12.7038 | 35.46% |
+| 8 | 4,096 | 41.5798 | 13.2984 | 31.98% |
+| 8 | 32,768 | 57.4394 | 18.0725 | 31.46% |
+| 16 | 128 | 48.5349 | 15.5024 | 31.94% |
+| 16 | 4,096 | 60.4107 | 18.5734 | 30.75% |
+| 16 | 32,768 | 92.0958 | 28.1138 | 30.53% |
+
+| Batch | Cached tokens | Block mixes + gates + QKV | Attention + O | TP sums + conv | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 7515 / 1157 / 6358 | 3718 / 361 / 3358 | 839 / 6 / 833 | 4852 / 3041 / 1810 | 749 / 450 / 298 |
+| 1 | 4,096 | 7507 / 1157 / 6350 | 4489 / 563 / 3925 | 886 / 6 / 880 | 4851 / 3041 / 1809 | 735 / 450 / 285 |
+| 1 | 32,768 | 7510 / 1157 / 6353 | 6587 / 1252 / 5336 | 829 / 6 / 824 | 4849 / 3041 / 1808 | 771 / 450 / 321 |
+| 2 | 128 | 8627 / 1157 / 7470 | 4451 / 379 / 4072 | 910 / 12 / 898 | 7692 / 4830 / 2862 | 664 / 450 / 214 |
+| 2 | 4,096 | 8622 / 1157 / 7466 | 5403 / 784 / 4618 | 885 / 12 / 874 | 7851 / 5390 / 2462 | 757 / 450 / 307 |
+| 2 | 32,768 | 8605 / 1157 / 7448 | 9468 / 2161 / 7308 | 918 / 12 / 906 | 7488 / 4426 / 3062 | 739 / 450 / 289 |
+| 4 | 128 | 9848 / 1157 / 8692 | 5035 / 416 / 4619 | 1273 / 23 / 1250 | 10972 / 7202 / 3771 | 721 / 450 / 271 |
+| 4 | 4,096 | 9828 / 1157 / 8672 | 8671 / 1227 / 7445 | 1272 / 23 / 1249 | 11405 / 7653 / 3752 | 801 / 450 / 351 |
+| 4 | 32,768 | 9844 / 1157 / 8687 | 16834 / 3979 / 12855 | 1212 / 23 / 1189 | 10176 / 6074 / 4102 | 784 / 450 / 333 |
+| 8 | 128 | 11210 / 1157 / 10053 | 5228 / 490 / 4739 | 1848 / 46 / 1802 | 16748 / 10561 / 6187 | 789 / 450 / 339 |
+| 8 | 4,096 | 11202 / 1157 / 10045 | 11721 / 2111 / 9610 | 1894 / 46 / 1848 | 15902 / 9534 / 6368 | 861 / 450 / 411 |
+| 8 | 32,768 | 11207 / 1157 / 10050 | 27993 / 7616 / 20377 | 1886 / 46 / 1840 | 15593 / 8803 / 6790 | 760 / 450 / 310 |
+| 16 | 128 | 12667 / 1157 / 11510 | 6561 / 637 / 5924 | 2980 / 92 / 2888 | 25396 / 13166 / 12230 | 931 / 450 / 480 |
+| 16 | 4,096 | 12679 / 1157 / 11522 | 18133 / 3879 / 14254 | 3156 / 92 / 3064 | 25458 / 12995 / 12463 | 985 / 450 / 535 |
+| 16 | 32,768 | 12691 / 1157 / 11534 | 50594 / 14889 / 35705 | 3212 / 92 / 3120 | 24658 / 11525 / 13133 | 941 / 450 / 490 |
+
+### Restored final positions
+
+| Batch | Cached tokens | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 127 | 17.7798 | 5.0149 | 28.21% |
+| 1 | 4,095 | 18.2045 | 5.2176 | 28.66% |
+| 1 | 32,767 | 20.2541 | 5.9057 | 29.16% |
+| 2 | 127 | 22.4265 | 6.9207 | 30.86% |
+| 2 | 4,095 | 23.2079 | 7.5906 | 32.71% |
+| 2 | 32,767 | 27.0366 | 8.2515 | 30.52% |
+| 4 | 127 | 28.2039 | 9.7215 | 34.47% |
+| 4 | 4,095 | 30.2233 | 10.5481 | 34.90% |
+| 4 | 32,767 | 37.6589 | 12.3597 | 32.82% |
+| 8 | 127 | 36.4748 | 13.5114 | 37.04% |
+| 8 | 4,095 | 39.7758 | 13.6482 | 34.31% |
+| 8 | 32,767 | 56.3787 | 19.1454 | 33.96% |
+| 16 | 127 | 48.7192 | 16.9775 | 34.85% |
+| 16 | 4,095 | 57.9320 | 18.1376 | 31.31% |
+| 16 | 32,767 | 90.8872 | 29.4431 | 32.40% |
+
+| Batch | Cached tokens | Block mixes + gates + QKV | Attention + O | TP sums + conv | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 127 | 7510 / 1157 / 6353 | 3683 / 361 / 3323 | 816 / 6 / 811 | 4854 / 3041 / 1812 | 917 / 450 / 467 |
+| 1 | 4,095 | 7524 / 1157 / 6368 | 4230 / 563 / 3667 | 783 / 6 / 777 | 4841 / 3041 / 1800 | 825 / 450 / 375 |
+| 1 | 32,767 | 7520 / 1157 / 6364 | 6299 / 1252 / 5048 | 817 / 6 / 812 | 4842 / 3041 / 1801 | 775 / 450 / 324 |
+| 2 | 127 | 8623 / 1157 / 7466 | 4349 / 379 / 3970 | 911 / 12 / 899 | 7730 / 4923 / 2807 | 814 / 450 / 364 |
+| 2 | 4,095 | 8632 / 1157 / 7475 | 5111 / 784 / 4327 | 824 / 12 / 813 | 7812 / 5188 / 2624 | 829 / 450 / 379 |
+| 2 | 32,767 | 8626 / 1157 / 7469 | 9242 / 2161 / 7081 | 818 / 12 / 806 | 7499 / 4472 / 3027 | 852 / 450 / 402 |
+| 4 | 127 | 9846 / 1157 / 8689 | 4947 / 415 / 4531 | 1185 / 23 / 1162 | 11426 / 7676 / 3750 | 800 / 450 / 350 |
+| 4 | 4,095 | 9850 / 1157 / 8693 | 6941 / 1226 / 5714 | 1099 / 23 / 1076 | 11446 / 7691 / 3755 | 887 / 450 / 436 |
+| 4 | 32,767 | 9850 / 1157 / 8693 | 15086 / 3979 / 11108 | 1163 / 23 / 1140 | 10676 / 6750 / 3925 | 884 / 450 / 434 |
+| 8 | 127 | 11197 / 1157 / 10040 | 5085 / 489 / 4596 | 1760 / 46 / 1713 | 17461 / 11370 / 6092 | 972 / 450 / 522 |
+| 8 | 4,095 | 11202 / 1157 / 10046 | 10065 / 2111 / 7954 | 1737 / 46 / 1691 | 15914 / 9884 / 6030 | 857 / 450 / 407 |
+| 8 | 32,767 | 11206 / 1157 / 10049 | 26312 / 7616 / 18697 | 1676 / 46 / 1630 | 16254 / 9876 / 6377 | 931 / 450 / 481 |
+| 16 | 127 | 12676 / 1157 / 11519 | 6165 / 635 / 5530 | 2650 / 92 / 2558 | 26266 / 14643 / 11622 | 962 / 450 / 512 |
+| 16 | 4,095 | 12674 / 1157 / 11517 | 16770 / 3879 / 12892 | 2622 / 92 / 2530 | 24821 / 12559 / 12261 | 1045 / 450 / 595 |
+| 16 | 32,767 | 12656 / 1157 / 11499 | 49155 / 14889 / 34266 | 2646 / 92 / 2554 | 25405 / 12855 / 12550 | 1026 / 450 / 576 |
+
+### Tokens 0 + 128
+
+Uninstrumented 0.200375 s, 0.982% useful FPU utilization. The second replay took 0.199813 s, with 0.198159 s between stage clocks. Maximum marker 1.451 µs. Maximum rank spread 0.2727 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 126.7978 | 1.3107 | 34.3649 | 92.4330 |
+| front_qkv | 27.3917 | 0.4723 | 1.5787 | 25.8131 |
+| attention | 18.4807 | 0.0159 | 0.1111 | 18.3695 |
+| mlp_mix | 9.5202 | 0.0238 | 0.5551 | 8.9651 |
+| project | 6.8125 | 0.1430 | 0.3686 | 6.4438 |
+| mlp_tp_conv | 4.4030 | 0.0000 | 0.2246 | 4.1784 |
+| attn_tp_conv | 4.0633 | 0.0000 | 0.2062 | 3.8571 |
+| other | 0.6900 | 0.0015 | 0.4513 | 0.2387 |
+
+### Tokens 0 + 4,096
+
+Uninstrumented 3.717388 s, 1.802% useful FPU utilization. The second replay took 3.710680 s, with 3.682475 s between stage clocks. Maximum marker 1.453 µs. Maximum rank spread 0.7388 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 2185.4308 | 41.9430 | 83.3227 | 2102.1081 |
+| front_qkv | 587.0317 | 15.1130 | 17.5343 | 569.4974 |
+| attention | 490.6913 | 4.5763 | 3.6204 | 486.1149 |
+| project | 173.4326 | 4.5756 | 1.8432 | 168.8570 |
+| mlp_mix | 94.0549 | 0.7626 | 16.0402 | 78.0147 |
+| mlp_tp_conv | 76.8841 | 0.0000 | 7.0874 | 69.7967 |
+| attn_tp_conv | 72.7203 | 0.0000 | 6.4976 | 66.2227 |
+| other | 2.2295 | 0.0015 | 0.9372 | 1.2923 |
+
+### Tokens 4,096 + 2,048
+
+Uninstrumented 1.898235 s, 1.829% useful FPU utilization. The second replay took 1.896167 s, with 1.882144 s between stage clocks. Maximum marker 1.450 µs. Maximum rank spread 0.4429 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 1088.8185 | 20.9715 | 38.4188 | 1050.3998 |
+| front_qkv | 293.5956 | 7.5565 | 8.7671 | 284.8285 |
+| attention | 289.8481 | 3.5166 | 1.9456 | 286.3315 |
+| project | 86.7508 | 2.2878 | 0.9216 | 84.4629 |
+| mlp_mix | 47.0237 | 0.3813 | 8.0201 | 39.0037 |
+| mlp_tp_conv | 38.3458 | 0.0000 | 3.5450 | 34.8008 |
+| attn_tp_conv | 36.6471 | 0.0000 | 3.2501 | 33.3970 |
+| other | 1.1149 | 0.0015 | 0.4686 | 0.6463 |
+
+### Tokens 0 + 32,768
+
+Uninstrumented 32.803990 s, 1.874% useful FPU utilization. The second replay took 32.764322 s, with 32.515042 s between stage clocks. Maximum marker 1.457 µs. Maximum rank spread 1.0657 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 17412.5262 | 335.5443 | 604.8714 | 16807.6548 |
+| attention | 7047.0080 | 115.4947 | 35.3313 | 6931.5133 |
+| front_qkv | 4696.6027 | 120.9040 | 140.2741 | 4556.3286 |
+| project | 1388.0716 | 36.6048 | 14.7456 | 1351.4667 |
+| mlp_mix | 752.2970 | 6.1008 | 128.3213 | 623.9757 |
+| mlp_tp_conv | 615.8518 | 0.0000 | 56.7173 | 559.1346 |
+| attn_tp_conv | 584.8558 | 0.0000 | 51.9987 | 532.8572 |
+| other | 17.8285 | 0.0015 | 7.4978 | 10.3307 |
+
+### Tokens 32,768 + 2,048
+
+Uninstrumented 2.301521 s, 1.921% useful FPU utilization. The second replay took 2.299996 s, with 2.282715 s between stage clocks. Maximum marker 1.446 µs. Maximum rank spread 1.0323 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 1103.2624 | 20.9715 | 46.8246 | 1056.4378 |
+| attention | 675.7192 | 13.0067 | 2.6337 | 662.7124 |
+| front_qkv | 293.4591 | 7.5565 | 8.7671 | 284.6920 |
+| project | 86.7176 | 2.2878 | 0.9216 | 84.4298 |
+| mlp_mix | 47.0141 | 0.3813 | 8.0201 | 38.9941 |
+| mlp_tp_conv | 38.7328 | 0.0000 | 3.5450 | 35.1878 |
+| attn_tp_conv | 36.6939 | 0.0000 | 3.2501 | 33.4438 |
+| other | 1.1155 | 0.0015 | 0.4686 | 0.6469 |
+
+</details>
+
+**Initial expert reductions.** The 1.01328 ppm router margin at visit 10 changed when we replaced ordered high-mask and separate-low accumulators throughout with the balanced class reduction. To compare the two arithmetics on a shared checkpoint, keep the first two complete six-visit banks on the earlier arithmetic. Retain the fast folded products from visit 12 through the paired extent. Driven by the first divergence, this is an architectural boundary, independent of any prompt or token. Based on isolated costs, expect a B16 penalty of 12 × (1.936 − .648) = 15.46 ms and B1 ~.26 ms. At 2048 this may add only 12 × (22.62 − 21.61) = 12.12 ms. Require full-depth tests and measured accuracy, including unaffected positions. Estimate .055 h agent, .13 device h long teacher comparisons.
