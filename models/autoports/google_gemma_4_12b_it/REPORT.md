@@ -246,8 +246,19 @@ intervals; airline inside. Reading the replies:
   before the writer and read stale KV for positions 4096-6912. It is the only one of 278 first agent replies with no
   thinking. Airline's and retail's first prompts (3923 and 4476 tokens) were computed in one step, and their first
   replies are clean. Fixed in d4e7c61fb8f: rows of one call run in ascending start position. A reader's start is
-  past every block it shares, so it is greater than the writer's start. `tests/test_adapter.py` 4c reproduces the
-  defect (slot order) and checks the fix (start order). The hazard needs two requests with the same uncomputed
+  past every block it shares, so it is greater than the writer's start. Reproduced on the device (`tests/probe_prefix_read.py`, `logs/ppr2.log`):
+  row B reads positions [0, 512) from blocks that row A writes in the same call, and the blocks first hold another
+  text. Measured as B's last-row logits against an at-once prefill, max |logit difference|:
+
+  | case | max diff |
+  |---|---|
+  | B on the right prefix | 0.36 |
+  | B on another text | 16.3 |
+  | one call, rows in slot order (B first) | 7.34 |
+  | one call, rows in start order (the fix) | 0.57 |
+
+  Chunked-vs-at-once noise is 0.36-0.46. KL alone missed it (0.00001): the last token of the test text is nearly
+  certain. `tests/test_adapter.py` 4c now asserts the start-order case with this measure. The hazard needs two requests with the same uncomputed
   prefix scheduled together: in these evals, the start of a tau2 domain. It cost at most 1 telecom task (0.9 points).
 - Failure triage by a fresh-context reader of 16 random failures (4 airline, 6 retail, 6 telecom; transcripts in
   `logs/tau2_triage/`): user simulator off its scenario 7 (telecom 4 of 6: it narrates phone actions without calling
