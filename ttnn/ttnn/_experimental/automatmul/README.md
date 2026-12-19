@@ -534,6 +534,7 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
 | `AMM_CACHE_DIR=<dir>` | where the per-mesh contour cache is looked up and `amm.calibrate` writes it (default `~/.cache/automatmul`) |
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
+| `AMM_PLAN_THREADS=<n>` | threads the fused collectives' 2D plan search uses (default half the cores, at most 16; 1 = the calling thread only); the plans are the same at any count, only the planning time changes (DESIGN.md 2.80); read at every plan |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 | `AMM_GLX_WLAT=0` | Galaxy only: price the BANDS first fill's door wait the pre-11-27 way (`WLAT_START` off; DESIGN.md §2.21). `0` turns it off; unset or any other value leaves it on (the default); read at a device's first sight |

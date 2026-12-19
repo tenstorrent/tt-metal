@@ -790,9 +790,12 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         if (!p.planned) {
             return {{"fused", p.fused}, {"split", p.split}, {"gather", p.gather}};
         }
-        // GCL7 (DESIGN.md 2.83): "mc" 1 when the fused path's gather is the multicast one
-        return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
-                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}, {"mc", p.mc ? 1.0 : 0.0}};
+        // GCL6: "tr" 1 where the fused path's 2D plan is transposed (in0 senders / gate cores in row 0); GCL7 (DESIGN.md
+        // 2.83): "mc" 1 when the fused path's gather is the multicast one
+        const bool tr = p.plan && !p.plan->chunks.empty() && p.plan->chunks[0].cfg.tr;
+        return {{"fused", p.fused},       {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
+                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk},       {"tr", tr ? 1.0 : 0.0},
+                {"mc", p.mc ? 1.0 : 0.0}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
@@ -1201,13 +1204,14 @@ Tensor all_gather_matmul(
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
+        std::optional<ccl::AgPrice> priced;  // GCL6: the choice's price, reused by plan_fused_ag (priced once)
         if (x32 || xn) {  // (GCL4: an L1 weight and F22b's SwiGLU bias are priced as any other call)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
-            kind = ccl::choose_ag(ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S,
-                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring.geo, &geo,
-                                                out_l1));
+            priced = ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S, [&](uint32_t M) { return amm_plan(L, epi, M); },
+                                   &ring.geo, &geo, out_l1);
+            kind = ccl::choose_ag(*priced);
         }
         ent->path = kind;
         ent->out_spec = tt::tt_metal::TensorSpec(
@@ -1215,7 +1219,8 @@ Tensor all_gather_matmul(
             tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), out_mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv,
+                                         priced ? &*priced : nullptr);
         } else {
             ent->program = x32 || xn ? "tt_all_gather" : "AllGather";
         }
