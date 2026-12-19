@@ -170,7 +170,11 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
             unsigned off = j * 256 + i * 16;
 #if defined(INK_FOLD_QKV) || defined(INK_FOLD_BATCH)
             if (qkv) {
+#ifdef INK_MASK_QKV_ROWS
+                const auto folded = src + off;
+#else
                 const auto folded = src + j * 256 + i * 64;
+#endif
                 auto high = local::reduce_qkv(folded);
                 auto low = local::reduce_qkv(folded + 512);
 #ifdef INK_HALF_QKV

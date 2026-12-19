@@ -1456,3 +1456,79 @@ integer ADD at 0xb5c commuted its inputs (t0 and s1) with the same
 destination. No serving option was changed. The regression host test
 checked 36 schedules, 15 invalid option sets and both sign/format
 branches. About 0.11 agent h through these checks.
+
+## Reproducing and fixing the cached B1 controller drift
+
+Log `7032d04c2f-1797651471`, 0.0060 device h. The pre-fix word
+comparison failed on the first controlled visit, 18. Compared with
+the streamed signed BF16 projection, folding QKV with tiny heads
+changed 13,652 of 13,824 controller stripe words on every rank.
+Thus the first difference preceded QKV. Each rank then changed
+2,150 entries of the QKV sum and all 2,304 pre-reduction WO entries.
+
+Log `065a1c2da1-1797653126`, 0.0129 device h. With the matmul replay
+restored, visits 18, 21 and 23 all passed. Nine complete comparisons
+matched across ranks and trace replays. All 72 word snapshots across
+the four variants reported zero differences. The residual and output
+relative errors at visit 18 were 1.897 and 1.352 ppm. Each timing
+below is for the complete uninstrumented B1 visit in µs.
+
+| Visit | Cached heads | Gate input masks | Uncached heads | Streamed QKV |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | 384.24 | 356.84 | 397.20 | 426.94 |
+| 21 | 379.62 | 368.48 | 382.27 | 436.47 |
+| 23 | 387.20 | 357.35 | 389.72 | 434.95 |
+
+## Wide output benchmark
+
+Log `d27c293580-1797652603`, 0.0122 device h on the graph integration
+queue. All 240 WO comparisons passed across visits 18, 23, 0 and
+47. Each result matched the narrow reference on the first
+16 rows and every final output matched the corresponding wide
+baseline. Relative error against FP64 was 2.507–4.568 ppm in BF16
+and 0.691–1.791 ppm with signed half weights.
+
+| Rows | BF16 WAVE + FUSE µs | Saved µs | Half WAVE + FUSE µs | Saved µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 157.73 | 8.97 | 156.25 | 17.95 |
+| 512 | 398.62 | 165.72 | 408.33 | 165.45 |
+| 2048 | 1365.35 | 782.58 | 1363.21 | 769.64 |
+
+The columns give median times and median paired differences. At 2048
+rows INK_WO_MASK_WAVE with INK_WO_FUSE achieved 85.3% and 85.5% of
+the 1.165 ms floor. INK_WO_MASK_BLOCK with the same fusion was within
+5 µs. Most of the gain came from double buffering. The single-bank
+BF16 WAVE kernel took 2075.74 µs, versus 1371.51 µs with two banks
+and no fused reduction. A projection active on all 48 visits would
+save about 0.60 s over 32K rows at the measured BF16 WAVE + FUSE rate.
+
+## Compact QKV row masks at two and four active rows
+
+Estimate 0.16 agent h and 0.035 device h including decoder
+comparisons. INK_MASK_QKV_ROWS retains the compact two-bank layout
+and the order of every matrix operation. Save the first tile's input
+fragments in CB0 before overwriting compact CB2 in descending face
+order. Load the same 16 columns from each token into a vector and
+store all active tokens in one instruction for each lane. Move the
+token offset inside the lane offset in the final signed FP32 sum.
+The option requires INK_FOLD_COMPACT and is removed wherever the
+folded product is absent.
+
+At B4, 288 faces each need eight vector stores instead of 32. The
+output is still 294,912 bytes per worker, so the 16-byte-per-cycle
+write floor is 13.65 µs. An additional 36,864 bytes of source reads
+bring the serial L1 floor to 15.36 µs. The FPU floor is 6.83 µs
+for 144 products. Target 12–25 µs per B4 visit and 4–10 µs at B2,
+or up to 1.20 and 0.48 ms per 48-visit step. The host test verified
+2,211,840 mask values against scalar indexing, the first overlapping
+tile, signed and unsigned reductions, 960 schedules and three missing
+dependency cases. Keeping the register group live across iterations
+removed a redundant whole-register copy at B2. A repeating 0xfe
+skip bitmap for lane zero kept seven predicates resident without
+spilling the eighth on every face.
+
+Thirty offline RISC builds across both widths verified the selected
+expansion with and without the companion projection folds, including
+unsigned BF16. None of the PACK disassemblies retained a predicate
+spill, full-register spill or full m8 move. About 0.15 agent h through
+these checks.

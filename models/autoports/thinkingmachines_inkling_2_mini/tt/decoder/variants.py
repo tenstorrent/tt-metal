@@ -70,6 +70,7 @@ VARIANTS = (
     "INK_FOLD_QKV",
     "INK_FOLD_BATCH",
     "INK_FOLD_COMPACT",
+    "INK_MASK_QKV_ROWS",
     "INK_EXPAND_LOOP",
     "INK_EXPAND_MASK",
     "INK_EXPAND_UNROLL",
@@ -375,6 +376,10 @@ def schedule(variant, rows):
         needed = {lower, "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_PLANES"}
         if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
+    if "INK_MASK_QKV_ROWS" in variant and not {"INK_FOLD_COMPACT", "INK_FOLD_BATCH", "INK_BATCH_STRIPES"}.issubset(
+        variant
+    ):
+        raise ValueError("Vector QKV masks require compact folded inputs")
     if "INK_MASK_FOLD_ROWS" in variant:
         if not {"INK_CTRL_FOLD", "INK_WO_FOLD"}.intersection(variant):
             raise ValueError("Vector masks need folded controller or WO projections")
@@ -383,7 +388,16 @@ def schedule(variant, rows):
                 raise ValueError(f"Folded {projection} needs local masks")
     skip = set() if rows == 1 else expansion
     if rows not in (2, 4):
-        skip.update(("INK_FOLD_BATCH", "INK_FOLD_COMPACT", "INK_BATCH_STRIPES", "INK_BATCH_READ", "INK_MASK_FOLD_ROWS"))
+        skip.update(
+            (
+                "INK_FOLD_BATCH",
+                "INK_FOLD_COMPACT",
+                "INK_BATCH_STRIPES",
+                "INK_BATCH_READ",
+                "INK_MASK_FOLD_ROWS",
+                "INK_MASK_QKV_ROWS",
+            )
+        )
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
@@ -693,6 +707,7 @@ def visit_schedule(variant, visit):
                 "INK_FOLD_QKV",
                 "INK_FOLD_BATCH",
                 "INK_FOLD_COMPACT",
+                "INK_MASK_QKV_ROWS",
                 "INK_EXPAND_LOOP",
                 "INK_EXPAND_MASK",
                 "INK_EXPAND_UNROLL",

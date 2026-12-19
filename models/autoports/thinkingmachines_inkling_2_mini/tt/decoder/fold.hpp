@@ -26,7 +26,61 @@ inline void split_row(uint16_t* first, uint16_t* second, vuint16m2_t src, vuint1
     masked_row<7>(second, src, col);
 }
 
-#if defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL) || defined(INK_FOLD_BATCH)
+#ifdef INK_MASK_QKV_ROWS
+static_assert(INK_FOLD_ROWS == INK_COMPACT_ROWS && (INK_FOLD_ROWS == 2 || INK_FOLD_ROWS == 4));
+// A compact stripe holds each token's 96 high words and 96 low
+// words together. Collect the same 16 columns from every token into
+// one vector so each K lane needs only one store per face.
+static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
+    constexpr unsigned n = INK_FOLD_ROWS * 16;
+    const auto col = __riscv_vand_vx_u16m8(__riscv_vid_v_u16m8(n), 7, n);
+    // CB2 writes descend through the compact input bank. Only the
+    // first tile overlaps an unread face. Save its sources in CB0.
+#pragma GCC unroll 1
+    for (unsigned f = 0; f < 4; ++f) {
+#pragma GCC unroll 1
+        for (unsigned r = 0; r < INK_FOLD_ROWS; ++r) {
+            auto input = landing + r * 192 + (f / 2) * 96 + (f % 2) * 16;
+            __riscv_vse16_v_u16m2(first + f * 256 + r * 16, __riscv_vle16_v_u16m2(input, 16), 16);
+        }
+    }
+    auto v = __riscv_vundefined_u16m8();
+    for (unsigned face = 72 * 4; face != 0;) {
+        --face;
+        const unsigned k = face / 4;
+        const unsigned f = face % 4;
+        auto x = first + face * 256;
+        auto y = landing + face * 256;
+        if (k == 0) {
+            v = __riscv_vle16_v_u16m8(x, n);
+        } else {
+            auto input = landing + (k / 3) * 192 * INK_FOLD_ROWS + (k % 3) * 32 + (f / 2) * 96 + (f % 2) * 16;
+            v = __riscv_vset_v_u16m2_u16m8(v, 0, __riscv_vle16_v_u16m2(input, 16));
+            v = __riscv_vset_v_u16m2_u16m8(v, 1, __riscv_vle16_v_u16m2(input + 192, 16));
+            if constexpr (INK_FOLD_ROWS == 4) {
+                v = __riscv_vset_v_u16m2_u16m8(v, 2, __riscv_vle16_v_u16m2(input + 384, 16));
+                v = __riscv_vset_v_u16m2_u16m8(v, 3, __riscv_vle16_v_u16m2(input + 576, 16));
+            }
+        }
+#pragma GCC unroll 8
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            vbool2_t skip;
+            if (lane == 0) {
+                // Regenerate lane zero from a repeating skip bitmap.
+                // Hoisting eight predicates spills one mask per face.
+                unsigned bits = 0xfe;
+                asm volatile("" : "+r"(bits));
+                skip = __riscv_vreinterpret_v_u8m1_b2(__riscv_vmv_v_x_u8m1(bits, n / 8));
+            } else {
+                skip = __riscv_vmsne_vx_u16m8_b2(col, lane, n);
+            }
+            const auto data = __riscv_vmerge_vxm_u16m8(v, 0, skip, n);
+            __riscv_vse16_v_u16m8((lane < 4 ? x : y) + lane % 4 * n, data, n);
+            asm volatile("" ::: "memory");
+        }
+    }
+}
+#elif defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL) || defined(INK_FOLD_BATCH)
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     // One pair of live words per mask. Reuse each register over 288 faces.
     const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
@@ -186,11 +240,16 @@ inline rv::Vec reduce_rows(const float* bank) {
     return add(add(read(bank), read(bank + 16)), add(read(bank + 32), read(bank + 48)));
 }
 inline rv::Vec reduce_qkv(const float* bank) {
-#ifdef INK_QKV_SIGNS
     using namespace rv;
-    return add(sub(read(bank), read(bank + 16)), sub(read(bank + 32), read(bank + 48)));
+#ifdef INK_MASK_QKV_ROWS
+    constexpr unsigned stride = INK_FOLD_ROWS * 16;
 #else
-    return reduce_rows(bank);
+    constexpr unsigned stride = 16;
+#endif
+#ifdef INK_QKV_SIGNS
+    return add(sub(read(bank), read(bank + stride)), sub(read(bank + 2 * stride), read(bank + 3 * stride)));
+#else
+    return add(add(read(bank), read(bank + stride)), add(read(bank + 2 * stride), read(bank + 3 * stride)));
 #endif
 }
 #endif
