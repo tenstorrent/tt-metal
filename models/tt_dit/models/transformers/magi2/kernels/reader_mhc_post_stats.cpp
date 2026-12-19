@@ -4,16 +4,21 @@
 
 // MAGI-2 mHC post mix + the new streams' statistics (mhc_stats.mhc_post_stats). Core (q, j) owns column chunk q (CC
 // column tiles of each stream) and the row tiles r = j, j + J, ... Once: the phi rows of its chunk, in the compute
-// kernel's order (o, cl, w): page ((o * CT + q * CC + cl) * WT + w). Per row tile: the N + 1 compact coefficient
-// tiles (h_res row-major from `comb`, h_post from `post` at column POST_OFF); per column c of the chunk: the N stream
-// tiles x[r, i, c] and y[r, c].
+// kernel's order (o, cl, w): page ((o * CT + q * CC + cl) * WT + w). Per row tile: the coefficient column tiles (as
+// reader_mhc_mix.cpp: h_res row-major from `comb`, then h_post from `post` at column POST_OFF); per column c of the
+// chunk: the N stream tiles x[r, i, c] and y[r, c].
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
-#include "api/debug/kernel_profiler.hpp"
+
+namespace {
+FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
+    return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
+}
+}  // namespace
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -39,8 +44,8 @@ void kernel_main() {
     constexpr auto comb_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     constexpr auto post_args = TensorAccessorArgs<comb_args.next_compile_time_args_offset()>();
     constexpr auto phi_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
-    constexpr uint32_t N_COL = N + 1;
-    static_assert(N == 4, "compact coefficient tiles: 4 coefficients per row");
+    constexpr uint32_t N_COMB = N * N;
+    constexpr uint32_t N_COEF = N_COMB + N;
 
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
@@ -75,23 +80,34 @@ void kernel_main() {
     };
     read_phi();
 
-    // private scratch, never pushed: two slots of (comb, post) raw tiles, the next unit's read while this one's
-    // coefficient tiles are built
-    cbraw.reserve_back(4);
+    cbraw.reserve_back(2);  // private scratch, never pushed
     const uint32_t raw_base = get_write_ptr(cb_raw);
-    auto read_raw = [&](uint32_t r, uint32_t slot) {
-        noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = (2 * slot) * raw_page});
-        noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = (2 * slot + 1) * raw_page});
-    };
-    if (j < RT) {
-        read_raw(j, 0);
-        noc.async_read_barrier();
-    }
-    uint32_t slot = 0;
+    volatile tt_l1_ptr uint16_t* comb_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base);
+    volatile tt_l1_ptr uint16_t* post_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + raw_page);
+
+    bool col_zeroed = false;
     for (uint32_t r = j; r < RT; r += J) {
-        DeviceZoneScopedN("PSR-UNIT");  // device-profiler zones (no-ops without the profiler)
-        // the unit's CC column positions (CB_X / CB_Y hold three units) and the next unit's coefficients in flight
-        // while the coefficient tiles are built
+        noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
+        noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
+        noc.async_read_barrier();
+        cbcol.reserve_back(N_COEF);
+        const uint32_t col_base = get_write_ptr(cb_col);
+        if (!col_zeroed) {
+            noc.async_write_zeros(cbcol, N_COEF * col_page);
+            noc.write_zeros_l1_barrier();
+            col_zeroed = true;
+        }
+        for (uint32_t k = 0; k < N_COEF; ++k) {
+            volatile tt_l1_ptr uint16_t* src = (k < N_COMB) ? comb_w : post_w;
+            const uint32_t kc = (k < N_COMB) ? k : k - N_COMB + POST_OFF;
+            volatile tt_l1_ptr uint16_t* dst = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(col_base + k * col_page);
+            for (uint32_t t = 0; t < 32; ++t) {
+                dst[tile_word(t, 0)] = src[tile_word(t, kc)];
+            }
+        }
+        cbcol.push_back(N_COEF);
+
+        // the unit's CC column positions under one read barrier (CB_X / CB_Y hold two units)
         cbx.reserve_back(CC * N);
         cby.reserve_back(CC);
         for (uint32_t cl = 0; cl < CC; ++cl) {
@@ -102,45 +118,8 @@ void kernel_main() {
             }
             noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
         }
-        if (r + J < RT) {
-            read_raw(r + J, 1 - slot);
-        }
-        // N + 1 compact coefficient tiles (compute_mhc_post_stats.cpp): tile k < N holds h_res[k, 0..3] (comb columns
-        // k * N ...), tile N h_post[0..3] (post columns POST_OFF ...); element (t, c) = coefficient 2 (c / 16) + c % 2
-        // of row t, written as 32-bit pairs (c even, c odd)
-        volatile tt_l1_ptr uint32_t* comb_w =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot) * raw_page);
-        volatile tt_l1_ptr uint32_t* post_w =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot + 1) * raw_page);
-        cbcol.reserve_back(N_COL);
-        const uint32_t col_base = get_write_ptr(cb_col);
-        {
-            DeviceZoneScopedN("PSR-BUILD");
-            // per row t: the 4 coefficients are columns off ... off + 3 of face (t / 16, 0) (off % 4 == 0, off + 3 < 16):
-            // two aligned 32-bit words (coefficients 0 | 1, 2 | 3), each stored 8 times into its face row (unrolled
-            // stores: the build is RISC-V instruction bound)
-            for (uint32_t k = 0; k < N_COL; ++k) {
-                volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
-                const uint32_t off = (k < N) ? k * N : POST_OFF;
-                volatile tt_l1_ptr uint32_t* dst =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
-                for (uint32_t t = 0; t < 32; ++t) {
-                    volatile tt_l1_ptr uint32_t* row = src + (((t >> 4) * 2 * 256 + (t & 15) * 16 + off) >> 1);
-                    const uint32_t w0 = row[0], w1 = row[1];
-                    volatile tt_l1_ptr uint32_t* d0 = dst + ((t >> 4) * 2) * 128 + (t & 15) * 8;
-                    volatile tt_l1_ptr uint32_t* d1 = d0 + 128;
-#pragma GCC unroll 8
-                    for (uint32_t w = 0; w < 8; ++w) {
-                        d0[w] = w0;
-                        d1[w] = w1;
-                    }
-                }
-            }
-        }
         noc.async_read_barrier();
-        cbcol.push_back(N_COL);
         cbx.push_back(CC * N);
         cby.push_back(CC);
-        slot = 1 - slot;
     }
 }

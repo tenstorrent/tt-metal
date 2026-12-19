@@ -11,7 +11,6 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
-#include "api/debug/kernel_profiler.hpp"
 
 void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
@@ -39,7 +38,6 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out), cbp(cb_part);
     for (uint32_t r = j; r < RT; r += J) {
-        DeviceZoneScopedN("PSW-UNIT");  // device-profiler zone (no-op without the profiler)
         // the unit's CC x N new tiles under one write barrier (CB_OUT holds two units)
         cbo.wait_front(CC * N);
         for (uint32_t cl = 0; cl < CC; ++cl) {

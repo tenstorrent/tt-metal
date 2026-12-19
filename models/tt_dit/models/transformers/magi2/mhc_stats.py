@@ -29,7 +29,7 @@ from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 CB_S, CB_PHI, CB_OUT = 0, 1, 16
 CB_P, CB_FOUT = 0, 16
-CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART = 0, 1, 2, 3, 4, 5, 16, 17
+CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, CB_SN, CB_BCAST, CB_OUT2, CB_PART = 0, 1, 2, 3, 4, 5, 6, 16, 17
 NQ_CHOICES = (24, 16, 12, 8, 6, 4, 3, 2, 1)
 
 _PROGRAMS: dict[tuple, tuple] = {}
@@ -162,7 +162,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     under one barrier each).
     s [1, 1, R, n*C] bf16, h_res [.., R, n*n] bf16, y [1, 1, R, C] bf16, post [.., R, >= post_off + n] bf16 (one tile
     wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32).
-    defer: (s', PendingStats) without the finish op (mhc_fincoef finishes the partials). n = 4 only."""
+    defer: (s', PendingStats) without the finish op (mhc_fincoef finishes the partials)."""
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, name
         assert not t.memory_config().is_sharded(), name
@@ -174,8 +174,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     assert post.padded_shape[-2] == rp and post.padded_shape[-1] == TILE and post_off + n <= post.shape[-1]
     assert list(y.padded_shape)[-2:] == [rp, k // n], y.padded_shape
     rt, ct, wt = rp // TILE, k // (n * TILE), pp[-1] // TILE
-    # the kernel's mix: 4 streams, h_post's 4 columns within a face's 16 from a multiple of 4
-    assert 1 <= wt <= 3 and n == 4 and post_off % 4 == 0 and post_off + n <= 16, (pp, n, post_off)
+    assert 1 <= wt <= 3, pp
     device = s.device()
     grid = device.compute_with_storage_grid_size()
     ncores = grid.x * grid.y
@@ -190,11 +189,12 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     if hit is None:
         _, cores = _plan(nq * j, grid)
         wd = [("MHC_GRID_Y", str(grid.y))]
+        n_coef = n * n + n
         bf16 = lambda index, tiles: _cb(index, tiles, ttnn.bfloat16, BF16_TILE, cores)  # noqa: E731
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
-        # CB_COL: two row tiles' n + 1 compact coefficient tiles
-        cbs = [bf16(CB_X, 3 * cc * n), bf16(CB_Y, 3 * cc), bf16(CB_RAW, 4), bf16(CB_COL, 2 * (n + 1)),
-               f32(CB_PHI2, kc * wt), bf16(CB_SN, kc), bf16(CB_OUT2, 2 * n * cc), f32(CB_PART, 2 * (1 + wt))]  # fmt: skip
+        cbs = [bf16(CB_X, 2 * cc * n), bf16(CB_Y, 2 * cc), bf16(CB_RAW, 2), bf16(CB_COL, n_coef),
+               f32(CB_PHI2, kc * wt), bf16(CB_SN, kc), bf16(CB_OUT2, 2 * n * cc), f32(CB_PART, 2 * (1 + wt)),
+               bf16(CB_BCAST, n_coef)]  # fmt: skip
         reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, n, ct, cc, wt, rt, j, post_off]
         for t in (s, y, h_res, post, phi):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
@@ -202,9 +202,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         writer_ct += (
             ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
         )
-        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j]
+        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j, CB_BCAST]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        compute_cfg.dst_full_sync_en = True  # 8 fp32 dest slots: the SFPI mix passes
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_post_stats.cpp"),
                                   core_ranges=cores, compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
