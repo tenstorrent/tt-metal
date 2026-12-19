@@ -24,6 +24,7 @@ import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
 from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
+from ttml.distributed_checkpointing import _index, _load
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
@@ -95,50 +96,80 @@ def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_pr
 
 
 def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch, expect_error):
-    loaded = []
-    monkeypatch.setattr(dcp, "load", lambda *a, **kw: loaded.append((a, kw)))
     trainer = SimpleNamespace(model="m", optimizer="opt", train_dataloader=[1, 2, 3])
     io = DcpCheckpointing(trainable_only=True)
 
-    # Missing 'step' and non-int 'step' fail before dcp.load() touches device/optimizer state.
-    monkeypatch.setattr(dcp, "read_header", lambda _d: {"run": "no_step"})
-    with expect_error(ValueError, "missing required 'step'"):
-        io.load(trainer, tmp_path)
-    assert not loaded
+    def _write_ckpt(name: str, user_header: dict) -> Path:
+        ckpt = tmp_path / name
+        ckpt.mkdir()
+        _index.write_index(
+            str(ckpt),
+            dcp.Index(checkpoint_id=name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
+        )
+        _index.write_header(
+            str(ckpt),
+            {
+                "format": _index.FORMAT,
+                "version": _index.VERSION,
+                "checkpoint_id": name,
+                "user": user_header,
+                "train_state": {},
+            },
+        )
+        return ckpt
 
-    monkeypatch.setattr(dcp, "read_header", lambda _d: {"step": True})
-    with expect_error(ValueError, "must be an int"):
-        io.load(trainer, tmp_path)
-    assert not loaded
+    resharded: list[str] = []
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda _model: resharded.append("reshard") or [])
 
-    monkeypatch.setattr(dcp, "read_header", lambda _d: {"step": -1})
-    with expect_error(ValueError, "non-negative"):
-        io.load(trainer, tmp_path)
-    assert not loaded
+    # Missing, non-int, and negative 'step' fail inside dcp.load()'s collective pre-load check before device work.
+    with expect_error(dcp.CheckpointError, "missing required 'step'") as exc:
+        io.load(trainer, _write_ckpt("no_step", {"run": "no_step"}))
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert not resharded
 
-    # When read_header hits a CheckpointError (e.g. missing dir on one rank), dcp.load() still runs collectively.
-    def _missing_header(_d):
-        raise dcp.IncompleteCheckpointError("missing index")
+    with expect_error(dcp.CheckpointError, "must be an int") as exc:
+        io.load(trainer, _write_ckpt("bool_step", {"step": True}))
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert not resharded
 
-    def _collective_fail(*_a, **_kw):
-        loaded.append("collective")
-        raise dcp.IncompleteCheckpointError("collective missing")
+    with expect_error(dcp.CheckpointError, "non-negative") as exc:
+        io.load(trainer, _write_ckpt("neg_step", {"step": -1}))
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert not resharded
 
-    monkeypatch.setattr(dcp, "read_header", _missing_header)
-    monkeypatch.setattr(dcp, "load", _collective_fail)
-    with expect_error(dcp.IncompleteCheckpointError, "collective missing"):
-        io.load(trainer, tmp_path)
-    assert loaded == ["collective"]
+    # Missing/incomplete checkpoint directories still fail through dcp.load()'s collective error handling.
+    with expect_error(dcp.IncompleteCheckpointError, "not a complete checkpoint"):
+        io.load(trainer, tmp_path / "missing")
+    assert not resharded
 
-    # Happy path forwards trainable_only and _stateful(dataloader) and returns int step.
+    # Even with a plain (non-stateful) iterable dataloader, load() explicitly requests RNG restoration (rng=True),
+    # so a checkpoint missing train_state/rng fails with MissingKeyError before touching device state.
+    with expect_error(dcp.MissingKeyError, "train_state/rng"):
+        io.load(trainer, _write_ckpt("valid_step_no_rng", {"step": 7}))
+    assert not resharded
+
+    # Happy path forwards rng=True, trainable_only, _stateful(dataloader), and validate_header, returning int step.
+    loaded: list[tuple[tuple, dict]] = []
+
+    def _fake_load(*args, **kwargs):
+        loaded.append((args, kwargs))
+        kwargs["validate_header"]({"step": 7})
+        return dcp.LoadResult(str(tmp_path), {"step": 7}, {}, [], [], [])
+
+    monkeypatch.setattr(dcp, "load", _fake_load)
+    assert io.load(trainer, tmp_path) == 7
+    assert loaded[0][1]["dataloader"] is None
+    assert loaded[0][1]["rng"] is True
+    assert loaded[0][1]["trainable_only"] is True
+    assert callable(loaded[0][1]["validate_header"])
+
     loaded.clear()
     stateful_loader = SimpleNamespace(get_state_dict=lambda: {}, set_state_dict=lambda _s: None)
     assert _stateful([1, 2]) is None and _stateful(stateful_loader) is stateful_loader
     trainer_stateful = SimpleNamespace(model="m", optimizer="opt", train_dataloader=stateful_loader)
-    monkeypatch.setattr(dcp, "read_header", lambda _d: {"step": 7})
-    monkeypatch.setattr(dcp, "load", lambda *a, **kw: loaded.append((a, kw)))
     assert io.load(trainer_stateful, tmp_path) == 7
     assert loaded[0][1]["dataloader"] is stateful_loader
+    assert loaded[0][1]["rng"] is True
     assert loaded[0][1]["trainable_only"] is True
 
 
