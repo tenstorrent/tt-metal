@@ -551,6 +551,12 @@ def bind_moe(
     staged=None,
 ):
     parallel = layer.parallel_shortcut and batch >= 8
+    lead = layer.batch_lead if batch == 16 else 0
+    if lead:
+        assert lead in (1, 2) and layer.batch_startup == 3
+        assert layer.cache_level == 6 and layer.batch_networks == 14 and layer.shared_depth == 3
+        assert not layer.routed_precision and layer.batch_idle in (0, 1)
+        assert not layer.first_stripe and staged is None
     transfer = layer.batch_transfer if batch == 16 else 0
     if transfer:
         assert 0 < transfer < 16 and transfer & 3 != 3
@@ -644,6 +650,17 @@ def bind_moe(
                     desc.defines = [*desc.defines, ("NEMO_DISTRIBUTE_ACTS", "1")]
                 if transfer & 2 and (traffic or desc.kernel_source == str(HERE / "multi_route.cpp")):
                     desc.defines = [*desc.defines, ("NEMO_HALF_ROW", "1")]
+        if lead:
+            for desc in kernels:
+                if (
+                    desc.kernel_source == str(HERE / "multi_route.cpp")
+                    or (desc.kernel_source == str(HERE / "multi_weight.cpp") and desc.compile_time_args[0] != SHARED)
+                    or (
+                        desc.kernel_source == str(HERE / "multi_traffic.cpp")
+                        and desc.compile_time_args[0] in (GATE, EXPERT)
+                    )
+                ):
+                    desc.defines = [*desc.defines, ("NEMO_BATCH_LEAD", str(lead))]
         if batch == 16 and layer.batch_startup:
             assert layer.batch_startup in (1, 2, 3)
             assert parallel and layer.dual and striped and reuse and pipeline and not layer.half_row

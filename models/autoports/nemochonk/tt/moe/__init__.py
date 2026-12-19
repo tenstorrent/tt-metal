@@ -387,6 +387,7 @@ class MoE:
     # The native W1 experiment uses a separately timed gate schedule.
     schedule = 103882759 if BFP8_W1 else 129040391 | (1 << 31)
     batch_routing = 0
+    batch_lead = 0  # B16 first gate tile. Use 2 for a separate route-record read tag.
     batch_bisect = False  # B16 only. Rank both halves on the two EXPERT movers.
     # B16 trials. Low bits choose full or half-row striped activations.
     # Bits 2/3 move shared W2 and expansion reads to the other NoC.

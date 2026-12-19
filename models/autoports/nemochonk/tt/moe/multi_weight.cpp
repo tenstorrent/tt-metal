@@ -81,23 +81,52 @@ void kernel_main() {
         constexpr uint32_t kt = routed ? 24 : 32;
         constexpr uint32_t n = routed ? 4 : 3;
 #ifdef NEMO_PRIME_CACHE
-        // CB9 is private scratch. The activation and projection aliases
-        // in CB3 and CB14 must still wait for the router's final join.
+        // CB9 is private scratch. No credit can be published until
+        // the full selector and projection join on semaphore 3.
         clear_directory();
 #endif
 #ifdef NEMO_BISECT
         upper_scores(2 * bank + r - 2);
         tape.mark(1);
 #endif
+#ifdef NEMO_BATCH_LEAD
+        // Gate inputs have retired. The latent projection may still be
+        // live, so its top three cache slots must not intersect either
+        // the 96-tile weight or 16-row uncorrected input allocation.
+        static_assert(NEMO_PRIME_CACHE && batch == 16 && NEMO_CREDITS == 3 && routers == 1);
+        constexpr uint32_t offset = (NEMO_CACHE_DEPTH - 3) * kt;
+        static_assert(role != latent || (offset * 576 >= 96 * 2048 && offset * 320 >= 16 * 96 * 64));
+        auto early = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7));
+        noc_semaphore_wait_min(early, 1u << 27);
+        tape.mark(13);
+        const uint32_t bits = *early;
+        auto get_id = [bits](uint32_t j) { return (bits >> (9 * j)) & 511; };
+#if NEMO_BATCH_LEAD == 2
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        noc_async_read_set_trid(1);
+#endif
+        prime_columns<kt>(bank, r, get_id(0) == get_id(1) ? 1 : 3, get_id);
+        tape.mark(14);
+#endif
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), routers);
         tape.mark(2);
         cb_reserve_back(6, 1);
         auto buf = get_write_ptr(6);
+#if NEMO_BATCH_LEAD == 2
+        noc_async_read_set_trid(2);
+#endif
         for (uint32_t u = 0; u < batch; ++u) {
             auto xy = get_arg_val<uint32_t>(5 + u);
             noc_async_read(get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(4)), buf + 128 * u, 128);
         }
+#if NEMO_BATCH_LEAD == 2
+        // The existing full barrier after the next-use scan still
+        // covers tag 1 before the first primed credit can be consumed.
+        noc_async_read_barrier_with_trid(2);
+        noc_async_read_set_trid(0);
+#else
         noc_async_read_barrier();
+#endif
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
 #ifdef NEMO_SKIP_INACTIVE

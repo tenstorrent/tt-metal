@@ -80,13 +80,42 @@ void kernel_main() {
     constexpr uint32_t deferred = 0;
 #endif
 #endif
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), projections);
-    tape.mark(2);
-#ifdef NEMO_PARALLEL_SHORTCUT
-    for (uint32_t i = 0; i < batch; ++i) {
+#ifdef NEMO_BATCH_LEAD
+    static_assert(NEMO_SELECT_EARLY && batch == 16 && projections == 16);
+    auto early = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+    noc_semaphore_wait(early, projections);
+    tape.mark(4);
+    constexpr uint32_t started = 8;
+    for (uint32_t i = 0; i < started; ++i) {
         notify(40 + i, 2);
     }
     noc_async_atomic_barrier();
+#elif defined(NEMO_PARALLEL_SHORTCUT)
+    constexpr uint32_t started = 0;
+#endif
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), projections);
+    tape.mark(2);
+#ifdef NEMO_PARALLEL_SHORTCUT
+    for (uint32_t i = started; i < batch; ++i) {
+        notify(40 + i, 2);
+    }
+    noc_async_atomic_barrier();
+#ifdef NEMO_BATCH_LEAD
+    // All gate workers have drained both tiles, including the last
+    // references to the alias with the low weight cache. The first
+    // selector alone adds its packed IDs to the sixteen notifications.
+    noc_semaphore_wait_min(early, projections + (1u << 27));
+    const uint32_t first_ids = *early - projections;
+    noc_semaphore_set(early, 0);
+    asm volatile("fence" ::: "memory");
+    tape.mark(5);
+    for (uint32_t i = 0; i < 56; ++i) {
+        const auto peer = get_arg_val<uint32_t>(worker_arg + i);
+        noc_semaphore_inc(remote(peer, get_semaphore(7)), first_ids);
+    }
+    noc_async_atomic_barrier();
+    tape.mark(6);
+#endif
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), batch + deferred);
     tape.mark(3);
 #else

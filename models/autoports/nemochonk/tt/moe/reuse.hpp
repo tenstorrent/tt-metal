@@ -10,6 +10,31 @@ inline void clear_directory() {
     }
 }
 
+#ifdef NEMO_BATCH_LEAD
+// Mirror the ordinary cold reads, sourcing the IDs before the route
+// records arrive. Preserve the original control loop and code generation.
+template <uint32_t kt, typename GetId>
+inline void prime_columns(uint32_t bank, uint32_t r, uint32_t initial, GetId get_id) {
+    static_assert(NEMO_BANK_MODE == 1);
+    constexpr uint32_t step = 8, residual = 8, slots = NEMO_CACHE_DEPTH;
+    const auto base = get_write_ptr(3);
+    const auto low = get_write_ptr(14);
+    for (uint32_t j = 0; j < initial; ++j) {
+        const auto id = get_id(j);
+        const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
+        const auto stripe = src + 96 * (id % 64) * 896;
+        const auto index = slots - 1 - j;
+        for (uint32_t k = 0; k < kt; k += step) {
+            noc_async_read_one_packet(stripe + (r * kt + k) * 576, base + (index * kt + k) * 576, step * 576);
+        }
+        for (uint32_t k = 0; k < kt; k += residual) {
+            noc_async_read_one_packet(
+                stripe + 96 * 576 + (r * kt + k) * 320, low + (index * kt + k) * 320, residual * 320);
+        }
+    }
+}
+#endif
+
 // One worker owns a single output stripe. Store the current stripe directly
 // in an unused slot, and let UNPACK use an index from a small credit FIFO.
 // The DMA and matmul orders are identical to the no-reuse stream.
@@ -75,6 +100,7 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     const uint32_t initial = ids[0] == ids[1] ? 1 : ahead;
     const auto prime = ids;
 #endif
+#ifndef NEMO_BATCH_LEAD
     for (uint32_t j = 0; j < initial; ++j) {
         const auto id = prime[j];
         const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
@@ -89,6 +115,7 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                 stripe + 96 * 576 + (r * kt + k) * 320, low + (index * kt + k) * 320, residual * 320);
         }
     }
+#endif
 #else
     clear_directory();
 #endif

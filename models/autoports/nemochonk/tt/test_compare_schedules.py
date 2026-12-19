@@ -211,6 +211,8 @@ class Compare(unittest.TestCase):
             ("batch_transfer_unmarked", 16, 32768),
             ("batch_rank", 16, 32768),
             ("batch_rank_unmarked", 16, 32768),
+            ("batch_lead", 16, 32768),
+            ("batch_lead_unmarked", 16, 32768),
             ("gdp_sender", 16, 32768),
             ("gdp_sender_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
@@ -279,6 +281,7 @@ class Compare(unittest.TestCase):
                     batch_startup=0,
                     batch_transfer=0,
                     batch_bisect=False,
+                    batch_lead=0,
                     batch_routing=0,
                     early_tp=0,
                     split_expansion=0,
@@ -333,6 +336,7 @@ class Compare(unittest.TestCase):
                     "batch_front_unmarked",
                     "batch_transfer_unmarked",
                     "batch_rank_unmarked",
+                    "batch_lead_unmarked",
                     "gdp_sender_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
@@ -373,6 +377,17 @@ class Compare(unittest.TestCase):
             self.assertEqual(
                 schedules.plan(mode, 16, [32768]),
                 [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
+            )
+
+    def test_batch_lead(self):
+        for mode in ("batch_lead", "batch_lead_unmarked"):
+            for batch, context in ((1, 4096), (8, 32768), (16, 245761)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [context])
+            cases = schedules.plan(mode, 16, [32768])
+            self.assertEqual(
+                [(v["E.batch_bisect"], v["E.batch_routing"], v["E.batch_lead"]) for _, v in cases],
+                [(0, 0, 0), (0, 0, 1), (0, 0, 2), (1, 9, 0), (1, 9, 1), (1, 9, 2), (0, 0, 0)],
             )
 
     def test_batch_rank(self):

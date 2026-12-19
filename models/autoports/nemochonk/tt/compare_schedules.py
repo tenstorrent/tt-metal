@@ -67,6 +67,8 @@ MODES = (
     "batch_transfer_unmarked",
     "batch_rank",
     "batch_rank_unmarked",
+    "batch_lead",
+    "batch_lead_unmarked",
     "gdp_sender",
     "gdp_sender_unmarked",
     "batch_startup_staged",
@@ -244,6 +246,22 @@ def plan(mode, batch, contexts):
                 for mode, name in enumerate(("direct", "staged", "gather", "push", "replicate"), 1)
             ),
             ("repeat", {}),
+        ]
+    if mode in ("batch_lead", "batch_lead_unmarked"):
+        if batch != 16 or max(contexts) > 245760:
+            raise ValueError("Early selected reads require B16 with a context up to 245760")
+        base = {"E.batch_startup": 3, "*.batch_return": 15, "E.route_stage": 1}
+        return [
+            (name, {**base, "E.batch_bisect": bool(split), "E.batch_routing": 9 * split, "E.batch_lead": lead})
+            for name, split, lead in (
+                ("control", 0, 0),
+                ("lead", 0, 1),
+                ("tagged_lead", 0, 2),
+                ("split_fast", 1, 0),
+                ("split_lead", 1, 1),
+                ("split_tagged", 1, 2),
+                ("repeat", 0, 0),
+            )
         ]
     if mode in ("batch_rank", "batch_rank_unmarked"):
         if batch != 16 or max(contexts) > 245760:
@@ -881,6 +899,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_front_unmarked",
                 "batch_transfer_unmarked",
                 "batch_rank_unmarked",
+                "batch_lead_unmarked",
                 "gdp_sender_unmarked",
                 "gdp_spare_unmarked",
                 "parallel_gains_unmarked",

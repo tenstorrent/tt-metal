@@ -148,8 +148,21 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
 
 void stripe_results(uint32_t dst) {
     constexpr uint32_t face = role == gate ? 64 : latent_bytes / 2;
+#ifdef NEMO_BATCH_LEAD
+    static_assert(role == gate && batch == 16 && groups == 2 && routers == 1);
+    cb_wait_front(16, 1);
+#else
     cb_wait_front(16, groups);
+#endif
     for (uint32_t u = 0; u < batch; ++u) {
+#ifdef NEMO_BATCH_LEAD
+        if (u == m) {
+            noc_async_write_barrier();
+            signal(get_arg_val<uint32_t>(peer_arg), 6);
+            noc_async_atomic_barrier();
+            cb_wait_front(16, groups);
+        }
+#endif
         const uint32_t p = get_read_ptr(16) + (u / m * 2 * m + u % m) * face;
         noc_async_write_one_packet(p, row(u, dst), face);
         noc_async_write_one_packet(p + m * face, row(u, dst + face), face);
@@ -229,6 +242,17 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     signal(coord, 1);
     noc_async_atomic_barrier();
     wait(2, 1);
+#ifdef NEMO_BATCH_LEAD
+    auto announce = [&]() {
+        if (!u) {
+            // The first three 9-bit IDs are distinct or all zero. Bit 27
+            // makes the all-zero record distinguishable from no record.
+            const auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + 4096);
+            const uint32_t first = (1u << 27) | ids[0] | (ids[1] << 9) | (ids[2] << 18);
+            noc_semaphore_inc(addr(coord, get_semaphore(6)), first);
+        }
+    };
+#endif
 #ifdef NEMO_PADDED_ROUTE
     invalidate_l1_cache();
     if (reinterpret_cast<const volatile tt_l1_ptr int32_t*>(buf + 4224)[u] < 0) {
@@ -239,6 +263,9 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
             record[i] = 0;
         }
         asm volatile("fence" ::: "memory");
+#ifdef NEMO_BATCH_LEAD
+        announce();
+#endif
 #ifdef NEMO_BISECT
         // The companion checks the same positions. An inactive lane
         // still issues its single request and expects no reply.
@@ -250,7 +277,9 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     {
         noc_async_read(row(u, scores), buf + 2048, 2048);
         noc_async_read_barrier();
-#ifdef NEMO_BISECT
+#ifdef NEMO_BATCH_LEAD
+        select_experts<0>(buf, announce);
+#elif defined(NEMO_BISECT)
         // Raw FP32 sigmoids and Q25 offsets in CB46. The B1 selector
         // publishes CB15, ranks IDs 0..255 and stably merges CB16.
         static_assert(batch == 16);
