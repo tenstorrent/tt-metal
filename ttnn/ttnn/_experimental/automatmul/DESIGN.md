@@ -10494,7 +10494,8 @@ Branch `tcheda/automatmul-gcl2`. [D] = from source, [M] = measured.
   tuning arguments (semaphores, links, workers, buffers per channel, core offsets, configs, topology, force_transpose,
   use_mcast) are accepted and ignored: automatmul places its own workers on the fabric the mesh has. Refused with
   ValueError: FSDP (fsdp_cluster_axis, persistent_weight_buffer), transpose_a / b, sub-devices and core grids, a fused
-  activation before a reduction, a two-tensor (K-concatenated) RS input. Not wrapped: llama_all_gather_matmul_async and
+  activation before a reduction, a two-tensor (K-concatenated) RS input (GCL4: native since, "Two-tensor RS input,
+  native"). Not wrapped: llama_all_gather_matmul_async and
   llama_rs_matmul (Wormhole TG prefetcher ops: sharded ring configs and global CBs, no BH caller) and
   matmul_reduce_scatter_prefill (an M-scatter, scatter_dim -2, deepseek only) and strided_all_gather (tt_dit only).
 - **Weights read in place.** A ttnn mesh tensor [K, N'] (AG) or [K_r, N] (RS) per die, as tt-metal's ops take it:
@@ -13790,6 +13791,23 @@ read in place (natural K order), tt-metal's all_gather reads x where it is into 
 split path; recorded in last_info io). A forced fused path, a prepared (K-permuted) weight and the debug hook
 CCL_XCONV=1 keep the copy. Its ABBA against tt-metal's fused AG on each placement decides whether the gather kernels
 must read x in place themselves (open until measured).
+
+**Two-tensor RS input, native.** tt-metal's `minimal_matmul_strided_reduce_scatter_async` takes x as two tensors
+concatenated over K (prefix [.., M, Kp], suffix [.., M, K - Kp], the weight the full [K, N]; GCL4 probe on Galaxy
+295920: PCC 0.99999), which automatmul refused. Now `_rs_common` (both RS signatures) passes the suffix to the matmul
+(private `_a2` -> the C++ op's `a2`) and one 2D program reads both in place, no concat: the io slot after the addcmul's
+(`kIoKspl` = `kIoTern` + 2) carries the suffix's address (patched per call), `Epilogue::kspl` / `CostEpi::kspl` = Kp / 32
+is in the plan key and the program hash, and automatmul's own in0 sender (`AMM_IN0_KSPL`) reads K block k from the
+prefix (page row Kp_t + k ibw + w) or the suffix (page row (Kt - Kp_t) + k ibw - Kp_t + w); runtime args 8 / 9: the
+suffix's address and the core's first row. Every K block lies in one tensor: the planner (`CandKw::kspl`) keeps only
+2D candidates with automatmul's sender whose ibw divides Kp_t, priced as any call; the call is forced to 2D (as F22). The
+suffix is read by read_pages' own loop (the same AMM_IN0_RD / L1 read, command size, NoC and banks), so the DRAM door
+and response-VC audit model of the sender covers it: both tensors are required interleaved (DRAM or L1) in one buffer
+type and dtype, TILE 32x32, with the same leading dims and M, the prefix's K whole tiles. Refused (ValueError): a prefix
+K that is not whole tiles, sharded / row-major / tiny-tile parts, transpose_a, in0_column_offset, output chunks, the
+fused addcmul in the matmul, SwiGLU, batched / sparse weights; more than two tensors. Without the define the in0 sender
+is unchanged. Test: `test_automatmul_ccl_bias.py::test_rs_two_tensor` (S 256 / 1024, Kp 512 / 384 of 1024, a bias) and
+`test_rs_two_tensor_refused`.
 
 **C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
 output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now

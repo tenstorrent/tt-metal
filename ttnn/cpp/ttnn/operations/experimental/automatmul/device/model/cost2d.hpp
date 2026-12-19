@@ -164,6 +164,9 @@ struct CandKw {
     // GCL4 (C8): output chunks of ochunk tiles (tt-metal's chunks): one output block per core no wider than a chunk
     // (its writes then reach at most two chunks, amm_och.h), one N part (0: none)
     uint32_t ochunk = 0;
+    // GCL4 (two-tensor input, CostEpi::kspl): the activation's K prefix is kspl tiles wide: automatmul's in0 sender
+    // only (AMM_IN0_KSPL), and only K blocks that lie inside one tensor (ibw divides kspl); priced as any call (0: none)
+    uint32_t kspl = 0;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(
