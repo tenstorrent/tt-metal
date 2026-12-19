@@ -272,6 +272,10 @@ FORCE_INLINE void start_transaction(
 // completion — a full pipe just means the next tick retries.
 FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     while (!txn_ring.full()) {
+        // Under a chunk free: wait for a retire rather than carve a transaction that may not fit.
+        if (bounce_arena.free_bytes() < abi::CHUNK_SIZE) {
+            return;
+        }
         if (turn_bytes >= abi::CHUNK_SIZE) {
             uint32_t picked;
             if (!pick_client(picked)) {
