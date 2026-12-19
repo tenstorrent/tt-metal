@@ -835,10 +835,14 @@ inline void consume(
     if (size > capacity - 32 || last) {
         const auto selection = stamp();
 
-#ifdef FAST_TAIL
+#if defined(FAST_TAIL) || defined(NEMO_FUSED_WINDOW)
         // No ranking pass is necessary when every entry is forwarded.
         // The explicit IDs already have exactly the expected order.
+#ifdef NEMO_FUSED_WINDOW
+        if (last && size <= TOP && !initial && handoff_active()) {
+#else
         if (last && size <= TOP) {
+#endif
             const auto limit = (size + 7) & ~7u;
             if (limit) {
                 noc_async_read(get_noc_addr(ids), out, limit * 4);

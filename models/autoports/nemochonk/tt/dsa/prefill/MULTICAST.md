@@ -2057,3 +2057,65 @@ Run `python -B models/autoports/nemochonk/job.py --timeout 420 --stall 140 tt.ds
 The page address for depth d is 4 × page + d. The contiguous branch sets in1 column stride to four and advances K by one, restoring stride one before any copy. IK wrap uses two separate starts. The two resulting tiles traverse the original depth indices 0–3 in order, with unchanged BF16 input, HiFi4 compute, FP32 accumulation, metadata, predicates and destination ownership. No retained DST or queue change. A future live use must split any pair spanning a relay delivery into distinct waits and pops.
 
 Synthetic Blackhole builds covered 36 TRISC objects. The expanded score paths had 544 scalar or 456 twin instructions per pair, identical within each control and symbolically equivalent on all 24 output vectors. CPU checks covered 36864 pairs per row mode including 2304 wraps, 54 mock plans with 270 injected corruptions detected, 12 invalid descriptor cases and 26 CLI launches. These checks cannot validate hardware liveness or cycle savings.
+
+### One provisional rank for the untrimmed last shard
+
+The optional `--fused-window` trial uses `--team-refine --rank-window`
+with the six-shard masked relay and a four-block pilot. All defaults
+stay unchanged. This part took 0.21 agent h, 05:17–05:30 UTC, within
+the 1–2 h combined estimate. No device results are implied.
+
+In replay 1797652907 the last index result followed the last scan by
+1.517 µs/query on average at 811008. A host FP32 proxy from 128 queries
+in each of eight captures found 465 of 1024 rows still carrying over
+2048 candidates from shard five. Normally that shard's winners undergo
+a local multi-pass selection followed by the global selection. A
+Blackhole RISC-V instruction simulation of those two rankers and the
+proposed combined ranker matched the exact provisional threshold,
+fixed winner set and ordered near IDs across all 1024 lists. It
+excluded transfers and refinement. Using peak work per layer, the
+savings were 0.112 µs/query at one issue per cycle and 0.199 with
+three-cycle load-use and two-cycle taken-branch penalties. Non-tail
+lists of size at most 2048 additionally skip a redundant histogram
+before forwarding. Target 0.1–0.25 µs/query, equivalent to roughly
+0.6–1.6 s across eight layers above 262144 if sustained.
+
+The original six source lists remain immutable through the merge.
+Only a full team with an oversized tail and room for all candidates
+tries the combined rank. Each 128 KiB half already fits two arrays of
+12288 words, an 8 KiB histogram and 12288 halfword indices. Source
+DMAs retain 32-byte alignment. The untrimmed tail's length rounds up
+only for transport. Earlier list lengths include their original pads.
+
+* Let q be the global provisional 2048th key. Discarding anything
+  after the tail's own 2048th key preserves q. Require at most 2048
+  tail entries in or above the 8192-wide bin containing q−8192.
+  Thus every tail key that could enter refinement survives, and its
+  complete radix bin fits during the first or second local pass.
+* Within a single high eleven-bit bucket, these close keys stay in
+  source order. If the interval crosses two buckets, the old selector
+  splits higher and lower only when the lower bucket overfills the
+  first pass. In that case stably partition only the tail's near list.
+  The earlier lists always precede it. Strong winners outside this
+  interval are independent of emission order before chronological sort.
+* Failed capacity, threshold, tie or size checks take the complete
+  original selector. A failed repair also reconstructs both original
+  lists and reruns refinement locally on its mover. All five processors
+  have finished using their assigned keys and spill areas before repair.
+  The replay skips the already completed team rendezvous. Both movers
+  join exactly once, even when only one attempted a combined rank.
+
+Under UBSan a host harness using the actual selectors, window, repair
+and team assignment with synthetic rescore values checked 10000 lists
+and 20480000 final IDs across both chronological sorts. These included
+106 stable boundary splits and 1276 failed repairs requiring replay.
+A separate 16960 cases checked the non-tail fast path, including every
+starting length from zero through 2119. The descriptor mock checked
+1152 rank programs. Only the intended reader and writer defines changed.
+Eight synthetic Blackhole reader and writer object builds succeeded.
+
+Repeat the expanded P811008 replay with `--sparse-table --relay-skew
+--team-refine --rank-window --fused-window` and the original transport
+comparison. For the same T4096 trial add `--paired-window` after the
+check name. It requires bitwise outputs and cache agreement with a
+sibling running the original local selector before timing either.

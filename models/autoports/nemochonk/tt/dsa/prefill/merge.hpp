@@ -6,6 +6,9 @@
 #endif
 #ifdef REFINE_INDEX
 #include "refine.hpp"
+#ifdef NEMO_FUSED_WINDOW
+#include "fused_window.hpp"
+#endif
 #endif
 
 namespace pf {
@@ -122,6 +125,24 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         }
 #ifdef HANDOFF_TAIL
         const auto handoff = handoff_active();
+#ifdef NEMO_FUSED_WINDOW
+        bool joined = false;
+        if (handoff && refine::team::active(id, first, nr) &&
+            fused_window::attempt<Half>(peer, scores, local + page * i, end, r, joined)) {
+            const auto result = local + page * i;
+#ifdef NEMO_PAIR_DIGITS
+            if (first + r < 1048576) {
+                pair_digits::order(result, ids, scores, hist, first + r);
+                continue;
+            }
+#endif
+            for (uint32_t k = 0; k < TOP; ++k) {
+                words(result)[k] = words(ids)[words(result)[k]];
+            }
+            sort_row(result, scores, first + r);
+            continue;
+        }
+#endif
         const auto tail = handoff ? select_tail(peer, scores, ids, end, r) : 0;
         const auto lists = handoff ? SHARDS - 1 : SHARDS;
 #else
@@ -168,7 +189,13 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
             const auto refine_start = stamp();
 #endif
 #ifdef NEMO_TEAM_REFINE
+#ifdef NEMO_FUSED_WINDOW
+            // A failed speculative repair already joined the other four
+            // processors. Rebuild from immutable inputs and rescore locally.
+            const bool parallel = !joined && refine::team::active(id, first, nr);
+#else
             const bool parallel = refine::team::active(id, first, nr);
+#endif
 #else
             constexpr bool parallel = false;
 #endif

@@ -1,4 +1,4 @@
-Current item: Probe dynamic 16-row expert multiply and partial activation unpack on T128 | Started 2026-12-19T05:35:41Z | Next: Fuse the final sparse threshold window at T1M | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Try selecting sparse attention winners in the final histogram window | Started 2026-12-19T05:36:10Z | Next: Build digest for paired trials and review ledger while SWE100 runs | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3672,3 +3672,7 @@ Resident probe, 695.53 cycles/page in 1797638775 vs 256 for the four HiFi4 dot t
 T4096, 28 captured FP32 routes replayed with cumulative TP dependencies. Permuting the next five groups to find another hit in the current panel cost 1.6 µs/layer in the best radius-96 cap-32 schedule, 44.1 vs 45.8 µs predicted gain. A deadline relative to each panel cost ≥16.9 µs past control. Even 1034 hits/layer with zero deferral gives 121.7 µs/layer, falling to 33.0 if other group optimizations save .75 µs. Keep the existing drain sweep, skip the permutation. Planning .10 h vs .12 estimated.
 
 T128, 69.77 of 76.23 groups/lane eligible for 16-row MATH, 12.19 shape changes. A 16-cycle saving across each of 192 dot tiles gives 158.77 µs of service reduction. Shortened SrcB unpacks cover the same time and the DRAM bound caps available savings at 90.5 µs. Forecast 31–61 µs/layer (.87–1.71 ms) if the exposed wait drops .4–.8 µs/group. Tested the actual LLK operand and destination sequences on host. 52 synthetic data mover and 78 compute objects compiled. Dot patch .20 h of the .65 total expert agent hours vs 1–2 estimated, integration .01, device .05 h estimated. Hold default until exact comparisons.
+
+#### 05:36 UTC • DSA rank window
+
+P811008 sampled forecast .112–.199 µs saved per query by ranking within the last cutoff window. See tt/dsa/prefill/MULTICAST.md. Keep a complete fallback for failed repairs and compare bitwise in seven windows. Additional narrow histograms worth .035–.087 µs/query in an instruction estimate, ~.2–.55 s at 1M before overlaps. Revisit after the first trial. Agent .56 h cumulative through the patch, integration .01 h, board estimate .05 h. 10000 UBSan list cases (1276 failed repairs, 106 stable splits), 16960 fast path cases, 1152 rank descriptors, eight synthetic reader and writer builds.

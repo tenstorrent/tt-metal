@@ -111,6 +111,7 @@ def main():
         "sparse_table",
         "team_refine",
         "rank_window",
+        "fused_window",
         "pair_digits",
         "retained_pairs",
         "window_stream",
