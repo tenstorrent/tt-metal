@@ -167,6 +167,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:25 | Compact B1 ordered cache controls | 0.07 | 0.05 | Checked 5,184 packets, 20,736 face rows, interleaved weight order and native five-processor builds. |
 | 04:52 | Enable direct ordered products by explicit flag | 0.06 | 0.03 | INK_ORDERED_DIRECT keeps cached B1 and applies only on ordered, expanded visits. Signed 2048-prefix B16 and micro checks passed. |
 | 04:51 | Signed ordered comparison | 0.08 | 0.05 | 67a733cc38 matched decoder outputs, routes and repeated signs across all cases. Direct was fastest at all tested prefill lengths. FIRST_LOW stayed in the probe. |
+| 05:13 | Ordered decoder kernel budget | 0.04 | 0.03 | Measured 392 B extra isolated post-LTO text for DIRECT_LOW compared with SEPARATE_LOW. |
+| 05:22 | Signed narrow ordered experts | 0.03 | 0.014 | 903cee81fd passed 60 cases at B2/4/8/16, with identical FP32 rank payloads and route records. |
 
 ### Device results on 8f3296e606b
 
@@ -1117,3 +1119,14 @@ Job 67a733cc38 compared the three corrections on both signs at visits 0 and 5 wi
 At 2048 tokens the recorded W13 and W2 phases dropped from 12.424 and 8.234 ms to 9.469 and 6.542 ms respectively. The unchanged 9.23 ms matrix floor includes both. Grouping the first high lane with the low term lowered the operation count but added masked activation stores. Its W13 and W2 phases took 13.613 and 9.416 ms. Retain only direct for the optional prefix optimization.
 
 The median direct reduction per eight-expert wave in bd25aaca5c was 83.88/86.75/88.64/87.62 µs at B2/4/8/16. Using each short-reference route set to count waves and averaging across complete slabs, six ordered visits predict 1.01/1.72/2.68/3.83 ms saved per decoder step. Twelve predict 2.01/3.11/4.64/6.46 ms. These are isolated-stage projections only.
+
+### Signed decoder validation
+
+Job 903cee81fd negated W2 on the odd ranks and subtracted their contributions at reduction. It ran the independent ordered baseline, separate correction tiles, and direct correction products over the same short-reference prefixes at visits 0, 5, 18, 23 and 47. All 60 launches matched the corresponding raw rank partials, expert IDs and scale records bit for bit, including common prefixes across batch widths. The peak FP32 relative error after signed reduction was 6.65 ppm.
+
+| Projection stage, median µs | B2 | B4 | B8 | B16 |
+|---|---:|---:|---:|---:|
+| Separate | 545.1 | 821.3 | 1117.2 | 1657.9 |
+| Direct | 371.1 | 549.6 | 762.1 | 1122.7 |
+
+Post-LTO isolated decoder expert text summed over five processors measured 43,104 B for separate corrections, 43,496 B for direct and 43,180 B for folded pairs. Direct left both DM sizes unchanged. The UNPACK, MATH and PACK deltas were −228, +2516 and −1896 B. These are static estimates with the grouped router, four signed router sums and eight planes. Integrated kernel config size still depends on full-program linking, arguments and alignment.
