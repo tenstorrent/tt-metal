@@ -345,8 +345,9 @@ void kernel_main() {
 
 TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorAndScratchpadBoundsCheckJITSmokeDMKernel) {
     // A DM kernel in LLK debug mode makes LocalTensorAccessors (one by one, from a binding sequence, and from a token
-    // that is not present) and a Scratchpad with each BoundsCheck, and moves data through them on the NoC with each
-    // kind of transfer.
+    // that is not present) and a Scratchpad with each BoundsCheck, moves data through them on the NoC with each kind of
+    // transfer, and checks ranges of elements and bytes of both with check_memory_access. NoC transfers check the bytes
+    // they move at both kinds of endpoint.
     auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
     dm_kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
     dm_kernel.source = KernelSpec::SourceCode{R"(
@@ -357,6 +358,8 @@ TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorAndScratchpadBoundsCheckJITSm
 #include "api/scratchpad.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "api/tensor/noc_traits.h"
+static_assert(noc_checks_transfer_bytes_v<LocalTensorAccessor<uint32_t>>);
+static_assert(noc_checks_transfer_bytes_v<Scratchpad<uint32_t>>);
 void kernel_main() {
     const auto checked_inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs);
     const auto unchecked_inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs, BoundsCheck::Off);
@@ -380,11 +383,24 @@ void kernel_main() {
     noc.async_write_with_state<NocOptions::DEFAULT, 16>(
         unchecked_inputs[0], checked_inputs[1], 16, {.offset_bytes = 0}, {.offset_bytes = 0});
     noc.async_write_barrier();
+    noc.set_async_read_state<NocOptions::DEFAULT, 16>(checked_pad, 16, {.offset_bytes = 0});
+    noc.async_read_with_state<NocOptions::DEFAULT, 16>(checked_pad, out, 16, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    noc.set_async_write_state<NocOptions::DEFAULT, 16>(checked_pad, 16, {.offset_bytes = 16});
+    noc.async_write_with_state<NocOptions::DEFAULT, 16>(out, checked_pad, 16, {.offset_bytes = 0}, {.offset_bytes = 16});
+    noc.async_write_barrier();
     noc.async_write_zeros(checked_inputs[0], 16, {.offset_bytes = 0});
+    noc.async_write_zeros(checked_pad, 16, {.offset_bytes = 0});
     noc.async_write_zeros(unchecked_pad, 16, {.offset_bytes = 0});
     noc.write_zeros_l1_barrier();
     auto lock = out.scoped_lock(0, 2);
     out[0] = unchecked_inputs[0][1] + checked_pad[0] + unchecked_pad[1];
+    volatile bool valid = check_memory_access(checked_pad, ByteOffset{0}, 16) != AccessValidity::Invalid &&
+                          check_memory_access(checked_pad, ElementOffset{1}, 0) != AccessValidity::Invalid &&
+                          check_memory_access(unchecked_pad, ElementOffset{1}, 4) != AccessValidity::Invalid &&
+                          check_memory_access(checked_inputs[0], ByteOffset{0}, 16) != AccessValidity::Invalid &&
+                          check_memory_access(out, ElementOffset{0}, 4) != AccessValidity::Invalid;
+    (void)valid;
 }
 )"};
     dm_kernel.advanced_options.tensor_binding_sequences = {

@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// LocalTensorAccessor page checks on hardware, in LLK debug mode: is_access_valid reports which pages hold tensor data
-// for an element or an LLK operand tile, on each node. Element access to a page with no data trips a device assert,
-// and an LLK op on tiles that hold data passes the check. An LLK op on a tile with no data is not run: a device
-// assert in the middle of an LLK op leaves the node's compute engine stuck after the test ends.
+// LocalTensorAccessor page checks on hardware, in LLK debug mode: check_memory_access reports which pages hold tensor
+// data for a range of elements, bytes or LLK operand tiles, on each node. Element access to a page with no data trips a
+// device assert, and an LLK op on tiles that hold data passes the check. An LLK op on a tile with no data is not run: a
+// device assert in the middle of an LLK op leaves the node's compute engine stuck after the test ends.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -47,12 +47,13 @@ const NodeCoord kNode0{0, 0};
 const NodeCoord kNode1{1, 0};
 // A bfloat16 32x32 tile is 2048 B: 512 uint32_t elements per page.
 constexpr uint32_t kElementsPerPage = 512;
-// The L1 address where a kernel reports the result of is_access_valid, one word per node.
+// The L1 address where a kernel reports the result of check_memory_access, one word per node.
 constexpr uint32_t kReportAddr = 100 * 1024;
-// The reported word: is_access_valid returned false, true, or no value (no page check applies).
-constexpr uint32_t kReportedNoData = 0;
-constexpr uint32_t kReportedHoldsData = 1;
-constexpr uint32_t kReportedUnchecked = 2;
+// The reported word: the AccessValidity that check_memory_access returned. Valid: the range holds tensor data.
+// Invalid: some of it does not. Unknown: no page check applies.
+constexpr uint32_t kReportedValid = 0;
+constexpr uint32_t kReportedInvalid = 1;
+constexpr uint32_t kReportedUnknown = 2;
 
 // ProgramSpecHWTest with the Watcher and LLK asserts on, so that a failed device assert is reported to the host.
 class LtaPageCheckHWTest : public ProgramSpecHWTest {
@@ -132,26 +133,23 @@ void kernel_main() {
 }
 )";
 
-// Reports is_access_valid of element `element` of binding "t" at `report_addr`: 0 (no data), 1 (data) or 2 (no value).
+// Reports at `report_addr` the AccessValidity of element `element` of binding "t".
 constexpr const char* kReportElementValiditySource = R"(
 #include <cstdint>
-#include <optional>
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 #include "internal/risc_attribs.h"
 void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t);
-    const std::optional<bool> valid = is_access_valid(t, get_arg(args::element));
+    const AccessValidity check = check_memory_access(t, ElementOffset{get_arg(args::element)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
-// Reports is_access_valid of tile `tile` of the LLK operand that binding "t" makes at `report_addr`: 0 (no data),
-// 1 (data) or 2 (no value).
+// Reports at `report_addr` the AccessValidity of tile `tile` of the LLK operand that binding "t" makes.
 constexpr const char* kReportOperandTileValiditySource = R"(
 #include <cstdint>
-#include <optional>
 #include "api/compute/common.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/tensor/local_tensor_accessor.h"
@@ -160,17 +158,16 @@ constexpr const char* kReportOperandTileValiditySource = R"(
 void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t);
     using Op = LLKOperandFrom<tensor::t>;
-    const std::optional<bool> valid = is_access_valid(t.operand<Op>(), get_arg(args::tile));
+    const AccessValidity check = check_memory_access(t.operand<Op>(), TileOffset{get_arg(args::tile)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
-// Reports is_access_valid of tile `tile` of an LLK operand made from the raw L1 address of binding "t" at
-// `report_addr`: 0 (no data), 1 (data) or 2 (no value).
+// Reports at `report_addr` the AccessValidity of tile `tile` of an LLK operand made from the raw L1 address of
+// binding "t".
 constexpr const char* kReportRawOperandTileValiditySource = R"(
 #include <cstdint>
-#include <optional>
 #include "api/compute/common.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/tensor/local_tensor_accessor.h"
@@ -179,17 +176,17 @@ constexpr const char* kReportRawOperandTileValiditySource = R"(
 void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t);
     using Op = LLKOperandFrom<tensor::t>;
-    const std::optional<bool> valid = is_access_valid(Op{t.operand<Op>().l1_address}, get_arg(args::tile));
+    const Op raw_op{t.operand<Op>().l1_address};
+    const AccessValidity check = check_memory_access(raw_op, TileOffset{get_arg(args::tile)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
-// Reports is_access_valid of tile `tile` of the LLK operand that binding "t" makes at tile `first_tile` at
-// `report_addr`: 0 (no data), 1 (data) or 2 (no value).
+// Reports at `report_addr` the AccessValidity of tile `tile` of the LLK operand that binding "t" makes at tile
+// `first_tile`.
 constexpr const char* kReportOffsetOperandTileValiditySource = R"(
 #include <cstdint>
-#include <optional>
 #include "api/compute/common.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/tensor/local_tensor_accessor.h"
@@ -199,9 +196,57 @@ void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t);
     using Op = LLKOperandFrom<tensor::t>;
     const Op op = t.operand<Op>(TileOffset{get_arg(args::first_tile)});
-    const std::optional<bool> valid = is_access_valid(op, get_arg(args::tile));
+    const AccessValidity check = check_memory_access(op, TileOffset{get_arg(args::tile)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
+}
+)";
+
+// Reports at `report_addr` the AccessValidity of the `num_elements` elements at element `element` of binding "t".
+constexpr const char* kReportElementRangeSource = R"(
+#include <cstdint>
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    const AccessValidity check =
+        check_memory_access(t, ElementOffset{get_arg(args::element)}, get_arg(args::num_elements));
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
+}
+)";
+
+// Reports at `report_addr` the AccessValidity of the `num_bytes` bytes at byte `byte` of binding "t".
+constexpr const char* kReportByteRangeSource = R"(
+#include <cstdint>
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    const AccessValidity check = check_memory_access(t, ByteOffset{get_arg(args::byte)}, get_arg(args::num_bytes));
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
+}
+)";
+
+// Reports at `report_addr` the AccessValidity of the `num_tiles` tiles at tile `tile` of the LLK operand that
+// binding "t" makes.
+constexpr const char* kReportOperandTileRangeSource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    const AccessValidity check =
+        check_memory_access(t.operand<Op>(), TileOffset{get_arg(args::tile)}, get_arg(args::num_tiles));
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
@@ -226,8 +271,8 @@ KernelSpec MakeTileCopyingComputeKernel() {
     return kernel;
 }
 
-// Test helper (not a public API): a Gen1 DM kernel that reports at `report_addr` (a runtime arg) is_access_valid of
-// element `element` (a runtime arg) of TensorParameter "t".
+// Test helper (not a public API): a Gen1 DM kernel that reports at `report_addr` (a runtime arg) the AccessValidity
+// of element `element` (a runtime arg) of TensorParameter "t".
 KernelSpec MakeElementValidityReportingDMKernel() {
     KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
     kernel.source = KernelSpec::SourceCode{kReportElementValiditySource};
@@ -237,11 +282,20 @@ KernelSpec MakeElementValidityReportingDMKernel() {
 }
 
 // Test helper (not a public API): a Gen1 compute kernel of source `source` that reports at `report_addr` (a runtime
-// arg) is_access_valid of tile `tile` (a runtime arg) of an LLK operand on TensorParameter "t".
+// arg) the AccessValidity of tile `tile` (a runtime arg) of an LLK operand on TensorParameter "t".
 KernelSpec MakeTileValidityReportingComputeKernel(const char* source) {
     KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
     kernel.source = KernelSpec::SourceCode{source};
     kernel.runtime_arg_schema = {.runtime_arg_names = {"tile", "report_addr"}};
+    BindTensorParameterToKernel(kernel, "t", "t");
+    return kernel;
+}
+
+// Test helper (not a public API): a Gen1 kernel `kernel` with source `source` and runtime args `runtime_arg_names`,
+// bound to TensorParameter "t".
+KernelSpec WithRangeReportingSource(KernelSpec kernel, const char* source, std::vector<std::string> runtime_arg_names) {
+    kernel.source = KernelSpec::SourceCode{source};
+    kernel.runtime_arg_schema = {.runtime_arg_names = std::move(runtime_arg_names)};
     BindTensorParameterToKernel(kernel, "t", "t");
     return kernel;
 }
@@ -265,13 +319,12 @@ void kernel_main() {
 }
 )";
 
-// Test helper (not a public API): the source of a compute kernel that reports at `report_addr` is_access_valid of tile
-// `tile` of the LLK operand that binding "t" makes at tile `first_tile`, from a LocalTensorAccessor made with bounds
-// check `bounds_check` (for example "BoundsCheck::Off"): 0 (no data), 1 (data) or 2 (no value).
+// Test helper (not a public API): the source of a compute kernel that reports at `report_addr` the AccessValidity of
+// tile `tile` of the LLK operand that binding "t" makes at tile `first_tile`, from a LocalTensorAccessor made with
+// bounds check `bounds_check` (for example "BoundsCheck::Off").
 std::string MakeBoundsCheckOperandTileValiditySource(const std::string& bounds_check) {
     return R"(
 #include <cstdint>
-#include <optional>
 #include "api/compute/common.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/tensor/local_tensor_accessor.h"
@@ -282,9 +335,9 @@ void kernel_main() {
            bounds_check + R"();
     using Op = LLKOperandFrom<tensor::t>;
     const Op op = t.operand<Op>(TileOffset{get_arg(args::first_tile)});
-    const std::optional<bool> valid = is_access_valid(op, get_arg(args::tile));
+    const AccessValidity check = check_memory_access(op, TileOffset{get_arg(args::tile)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 }
@@ -323,19 +376,17 @@ KernelSpec MakeNocPageCopyDMKernel(const std::string& source) {
     return kernel;
 }
 
-// Reports is_access_valid of element `element` of binding "t", made with BoundsCheck::Off, at `report_addr`: 0 (no
-// data), 1 (data) or 2 (no value).
+// Reports at `report_addr` the AccessValidity of element `element` of binding "t", made with BoundsCheck::Off.
 constexpr const char* kReportUncheckedElementValiditySource = R"(
 #include <cstdint>
-#include <optional>
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 #include "internal/risc_attribs.h"
 void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t, BoundsCheck::Off);
-    const std::optional<bool> valid = is_access_valid(t, get_arg(args::element));
+    const AccessValidity check = check_memory_access(t, ElementOffset{get_arg(args::element)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
@@ -457,8 +508,8 @@ TEST_F(LtaPageCheckHWTest, LlkOperandOnDataTilesDoesNotAssert) {
     EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidReportsWhichNodeHoldsDataInAnElementsPage) {
-    // is_access_valid of an element reports whether the element's page holds tensor data on each node.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessReportsWhichNodeHoldsDataInAnElementsPage) {
+    // check_memory_access of an element reports whether the element's page holds tensor data on each node.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // 3 tiles high, 2 tiles per shard: local page 1 holds data on node (0, 0) and is padding on node (1, 0).
     const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
@@ -466,11 +517,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidReportsWhichNodeHoldsDataInAnElementsPag
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementValidityReportingDMKernel(), {t});
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedHoldsData, kReportedNoData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnElementHasNoValueWhenLlkDebugModeIsDisabled) {
-    // A kernel with llk_debug_mode DISABLE has no page check, so is_access_valid of an element has no value.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnElementIsUnknownWhenLlkDebugModeIsDisabled) {
+    // A kernel with llk_debug_mode DISABLE has no page check, so check_memory_access of an element is Unknown.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // 3 tiles high, 2 tiles per shard: local page 1 is padding on node (1, 0).
     const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
@@ -480,12 +531,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnElementHasNoValueWhenLlkDebugModeIsD
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(
-        RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnchecked, kReportedUnchecked));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnknown, kReportedUnknown));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidReportsWhichNodeHoldsDataInAnLlkOperandTile) {
-    // is_access_valid of an LLK operand tile reports whether the tile holds tensor data on each node.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessReportsWhichNodeHoldsDataInAnLlkOperandTile) {
+    // check_memory_access of an LLK operand tile reports whether the tile holds tensor data on each node.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
@@ -497,11 +547,12 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidReportsWhichNodeHoldsDataInAnLlkOperandT
         *mesh_device, MakeTileValidityReportingComputeKernel(kReportOperandTileValiditySource), {t});
     SetRunArgs(workload, "compute", {{"tile", 1}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedHoldsData, kReportedNoData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandFromARawAddressHasNoValue) {
-    // An LLK operand made from a raw L1 address does not know its pages, so is_access_valid of its tile has no value.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnLlkOperandFromARawAddressIsUnknown) {
+    // An LLK operand made from a raw L1 address does not know its pages, so check_memory_access of its tile is
+    // Unknown.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
@@ -513,12 +564,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandFromARawAddressHasNoValue)
         *mesh_device, MakeTileValidityReportingComputeKernel(kReportRawOperandTileValiditySource), {t});
     SetRunArgs(workload, "compute", {{"tile", 1}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(
-        RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnchecked, kReportedUnchecked));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnknown, kReportedUnknown));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidFollowsTheBoundShapeOfADynamicShapeTensor) {
-    // With dynamic_tensor_shape, is_access_valid follows the shape of the bound tensor, not the declared shape.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessFollowsTheBoundShapeOfADynamicShapeTensor) {
+    // With dynamic_tensor_shape, check_memory_access follows the shape of the bound tensor, not the declared shape.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // Declared 4 tiles high (no padding); the bound tensor is 3 tiles high, so local page 1 of node (1, 0) is padding.
     TensorParameter t = MakeShardedTensorParameter("t", Shape{4 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
@@ -528,11 +578,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidFollowsTheBoundShapeOfADynamicShapeTenso
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementValidityReportingDMKernel(), {t});
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedHoldsData, kReportedNoData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidReportsDataInTheFirstSlotOfEveryInterleavedBank) {
-    // is_access_valid of an element in an interleaved bank's first slot reports data on every node.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessReportsDataInTheFirstSlotOfEveryInterleavedBank) {
+    // check_memory_access of an element in an interleaved bank's first slot reports data on every node.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // One more tile than banks: local slot 0 holds a page on every bank.
     const TensorParameter t =
@@ -541,12 +591,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidReportsDataInTheFirstSlotOfEveryInterlea
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementValidityReportingDMKernel(), {t});
     SetRunArgs(workload, "dm", {{"element", 0}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(
-        RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedHoldsData, kReportedHoldsData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedValid));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidReportsPaddingInAnInterleavedSlotPastTheLastPage) {
-    // is_access_valid of an element in an interleaved bank's slot that holds no page reports no data.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessReportsPaddingInAnInterleavedSlotPastTheLastPage) {
+    // check_memory_access of an element in an interleaved bank's slot that holds no page reports Invalid.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // One more tile than banks: only bank 0 holds a page in local slot 1, so at least one of the nodes has padding.
     const TensorParameter t =
@@ -555,11 +604,11 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidReportsPaddingInAnInterleavedSlotPastThe
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementValidityReportingDMKernel(), {t});
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::Contains(kReportedNoData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::Contains(kReportedInvalid));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandAtATileOffsetCountsTilesFromTheOffset) {
-    // is_access_valid of an LLK operand made at a tile offset checks the tile that many tiles after the offset.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnLlkOperandAtATileOffsetCountsTilesFromTheOffset) {
+    // check_memory_access of an LLK operand made at a tile offset counts tiles from the offset.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
@@ -571,7 +620,7 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandAtATileOffsetCountsTilesFr
         *mesh_device, MakeOffsetOperandReportingComputeKernel(kReportOffsetOperandTileValiditySource), {t});
     SetRunArgs(workload, "compute", {{"first_tile", 1}, {"tile", 0}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedHoldsData, kReportedNoData));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
 }
 
 TEST_F(LtaPageCheckHWTest, LlkOperandAtATileOffsetStartsThatManyTilesIn) {
@@ -590,9 +639,9 @@ TEST_F(LtaPageCheckHWTest, LlkOperandAtATileOffsetStartsThatManyTilesIn) {
     EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(128u, 128u));
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandOfAnAccessorWithBoundsCheckOffHasNoValue) {
-    // An LLK operand of a LocalTensorAccessor made with BoundsCheck::Off has no check, so is_access_valid of its tile
-    // has no value.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnLlkOperandOfAnAccessorWithBoundsCheckOffIsUnknown) {
+    // An LLK operand of a LocalTensorAccessor made with BoundsCheck::Off has no check, so check_memory_access of its
+    // tile is Unknown.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
@@ -606,8 +655,77 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnLlkOperandOfAnAccessorWithBoundsChec
         {t});
     SetRunArgs(workload, "compute", {{"first_tile", 0}, {"tile", 1}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(
-        RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnchecked, kReportedUnchecked));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnknown, kReportedUnknown));
+}
+
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnElementRangeIsInvalidWhenAnyPageHoldsNoData) {
+    // check_memory_access of a range of elements is Valid only when every page the range touches holds tensor data.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local pages 0 and 1 hold data on node (0, 0); page 1 is padding on node (1, 0).
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    const KernelSpec kernel = WithRangeReportingSource(
+        MakeMinimalGen1DMKernel("dm"), kReportElementRangeSource, {"element", "num_elements", "report_addr"});
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
+    SetRunArgs(
+        workload,
+        "dm",
+        {{"element", 0}, {"num_elements", 2 * kElementsPerPage}, {"report_addr", kReportAddr}},
+        {{"t", &tensor}});
+
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
+}
+
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAByteRangeIsInvalidWhenAnyPageHoldsNoData) {
+    // check_memory_access of a range of bytes is Valid only when every page the range touches holds tensor data.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local pages 0 and 1 hold data on node (0, 0); page 1 is padding on node (1, 0).
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    const KernelSpec kernel = WithRangeReportingSource(
+        MakeMinimalGen1DMKernel("dm"), kReportByteRangeSource, {"byte", "num_bytes", "report_addr"});
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
+    // The last 4 bytes of page 0 and the first 4 bytes of page 1.
+    constexpr uint32_t kPageBytes = kElementsPerPage * sizeof(uint32_t);
+    SetRunArgs(
+        workload, "dm", {{"byte", kPageBytes - 4}, {"num_bytes", 8}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
+
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
+}
+
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnEmptyElementRangeIsValid) {
+    // An empty range touches no page, so check_memory_access of it is Valid, even at a padding page.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 1 is padding on node (1, 0).
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    const KernelSpec kernel = WithRangeReportingSource(
+        MakeMinimalGen1DMKernel("dm"), kReportElementRangeSource, {"element", "num_elements", "report_addr"});
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
+    SetRunArgs(
+        workload,
+        "dm",
+        {{"element", 1 * kElementsPerPage}, {"num_elements", 0}, {"report_addr", kReportAddr}},
+        {{"t", &tensor}});
+
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedValid));
+}
+
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnLlkOperandTileRangeIsInvalidWhenAnyTileHoldsNoData) {
+    // check_memory_access of a range of LLK operand tiles is Valid only when every tile holds tensor data.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 3 tiles high, 2 tiles per shard: local tiles 0 and 1 hold data on node (0, 0); tile 1 is padding on node (1, 0).
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    const KernelSpec kernel = WithRangeReportingSource(
+        MakeMinimalGen1ComputeKernel("compute"), kReportOperandTileRangeSource, {"tile", "num_tiles", "report_addr"});
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
+    SetRunArgs(workload, "compute", {{"tile", 0}, {"num_tiles", 2}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
+
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedValid, kReportedInvalid));
 }
 
 TEST_F(LtaPageCheckHWTest, NocReadFromAPaddingPageAsserts) {
@@ -636,9 +754,9 @@ TEST_F(LtaPageCheckHWTest, NocReadFromAPaddingPageOfAnAccessorWithBoundsCheckOff
     EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
 }
 
-TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnElementOfAnAccessorWithBoundsCheckOffHasNoValue) {
-    // A LocalTensorAccessor made with BoundsCheck::Off has no page check, so is_access_valid of an element has no
-    // value.
+TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnElementOfAnAccessorWithBoundsCheckOffIsUnknown) {
+    // A LocalTensorAccessor made with BoundsCheck::Off has no page check, so check_memory_access of an element is
+    // Unknown.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
     // 3 tiles high, 2 tiles per shard: local page 1 holds data on node (0, 0) and is padding on node (1, 0).
     const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
@@ -648,8 +766,7 @@ TEST_F(LtaPageCheckHWTest, IsAccessValidOfAnElementOfAnAccessorWithBoundsCheckOf
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
-    EXPECT_THAT(
-        RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnchecked, kReportedUnchecked));
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(kReportedUnknown, kReportedUnknown));
 }
 
 }  // namespace
