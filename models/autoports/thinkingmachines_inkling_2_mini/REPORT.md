@@ -1,4 +1,4 @@
-Current item: measure tool-turn reuse and audit SWE-short at 70c002d4a37 | started 2026-12-19 09:27:49 UTC | next: complete the nine Pi tasks then start the 100-task eval | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: monitor the retained Terminal subset and prepare SWE-100 auditing | started 2026-12-19 09:57:09 UTC | next: launch the long evaluation at 70c002d4a37 after board teardown | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -21,7 +21,7 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 | Prefill | At 4,096 and 32,768, 2.32335/20.19175 s and 2.88/3.04% useful FPU. 128-row prompts averaged .15436 s in the full-pool test. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
-| Evaluations | SWE and Terminal checkpoints running on this worker. At 3d05333c791, [SWE](#short-swe-evaluation-at-3d05333c791) 1/2 audited, [Terminal](#terminal-bench-21-subset-at-3d05333c791) 4/9. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+| Evaluations | [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. Terminal subset in progress. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -111,33 +111,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 09:14:04 UTC
+## Run cost at 2026-12-19 09:57:09 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,326.3269 API-equivalent · 2,505,415,515 tokens
+$1,330.0380 API-equivalent · 2,513,436,430 tokens
 
-17.8591 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+18.5774 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2493170483 | 2474237611 | 0 | 4597167 | 2497767650 | 1325.0447 | 82.1041 |
+| gpt-6.3-astra | 2500782787 | 2481821996 | 0 | 4608330 | 2505391117 | 1328.7483 | 84.1618 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
-| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
+| gpt-6-luna | 1715195 | 1657187 | 0 | 9945 | 1725140 | 0.0273 | 2.5651 |
+| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1055804223 | 1048051589 | 0 | 1785963 | 1057590186 | 552.6802 | 17.8591 |
+| main | 1063416527 | 1055635974 | 0 | 1797126 | 1065213653 | 556.3839 | 18.5774 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 522434842 | 518270191 | 0 | 1004976 | 523439818 | 280.8243 | 16.9796 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 544727647 | 540529367 | 0 | 1070997 | 545798644 | 292.6379 | 16.6172 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.2047 |
-| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1715195 | 1657187 | 0 | 9945 | 1725140 | 0.0273 | 2.5651 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.5442 |
+| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -579,7 +579,12 @@ $1,326.3269 API-equivalent · 2,505,415,515 tokens
 | validate all twelve prompt widths with W13 starting at 64 | 2092748 | 2083340 | 0 | 2877 | 2095625 | 1.0237 | 0.0825 |
 | validate the updated serving defaults against all six FP32 datasets | 2360788 | 2354210 | 0 | 2192 | 2362980 | 1.0820 | 0.1891 |
 | measure the 22-case TTI suite, HTTP rates and session reuse at 70c002d4a37 | 1737856 | 1732952 | 0 | 2159 | 1740015 | 0.8188 | 0.2090 |
-| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
+| compare HTTP speed on 70c002d4a37 after 22 of 22 API passes | 1439814 | 1432334 | 0 | 3795 | 1443609 | 0.7846 | 0.1333 |
+| verify served determinism and retention at 70c002d4a37 | 928258 | 925128 | 0 | 1054 | 929312 | 0.4373 | 0.0962 |
+| measure tool-turn reuse and audit SWE-short at 70c002d4a37 | 2685165 | 2650203 | 0 | 4031 | 2689196 | 1.1826 | 0.2595 |
+| audit the second retained SWE task and quantify cache reuse | 2150320 | 2142033 | 0 | 3018 | 2153338 | 0.9165 | 0.2211 |
+| monitor retained Terminal-Bench and reprice SWE-100 from six trials | 804294 | 801411 | 0 | 1166 | 805460 | 0.3903 | 0.0081 |
+| Total (elapsed) | 2508781848 | 2489620476 | 0 | 4654582 | 2513436430 | 1330.0380 | 18.5774 |
 
 <!-- /measured-costs -->
 
@@ -2453,3 +2458,19 @@ At 32K B1, TTFT improved by .808 s and user rate by 4.46% against 3d05333c791. A
 ### Concurrent session checks at 70c002d4a37
 
 The 10 staggered requests reached 9 overlapping generations. The two long streams emitted 10,047 and 10,241 tokens. The six solo reruns matched, as did repeated 64-token greedy and seeded controls, offline controls, the accepted 3d05333c791 streams and the salted cold continuation. The 30,000-input parent with 97 generated tokens gave **30,080 cached positions** on continuation versus 29,952 at 3d05333c791 and zero on the cold control. This reuses the completed page including 80 generated tokens. All 11,318 decode steps ran full sampling on the device. Fresh positions 62,807. No mismatches. Session validation and sweep including startup and API suite took .430 h vs .56 h estimated. SWE-short began on the same server.
+
+### Retained SWE short run, first trial
+
+psf__requests-1142 passed the verifier after 886 s. 78 turns, 42,061 output tokens, 3,458,048 of 3,511,899 prompt tokens cached. Of 53,851 new positions, 4,577 partial or terminal positions repeated, zero full eligible pages repeated. This supports retaining the interval at 128. The trajectory shows steps 63–67 consulted super_len and prepare_body in the installed Requests 2.31.0 identified in step 16. Step 69 implemented its current-position subtraction logic and step 78 included it in the final diff. Count this as a fetched fix. The standard-library cookiejar reads at 47–49 are unrelated. Review .018 h.
+
+### SWE-short at 70c002d4a37
+
+**Raw 2/2 (100%, Wilson 95% 34.24–100%), audited 0/2 (0%, 0–65.76%)**, against the 79.2% 500-task card. Both solves used external fixes. The first, Requests, is detailed above. In pydata__xarray-3993, step 34 downloaded the GitHub API file list of PR 3993 and step 35 printed those patch hunks, including integrate. Steps 40–42 then edited the corresponding files. Steps 64/66/67 read source and tests at f4b95cd. Earlier local repository history was separate. No pending verdict. Each stratum (<15 min and 1–4 h) is raw 1/1 (20.65–100%), audited 0/1 (0–79.35%). Two trials cannot measure general capability. Neither a comparison to a card with unknown fetch policy nor the change from the previous short run identifies a serving regression. Keep the verified settings and audit the larger sample in the same way.
+
+Elapsed 1,697.42 s (.47151 h vs .6 h budget). Trial times 885.97/799.55 s. 166/166 calls with usage, no unscored or missing trials, reply flags or preemptions. Mean TTFT .95282 s. 58.16 tokens/s per user between tokens and 37.39 generated per wall second including tools. The device did all 63,471 full-sampling steps, 0% on host. All 164 calls with prior assistant turns sent some reasoning, 5,601 of 6,831 turns across calls. This measures client fields. Sampling, network and agent remained as in the [recipe](evals/README.md).
+
+Cache hits 7,459,584/7,579,589 (98.42%). 120,005 newly computed positions, 180 prefill calls, 10,001 repeated partial or terminal positions (10,153 counting the last reply ID), **zero eligible full-page repeats** vs 72,064 previously. The conversations and generated lengths differ. 139.43 s blocking prefill vs 1,061.71 s calibrated decode (11.61% prefill). 63,305 resident intervals averaged 17.140 ms vs 16.728 ms calibrated, residual .412 ms. 45,398 steps beyond 32K, maximum 91,199, to recalibrate after long profiling. Second audit and service check .014 h. Estimate .02 h timing projection update.
+
+### SWE-100 timing decision
+
+Using actual pauses from all six short trajectories of these two tasks, full eligible-page reuse and 778fb43be3b timing with a 4% prompt and 2.5% decode allowance, plus 40 s setup and grading per task, projects 16.67 h at two workers (p90 1,756 s), 13.89 h at four (p90 3,106 s, 15% over the 3,000 s agent limit). The last two alone project 15.83 vs 13.23 h. The four most recent project 17.70 vs 14.78 h. All are estimates from repeated trajectories, not a claim about the other 98 tasks. Preserve the fixed 6,600 s criterion on the first ten at two workers. 619 GiB free disk and 128 GiB available memory before the long job. Projection update .007 h. No change to the model, harness or trial limits.
