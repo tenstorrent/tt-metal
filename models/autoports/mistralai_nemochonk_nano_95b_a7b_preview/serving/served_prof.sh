@@ -26,11 +26,13 @@ done
 echo "[served_prof] server ready on $PORT after $((i*10)) s; out $OUT"
 B="python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model mistralai/NemoChonk-Nano-95B-A7B-Preview --rows-out $OUT/rows.jsonl"
 rc=0
-$B --json-out $OUT/b16.json sweep --batch 16 --prompt 128 --out 128 --warmup 1 --repeats 3 --profile-flag $NEMOCHONK_CPROFILE 2>&1 | tail -6 || rc=1
+$B --json-out $OUT/b16.json --profile-flag $NEMOCHONK_CPROFILE sweep --batch 16 --prompt 128 --out 128 --warmup 1 --repeats 3 2>&1 | tail -6 || rc=1
 $B --json-out $OUT/b1.json sweep --batch 1 --prompt 128 --out 128 --warmup 1 --repeats 2 2>&1 | tail -4 || rc=1
 cat $NEMOCHONK_STATS_PATH; echo
 grep -E "TT async decode|TT submissions" $OUT/server.log | tail -2
-sleep 3  # step log flush happens every 256 records; the rest at exit
+# the step log flushes every 256 records or at the first call 0.5 s after the last flush: two small requests 1 s apart
+for k in 1 2; do curl -s -m 60 http://127.0.0.1:$PORT/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview","prompt":"flush","max_tokens":2}' > /dev/null; sleep 1; done
 kill -INT $SPID 2>/dev/null; wait $SPID 2>/dev/null; trap - EXIT
 python3 $M/tools/served_timeline.py $OUT/steps.jsonl $OUT/rows.jsonl --batch 16 --prompt 128 --pstats $NEMOCHONK_CPROFILE 2>&1 | head -120 || rc=1
 python3 $M/tools/served_timeline.py $OUT/steps.jsonl $OUT/rows.jsonl --batch 1 --prompt 128 2>&1 | head -30 || rc=1
