@@ -13988,7 +13988,7 @@ any other pair (a sharded part, L1 or DRAM, or two buffer types) is read through
 audit model reads both accessors (DRAM if either is). A sharded part is planned as interleaved input (never the L1S
 routes; matmul_io neither converts it), priced at the prefix's buffer type; the plan key carries both placements and
 the program hash both specs. Refused (ValueError): two dtypes (tt-metal refuses it too), 16x32 / 8x32 or row-major
-parts (tt-metal accepts a 16x32 two-tensor x and returns PCC 0.05: SUPPORT_MATRIX defect T-12), a sharded part with
+parts (tt-metal accepts a 16x32 two-tensor x and returns PCC 0.05: SUPPORT_MATRIX defect T-13), a sharded part with
 leading dims to fold, transpose_a, in0_column_offset, output chunks, the fused addcmul in the matmul, SwiGLU, batched /
 sparse weights; more than two tensors. Without the defines the in0 sender is unchanged (preprocessed source identical
 with AMM_IN0_KSPL off, and with AMM_IN0_KSPL on and AMM_IN0_ACC off identical to the first, device-validated version). Tests: `test_automatmul_ccl_bias.py::test_rs_two_tensor` (S 256 / 1024, Kp 512 / 384

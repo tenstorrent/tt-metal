@@ -431,7 +431,7 @@ def test_rs_two_tensor_refused(mesh_device, device_params, axis, case):
     """what the in-place two-tensor read does not take is refused (ValueError) before anything runs: a prefix whose K is
     not whole tiles against a weight not padded per segment (tt-metal refuses it too: prefix_padded_K +
     suffix_padded_K must equal the weight's K), two dtypes (tt-metal refuses it too), a prefix in 16x32 tiles (tt-metal
-    accepts it and returns wrong data, PCC 0.05: defect T-12), more than two tensors"""
+    accepts it and returns wrong data, PCC 0.05: defect T-13), more than two tensors"""
     n = ngroups(axis)[1]
     S, Kr, N = 256, 1024, 4096
     torch.manual_seed(0)
