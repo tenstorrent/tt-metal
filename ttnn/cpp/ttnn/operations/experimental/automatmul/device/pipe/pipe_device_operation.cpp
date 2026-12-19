@@ -371,6 +371,9 @@ ProgramDescriptor build_descriptor(
     if (s.bias) {
         k1.defines.emplace_back("AMM_PIPE_BIAS", "1");
     }
+    if (debug::get("PIPE_ZACK") == std::optional<std::string>("1")) {  // GCB6 probe hook: landing / ack timestamps
+        k1.defines.emplace_back("AMM_PIPE_ZACK", "1");
+    }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
         if (s.untilize) {
