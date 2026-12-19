@@ -92,3 +92,11 @@ def test_preset_row_builds_a_row_or_skips_a_missing_preset(shapes):
     assert device_params["fabric_config"] == ttnn.FabricConfig.FABRIC_1D_RING
     skipped = preset_row(_Pipeline, other, id="missing")
     assert skipped.id == "missing" and [mark.name for mark in skipped.marks] == ["skip"]
+
+
+def test_preset_row_takes_one_mark_or_several(shapes):
+    here, other = shapes
+    mark = pytest.mark.skipif(False, reason="kept")
+    assert [m.name for m in preset_row(_Pipeline, here, marks=mark).marks] == ["skipif"]
+    assert [m.name for m in preset_row(_Pipeline, other, marks=mark).marks] == ["skipif", "skip"]
+    assert [m.name for m in preset_row(_Pipeline, other, marks=[mark]).marks] == ["skipif", "skip"]
