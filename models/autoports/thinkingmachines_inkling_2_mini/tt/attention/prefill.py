@@ -120,6 +120,15 @@ def run(
         and ("keep" not in float_options or "defer" in float_options)
         and ("clocks" not in float_options or (profile and "defer" in float_options))
         and ("ahead_pv" not in float_options or {"cross", "cast", "double"}.issubset(float_options))
+        and (
+            not {"word4", "word8", "lane4"}.intersection(float_options)
+            or (
+                "ahead_pv" in float_options
+                and "staged" not in float_options
+                and len({"word4", "word8"}.intersection(float_options)) <= 1
+                and len({"merge32", "merge64", "lane4"}.intersection(float_options)) <= 1
+            )
+        )
         and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
         and not {"merge32", "merge64"}.issubset(float_options)
         and set(float_options).issubset(
@@ -148,6 +157,9 @@ def run(
                 "keep",
                 "clocks",
                 "ahead_pv",
+                "word4",
+                "word8",
+                "lane4",
             }
         )
     ):

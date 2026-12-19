@@ -569,3 +569,26 @@ The 9fe21180ace follow-up was cancelled on the job lock before board acquisition
 With `ahead_pv`, wide PACK obtains the base probability address once and produces four groups of high planes without waiting for three more mailbox exchanges. The optional mode requires `cross cast double`. The two eight-tile groups alternate in CB59. Use `window_speed --packed --physical --sweep` for the original window comparisons followed by the stage experiments including this variant.
 
 For the 8-row decode diagnostics, add `INK_PREFETCH_HEAD_PLANES` and set `prefetch_heads=True` in `attention_buffers`. This doubles the shared CB27/59 allocation from 4 to 8 KiB. It reduces mailbox exchanges during both QK and PV, except that a cached query retains its existing path. The separate `probe` allocator derives this switch from the flag. Build estimate .09 h, actual .06 h for the handshake changes and offline builds.
+
+### Compact paired cache results
+
+On a1a38dfb1d5, `window_speed --packed --physical --sweep` passed packed cold, 0+512, 32768+512, 32765+2039, 32768+2048 and 1048064+512 with exact equality for the cache and output. The physical suffix used 8192 distinct addresses. The 512-query suffix took 403.545 ms with full storage and 417.353 ms using a 32 MiB window and the six-plane cache. For temporary expansion this gives 49.5% of the ideal 512 GB/s DRAM rate and 32.8% of the 96-core matrix floor. Relative gated context error was 5.60 ppm mean and 11.90 ppm maximum against FP32. These timings use identical immutable prefix page contents.
+
+With 512 chunks of 2048 rows, eight global visits and a linear latency model in key length, the latter measurement projects roughly 57 minutes for global attention over 1048576 prompt tokens. It excludes local attention, all other model stages and host dispatch. This estimate assumes the high precision schedule at every global visit.
+
+The expanded sweep compared each variant against the original paired control. Times in ms cover 512 rows starting at 32768. The first 13 options through `cross` are common to the rows below. Only the `native` variants failed the exact check, with 17,057 different output elements globally and 29,803 locally out of 1,572,864 in each case. Do not use `native`. Device estimate .10 h, actual .057 h including the failing cases.
+
+| Further wide options | Global | Local | Exact |
+|---|---:|---:|---|
+| None | 13.721 | 1.083 | yes |
+| row | 13.460 | 1.069 | yes |
+| row native | 13.245 | 1.084 | no |
+| row staged | 13.589 | 1.100 | yes |
+| row defer | 12.730 | 1.060 | yes |
+| row staged defer | 12.864 | 1.054 | yes |
+| row staged defer native | 12.652 | 1.081 | no |
+| row ahead_pv | 12.802 | 1.048 | yes |
+| row staged defer ahead_pv | 12.215 | 1.056 | yes |
+| row staged defer native ahead_pv | 11.996 | 1.045 | no |
+
+The difference between the `row` and `row staged` QK times is 1.73 ms. Moving this work under the PV loop does not recover that time. The `word4` and `word8` variants attempt to overlap several independent PACK vector loads before separating high and low fields. They process 64 FP32 words at a time using four 16-lane loads or two 32-lane loads. The `lane4` variant constructs the high-plane masks directly at 16-bit lane width with 32 words per iteration. Eight hoisted predicates and a 64-word version both generated vector stack spills. Keep only the 32-word version with a local lane selector. Test with `check_tau --words clocks`. These options require `ahead_pv` and the separate conversion path. Estimate .09 h, actual .09 h for design and offline checks of the four combinations.

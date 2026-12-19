@@ -133,7 +133,9 @@ def main():
     parser.add_argument("--packed", action="store_true")
     parser.add_argument("--physical", action="store_true")
     parser.add_argument(
-        "--stages", nargs="+", choices=("row", "defer", "staged", "native", "scaled", "coeff", "keep", "ahead_pv")
+        "--stages",
+        nargs="+",
+        choices=("row", "defer", "staged", "native", "scaled", "coeff", "keep", "ahead_pv", "word4", "word8", "lane4"),
     )
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--sweep", action="store_true")

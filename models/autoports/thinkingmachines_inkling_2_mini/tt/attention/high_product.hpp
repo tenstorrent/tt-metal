@@ -8,7 +8,33 @@ namespace ink::attn {
 // contains the selected column and its copy eight columns later in
 // every 16-channel face row. The high word encoding stays opaque here.
 __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
-#ifdef INK_MERGE64
+#ifdef INK_LANE4
+    constexpr unsigned vl = 32;
+    auto from = reinterpret_cast<const uint16_t*>(src);
+    auto to = reinterpret_cast<uint16_t*>(dst);
+#pragma GCC unroll 1
+    for (unsigned i = 0; i < 1024; i += vl) {
+        // Recompute the lane selector locally. Hoisting all eight
+        // predicates across iterations requires a vector stack spill.
+        unsigned bits = 7;
+        asm volatile("" : "+r"(bits));
+        const auto columns = __riscv_vand_vx_u16m4(__riscv_vid_v_u16m4(vl), bits, vl);
+        auto x = __riscv_vle16_v_u16m4(from + i, vl);
+        auto put = [&](unsigned p) {
+            auto blank = __riscv_vmsne_vx_u16m4_b4(columns, p, vl);
+            auto plane = __riscv_vmerge_vxm_u16m4(x, 0, blank, vl);
+            __riscv_vse16_v_u16m4(to + i + p * 1024, plane, vl);
+        };
+        put(0);
+        put(1);
+        put(2);
+        put(3);
+        put(4);
+        put(5);
+        put(6);
+        put(7);
+    }
+#elif defined(INK_MERGE64)
     constexpr unsigned vl = 32;
     const auto columns = __riscv_vand_vx_u32m8(__riscv_vid_v_u32m8(vl), 3, vl);
     auto mask = [&](unsigned p) { return __riscv_vmsne_vx_u32m8_b4(columns, p, vl); };

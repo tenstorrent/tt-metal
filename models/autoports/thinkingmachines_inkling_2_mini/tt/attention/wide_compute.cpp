@@ -16,6 +16,43 @@
 #include "sdpa_compute.hpp"
 #if defined(INK_FLOAT_CASTS) && defined(TRISC_PACK) && defined(__riscv_vector)
 namespace ink::attn::wide {
+#if defined(INK_WORD4) || defined(INK_WORD8)
+// Each input contains the scaled high and low FP16 probability words.
+// Launch independent loads first to overlap memory and integer narrowing.
+__attribute__((noinline)) inline void split_probability_words(
+    const uint32_t* __restrict__ words, uint16_t* __restrict__ out) {
+#pragma GCC unroll 1
+    for (unsigned j = 0; j < 4096; j += 64) {
+#ifdef INK_WORD8
+        auto a = __riscv_vle32_v_u32m8(words + j, 32);
+        auto b = __riscv_vle32_v_u32m8(words + j + 32, 32);
+        auto put = [&](unsigned i, vuint32m8_t bits) {
+            auto hi = __riscv_vnsrl_wx_u16m4(bits, 16, 32);
+            auto lo = __riscv_vnsrl_wx_u16m4(bits, 0, 32);
+            __riscv_vse16_v_u16m4(out + j + i, hi, 32);
+            __riscv_vse16_v_u16m4(out + j + i + 4096, lo, 32);
+        };
+        put(0, a);
+        put(32, b);
+#else
+        auto a = __riscv_vle32_v_u32m4(words + j, 16);
+        auto b = __riscv_vle32_v_u32m4(words + j + 16, 16);
+        auto c = __riscv_vle32_v_u32m4(words + j + 32, 16);
+        auto d = __riscv_vle32_v_u32m4(words + j + 48, 16);
+        auto put = [&](unsigned i, vuint32m4_t bits) {
+            auto hi = __riscv_vnsrl_wx_u16m2(bits, 16, 16);
+            auto lo = __riscv_vnsrl_wx_u16m2(bits, 0, 16);
+            __riscv_vse16_v_u16m2(out + j + i, hi, 16);
+            __riscv_vse16_v_u16m2(out + j + i + 4096, lo, 16);
+        };
+        put(0, a);
+        put(16, b);
+        put(32, c);
+        put(48, d);
+#endif
+    }
+}
+#else
 inline void split_probability_words(const uint32_t* words, uint16_t* out) {
     for (unsigned j = 0; j < 4096; j += lanes) {
         auto bits = __riscv_vle32_v_u32m4(words + j, lanes);
@@ -23,6 +60,7 @@ inline void split_probability_words(const uint32_t* words, uint16_t* out) {
         __riscv_vse16_v_u16m2(out + j + 4096, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
     }
 }
+#endif
 }  // namespace ink::attn::wide
 #endif
 #ifdef INK_TILE_FLOAT
