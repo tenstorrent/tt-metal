@@ -111,3 +111,14 @@
   owner_id: U07K00A281X # Kevin Wu
   team: train
   budget_type: perf
+
+# Fine-tuning
+- name: "Llama 3.2 1B SST-2 LoRA fine-tuning"
+  cmd: python -m pytest tt-train/tests/e2e/test_sft_lora_finetuning.py
+  skus:
+    bh_p150b_civ2:
+      timeout: 15
+  category: finetuning
+  owner_id: U097SNVC49E # mmilosevic
+  team: train
+  budget_type: perf
