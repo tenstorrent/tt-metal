@@ -262,6 +262,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 03:37Z ar_l1s3 (800c1e7bc20, 512 KB gate): common.all_reduce bit-identical to stock ttnn.all_reduce in all 11
+  cases (bf16 D=3072 T=32..8192, fp32 D=768 T=32..4096); leaves 0 L1 bytes per bank in every case, stock leaves
+  256 B per new ring shape (T >= 96 bf16, >= 192 fp32). PASS. The served L1 clash from all_reduce semaphores is
+  fixed; the remaining 1M clash (MQA dm CB) is fixed by kring.
 - 03:3xZ served B=16 gap (served_prof3 at 9fb3ce75b93): bench B=16/128 23.09 ms/token (served_b16: 25.13); steady
   served step = device step (median 21.17 ms in a wave without re-capture); adapter 0.17 ms/step, overlapped. Gap
   over the generator ~1.9 ms/token: prefill admission 1.06-1.08 ms/token (two 8-row prefills of ~0.73 s inside
