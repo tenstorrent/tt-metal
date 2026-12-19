@@ -87,7 +87,10 @@ def packed(mesh, checkpoint, gold, workspace, options):
         return upload(mesh, torch.full((2048, 768), torch.nan, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
 
     out, low = output(), output()
-    config = dict(CONTROL)
+    # The standalone comparator takes an explicit switch. The operator
+    # infers the ring format directly from the buffer dtype.
+    config = {key: value for key, value in CONTROL.items() if key != "float_ring"}
+    assert CONTROL["float_ring"] and raw.dtype == ttnn.float32
     config["low_wo"] = low
     run(
         mesh,
@@ -131,6 +134,7 @@ def main():
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--stages", nargs="+", choices=("row", "defer", "staged", "native", "scaled", "coeff", "keep"))
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--sweep", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -171,6 +175,12 @@ def main():
             except AssertionError as failure:
                 failures.append((start, valid, physical, str(failure)))
                 print("window failure", start, valid, physical, str(failure), flush=True)
+        if args.sweep:
+            from .control_speed import compare as compare_speed
+
+            for visit in (5, 0):
+                data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+                compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, stages=True)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
