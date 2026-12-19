@@ -536,6 +536,12 @@ speedup: 3.07 / 7.25 ms); shared expert with bf16 DEST accumulation (rel 2.2e-2,
   wts), masked routed rows are 0 and z is finite. Time, 5 reps: 4.67 -> 4.81 ms and 10.91 -> 11.22 ms (masked slower
   with 1.3-10% of rows masked; interleaved re-time in moe_vmaskt).
 
+- Row invariance (`NEMOCHONK_PREFILL_ROWINV=1`, framework flag, honoured since c420fe0d218): every MoE matmul uses
+  a pinned config at every T, and the split gate/down path runs at every T. In job moe_rowinv, the first rows of a
+  T-token chunk are bit-identical to the same rows run alone at every stage (logits, ids, wts, rn, routed, z): T 1024 vs
+  128, T 8192 vs 128 and T 8192 vs 7104 all have 0 rows differing. With the flag off, T 1024 vs 128 differs on every
+  row: logits by 2.9e-6, z by up to 2.9e-3 relative to the row max; the ids are equal but the weights are not.
+
 ### Prefill floors per part at T=8192, per chip
 
 Per chip: 110 Tensix cores at 950 MHz (measured AICLK under full-grid matmul), 32x32x32 tile-matmul = 16 / 32 / 64
