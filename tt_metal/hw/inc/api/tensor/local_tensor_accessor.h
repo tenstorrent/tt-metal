@@ -13,7 +13,7 @@
 #include "api/dataflow/buf_rw_note.h"
 #include "api/debug/assert.h"
 #include "api/bounds_check.h"
-#include "api/llk_operand_offset.h"
+#include "api/offset.h"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
 #include "internal/tensor/lta_layout_args.h"

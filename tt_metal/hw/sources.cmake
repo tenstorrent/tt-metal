@@ -36,7 +36,8 @@ set(HW_JIT_API_HEADERS
     inc/api/kernel_thread_globals.h
     inc/api/llk_operand_from_tokens.h
     inc/api/bounds_check.h
-    inc/api/llk_operand_offset.h
+    inc/api/access_validity.h
+    inc/api/offset.h
     inc/api/tensor/tensor_accessor.h
     inc/api/tensor/tensor_accessor_args.h
     inc/api/tensor/tensor_binding_token.h

@@ -10,7 +10,7 @@
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
 #include "api/bounds_check.h"
-#include "api/llk_operand_offset.h"
+#include "api/offset.h"
 #include "api/scratchpad_binding_token.h"
 #include "experimental/kernel_args.h"
 
