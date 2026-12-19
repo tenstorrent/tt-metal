@@ -11,6 +11,9 @@ M=${SNAP:-$ROOT/tt-metal}/models/autoports/mistralai_nemochonk_nano_95b_a7b_prev
 OUT=$ROOT/runs/nemochonk-claude/served_mem_$(date -u +%H%M)
 mkdir -p $OUT
 export NEMOCHONK_MEM_LOG=1 NEMOCHONK_STATS_PATH=$OUT/stats.json
+# the MQA stable path's row cap (7c7bc4a7522, opt-in until stcap_t1): [R, Lb] temporaries <= 8M elements
+export NEMOCHONK_MQA_ST_ELEMS=${NEMOCHONK_MQA_ST_ELEMS:-8388608}
+echo "[served_mem] NEMOCHONK_MQA_ST_ELEMS=$NEMOCHONK_MQA_ST_ELEMS NEMOCHONK_KV_TOKENS=${NEMOCHONK_KV_TOKENS:-} NEMOCHONK_DRAM_RESERVE_GIB=${NEMOCHONK_DRAM_RESERVE_GIB:-}"
 source $ROOT/tt-metal/python_env/bin/activate
 MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
 PORT=$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1])")
@@ -40,7 +43,7 @@ else
   rc=1
 fi
 echo "[served_mem] DRAM accounting (per bank; 8 banks per chip):"
-grep -aE "^\[nemochonk\] (mem|allocate caches|prefix caching)|Getting max_tokens_all_users|num_gpu_blocks" $OUT/server.log | cut -c1-420
+grep -aE "^\[nemochonk\] (mem|allocate caches|prefix caching|KV pool|DRAM free)|Getting max_tokens_all_users|num_gpu_blocks|does not fit" $OUT/server.log | cut -c1-420
 echo "[served_mem] worst peaks:"
 grep -aE "^\[nemochonk\] mem peak" $OUT/server.log | sed -E 's/.*mem peak (.*): ([0-9]+) ops, max alloc per bank ([0-9.]+) MB.*min largest free ([0-9.]+) MB.*/\3 MB max alloc, \4 MB min largest free: \1/' | sort -rn | head -8
 echo "[served_mem] out $OUT rc=$rc"

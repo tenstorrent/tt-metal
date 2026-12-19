@@ -27,10 +27,23 @@ import torch
 
 import ttnn
 
-from .common import fabric_router_config
+from . import kv_budget
+from .common import dram_free_bytes, fabric_router_config
 from .generator import NemoGenerator
 
-KV_BYTES_PER_TOKEN_PER_CHIP = 8 * (512 * 2 + 128)  # 8 MQA blocks x (K+V bf16 + indexer key bfp8~) - replicated
+BLOCK = int(os.environ.get("NEMOCHONK_BLOCK_SIZE", "128"))
+SNAPSHOTS = int(os.environ.get("NEMOCHONK_SNAPSHOTS", "64"))  # GDP prefix-snapshot pool (PrefixCache)
+
+
+def _snapshot_bytes() -> int:
+    """GDP prefix-snapshot pool per chip (tt/snapshots.py: conv + rec of every GDP layer per entry)."""
+    if not PREFIX:
+        return 0
+    from . import ckpt
+    from .gdp.decode import H_LOCAL, K, QKV_W, V
+
+    n_gdp = sum(1 for b in ckpt.blocks() if b.mixer == "gdp")
+    return SNAPSHOTS * n_gdp * (3 * QKV_W * 2 + H_LOCAL * K * V * 4)
 
 
 def _log(msg):
@@ -122,10 +135,29 @@ class NemoChonkForCausalLM:
         env = os.environ.get("NEMOCHONK_KV_TOKENS")
         if env:
             return int(env)
-        # measured (job model_prefill5): 5.86 GiB free per chip after weights; MQA KV + indexer keys are sequence-
-        # sharded at 2.32 KB/token/chip; ~2.5 GiB kept for prefill workspace (8192-token chunks) and traces
-        # -> 9216 blocks of 128 = 1,179,648 tokens (covers one 1M-token request)
-        return 9216 * 128
+        # tt/kv_budget.py: (free DRAM after weights + decode build - GDP snapshot pool - prefill reserve) / bytes per
+        # block, clamped to >= one request at max_model_len (+ the plugin's max_num_seqs output-reservation blocks);
+        # the reserve is checked against the real free DRAM in allocate_kv_cache (startup fails if it does not fit).
+        # Was a fixed 9216 x 128 tokens (9232 blocks = 2.82 GiB per chip with fp8idx): served_diag3 OOM in warm-up.
+        _log(cls._budget_line(max_model_len, max_num_seqs)[1])
+        n, d = cls._budget(max_model_len, max_num_seqs)
+        return kv_budget.tokens_for_plugin(n, BLOCK, int(max_num_seqs or 16))
+
+    @staticmethod
+    def _budget(max_model_len, max_num_seqs):
+        from .mqa import cache as mc
+
+        return kv_budget.pool_blocks(int(max_model_len or 1048576), BLOCK, int(max_num_seqs or 16),
+                                     mc.bytes_per_block(), _snapshot_bytes())
+
+    @classmethod
+    def _budget_line(cls, max_model_len, max_num_seqs):
+        n, d = cls._budget(max_model_len, max_num_seqs)
+        G = kv_budget.GIB
+        return n, (f"KV pool {n} blocks ({d['pool_bytes'] / G:.3f} GiB per chip; fit {d['fit_blocks']}, floor "
+                   f"{d['floor_blocks']}{', clamped to the floor' if d['clamped'] else ''}): free after build "
+                   f"{d['free_after_build'] / G:.2f} GiB - snapshot pool {d['snapshot_bytes'] / G:.3f} - reserve "
+                   f"{d['reserve'] / G:.2f} GiB; predicted free after allocation {d['predicted_free'] / G:.3f} GiB")
 
     def __init__(self, generator: NemoGenerator, vllm_config=None):
         self.gen = generator
@@ -176,9 +208,13 @@ class NemoChonkForCausalLM:
 
             from .prefix import PrefixCache
 
-            self.prefix = PrefixCache(self.gen, block_size, int(os.environ.get("NEMOCHONK_SNAPSHOTS", "64")))
+            self.prefix = PrefixCache(self.gen, block_size, SNAPSHOTS)
             vllm_tt_plugin.prefix_hit_clip = self.prefix.clip
             _log(f"prefix caching: GDP snapshot pool {self.prefix.snaps.capacity}")
+        from .mqa import cache as mc
+
+        # fail startup here (before warm-up) if the prefill reserve does not fit (tt/kv_budget.py)
+        _log(kv_budget.check_reserve(dram_free_bytes(self.mesh_device), num_blocks, mc.bytes_per_block()))
         return self.kv_cache
 
     # ------------------------------------------------------------------ device grammar (plugin contract)
