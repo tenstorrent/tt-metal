@@ -110,6 +110,10 @@ class _TailDecode(TTMoEDecode):
                     for k in ("DSV41_KF_TAIL_FPF", "DSV41_KF_TAIL_RPF", "DSV41_ROUTER_LAYOUT")
                 ),
             )
+        from models.demos.blackhole.deepseek_v41_flash.tt import ovl_shmoe
+
+        # DSV41_OVL_SHMOE: the shared expert the layer posted runs inside this moe_compute's program (tt/ovl_shmoe.py)
+        ovl_shmoe.arm(self._mesh, cfg, self.expert_state.tt_w2)
         _, _, _, l1_out, _, combine = ttnn.experimental.moe_compute(
             sparse,
             o_idx,

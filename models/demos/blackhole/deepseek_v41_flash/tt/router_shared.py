@@ -37,7 +37,7 @@ def router_cores(S):
     return [ttnn.CoreCoord(COLS[n % 6], 2 * s + n // 6) for n in range(12) for s in range(S)]
 
 
-def run(gate, sk, h, T):
+def run(gate, sk, h, T, shared=True):
     """-> (shared-expert partial [1,1,32,5120], (router weights, router ids)), or None when the gate's one-program router does not
     apply at T (the caller then runs the two ops)."""
     if not hasattr(gate, "fused2_program"):
@@ -57,6 +57,12 @@ def run(gate, sk, h, T):
     taken = {(c.x, c.y) for c in rc}
     md = sk.md
     MT = 1 if T <= 8 else 2
+    if not shared:
+        # DSV41_OVL_SHMOE (tt/ovl_shmoe.py): the shared expert runs inside moe_compute's program; this program is the router alone
+        BP.generic_op(md, *CD.host(md, list(rio), lambda cores: rprog))
+        if rpf is not None:
+            ttnn.deallocate(rpf)
+        return None, routs
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
     )

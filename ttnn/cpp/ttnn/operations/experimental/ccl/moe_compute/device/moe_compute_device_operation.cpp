@@ -537,6 +537,19 @@ MoEComputeDeviceOperation::tensor_return_value_t MoEComputeDeviceOperation::crea
         combine_output_tensor};
 }
 
+namespace {
+std::optional<tt::tt_metal::ProgramDescriptor>& pending_guest() {
+    static std::optional<tt::tt_metal::ProgramDescriptor> g;
+    return g;
+}
+}  // namespace
+
+void set_pending_guest(std::optional<tt::tt_metal::ProgramDescriptor> guest) { pending_guest() = std::move(guest); }
+
+std::optional<tt::tt_metal::ProgramDescriptor> take_pending_guest() {
+    return std::exchange(pending_guest(), std::nullopt);
+}
+
 }  // namespace ttnn::experimental::prim
 
 namespace ttnn::prim {
@@ -776,7 +789,11 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_type = activation_type.value_or(experimental::prim::detail::MoEActivationFunction::SILU),
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en};
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .guest = experimental::prim::take_pending_guest()};
+    TT_FATAL(
+        !attributes.guest.has_value() || attributes.path == experimental::prim::MoEComputePath::FullCcl,
+        "moe_compute: a guest program runs only on the FullCcl path");
     const OperationType::tensor_args_t tensor_args{
         .tilize_input_tensor = tilize_input_tensor,
         .tilize_expert_indices_tensor = tilize_expert_indices_tensor,
@@ -789,6 +806,7 @@ std::vector<ttnn::Tensor> moe_compute(
     if (!params.has_value()) {
         return ttnn::device_operation::launch<OperationType>(attributes, tensor_args);
     }
+    TT_FATAL(!attributes.guest.has_value(), "moe_compute: the expert-rows path takes no guest program");
     // the expert rows path: the rows and the routing table, then moe_compute's outputs from them
     const auto rows_and_table = ttnn::prim::moe_expert_rows(
         tilize_input_tensor,

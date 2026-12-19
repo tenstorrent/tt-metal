@@ -37,6 +37,7 @@
 #include <string>
 
 #include "ttnn/operations/experimental/ccl/moe_compute/moe_core_placement.hpp"
+#include "tt_metal/impl/program/program_impl.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
@@ -295,6 +296,75 @@ tt::tt_metal::WorkloadDescriptor MoEComputeMeshWorkloadFactory::create_workload_
     }
     return workload;
 }
+
+namespace {
+// The guest's kernels, CBs and semaphores join the op's program after the op's own (its kernel indices stay fixed). The
+// guest may only use cores where the op runs no kernel and, on cores the op's CBs or semaphores also cover, only other
+// ids.
+void append_guest(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::ProgramDescriptor& guest,
+    const tt::tt_metal::CoreRangeSet& op_worker_cores) {
+    tt::tt_metal::CoreRangeSet op_kernel_cores = op_worker_cores;
+    for (const auto& k : desc.kernels) {
+        op_kernel_cores = op_kernel_cores.merge(k.core_ranges);
+    }
+    for (const auto& k : guest.kernels) {
+        TT_FATAL(!op_kernel_cores.intersects(k.core_ranges), "moe_compute guest kernel on a core the op uses");
+    }
+    for (const auto& gcb : guest.cbs) {
+        for (const auto& cb : desc.cbs) {
+            if (!cb.core_ranges.intersects(gcb.core_ranges)) {
+                continue;
+            }
+            for (const auto& gf : gcb.format_descriptors) {
+                for (const auto& f : cb.format_descriptors) {
+                    TT_FATAL(
+                        gf.buffer_index != f.buffer_index,
+                        "moe_compute guest CB index {} taken",
+                        static_cast<uint32_t>(gf.buffer_index));
+                }
+            }
+        }
+    }
+    for (const auto& gs : guest.semaphores) {
+        for (const auto& sem : desc.semaphores) {
+            TT_FATAL(
+                !(sem.id == gs.id && sem.core_ranges.intersects(gs.core_ranges)),
+                "moe_compute guest semaphore id {} taken",
+                gs.id);
+        }
+    }
+    desc.cbs.insert(desc.cbs.end(), guest.cbs.begin(), guest.cbs.end());
+    desc.semaphores.insert(desc.semaphores.end(), guest.semaphores.begin(), guest.semaphores.end());
+    desc.kernels.insert(desc.kernels.end(), guest.kernels.begin(), guest.kernels.end());
+}
+
+// A cache hit keeps the guest's binaries and CBs (its hash is part of the key); its runtime args (buffer addresses) are
+// this call's.
+void override_guest_args(tt::tt_metal::Program& program, const tt::tt_metal::ProgramDescriptor& guest) {
+    const size_t total = program.impl().num_kernels();
+    TT_FATAL(total >= guest.kernels.size(), "moe_compute guest: program has {} kernels", total);
+    const auto base = static_cast<tt::tt_metal::KernelHandle>(total - guest.kernels.size());
+    for (size_t k = 0; k < guest.kernels.size(); ++k) {
+        const auto& kd = guest.kernels[k];
+        const auto h = static_cast<tt::tt_metal::KernelHandle>(base + k);
+        for (const auto& [core, rt] : kd.runtime_args) {
+            auto& dst = tt::tt_metal::GetRuntimeArgs(program, h, core);
+            TT_FATAL(dst.size() == rt.size(), "moe_compute guest kernel {}: runtime args changed size", k);
+            std::copy(rt.begin(), rt.end(), dst.data());
+        }
+        if (!kd.common_runtime_args.empty()) {
+            auto& dst = tt::tt_metal::GetCommonRuntimeArgs(program, h);
+            TT_FATAL(
+                dst.size() == kd.common_runtime_args.size(),
+                "moe_compute guest kernel {}: common args changed size",
+                k);
+            std::copy(kd.common_runtime_args.begin(), kd.common_runtime_args.end(), dst.data());
+        }
+    }
+}
+}  // namespace
 
 tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     const MoEComputeParams& args,
@@ -1781,6 +1851,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         }
     }
 
+    if (args.guest.has_value()) {
+        append_guest(desc, *args.guest, all_worker_cores_range_set);
+    }
     return desc;
 }
 
@@ -1811,6 +1884,9 @@ void MoEComputeMeshWorkloadFactory::override_runtime_arguments(
                 map_end,
                 *lowest);
         }
+    }
+    if (args.guest.has_value()) {
+        override_guest_args(program, *args.guest);
     }
     // Buffer addresses are bindings. Only the caller-owned cross-device semaphore address can move.
     if (args.path != MoEComputePath::FullCcl || !args.combine_params.has_value() ||

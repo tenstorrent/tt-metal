@@ -14,6 +14,9 @@
 #include "moe_compute_nanobind.hpp"
 #include "moe_compute.hpp"
 #include "moe_compute_utils.hpp"
+#include "device/moe_compute_device_operation.hpp"
+#include "moe_core_placement.hpp"
+#include <tt-metalium/program_descriptors.hpp>
 #include "device/kernels/moe_ring_common.h"
 #include "device/hostdevcommon/config.hpp"
 
@@ -324,6 +327,48 @@ Pass the same ``mux_core_range_set`` used by ``moe_compute`` when fabric mux cor
             nb::arg("mux_core_range_set") = ttnn::CoreRangeSet()));
 }
 
+void bind_moe_compute_guest(nb::module_& mod) {
+    mod.def(
+        "set_moe_compute_guest",
+        [](std::optional<tt::tt_metal::ProgramDescriptor> guest) {
+            ttnn::experimental::prim::set_pending_guest(std::move(guest));
+        },
+        nb::arg("guest").none(),
+        R"doc(Guest program of the NEXT moe_compute call (FullCcl path): its kernels, CBs and semaphores run inside that call's
+program on worker cores the op leaves idle; ids must not collide with the op's on shared cores. None clears it.)doc");
+    mod.def(
+        "moe_compute_used_cores",
+        [](ttnn::MeshDevice* mesh_device,
+           uint32_t combine_token_parallel_cores,
+           uint32_t combine_data_parallel_cores,
+           uint32_t hidden_size,
+           const ttnn::CoreRangeSet& mux_core_range_set,
+           uint32_t ring_size) {
+            const auto ring = ring_size != 0
+                                  ? ring_size
+                                  : static_cast<uint32_t>(mesh_device
+                                                              ->get_optimal_dram_bank_to_logical_worker_assignment(
+                                                                  tt::tt_metal::NOC::RISCV_0_default)
+                                                              .size());
+            const auto sel = ttnn::operations::ccl::common::select_moe_compute_cores(
+                mesh_device,
+                combine_token_parallel_cores,
+                combine_data_parallel_cores,
+                hidden_size,
+                mux_core_range_set,
+                ring);
+            return sel.all_worker_cores_range_set.merge(mux_core_range_set);
+        },
+        nb::arg("mesh_device"),
+        nb::arg("combine_token_parallel_cores"),
+        nb::arg("combine_data_parallel_cores"),
+        nb::arg("hidden_size"),
+        nb::arg("mux_core_range_set") = ttnn::CoreRangeSet(),
+        nb::arg("ring_size") = 0,
+        R"doc(``ring_size``: the call's matmul ring (the w2 tensor's leading dim when it is a multiple of the DRAM-bank count;
+0 = the bank count). The worker cores moe_compute (FullCcl, Blackhole ring) runs kernels on, mux cores included: a guest program must avoid them.)doc");
+}
+
 void bind_get_moe_tilize_drain_core(nb::module_& mod) {
     const auto* doc = R"doc(
         Return the drain tilize core for moe_compute (``tilize_cores[0]``).
@@ -351,6 +396,7 @@ void bind_get_moe_tilize_drain_core(nb::module_& mod) {
 }
 
 void bind_moe_compute_utils(nb::module_& mod) {
+    bind_moe_compute_guest(mod);
     nb::class_<ttnn::experimental::WeightCoreShardMaps>(mod, "WeightCoreShardMaps")
         .def_ro("w0_w1_shard_map", &ttnn::experimental::WeightCoreShardMaps::w0_w1_shard_map)
         .def_ro("w2_shard_map", &ttnn::experimental::WeightCoreShardMaps::w2_shard_map)

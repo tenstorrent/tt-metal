@@ -454,11 +454,26 @@ class DSV41Layer:
                     _MC.LAST_COMPACT
                 )  # compact copy of h written by the collapse+norm program (DSV41_SKINNY_HC=1), freed right after this consumer
                 rs = None
+                shmoe = False
                 if hcm is None and forced_routing is None and os.environ.get("DSV41_ROUTER_SHARED", "0") == "1":
+                    from models.demos.blackhole.deepseek_v41_flash.tt import ovl_shmoe as _SHM
                     from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
 
-                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]))
-                if rs is not None:
+                    shmoe = _SHM.enabled(
+                        int(h.shape[2])
+                    )  # DSV41_OVL_SHMOE: the router alone; the shared expert inside moe_compute
+                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]), shared=not shmoe)
+                if rs is not None and shmoe:
+                    forced_routing = rs[1]
+                    part = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, 32, 5120]),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.mesh_device,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    _SHM.post(self.mesh_device, self.skin_sh, h, int(h.shape[2]), part)
+                elif rs is not None:
                     part, forced_routing = rs
                 else:
                     part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))

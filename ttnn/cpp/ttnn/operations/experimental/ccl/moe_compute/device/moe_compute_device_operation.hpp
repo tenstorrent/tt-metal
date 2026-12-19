@@ -35,6 +35,10 @@ struct MoEComputeDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 
+// The guest program of the next moe_compute call (MoEComputeParams::guest); taken (and cleared) by that call.
+void set_pending_guest(std::optional<tt::tt_metal::ProgramDescriptor> guest);
+std::optional<tt::tt_metal::ProgramDescriptor> take_pending_guest();
+
 }  // namespace ttnn::experimental::prim
 
 namespace ttnn::prim {
