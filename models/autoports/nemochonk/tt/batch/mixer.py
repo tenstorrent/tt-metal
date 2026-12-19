@@ -269,6 +269,12 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
         reader, wcbs = layer.weight_reader(
             workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace
         )
+        if trial and trial.placement != "default":
+            # A different logical BF16 slot changes which physical cores
+            # have three peer arguments. Give these layouts distinct program
+            # cache keys even when the same workers and depths are used.
+            tag = {"near": 1, "row": 2}[trial.placement]
+            reader.defines = [*reader.defines, ("NEMO_MIXED_PLACEMENT", str(tag))]
         if reset_vc:
             reader.defines = [*reader.defines, *reset_vc]
         if defer_w2 or pace:

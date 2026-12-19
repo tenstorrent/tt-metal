@@ -1155,3 +1155,41 @@ python -m models.autoports.nemochonk.tt.dsa.prefill.check "$M/reference/_local/g
 Estimated 0.25–0.40 h design, 0.18–0.25 h for the tagged reader and
 0.04 h device time. Actual CPU work from 23:22 to 23:39 UTC was
 approximately 0.20 h design and 0.08 h implementation and validation.
+
+## Retaining score metadata on Blackhole
+
+In 1797637109 (six shards, relay with peer signals and handoff) the mean
+at P811008 was 14.151 µs/query. The index took 10.126 including 8.187
+scan, split into 1.439 direct and 6.736 streaming. The tagged prefetch
+experiment 1797637439 finished in 14.207. The tiled paired control in
+1797636088 needed 691 cycles per page, versus a HiFi4 arithmetic floor
+of 256 cycles (four 32×32 matrix products). Removing 100–170 cycles of
+setup and copies per page would save at most 0.60–1.02 µs/query over
+4160 streamed pages per 512-row window at 1.35 GHz. Data movement or
+selection could hide some or all of the saving.
+
+`resident.run --retained-pairs` compares the existing paired control and
+an opt-in mode on the same 96 workers. Each destination half keeps the
+mix and threshold in its last two FP32 tiles. MATH invalidates only the
+eight score faces after acquire, while PACK releases each section without
+clearing it. Every 251 pairs the experiment refreshes both halves,
+including when the next half is odd. All sections in this probe use
+MATH-side clearing. Production has a mixture of single and paired
+operations, so a transition would require a drain or kernel-wide MATH
+clearing before enabling this optimization.
+
+A CPU mock of the paired loop covered both initial halves, all sixteen
+workers and five lengths from 1 to 512 rounds (160 schedules), with
+distinct metadata at each refresh. The descriptor checks exercised the
+two device lengths and rejected four single-bit payload mutations.
+These checks do not establish the hardware clearing behavior. Run
+
+```sh
+python -m models.autoports.nemochonk.tt.dsa.prefill.resident.run --retained-pairs
+```
+
+The probe compares every final packet and a sampled word per earlier
+page on four ranks, with an independent host score and mask check.
+Estimated 0.2 h study plus 0.5–0.8 h implementation through production
+integration. Actual through this isolated CPU-tested probe was 0.11 h
+(23:55–00:02 UTC).

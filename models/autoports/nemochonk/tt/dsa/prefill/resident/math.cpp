@@ -3,6 +3,9 @@
 #include "../compute.cpp"
 #undef kernel_main
 #include "layout.hpp"
+#ifdef RETAINED_PAIRS
+#include "../retained.hpp"
+#endif
 
 #ifdef TRISC_MATH
 namespace pf::resident {
@@ -60,10 +63,20 @@ void kernel_main() {
             tilize_rows<IK_RM, IK, 4>();
         }
         for (uint32_t j = 0; j < LANES; j += 2) {
+#ifdef RETAINED_PAIRS
+            static_assert(!INVERT);
+            // Exercise a metadata refresh with each half leading.
+            if ((round * (LANES / 2) + j / 2) % 251 == 0) {
+                retained::start(IK, BOUNDS, lane);
+            }
+            cb_reserve_back(LOGITS, 2);
+            retained::acquire();
+#else
             configure(IK, IQ, LOGITS);
             cb_reserve_back(LOGITS, 2);
             tile_regs_acquire();
             matmul_init(IQ, IK, 1);
+#endif
             for (uint32_t tile = 0; tile < 2; ++tile) {
                 const auto q = INVERT ? target(lane, j + tile) : lane;
                 const auto k = RAW ? 0 : key(INVERT ? lane : j + tile, round);
@@ -71,6 +84,9 @@ void kernel_main() {
                     matmul_tiles(IQ, IK, q * 4 + d, k * 4 + d, tile);
                 }
             }
+#ifdef RETAINED_PAIRS
+            retained::finish_pair();
+#else
             copy_init(WEIGHTS);
             if constexpr (INVERT) {
                 copy_tile(WEIGHTS, target(lane, j), 2);
@@ -86,6 +102,7 @@ void kernel_main() {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom)));
             }
             pack_result<LOGITS, 2>();
+#endif
             cb_push_back(LOGITS, 2);
         }
         if constexpr (RAW) {

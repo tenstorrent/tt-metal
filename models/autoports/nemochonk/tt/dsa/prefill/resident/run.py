@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Isolated BF16 index score and 16-peer packet experiment on a 4-chip mesh."""
 
+import argparse
 from pathlib import Path
 
 import torch
@@ -50,7 +51,8 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds):
+def plan(mesh, x, y, mode, rounds, retained=False):
+    assert not retained or mode == 0
     workers = [[ttnn.CoreCoord(j % 8, 2 * s + j // 8) for j in range(LANES)] for s in range(SHARDS - 1)]
     workers.append([ttnn.CoreCoord(8 + j % 2, j // 2) for j in range(LANES)])
     assert len({(c.x, c.y) for group in workers for c in group}) == SHARDS * LANES
@@ -63,6 +65,8 @@ def plan(mesh, x, y, mode, rounds):
 
     def kernel(name, args, cores, config):
         defines = ("OWN_QUERIES", "SPLIT_INDEX", "MAX_SCORES", "BLEND_AND_SCREEN", "KEY_MASKS")
+        if retained and name == "math.cpp":
+            defines += ("RETAINED_PAIRS",)
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / name),
             config=config,
@@ -149,13 +153,16 @@ def verify(output, expected, mode, rounds, reference):
     return reference, error
 
 
-def run(mesh):
+def run(mesh, retained_pairs=False):
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
     )
     reference = None
-    for mode, name in enumerate(MODES):
+    cases = [(i, name, False) for i, name in enumerate(MODES)]
+    if retained_pairs:
+        cases = [cases[0], (0, "retained pairs", True)]
+    for mode, name, retained in cases:
         times = []
         lengths = (24, 264)
         for rounds in lengths:
@@ -166,7 +173,7 @@ def run(mesh):
                 mesh,
                 ttnn.DRAM_MEMORY_CONFIG,
             )
-            pd = plan(mesh, x, y, mode, rounds)
+            pd = plan(mesh, x, y, mode, rounds, retained)
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
             results = ttnn.get_device_tensors(y)
@@ -179,10 +186,13 @@ def run(mesh):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--retained-pairs", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(device)
+        run(device, args.retained_pairs)
     finally:
         ttnn.close_mesh_device(device)

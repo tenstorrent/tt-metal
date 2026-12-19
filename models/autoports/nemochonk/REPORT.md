@@ -1,4 +1,4 @@
-Current item: Move B1 expert routing into the preceding GDP program | Started 2026-12-18T23:58:09Z | Next: Check pipeline memory and validate the corrected gate | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Distinguish mixed-reader runtime layouts in the program cache | Started 2026-12-19T00:01:43Z | Next: Inspect the corrected gate and 4096-row expert trials | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1615,3 +1615,25 @@ Mixed W1 trial design and CPU work .19 h total including retention, estimates .0
 23:58 UTC. Reset and cooldown after 1797638121 took 103 s. Use the spare expert scheme with 12288 fewer static bytes in the queued pipeline trials. The FP32 normalization result and BF16 shared down projection are disjoint in lifetime. T4096 maximum on those workers drops from 759936 to 747648 bytes. Existing route and residual checks unchanged. Planned .04 h, host audit replayed both layouts.
 
 00:00 UTC, 19 December. Early routing prototype .038 h, descriptor assertions plus CPU tests for disjoint placements on 110 shifted maps. The selection uses the same two halves and fixed-point arithmetic. Program completion protects all 40 results and the decision. The consumer drops the gate workers and old activation reads, launches expert weight reads immediately, retains the existing W1 / W2 pair synchronization. The extra gate shortcut pages now share the same scratch across physical batches.
+
+00:01 UTC, 19 December. 1797638279 45c5e7dc69 (177 s) through HTTP below. Includes both retained batch residuals and four-way scatter, 1 prefill per 16 decodes. Comparison vs 1797635533 B1 T128 151.64→161.26, T32768 143.48→153.55 t/s/user and TTFT 4.132→4.035 s. B16 T32768 improves 16.09→30.69 t/s/user with TTFT 40.17→40.78 s. Aggregate 27.70→27.35. B16 T4096 21.84→28.92 with TTFT 4.88→5.57. Evaluate cadence again after kernel selection.
+### HTTP job 1797638279-45c5e7dc69
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 3 | 57.915 | 25.978 | 44.85% | 6.2010 | 4.5084 | 72.70% | 161.264 | 161.264 | 151.385 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 257.994 | 44.088 | 17.09% | 6.3220 | 4.5473 | 71.93% | 158.179 | 158.179 | 120.644 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 467.266 | 84.171 | 18.01% | 6.3316 | 4.5555 | 71.95% | 157.938 | 157.938 | 100.672 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 951.985 | 164.506 | 17.28% | 6.3580 | 4.5719 | 71.91% | 157.281 | 157.281 | 72.746 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 4034.680 | 651.260 | 16.14% | 6.5125 | 4.6702 | 71.71% | 153.552 | 153.552 | 26.328 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 266.481 | 20.384 | 7.65% | 19.9344 | 12.3401 | 61.90% | 50.164 | 802.395 | 731.674 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 5573.476 | 676.242 | 12.13% | 34.5743 | 7.9113 | 22.88% | 28.923 | 167.679 | 162.618 | 0/367 | 0/16 |
+| 16 | 32768 | 128 | 1 | 40782.911 | 5494.842 | 13.47% | 32.5824 | 4.6705 | 14.33% | 30.691 | 27.348 | 26.132 | 0/2032 | 0/16 |
+
+T128 expert unions across layers were 6688, 6464, 6494.
+The 128/128 point meets **COMPLETE**, with 85.74% of the BF16 decode ceiling (188.095 tokens/s) and 0.681× its TTFT ceiling (84.993 ms).
+T2048 expert unions across layers were 11415, 11465, 11536.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797638279-45c5e7dc69.
+Preemptions 0, recomputed prompt tokens 0.
+
+1797638456 at 242d74b5e9 in 13 s, L70 isolated B16 protected GDP, TT_FATAL at named_kernel_args.cpp:238 while switching from control to near placement. Cached 8 runtime args vs 11. The BF16 reader has three additional peer coordinates when output pacing is enabled. Moving it to another worker without changing the program key aliases differing per-core runtime layouts. Add an explicit per-placement define, then verify all cases on the same input. Estimate .03 h, diagnosis + implementation .011 h. Job wrapper reset at 00:01:09.
