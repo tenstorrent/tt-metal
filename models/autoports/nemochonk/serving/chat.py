@@ -75,16 +75,35 @@ def cache_drop_info(engine, mistral_config, tokenizer_type):
     engine._build_drop_info = lookup
 
 
+def preserve_tekken_bytes(tokenizer_type, convert):
+    """Use vLLM's Tekken byte fallback even when retaining tool delimiters."""
+    original = tokenizer_type.convert_ids_to_tokens
+    if getattr(original, "_nemochonk", False):
+        return
+
+    @wraps(original)
+    def pieces(self, ids, skip_special_tokens=False):
+        # The pinned non-skipping branch decodes each id independently.
+        # Keep the bytes until the incremental decoder has the whole code point.
+        if not skip_special_tokens and self.is_tekken:
+            return convert(self.tokenizer, ids)
+        return original(self, ids, skip_special_tokens=skip_special_tokens)
+
+    pieces._nemochonk = True
+    tokenizer_type.convert_ids_to_tokens = pieces
+
+
 def install(*, parser_cache=True):
     # Only this launcher process changes. No on-disk package edits.
     from mistral_common.guidance.grammar_factory import GrammarFactory
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.mistral import MistralParser
+    from vllm.tokenizers.mistral import MistralTokenizer, tekken_convert_ids_to_tokens
 
+    preserve_tekken_bytes(MistralTokenizer, tekken_convert_ids_to_tokens)
     patch_parser(MistralParser, ChatCompletionRequest, GrammarFactory)
     if parser_cache:
         from vllm.parser.engine import streaming_parser_engine
         from vllm.parser.mistral import mistral_config
-        from vllm.tokenizers.mistral import MistralTokenizer
 
         cache_drop_info(streaming_parser_engine, mistral_config(reasoning_encoding="special_token"), MistralTokenizer)

@@ -8,6 +8,33 @@ import tempfile
 from .launch import BASE, DEFAULT_PATH
 
 
+def check_bytes(tokenizer):
+    from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
+
+    v = tokenizer.get_vocab()
+    # Real splits in SWE100, plus byte-by-byte four-byte text and a tool argument.
+    for ids, expected in [
+        ([1073, 4445, 1136, 1074, 4445, 1169, 1074], "I∈J∩J"),
+        ([184893, 1138, 17015, 1182], " ⋊⁶"),
+        ([tokenizer.tokenizer.num_special_tokens + b for b in "𐐀".encode()], "𐐀"),
+    ]:
+        for skip in (False, True):
+            for left, right in [("[THINK]", "[/THINK]"), ("[TOOL_CALLS]", "[ARGS]")]:
+                sequence = [v[left], *ids, v[right], 1074]
+                assert tokenizer.decode(sequence, skip_special_tokens=False) == left + expected + right + "J"
+                previous = None
+                prefix = read = 0
+                text = ""
+                for end in range(1, len(sequence) + 1):
+                    new, delta, prefix, read = detokenize_incrementally(
+                        tokenizer, sequence[:end], previous, prefix, read, skip_special_tokens=skip
+                    )
+                    previous = (previous or []) + new
+                    text += delta
+                    assert (left + expected + right + "J").startswith(text), (sequence, skip, text)
+                assert text == left + expected + right + "J"
+
+
 def check_parser_cache(tokenizer):
     from copy import copy
 
@@ -78,6 +105,7 @@ def check():
     text = tokenizer.apply_chat_template(messages, reasoning_effort="max")
     tool = tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")
     check_parser_cache(tokenizer)
+    check_bytes(tokenizer)
     assert text == tokenizer.apply_chat_template(messages, reasoning_effort="max")
     assert tool == tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")
     assert text != tool
