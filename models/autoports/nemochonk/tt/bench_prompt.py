@@ -460,6 +460,7 @@ def main():
             "replica",
             "peers",
             "stream",
+            "fanout",
             "sum",
             "product",
             "gather",

@@ -648,6 +648,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     if k == 32 and scatter:
                         writer = kernels[-1]
                         writer.defines = [*writer.defines, ("NEMO_SCATTER_AHEAD", str(scatter))]
+                if fanout := full.peer_fanout & (1 if k == 24 else 6):
+                    assert rows == 4096 and split and len(movers) == 1 and configure_vc
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PEER_FANOUT", str(fanout))]
                 if k == 24 and full.sum_reader:
                     assert rows == 4096 and split and len(movers) == 1 and configure_vc
                     for op in kernels[-2:]:

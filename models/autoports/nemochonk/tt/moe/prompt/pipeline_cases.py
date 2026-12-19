@@ -350,6 +350,28 @@ def schedules():
             )
         },
         **{
+            f"fanout-{name}": (
+                dict(replica, early_odd=16, half_transport=3, norm_prefix=64, peer_fanout=mode, **opts),
+                2,
+                128,
+            )
+            for name, mode, opts in (
+                ("up", 1, {}),
+                ("down", 2, {}),
+                ("both", 3, {}),
+                ("all", 7, {}),
+                ("product", 7, dict(product_dma=3)),
+                ("sum", 7, dict(sum_reader=2)),
+                ("gather", 7, dict(gather_ahead=(1, 5))),
+                ("low", 7, dict(low_plane="balanced")),
+            )
+        },
+        "fanout-team": (
+            dict(columns, half_transport=3, norm_prefix=64, route_team=216, peer_fanout=7),
+            2,
+            128,
+        ),
+        **{
             f"sum-{name}": (
                 dict(replica, early_odd=16, half_transport=3, norm_prefix=64, sum_reader=mode, **opts),
                 2,

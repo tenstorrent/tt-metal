@@ -610,6 +610,30 @@ def tiler_schedules():
     }
 
 
+def fanout_schedules():
+    """Reuse the atomic command for eight unicast arrivals at the same local address."""
+    base = sum_schedules()
+    half = base["half_both"]
+    return {
+        "half_both": half,
+        "fanout_up": dict(half, peer_fanout=1),
+        "fanout_down": dict(half, peer_fanout=2),
+        "fanout_both": dict(half, peer_fanout=3),
+        "fanout_all": dict(half, peer_fanout=7),
+        "product_both": base["product_both"],
+        "fanout_product": dict(base["product_both"], peer_fanout=7),
+        "sum_overlap": base["sum_overlap"],
+        "fanout_sum": dict(base["sum_overlap"], peer_fanout=7),
+        "gather_mixed": base["gather_mixed"],
+        "fanout_gather": dict(base["gather_mixed"], peer_fanout=7),
+        "low_balanced": base["low_balanced"],
+        "fanout_low": dict(base["low_balanced"], peer_fanout=7),
+        "team_three": base["team_three"],
+        "fanout_team": dict(base["team_three"], peer_fanout=7),
+        "fanout_repeat": half.copy(),
+    }
+
+
 def sum_schedules():
     """Overlap the ten product reads with weighted accumulation on the fourth worker."""
     base = product_schedules()
@@ -750,6 +774,7 @@ def available():
         **gather_schedules(),
         **product_schedules(),
         **sum_schedules(),
+        **fanout_schedules(),
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),

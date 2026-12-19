@@ -88,6 +88,9 @@ constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
 
+#ifdef NEMO_PEER_FANOUT
+#include "peer_fanout.hpp"
+#endif
 #ifdef NEMO_PRODUCT_DMA
 #include "product_dma.hpp"
 #endif
@@ -493,9 +496,13 @@ void kernel_main() {
     // implies N completed groups even if the increments arrive out of
     // order. Both sides consume all N increments before leaving.
     auto publish = [](uint32_t peers, uint32_t first, uint32_t id) {
+#ifdef NEMO_PEER_FANOUT
+        peer_fanout::increment<1>(peers, get_write_ptr(24) + 16 * (first + id), 1);
+#else
         for (uint32_t c = 0; c < 8; ++c) {
             noc_semaphore_inc(remote(get_arg_val<uint32_t>(peers + c), get_write_ptr(24) + 16 * (first + id)), 1);
         }
+#endif
         if constexpr (!deferred_ack) {
             noc_async_atomic_barrier();
         }
@@ -837,6 +844,11 @@ void kernel_main() {
         while (panel < panels && records[sum_panels::mark(rows) + panel] <= next) {
 #endif
 #ifdef NEMO_OVERLAP_SUM
+#if NEMO_PEER_FANOUT & 4
+            static_assert(k == 32 && NEMO_MOE_LARGE && sum_panels::rows == 128);
+            peer_fanout::increment<2>(
+                projection::tilers + 1, get_write_ptr(24) + 16 * (panel / 4), 1u << (8 * (3 - panel % 4)));
+#else
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
@@ -845,6 +857,7 @@ void kernel_main() {
                 noc_semaphore_inc(remote(peer, get_semaphore(8 + panel / 4)), 1u << (8 * (3 - panel % 4)));
 #endif
             }
+#endif
             noc_async_atomic_barrier();
 #else
             projection::signal(projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));

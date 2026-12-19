@@ -161,6 +161,7 @@ class Prompt:
     paired_shared = None
     overlap_sum = True
     sum_ahead = 0
+    peer_fanout = 0  # Bits 0/1 W1/W2 group credits. Bit 2 W2 panel watermarks.
     sum_reader = 0  # 1 fetch products on NCRISC. 2 also overlap successive partial writes.
     sum_triplets = False
     subpanels = False
@@ -244,6 +245,7 @@ class Prompt:
             "gather_ahead",
             "product_dma",
             "sum_reader",
+            "peer_fanout",
             "cast_layout",
             "cast_lag",
             "residual_stream",
@@ -750,6 +752,16 @@ class Prompt:
             assert not (self.stream_groups or self.group_batch or self.push_w1 or self.lane_drain)
             assert not (self.reader_store or self.overlap_scatter or self.short_dma or self.pair_columns)
             assert not (Pipeline.async_notify or Pipeline.read_mode)
+        if self.peer_fanout:
+            assert self.peer_fanout in (1, 2, 3, 7) and rows == 4096 and self.local_plans
+            assert self.half_transport == 3 and self.tilize_latent and self.dram_reorder == 3
+            assert self.front_gate and self.front_half and self.lane_reuse == 96 and self.prefer_lane == 4
+            assert self.peer_reads == (3, 3, 2) and self.expert_channel == "late2"
+            assert not (self.partial_rows or self.lane_tilers or self.fourth_start or self.reader_store)
+            assert not (self.stream_groups or self.triple_queue or self.push_w1 or self.overlap_scatter)
+            assert not (self.peer_paths or self.group_batch or self.cast_layout or self.row_gather)
+            assert not (self.peer_schedule or self.peer_guard or self.weight_noc1)
+            assert not (Pipeline.async_notify or Pipeline.read_mode or Pipeline.w1_lag or Pipeline.defer_scatter)
         if self.sum_reader:
             assert self.sum_reader in (1, 2) and rows == 4096 and self.local_plans
             assert self.half_transport == 3 and self.tilize_latent and self.dram_reorder == 3
