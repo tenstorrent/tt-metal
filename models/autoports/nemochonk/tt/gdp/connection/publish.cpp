@@ -205,6 +205,22 @@ void kernel_main() {
             if (last) {
                 noc_semaphore_set(ready, 0);
             }
+#ifdef NEMO_MOE_LOCAL_DELIVERY
+            // Authorize local delivery only after the original credits
+            // and heartbeat. One record per 32 link rows. CB15 is the
+            // return path and carries only completely delivered payloads.
+            static_assert(workers == 16 && links == 2 && payload_bytes == 8192 && batch == 4);
+            static_assert(NEMO_MOE_WINDOW == 128 && burst == 32);
+            cb_reserve_back(30, 1);
+            if (i < links) {
+                auto route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(30));
+                route[0] = base;
+                for (uint32_t j = 0; j < workers; ++j) {
+                    route[1 + j] = get_arg_val<uint32_t>(5 + j);
+                }
+            }
+            cb_push_back(30, 1);
+#endif
 #ifdef NEMO_PROFILE
             stamps.data[4] = stamps.data[4] + (stamps.cycles() - begin);
 #endif
@@ -241,7 +257,7 @@ void kernel_main() {
             stamps.wave(3, i);
         }
 #endif
-#ifndef NEMO_LOCAL_W2
+#if !defined(NEMO_LOCAL_W2) && !defined(NEMO_MOE_LOCAL_DELIVERY)
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
 #endif
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {

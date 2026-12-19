@@ -112,6 +112,7 @@ class Prompt:
     overlap_scatter = 0
     early_odd = 0
     packet_headers = 0
+    local_delivery = False
     front_replica = 0
     front_half = False
     front_gate = False
@@ -209,6 +210,7 @@ class Prompt:
             "overlap_scatter",
             "early_odd",
             "packet_headers",
+            "local_delivery",
             "front_replica",
             "front_half",
             "front_gate",
@@ -918,6 +920,15 @@ class Prompt:
         burst = self.pull_rows if self.panels else 1
         if burst > 1:
             ks[-1].defines = [*ks[-1].defines, ("NEMO_PULL_ROWS", str(burst))]
+        if self.local_delivery:
+            assert self.h == 16 and self.links == 2 and self.panels and self.window == 128 and n == 4096
+            assert burst == 8 and self.publish_rows == 4 and self.expanded_l1
+            assert not (self.half_credit or self.pair_tail or self.subpanels)
+            assert {(c.x, c.y) for c in self.senders}.isdisjoint((c.x, c.y) for c in self.helpers)
+            ks[-1].defines = [*ks[-1].defines, ("NEMO_MOE_LOCAL_DELIVERY", "1")]
+            # One permission per 32-row fabric burst, issued after
+            # the ordinary inter-rank barrier. The receiver is local.
+            cbs.append(cb(senders, [30], 1, BF16))
         cbs.append(cb(senders, [15], max(16, burst * 8), BF16))
         return ks, cbs
 
@@ -1368,6 +1379,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.local_delivery:
+                    sender.defines = [*sender.defines, ("NEMO_MOE_LOCAL_DELIVERY", "1")]
                 if self.packet_headers:
                     assert self.packet_headers in (1, 2) and self.rows == 4096 and window == 128
                     assert self.h == 16 and self.links == 2 and self.publish_rows == 4

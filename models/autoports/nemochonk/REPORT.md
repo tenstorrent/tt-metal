@@ -1,4 +1,4 @@
-Current item: Shorten ordered appends for six-way long attention masks | Started 2026-12-19T05:19:30Z | Next: Bound expert exchange traffic at T4096 and qualify reduced query reads | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Move local TP payloads to the expert reader NoC with unchanged release ordering | Started 2026-12-19T05:22:38Z | Next: Simulate credit reuse under unequal rank and mover speeds, then test paired publication | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3652,3 +3652,9 @@ Estimated 1–2 agent h, actual 0.322 agent h plus 0.01 h integration. Preflight
 #### 05:19 UTC • Masked score appends
 
 127+ seconds of 1M attention work justify another long-scan trial. Keep chronological append order, optimize packing two masks and separate positive thresholds from mixed signs. The branch-free inner loop advances the list pointer only when the candidate beats the threshold. No change when near compaction. Model savings 2.1–2.6 s at T1M from 25–26 to 15/20 issued instructions per hit. Delaying the final checkpoint had only 0.02–0.08 µs/query predicted benefit and would double hit traffic, so do not pursue it. See tt/dsa/prefill/MULTICAST.md. Estimated 0.5 agent h plus 0.05 h device, 0.35 agent h spent and .01 integration. Host tests include 262144 pairs under UBSan and 15300 instruction-level cases per version. Compare live expanded replay and pair the unmodified reader on seven T4096 windows with byte equality.
+
+#### 05:22 UTC • T4096 local TP delivery
+
+The sender uses one NoC to write a local helper plus both directions of the fabric ring. In 1797654917 the 128-row publication interval had 75–78 µs packet work, excluding pull waits, credit, heartbeat and fence. Each of the two senders writes 64 × 8192 B locally per panel. At the 43.2 GB/s endpoint rate that is 12.14 µs or 10.87 ms across 32 panels × 28 layers. Model 4–8 ms realizable before masking by routed sums, computation, or fabric. Reassign only these writes to the other NoC. Keep every readiness, credit and heartbeat check and deliver all per-row signals from the original BRISC after its final barrier. Same physical bytes on DRAM and fabric. Estimated .15 h implementation and verification, .04 h device.
+
+Local copy preflight, 05:25 UTC. Implementation and tests .052 h vs .15 estimate. The 192 simulated sender/reader streams exchanged 393216 full rows with 12288 heartbeat grants. All passed ASan/UBSan, including early odd and both header modes. Compiled 24 synthetic Blackhole data mover objects. Static CB peak unchanged at 747648 B profiled, 747520 B otherwise. Hardware pending. Also isolated the hit_path reader in the full selection comparison, keeping the scalar path on the control. SWE100 1797655417 recorded another context failure on sympy__sympy-13091 with 132266 input tokens. No individual retries.

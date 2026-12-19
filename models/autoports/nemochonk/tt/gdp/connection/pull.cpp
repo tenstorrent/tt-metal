@@ -90,6 +90,29 @@ void kernel_main() {
             noc_async_read(src, dst + payload_bytes * j, payload_bytes);
         }
         noc_async_read_barrier();
+#ifdef NEMO_MOE_LOCAL_DELIVERY
+        static_assert(burst == 8 && payload_bytes == 8192);
+        // Prefetch DRAM up to the CB15 limit, but wait for the
+        // publisher's permission before touching any helper slots.
+        if (i % 64 < links) {
+            cb_wait_front(30, 1);
+        }
+        auto route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(30));
+        const auto base = route[0];
+        for (uint32_t j = 0; j < burst; ++j) {
+            const auto row = i + links * j;
+            const auto xy = route[1 + row % 16];
+            const auto slot = base + (row / 16 % 16) * 4 * payload_bytes;
+            noc_async_write_one_packet(
+                dst + j * payload_bytes, get_noc_addr(xy >> 16, xy & 65535, slot), payload_bytes);
+        }
+        // Retain the original notification on the other NoC. The
+        // sender cannot consume a row or signal before local write ACK.
+        noc_async_write_barrier();
+        if (i % 64 + links * burst >= 64) {
+            cb_pop_front(30, 1);
+        }
+#endif
         cb_push_back(15, payload_pages * count);
 #ifdef NEMO_GDP_CADENCE
         if (i % 64 < links) {

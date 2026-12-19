@@ -737,6 +737,7 @@ def run(
                     "probe": None,
                     "four_head_refine": False,
                     "sparse_table": False,
+                    "hit_path": False,
                     "team_refine": False,
                     "lane_cutoff": False,
                     "rank_window": False,

@@ -485,3 +485,35 @@ pull loops and counted every high and low dot on 179 groups. The
 `--short-pipeline full64-late2 sum32 quarter quarter-pack tail16 third deep quarter-third quarter-deep packed-third packed-deep tail16-third tail16-deep`.
 For paired full-model comparisons add the same `tail` and `dma`
 options to `full64_late2` in `Prompt.short_reads`.
+
+## Move the local payload write to the DRAM reader
+
+T4096 at 16 receivers and two senders uses 8192-byte rows with
+a 128-row receive window. In 1797654917 the 64 rows on each link
+account for 524288 B of local copies per panel, alongside the two
+directions of fabric output. Moving those copies to the opposite
+NoC takes at least 12.14 µs per panel there at 43.2 GB/s. The
+publisher previously spent 75–78 µs on the combined writes excluding
+barriers, credits, heartbeat and waiting for input data. The expected
+net gain after dependencies is 4–8 ms on the sum of 28 layers.
+
+In the delivery trials the publisher grants permission via its
+one-page CB30 after each original 32-link-row heartbeat. Static
+base and 16 destination coordinates stay valid across all grants.
+The reader may prefetch DRAM into CB15 but must acquire permission
+before issuing any local writes for this burst. It acknowledges them
+in groups of eight with a NoC write barrier before publishing the
+corresponding CB15 pages, releasing CB30 after four such groups.
+The publisher still issues all original per-row signals and remote
+writes. No burst, CB15 reserve or receive window crosses a grant.
+The next grant only follows publication of the final batch of the
+previous burst, hence the reader has already released the grant slot.
+
+The host simulator executed both C++ loops in separate threads under
+address and undefined behavior sanitizers. It verified all four ranks,
+both links, the two header lifetimes, normal and early-odd publication,
+2048/4096/6144-byte packet limits and either processor yielding first.
+All 192 streams reached 2048 rows with all acknowledgments, local
+addresses, original credit thresholds and fabric headers checked.
+A separate compile built 24 synthetic Blackhole data mover objects.
+Static CB usage peaked at 747648 bytes with profiling on 12 layouts.
