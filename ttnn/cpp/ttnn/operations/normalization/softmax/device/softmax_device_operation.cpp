@@ -327,6 +327,15 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                             TT_FATAL(
                                 attributes.scale.has_value(),
                                 "Scale value is required for scale causal mask HW dims softmax");
+                            // Sliced Falcon attention may consume only part of the last repeated mask.
+                            // Each mask row must still contain exactly one input row's worth of tiles.
+                            TT_FATAL(
+                                mask.padded_shape()[-2] > 0 &&
+                                    mask.padded_shape()[-1] == tensors_args.input_tensor.padded_shape()[-1],
+                                "Mask width must match the input and mask height must be positive for "
+                                "scale causal mask HW dims softmax, got mask {} and input {}",
+                                mask.padded_shape(),
+                                tensors_args.input_tensor.padded_shape());
                         }
                     }
                 },

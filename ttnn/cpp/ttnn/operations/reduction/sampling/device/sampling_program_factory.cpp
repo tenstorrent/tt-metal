@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -215,7 +216,9 @@ ttnn::device_operation::ProgramArtifacts SamplingProgramFactory::create_program_
     const uint32_t bf16_bytes = 2;
     uint32_t k_chunk_size = num_cores * uint32_bytes;
     uint32_t p_chunk_size = num_cores * bf16_bytes;
-    uint32_t temp_chunk_size = num_cores * bf16_bytes;
+    // The temp page is read as one DFB entry; under 16 B (fewer than 8 users) it trips the LLK pop_front assert.
+    uint32_t temp_chunk_size = tt::round_up(
+        num_cores * bf16_bytes, tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment());
 
     Group<DataflowBufferSpec> dataflow_buffers{
         // Two tiles are loaded in for sampling_local_sort at a time, and we double buffer to avoid

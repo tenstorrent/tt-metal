@@ -1965,3 +1965,19 @@ def test_linear_l1_host_transpose(device, shape_a, shape_b, transpose_a, transpo
     assert_numeric_metrics(
         torch_output, output_tensor, pcc_threshold=0.999, check_ulp=False, check_frobenius=False, check_allclose=False
     )
+
+
+@pytest.mark.parametrize("op", ["matmul", "linear", "linear_bias"])
+@pytest.mark.parametrize("m, k, n", [(64, 96, 64), (32, 64, 128)])
+def test_matmul_rejects_row_major_optional_output(device, op, m, k, n, expect_error):
+    a = ttnn.from_torch(torch.randn(1, 1, m, k, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(torch.randn(1, 1, k, n, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    bias = ttnn.from_torch(torch.randn(1, 1, 1, n, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(torch.zeros(1, 1, m, n, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "Layout mismatch between optional output tensor"):
+        if op == "matmul":
+            ttnn.matmul(a, w, optional_output_tensor=out)
+        elif op == "linear":
+            ttnn.linear(a, w, optional_output_tensor=out)
+        else:
+            ttnn.linear(a, w, bias=bias, optional_output_tensor=out)
