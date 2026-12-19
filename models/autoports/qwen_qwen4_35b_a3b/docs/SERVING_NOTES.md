@@ -968,3 +968,22 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   0x176680 against the 0x175fc0 CB end = about 1.7 KB, below the 2 KB rule. 1,32 by the same estimate: about 0x179880, about
   14.5 KB. Recommendation: serve 262144 with buckets 1,32 (subset of what passed) and check it in the root re-validation,
   including a B=32 burst (served B=32 decode was not exercised in val13; only its warm-up ran).
+
+### 7.15 Long-eval root 9374bd2b5c1 (final1 / final2, 2026-12-19)
+- Root: frozen 9374bd2b5c1 (79b08a1cbf3 + default-off GDN/QSA code paths, verified by job38 bit-identical to job35, + the adapter
+  L1-margin check). Env: `QWEN4_PF_GDNPRO=1 QWEN4_PF_ARSEM=1 QSA_STREAM=1 QWEN4_PF_ROUTE_TILE=0 MOE_XM_DIRECT=0 MOE_H_DIRECT=0
+  GDN_XF_DIRECT=0 GDN_H_DIRECT=0 GDN_XF_SPLIT=0`, everything else default (GDN_WO_LATE, GDN_CONV_EARLY, GDN_WO_AFTER_XF, QSA_WOLATE,
+  QSA_FRSEL, QSA_HUBZLATE on by default). `QWEN4_DECODE_BUCKETS=1,8,32 MAX_MODEL_LEN=262144 QWEN4_KV_TOKENS=393216` (395,264-token pool),
+  `--enable-log-requests --enable-log-outputs`, allocation tracker on. Verified: job38 (whole model), r89 (QSA), final1 (served).
+- L1 margin (adapter, allocator memory view): 16064 B (15.7 KB) after decode warm-up and after a 28-request B=32 burst; lowest occupied
+  0x176680 (the allocator sees the 0x2180 post-build buffer; check_l1's lowest 0x178800), highest CB end 0x1727c0 (GDN).
+- final1 (04:05-04:24Z, quiet host): time_decoder HOST=300 B1 CTX 44100 11.61 / 11.90 ms, B32 4K 39.38 / 36.38 ms, B1 CTX 200000
+  12.23 / 12.60 ms. 128/128 TTFT 0.16 s, 11.28 ms/token (88.6 tok/s); cold TTFT 2048 0.75 s, 8192 2.77 s. Parity 0 mismatches, churn
+  coherent, burst 28 x 500 tokens 607 tok/s all coherent (distinct 4-gram 0.95-1.00), 100K fresh TTFT 62.4 s needle correct, resume
+  TTFT 0.54 s 200 steps. My job-script L1 grep matched its own echoed command and falsely failed 1,8,32 (fell back to 1,32, stopped by
+  me before gpqa198; no reset). Also `--disable-log-stats` turns off the Prometheus counters: not used (vLLM's 10 s throughput lines
+  are filtered from the log instead, so the /metrics heartbeat drives the hang watchdog).
+- final2 (same root/env, logs/final2.log): 128/128 TTFT 0.16 s, 11.17-11.31 ms/token; cold TTFT 2048 0.74 s, 8192 2.77 s; parity 0;
+  burst 608 tok/s, 0 preemptions, all coherent; L1 margin 15.7 KB throughout. gpqa198 started 04:46:17Z (held to 04:46Z, budget rule),
+  concurrency 32, card sampling (T 1.0, top_p 0.95, top_k 20, min_p 0, presence 0, reasoning_effort high), `--max-tokens 0`
+  (server fills the context: cap = 262144 - prompt), out runs/gpqa198_9374bd2b5c1.
