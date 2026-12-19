@@ -7,28 +7,29 @@ Work in progress. Sections below are filled as items finish.
 ## Outcomes (working numbers; final tables at the end of the run)
 
 ### 1. Decode (traced, ms per step (DRAM util); util = (weights + KV bytes per step / 512 GB/s) / step)
-**Final, commit 71997481125**, re-measured on the release commit ab8a44d1adb (decode code identical; all points within 0.02 ms: b1 27.82 / 29.03 / 37.23, b16 45.04 / 61.58, b4 262K 68.32; work/final/ab8a44d1adb/decode*.log) (work/final/71997481125/decode*.log, 02:48Z on 12-19): bf16 KV cache, bfp8 weights,
-batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER, ATTN_PS2_FULL=6,270 on), cross-layer carry 1024 tiles,
-config-ring fix. (dcf77205c21, before PS2: same within 0.03 ms everywhere except b1 262144 38.14 ms.)
+**Final, release commit 35a9412f66b** (work/final/35a9412f66b/decode*.log, 13:54Z on 12-19): bf16 KV cache, bfp8
+weights, batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER, ATTN_PS2_FULL=6,270), cross-layer carry 1024
+tiles, kernel-config ring +72 KB (both layer kinds' binaries resident, A33–A34).
 
 | batch \ context | 4096 | 32768 | 262144 |
 |---|---|---|---|
-| 1 | **27.81 (0.917)** | **29.03 (0.910)** | **37.23 (0.907)** |
-| 16 | **45.03 (0.828)** | **61.58 (0.844)** | does not fit (16 × 4.6 GB KV); **4 users: 68.35 (0.891)**, 3 users: 58.87 (0.881) |
+| 1 | **27.02 (0.944)** | **28.21 (0.936)** | **36.43 (0.927)** |
+| 16 | **44.23 (0.843)** | **60.82 (0.855)** | does not fit (16 × 4.6 GB KV); **4 users: 67.42 (0.903)**, 3 users: 57.98 (0.894) |
 
 At 262144 the largest batch that fits is 4 (KV 18.5 GB + weights 12.65 GB of the 32 GB device); it is reported in
 place of 16. Floors (ms): b1 25.49 / 26.41 / 33.75; b16 37.29 / 51.97; b4 at 262144 60.88.
-Tokens/s at these steps: b1 36.0 / 34.5 / 26.9 per user; b16 355.4 / 259.8 total; b4 262144 58.5 total.
+Tokens/s at these steps: b1 37.0 / 35.4 / 27.5 per user; b16 361.8 / 263.1 total; b4 262144 59.3 total.
+Before the ring change (71997481125 / ab8a44d1adb): b1 27.81 / 29.03 / 37.23, b16 45.03 / 61.58, b4 262K 68.35.
 
 Part by part (scripts/roofline.py on the per-layer M-core stamps of the same runs; measured / floor ms):
 
 | part | b1 4K | b1 32K | b1 262K | b16 4K | b16 32K | b4 262K |
 |---|---|---|---|---|---|---|
-| sliding layers (40) | 20.11 / 19.26 | 20.07 / 19.26 | 20.09 / 19.26 | 34.43 / 29.09 | 34.43 / 29.09 | 23.69 / 21.22 |
-| full layers (8) | 4.50 / 4.15 | 5.75 / 5.06 | 13.95 / 12.40 | 7.30 / 6.11 | 23.76 / 20.79 | 41.37 / 37.57 |
-| program gaps (47) | 0.97 / 0 | 0.97 / 0 | 0.97 / 0 | 0.93 / 0 | 0.93 / 0 | 0.99 / 0 |
-| LM head | 2.12 / 2.09 | 2.12 / 2.09 | 2.11 / 2.09 | 2.13 / 2.09 | 2.13 / 2.09 | 2.12 / 2.09 |
-| outside device stamps | 0.12 | 0.12 | 0.11 | 0.25 | 0.33 | 0.18 |
+| sliding layers (40) | 20.22 / 19.26 | 20.16 / 19.26 | 20.15 / 19.26 | 34.56 / 29.09 | 34.53 / 29.09 | 23.72 / 21.22 |
+| full layers (8) | 4.51 / 4.15 | 5.75 / 5.06 | 13.98 / 12.40 | 7.30 / 6.11 | 23.91 / 20.79 | 41.34 / 37.57 |
+| program gaps (47) | 0.09 / 0 | 0.10 / 0 | 0.09 / 0 | 0.05 / 0 | 0.05 / 0 | 0.05 / 0 |
+| LM head | 2.12 / 2.09 | 2.12 / 2.09 | 2.12 / 2.09 | 2.12 / 2.09 | 2.12 / 2.09 | 2.13 / 2.09 |
+| outside device stamps | 0.08 | 0.09 | 0.08 | 0.20 | 0.21 | 0.18 |
 
 Where the gap is (M-core and attention-core stamps; attention agent's analysis 00:40Z):
 - **b1, sliding layers** (+0.88 ms): the M weight stream runs at ~485 GB/s (drained at 487 µs per layer against a 465 µs
