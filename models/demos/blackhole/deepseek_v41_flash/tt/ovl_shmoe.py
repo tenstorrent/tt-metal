@@ -34,7 +34,18 @@ def binding():
         return None
 
 
+_SAID = set()
+
+
+def _say(msg):
+    if msg not in _SAID:
+        _SAID.add(msg)
+        print(f"OVL_SHMOE {msg}", flush=True)
+
+
 def enabled(T):
+    if os.environ.get("DSV41_OVL_SHMOE", "0") == "1" and binding() is None:
+        _say("off: these ttnn libraries have no set_moe_compute_guest binding")
     return (
         os.environ.get("DSV41_OVL_SHMOE", "0") == "1"
         and T <= int(os.environ.get("DSV41_OVL_SHMOE_MAXT", "8"))
@@ -103,6 +114,7 @@ def arm(md, cfg, w2):
         _CORES[key] = cores
     prog = guest_program(sk, h, T, out, cores)
     binding().set_moe_compute_guest(prog)
+    _say(f"guest T={T} cores {cores}")
     return out
 
 
