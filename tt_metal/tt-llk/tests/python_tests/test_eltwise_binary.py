@@ -112,11 +112,13 @@ MIXED_INPUT_FORMATS_B = list(
 PER_TILE_RECONFIG_FORMATS = MIXED_INPUT_FORMATS[:2]
 
 
-def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
-    """ULP budget for a Float16_b x Float32 multiply.
+def fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
+    """ULP budget for a Float16_b x Float32 or Float32 x Float32 multiply.
 
-    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase and sums the
-    phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. With
+    The golden masks each source's mantissa (bf16 or TF32-truncated) per fidelity phase and sums
+    the phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. That
+    makes the check fidelity-exact: a Float32 x Float32 product computed at the wrong fidelity
+    misses by far more than the budget, where the default Float32 tolerance would pass it. With
     acc_to_dest every phase of the second tile is a separate multiply that Dest adds onto the
     first tile's sum, rounding after each phase, while the golden adds that tile's finished
     product once. Each rounding is within half an ULP, so the two orders differ by at most
@@ -425,6 +427,11 @@ def _run_eltwise_binary_test(
     )
     mixed_formats = formats.input_format_B != formats.input_format
     mixed_fp32_srcb = mixed_formats and formats.input_format_B == DataFormat.Float32
+    fp32_operands = (
+        formats.input_format == DataFormat.Float32
+        and formats.input_format_B == DataFormat.Float32
+        and formats.output_format in (DataFormat.Float32, DataFormat.Float16_b)
+    )
     if srcb_bf16_round_bits:
         # Set the TF32 mantissa's three bits below bf16 to 0b100 and keep the random bits
         # under them: SrcB is never on the bf16 grid, and rounding it to bf16 would carry into
@@ -642,9 +649,9 @@ def _run_eltwise_binary_test(
     ):
         # Tight enough to tell which SrcB format math was configured with.
         check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
-    elif mixed_fp32_srcb and mathop == MathOperation.Elwmul:
+    elif mathop == MathOperation.Elwmul and (mixed_fp32_srcb or fp32_operands):
         check_kwargs = {
-            "max_ulp": mixed_fp32_mul_max_ulp(
+            "max_ulp": fp32_mul_max_ulp(
                 formats.output_format, acc_to_dest, math_fidelity
             )
         }
