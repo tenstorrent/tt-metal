@@ -54,6 +54,11 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                rolling = mode in ("rolling_adjacent", "skew_rolling_adjacent")
+                self.assertEqual(getattr(stage, "rolling_tail", 0), 16 if rolling else 0)
+                if rolling:
+                    # The underlying scan and all smaller buckets stay identical.
+                    mode = "paired_adjacent" if mode == "rolling_adjacent" else "skew_team_adjacent"
                 team = mode in ("team_adjacent", "sparse_team_adjacent", "skew_team_adjacent")
                 extra = team or mode in ("paired", "pilot", "paired_adjacent", "pilot_adjacent")
                 for field in ("team_refine", "rank_window"):

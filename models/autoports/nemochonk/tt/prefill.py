@@ -182,9 +182,25 @@ class Prefill:
                         # 512-row, six-shard shape binds the extra workers.
                         if model.bf16_million:
                             million_scan.configure(pair.stage, os.environ.get("NEMO_MILLION_SCAN", "striped"))
-                op, _, _ = pair.bind_wide(
-                    self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
-                )
+                if kind == "*" and rows == 4096 and getattr(pair.stage, "rolling_tail", 0):
+                    from .dsa.prefill.overlay.rolling import bind as bind_rolling
+
+                    assert self.long_layout and model.bf16_million and pair.stage.overlap_projections
+                    op, _, _ = bind_rolling(
+                        pair,
+                        self.exchange,
+                        src,
+                        dst,
+                        rows,
+                        metadata=self.metadata,
+                        cache=cache[i],
+                        table=self.table,
+                        tail=pair.stage.rolling_tail,
+                    )
+                else:
+                    op, _, _ = pair.bind_wide(
+                        self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
+                    )
             ops.append(op)
 
         def run():

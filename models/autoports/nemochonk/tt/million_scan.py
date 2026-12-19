@@ -7,6 +7,8 @@ EXTRA = {
     "paired": (False, False),
     "pilot": (True, False),
     "paired_adjacent": (False, True),
+    "rolling_adjacent": (False, True),
+    "skew_rolling_adjacent": (False, True),
     "pilot_adjacent": (True, True),
     "team_adjacent": (False, True),
     "sparse_team_adjacent": (False, True),
@@ -33,6 +35,11 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode in ("rolling_adjacent", "skew_rolling_adjacent"):
+        # Only full T4096 chunks use the two alternating buffers. Partial
+        # buckets retain the ordinary adjacent window schedule.
+        stage.rolling_tail = 16
+        mode = "paired_adjacent" if mode == "rolling_adjacent" else "skew_team_adjacent"
     if mode in EXTRA:
         pilot, adjacent = EXTRA[mode]
         stage.mask_pairs = True
