@@ -166,6 +166,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:23 | Signed ordered and folded controls | 0.03 | 0.03 | Added a sign-inverted W2 comparison and paired ordered decoder diagnostics. The signed inverse preserved 147,456 CPU values including signed zeros. |
 | 04:25 | Compact B1 ordered cache controls | 0.07 | 0.05 | Checked 5,184 packets, 20,736 face rows, interleaved weight order and native five-processor builds. |
 | 04:52 | Enable direct ordered products by explicit flag | 0.06 | 0.03 | INK_ORDERED_DIRECT keeps cached B1 and applies only on ordered, expanded visits. Signed 2048-prefix B16 and micro checks passed. |
+| 04:51 | Signed ordered comparison | 0.08 | 0.05 | 67a733cc38 matched decoder outputs, routes and repeated signs across all cases. Direct was fastest at all tested prefill lengths. FIRST_LOW stayed in the probe. |
 
 ### Device results on 8f3296e606b
 
@@ -1102,3 +1103,17 @@ The W13 and W2 matrix floors are 54.61 and 27.31 µs. In bd25aaca5c visit 0 the 
 The optional INK_ORDERED_DIRECT flag requires one existing INK_ORDERED_EXPERTS boundary. B1 retains the single-token cached path. Widths 2–16 use a second pair of destinations to evaluate the low term, then install its two faces without changing lane order. Ordered prefill also uses direct low products, requiring 32 instead of 40 mask pages. The marker disappears from every later visit. Existing compact and late expert policies are unaffected.
 
 The host checks exercised 13,440 schedule combinations and 8,232 B2/B4 QKV combinations including packed prompts and the optional compact face layout. No change occurred in any other flag, and the host bound the prefill launch arguments. The unsigned narrow reference at bd25aaca5c and both TP sign conventions on visit 0 at 67a733cc38 matched the ordered raw rank payloads exactly. Integrated checks still belong to the full graph.
+
+### Signed ordered projection measurements
+
+Job 67a733cc38 compared the three corrections on both signs at visits 0 and 5 with a 1328 KiB worker and 4096-byte small reserve. In every case the decoder lengths 1, 3, 7, 15 and all 128 slabs of 16 over the 2048-token prefix matched the original ordered decoder, including every FP32 bit of all four rank partials. Both direct and recorded prefill launches matched those same rank payloads at each prompt length. All 144 prefill checks passed, with zero route changes. Values are medians over the four input and sign combinations. The B16 column uses the decoder median over each 128-slab run.
+
+| Ordered low product | B16 decoder ms | 1 | 17 | 64 | 128 | 512 | 2048 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Separate | 1.888 | .397 | 1.925 | 3.172 | 4.795 | 8.250 | 22.755 |
+| Direct | 1.272 | .334 | 1.533 | 2.529 | 3.811 | 6.661 | 18.660 |
+| First | 2.184 | .416 | 2.070 | 3.403 | 5.156 | 8.944 | 24.926 |
+
+At 2048 tokens the recorded W13 and W2 phases dropped from 12.424 and 8.234 ms to 9.469 and 6.542 ms respectively. The unchanged 9.23 ms matrix floor includes both. Grouping the first high lane with the low term lowered the operation count but added masked activation stores. Its W13 and W2 phases took 13.613 and 9.416 ms. Retain only direct for the optional prefix optimization.
+
+The median direct reduction per eight-expert wave in bd25aaca5c was 83.88/86.75/88.64/87.62 µs at B2/4/8/16. Using each short-reference route set to count waves and averaging across complete slabs, six ordered visits predict 1.01/1.72/2.68/3.83 ms saved per decoder step. Twelve predict 2.01/3.11/4.64/6.46 ms. These are isolated-stage projections only.
