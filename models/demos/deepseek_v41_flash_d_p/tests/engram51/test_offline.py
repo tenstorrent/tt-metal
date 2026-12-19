@@ -77,3 +77,40 @@ def test_request_groups() -> None:
                 assert (record >> (2 + which * 5)) & 31 == slot
                 assert args[layer, slot][4] == start
                 assert args[layer, slot][1] == stop - start
+
+
+def test_link_assignment() -> None:
+    """The matched comparisons change only which parallel link carries each worker's traffic."""
+    from collections import Counter
+    from types import SimpleNamespace
+
+    from ttnn.bringup.combine_rf.sparse_combine_l1 import route
+
+    from models.demos.deepseek_v41_flash_d_p.tt.engram_device import EngramLookup
+
+    from .link_trials import layout
+
+    plan = SimpleNamespace(R=8, C=4, n=32, wraps=(True, True), links=2, split_sender=True)
+    loads = {name: Counter() for name in ("base", "hot", "stripe", "hot:flip", "stripe:flip")}
+    for q in range(plan.n):
+        chip = divmod(q, plan.C)
+        original = EngramLookup._sender_groups(plan, chip)
+        cases = {name: layout(original, chip, name) for name in loads}
+        assert cases["base"] == original
+        for name, (ports, workers, groups) in cases.items():
+            if name != "base":
+                assert (workers, groups) == cases["hot"][1:]
+            assert sorted(map(len, groups)) == [1, 1, 1, 1, 6, 6, 8, 8]
+            for d, k in enumerate(workers):
+                assert d in groups[k]
+                if d == q:
+                    assert ports[k] == "local"
+                    continue
+                direction, plane = ports[k]
+                hops = route(chip, divmod(d, plan.C), plan.R, plan.C, *plan.wraps, plane)
+                assert hops[0][1] == direction
+                for pos, hop in hops:
+                    loads[name][pos, hop, plane] += 1
+    for name, counts in loads.items():
+        assert sum(counts.values()) == 3072
+        assert max(counts.values()) == (28 if name.startswith("hot") else 20)
