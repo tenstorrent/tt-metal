@@ -9,8 +9,9 @@ per-rank state by the position in that group."""
 from __future__ import annotations
 
 import operator
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 
+import numpy as np
 import ttnn
 
 
@@ -41,10 +42,17 @@ def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[in
     of the context. Raises a ``TypeError`` or ``ValueError`` without sending any message."""
     if ranks is None:
         return tuple(range(size))
-    if isinstance(ranks, (str, bytes)):
+    if isinstance(ranks, (str, bytes, bytearray, memoryview, Mapping, AbstractSet)):
         raise TypeError(f"ranks must be a list of ranks, not {type(ranks).__name__}")
+    if not isinstance(ranks, Sequence):
+        raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}")
     try:
-        members = tuple(operator.index(r) for r in ranks)
+        members_list: list[int] = []
+        for r in ranks:
+            if isinstance(r, (bool, np.bool_)):
+                raise TypeError("bool is not a rank int")
+            members_list.append(operator.index(r))
+        members = tuple(members_list)
     except TypeError:
         raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}") from None
     if not members:

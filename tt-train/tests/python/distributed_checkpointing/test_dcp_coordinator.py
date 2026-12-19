@@ -1260,23 +1260,35 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
 
 
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
-    """With ranks=, save and load check that the listed ranks hold their meshes whole before any device work: four
-    listed ranks of a context of five, each holding one device of an eight-device mesh, are refused on every rank by
-    both, before any rank reshards its FSDP modules or writes anything. Both make their group from the ranks= passed."""
+    """With ranks=, save, load, assign_canonical, and assign_canonical_stream check that the listed ranks hold their
+    meshes whole before any device work: four listed ranks of a context of five, each holding one device of an
+    eight-device mesh, are refused on every rank by all four, before any rank reshards its FSDP modules or writes
+    anything. All four make their group from the ranks= passed."""
     this = threading.local()
     resharded, asked = [], []
-    for module in (_save, _load):
+    for module in (_save, _load, _canonical):
         monkeypatch.setattr(module, "current_group", lambda ranks=None: asked.append(ranks) or this.group)
         monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model, m=module: resharded.append(m.__name__) or [])
         monkeypatch.setattr(module, "mesh_holding", lambda: (0, 8, 1))
     target = str(tmp_path / "step_0000001")
+    arr = np.zeros((1, 1, 4, 2), dtype=np.float32)
 
     def body(group, fake):
         this.group = Group(group.transport, (1, 2, 3, 4), 5)
         refused = []
-        for call in (_save.save, _load.load):
+        calls = (
+            lambda: _save.save(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _load.load(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical(object(), {"w": arr}, ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical_stream(
+                object(),
+                lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                ranks=[1, 2, 3, 4],
+            ),
+        )
+        for call in calls:
             try:
-                call(target, model=object(), ranks=[1, 2, 3, 4])
+                call()
             except CheckpointError as err:
                 refused.append(str(err))
         return refused
@@ -1284,11 +1296,11 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
     results, errors = _run_ranks(4, body)
     assert errors == {}
     for rank, refused in results.items():
-        assert len(refused) == 2, (rank, refused)
+        assert len(refused) == 4, (rank, refused)
         for message in refused:
             assert message.startswith("the listed ranks hold only part of their meshes (mesh 0: 4 of its 8 devices)")
     assert resharded == [] and not os.path.exists(target)
-    assert asked == [[1, 2, 3, 4]] * 8, "save and load pass ranks= on to current_group, on every rank"
+    assert asked == [[1, 2, 3, 4]] * 16, "all four entry points pass ranks= on to current_group, on every rank"
 
 
 def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, monkeypatch):
@@ -1408,7 +1420,7 @@ def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
     write."""
     this = threading.local()
     resharded = []
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
 
     def shape_mismatch(group, fake):
@@ -1517,7 +1529,7 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     this = threading.local()
     placed: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
     monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
@@ -1581,7 +1593,7 @@ def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(
     this = threading.local()
     placed_shards: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, this.group.rank)])
     monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
