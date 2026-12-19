@@ -45,6 +45,38 @@ class CaptureIDs(unittest.TestCase):
             self.assertIsNone(incomplete["engine_mean_ttft_s"])
             self.assertIsNone(incomplete["engine_output_tokens_per_s_per_user"])
 
+    def test_interrupted_stream(self):
+        from report import server_accounting
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counters = {
+                "time_to_first_token_seconds_count": 2,
+                "time_to_first_token_seconds_sum": 3.25,
+                "inter_token_latency_seconds_count": 40,
+                "inter_token_latency_seconds_sum": 1.25,
+                "generation_tokens_total": 42,
+            }
+            rows = [
+                dict(usage=dict(prompt_tokens=30, completion_tokens=5), first_token_s=None),
+                dict(usage=None, first_token_s=2.0),
+            ]
+            for expected in (True, False):
+                for edge, n in (("before", 1), ("after", 2)):
+                    (root / f"metrics-{edge}.txt").write_text(
+                        "".join(f"vllm:{key} {value * n}\n" for key, value in counters.items())
+                    )
+                stats = server_accounting(root, rows, 10)
+                self.assertFalse(stats["engine_timing_matches_usage"])
+                self.assertIsNone(stats["engine_mean_ttft_s"])
+                self.assertIsNone(stats["engine_output_tokens_per_s_per_user"])
+                self.assertEqual(stats["completion_tokens"], 5)
+                engine = stats["engine_counters"]
+                self.assertEqual(engine["consistent"], expected)
+                self.assertEqual(engine["tokens_without_proxy_usage"], 37 if expected else None)
+                self.assertEqual(engine["output_tokens_per_wall_s"], 4.2 if expected else None)
+                counters["generation_tokens_total"] += 1
+
     def test_step_accounting(self):
         from report import worker_counts
 

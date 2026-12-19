@@ -219,7 +219,28 @@ def server_accounting(root, rows, elapsed_s):
         and n_itl == total_out - len(rows)
         and all(row["usage"]["completion_tokens"] >= 1 for row in usage_rows)
     )
+    # A client may leave before final usage, e.g. a task timeout.
+    # Keep the engine's own counts separate in that case. Never infer
+    # billable usage, client receipts or trial success from these counters.
+    generated = deltas.get("vllm:generation_tokens_total")
+    consistent = (
+        bool(rows)
+        and n_ttft == len(rows)
+        and n_itl is not None
+        and n_itl + n_ttft == generated
+        and generated >= total_out
+        and all(v is not None and math.isfinite(v) and v >= 0 for v in (s_ttft, s_itl))
+    )
     return {
+        "engine_counters": {
+            "generated_tokens": generated,
+            "prompt_tokens": deltas.get("vllm:prompt_tokens_total"),
+            "ttft_sum_s": s_ttft,
+            "interval_sum_s": s_itl,
+            "consistent": consistent,
+            "tokens_without_proxy_usage": generated - total_out if consistent else None,
+            "output_tokens_per_wall_s": generated / elapsed_s if consistent and elapsed_s else None,
+        },
         "requests": len(rows),
         "sampling": worker_counts(root),
         "requests_with_usage": len(usage_rows),

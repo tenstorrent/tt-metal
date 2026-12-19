@@ -1,4 +1,4 @@
-Current item: monitor Terminal-Bench 2.1 subset limits and reply quality | started 2026-12-19 07:42:26 UTC | next: measure the queued key and ordered expert proposals | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: account for interrupted eval streams during Terminal-Bench | started 2026-12-19 07:58:40 UTC | next: audit trial failures and measure the queued kernel changes | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2249,3 +2249,9 @@ The completed four-trajectory simulation with observed tool pauses gives 17.88 h
 64,253 of 75,635 short SWE steps began beyond 32K. Extrapolation across the curvature of the attention cost can bias the estimated host gap. Add shared-prefix decode points at 64K, 128K and 256K to the million-token device profile using the same inputs, private pages and exact comparisons. Exclude these submissions from prefill timing. The worker timeline carries maximum position per submission, so the interpolated comparison still assumes equal positions in a bucket. Track counts and range of observations. This profiling change only estimates costs and has no production gain. Estimate .04 h host, <.02 h incremental device.
 
 b7623beaddb adds optional --calibrate to the profile. Host controls passed 125 tests including the extra interpolation ranges and timeline checks. Actual .015 h host through commit. No serving changes. The 9 benchmark trials each have a 900 s task limit before environment and grading time. Preserve those limits across attempts.
+
+### Terminal-Bench trial timeouts
+
+First two trials at 3d05333c791. cancel-async-tasks passed, 292.75 s. cobol-modernization failed, 932.43 s. AgentTimeoutError after 900.005 s of agent work at 07:57:40.763 UTC. Last reply HTTP 200, first token 4.760 s, connection reset 126.092 s into the stream without final usage. No unresponsive worker. Keep the incomplete transport and missing usage flags. Latency and usage reconciliation for this evaluation cannot be certified by the original equality check. Add an offline breakdown of the engine's own independent counts and sums to report partial service without substituting for audited usage. Estimate .035 h development and checks.
+
+Engine-only deltas matched 75,635 generated and 8,933,242 prompt tokens on the completed SWE run. Both synthetic interrupted cases preserved the missing client timing metrics. Only the internally consistent count case exposed the independent per-wall-second rate. On the first host suite the unrelated offline streaming fixture failed the 20 ms minimum after the first fragment once. Ten unchanged fixture runs, instrumented only on file readback, passed 100 replies with per-run minima between 20.923 and 25.491 ms. The mock emits fragments 25 ms apart, leaving 5 ms for scheduler delays. Keep the threshold and mock unchanged. Repeat the complete host suite and record any recurrence.
