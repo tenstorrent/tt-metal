@@ -217,7 +217,21 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
         if (!relative) {
 #ifdef INK_FLOAT_ATTN
             if (worker >= 12) {
+#ifdef INK_WIDE_CACHE_ROWS
+                // Group consecutive K or V positions by column.
+                // Match the destination face offset for aligned DMA.
+                const unsigned col = j / 16;
+                const unsigned bank = 2 * col + pos % 16 / 8;
+                auto high = result.y[bank] + pos % 8 * 16;
+#ifdef INK_BYTE_KV
+                auto low = result.low[col] + pos % 16 * 8;
+#else
+                auto low = result.low[bank] + pos % 8 * 16;
+#endif
+                store_half_pair<true>(high, low, y);
+#else
                 store_half_pair<true>(result.y[i] + j, result.low[i] + j, y);
+#endif
             } else {
                 store_half_pair<false>(result.y[i] + j, result.low[i] + j, y);
             }

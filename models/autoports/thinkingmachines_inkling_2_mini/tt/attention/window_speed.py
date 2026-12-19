@@ -157,11 +157,17 @@ def main():
             "three",
             "edge",
             "edge4",
+            "mass",
+            "cache_rows",
+            "cache_triples",
+            "early_query",
+            "early_gate",
         ),
     )
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--sparse", action="store_true")
+    parser.add_argument("--finish", action="store_true")
     parser.add_argument("--verify-stages", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
@@ -176,6 +182,8 @@ def main():
         or {"staged", "edge", "three", "edge4"}.intersection(args.stages)
     ):
         parser.error("--sparse starts from separate conversion, ahead_pv and defer")
+    if args.finish and (not args.stages or not {"row", "defer"}.issubset(args.stages)):
+        parser.error("--finish requires --stages with row, defer")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
@@ -219,13 +227,15 @@ def main():
             except AssertionError as failure:
                 failures.append((start, valid, physical, str(failure)))
                 print("window failure", start, valid, physical, str(failure), flush=True)
-        if args.sweep or args.sparse:
+        if args.sweep or args.sparse or args.finish:
             from .control_speed import compare as compare_speed
 
             for visit in (5, 0):
                 data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
                 if args.sweep:
                     compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, stages=True)
+                if args.finish:
+                    compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, finish=options["float_options"])
                 if args.sparse:
                     compare_speed(mesh, ckpt, data, visit, 32768, failures, None, None, sparse=options["float_options"])
     finally:

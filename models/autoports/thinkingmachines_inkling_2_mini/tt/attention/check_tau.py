@@ -122,9 +122,12 @@ def main():
     parser.add_argument("--exp8", nargs="+", choices=("staged", "defer", "native", "clocks", "ahead_pv"))
     parser.add_argument("--words", nargs="+", choices=("scaled", "coeff", "keep", "clocks"))
     parser.add_argument("--edge", nargs="+", choices=("scaled", "coeff", "keep", "clocks"))
+    parser.add_argument("--finish", action="store_true")
     args = parser.parse_args()
     if args.corners and not args.resumed:
         parser.error("--corners requires --resumed")
+    if args.finish and not {"row", "fold", "cross", "defer"}.issubset(args.float_options):
+        parser.error("--finish requires --float-options with row, fold, cross, defer")
     if args.resumed and not args.float_options:
         parser.error("--resumed requires --float-options")
     torch.set_num_threads(1)
@@ -154,7 +157,7 @@ def main():
                 failures.append((pages, str(exc)))
         if args.isolate:
             isolate(mesh, checkpoint, gold, failures)
-        if args.tiles or args.resumed or args.stages or args.exp8 or args.words or args.edge:
+        if args.tiles or args.resumed or args.stages or args.exp8 or args.words or args.edge or args.finish:
             long = directory.parent / "prefill_34816"
             for visit in (5, 0):
                 data = torch.load(long / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
@@ -166,6 +169,8 @@ def main():
                     compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, None, words=args.words)
                 if args.edge:
                     compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, None, edge=args.edge)
+                if args.finish:
+                    compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, None, finish=args.float_options)
                 if args.tiles:
                     compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, args.tiles)
                 if args.resumed:

@@ -71,6 +71,7 @@ def compare(
     words=(),
     sparse=(),
     edge=(),
+    finish=(),
 ):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
@@ -79,7 +80,26 @@ def compare(
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    if edge:
+    if finish:
+        prefix = tuple(
+            x
+            for x in finish
+            if x not in ("early_gate", "mass", "keep", "coeff", "early_query", "cache_rows", "cache_triples")
+        ) + ("clocks",)
+        both = (*prefix, "mass", "early_gate")
+        front = (*both, "early_query", "cache_rows")
+        cases = (
+            prefix,
+            (*prefix, "early_gate"),
+            (*prefix, "mass"),
+            both,
+            (*both, "early_query"),
+            (*both, "cache_rows"),
+            front,
+            (*front, "cache_triples"),
+            (*front, "cache_triples", "coeff", "keep"),
+        )
+    elif edge:
         prefix = (
             *merged,
             "exp8",

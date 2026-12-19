@@ -46,7 +46,29 @@ struct Parameters {
 #ifdef INK_PACK_PROMPTS
     unsigned starts = 0;
 #endif
+#ifdef INK_CACHE_TRIPLES
+    // Use six groups for each short 32-row tile and three for
+    // widths near multiples of 256. Both keep the 96 workers full
+    // at the common 128, 256, 512 and 2048 prompt lengths. All
+    // divisions still land on each 128-row prompt boundary.
+    bool triples() const { return length <= 128 || (length - 1) % 256 >= 192; }
+    unsigned cache_offset(unsigned i) const { return triples() ? i * (length <= 128 ? 16 : 32) / 3 : i * kv_height; }
+    unsigned kv_count() const {
+        const unsigned n = length <= 128 ? 16 : 32;
+        return triples() ? 4 * ((length * 3 + n - 1) / n) : 4 * ((length + kv_height - 1) / kv_height);
+    }
+#else
+    unsigned cache_offset(unsigned i) const { return i * kv_height; }
     unsigned kv_count() const { return 4 * ((length + kv_height - 1) / kv_height); }
+#endif
+    unsigned cache_rows([[maybe_unused]] unsigned i, unsigned offset) const {
+#ifdef INK_CACHE_TRIPLES
+        auto next = cache_offset(i + 1);
+        return (next < length ? next : length) - offset;
+#else
+        return length - offset < kv_height ? length - offset : kv_height;
+#endif
+    }
     unsigned q_count() const { return 6 * ((length + 31) / 32); }
 };
 #ifdef INK_KV_WINDOW
@@ -81,13 +103,13 @@ struct CacheTask {
     unsigned head, offset, first, last;
     CacheTask(const Parameters& p, unsigned i) :
         head(i % 4),
-        offset(i / 4 * kv_height),
+        offset(p.cache_offset(i / 4)),
 #ifdef INK_PACK_PROMPTS
         first(offset && !segments::begins(p.starts, offset) ? 3 : 0),
 #else
         first(offset ? 3 : 0),
 #endif
-        last(first + (p.length - offset < kv_height ? p.length - offset : kv_height)) {
+        last(first + p.cache_rows(i / 4, offset)) {
     }
     unsigned row(unsigned i) const { return offset + i - first; }
 };

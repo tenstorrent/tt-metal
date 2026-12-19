@@ -645,3 +645,26 @@ The tiled prefill path holds the high probability words in DST0 through DST2 whi
 Adding `edge4` generates all 32 masked tiles with the packer. The fourth tile has to carry both high and low words in 32 bits while allowing BF16 packing to extract its high word exactly. Store a 15-bit low field with sign in bit 14. Corrections have magnitude at most 4 after scaling, or 0x4400 in binary16. Move magnitudes 0x4000 through 0x4400 into codes 1 through 0x401. Those magnitudes can occur only with a large high word. At high values of at least 2048 (0x6800), a nonzero correction is at least one FP32 step of 2^-13. Its ordinary binary16 magnitude is at least 0x0800. This leaves the chosen codes free. Decode the upper magnitudes only when both conditions match. The stored fields preserve both signed zeros.
 
 The CPU script `python tt/attention/probability_words.py` from the model directory checks the full range from 2^-28 to 1, inclusive. All 234,881,025 FP32 inputs preserved both halves and kept the residual below a BF16 rounding carry. A separate scalar C++ check reproduced the same result. A host test validated the 8192 mask tiles of 256 synthetic pages. The three- and four-tile builds passed offline checks for all three TRISCs with ordinary storage, compact words and the expanded window. No RVV spills appeared. Estimate .12 h, actual .116 h for design, implementation and tests. A first invocation of the pure array check using the repository test runner also loaded ttnn during automatic setup. It requested no device fixture. The standalone script has no such setup.
+
+On 140a5929732 the exact checks passed for all eight variant/visit pairs at 32768+512. Adding `three edge edge4` to `row defer ahead_pv word8` passed all 18 resumed global and local cases and all five B1, B16 and wide single-row checks. Use `check_tau --resumed --corners --float-options cache store aligned exp8 cast mop double rel ahead tile bias fold cross row defer ahead_pv word8 three edge edge4 --edge clocks`. Device estimate .06 h, actual .036 h. Independent compact cache checks are still needed.
+
+| Added options | Global ms | Local ms |
+|---|---:|---:|
+| None | 11.613 | 1.009 |
+| three | 10.868 | .982 |
+| three edge | 11.443 | .956 |
+| three edge edge4 | 9.501 | .946 |
+
+All four masks on the packer were faster than three. On the global worker the measured PACK time inside PV fell from 4.56 million ticks to 46 thousand, and the split took .945 million ticks. The MATH path now spends 3.36 million ticks in the exponential and 1.84 million in the update. Some waiting occurs in the previous-stage timer. The traffic floor at this shape is 6.382 ms.
+
+### Local windows and full-width waves
+
+The cdbda1243d0 32768+512 local trace measured 1.343 million PACK ticks. Cache preparation, waiting for the input and output combination took 166,445, 144,641 and 258,908 ticks respectively. Together these account for 42.4% on that worker. The following independent wide options target those stages, keeping the two-term operands and reduction order.
+
+* `early_gate` evaluates four rows of sigmoid gates while MATH completes each softmax. Remaining rows after the last visible page follow the original path.
+* `mass` stores one peak and denominator per row consecutively for each stripe. Each vector lane then follows its own ordered stripe reduction. The rotated stripe at a page crossing is put back before this reduction. Tail entries receive their sink and zero mass.
+* `early_query` starts reading queries and the profile table before publication of the last cache writes. The first actual KV request still waits for every writer.
+* `cache_rows` arranges computed K/V words in face order for multirow DMA. End transfers at the next face or the first padded position. The separate three-row convolution history remains in the original layout.
+* `cache_triples` divides a 32-row tile into six tasks per K/V head for short prompts up to 128 rows. For lengths ending in the final 64 rows of each 256-row group it uses three tasks, producing groups of 10, 11 and 11. Other lengths retain the previous groups of eight. All group boundaries respect the 128-row packed segments.
+
+Host enumeration verified stripe indexing and neutral denominators on 13,824 block shapes, transfer addresses on 39,424 cases across compact and expanded formats, and cache task counts for all widths from 1 through 16384. Offline reader, writer and three-TRISC builds covered ordinary, compact and scratch configurations. No RVV spills appeared. Estimate .17 h, actual .15 h including the independent host checks. Add `--finish` to the standalone controls with the selected float options to compare each phase against the original control. The same switch on `window_speed` runs these timings after packed and physical checks.

@@ -64,6 +64,41 @@ void kernel_main() {
                     raw.get_noc_addr(state_row(page, t.head, pos)),
                     history_bytes);
             }
+#ifdef INK_WIDE_CACHE_ROWS
+            // A CacheTask contributes at most eleven positions. Split
+            // unaligned tasks at face boundaries, and exclude padding
+            // in the last page of every independent prompt.
+            if (i != t.first && pos % 16 != 0) {
+                continue;
+            }
+            unsigned rows = t.last - i;
+            if (rows > 16 - pos % 16) {
+                rows = 16 - pos % 16;
+            }
+            if (rows > limit - t.row(i)) {
+                rows = limit - t.row(i);
+            }
+            for (unsigned j = 0; j < 8; ++j) {
+                unsigned tile = kv_tile(page, t.head, pos) + j / 2;
+                const unsigned bank = 2 * j + pos % 16 / 8;
+                noc_async_write<512>(
+                    reinterpret_cast<uint32_t>(&y->y[bank][pos % 8 * 16]),
+                    kv.get_noc_addr(tile, tile_offset(pos, j % 2) * 2),
+                    rows * 32);
+#ifdef INK_BYTE_KV
+                noc_async_write<256>(
+                    reinterpret_cast<uint32_t>(&y->low[j][pos % 16 * 8]),
+                    kv.get_noc_addr(
+                        kv_tile(page, t.head, pos, 1) + j / 4, (j / 2 % 2) * 1024 + tile_offset(pos, j % 2)),
+                    rows * 16);
+#else
+                noc_async_write<512>(
+                    reinterpret_cast<uint32_t>(&y->low[bank][pos % 8 * 16]),
+                    kv.get_noc_addr(tile + 64, tile_offset(pos, j % 2) * 2),
+                    rows * 32);
+#endif
+            }
+#else
             for (unsigned j = 0; j < 8; ++j) {
                 unsigned tile = kv_tile(page, t.head, pos) + j / 2;
                 noc_async_write(
@@ -83,6 +118,7 @@ void kernel_main() {
                     32);
 #endif
             }
+#endif
         }
         noc_async_write_barrier();
         cb.pop_front(result_tiles);

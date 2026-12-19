@@ -149,7 +149,13 @@ void kernel_main() {
         identity[j] = 0x3f803f80;
     }
     unit.push_back(1);
+#ifdef INK_EARLY_QUERY
+    if (p.worker >= p.q_count()) {
+        wait_for(2);
+    }
+#else
     wait_for(2);
+#endif
 #ifdef INKLING_GROUPED
     // All workers in a triple process the same page range, including boundary pages,
     // and reserve the same slot in their double-buffered K and V streams.
@@ -203,6 +209,13 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         bank.push_back(32);
+#ifdef INK_EARLY_QUERY
+        // Both inputs are independent of the cache writes. The first
+        // KV request still follows the 96-worker publication barrier.
+        if (task == p.worker) {
+            wait_for(2);
+        }
+#endif
         DataflowBuffer k(keys), v(values);
         for (unsigned step = 0; step <= t.last - t.first; ++step) {
 #ifdef INKLING_FIXED_SPLITS

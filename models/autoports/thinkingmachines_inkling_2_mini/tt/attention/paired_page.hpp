@@ -51,10 +51,18 @@ __attribute__((noinline)) inline void delayed_statistics(
     for (unsigned i = 0; i < 32; ++i) {
         auto peak = stats[tile_offset(i, 1)];
         state.next[i] = peak;
+#ifdef INK_QUERY_MASS
+        state.peak[stripe][i] = peak;
+#else
         state.peak[i][stripe] = peak;
+#endif
         auto mass = scalar_bits(query_sum(read(reinterpret_cast<const float*>(stats + tile_offset(i, 0)))));
         if (step < 32) {
+#ifdef INK_QUERY_MASS
+            state.mass[stripe][i] = mass;
+#else
             state.mass[i][stripe] = mass;
+#endif
         } else {
             state.new_mass[i] = mass;
         }
@@ -69,10 +77,33 @@ __attribute__((noinline)) inline void delayed_statistics(
     }
 }
 #endif
+#if defined(INK_EARLY_GATE) && defined(TRISC_PACK) && defined(__riscv_vector)
+#if !defined(INK_CROSS_PAGES) || !defined(INK_FLOAT_ATTN)
+#error "The early gate uses the complete ordered page schedule"
+#endif
+// PACK can evaluate up to four independent gates while MATH finishes
+// one page of QK and softmax. The first gate tile remains live in
+// q_input until the final context row has retired.
+__attribute__((noinline)) inline void early_gate(unsigned address, unsigned base, unsigned rows) {
+    auto& input = *reinterpret_cast<QueryData*>(address);
+    for (unsigned i = base; i < base + 4 && i < rows; ++i) {
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 128; j += lanes) {
+            auto g = input.gate[j / 32] + tile_offset(i, (j % 32) / 16);
+            save(g, gate(read(g)));
+        }
+    }
+}
+#endif
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
 inline unsigned paired_probabilities(
-    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing, Meter& meter) {
+    unsigned step,
+    [[maybe_unused]] unsigned address,
+    [[maybe_unused]] unsigned crossing,
+    Meter& meter,
+    [[maybe_unused]] unsigned input,
+    [[maybe_unused]] unsigned rows) {
     const unsigned stripe = step % 32;
     const bool fresh = step < 32;
     DataflowBuffer scales(max_a), pr(masks), totals(acc_b);
@@ -89,9 +120,15 @@ inline unsigned paired_probabilities(
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         auto column = reinterpret_cast<uint32_t*>(scales.get_write_ptr() << 4);
         for (unsigned i = 0; i < 32; ++i) {
+#ifdef INK_QUERY_MASS
+            auto prev = state.peak[stripe][i];
+            state.prev[i] = prev;
+            state.old_mass[i] = state.mass[stripe][i];
+#else
             auto prev = state.peak[i][stripe];
             state.prev[i] = prev;
             state.old_mass[i] = state.mass[i][stripe];
+#endif
 #ifdef INK_CROSS_PAGES
             // For the older rows the 33rd physical page is only their
             // 32nd live one. Discard both statistics of the dummy page.
@@ -165,6 +202,11 @@ inline unsigned paired_probabilities(
     ink_accumulate_probability_tile<2>();
     ink_accumulate_probability_tile<3>();
 #endif
+#endif
+#if defined(INK_EARLY_GATE) && defined(TRISC_PACK) && defined(__riscv_vector)
+    if (step < 8) {
+        early_gate(input, step * 4, rows);
+    }
 #endif
     meter.stage(3);
     tile_regs_commit();

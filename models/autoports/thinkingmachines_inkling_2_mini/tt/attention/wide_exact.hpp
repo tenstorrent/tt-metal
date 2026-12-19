@@ -85,7 +85,11 @@ inline void rescale_dense(Ordered& state, unsigned s) {
         store(state.new_mass + i, madd(load(state.old_mass + i), factor, load(state.new_mass + i)));
     }
     for (unsigned i = 0; i < 32; ++i) {
+#ifdef INK_QUERY_MASS
+        state.mass[s][i] = state.new_mass[i];
+#else
         state.mass[i][s] = state.new_mass[i];
+#endif
     }
 }
 __attribute__((noinline)) inline void dense_probabilities(
@@ -323,7 +327,11 @@ __attribute__((noinline)) inline void fold_four(Ordered& state, unsigned row, un
         auto a = splat(0), b = splat(0), c = splat(0), d = splat(0);
 #pragma GCC unroll 1
         for (unsigned s = 0; s < splits; ++s) {
+#ifdef INK_QUERY_MASS
+            auto factor = expand_bits(state.peak[s][row]);
+#else
             auto factor = expand_bits(state.peak[row][s]);
+#endif
             unsigned source = (s + shift) % 32;
             a = madd(read(ordered_vector(state, row, source, j)), factor, a);
             b = madd(read(ordered_vector(state, row, source, j + lanes)), factor, b);
@@ -337,6 +345,67 @@ __attribute__((noinline)) inline void fold_four(Ordered& state, unsigned row, un
     }
 }
 #endif
+#ifdef INK_QUERY_MASS
+#if !defined(INK_WIDE_FOUR) || !defined(INK_DEFER_STATS) || !defined(INK_CROSS_PAGES) || !defined(INK_STORE_PLANES)
+#error "Row-parallel stripe reduction requires the ordered, deferred four-vector schedule"
+#endif
+inline unsigned row_splits(const Parameters& p, const QueryTask& t, unsigned i) {
+#ifdef INK_PACK_PROMPTS
+    return active_splits(p.start + t.offset + i - segments::base(p.starts, t.offset), p.full);
+#else
+    return active_splits(p.start + t.offset + i, p.full);
+#endif
+}
+// Run each lane through its own ordered page reduction. A missing last
+// stripe receives the sink for its peak and zero for its denominator.
+// This leaves the maximum and every FMA on a live stripe unchanged.
+__attribute__((noinline)) inline void parallel_denominator(
+    const Parameters& p, const QueryTask& t, Ordered& state, const QueryData& input) {
+    const unsigned count = t.last - t.first < 32 ? t.last - t.first + 1 : 32;
+    for (unsigned i = 0; i < 32; ++i) {
+        const bool live = i < t.rows;
+        const unsigned splits = live ? row_splits(p, t, i) : 0;
+        auto sink = live ? __builtin_bit_cast(unsigned, input.sinks[tile_offset(i, 0) + t.head]) : 0;
+        state.next[i] = sink;
+        if (live && stripe_shift(p, t, i)) {
+            auto peak = state.peak[0][i];
+            auto mass = state.mass[0][i];
+            for (unsigned s = 0; s + 1 < 32 && s < splits; ++s) {
+                state.peak[s][i] = state.peak[s + 1][i];
+                state.mass[s][i] = state.mass[s + 1][i];
+            }
+            if (splits == 32) {
+                state.peak[31][i] = peak;
+                state.mass[31][i] = mass;
+            }
+        }
+        for (unsigned s = splits; s < count; ++s) {
+            state.peak[s][i] = sink;
+            state.mass[s][i] = 0;
+        }
+    }
+    auto load = [](const uint32_t* src) {
+        return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vle32_v_u32m4(src, lanes));
+    };
+    auto store = [](uint32_t* dst, Vec x) { __riscv_vse32_v_u32m4(dst, __riscv_vreinterpret_v_f32m4_u32m4(x), lanes); };
+#pragma GCC unroll 1
+    for (unsigned i = 0; i < 32; i += lanes) {
+        auto sink = load(state.next + i);
+        auto top = sink;
+        for (unsigned s = 0; s < count; ++s) {
+            top = maximum(top, load(state.peak[s] + i));
+        }
+        auto den = attention_exp(sub(sink, top));
+#pragma GCC unroll 1
+        for (unsigned s = 0; s < count; ++s) {
+            auto factor = attention_exp(sub(load(state.peak[s] + i), top));
+            den = madd(load(state.mass[s] + i), factor, den);
+            store(state.peak[s] + i, factor);
+        }
+        store(state.scale + i, context_inverse(den));
+    }
+}
+#endif
 inline void combine_ordered(
     const Parameters& p,
     const QueryTask& t,
@@ -344,6 +413,9 @@ inline void combine_ordered(
     const QueryData& input,
     uint16_t* out,
     [[maybe_unused]] float* captured = nullptr) {
+#ifdef INK_QUERY_MASS
+    parallel_denominator(p, t, state, input);
+#endif
     for (unsigned i = 0; i < 32; ++i) {
         if (i >= t.rows) {
             for (unsigned j = 0; j < 128; j += lanes) {
@@ -351,6 +423,11 @@ inline void combine_ordered(
             }
             continue;
         }
+#ifdef INK_QUERY_MASS
+        auto splits = row_splits(p, t, i);
+        fold_four(state, i, splits, stripe_shift(p, t, i));
+        auto inv = expand_bits(state.scale[i]);
+#else
 #ifdef INK_PACK_PROMPTS
         unsigned splits = active_splits(p.start + t.offset + i - segments::base(p.starts, t.offset), p.full);
 #else
@@ -418,6 +495,7 @@ inline void combine_ordered(
 #else
         auto inv = context_inverse(den);
 #endif
+#endif
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
 #ifdef INK_WIDE_FOUR
@@ -428,7 +506,14 @@ inline void combine_ordered(
                 acc = madd(read(ordered_vector(state, i, (s + shift) % 32, j)), expand_bits(state.peak[i][s]), acc);
             }
 #endif
+#ifdef INK_EARLY_GATE
+            auto g = read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16));
+            if (i >= 4 * (t.last - t.first + 1)) {
+                g = gate(g);
+            }
+#else
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
+#endif
 #ifndef INK_FLOAT_ATTN
             bf16_store(state.gates + j, g);
             auto hi = bf16_load(state.gates + j);
