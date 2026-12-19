@@ -9,7 +9,6 @@
 #include <optional>
 
 #include <tt-metalium/base_types.hpp>
-#include <tt-metalium/program_descriptors.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -82,9 +81,10 @@ struct MoEComputeParams {
 
     // Guest program (FullCcl only): independent kernels, CBs and semaphores on worker cores this op leaves idle, run
     // inside the same program so they overlap the expert stream (e.g. the shared expert while the routed experts'
-    // counts are built). Set through set_moe_compute_guest() for the next call; its custom_program_hash keys the
-    // program cache and its runtime args are re-applied on every call.
-    std::optional<tt::tt_metal::ProgramDescriptor> guest;
+    // counts are built). Set through set_moe_compute_guest() for the next call; this id (its custom_program_hash, 0 =
+    // none) keys the program cache and names the call's descriptor (guest_program()), whose runtime args are re-applied
+    // on every call.
+    uint64_t guest_id = 0;
 
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
@@ -113,9 +113,8 @@ struct MoEComputeParams {
         if (mux_l1_key != 0) {
             attrs.emplace_back("mux_l1_key", mux_l1_key);
         }
-        if (guest.has_value()) {
-            attrs.emplace_back("guest_hash", static_cast<uint64_t>(guest->custom_program_hash.value_or(0)));
-            attrs.emplace_back("guest_kernels", static_cast<uint32_t>(guest->kernels.size()));
+        if (guest_id != 0) {
+            attrs.emplace_back("guest_id", guest_id);
         }
         return attrs;
     }

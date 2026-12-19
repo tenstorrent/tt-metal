@@ -4,6 +4,7 @@
 
 #include "moe_compute_program_factory.hpp"
 #include "moe_compute_device_operation_types.hpp"
+#include "moe_compute_device_operation.hpp"
 #include "ttnn/operations/experimental/ccl/moe/selective_reduce_combine/device/selective_reduce_combine_device_operation_types.hpp"
 
 #include "ttnn/global_semaphore.hpp"
@@ -1877,8 +1878,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         }
     }
 
-    if (args.guest.has_value()) {
-        append_guest(desc, *args.guest, all_worker_cores_range_set, mesh_coordinate);
+    if (args.guest_id != 0) {
+        append_guest(desc, guest_program(args.guest_id), all_worker_cores_range_set, mesh_coordinate);
     }
     return desc;
 }
@@ -1911,9 +1912,9 @@ void MoEComputeMeshWorkloadFactory::override_runtime_arguments(
                 *lowest);
         }
     }
-    if (args.guest.has_value()) {
+    if (args.guest_id != 0) {
         TT_FATAL(coord.has_value(), "moe_compute guest: the override needs the mesh coordinate");
-        override_guest_args(program, *args.guest, *coord);
+        override_guest_args(program, guest_program(args.guest_id), *coord);
     }
     // Buffer addresses are bindings. Only the caller-owned cross-device semaphore address can move.
     if (args.path != MoEComputePath::FullCcl || !args.combine_params.has_value() ||

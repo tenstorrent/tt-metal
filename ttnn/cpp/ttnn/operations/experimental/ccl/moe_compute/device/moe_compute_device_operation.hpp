@@ -16,6 +16,8 @@
 
 #include "ttnn/tensor/tensor.hpp"
 
+#include <tt-metalium/program_descriptors.hpp>
+
 namespace ttnn::experimental::prim {
 
 struct MoEComputeDeviceOperation {
@@ -37,7 +39,10 @@ struct MoEComputeDeviceOperation {
 
 // The guest program of the next moe_compute call (MoEComputeParams::guest); taken (and cleared) by that call.
 void set_pending_guest(std::optional<tt::tt_metal::ProgramDescriptor> guest);
-std::optional<tt::tt_metal::ProgramDescriptor> take_pending_guest();
+// -> the pending guest's id (0 = none); the descriptor stays readable through guest_program(id) until the next guest
+// with that id.
+uint64_t take_pending_guest();
+const tt::tt_metal::ProgramDescriptor& guest_program(uint64_t id);
 
 }  // namespace ttnn::experimental::prim
 

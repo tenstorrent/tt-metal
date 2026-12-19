@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cmath>
+#include <map>
 #include <utility>
 
 namespace ttnn::experimental::prim {
@@ -546,8 +547,26 @@ std::optional<tt::tt_metal::ProgramDescriptor>& pending_guest() {
 
 void set_pending_guest(std::optional<tt::tt_metal::ProgramDescriptor> guest) { pending_guest() = std::move(guest); }
 
-std::optional<tt::tt_metal::ProgramDescriptor> take_pending_guest() {
-    return std::exchange(pending_guest(), std::nullopt);
+std::map<uint64_t, tt::tt_metal::ProgramDescriptor>& guests() {
+    static std::map<uint64_t, tt::tt_metal::ProgramDescriptor> m;
+    return m;
+}
+
+uint64_t take_pending_guest() {
+    auto g = std::exchange(pending_guest(), std::nullopt);
+    if (!g.has_value()) {
+        return 0;
+    }
+    const uint64_t id = g->custom_program_hash.value_or(0);
+    TT_FATAL(id != 0, "moe_compute guest needs a custom_program_hash");
+    guests()[id] = std::move(*g);
+    return id;
+}
+
+const tt::tt_metal::ProgramDescriptor& guest_program(uint64_t id) {
+    const auto it = guests().find(id);
+    TT_FATAL(it != guests().end(), "moe_compute guest {} unknown", id);
+    return it->second;
 }
 
 }  // namespace ttnn::experimental::prim
@@ -790,9 +809,9 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
-        .guest = experimental::prim::take_pending_guest()};
+        .guest_id = experimental::prim::take_pending_guest()};
     TT_FATAL(
-        !attributes.guest.has_value() || attributes.path == experimental::prim::MoEComputePath::FullCcl,
+        attributes.guest_id == 0 || attributes.path == experimental::prim::MoEComputePath::FullCcl,
         "moe_compute: a guest program runs only on the FullCcl path");
     const OperationType::tensor_args_t tensor_args{
         .tilize_input_tensor = tilize_input_tensor,
@@ -806,7 +825,7 @@ std::vector<ttnn::Tensor> moe_compute(
     if (!params.has_value()) {
         return ttnn::device_operation::launch<OperationType>(attributes, tensor_args);
     }
-    TT_FATAL(!attributes.guest.has_value(), "moe_compute: the expert-rows path takes no guest program");
+    TT_FATAL(attributes.guest_id == 0, "moe_compute: the expert-rows path takes no guest program");
     // the expert rows path: the rows and the routing table, then moe_compute's outputs from them
     const auto rows_and_table = ttnn::prim::moe_expert_rows(
         tilize_input_tensor,
