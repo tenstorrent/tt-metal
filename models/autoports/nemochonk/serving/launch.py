@@ -196,6 +196,12 @@ def interleave_options(parser):
         help="Use four expert streams after the first three groups on the T128 trace",
     )
     parser.add_argument(
+        "--dense-pipeline",
+        type=int,
+        choices=(1, 9, 18),
+        help="Dense prompt FFN with ordinary packets (1), whole panels (9), or fused activation and earlier W1 reads (18)",
+    )
+    parser.add_argument(
         "--retain-down",
         action=argparse.BooleanOptionalAction,
         help="Keep DSA down weights on the projection workers at 512 to 4096 prompt rows",
@@ -463,6 +469,8 @@ def options(argv=None):
         parser.error("--split-expansion requires --users 16, --batch-route, and the 8-row bit of --early-tp")
     if args.short_fourth and not args.dual:
         parser.error("--short-fourth requires split expert storage")
+    if args.dense_pipeline and not (args.dual and args.shadow_v):
+        parser.error("--dense-pipeline requires --dual and --shadow-v")
     if args.retain_down and not (args.four_scatter and args.prefill_4096):
         parser.error("--retain-down requires --four-scatter and --prefill-4096")
     if args.four_scatter and not (
@@ -587,6 +595,7 @@ def weight_environment(args):
         **({"NEMO_SPLIT_EXPANSION": str(args.split_expansion)} if getattr(args, "split_expansion", None) else {}),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_RETAIN_DOWN=str(int(bool(getattr(args, "retain_down", False)))),
+        NEMO_DENSE_PIPELINE=str(getattr(args, "dense_pipeline", None) or 1),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_REUSE_MIXED=str(int(bool(getattr(args, "reuse_mixed", False)))),

@@ -158,6 +158,17 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(argv)
 
+    def test_dense_pipeline(self):
+        for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
+            for mode in ("1", "9", "18"):
+                opt = launch.options(profile.server() + ["--dense-pipeline", mode])
+                args = flags(opt) + feature_flags(opt)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                self.assertEqual(launch.weight_environment(launch.options(args))["NEMO_DENSE_PIPELINE"], mode)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(release.STANDARD.server() + ["--dense-pipeline", "19"])
+
     def test_shared_reader_queue(self):
         for profile in (CONVERSATION, release.STANDARD):
             opt = launch.options(profile.server() + ["--batch-shared-depth", "3"])
