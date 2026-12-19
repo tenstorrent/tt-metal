@@ -8,7 +8,9 @@
 //
 // What it prices: the penalty, in ns of GDDR time per request, on top of the channel's byte time (noc::door_read_cycles
 // / wr_door_cyc keep the bytes, the per-request floor and the flits). Callers add penalty_ns x f (AICLK cycles).
-// Structure: requests leave the controller in door-arrival order (the reorder queue holds QUEUE_DEPTH 64 B words, so a
+// STATUS (probe 296529, 2026-12-19): the in-order adjacency charge below is REFUTED for cross-stream conflicts and is
+// no longer charged; only the periodic own-stream bank-rate bound (b) remains (GDDR 291878 E). See DESIGN §2.85.
+// Structure (as derived): requests leave the controller in door-arrival order (the reorder queue holds QUEUE_DEPTH 64 B words, so a
 // request of >= 16 words has no other request to pick instead); the door interleaves its streams round robin, so the
 // service k places back is another stream's head (k % s != 0) or the same stream k / s requests back. A service that
 // hits a bank the previous k-th service left open on another row waits for precharge + activate:

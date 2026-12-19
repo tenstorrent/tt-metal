@@ -15788,10 +15788,31 @@ wired into any price yet: the TINY successor (il reads) and NAT20 (row-major wri
   here) run at 0.6-0.76: two AXI ports interleave at the controller, not priced here. Refresh (tRFCpb 65 ns per tREFIpb
   119 ns) is hidden by the scheduler for these patterns and stays in CH_GBPS. Read <-> write mixing: door_mix_ns (W->R
   WL + tBURST + tWTR) is separate; R->W needs the controller's CL (undocumented).
-- **Discriminating probe (designed, not run):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
+- **Discriminating probe (run as 296529, below):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
   8 sources at one door, 2 KiB at stride 16 KB, fixed kt offsets: lock (0) / near (r) / far8 (8 r) / half / u32 (spread 23,
   no multiple of 8), plus 1088 B lock / far8. Fixed-offset predictions: 32 / 32 / 66 / 37.1 / 32 ns per request. far8 at
   ~0.49 of lock and u32 at lock's rate = the GDDR term; no movement = the loss is NoC-side.
+
+- **Probe 296529 (Galaxy bh-glx-110-a09u02, dies 0 / 1, 2026-12-19; scratchpad/gddr1/probe, res296529): the in-order
+  adjacency charge is REFUTED.** il_probe mode 10, 8 sources on bank 2's door, 2 KiB at a 16 KB stride, fixed kt offsets,
+  equal shares (each source 345.6-358 cycles a request). AICLK measured in the run 1347 / 1346 MHz (CLK_long: span and
+  host-time differences), so 2 KiB at 64 GB/s = 43.1 cycles.
+  | case (x lock, die 0 / 1) | measured | predicted |
+  | lock (door 47.40 B/clk = 63.8 GB/s, 99.7 % of the pins) | 1.000 | 1.000 |
+  | near (heads on 8 different pairs) | 1.000 / 1.000 | 1.000 |
+  | far8 (every head on one pair, 8 rows) | 1.017 / 1.035 | 2.062 |
+  | half | 1.003 / 1.003 | 1.159 |
+  | u32 (spread 23, no reopen) | 1.000 / 0.999 | 1.000 |
+  | 1088 B far8 | 1.010 / 1.005 | 1.406 |
+  | S lock / near / far8 (4 sources NoC0 + 4 NoC1, two AXI ports) | 1.000 / 1.000 / 1.004-1.009 | (no term) |
+  The controller hides cross-stream row reopens almost completely (the MPFE's per-port buffers + the reorder see past
+  the next request), and two AXI ports on one bank cost nothing. So GDDR row locality does NOT explain DOOR2's depth
+  effect (1.07-1.21) or TINY7's pcn table; the mechanism is NoC-side (TINY9's start-up starvation / unequal shares).
+  N1 lock (all 8 on NoC1): the same total door time (span 86.2k vs 84.2k cycles) but very unequal shares (sources end at
+  51.8k / 76.4k / 86.2k: the NoC1 door's arbitration favours some sources), the drift input DOOR2 / TINY lack.
+  Decision: dram_door.cpp no longer charges (a); only (b), the periodic own-stream bank-rate bound (E's single-bank
+  strides), remains, so the il term and NAT20's rows term are 0. Do not wire (a) back without a window model that
+  reproduces far8. Open: GDDR 291878 F (8 experts ~527 KB apart, 16 sources, 1088 B: -25 %) is not explained by either.
 
 ### 2.89 The gather on the 2D fabric header: FABRIC_2D runs automatmul's fused / split all-gather (GCL9, 2026-12-19)
 
