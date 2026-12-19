@@ -80,7 +80,7 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
     l1dump), and without the warm-up they land there after the decode build, unchecked. Same two ops, so the
     result is the same; semaphores in L1_SMALL. NEMOCHONK_ALLREDUCE_STOCK=1 restores ttnn.all_reduce."""
     if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0 and \
-            _ring_rs(t):
+            (_ROWINV or _ring_rs(t)):
         rs = ttnn.reduce_scatter(t, 3, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring,
                                  use_l1_small_for_semaphores=True)
         out = ttnn.all_gather(rs, 3, cluster_axis=1, memory_config=mem)
@@ -90,6 +90,12 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
 
 
 _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
+# NEMOCHONK_PREFILL_ROWINV=1 (opt-in): prefill results per token independent of how many tokens share the call (batched
+# rows == rows one by one): the ring reduce-scatter at every size (the direct one-shot program below 512 KB per chip
+# sums the chips in another order), and the token-wise matmuls on configs whose K blocking does not depend on T
+# (glue.pinned_linear). prefill_batch_diag: without it block 0's FFN input already differs by bf16 rounding (from the
+# all-reduce), which MoE routing then amplifies (KL up to 6.7e-3, a greedy flip).
+_ROWINV = os.environ.get("NEMOCHONK_PREFILL_ROWINV", "0") != "0"
 _ELEM = {ttnn.bfloat16: 2, ttnn.float32: 4}
 
 

@@ -55,6 +55,48 @@ def norm_weight(mesh, name: str) -> Norm:
     return Norm(mesh, name)
 
 
+def pinned_linear(x, wt, cc, dtype=ttnn.bfloat16):
+    """ttnn.linear with a program config whose K blocking (in0_block_w) depends on K only, not on T, so a token's
+    result does not depend on the other tokens of the call (NEMOCHONK_PREFILL_ROWINV; same shapes as moe.prefill.mm_cfg:
+    1D over all cores for N <= 320 tiles' width, else 2D)."""
+    from .common import _ROWINV
+
+    if not _ROWINV:
+        return ttnn.linear(x, wt, compute_kernel_config=cc, dtype=dtype)
+    mesh = x.device()
+    T, K, N = x.shape[-2], x.shape[-1], wt.shape[-1]
+    g = mesh.compute_with_storage_grid_size()
+    m, k, n = T // 32, K // 32, N // 32
+    bw = max(b for b in (1, 2, 3, 4, 6, 8) if k % b == 0)
+
+    def sub(ob, pn):
+        sw = max(d for d in range(1, 5) if pn % d == 0)
+        sh = max(d for d in range(1, 5) if ob % d == 0 and d * sw <= 4)
+        return sh, sw
+
+    if N <= 320:
+        pm = -(-m // (g.x * g.y))
+        ob = min(4, pm)
+        pm = -(-pm // ob) * ob
+        sh, sw = sub(ob, n)
+        pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(g.x, g.y), in0_block_w=bw, out_subblock_h=sh, out_subblock_w=sw,
+            out_block_h=ob, out_block_w=n, per_core_M=pm, per_core_N=n, fuse_batch=True, fused_activation=None,
+            mcast_in0=False)
+    else:
+        nx = min(g.x, n)
+        pn = -(-n // nx)
+        pm = -(-m // g.y)
+        ob = min(4, pm)
+        pm = -(-pm // ob) * ob
+        sh, sw = sub(ob, pn)
+        pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(nx, g.y), in0_block_w=bw, out_subblock_h=sh, out_subblock_w=sw,
+            per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, out_block_h=ob,
+            out_block_w=pn)
+    return ttnn.linear(x, wt, compute_kernel_config=cc, dtype=dtype, program_config=pc)
+
+
 def clamped_relu2(x):
     """relu(16*tanh(x/16))^2, computed in the input dtype."""
     t = ttnn.tanh(ttnn.multiply(x, 1.0 / 16.0), fast_and_approximate_mode=False)
@@ -74,10 +116,10 @@ class DenseFFN:
         self.cc = compute_cfg("hifi2")
 
     def __call__(self, g):
-        h = ttnn.linear(g, self.w1, compute_kernel_config=self.cc, dtype=ttnn.bfloat16)
+        h = pinned_linear(g, self.w1, self.cc)
         a = clamped_relu2(h)
         ttnn.deallocate(h)
-        z = ttnn.linear(a, self.w2, compute_kernel_config=self.cc, dtype=ttnn.bfloat16)
+        z = pinned_linear(a, self.w2, self.cc)
         ttnn.deallocate(a)
         return z
 
