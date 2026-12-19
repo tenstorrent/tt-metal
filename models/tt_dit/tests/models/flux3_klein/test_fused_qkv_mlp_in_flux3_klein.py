@@ -33,6 +33,8 @@ CALLS = 3
 DIFF_FRACTION = {"q": 1e-5, "k": 1e-5, "v": 1e-5, "mlp": 0.12}
 # The MLP's largest difference in bf16 ULPs of the larger value: its gate / up pass TF32 (2^-11 relative) before the GLU
 MLP_MAX_ULPS = 2
+# Values below it count as it in ULPs: where gate or up cancel to near 0, their TF32 error is not relative to the output
+ULP_FLOOR = 2**-12
 
 
 def _random_state(gen: torch.Generator) -> dict[str, torch.Tensor]:
@@ -60,14 +62,14 @@ def _same(a: ttnn.Tensor | list[torch.Tensor], b: ttnn.Tensor | list[torch.Tenso
 
 def _diff(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[float, float, float]:
     """The largest |a - b|, the largest fraction of differing elements and the largest |a - b| in bf16 ULPs of
-    max(|a|, |b|) over the devices."""
+    max(|a|, |b|, ULP_FLOOR) over the devices."""
     worst, frac, ulps = 0.0, 0.0, 0.0
     for x, y in zip(_bytes(a), _bytes(b), strict=True):
         x, y = x.view(torch.bfloat16).float(), y.view(torch.bfloat16).float()
         assert torch.isfinite(x).all() and torch.isfinite(y).all(), "non-finite output"
         diff = (x - y).abs()
         # a bf16 value in [2^(e - 1), 2^e) has 7 mantissa bits: one ULP is 2^(e - 8)
-        _, exponent = torch.frexp(torch.maximum(x.abs(), y.abs()))
+        _, exponent = torch.frexp(torch.maximum(x.abs(), y.abs()).clamp(min=ULP_FLOOR))
         ulp = torch.ldexp(torch.ones_like(diff), exponent - 8)
         worst, frac = max(worst, float(diff.max())), max(frac, float((diff > 0).sum()) / diff.numel())
         ulps = max(ulps, float((diff / ulp).max()))

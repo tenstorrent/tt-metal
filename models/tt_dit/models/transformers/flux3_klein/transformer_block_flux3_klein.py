@@ -148,9 +148,9 @@ class Flux3KleinTransformerBlock(Module):
 
     ``fuse_qkv_mlp_in`` (default off: QKV and MLP-in run as their own ops) runs them as one all-gather matmul over
     [W_qkv | W_mlp] (swiglu_last_chunk, grouped N split) from FUSED_QKV_MLP_IN_MIN_LOCAL_ROWS rows on, where the two
-    resolve the same K block: q / k / v within 2^-3 of the two ops and the MLP within 2 bf16 ULPs (on up to 12 % of its
-    elements, whose gate / up pass TF32 before the GLU), which still run below those rows or where the K blocks
-    differ."""
+    resolve the same K block: q / k / v within 2^-3 of the two ops and the MLP within 2 bf16 ULPs of values from 2^-12
+    up (on up to 12 % of its elements, whose gate / up pass TF32 before the GLU), which still run below those rows or
+    where the K blocks differ."""
 
     def __init__(
         self,
