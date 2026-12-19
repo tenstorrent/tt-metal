@@ -86,7 +86,14 @@ def main():
 
                 def rs():
                     return ttnn.experimental.matmul_reduce_scatter_prefill(
-                        at, wt, cluster_axis=1, scatter_dim=-2, topology=ttnn.Topology.Linear, compute_kernel_config=cfg
+                        at,
+                        wt,
+                        cluster_axis=1,
+                        scatter_dim=-2,
+                        topology=ttnn.Topology.Linear,
+                        compute_kernel_config=ttnn.ComputeConfigDescriptor(
+                            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+                        ),
                     )
 
                 def rs_ag():
