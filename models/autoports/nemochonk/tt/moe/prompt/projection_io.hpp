@@ -346,6 +346,13 @@ void run() {
             static_assert(norm_rows == 128 && blocks == 1 && batch % norm_rows == 0);
             static_assert(NEMO_NORMALIZE_HALF == 32 || NEMO_NORMALIZE_HALF == 64);
             const bool second = start % norm_rows == NEMO_NORMALIZE_HALF;
+#elif defined(NEMO_NORM_PREFIX)
+            // This W1 worker waits for a prefix, consumes it, then
+            // waits for the complete panel. Only W2 may prefetch.
+            static_assert(NEMO_SHARED_AHEAD == 1 && NEMO_SPLIT_SHARED == 1 && NEMO_NORM_L1 == 24);
+            static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
+            static_assert(norm_rows == 128 && batch == 4096 && blocks == 1 && helpers == 16);
+            const bool second = start % norm_rows == NEMO_NORM_PREFIX;
 #else
             constexpr bool second = false;
 #endif
@@ -354,6 +361,10 @@ void run() {
                 const auto norm = sem + start / norm_rows % 2;
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(norm)), (1 + start / 256) * helpers);
+#elif defined(NEMO_NORM_PREFIX)
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(second ? 6 : 5)),
+                    (1 + start / norm_rows) * helpers);
 #else
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem + second)),

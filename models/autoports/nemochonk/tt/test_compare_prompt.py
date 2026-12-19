@@ -107,6 +107,18 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(values.get("expanded_l1", False), "_direct" in key or "_both" in key)
             self.assertEqual(values.get("combine_gains", False), "_gains" in key or "_both" in key)
 
+    def test_prefix(self):
+        from .read_channels import available, prefix_schedules
+
+        ref = available()["hidden4_reader_both_pack"]
+        settings = prefix_schedules()
+        self.assertEqual(len(settings), 3)
+        self.assertEqual(settings["hidden4_reader_both_pack"], ref)
+        for rows in (32, 64):
+            name = f"prefix{rows}"
+            self.assertEqual(settings[name], dict(ref, norm_prefix=rows))
+            self.assertEqual(available()[name], settings[name])
+
     def test_tagged(self):
         from .read_channels import available, tagged_schedules
 

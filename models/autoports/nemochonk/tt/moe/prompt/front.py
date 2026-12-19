@@ -60,6 +60,7 @@ class Prompt:
     hidden_reader = False
     expanded_l1 = False
     combine_gains = False
+    norm_prefix = 0
     tagged_input = 0
     input_mix = 0
     local_pack = False
@@ -143,6 +144,7 @@ class Prompt:
             "hidden_reader",
             "expanded_l1",
             "combine_gains",
+            "norm_prefix",
             "tagged_input",
             "input_mix",
             "local_pack",
@@ -316,6 +318,9 @@ class Prompt:
         if self.expanded_l1 or self.combine_gains:
             assert self.hidden_l1 and self.lane_reuse and self.parallel and self.precise_read
             assert self.overlap_sum and self.stream_tail and self.expand_rows == 64
+        if self.norm_prefix:
+            assert self.norm_prefix in (32, 64) and self.expanded_l1 and self.norm_l1 == 24
+            assert self.shared_ahead == 1 and not (self.normalize_half or self.pair_tail)
         if self.tagged_input or self.input_mix:
             assert self.tagged_input in (0, 1, 2, 3) and self.input_mix in (0, 2, 3, 4)
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
@@ -815,6 +820,8 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_NORM_L1", str(self.norm_l1))]
                         if self.expanded_l1 and role(k) != "shared_compute.cpp":
                             k.defines = [*k.defines, ("NEMO_EXPANDED_L1", "1")]
+                            if self.norm_prefix:
+                                k.defines = [*k.defines, ("NEMO_NORM_PREFIX", str(self.norm_prefix))]
                             if capture_routed and role(k) == "wide_io.cpp":
                                 k.defines = [*k.defines, ("NEMO_CAPTURE_ROUTED", "1")]
         if self.w2_quarters:

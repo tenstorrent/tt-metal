@@ -234,7 +234,7 @@ void kernel_main() {
         notify(shared, shared_workers, 2, get_read_ptr(15));
 #ifdef NEMO_EXPANDED_L1
         // CB14 holds all eight 6144-byte rows for this helper. W1's
-        // semaphore 7 is unused in the single normalization schedule.
+        // semaphore 7 holds the address for the entire kernel.
         notify(shared, shared_workers, 7, get_write_ptr(14));
 #endif
     }
@@ -343,6 +343,15 @@ void kernel_main() {
             static_assert(NEMO_NORMALIZE_HALF == 32 || NEMO_NORMALIZE_HALF == 64);
             if (row == base + NEMO_NORMALIZE_HALF - helpers + first) {
                 notify(shared, shared_workers, 6);
+            }
+#elif defined(NEMO_NORM_PREFIX)
+            // Semaphore 5 on W1 covers only the first two or four
+            // pages from each helper. Semaphore 6 still covers all
+            // eight pages, and 7 remains the CB14 base address.
+            static_assert(rows == 4096 && panel == 128 && helpers == 16 && shared_workers == 16);
+            static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
+            if (row == base + NEMO_NORM_PREFIX - helpers + first) {
+                notify(shared, shared_workers, 5);
             }
 #endif
         }

@@ -1,4 +1,4 @@
-Current item: Score standard FP32 logits and verify the launcher and plugin | Started 2026-12-19T01:28:52Z | Next: Measure uninstrumented B1 and B16 decode against the DRAM floor | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Test first-panel normalization handoff for the 4096-row experts | Started 2026-12-19T01:29:45Z | Next: Score release accuracy and decode throughput | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1335,3 +1335,10 @@ agreement and extrema on each path. Keep the device thresholds.
 6b5d58cb06a. CPU report implementation .014 h. Its check rejected
 the in-progress log at 484/504. Both capacity profiles pass the unit
 test with malformed, missing and duplicate rows rejected.
+
+01:29 UTC. Normalization handoff prototype .08 h CPU, verified
+32 schedules and sanitizer checks. Use semaphores 5/6 for the
+32 or 64 row prefix and complete 128-row group. Retain the CB14
+destination in semaphore 7. Project 124–248 µs/layer on real
+routes. Test L5/27 with the selected reader and then all 28
+layers at fixed weights and routes. Budget .05 h for full sweep.

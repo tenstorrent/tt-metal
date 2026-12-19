@@ -330,3 +330,39 @@ were unchanged. Use the T4096 payload above with
 `--expert-pipeline all_late2 reader4-both tag1 tag2 tag3 tag0-mix tag3-mix tag3-shortcut tag3-shared`.
 For 28-layer comparisons add the same flags to
 `hidden4_reader_both_pack` with `local_pack=True`.
+
+## Starting W1 expansion after 32 or 64 normalized rows
+
+In job 1797643266, the last TP receipt on `reader4-both` trailed the
+last weighted sum by 537 µs on L5 and 592 µs on L27. Normalization
+typically took 20–29 µs per panel and expansion took 55–65 µs.
+Starting one 32-row expansion block early could hide about 14–16 µs
+per 128 rows. Replay the 16 measured receipt intervals, subtract
+the hidden time on 31 panels and keep each receipt at least 125 µs
+after its measured sum. At 14 µs this projects savings of 412 and
+434 µs. Allowing 175 µs after the sum lowers those to 362 and
+417 µs. A target of 4–8 µs saved per panel gives 124–248 µs
+per layer. DRAM traffic and arithmetic stay constant.
+
+Both `prefix32` and `prefix64` keep all the `reader4-both` settings.
+Each helper publishes two or four local CB15 pages through W1
+semaphore 5 and all eight pages through semaphore 6. Semaphore 7
+continues to hold the direct CB14 address. W1 consumes the prefix
+before waiting for the remaining pages. No helper can advance to
+the next panel until all 16 workers return both expansion halves.
+That dependency also protects CB15 and prevents a future prefix
+from satisfying a late worker's current wait. The older
+`all-three-half` uses semaphore 7 for full readiness and lacks
+direct expansion. Use `prefix64` as the matched half-panel trial.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_panels.py`. The host
+simulation delayed each of the 16 helpers and 16 consumers in
+turn and caught removal of either wait. A scratch ASan and UBSan
+build also exercised both sets of I/O loops and their compute
+partners with mocked CB and NoC calls. All 220 prior descriptor
+cases were unchanged. The profiled peak remains 747,648 B.
+Engineering estimate 0.10 h, host implementation and checks
+0.08 h, device estimate 0.03 h. Use the T4096 payload above with
+`--expert-pipeline all_late2 reader4-both prefix32 prefix64`.
+For paired 28-layer trials add `norm_prefix=32` or `norm_prefix=64`
+to `hidden4_reader_both_pack` in `Prompt.local_reads`.

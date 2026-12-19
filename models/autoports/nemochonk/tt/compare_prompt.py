@@ -112,6 +112,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tagged_schedules
 
             p.expert_schedules = tagged_schedules()
+        elif hidden == "prefix":
+            from .read_channels import prefix_schedules
+
+            p.expert_schedules = prefix_schedules()
         elif hidden == "transfer":
             p.expert_schedules = {k: v for k, v in variants.items() if k.startswith("hidden4") and v.get("local_pack")}
         else:

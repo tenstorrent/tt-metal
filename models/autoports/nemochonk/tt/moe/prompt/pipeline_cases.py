@@ -65,6 +65,8 @@ def schedules():
         "norm32": (dict(compact, norm_l1=32), 0, 128),
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
+        "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
+        "prefix64": (dict(handoff, norm_prefix=64), 2, 128),
         "packet": (dict(local, plane_issue=1), 0, 128),
         "queue": (dict(local, plane_issue=2), 0, 128),
         "queue-large": (dict(local, plane_issue=3), 0, 128),

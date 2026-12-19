@@ -108,6 +108,12 @@ def hidden_schedules():
     }
 
 
+def prefix_schedules():
+    name = "hidden4_reader_both_pack"
+    base = hidden_schedules()[name]
+    return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
+
+
 def tagged_schedules():
     name = "hidden4_reader_both_pack"
     base = hidden_schedules()[name]
@@ -129,4 +135,5 @@ def available():
         **pipeline_schedules(),
         **hidden_schedules(),
         **tagged_schedules(),
+        **prefix_schedules(),
     }
