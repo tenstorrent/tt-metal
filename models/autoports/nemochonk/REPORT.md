@@ -1,4 +1,4 @@
-Current item: Validate T384 DSA four-way score consumption and FIFO credits | Started 2026-12-19T03:21:21Z | Next: Scan GPQA at halfway and audit long questions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Bound lookahead near W2 panel deadlines and verify all 28 layers | Started 2026-12-19T03:25:40Z | Next: Queue actual route comparisons and classify GPQA halfway flags | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2557,3 +2557,42 @@ agent h and 0.005 h integration. The CPU FIFO mock matched all
 35,515,768 scores under UBSan, with equal histogram and ring state.
 MATH binaries matched. Require exact device transport before window
 timing. Details in tt/dsa/prefill/MULTICAST.md.
+
+03:24 UTC. Mid-eval review and floor audit, estimated .08 h,
+actual .033 h. At 103/198 two capped chemistry answers had
+no final response and no duplicate 24-word subsequences.
+Two repeated passage flags both answered correctly. The second
+(recYA3LPsCvF1fTMI) quotes the question, with all 489 trailing
+24-grams unique. Count both cap misses as wrong.
+
+The T32768 projection, recurrence and expert gaps in 1797646190
+are 0.867, 0.731 and 1.368 s for DSA, GDP and MoE respectively.
+Investigate when the MoE W2 lane order delays output. The 4096
+FP32 lists average 1535 groups, 520 local parity-slot hits,
+~2.73 ms of expert weight transfers at peak DRAM, ~2.34 ms
+busiest-lane FPU floor. Measured cadence near 9.3 µs/group
+puts 512 groups at 4.76 ms ignoring startup and tail. Another
+1 µs/group saves at most .512 ms per layer and only .106 ms
+in the calibrated replay with fixed panel timing. Test if smaller
+early lookahead and a wider middle can advance critical panels.
+Estimate .15 h host study. Require net release gains, including
+the effect of lost cache hits on per-group cadence.
+
+03:25 UTC. Route ordering study .15 h estimated, .025 h actual.
+Calibrated panel replay on the 28 FP32 lists reproduces the control
+at 519.8 parity hits/layer. Opening the last 64 records to reuse
+increases hits to 610.6 but delays panel 26 by 21.46 groups and
+the modeled completion by 26.1 µs. At lookahead 128 this becomes
+684.6 hits and 90.6 µs slower. A different limit keeps the next
+candidate within 96, caps the pending displacement at 32 records
+and contracts it as the actual backlog divided by 4 or 5 with an
+8-record tail. Predictions 563.1/547.7 hits, 35.3/45.8 µs saved
+per layer. 9.1/10.1 µs if workers get .75 µs/group faster and TP
+10 µs/panel faster. Test those schedules and a 40-record cap on
+actual routes. Setup .12 h expected, .04 h device.
+
+03:26 UTC. Bounded displacement prototype took .013 h. ASan
+and UBSan on lane_reuse.hpp matched all 32 panel marks, slot
+orders and group maps for 2,412 lane schedules including every
+FP32 layer's routes. 298 + 7 CPU tests passed. Queue the
+prefix32 control on both sides of the paired device test.

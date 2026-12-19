@@ -133,6 +133,15 @@ def prefix_schedules():
     return {name: base, **{f"prefix{rows}": dict(base, norm_prefix=rows) for rows in (32, 64)}}
 
 
+def drain_schedules():
+    base = prefix_schedules()["prefix32"]
+    return {
+        "prefix32": base,
+        **{f"drain{d}": dict(base, lane_drain=d) for d in (4, 5, 6)},
+        "prefix_repeat": base.copy(),
+    }
+
+
 def split_expansion_schedules():
     ref = "hidden4_reader_both_pack"
     base = hidden_schedules()[ref]
@@ -168,5 +177,6 @@ def available():
         **hidden_schedules(),
         **tagged_schedules(),
         **prefix_schedules(),
+        **drain_schedules(),
         **split_expansion_schedules(),
     }

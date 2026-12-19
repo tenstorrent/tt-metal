@@ -450,6 +450,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     op.defines = [*op.defines, *plan_flags]
                     if full.lane_reuse:
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
+                if full.lane_drain:
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LANE_DRAIN", str(full.lane_drain))]
                 if full.tilize_latent:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
             if configure_vc:

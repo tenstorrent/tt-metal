@@ -114,6 +114,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tagged_schedules
 
             p.expert_schedules = tagged_schedules()
+        elif hidden == "drain":
+            from .read_channels import drain_schedules
+
+            p.expert_schedules = drain_schedules()
         elif hidden == "join":
             from .read_channels import split_expansion_schedules
 

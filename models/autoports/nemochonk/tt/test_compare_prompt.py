@@ -120,6 +120,17 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_drain(self):
+        from .read_channels import available, drain_schedules
+
+        ref = available()["prefix32"]
+        cases = drain_schedules()
+        self.assertEqual(cases["prefix32"], ref)
+        self.assertEqual(cases["prefix_repeat"], ref)
+        for d in (4, 5, 6):
+            self.assertEqual(cases[f"drain{d}"], dict(ref, lane_drain=d))
+            self.assertEqual(cases[f"drain{d}"], available()[f"drain{d}"])
+
     def test_prefix(self):
         from .read_channels import available, prefix_schedules
 

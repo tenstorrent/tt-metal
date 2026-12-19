@@ -62,7 +62,7 @@ int main() {
         assert(std::cin.good());
         switch (window) {
             case 64: lane_reuse::plan<64>(lane, groups, records, order); break;
-            case 96: lane_reuse::plan<96>(lane, groups, records, order); break;
+            case 96: lane_reuse::plan<96,DRAIN>(lane, groups, records, order); break;
             case 128: lane_reuse::plan<128>(lane, groups, records, order); break;
             default: assert(false);
         }
@@ -75,7 +75,7 @@ int main() {
 """
 
 
-def verify(cases, bias, skew=0):
+def verify(cases, bias, skew=0, drain=0):
     requests, expected = [], []
     for groups, marks in cases:
         assert len(groups) <= 1776 and len(marks) == 32 and marks[-1] == len(groups)
@@ -90,7 +90,7 @@ def verify(cases, bias, skew=0):
         for lane, indices in enumerate(lanes):
             experts = [groups[i] for i in indices]
             for window in (64, 96, 128):
-                order, hits = lane_order(experts, window)
+                order, hits = lane_order(experts, window, drain if window == 96 else 0)
                 assert sorted(order) == list(range(len(experts)))
                 assert hits == sum(experts[i] == experts[j] for i, j in zip(order, order[2:]))
                 # For each panel find the last iteration that writes any
@@ -115,6 +115,7 @@ def verify(cases, bias, skew=0):
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all",
             "-DMOE_PAIRS=0",
+            f"-DDRAIN={drain}",
             "-DMOE_LANES=3",
             "-DMOE_BALANCE=0",
             "-DNEMO_LANE_PLAN=3",
@@ -151,5 +152,7 @@ def synthetic():
 if __name__ == "__main__":
     for bias in (0, *range(7, 17)):
         verify(synthetic(), bias)
+    for drain in (4, 5, 6):
+        verify(synthetic(), 0, 4, drain)
     for skew in (2, 4, 8):
         verify(synthetic(), 0, skew)

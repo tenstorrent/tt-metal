@@ -215,7 +215,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     print("front us latest", label, latest.median(0).values.round().tolist(), flush=True)
             if prompt.lane_reuse:
                 hits = pipeline_cases.reuse_hits(
-                    ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane
+                    ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane, prompt.lane_drain
                 )
                 actual = ticks[:, 64:112, 31].reshape(len(ticks), 2, 8, 3)
                 assert (actual == torch.tensor(hits)).all(), (actual, hits)

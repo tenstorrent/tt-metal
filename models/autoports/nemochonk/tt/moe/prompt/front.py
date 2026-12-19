@@ -93,6 +93,7 @@ class Prompt:
     lane_bias = 0
     lane_plan = 0
     lane_reuse = 0
+    lane_drain = 0
     prefer_lane = 0
     tilize_latent = False
     packed_split = False
@@ -184,6 +185,7 @@ class Prompt:
         # Leave every smaller bucket and the wide plan on its own path.
         for name in (
             "lane_reuse",
+            "lane_drain",
             "prefer_lane",
             "tilize_latent",
             "packed_split",
@@ -430,6 +432,8 @@ class Prompt:
             assert self.compact_split and self.window == 128 and self.stage_mix == 4
             assert self.shared_prefix in (0, 512, 1024, 1536, 2048) and self.norm_l1 in (0, 24, 32)
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
+        if self.lane_drain:
+            assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
         if self.lane_reuse or self.tilize_latent or self.packed_split:
             assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0

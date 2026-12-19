@@ -170,7 +170,7 @@ def schedules():
     }
 
 
-def lane_order(experts, lookahead):
+def lane_order(experts, lookahead, drain=0):
     """Search unconsumed records directly, without the firmware's link table."""
     pending = list(range(len(experts)))
     previous = [None, None]
@@ -180,9 +180,11 @@ def lane_order(experts, lookahead):
         i = len(order)
         slot = i % 2
         first = pending[0]
-        window = min(lookahead, max(0, len(experts) - 64 - first))
+        remaining = max(0, len(experts) - (8 if drain else 64) - first)
+        window = min(lookahead, remaining)
+        limit = min(40 if drain == 6 else 32, remaining // min(drain, 5)) if drain else window // 2
         pick = first
-        if i - first <= window // 2:
+        if i - first <= limit:
             for j in pending:
                 if j > first + window:
                     break
@@ -210,7 +212,7 @@ def preferred_lanes(groups, skew):
     return lanes
 
 
-def reuse_hits(ids, lookahead, bias, skew=0):
+def reuse_hits(ids, lookahead, bias, skew=0, drain=0):
     """Rebuild the three lists from the actual router choices in creation order."""
     lanes = [[], [], []]
     counts = [0] * 512
@@ -225,4 +227,4 @@ def reuse_hits(ids, lookahead, bias, skew=0):
         for i, e in enumerate(groups):
             phase = i % (3 * bias + 1) if bias else i
             lanes[phase % 3].append(e)
-    return [lane_order(lane, lookahead)[1] for lane in lanes]
+    return [lane_order(lane, lookahead, drain)[1] for lane in lanes]

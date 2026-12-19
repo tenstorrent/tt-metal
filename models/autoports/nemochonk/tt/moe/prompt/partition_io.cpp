@@ -229,7 +229,10 @@ void kernel_main() {
 #ifdef NEMO_LANE_REUSE
     static_assert(NEMO_LANE_PLAN == 3 && rows == 4096 && sum_panels::rows == 128 && MOE_GROUP == 32);
     auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
-    lane_reuse::plan<NEMO_LANE_REUSE>(stream, groups, records, order);
+#ifndef NEMO_LANE_DRAIN
+#define NEMO_LANE_DRAIN 0
+#endif
+    lane_reuse::plan<NEMO_LANE_REUSE, NEMO_LANE_DRAIN>(stream, groups, records, order);
     // The weight RISC invalidates its cache after semaphore 2.
     asm volatile("fence" ::: "memory");
 #endif

@@ -16,10 +16,13 @@ static_assert((2 * slots + 512) * sizeof(uint32_t) <= 8192);
 // 'order' contains halfword offsets relative to the start of the local
 // list. Build a forward chain for each expert. A zero link marks a consumed
 // record; unconsumed links are always strictly positive, including the end.
-template <uint32_t lookahead, typename List, typename Scratch>
+template <uint32_t lookahead, uint32_t drain = 0, typename List, typename Scratch>
 inline void plan(uint32_t lane, uint32_t groups, List records, Scratch order) {
     constexpr uint32_t stride = lane_plan::stride;
-    constexpr uint32_t tail = 64;
+    static_assert(drain == 0 || drain == 4 || drain == 5 || drain == 6);
+    constexpr uint32_t tail = drain ? 8 : 64;
+    constexpr uint32_t cap = drain == 6 ? 40 : 32;
+    constexpr uint32_t slope = drain == 4 ? 4 : 5;
     auto next = order + slots;
     auto head = next + slots;
     for (uint32_t e = 0; e < 512; ++e) {
@@ -38,8 +41,13 @@ inline void plan(uint32_t lane, uint32_t groups, List records, Scratch order) {
         const uint32_t window = remaining < lookahead ? remaining : lookahead;
         const uint32_t prev = last[i & 1];
         const uint32_t candidate = prev < 512 ? head[prev] : groups;
+        // A cache hit may pull a much later result ahead of the next
+        // weighted sum. Contract this displacement independently of
+        // the search radius as the lane approaches its final panels.
+        const uint32_t budget = remaining / slope;
+        const uint32_t limit = drain ? (budget < cap ? budget : cap) : window / 2;
         const uint32_t pick =
-            candidate < groups && candidate <= first + window && i - first <= window / 2 ? candidate : first;
+            candidate < groups && candidate <= first + window && i - first <= limit ? candidate : first;
         const uint32_t offset = (pick + 1) * stride;
         const uint32_t expert = records[offset];
         order[i] = offset;
