@@ -56,8 +56,6 @@ from .vllm_batched_config import (
     LOOKUP_N,
     MAX_USERS,
     NPIDX,
-    PFT,
-    PFT_MAX,
     PSEED,
     RELSNAP,
     SAMPLE,
@@ -160,11 +158,9 @@ class GptOssBatchedDFlashForCausalLM(
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._pft = {} if PFT else None
         self._idx_pending = (
             {}
-        )  # (DEFIDX) slot -> prompt length whose lookup index is still to build  # (DFLASH_PF_TRACE) suffix bucket -> traced resumed prefill state
-        self._pft_capturing = self._pft_on = False
+        )  # (DEFIDX) slot -> prompt length whose lookup index is still to build
         self._phys = list(range(USERS))  # state slot -> drafter cache
         self._props = [None] * USERS  # state slot -> RetainedProposal
         # state slot -> the plugin verifies none of its drafts (a request with penalties): it commits one token a step
@@ -235,8 +231,6 @@ class GptOssBatchedDFlashForCausalLM(
             self._seed_round_inputs()
             self._capture()
             logger.info(f"gpt-oss batched DFlash: round traces captured (lanes {sorted(self._lanes)})")
-            if PFT and getattr(self, "_pft", None):
-                self._pft_record()
         for dw, name, ph in held:  # (DFLASH_KVX: back to the cache)
             getattr(dw, name).deallocate(True)
             object.__setattr__(dw, name, ph)
@@ -481,21 +475,9 @@ class GptOssBatchedDFlashForCausalLM(
                 raise RuntimeError("gpt-oss batched DFlash: DFLASH_SWR needs DFLASH_NO_BATCHED_PREFILL=1")
             self._swr.ctx = (getattr(self, "_swr_ctx", None) or {}).get(reqs[0][0])
         try:
-            if (
-                PFT
-                and SWR
-                and not batched
-                and n_cached > 0
-                and 0 in sel
-                and S_tok <= PFT_MAX
-                and getattr(self, "_pft", None) is not None
-                and (S_tok in self._pft or not self._traced())
-            ):
-                out = self._pft_call(tokens, page_table, last[0], n_cached, sel[0], kwargs.get("kv_cache"))
-            else:
-                out = super(GptOssDFlashForCausalLM, self).prefill_forward_single_user_text(
-                    tokens, page_table, user_id, last_token_idx, *args, **kwargs
-                )
+            out = super(GptOssDFlashForCausalLM, self).prefill_forward_single_user_text(
+                tokens, page_table, user_id, last_token_idx, *args, **kwargs
+            )
         finally:
             for i in hooks:
                 model.layers[i].capture_input = None

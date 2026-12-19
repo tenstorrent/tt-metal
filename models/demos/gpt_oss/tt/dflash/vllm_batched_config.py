@@ -209,8 +209,6 @@ _PF_SPLIT = (
     os.environ.get("DFLASH_PF_SPLIT", "0") == "1"
 )  # fresh prompts: exact fresh bucket + resumed rest (pf_split.py)
 DEFIDX = os.environ.get("DFLASH_DEFER_INDEX", "1") == "1"  # build a prompt's lookup index behind its prefill dispatch
-PFT = os.environ.get("DFLASH_PF_TRACE", "0") == "1"  # traced resumed prefills (suffix buckets <= PFT_MAX)
-PFT_MAX = int(os.environ.get("DFLASH_PF_TRACE_MAX", "4096"))
 SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "1") == "1"  # snapshots in a prompt's last ring blocks too
 SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "8192"))  # snapshot spacing away from a prompt's end
 SWR_TAIL = int(os.environ.get("DFLASH_SWR_TAIL", "4096"))

@@ -975,10 +975,7 @@ class Model:
             # first allocated after a trace was recorded can sit in the trace's scratch memory: every replay then
             # overwrites it and every later hit emits garbage)
             fresh = os.environ.get("DFLASH_APC_FRESH", "1") == "1"
-            pin = getattr(self, "_pft_in", None)  # (a traced resumed prefill: persistent inputs, dflash/vllm_batched)
-            if pin is not None:
-                fresh = False
-            rg = pin["rg"] if pin is not None else (None if fresh else getattr(self, "_rope_rm", None))
+            rg = None if fresh else getattr(self, "_rope_rm", None)
             if rg is None:
                 rg = tuple(
                     ttnn.to_layout(m, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -988,39 +985,28 @@ class Model:
                     self._rope_rm = rg
             top = self.rope_setup.cos_matrix_prefill.shape[2]
             rep_ = ttnn.ReplicateTensorToMesh(self.mesh_device)
-            idx = (
-                pin["idx"]
-                if pin is not None
-                else ttnn.from_torch(
-                    _torch.clamp(_torch.arange(S0, S0 + seq_len, dtype=_torch.int32), max=top - 1)[None],
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=self.mesh_device,
-                    mesh_mapper=rep_,
-                )
+            idx = ttnn.from_torch(
+                _torch.clamp(_torch.arange(S0, S0 + seq_len, dtype=_torch.int32), max=top - 1)[None],
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                mesh_mapper=rep_,
             )
             _n0 = self.mesh_device.num_program_cache_entries()
             rope_mats = [
                 ttnn.reshape(ttnn.embedding(idx, m, layout=ttnn.TILE_LAYOUT), [1, 1, seq_len, m.shape[-1]]) for m in rg
             ]
             _apf.PCD["rope"] = self.mesh_device.num_program_cache_entries() - _n0
-            if pin is None:
-                idx.deallocate(True)
+            idx.deallocate(True)
             # (one persistent device tensor, rewritten in place: SDPA keys its programme on the tensor attribute)
-            host_t = (
-                None
-                if pin is not None
-                else ttnn.from_torch(
-                    _torch.tensor([S0], dtype=_torch.int32),
-                    dtype=ttnn.int32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    mesh_mapper=rep_,
-                )
+            host_t = ttnn.from_torch(
+                _torch.tensor([S0], dtype=_torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=rep_,
             )
-            start_t = pin["start"] if pin is not None else (None if fresh else getattr(self, "_chunk_start_t", None))
-            if pin is not None:
-                pass
-            elif start_t is None:
+            start_t = None if fresh else getattr(self, "_chunk_start_t", None)
+            if start_t is None:
                 start_t = ttnn.to_device(host_t, self.mesh_device)
                 if not fresh:
                     self._chunk_start_t = start_t
