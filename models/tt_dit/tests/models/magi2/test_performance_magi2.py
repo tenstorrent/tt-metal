@@ -31,6 +31,7 @@ from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2C
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
+    CLIP_FLOOR_IMAGES,
     MESH,
     PROMPT,
     PROMPT2,
@@ -260,10 +261,6 @@ STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_e
               "preview_denoise_s", "refiner_setup_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
 
 
-# Mean CLIP floor with reference images: the samples' prompts (written for those images) end on close-ups that CLIP
-# scores low against their core caption (e.g. 22.9 on the last frame of a clip that follows the prompt); the first
-# frame must match <Figure 1> instead (FIRST_FRAME_PCC).
-CLIP_FLOOR_IMAGES = 25.0
 FIRST_FRAME_PCC = 0.5
 
 
