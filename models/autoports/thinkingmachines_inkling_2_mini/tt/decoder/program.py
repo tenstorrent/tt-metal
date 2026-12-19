@@ -146,6 +146,10 @@ def descriptor(
             if k
             not in (
                 "INK_BYTE_KV",
+                "INK_NINTH_BIT",
+                "INK_OFFSET_KV",
+                "INK_PIPE_BYTES",
+                "INK_WIDE_BYTES",
                 "INK_FLOAT_ATTN",
                 "INK_TYPED_PLANES",
                 "INK_HEAD_PLANES",

@@ -1,4 +1,4 @@
-Current item: return expansion clocks and comparison counts on distinct pages | started 2026-12-19 00:47:26 UTC | next: test complete tiled attention on folded projections | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: integrate tiled long prefill and the ninth correction bit | started 2026-12-19 00:48:30 UTC | next: compare all 32K route sets with the untiled schedule | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2975,3 +2975,7 @@ The scaled WO scan (.00089 CPU h) found 6 under-range coefficients out of 169869
 At 0a1c1d43ddc (.0232 device h), the four extra tiled prefill options including the cross-boundary fix now pass every aligned, unaligned and single-position test through 1048575. At 32768 + 2048 they measured 55.869 ms global and 3.908 ms local vs 178.654 / 8.695 ms without scheduling. Also measured no effect of changing bit zero on normal E5M9 RHS words across all four chips, all 30720 signed finite normal prefixes, identity and dense inputs, ordinary and eight-plane products.
 
 The expansion probe d3f0c39c41f (.0021 device h before recovery) had one result tensor. The generic-op validator requires at least two tensors and stopped the run before any measurements. Return two independent pages for timings and mismatch counts, also checking the launch processed 331776 lanes per chip in each configuration. Keep all per-element checks. Estimate .02 h to update and .006 h to verify.
+
+#### Tiled wide attention and compact expansion options
+
+Estimate .04 h integration and .06 h device. The 0a1c1d43ddc block check measured 55.869 ms with final 32K + 2048 tiled prefill at a global visit. Eight global visits in the last 2048-token chunk at that length plus forty local visits at 3.908 ms each would spend about .603 s in attention. Compare this with the prior measured stage and require identical routes and logits with the corresponding full-history control. Propagate both the offset and ninth bit options to writers and readers, guarantee six physical matrices per page on every hybrid group using either flag, and reject incompatible partial schedules.

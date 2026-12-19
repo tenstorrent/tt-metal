@@ -10,7 +10,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import paired_cache, paired_visits, visit_schedule
+from ..decoder.variants import paired_cache, paired_visits, visit_schedule, wide_attention_options
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -187,14 +187,9 @@ class Workspace:
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
             **({"precise_tau": True} if "INK_PRECISE_TAU" in self.variant else {}),
-            **(
-                {"float_options": ("cache", "store", "aligned", "exp8", "cast", "mop", "double", "rel", "ahead")}
-                if paired and "INK_WIDE_FLOAT_PIPE" in self.variant
-                else {}
-            ),
+            **wide_attention_options(self.variant, paired),
             **({"paired": True} if paired else {}),
             **({"half_wo": True} if "INK_HALF_WO" in self.variant else {}),
-            **({"byte_kv": True} if paired and "INK_BYTE_KV" in self.variant else {}),
             **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
         )
         projection = None

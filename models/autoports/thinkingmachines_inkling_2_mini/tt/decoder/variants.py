@@ -15,6 +15,11 @@ VARIANTS = (
     "INK_LIGHT_LATE",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
+    "INK_NINTH_BIT",
+    "INK_OFFSET_KV",
+    "INK_PIPE_BYTES",
+    "INK_WIDE_BYTES",
+    "INK_WIDE_FLOAT_TILED",
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
     "INK_WIDE_FLOAT_PIPE",
@@ -273,6 +278,27 @@ def float_history(variant):
     return active
 
 
+BYTE_OPTIONS = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES")
+
+
+def wide_attention_options(variant, paired):
+    """Propagate the same physical layout to wide prefill and fused decode."""
+    options = {}
+    if not paired:
+        return options
+    if "INK_WIDE_FLOAT_PIPE" in variant:
+        stages = ("cache", "store", "aligned", "exp8", "cast", "mop", "double", "rel", "ahead")
+        if "INK_WIDE_FLOAT_TILED" in variant:
+            stages += ("tile", "bias", "fold", "cross")
+        options["float_options"] = stages
+    if "INK_BYTE_KV" in variant:
+        options["byte_kv"] = True
+        options["ninth_bit"] = "INK_NINTH_BIT" in variant
+        options["offset_kv"] = "INK_OFFSET_KV" in variant
+        options["byte_options"] = tuple(key for key in ("wide", "pipe") if "INK_" + key.upper() + "_BYTES" in variant)
+    return options
+
+
 def paired_visits(variant):
     """Choose whole groups of six visits, matching the hybrid buffer mapping."""
     lengths = {
@@ -291,6 +317,14 @@ def paired_visits(variant):
         raise ValueError("The paired schedule extends the fixed FP16 KV path")
     if "INK_BYTE_KV" in variant and (not selected or "INK_FLOAT_ATTN" not in variant or "INK_LIGHT_LATE" in variant):
         raise ValueError("Byte corrections require precise paired attention with a uniform compute schedule")
+    if "INK_BYTE_KV" not in variant and any(k in variant for k in BYTE_OPTIONS):
+        raise ValueError("Compact expansion options require the six-plane layout")
+    if "INK_BYTE_KV" in variant and {"INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"}.intersection(variant):
+        raise ValueError("Alternate transfer layouts do not accept compact corrections")
+    if "INK_WIDE_FLOAT_TILED" in variant and not {"INK_WIDE_FLOAT_PIPE", "INK_PRECISE_TAU"}.issubset(variant):
+        raise ValueError("Tiled scores require the full pipeline and Q28 tau")
+    if "INK_TINY_HEADS" in variant and "INK_TYPED_PLANES" in variant:
+        raise ValueError("The matrix row MOP requires 32 by 32 tiles")
     return selected[0] if selected else 0
 
 
@@ -333,6 +367,7 @@ def visit_schedule(variant, visit):
         "INK_TYPED_PLANES",
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",
+        "INK_WIDE_FLOAT_TILED",
         "INK_MOE_PLANES",
         "INK_MOE_CACHE",
         "INK_MOE_AHEAD",

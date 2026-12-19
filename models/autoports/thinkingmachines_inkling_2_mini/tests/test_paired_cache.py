@@ -5,7 +5,14 @@
 import unittest
 from types import SimpleNamespace
 
-from ..tt.decoder.variants import cache_planes, float_history, paired_cache, paired_visits, visit_schedule
+from ..tt.decoder.variants import (
+    cache_planes,
+    float_history,
+    paired_cache,
+    paired_visits,
+    visit_schedule,
+    wide_attention_options,
+)
 from ..tt.roofline import decode
 
 
@@ -49,6 +56,28 @@ class TestPairedCache(unittest.TestCase):
         for keys in ((), ("INK_PAIR_ALL",), ("INK_PAIR_THREE", "INK_HALF_QKV"), ("INK_PAIR_SIX", "INK_PAIR_FIRST")):
             with self.assertRaises(ValueError):
                 visit_schedule(fixed + keys, 0)
+
+    def test_compact_schedule(self):
+        base = self.base + ("INK_FLOAT_ATTN", "INK_PAIR_ALL")
+        opts = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES")
+        for opt in opts:
+            with self.assertRaises(ValueError):
+                paired_visits(base + (opt,))
+        compact = base + ("INK_BYTE_KV",) + opts
+        for layout in ("INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"):
+            with self.assertRaises(ValueError):
+                paired_visits(compact + (layout,))
+        fixed = compact + ("INK_WIDE_FLOAT_TILED", "INK_WIDE_FLOAT_PIPE")
+        with self.assertRaises(ValueError):
+            paired_visits(fixed)
+        fixed += ("INK_PRECISE_TAU",)
+        self.assertEqual(paired_visits(fixed), 48)
+        self.assertEqual(wide_attention_options(fixed, False), {})
+        selected = wide_attention_options(fixed, True)
+        self.assertTrue(selected["byte_kv"] and selected["ninth_bit"] and selected["offset_kv"])
+        self.assertEqual(selected["byte_options"], ("wide", "pipe"))
+        self.assertEqual(len(selected["float_options"]), 13)
+        self.assertEqual(selected["float_options"][-4:], ("tile", "bias", "fold", "cross"))
 
     def test_byte_cache(self):
         raw = SimpleNamespace(shape=(12 * 9232, 128))
