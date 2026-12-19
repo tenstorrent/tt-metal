@@ -403,6 +403,36 @@ inline void sdpa_read(
         }
 #endif
         unsigned absolute_page = plan.page(i);
+#ifdef INK_PROBE_KEY_HELPER
+#if !defined(INKLING_SDPA) || !defined(INKLING_DUAL_KV) || !defined(INK_SAT_BYTES) || !defined(INK_HEAD_CACHE)
+#error "The diagnostic helper requires compact cached heads and a separate V reader"
+#endif
+        if (get_arg_val<uint32_t>(grid.coord_offset + workers)) {
+            // Probe-only extension after the 72 owner coordinates. Each
+            // request grants exactly one full CB21 handoff to the helper.
+            keys.reserve_back(32);
+            noc_semaphore_inc(grid.remote(workers + 1, get_semaphore(2 + (worker / 16) % 2)), 1);
+            if (plan.relative(i)) {
+                rel.reserve_back(4);
+                for (unsigned j = 0; j < 4; ++j) {
+                    int delta = static_cast<int>(pos - absolute_page * 128) - static_cast<int>(32 * j);
+                    unsigned profile = (delta < 0 || delta > 1054) ? 1055 : delta;
+                    noc_async_read(profiles.get_noc_addr(profile), rel.get_write_ptr() + j * 2048, 2048);
+                }
+                noc_async_read_barrier();
+            }
+            auto received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+            noc_semaphore_wait_min(received, i + 1);
+            if (i + 1 == plan.count) {
+                noc_semaphore_set(received, 0);
+            }
+            keys.push_back(32);
+            if (plan.relative(i)) {
+                rel.push_back(4);
+            }
+            continue;
+        }
+#endif
         unsigned p = ids[absolute_page];
         for (unsigned term = 0; term < kv_terms; ++term) {
             keys.reserve_back(16);

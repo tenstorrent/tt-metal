@@ -51,12 +51,55 @@ def build(
     float_ring=False,
     extra=(),
     clocks=False,
+    key_mode=None,
+    witness=None,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
     xy = [p.x | (p.y << 8) for p in physical]
     compute = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4)
     compute.enable_trisc2_rvv = True
+
+    flags = (
+        ([("INKLING_SDPA", "1")] if sdpa else [])
+        + ([("INKLING_TIMING", "1")] if timing else [])
+        + ([("INKLING_CHUNK", "1")] if contiguous else [])
+        + ([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
+        + ([("INKLING_FAST_DECODE", "1")] if fast else [])
+        + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
+        + ([("INKLING_TEAM_REDUCE", "1")] if teams and fixed else [])
+        + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
+        + ([("INKLING_DUAL_KV", "1")] if dual and fixed else [])
+        + ([("INKLING_LOW_WO", "1")] if low_wo else [])
+        + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else [])
+        + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
+        + ([("INK_LOW_REL", "1")] if low_rel else [])
+        + ([("INK_PAIRED_ATTN", "1")] if paired else [])
+        + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])
+        + ([("INK_FLOAT_RING", "1")] if float_ring else [])
+        + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
+        + [(key, "1") for key in extra]
+        + ([("INK_ATTN_CLOCKS", "1")] if clocks else [])
+    )
+    buffers = attention_buffers(
+        cores,
+        fixed=fixed,
+        low_gate=low_gate,
+        paired=paired,
+        float_ring=float_ring,
+        tiny_heads="INK_TINY_HEADS" in extra,
+        cache_heads="INK_HEAD_CACHE" in extra,
+        prefetch_heads="INK_PREFETCH_HEAD_PLANES" in extra,
+    )
+    scope, sem_count, helpers = cores, 2, []
+    if key_mode is not None:
+        from .key_support import setup
+
+        if not (full and sdpa and fixed and dual and fast) or contiguous:
+            raise ValueError("Key helpers support only global fixed-split dual-reader decode")
+        flags.append(("INK_PROBE_KEY_HELPER", "1"))
+        scope, helper_xy, helpers = setup(mesh, cores, xy, batch, key_mode, flags, pos, pages, kv, witness, buffers)
+        sem_count = 4
 
     def stage(name, cfg, tensors):
         args = [t.buffer_address() for t in tensors]
@@ -67,31 +110,18 @@ def build(
                 args.append(len(routes))
                 args.extend(int.from_bytes(bytes(r), "little") for r in routes)
         runtime = [(c, [i, batch, int(full), *args]) for i, c in enumerate(coords)]
+        if key_mode is not None and name != "writer":
+            for i, (_, row) in enumerate(runtime):
+                row.append(int(key_mode))
+                if name == "reader":
+                    row.append(helper_xy[(i // 32) * 16 + i % 16] if i < 64 else 0)
         return kernel(
             f"../attention/probe_{name}.cpp",
             cores,
             tensors,
             cfg,
             runtime,
-            defines=([("INKLING_SDPA", "1")] if sdpa else [])
-            + ([("INKLING_TIMING", "1")] if timing else [])
-            + ([("INKLING_CHUNK", "1")] if contiguous else [])
-            + ([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
-            + ([("INKLING_FAST_DECODE", "1")] if fast else [])
-            + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
-            + ([("INKLING_TEAM_REDUCE", "1")] if teams and fixed else [])
-            + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
-            + ([("INKLING_DUAL_KV", "1")] if dual and fixed else [])
-            + ([("INKLING_LOW_WO", "1")] if low_wo else [])
-            + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else [])
-            + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
-            + ([("INK_LOW_REL", "1")] if low_rel else [])
-            + ([("INK_PAIRED_ATTN", "1")] if paired else [])
-            + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])
-            + ([("INK_FLOAT_RING", "1")] if float_ring else [])
-            + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
-            + [(key, "1") for key in extra]
-            + ([("INK_ATTN_CLOCKS", "1")] if clocks else []),
+            defines=flags,
         )
 
     return ttnn.ProgramDescriptor(
@@ -99,23 +129,15 @@ def build(
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pos, pages, kv, profiles]),
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out, gated]),
             stage("compute", compute, []),
+            *helpers,
         ],
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(
-                cores,
-                fixed=fixed,
-                low_gate=low_gate,
-                paired=paired,
-                float_ring=float_ring,
-                tiny_heads="INK_TINY_HEADS" in extra,
-                cache_heads="INK_HEAD_CACHE" in extra,
-                prefetch_heads="INK_PREFETCH_HEAD_PLANES" in extra,
-            ),
+            *buffers,
             *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],
-        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
+        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, scope, 0) for i in range(sem_count)],
     )
 
 
@@ -176,7 +198,12 @@ def check(
     ninth_bit=False,
     offset_kv=False,
     cache_capture=None,
+    key_mode=None,
 ):
+    if key_mode is not None and not (
+        byte_kv and ninth_bit and offset_kv and cache_capture is not None and cache_capture.get("words")
+    ):
+        raise ValueError("Key helper diagnostics require packed SAT words and an exact capture")
     if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
         raise ValueError("The selected correction format requires a byte cache or its expanded reference")
     if byte_kv or byte_reference:
@@ -307,6 +334,11 @@ def check(
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch + (72 if clocks else 0), 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
+    diagnostic = tensors.copy()
+    witness = None
+    if key_mode is not None:
+        witness = upload(torch.zeros(64 * 2 * 32, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+        diagnostic.append(witness)
     desc = build(
         mesh,
         batch,
@@ -329,8 +361,10 @@ def check(
         precise_history=precise_history,
         float_ring=float_ring,
         extra=extra,
+        key_mode=key_mode,
+        witness=witness,
     )
-    ttnn.generic_op(tensors, desc)
+    ttnn.generic_op(diagnostic, desc)
     ttnn.synchronize_device(mesh)
 
     def host(t):
@@ -343,17 +377,23 @@ def check(
         spread.transfer(kv, compact, n_pages, n_pages, paired=True)
     if correction_physical:
         spread.transfer(kv, compact, n_pages, n_pages, paired=True, byte_kv=byte_kv)
+    exact_words = cache_capture is not None and cache_capture.get("words", False)
     if byte_kv:
         # Compare the packed high words before stripping their metadata
         # for the numeric checks and comparison with the expanded control.
         if ninth_bit:
+            physical_words = []
             for rank, tensor in enumerate(ttnn.get_device_tensors(compact)):
                 physical_cache = ttnn.to_torch(tensor).contiguous().view(n_pages, 6, 128, 128)
+                if exact_words:
+                    physical_words.append(physical_cache.view(torch.int16))
                 for u, p in zip(rows, tokens, strict=True):
                     page = int(pages[0 if contiguous else u, p // 128])
                     packed = physical_cache[page, :4, p % 128].view(torch.int16)
                     raw_words = values[rank, 12:16, u].bfloat16().view(torch.int16)
                     torch.testing.assert_close(raw_words, packed, atol=0, rtol=0)
+            if exact_words:
+                cache_capture["packed"] = torch.stack(physical_words)
             # Even the diagnostic rows for inactive users can contain
             # metadata. Keep all those rows in the control comparison.
             words = values[:, 12:16].bfloat16().view(torch.int16)
@@ -370,6 +410,13 @@ def check(
     if cache_capture is not None:
         cache_capture["cache"] = cached.bfloat16().view(torch.int16)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
+    if exact_words:
+        cache_capture["history"] = updated.view(torch.int32)
+    if witness is not None:
+        from .key_support import check_samples
+
+        lookup = edge.page_table(pages) if correction_physical else logical
+        check_samples(witness, cache_capture["packed"], lookup, positions, batch, key_mode, extra)
     inactive = [i for i in range(batch) if i not in rows]
     if not contiguous:
         for u in inactive:
@@ -434,6 +481,8 @@ def check(
     if sdpa:
         outputs = host(gated).view(4, 72, 24, 32, 32)
         torch.testing.assert_close(outputs, outputs[:, :1].expand_as(outputs), rtol=0, atol=0)
+        if exact_words:
+            cache_capture["gated"] = outputs[:, 0].bfloat16().view(torch.int16)
         assert torch.count_nonzero(outputs[:, 0, :, inactive]) == 0
         if low_wo:
             high, low = outputs[:, 0].split(16, dim=2)
@@ -459,6 +508,7 @@ def check(
         # The current position is the first on its page. Replays always read the previous page's ring.
         assert tokens[0] % 128 == 0
         timed_options = dict(
+            key_mode=key_mode,
             extra=extra,
             timing=True,
             fixed=fixed,
@@ -478,6 +528,17 @@ def check(
         )
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
+        if exact_words:
+            cache_capture["us"] = us
+            # Re-enter after timed trace replays to check all credits and
+            # the output words after multiple launches on the same page.
+            ttnn.generic_op(diagnostic, desc)
+            ttnn.synchronize_device(mesh)
+            replay = host(gated).view_as(outputs)
+            torch.testing.assert_close(replay.view(torch.int32), outputs.view(torch.int32), rtol=0, atol=0)
+            torch.testing.assert_close(
+                host(raw).view_as(updated).view(torch.int32), cache_capture["history"], rtol=0, atol=0
+            )
         floor = (
             batch
             * (measured_position if full else min(measured_position, 1023))

@@ -1,4 +1,4 @@
-Current item: measure the actual new prompt work on the live short SWE requests | started 2026-12-19 07:11:13 UTC | next: review probes and audit the first completed trial | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: stage a key expansion timing comparison while the short SWE pair runs | started 2026-12-19 07:12:22 UTC | next: review the ordered expert probe and audit completed tasks | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2184,3 +2184,7 @@ Choose the pinned launcher option for 128-token retention in the next coupled se
 The [CPU allocator replay](tools/retention.py) repeats the proof with the six groups and original Request and KVCacheManager classes. Supply the two-task attempt with `--copies 2` for four histories or omit the attempt for capacity tests. Both checks reproduced the figures above with TTNN imports guarded. This is an allocator simulation with lockstep turns, not a wall-clock prediction for the scheduler.
 
 The staged launcher test and per-bucket schedule test passed. The original scratch package missed the standalone geometry dependency, fixed by copying it into that package. Since disabling the device plugin also disables automatic platform inference, full engine CLI construction is reserved for the device job. The pinned CacheConfig parser alone returned 0 by default and 128 with the option. No running process was changed. Staging, reproduction and analysis .044 h.
+
+**Key expansion experiment.** The isolated helper uses four 64 KiB K slots for two owners. The reader fetches the stable positions and page tables directly, waits for each owner's first publication credit and fetches each K tile once. PACK expands the compact codes in place. The writer requires owner credit and a NoC barrier before signaling CB21 readiness. V remains unchanged. No extra persistent storage. Run expanded and compact baselines and inactive and active helpers from the same binary. Require exact context and gate terms as well as raw sample pages including the reused slot. Cover 4K, 32K, a 1M endpoint with all page addresses, ragged, idle, short and 16×32K. All changes to shared headers are guarded by a standalone probe define.
+
+Offline 20 processor compilations, 64 descriptor cases, 438 progress simulations, 231,924 addresses and 262,144 K words passed. Actual .23 agent h vs .5–.8 estimated, plus .014 h review. Estimate .02–.05 h device when available. The compact-to-expanded global timing difference is 291.077 µs per B1 32K visit. Seek 73–116 µs back on each of four visits, keeping the deployed six-plane storage.
