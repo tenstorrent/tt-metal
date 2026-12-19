@@ -114,6 +114,8 @@ static_assert(!FUSED_E2E || (TOPK_XL_FIRST_CHUNK < 32 && TOPK_XL_NUM_CHUNKS <= 3
 static_assert(
     !COPY_ONLY || (INDEX_OP_ROW_MAJOR && TOPK_XL_SORT_MODE == 0 && !FUSED_REDUCE && !FUSED_E2E && !TOPK_XL_REINIT_AFTER_COPY),
     "the copy-only mode runs no sort, merge or index step");
+// Only the copy-only mode fits a 16-bit Dest: every other step works on 32-bit fused words.
+static_assert(COPY_ONLY || is_fp32_dest_acc_en, "the sort, merge and index steps need a 32-bit Dest");
 
 // The early-exit column sort is the one sort the compute API does not pair with a
 // dummy SrcB valid: it returns before anything consumes the operand.
@@ -655,7 +657,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             // Nothing else reprograms the copy MOP, so the init runs once, as the
             // unpack side's does. The copy writes every lane (inactive ones as -inf),
-            // so it needs no Dest scrub.
+            // so it needs no Dest scrub here; the exit scrub still runs.
             ckernel::_llk_math_topk_xl_copy_init_(math_format);
         }
         else
@@ -805,6 +807,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         topk_xl_scrub_dest();
     }
+    else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+    {
+        // The copy init left datacopy's address modes, so set up the SFPU's for the scrub.
+        // PACK_ISOLATE skips it: MATH wrote no Dest there, and with no math-pack sync the
+        // scrub would overlap PACK's TILE_LOOP and slow it (Dest port contention).
+        _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
+        topk_xl_scrub_dest();
+    }
 }
 
 #endif // LLK_TRISC_MATH
@@ -859,7 +869,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if constexpr (COPY_ONLY)
                     {
-                        // Each chunk's copy lands where its input tiles sit in L1.
+                        // Each chunk's copy lands in buffer_Res at its input tile's (r,c,t) slot.
                         for (std::uint32_t c = 0; c < TOPK_XL_NUM_CHUNKS; c++)
                         {
                             if constexpr (sync_with_math)

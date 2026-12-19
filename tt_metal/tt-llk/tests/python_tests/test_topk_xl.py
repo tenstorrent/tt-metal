@@ -259,6 +259,11 @@ def _variant_kwargs(
     # 32-bit input does unpack_to_dest (is_32bit_input), while bf16 goes
     # through SrcA then the MATH A2D datacopy.
     is_32bit = formats.input_format.is_32_bit()
+    # Sort, merge and index work on 32-bit fused words, and a 32-bit input unpacks
+    # straight to Dest, so only the bf16 copy-only mode fits a 16-bit Dest.
+    assert dest_acc == DestAccumulation.Yes or (
+        copy_only and not is_32bit
+    ), "only the bf16 copy-only mode runs on a 16-bit Dest"
     # Unused dummy tile, but it is declared with the input format, so its dtype has
     # to follow it or the stimuli packer is handed a mislabeled tensor.
     src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[formats.input_format])
