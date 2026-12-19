@@ -1,0 +1,31 @@
+# Float32 datacopy through unpack_to_dest with a column broadcast over several tiles.
+# On Blackhole _llk_unpack_A_ also hands math a SrcB bank per such tile, which the perf stand-ins must mirror;
+# the Wormhole datacopy sets that dvalid itself. Quasar's fuser does not take this combination.
+
+supported_archs: ["wormhole", "blackhole"]
+
+dest_acc: true
+
+operands:
+  - name: "input_A"
+    tile_dims: [[32, 32]]
+    dims: [128, 128]
+    format: "Float32"
+  - name: "datacopy_out"
+    tile_dims: [[32, 32]]
+    dims: [128, 128]
+    format: "Float32"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_tiles: [1, 4]
+        in0: "input_A"
+        operation: "Datacopy"
+        unpacker: "UnpackerA"
+        broadcast_type: COL
+        unpack_to_dest: all
+    pack:
+      - output: "datacopy_out"
+        block_tiles: [1, 4]
+        packer: "Packer"
