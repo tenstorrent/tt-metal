@@ -77,6 +77,11 @@ constexpr bool H_DIRECT = NCT("h_direct") != 0;
 // xf_split: the hub multicasts xf tiles 0..31 from NCRISC and 32..63 from BRISC (both NOCs, as moe_layer's xm);
 // consumers wait for 2 increments
 constexpr bool XF_SPLIT = NCT("xf_split") != 0;
+// conv_early: HC cores read their conv inputs at GO (else after the mix's h stage, ~36 us at B=1, then a DRAM
+// round trip under the weight stream). wo_after_xf (wo_late): the wo reads go out after xf has landed, so they do
+// not load the NOC during the hub's xf multicast.
+constexpr bool CONV_EARLY = NCT("conv_early") != 0;
+constexpr bool WO_AFTER_XF = NCT("wo_after_xf") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -634,10 +639,16 @@ void kernel_main() {
         while (!MixPoll::ge(SEM_GO, 1)) {
             mp.poll();
         }
+        if constexpr (CONV_EARLY) {
+            cb_reserve_back(cb_pcs, 9);
+            cb_reserve_back(cb_pcw, 12);
+            nconv = read_conv_inputs(idx, nt);
+        }
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
         chain_read(SEM_TWP, P_CWP, &mp, [&] {
             read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, mp);
         });
+        stamp<cb_ts>(7);  // wp reads flushed
         if constexpr (!WO_LATE) {
             cb_reserve_back(cb_wo, 64);
             chain_read(SEM_TWO, P_CWO, &mp, [&] { read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp); });
@@ -645,9 +656,11 @@ void kernel_main() {
         while (!mp.done()) {
             mp.poll();
         }
-        cb_reserve_back(cb_pcs, 9);
-        cb_reserve_back(cb_pcw, 12);
-        nconv = read_conv_inputs(idx, nt);
+        if constexpr (!CONV_EARLY) {
+            cb_reserve_back(cb_pcs, 9);
+            cb_reserve_back(cb_pcw, 12);
+            nconv = read_conv_inputs(idx, nt);
+        }
     } else if constexpr (Role::hub) {
         cb_reserve_back(cb_hcst, 12);
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
@@ -755,6 +768,11 @@ void kernel_main() {
         if constexpr (Role::hc && WO_LATE) {
             // wo (needed only by the out-proj, ~40 us later) after wp: the projection starts on wp alone; xf is
             // taken as soon as it lands, between the wo chunks
+            if constexpr (WO_AFTER_XF) {
+                while (!xf) {
+                    try_xf();
+                }
+            }
             cb_reserve_back(cb_wo, 64);
             const uint32_t tsz = get_tile_size(cb_wo), p0 = get_arg_val<uint32_t>(7);
             const InterleavedAddrGenFast<true> g{
