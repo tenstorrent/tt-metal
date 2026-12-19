@@ -237,6 +237,13 @@ uint32_t ring_pair_mux_link(const std::vector<uint32_t>& pair_links, uint32_t li
  *     full block boundaries. The kernel iterates over all encapsulating full
  *     blocks but skips tiles outside the slice.
  *
+ * Row scatter (dim 2, fused matmul only, RS_SCATTER_ROWS):
+ *   A single [1, 1, M, N] matrix; device d keeps rows d * M / ring_size ... of the
+ *   sum, all columns. The chunk iteration is the same; within a chunk, slice s is
+ *   the chunk's tiles in every full block column whose rows fall in slice s,
+ *   taken from the MM core rows that hold them (rows of those cores outside the
+ *   slice are ghost tiles).
+ *
  * Fusion signaling (MM -> RS):
  *   The matmul dataflow kernel responsible for writing output on each core
  *   (either dm_in0_sender.cpp or dm_in1_sender_out.cpp) increments a semaphore on the RS
@@ -376,9 +383,13 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
         (input_tensor_shape.rank() == 2)
             ? ttnn::experimental::ccl::reduce_scatter_map_2d_to_4d(dim)
             : ttnn::experimental::ccl::reduce_scatter_map_nd_to_4d(input_tensor_shape, dim);
+    // Dim 2 (rows) is the fused matmul's row scatter: one [1, 1, M, N] matrix, each device keeping M / ring_size rows.
+    const bool scatter_rows = normalized_dim == 2;
     TT_FATAL(
-        normalized_dim == 3,
-        "strided_reduce_scatter_async ring implementation only supports scattering on dim 3 (width), but got {}",
+        normalized_dim == 3 || (scatter_rows && mm_fused_op_signaler.has_value() && input_tensor_B == 1 &&
+                                input_tensor_C == 1 && !fused_ternary_scalar.has_value()),
+        "strided_reduce_scatter_async ring implementation scatters on dim 3 (width), or on dim 2 (rows) for a fused "
+        "matmul's single [1, 1, M, N] output without the fused addcmul; got dim {}",
         normalized_dim);
     // When the fused matmul hands its output over through a rolling L1 window, the input tensor is
     // only mm_window_blocks M blocks tall, so its height describes the window, not the data being
@@ -389,7 +400,8 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
 
     const uint32_t slice_C = input_tensor_C;
     const uint32_t slice_Ht = input_tensor_Ht;
-    const uint32_t slice_Wt = input_tensor_Wt / ring_size;
+    // A row slice spans the full width.
+    const uint32_t slice_Wt = scatter_rows ? input_tensor_Wt : input_tensor_Wt / ring_size;
 
     // MM blocking parameters
     const uint32_t mm_block_ht_val = mm_block_ht;
@@ -497,6 +509,11 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     }
     if (output_is_sharded) {
         writer_compute_defines["OUTPUT_IS_SHARDED"] = "1";
+    }
+    if (scatter_rows) {
+        reader_compute_defines["RS_SCATTER_ROWS"] = "1";
+        writer_compute_defines["RS_SCATTER_ROWS"] = "1";
+        reduce_compute_defines["RS_SCATTER_ROWS"] = "1";
     }
     if (fuse_rs_addcmul) {
         reader_compute_defines["FUSE_RS_ADDCMUL"] = "1";

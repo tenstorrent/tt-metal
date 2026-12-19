@@ -44,7 +44,7 @@ void bind_minimal_matmul_strided_reduce_scatter_async(nb::module_& mod) {
               tile-padded (see prepare_weight_for_concatenated_input in models/tt_dit/utils/tensor.py)
               so that prefix_padded_K + suffix_padded_K == weight_padded_K.
             * :attr:`weight_tensor` (ttnn.Tensor): multi-device weight tensor
-            * :attr:`dim` (int): scatter dimension for reduce-scatter
+            * :attr:`dim` (int): scatter dimension for reduce-scatter: 3 (columns, N / ring_size per device) or 2 (rows, M / ring_size per device; M a multiple of 32 * ring_size, no fused addcmul)
             * :attr:`multi_device_global_semaphore`: global semaphores for reduce-scatter
             * :attr:`reduce_scatter_core_grid_offset` (ttnn.CoreCoord): Core grid offset for the reduce-scatter operation
 

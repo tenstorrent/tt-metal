@@ -415,6 +415,127 @@ def test_minimal_matmul_strided_reduce_scatter_async(
     )
 
 
+# dim=2: the reduce-scatter along the rows (device d keeps rows d * M / ring ... of the sum, all columns). The
+# configs cover slices aligned with the matmul's core rows (12x8 grid) and slices that straddle core rows with ghost
+# rows past M (12x6 grid: 6 tile rows per core over 32 tile rows), with and without the rolling L1 window, and a
+# MAGI-2-like shape (N = 3072 on the 12x8 grid). `rows`: the row counts run in turn on one program (the row count is
+# a runtime arg when num_workers_per_link is explicit).
+ROW_SCATTER_CONFIGS = [
+    pytest.param(
+        dict(K=512, N=3072, grid=(12, 8), blocks=(128, 128, 256), workers=3, rows=(1024,)),
+        id="aligned_12x8",
+    ),
+    pytest.param(
+        dict(K=512, N=1536, grid=(12, 6), blocks=(64, 128, 128), workers=3, rows=(1024, 2048)),
+        id="straddle_12x6_rows_free",
+    ),
+    pytest.param(
+        dict(K=1536, N=3072, grid=(12, 8), blocks=(128, 256, 256), workers=3, rows=(2048, 4096), sub=(2, 2)),
+        id="magi2_like_12x8_rows_free",
+    ),
+]
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("num_links", [2], ids=["2link"])
+@pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
+@pytest.mark.parametrize("cfg", ROW_SCATTER_CONFIGS)
+@pytest.mark.parametrize("mm_window_blocks", [None, 2], ids=["dram", "window2"])
+@pytest.mark.parametrize("rs_mode", ["fused", "separate"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring)],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+@pytest.mark.skipif(is_wormhole_b0(), reason="Blackhole 12x10 grid configs")
+def test_minimal_matmul_strided_reduce_scatter_rows(
+    mesh_device, num_links, cluster_axis, cfg, mm_window_blocks, rs_mode, topology
+):
+    """The fused matmul + reduce-scatter along the rows (dim=2) against torch; rs_mode="separate" times the matmul and
+    reduce_scatter_minimal_async on the rows for comparison."""
+    if rs_mode == "separate" and mm_window_blocks is not None:
+        pytest.skip("the window is a fused-op option")
+    dram = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    block_m, block_k, block_n = cfg["blocks"]
+    sub_h, sub_w = cfg.get("sub", (1, 1))
+    for M in cfg["rows"]:
+        run_minimal_matmul_strided_reduce_scatter_impl(
+            mesh_device,
+            M,
+            cfg["K"],
+            cfg["N"],
+            2,  # dim
+            num_links,
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            dram,
+            dram,
+            dram,
+            topology=topology,
+            num_iters=2,
+            num_workers_per_link=cfg["workers"],
+            mm_block_m=block_m,
+            mm_block_k=block_k,
+            mm_block_n=block_n,
+            subblock_h=sub_h,
+            subblock_w=sub_w,
+            mm_core_grid=ttnn.CoreCoord(*cfg["grid"]),
+            chunk_width_in_mm_blocks=1,
+            rs_mode=rs_mode,
+            cluster_axis=cluster_axis,
+            mm_window_blocks=mm_window_blocks,
+            allowed_pcc=0.9995,
+        )
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring)],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+@pytest.mark.parametrize(
+    "M, addcmul, expected_error_message",
+    [
+        pytest.param(1056, False, "to be a multiple of ring_size", id="rows_not_divisible"),
+        pytest.param(1024, True, "fused addcmul supports dim=3 only", id="addcmul_rejected"),
+    ],
+)
+@pytest.mark.skipif(is_wormhole_b0(), reason="Blackhole 12x10 grid configs")
+def test_minimal_matmul_strided_reduce_scatter_rows_rejected(
+    mesh_device, topology, M, addcmul, expected_error_message, expect_error
+):
+    """dim=2 needs M / ring_size to be whole tiles and has no fused addcmul."""
+    dram = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    with expect_error(RuntimeError, expected_error_message):
+        run_minimal_matmul_strided_reduce_scatter_impl(
+            mesh_device,
+            M,
+            512,
+            1536,
+            2,  # dim
+            2,
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            dram,
+            dram,
+            dram,
+            topology=topology,
+            mm_block_m=64,
+            mm_block_k=128,
+            mm_block_n=128,
+            subblock_h=1,
+            subblock_w=1,
+            mm_core_grid=ttnn.CoreCoord(12, 6),
+            chunk_width_in_mm_blocks=1,
+            cluster_axis=0,
+            addcmul_scalar=0.5 if addcmul else None,
+            check_correctness=False,
+        )
+
+
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize("num_links", [2], ids=["2link"])
 @pytest.mark.parametrize(

@@ -62,6 +62,11 @@ void kernel_main() {
 #endif
     const uint32_t slice_Ht_per_core = ttnn::runtime_length::div_up(slice_Ht, mm_cores_y);
     const uint32_t mm_M_unit_blocks_per_core = ttnn::runtime_length::div_up(slice_Ht_per_core, mm_block_ht);
+#ifdef RS_SCATTER_ROWS
+    // Row scatter: each slice is slice_Ht / ring_size rows of the full width (slice_Wt), from every N block.
+    const uint32_t rows_per_slice = slice_Ht / ring_size;
+    constexpr uint32_t mm_N_full_blocks_per_slice = (slice_Wt + mm_N_full_block_wt - 1) / mm_N_full_block_wt;
+#endif
 
     const uint32_t batch_size = input_tensor_B;
     const uint32_t last_mm_core_idx = mm_cores_y - 1;
@@ -98,8 +103,13 @@ void kernel_main() {
                 slice_idx += direction ? -1 : 1;
                 for (uint32_t i = 1; i < ring_size; i++) {
                     const uint32_t actual_slice_idx = wrap_slice_idx(slice_idx, direction, ring_size);
+#ifdef RS_SCATTER_ROWS
+                    const auto row_cores =
+                        get_row_slice_cores(actual_slice_idx, rows_per_slice, slice_Ht_per_core, mm_cores_y);
+#else
                     const uint32_t mm_N_full_blocks_per_slice =
                         get_slice_N_block_info(actual_slice_idx, slice_Wt, mm_N_full_block_wt).first;
+#endif
 #ifdef FUSE_RS_ADDCMUL
                     const bool is_final_ring_step = (i == ring_size - 1);
 #endif
@@ -108,7 +118,11 @@ void kernel_main() {
                          chunk_piece_idx++) {
                         uint32_t tile_row_in_mm_M_unit_block = 0;
                         uint32_t chunk_col_in_tiles = 0;
+#ifdef RS_SCATTER_ROWS
+                        uint32_t mm_core_idx = row_cores.first;
+#else
                         uint32_t mm_core_idx = 0;
+#endif
 
                         get_next_tile_coordinates(
                             tile_row_in_mm_M_unit_block,
@@ -122,7 +136,11 @@ void kernel_main() {
                             chunk_col_in_tiles,
                             mm_core_idx,
                             effective_advance_by_tiles,
+#ifdef RS_SCATTER_ROWS
+                            row_cores.last,
+#else
                             last_mm_core_idx,
+#endif
                             effective_subchunk_size,
                             effective_chunk_width_in_tiles);
 
