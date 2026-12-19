@@ -58,6 +58,7 @@ def check(mesh, args, record=None):
         full_depth=args.full_depth,
         half="INK_HALF_QKV" in args.variant,
         signs="INK_QKV_SIGNS" in args.variant,
+        half_wo="INK_HALF_WO" in args.variant,
     )
     if args.dense_planes > 1:
         from ..controller.planes import configure as configure_dense

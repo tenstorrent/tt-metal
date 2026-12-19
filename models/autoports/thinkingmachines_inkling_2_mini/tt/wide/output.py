@@ -12,6 +12,10 @@ MASK_MODES = ("INK_WO_MASK_BLOCK", "INK_WO_MASK_PAIR", "INK_WO_MASK_WAVE")
 def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
     extra = [] if low is None else [low]
     flags = [("INKLING_LOW_WO", "1")] if extra else []
+    if "INK_HALF_WO" in variant:
+        if not (local and extra):
+            raise ValueError("Half WO needs both input terms and local masks")
+        flags.append(("INK_HALF_WO", "1"))
     modes = [k for k in MASK_MODES if k in variant]
     overlap = "INK_WO_MASK_PIPE" in variant
     if len(modes) > 1 or ((modes or overlap) and not local):

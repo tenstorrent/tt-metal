@@ -4,7 +4,7 @@
 
 import torch
 
-from ..packing import projection
+from ..packing import output, projection
 
 
 def expand_projection(packed, planes):
@@ -57,19 +57,39 @@ def validate_half(w, variant):
         raise ValueError("Scaled binary16 requires two activation terms and local QKV masks")
 
 
-def half_weights(packed):
+def half_weights(packed, shift=15):
     if not torch.equal(packed.bfloat16().float(), packed):
         raise ValueError("Expected BF16 checkpoint weights")
-    scaled = packed * 32768.0
+    scaled = packed * (2.0**shift)
     normal = scaled.masked_fill(scaled.abs() < 2**-14, 0)
     words = normal.half()
     if not torch.equal(normal, words.float()) or not torch.isfinite(words).all():
-        raise ValueError("Scaled QKV weights are out of range")
+        raise ValueError("Scaled projection weights are out of range")
     return words.view(torch.bfloat16)
 
 
-def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False, signs=False):
+def configure_output(net, checkpoint):
+    import ttnn
+
+    from .weights import put
+
+    for index, w in enumerate(net.weights):
+        params = checkpoint.layer(index, experts=None)
+        matrices = []
+        for rank in range(4):
+            packed = output(params, rank)
+            if net.signs and rank % 2:
+                packed.neg_()
+            matrices.append(half_weights(packed, shift=16))
+        w["o"] = put(net.mesh, matrices, tile=True)
+        w["half_wo"] = True
+        ttnn.synchronize_device(net.mesh)
+
+
+def split_qkv(net, checkpoint, planes, *, full_depth=False, half=False, signs=False, half_wo=False):
     """Expand the first six or all 24 physical matrices, retaining controllers."""
+    if half_wo:
+        configure_output(net, checkpoint)
     if planes == 1 and not (half or signs):
         return
     if (half or signs) and planes != 1:

@@ -36,6 +36,7 @@ VARIANTS = (
     "INK_QKV_PAIR",
     "INK_QKV_LOAD",
     "INK_HALF_MLP",
+    "INK_HALF_WO",
     "INK_LANE_QKV",
     "INK_FOLD_QKV",
     "INK_LOCAL_CTRL",
@@ -201,6 +202,15 @@ def schedule(variant, rows):
         required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
         if not required.issubset(variant) or "INK_LIGHT_LATE" in variant:
             raise ValueError("Signed QKV requires lane partials across all visits")
+    if "INK_HALF_WO" in variant:
+        required = {"INK_LOCAL_WO", "INKLING_LOW_WO", "INK_FLOAT_ATTN", "INK_PAIR_ALL"}
+        if not required.issubset(variant) or {
+            "INK_TINY_HEADS",
+            "INK_WO_MASK_PIPE",
+            "INK_WO_FOLD",
+            "INK_LIGHT_LATE",
+        }.intersection(variant):
+            raise ValueError("Scaled WO needs paired attention and ordinary local masks")
     if "INK_HALF_MLP" in variant:
         required = {
             "INK_SIX_QKV",

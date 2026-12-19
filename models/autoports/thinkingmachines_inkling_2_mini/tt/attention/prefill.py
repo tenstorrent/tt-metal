@@ -59,6 +59,7 @@ def run(
     direct=(),
     float_options=(),
     precise_tau=False,
+    half_wo=False,
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
@@ -144,6 +145,8 @@ def run(
         and tuple(capture.shape)[-2:] == tuple(out.shape)[-2:]
     ):
         raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
+    if half_wo and not (wide and float_attn and low_wo is not None):
+        raise ValueError("Scaled gated output requires paired wide attention")
     if byte_options and not (byte_kv and wide and set(byte_options).issubset({"pipe", "wide"})):
         raise ValueError("Select compact wide attention for byte options")
     if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
@@ -266,6 +269,7 @@ def run(
             direct=direct,
             float_options=float_options,
             precise_tau=precise_tau,
+            half_wo=half_wo,
             byte_kv=byte_kv,
             byte_reference=byte_reference,
             ninth_bit=ninth_bit,

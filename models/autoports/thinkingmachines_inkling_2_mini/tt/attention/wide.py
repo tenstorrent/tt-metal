@@ -56,6 +56,7 @@ def launch(
     direct=(),
     float_options=(),
     precise_tau=False,
+    half_wo=False,
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
@@ -181,6 +182,8 @@ def launch(
             flags.append(("INK_FLOAT_CASTS", "1"))
         if "store" in float_options:
             flags.append(("INK_STORE_PLANES", "1"))
+        if half_wo:
+            flags.append(("INK_HALF_WO", "1"))
         if byte_kv:
             flags.append(("INK_BYTE_KV", "1"))
         if "wide" in byte_options:

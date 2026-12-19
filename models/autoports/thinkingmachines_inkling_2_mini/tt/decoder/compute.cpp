@@ -153,6 +153,13 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
                 continue;
             }
 #endif
+#ifdef INK_HALF_WO
+            if (!qkv) {
+                save(
+                    dst + off, add(mul(read(src + off), splat(0x1p-27f)), mul(read(src + off + 512), splat(0x1p-34f))));
+                continue;
+            }
+#endif
             save(dst + off, add(read(src + off), read(src + off + 512)));
         }
     }

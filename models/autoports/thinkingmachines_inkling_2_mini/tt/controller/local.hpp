@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../kernels/gemm.hpp"
+#ifdef INK_HALF_WO
+#include "../attention/half.hpp"
+#endif
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
@@ -104,6 +107,11 @@ inline void local_projection([[maybe_unused]] bool initialize = true, unsigned f
 #endif
     constexpr bool blocked = Quad && (block_down || block_wo);
     matmul_block_init<blocked || Pair>(X, S, 0, Pair ? 2 : blocked ? 4 : 1, 1, 1);
+#ifdef INK_HALF_WO
+    if constexpr (X == 3 && K == 24) {
+        attn::half_inputs();
+    }
+#endif
     tile_regs_acquire();
     for (unsigned k = 0; k < K; k += Block) {
         x.wait_front((k + Block) * Rows);

@@ -100,6 +100,8 @@ class Workspace:
         index = VISITS[visit]
         save = index % 6 == 0
         raw, kv, ah, mh = cache
+        if w.get("half_wo", False) != ("INK_HALF_WO" in self.variant):
+            raise ValueError("WO weight format mismatch")
         if w.get("half_mlp", False) != ("INK_HALF_MLP" in self.variant):
             raise ValueError("W13 and router precision mismatch")
         paired = paired_cache(self.variant, visit, raw, kv)
@@ -191,6 +193,7 @@ class Workspace:
                 else {}
             ),
             **({"paired": True} if paired else {}),
+            **({"half_wo": True} if "INK_HALF_WO" in self.variant else {}),
             **({"byte_kv": True} if paired and "INK_BYTE_KV" in self.variant else {}),
             **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
         )

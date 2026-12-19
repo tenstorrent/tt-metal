@@ -28,6 +28,12 @@ inline void combine(DataflowBuffer& pair, DataflowBuffer& out, unsigned tiles) {
             continue;
         }
 #endif
+#ifdef INK_HALF_WO
+        if constexpr (!QKV) {
+            save(dst + j, add(mul(read(src + j), splat(0x1p-27f)), mul(read(src + j + tiles * 1024), splat(0x1p-34f))));
+            continue;
+        }
+#endif
         save(dst + j, add(read(src + j), read(src + j + tiles * 1024)));
     }
 #endif

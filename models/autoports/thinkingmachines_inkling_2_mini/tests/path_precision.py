@@ -208,6 +208,7 @@ def run(mesh, args):
         full_depth=True,
         half="INK_HALF_QKV" in args.variant,
         signs="INK_QKV_SIGNS" in args.variant,
+        half_wo="INK_HALF_WO" in args.variant,
     )
     routers(net, ckpt, args.route_planes)
     if "INK_HALF_MLP" in args.variant:

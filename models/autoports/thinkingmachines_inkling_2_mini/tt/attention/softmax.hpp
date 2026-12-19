@@ -3,6 +3,9 @@
 #pragma once
 #include "prologue_compute.hpp"
 #include "sdpa.hpp"
+#ifdef INK_HALF_WO
+#include "../kernels/half_pair.hpp"
+#endif
 
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 namespace ink::attn {
@@ -159,7 +162,11 @@ inline Vec reconstruct_gate(Vec high, const uint16_t* low) {
 }
 #endif
 inline void store_context(uint16_t* dst, Vec y, unsigned low_offset) {
-#ifdef INK_CONTEXT_RNE
+#ifdef INK_HALF_WO
+    // |V| <= sqrt(128). Sigmoid gating and convex combination
+    // cannot increase the bound. Use the extra exponent range here.
+    rv::store_pair<11, 18, 4>(dst, y, low_offset);
+#elif defined(INK_CONTEXT_RNE)
     auto high = __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(y), 16, __RISCV_VXRM_RNE, lanes);
     __riscv_vse16_v_u16m2(dst, high, lanes);
 #ifdef INKLING_LOW_WO

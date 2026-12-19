@@ -90,6 +90,9 @@ void kernel_main() {
 #else
     matmul_block_init(0, 60);
 #endif
+#ifdef INK_HALF_WO
+    ink::attn::half_inputs();
+#endif
 #endif
     for (unsigned start = 0; start < blocks; start += wave) {
         x.wait_front(pitch * 24);

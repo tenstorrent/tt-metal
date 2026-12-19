@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#ifdef INK_HALF_QKV
+#include "../kernels/half_pair.hpp"
+#endif
 #include "../controller/down.hpp"
 #ifdef INK_LOCAL_CTRL
 #include "../controller/local.hpp"

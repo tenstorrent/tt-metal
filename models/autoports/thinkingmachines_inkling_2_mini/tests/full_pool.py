@@ -55,7 +55,15 @@ def check_pack(model):
 def run(mesh, flags):
     ckpt = Checkpoint(CHECKPOINT)
     net = Backbone(mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in flags, signs="INK_TP_SIGNS" in flags)
-    split_qkv(net, ckpt, 1, full_depth=True, half="INK_HALF_QKV" in flags, signs="INK_QKV_SIGNS" in flags)
+    split_qkv(
+        net,
+        ckpt,
+        1,
+        full_depth=True,
+        half="INK_HALF_QKV" in flags,
+        signs="INK_QKV_SIGNS" in flags,
+        half_wo="INK_HALF_WO" in flags,
+    )
     configure(net, ckpt, 8 if "INK_ROUTE_SUM" in flags else 1)
     if "INK_HALF_MLP" in flags:
         from ..tt.moe.input_format import configure as configure_half
