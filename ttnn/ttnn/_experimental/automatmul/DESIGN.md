@@ -14684,6 +14684,42 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.92 NAT21 open items: the row gather's hang root-caused (not landed), the row writes' door term, to_layout's two modes (NAT21, 2026-12-19)
+
+**NAT21-3, the row gather hang: root cause.** NAT19's row assembly (amm_rm.h block_gather, branch tcheda/automatmul-nat20
+c1908545880; never on the head) finds its block row as `bi = m0 / rows_t` with `m0 = tile0 / NF` and `tile0` the writer's
+absolute output start (mm2d_program: `out_start = (ont0 + x pcn) / q + (mt0 + y nob pcm) NFo`) and `rows_t` the block's
+own tile rows (pcm, or rows_last on the last block row). It is the block row's index only when the chunk starts at tile
+row 0 and the block is a full one. In a chunked plan's second chunk (rm_m2048: mt0 = 28, pcm 3) bi runs from 9 past the
+chunk's block rows (12), so `CX[bi N + o]` / `CY[...]` read past the constexpr core tables: the segments and the FULL /
+FREE semaphore increments go to garbage coordinates, and every owner waits forever for its N increments (Galaxy 296517,
+296592, 296670: every chunked rm_m2048 with the gather hung; one-chunk plans ran). The same index is wrong on a last
+block row with rows_last < pcm (bi = m0 / rows_last), and bj = n0 / W on a column chunk (nt0 > 0). The fix would be the
+chunk-relative indices from the host (block row = (m0 - mt0) / pcm, column = (n0 - nt0) / pcn, as defines or runtime
+args). Not done: the gather stays out (§2.82 "Landing (b)"): it was slower wherever it ran (296592: dt_up 215.9 k vs
+196.1 k ticks without it, m1000 62.6 k vs 47.5 k), and the race harness misses its free-side plant (RM_GPLANT=2). §4
+NAT21-3 closed on this record.
+
+**NAT21-1, the row writes' door term.** cost2d::rm_bank_conflict_ns (§2.82 "Price") charges each write a full GDDR row
+cycle in banks holding two or more rows in flight. GDDR1's Galaxy probe 296529 refutes that premise (the controller
+hides cross-stream reopens: far8 1.02-1.035 measured where 2.06 was predicted; rows_locality_cycles returns 0 on
+tcheda/automatmul-gddr1 63bcb5f7ef2), so its fit to 296287 / 296146 (3.68 / 4.05 ns priced, 4.02 / 4.35 measured) is not
+evidence for it. The NoC-side candidate: the busiest link into a door column. With every writer core sending its rows
+evenly to the eight doors, a 64 B posted write is two flits, and the link into a NoC1 door at column 0 from column 1
+carries that door's traffic plus the west cores' traffic to the column-9 door of the same row: 170 of 110 writers'
+(dt_up) and 190 of 120 (m2048's chunk) -> 3.09 / 3.17 cycles a request a door against 3.26 / 3.52 measured; on NoC0 the
+busiest link (column 0, south) gives 5.0 (scratchpad/nat21/link.py). The deciding probe: the same dt_up row-major plan
+with its writers on NoC0 (tr 0) and NoC1 (tr 1): the link term predicts 5.0 vs 3.09 cycles a request, the bank term the
+same rate. The residual 5-10 % above the link: the parking-lot shares (noc::rr_shares) at the column's merges. Until the
+probe, the priced term stays (it lands within 8 % and orders every measured cell right).
+
+**NAT21-2, to_layout's two modes.** The tiled route's ttnn.to_layout after our op measured 62.6 or 117.9 us on m2048
+inside one run (ABBA records 556.1 / 500.8 for the chain) and 27.4 or 62.2 us on dt_up across runs; to_layout alone and
+our own calls are stable to 0.1 %. Candidates: the relative bank-local placement of the tiled input and the row-major
+output (the allocator gives each trace capture its own addresses), or the clock (the chain's to_layout runs at the
+matmul's DVFS point). The probe: the chain with a filler allocation of k x 2 KB before the to_layout output (k = 0..15)
+and the clock pinned (§1 pinned-clock API), one ABBA per k. Not priced (the planner has no addresses).
+
 ### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
 
 Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
@@ -18586,7 +18622,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
   term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
   per core, so its 64 B perm writes are likely under-priced the same way).
-- **NAT21-3 (2026-12-19, §2.82 "Landing (b)"): NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
+- **NAT21-3 (closed 2026-12-19 by §2.92: root cause = absolute block-row index in a chunk; not landed). Was: NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
   nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
   is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
   cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
