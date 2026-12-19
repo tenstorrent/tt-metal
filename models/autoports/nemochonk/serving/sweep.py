@@ -114,6 +114,7 @@ def flags(args):
         "gdp_input",
         "gdp_history",
         "window_kv",
+        "resident_options",
         "gdp_wide_gate",
     ):
         if getattr(args, name, None):
@@ -411,6 +412,7 @@ def run(base, args, stats, ids):
                 "gdp_input",
                 "gdp_history",
                 "window_kv",
+                "resident_options",
                 "gdp_wide_gate",
                 "local_plans",
                 "protect_gdp",

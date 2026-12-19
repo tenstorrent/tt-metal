@@ -397,6 +397,11 @@ def interleave_options(parser):
         help="Historical index pages per worker to read before a distributed bitmap scan",
     )
     parser.add_argument(
+        "--resident-options",
+        type=million_scan.resident_options,
+        help="Comma-separated modifiers for the four-group scan from " + ", ".join(million_scan.RESIDENT_OPTIONS),
+    )
+    parser.add_argument(
         "--million-scan",
         choices=million_scan.MODES,
         help="Transport and cutoff schedule for BF16 million-token attention",
@@ -695,6 +700,8 @@ def options(argv=None):
         parser.error("--tp-packets requires --tp-history 8")
     if args.tp_history and not (args.bf16_million and args.stripe_decode and args.users == 1):
         parser.error("--tp-history requires --bf16-million --stripe-decode and one user")
+    if args.resident_options and args.million_scan not in million_scan.RESIDENT_MODES:
+        parser.error("--resident-options requires a resident --million-scan")
     if args.million_scan and not args.bf16_million:
         parser.error("--million-scan requires --bf16-million")
     if args.bf16_million and not args.dual:
@@ -871,6 +878,7 @@ def weight_environment(args):
         **({"NEMO_TP_PACKETS": "1"} if getattr(args, "tp_packets", False) else {}),
         **({"NEMO_TP_HISTORY": str(args.tp_history)} if getattr(args, "tp_history", None) else {}),
         NEMO_MILLION_SCAN=getattr(args, "million_scan", None) or "striped",
+        NEMO_RESIDENT_OPTIONS=getattr(args, "resident_options", None) or "",
     )
 
 

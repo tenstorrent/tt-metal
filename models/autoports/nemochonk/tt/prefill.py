@@ -271,8 +271,8 @@ class Prefill:
                             million_scan.configure(pair.stage, "paired_adjacent")
                         elif model.bf16_million:
                             scan = os.environ.get("NEMO_MILLION_SCAN", "striped")
-                            million_scan.configure(pair.stage, scan)
-                            if scan in ("buffered_rolling_adjacent", "fused_buffered_adjacent"):
+                            million_scan.configure(pair.stage, scan, os.environ.get("NEMO_RESIDENT_OPTIONS") or None)
+                            if pair.stage.relay_depth == 3:
                                 from .moe.ahead import workspace
 
                                 assert model.bucket == 1

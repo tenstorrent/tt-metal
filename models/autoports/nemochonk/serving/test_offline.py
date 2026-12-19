@@ -129,6 +129,55 @@ class Offline(unittest.TestCase):
                 self.assertEqual(getattr(stage, "local_pilot", False), ring)
                 self.assertEqual(getattr(stage, "aligned_loaders", False), ring)
 
+    def test_resident_options(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+
+        from ..tt import million_scan
+        from .sweep import flags
+
+        base = ["--users", "1", "--context", "1048576", "--bf16-million", "--dual", "--million-scan"]
+        for name in ("resident_twin_adjacent", "resident_pool_adjacent"):
+            for b in range(1, 16):
+                features = ("early", "bins", "order", "buffer")
+                text = ",".join(key for i, key in enumerate(features) if b & (1 << i))
+                opt, _ = offline.resolve(["prompt", *base, name, "--resident-options", text, "--", "data"])
+                env = launch.weight_environment(opt)
+                self.assertEqual(env["NEMO_RESIDENT_OPTIONS"], text)
+                self.assertEqual(env["NEMO_MILLION_SCAN"], name)
+                argv = flags(opt)
+                self.assertEqual(argv[argv.index("--resident-options") + 1], text)
+                st = SimpleNamespace(
+                    long_shards=6,
+                    early_stream=True,
+                    multicast_after=32768,
+                    pilot_carry=True,
+                    pilot_tail=81920,
+                    sample_threshold=4,
+                    detach_at=3456,
+                    relay_depth=1,
+                )
+                million_scan.configure(st, name, text)
+                self.assertEqual(st.relay_depth, 3 if b & 8 else 1)
+                self.assertEqual(
+                    (st.resident_early, st.resident_bins, st.tail_order), (bool(b & 1), bool(b & 2), bool(b & 4))
+                )
+                self.assertTrue(st.window_stream and st.key_masks and st.resident_four and st.idle_bins)
+                self.assertTrue(st.handoff_tail and st.rank_window and st.feed_ahead and st.twin_pack and st.hit_path)
+                self.assertEqual(st.rolling_edges, "both")
+                self.assertEqual(getattr(st, "pilot_pool", False), name == "resident_pool_adjacent")
+        for name, value in (
+            ("striped", "bins"),
+            ("paired_adjacent", "early"),
+            ("resident_twin_adjacent", ""),
+            ("resident_pool_adjacent", "bins,bins"),
+            ("resident_twin_adjacent", "missing"),
+        ):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                launch.options([*base, name, "--resident-options", value])
+        self.assertEqual(launch.weight_environment(launch.options([]))["NEMO_RESIDENT_OPTIONS"], "")
+
     def test_peers(self):
         from ..tt.million_scan import peer_packets
 

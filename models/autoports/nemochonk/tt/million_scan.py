@@ -68,7 +68,18 @@ def peer_packets(destinations, peers):
     return [(xy, xy, 1) for xy in peers]
 
 
-def configure(stage, mode):
+RESIDENT_MODES = ("resident_twin_adjacent", "resident_pool_adjacent")
+RESIDENT_OPTIONS = ("early", "bins", "order", "buffer")
+
+
+def resident_options(value):
+    pieces = value.split(",")
+    if len(set(pieces)) != len(pieces) or not set(pieces).issubset(RESIDENT_OPTIONS):
+        raise ValueError("Choose each resident option at most once from " + ", ".join(RESIDENT_OPTIONS))
+    return value
+
+
+def configure(stage, mode, options=None):
     if mode not in MODES:
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
@@ -77,8 +88,19 @@ def configure(stage, mode):
         # The sampled prefix tiles share a read queue. The ordered
         # refinement and all 2048 returned indices stay unchanged.
         stage.pilot_pool = stage.pilot_lanes = True
-    if mode in ("resident_twin_adjacent", "resident_pool_adjacent"):
-        # Pair the four-group score kernel with its one-deep sender.
+    if options is not None:
+        if mode not in RESIDENT_MODES:
+            raise ValueError("Resident modifiers require four-group attention")
+        # Only the six-shard score kernel uses these options. Preserve
+        # the order of all later refinement and rank-selection passes.
+        mods = resident_options(options).split(",")
+        stage.resident_early = "early" in mods
+        stage.resident_bins = "bins" in mods
+        stage.tail_order = "order" in mods
+        if "buffer" in mods:
+            stage.relay_depth = 3
+    if mode in RESIDENT_MODES:
+        # Pair four-group scoring with the twin packer.
         stage.resident_four = stage.twin_pack = True
         stage.feed_ahead = stage.idle_bins = stage.hit_path = True
     if mode in ("pooled_twin_adjacent", "resident_twin_adjacent", "resident_pool_adjacent"):
