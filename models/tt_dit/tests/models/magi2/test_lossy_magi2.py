@@ -58,7 +58,7 @@ CANDIDATES = {
             "preview_cache": _cache(residual_diff_threshold=thr, max_warmup_steps=w, max_continuous_cached_steps=mc,
                                     taylorseer_order=o)  # fmt: skip
         }
-        for thr in (0.03, 0.05, 0.08, 0.12, 0.2)
+        for thr in (0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.2)
         for w in (4, 10)
         for mc in (1, 2, 3)
         for o in (0, 1, 2)
