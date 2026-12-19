@@ -268,6 +268,10 @@ def main():
                         r(st[92, 0, 2]),
                     )
                 )
+                print(
+                    "    HC wp flushed min/max %d/%d, HC h max %d, hub xf mcast %d"
+                    % (r(st[HC, 0, 7].min()), r(st[HC, 0, 7].max()), r(st[HC, 0, 13].max()), r(st[HUB, 1, 3]))
+                )
             np.save(
                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs", f"gdn_layer_ts_B{B}.npy"), ts
             )
