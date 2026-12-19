@@ -481,6 +481,9 @@ inline std::vector<Mcast> program_mcasts(const tt::tt_metal::ProgramDescriptor& 
                     out.push_back(std::move(m));
                 }
             } else if (a.size() > 5) {
+                if (defs.contains("AMM_SP_ROLE") && a.size() > 9 && a[9] != 0) {
+                    continue;  // SPM10 (DESIGN 2.93): a sparse multicast receiver in the in0 kernel (rt 9): no multicast
+                }
                 const uint32_t ci = in0.at(base);
                 Mcast m;
                 m.noc = *noc, m.src = src, m.rect = rect(a, 2), m.what = at;
@@ -525,9 +528,16 @@ inline std::optional<Violation> handshake_violation(const tt::tt_metal::ProgramD
             if (skip || kd.compile_time_args.size() <= 17 || kd.compile_time_args[17] == 0) {
                 continue;
             }
+            // SPM10 (DESIGN 2.93): AMM_SP_ROLE: the sparse multicast's receivers run this kernel too (rt 9 = 1), naming
+            // their sender by rt 2 / 3
+            const bool role = std::any_of(kd.defines.begin(), kd.defines.end(),
+                                          [](const auto& d) { return d.first == "AMM_SP_ROLE"; });
             std::set<std::pair<uint32_t, uint32_t>> cores;
             for (const auto& [cc, a] : kd.runtime_args) {
-                if (!a.empty()) {
+                if (role && a.size() > 9 && a[9] != 0) {
+                    any_rcv = true;
+                    groups[{a[2], a[3]}].insert({uint32_t(cc.x), uint32_t(cc.y)});
+                } else if (!a.empty()) {
                     cores.insert({uint32_t(cc.x), uint32_t(cc.y)});
                 }
             }
