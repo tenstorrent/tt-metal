@@ -324,3 +324,28 @@ peer (each head waits for every chip's previous partials), so a partial never la
 
 Per step at B=1: 32 x 32.0 + 4 x 39.2 + 28 x (17.1 + 32.6) + 8 x ~21 + 418 = ~3.16 ms (DRAM floor; context adds the
 MQA KV reads).
+
+## Prefill: served compiles and batched rows (framework agent)
+**Post-warm-up compiles** (served_warm classes 2-4). Causes: the last-token `ttnn.slice` at row T-1 (slice keys its
+program on the start: one program per prompt length) and `logits_rows`' `ttnn.concat` (its program hash carries an
+input-aliasing signature; one zero tensor repeated for absent rows made each set of present slots a new program).
+NEMOCHONK_PREFILL_RTLAST (default since 203d0c1): head read over all rows + EntryCopy of row T-1 (runtime index),
+distinct persistent zero rows, both warmed by warm_prefill. Job warmcheck (5f4ba2d, tests/prefill_warmcheck.py: served
+flags, 1M, the adapter's warm-up order, the B=1 / B=16 bench pattern and served_warm's 123 post-warm-up prefill calls
+replayed): after warm-up 0 new programs and 0 re-captures (54 programs / 35 re-captures with the slice path); hidden
+bit-identical. Remaining: one re-capture at the first decode after warm-up (the adapter's second warm-up pass runs
+after the decode capture); class 1 (37 programs at the first served B=16 decode) does not reproduce off-server.
+
+**Batched rows** (NEMOCHONK_PREFILL_BATCH=1, opt-in): prefill_batch3 (bf12ffc) 6 rows 634 -> 335 ms, but not
+bit-identical (logits KL 0.8-6.7e-3, one greedy flip); pad rows never reach the caches (unowned blocks unchanged).
+prefill_batch_diag (c433b85): block 0's mixer output is identical; the first difference is FFN 0's input at bf16
+rounding (all-reduce: direct one-shot below 512 KB per chip vs ring), amplified by MoE routing. NEMOCHONK_PREFILL_ROWINV=1
+(opt-in, 095e683 + MoE c420fe0): ring all-reduce at every size, T-independent matmul K blocking (DenseFFN, MoE).
+Pending: pbatch_rowinv3. Also pending: the per-row mixer slice at offset o is keyed on o (a program per offset).
+
+## Decode B=16 inactive rows (rc_decode3)
+test_decode_step's inactive phase (free-running, odd rows -1 one step then resumed) failed its KL max < 0.05 bound at
+one position for fused (0.114) and sel24 (0.112 fused / 0.294 interim); interim 0.009. Main decode-vs-prefill accuracy
+fused == interim (KL mean 0.0015). Not comparable past greedy splits: tests/decode_inactive_ab.py (teacher-forced;
+(b) odd rows -1 vs (a) all active bit for bit, paused rows' GDP state and MQA KV / indexer blocks unchanged, determinism,
+cross-variant KL; interim / fused / qlnx): job inactive_ab2 (ca6e9b9), pending.
