@@ -761,7 +761,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   test_non_uniform_seeding passes. In parallel (CPU only), a feasibility check of the card's other text benchmarks
   (Terminal Bench 4.1, NL2Repo, FrontierCode-AA, AutomationBench-AA, APEX Agents, HealthBench Professional) for a
   subset that fits the ~4 h left after that.
-- 19:00Z other card benchmarks checked (CPU only, nothing sent to the model): only Terminal-Bench 4.1 (card 21.2,
+- 18:17Z other card benchmarks checked (CPU only, nothing sent to the model): only Terminal-Bench 4.1 (card 21.2,
   cited from Artificial Analysis; public tag v4.1.0, Harbor + mini-swe-agent, programmatic verifier) and NL2Repo
   (51.7; ~200 turns per task, harness settings unstated) are public and judge-free. HealthBench Professional and
   APEX-Agents need LLM judges; FrontierCode-AA, AutomationBench-AA and AA-Briefcase are private; Work360 is internal;
