@@ -1,4 +1,4 @@
-STATUS: current item: served validation of 029b2659655 (P4 ring 35, P1->P4 preload, q/k/v user cores off the P4 workers) | started at: 2026-12-19T01:50Z | next item: P2 latency at small B (b1/4K: 1.86 ms per step vs 0.24 ms of KV reads) | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
+STATUS: current item: prefill: global-layer SDPA (1.35 of 5.08 s at 32K; op change: single Q chunks + K/V chains in chunked mode) | started at: 2026-12-19T03:00Z | next item: served validation of the prefill SDPA change, then the next prefill / decode gap | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -322,6 +322,20 @@ FPU source registers. Without GELU_TANH (SwiGLU users) the op is unchanged. Need
 (`ninja -C build _ttnncpp.so _ttnn.so`, copied to build/lib and ttnn/ttnn; the pre-change libraries are kept as
 *.orig).
 
+Third: chunked (paged) SDPA, two opt-ins read when a program is built (`ttnn/cpp/ttnn/operations/gemma4_opt_in.hpp`,
+`sdpa_program_factory.cpp`, `kernels/dataflow/reader_interleaved.cpp`; commits 0f27160d5a3, 2baf9c9fe13, ea7cf2fb9cc;
+~+110 lines; `tt/prefill.py` sets both at import; unset, every program is built as before). For causal chunked calls
+without a sliding window (our global layers): `TTNN_GEMMA4_CHUNKED_SINGLE_Q=1` deals Q chunks to cores one at a time
+(zigzag order kept) instead of in zigzag pairs: past a prompt's first chunk every Q chunk reads about the same prefix,
+and 8 heads x 32 Q chunks in pairs on 110 cores put 4 chunks on the busiest core (3 singly).
+`TTNN_GEMMA4_CHUNKED_KV_CHAINS=1` turns on the op's causal K/V chains in chunked mode (they were non-paged only): a
+paged forwarding read, every Q chunk's prefix shared (offset by the runtime chunk start; the stock rule shares only the
+heavy zigzag halves), from a 16K-token prefix (below, the relay costs more than it saves). Global SDPA, 4096 rows
+(`tests/probe_prefill_ops.py gbound`), ms at prefix 0 / 4K / 12K / 28K: 2.68 / 7.48 / 17.2 / 36.9 -> 2.62 / 6.48 /
+14.2 / 28.1; 61K / 127K (single only -> both): 61.4 / 125.5 -> 57.1 / 116.5; 256 rows at 1280: 0.84 -> 0.47. Output
+equal (same pcc vs fp32 in every case; model prefill logits bit-identical, chunked == one-shot exact). Needs the
+_ttnncpp.so / _ttnn.so rebuild as above.
+
 ## Versions
 tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.32.0; board firmware 19.8.1.0;
 tt-inference-server test suite 560d03fc50f8.
@@ -380,3 +394,6 @@ tt-inference-server test suite 560d03fc50f8.
 | P4 ring depth vs L1: the per-user q/k/v buffers moved off the 24 P4 workers (rows 2, 5, 8) and the attention outputs to cores 3..10 of row 0, so only buffers on every core limit P4's ring there | 0.3 | 0.6 | offline (decode test) 35 blocks fit, served the persistent L1 buffers sit lower (test_served_accuracy 1328704, vLLM server 1322688: prefill traces' 1D matmul outputs and the server's buffers): 32 blocks (ends 1306816) is the served maximum; 32 vs 35: b1/4K 15.87 vs 15.75, b16/4K 21.02 vs 20.90 |
 | P2 writes the new K/V rows at B = 8 / 16 too (`GEMMA4_P2_KVUPD_MAXB=16`; the two stock update programs cost 0.63 ms per step at b16 in the profile) | 0.2 | 0.2 | b16/4K 21.07 vs 21.01, b16/32K 29.58 vs 29.56, b8/4K 18.13 vs 18.25: the update lands on P2's critical path at B=16; kept 4 |
 | prefill: fused matmul + reduce-scatter (`ttnn.experimental.matmul_reduce_scatter_prefill`, partials added in fp32 on the fabric) + all_gather for the row-parallel o / down projections (`tests/probe_mmrs.py`: o 1.274 -> 0.841 ms at 4096 rows, down 0.631 -> 0.522 at 1024; expected -21 ms per 4096 chunk) | 0.8 | 1.0 | in the model 0.487 -> 0.482 s at 4096 (32K runs throttle, AICLK 1031-1243 MHz, not comparable); prefill logits vs fp32 moved both ways (gpqa KL mean 0.0076 -> 0.0120, p95 0.0245 -> 0.0238, code top-1 0.9894 -> 0.9871): off by default (`GEMMA4_PREFILL_RS=1`). A sequence-parallel layout (norms on half the rows, all_gather into the next matmul) would need the all-gather matmul op, which takes only matching activation / weight dtypes (bfp8 activations) |
+| prefill global SDPA: is it bound by K/V re-reads? (`probe_prefill_ops.py gbound`: q128 / q64 / q32 = 36.8 / 50.9 / 94.3 ms at a 28K prefix, i.e. ~14 ms reads + ~23 ms compute; expected 37 -> ~23 ms from sharing K/V across the 8 Q heads) | 3 | 1.5 | op change, K/V chains in chunked mode: only 37.0 -> 34.7 ms. The probe's arithmetic was wrong about the cause: the busiest core has 4 Q chunks (zigzag pairs: 128 pairs on 110 cores) against 2.33 on average, which with 4x30.7K vs 3x28.7K keys explains the 24.8 ms non-causal comparison point. Single Q chunks: 36.9 -> 29.6; both: 27.9 (61K: 61.4 -> 57.1 with chains). Kept (outside-folder change 3); 32K prefill 5.05-5.08 -> 4.81-4.86 s (clock 1.1-1.25 GHz in both); 4K unchanged (0.485) |
+| prefill global SDPA with fp32 DEST off (streaming kernel, 4x faster on sliding layers) | 0.2 | 0.3 | 32K 4.88 s vs 4.88-5.08 at throttled clocks: no clear gain on hd 512; dropped |
+| decode P2 reads in flight at B=16 (AT_RB 8 / 16 vs default) | 0.2 | 0.2 | sliding 105.3 / 106.3 / 111.6 us, global 1241 / 1227 / 1258 us: noise; unchanged |
