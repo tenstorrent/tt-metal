@@ -10,7 +10,7 @@ from helpers.constraints import (
     is_valid_quasar_dest_mode_conversion,
 )
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat, FormatConfig
+from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
     DataCopyGolden,
     TransposeGolden,
@@ -180,7 +180,13 @@ UNPACK_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ]
-)
+) + [
+    # Float16 pairs only with Float16_b, the other 16-bit float CB format,
+    # so Float16 CBs are covered without a full cross product.
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
+]
 # Column names of the tuples ``generate_unpack_unary_operand_combinations`` returns.
 UNPACK_UNARY_OPERAND_FLAT_NAMES = (
     "formats",
