@@ -39,7 +39,7 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 // (cb_stack_scratch, one kSparseRingScratchPerTrisc region per TRISC) instead of on the stack. Blackhole keeps them on
 // the stack. Offsets within a TRISC's region, bytes:
 //   0 W[32]  64 off[32] (u16)  128 ResidentStepState (<= 256)  384 m_chunk[32]  416 m_width[32]  448 m_nruns[32]
-//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1600 blk_tiles[32]  1632 bias_cols[32]  1664 ks[256]  (end 1920)
+//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1600 blk_tiles[32]  1632 bias_cols[32]  (end 1664)
 #define SPARSE_RING_L1_TABLES 1
 #if defined(TRISC_UNPACK)
 constexpr uint32_t kSparseRingTriscIndex = 0;
@@ -1444,7 +1444,7 @@ void sdpa_ring_resident(
     // (head_mask: its resident chunks): every chunk of the head that keeps a block of them, with its run table over
     // the step's columns (piece p's tile t is column p * Sk_chunk_t + t; adjacent kept blocks of one piece merged
     // into one run, never across pieces), stepped up to the scratch capacity; then the entries popped.
-    const auto step_pieces = [&](uint32_t head_mask, const uint8_t* ks, uint32_t np) SR_WH_UNPACK_LAMBDA_INLINE {
+    const auto step_pieces = [&](uint32_t head_mask, const uint16_t* ks, uint32_t np) SR_WH_UNPACK_LAMBDA_INLINE {
     // The tiles holding each block's real tokens (block p * kBlocksPerPiece + j of the step), and the step column
     // of every block's last tile when its real tokens end inside it (one key-bias tile each, in the reader's push
     // order).
@@ -1546,30 +1546,27 @@ void sdpa_ring_resident(
     if (pair_steps && one_head && n_res > 0) {
         // One head, so the reader's entries are this head's streamed pieces in k order. Step them two at a time when
         // neither is a masked tail piece, the pair does not wrap the K/V CB end and at most one of the two has
-        // key-bias tiles (a step holds one piece's, contiguous in the CB); otherwise one at a time.
-        constexpr uint32_t kMaxPieces = 32 * kPW;  // the union words' range
-        static_assert(kMaxPieces <= 256, "piece ids are bytes");
-#if defined(SPARSE_RING_L1_TABLES)
-        uint8_t* const ks = sparse_ring_l1_scratch<uint8_t>(1664);
-#else
-        uint8_t ks[kMaxPieces];  // bytes: the compute threads' stack shares 4 KB with their globals
-#endif
-        uint32_t n_ks = 0;
-        for (uint32_t k = 0; k < num_local_k_chunks && n_ks < kMaxPieces; ++k) {
-            if (piece_live(k) && union_bit(0, k)) {
-                ks[n_ks++] = static_cast<uint8_t>(k);
+        // key-bias tiles (a step holds one piece's, contiguous in the CB); otherwise one at a time. The streamed
+        // pieces are found from the union bits as they are stepped (no piece list: any number of pieces per shard).
+        ASSERT(num_local_k_chunks <= 32 * kPW);  // the union words cover the shard's pieces (piece ids < 2^16)
+        const auto next_piece = [&](uint32_t k) -> uint32_t {  // the first streamed piece >= k, else the end
+            while (k < num_local_k_chunks && !(piece_live(k) && union_bit(0, k))) {
+                ++k;
             }
-        }
+            return k;
+        };
         const uint32_t all = n_res >= 32 ? 0xFFFFFFFFu : (1u << n_res) - 1u;
-        for (uint32_t idx = 0; idx < n_ks;) {
-            bool pair = idx + 1 < n_ks && active_sk(ks[idx]) == Sk_chunk_t && active_sk(ks[idx + 1]) == Sk_chunk_t &&
+        uint32_t k0 = next_piece(0);
+        while (k0 < num_local_k_chunks) {
+            const uint32_t k1 = next_piece(k0 + 1);
+            bool pair = k1 < num_local_k_chunks && active_sk(k0) == Sk_chunk_t && active_sk(k1) == Sk_chunk_t &&
                         kv_pos + 2 <= kv_cb_pages;
             if constexpr (key_bias_tiles > 0) {
-                pair = pair && (piece_bias_tiles(ks[idx]) == 0 || piece_bias_tiles(ks[idx + 1]) == 0);
+                pair = pair && (piece_bias_tiles(k0) == 0 || piece_bias_tiles(k1) == 0);
             }
-            const uint32_t np = pair ? 2u : 1u;
-            step_pieces(all, ks + idx, np);
-            idx += np;
+            const uint16_t ks[2] = {static_cast<uint16_t>(k0), static_cast<uint16_t>(k1)};
+            step_pieces(all, ks, pair ? 2u : 1u);
+            k0 = pair ? next_piece(k1 + 1) : k1;
         }
     } else {
         for (uint32_t k = 0; k < num_local_k_chunks; ++k) {
@@ -1592,8 +1589,8 @@ void sdpa_ring_resident(
                 if (!union_bit(i0, k)) {
                     continue;  // nobody on this head's chain needs the piece: nothing was pushed
                 }
-                const uint8_t k8 = static_cast<uint8_t>(k);
-                step_pieces(head_mask, &k8, 1);
+                const uint16_t k16 = static_cast<uint16_t>(k);
+                step_pieces(head_mask, &k16, 1);
             }
         }
     }

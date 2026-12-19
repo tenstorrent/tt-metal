@@ -393,7 +393,13 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad,
         mask.logical_shape());
     const uint32_t nkc_local = tt::div_up(N_local_kv, args.get_k_chunk_size());
-    TT_FATAL(nkc_local <= 256, "SparseRingSDPA: at most 256 K pieces per shard ({} given)", nkc_local);
+    // Piece bits: 16 words per plan record (Wormhole: 8, its reader's tables live in a 2 KB L1 slice).
+    const uint32_t max_pieces = tensor_args.input_q.device()->arch() == tt::ARCH::WORMHOLE_B0 ? 256 : 512;
+    TT_FATAL(
+        nkc_local <= max_pieces,
+        "SparseRingSDPA: at most {} K pieces per shard ({} given)",
+        max_pieces,
+        nkc_local);
     if (tensor_args.logical_n_tensor.has_value()) {
         const auto& t = *tensor_args.logical_n_tensor;
         TT_FATAL(

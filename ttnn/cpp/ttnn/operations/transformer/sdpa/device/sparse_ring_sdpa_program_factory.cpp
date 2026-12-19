@@ -503,7 +503,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The reader reads whole mask rows.
     const uint32_t mask_row_bytes = tensor_args.block_mask.logical_shape()[3] * sizeof(uint32_t);
     // Validated on the op.
-    TT_ASSERT(mask_nkc <= 256);
+    TT_ASSERT(mask_nkc <= 512);
     // Words of piece bits in each plan record (piece k: word k / 32, bit k % 32).
     const uint32_t plan_piece_words = std::max(2u, tt::div_up(mask_nkc, 32u));
     TT_ASSERT(mask_nb <= mask_nb_pad);
@@ -1367,6 +1367,14 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         (plan_header_words + mask_nb_pad + resident_slots * plan_rec_words) * sizeof(uint32_t) <=
         plan_header_words * sizeof(uint32_t) + mask_row_bytes;
     const uint32_t plan_rec_base = plan_fits_one_page ? plan_header_words + mask_nb_pad : 0;
+    // A page per chunk keeps every chunk's union words on the reader's stack (32 chunks x plan_piece_words): bounded
+    // to 256 pieces. Shards of more pieces have long mask rows, so their records fit the one page.
+    TT_FATAL(
+        plan_fits_one_page || plan_piece_words <= 8,
+        "SparseRingSDPA: {} K pieces per shard need the one-page plan ({} slots of {} words)",
+        mask_nkc,
+        resident_slots,
+        plan_rec_words);
     {
         uint64_t cb_bytes = 0;
         for (const auto& cb : desc.cbs) {
