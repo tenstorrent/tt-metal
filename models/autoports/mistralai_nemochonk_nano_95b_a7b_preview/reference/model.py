@@ -204,6 +204,9 @@ class Reference:
                 b += 1
             self.sub2block.append(b)
         self._block_w: dict[int, dict] = {}
+        self._ecache: dict[int, tuple] = {}  # dequantized experts of the block last used (per-block cache)
+        self._ecache_prefix = None
+        self.cache_experts = False  # set True for layer-major multi-sequence runs (<= 12.8 GB per block)
         self._emb = self.ck.get("tok_embeddings.weight")  # bf16, gathered per token
         self._head = None
         self.final_norm = self.ck.get("norm.weight").float()
@@ -282,11 +285,18 @@ class Reference:
         return W
 
     def expert(self, prefix, e):
+        if prefix != self._ecache_prefix:
+            self._ecache.clear()
+            self._ecache_prefix = prefix
+        if e in self._ecache:
+            return self._ecache[e]
         p = f"{prefix}{e}."
         w1 = dequant_mxfp4(self.ck.get(p + "w1.weight"), self.ck.get(p + "w1.weight_scale"))
         w2 = dequant_mxfp4(self.ck.get(p + "w2.weight"), self.ck.get(p + "w2.weight_scale"))
         if self.opts.expert_xform is not None:
             w1, w2 = self.opts.expert_xform(w1, w2)
+        if self.cache_experts:
+            self._ecache[e] = (w1, w2)
         return w1, w2
 
     def head(self):
@@ -300,6 +310,8 @@ class Reference:
     def drop_cache(self):
         self._block_w.clear()
         self._head = None
+        self._ecache.clear()
+        self._ecache_prefix = None
 
     # ---- linear with activation treatment
     def lin(self, x, w, cat):
@@ -524,6 +536,36 @@ class Reference:
             cap.prefix = ""
             cap("final_normed", o)
         return o
+
+    @torch.no_grad()
+    def hidden_multi(self, seqs, states, caps=None, keep_weights=True):
+        """Layer-major run of several independent sequences (each a chunk continuing its own State): block b runs on
+        every sequence before block b+1, so each routed expert is dequantized once per block for all of them.
+        Same math as calling hidden() per sequence."""
+        caps = caps or [None] * len(seqs)
+        ids = [torch.as_tensor(i, dtype=torch.long) for i in seqs]
+        Xs = [self._emb[i].float().unsqueeze(1).repeat(1, NS, 1) for i in ids]
+        old = self.cache_experts
+        self.cache_experts = True
+        try:
+            for b in range(N_BLOCKS):
+                for j in range(len(Xs)):
+                    Xs[j] = self.block(b, Xs[j], states[j], caps[j])
+                if not keep_weights:
+                    self._block_w.pop(b, None)
+        finally:
+            self.cache_experts = old
+            self._ecache.clear()
+            self._ecache_prefix = None
+        outs = []
+        for j, X in enumerate(Xs):
+            states[j].pos += ids[j].numel()
+            o = rmsnorm(self.read(X, self.readout), self.final_norm)
+            if caps[j] is not None:
+                caps[j].prefix = ""
+                caps[j]("final_normed", o)
+            outs.append(o)
+        return outs
 
     @torch.no_grad()
     def logits(self, o):

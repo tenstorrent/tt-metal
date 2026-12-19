@@ -49,8 +49,8 @@ def rect_of(free, n, grid, prefer_w=None):
 EXPERTS_PER_BANK = int(os.environ.get("NEMO_MOE_EPB", "2"))  # B <= 8
 # B > 8: default 2. 4 workers per bank (moe_epb16, a654a42) halve the expert TRISC's unpack time (3.35 us per (expert, row tile)
 # on 2 workers vs 3.26 us of DRAM per expert; moe_b16tr2, tt/moe/README.md), but hung the device twice in serving
-# (rc_served 08:38Z, rc_served2 09:54Z: both triages show a NoC write never completing on chip 1's core (8,0), the MoE red
-# core of the EPB16=4 layout, and no other triage does); NEMO_MOE_EPB16=4 opts in until that is found and fixed
+# (rc_served 08:38Z, rc_served2 09:54Z: both triages show a NoC write never completing on chip 1's core (8,0): the MoE CCL core
+# (fabric writes, link 0) of the EPB16=4 layout and a GDP core in every layout; no other triage shows it); NEMO_MOE_EPB16=4 opts in until that is found and fixed
 EXPERTS_PER_BANK_B16 = int(os.environ.get("NEMO_MOE_EPB16", "2"))
 
 

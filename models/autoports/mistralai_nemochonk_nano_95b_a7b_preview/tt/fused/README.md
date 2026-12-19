@@ -388,6 +388,15 @@ host dry-run):
 * rc_served's tt-triage has no callstacks (inspector data None), so jobs that may hang set TT_METAL_INSPECTOR_RPC=1.
 * served_hang_r1: the whole log replayed through the adapter, the inferred end states swept, a 3000-step soak and
   1500 mixed-sampling steps. inactive_ab2 runs after it with NEMO_DECODE_MQA=fused.
+* rc_served2 (interim B=16, 2458279b3ff) hung too (09:54Z), so the hang is not fused-MQA-specific. Both triages fail
+  check_cb_inactive on the same single core and nothing else: "Device 1: functional_workers [13-2 (8,0)]: NOC1 CB0
+  active" (the NOC1 write command buffer, a NoC write that never completes). None of the other 17 triages in joblogs
+  show it. Owners of (8,0) in the served decode_layout(B=16) (host run with a stub ttnn, 11x10 grid): in both
+  EPB16 values GDP (head 0, g 2) and, in the fused MQA program, user 1's leader; with NEMO_MOE_EPB16=4 (a654a425f8d,
+  in both RC commits) the MoE CCL core (fabric writes over link 0; red (6,0), relay (9,0)); with EPB16=2 a MoE
+  combine core (red (5,0), ccl (6,0)). test_moe_ffn's own hub puts EPB16=4's red core there instead. Suspect: the
+  EPB16=4 MoE CCL role (new since served_b16, which served B=16 cleanly); GDP not excluded. EPB16 default back to 2
+  (9f798fb7e57). served_hang_bis (EPB16=2 vs 4, inspector RPC on) and rc_served3 (EPB16=2) decide.
 
 ## Post-warm-up compiles in serving (rc_served step log)
 After the warm-up, 32 prefill calls (fresh prompts of 21-43 tokens, 1-5 rows per call) added 0 programs, so
