@@ -11336,6 +11336,142 @@ merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
 io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
 audit needed).
 
+**FIT-3b (FIT3, 2026-12-18; debug hook 1D_OVH=1 for the A / B): the 1D period from its parts, OVH out of the 1D price;
+the replay boundary moved to the scorer (coordinator's decision, 2026-12-18).**
+Planner: T = max(the traced launch floor FLOOR_A + FLOOR_B x cores, span + T_LAUNCH_1D_CYC / f) (cost1d.cpp period1d,
+cost2d::launch_floor), in the model-like context FLR / TRC price: a model's trace replays a program many times, so the
+replay boundary is the timing protocol's, not the op's.
+- T_LAUNCH_1D_CYC = 1107 (0.82 us at 1.35 GHz), class H (stamped): the in-replay launch gap of a 1D program (last
+  core's end -> the next call's kernels start) in each core's own clock, BSM's N14 stamps on live 1D programs
+  (qb2-120-p11t03 d0, 2026-11-26; fp_model/bsm/design_218.md line 54, own1d.py): L1 output 0.78-0.86 us; 1107 is the
+  range's midpoint. **Stamped on a pre-fence tree** (acked output writes; its DRAM-output 1.17-1.20 us included the
+  closing write barrier, now FIT3's fence inside the span). Open (FIT-3c): re-stamp the 1D launch gap on current
+  kernels in own clocks (BSM's call-slot stamps, a 1D L1-output and a DRAM-output program) in the next device job of
+  whoever touches 1D. Check, not source: sub84 (290056) in-replay period P 16.627 us less FIT3's span 15.834 = 0.79.
+- Per-tile clock offsets are not a part (they distorted only the raw-stamp reading of the gap, FIT-3 above); no
+  per-core term (the gap is flat over 20-110 cores, BSM).
+Scorer (the comparison and accuracy tooling, where the protocol is known): the measured sustained time of the 10-call
+protocol = P + E / 10, E the replay boundary (TRC: DISP_RST_CYC reset wait + the first program's dispatch with
+binaries, dispatch::Terms::replay10 = E / TRACE_CALLS, reported, never priced). The accuracy compares the price with
+sust - replay10 of the same plan at the same clock, for every mode (BANDS now reports replay10 too:
+cost_bands Detail.replay10, planner terms; reporting only). Measured E agrees with TRC's dispatch with binaries: sub84
+5.26-5.30 us (disp_bin 5.70), QB2 t5120_m128 prep 7.6-9.4 (8.43), Galaxy tra_m32 prep 8.2-8.4 (7.18). Tools
+(FIT3's copies): scratchpad/fit3/h pharn.cpp (REPLAY10 line), acc0/reprice.py / an.py (r10 fields), acc0/stats.py
+(SCORER=1).
+Clock: the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy cycles over the measured
+period, which holds the replay boundary's share; the model-like price does not. The 1D clock solve's activity therefore
+adds the plan's replay10 back (estimate: act / fixed_clock over T + replay10), so the solve reads the contour on its own
+time base. Without it the shorter period read a higher activity and a lower clock: QB2 t5120_m128 prep solved ibw 8 at
+~1.22 GHz and ibw 10 at ~1.24 (measured 1.317 / 1.33) and moved ibw 8 -> ibw 10 although ibw 8 is cheaper at every
+pinned clock 1.25-1.35 (by 0.38-0.41 us) and measured 1.9 % faster (290056, d3); with it ibw 8 prices 63.31 against
+63.45 us.
+Offline gates in model mode (the op plans on hw::model_columns on every die; FIT3's harness ran in die mode until
+2026-12-18 (PLN3's finding, §2.58), so the q27_inproj_p128 / tra_m32 / d1-d3 "moves" listed earlier were die-mode:
+on the device both arms planned the same configs), head 5b552453350 + BANDS' replay10 reporting vs this branch:
+- 830 runs: **0 picks move**; 85 prices move (all 1D, -7.3 % .. 0: the replay share and the OVH residual out);
+  1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on (5ca3698ac9f's
+  picks): 857 programs OK, 0 exposed.
+- 551 set, stamped / solved: raw head -0.011 / 0.066, +0.003 / 0.056; branch -0.015 / 0.067, -0.001 / 0.056. Scorer
+  (price vs sust - replay10): head +0.004 / 0.068, +0.018 / 0.060; branch +0.001 / 0.066, +0.015 / 0.058. BANDS' bias
+  vanishes under the scorer as predicted (-0.024 -> -0.005, both platforms); 2D rises (+0.010): its OVH lump still
+  holds a replay share (open: the same split for 2D, with 2D's launch gap stamped); 1D-strip QB2 +0.003 / 0.053.
+Device: 291412 / 291931 (0d811cd6bca / 9b262058407, die 0): q27_inproj_p128 in place 48.83 / 48.83 us (tt-metal
+64.3), tra_m32 prep 13.67 / 13.67 (tt-metal 15.5), t5120_m128 prep d2 63.58 / 63.62 (tt-metal 80.4), new / old.
+292981 (QB2 qb2-120-p03t06, tree 6ee73069099, forced pcn 2 amm, ABBA; us, ibw 8 / ibw 10): t5120_m128 prep d1 63.448 /
+63.466 vs 64.869 / 64.871, d2 63.568 / 63.539 vs 65.123 / 65.102, d3 63.504 / 63.457 vs 64.864 / 64.852: ibw 8 2.2 %
+faster on every die (device clocks 1.276-1.312 vs 1.303-1.333 GHz: ibw 8 runs at the lower clock, as the solve says, and
+is still faster), the pick (ibw 8) is the faster; tt-metal 80.19. io 19 passed. On the final merge 2f205a58e2b (with
+136a073784a): 0 pick moves (332 / 498, model mode), determinism identical, 551 as above (raw -0.015 / 0.067, -0.001 /
+0.056; scorer +0.001 / 0.066, +0.015 / 0.058 against the head's +0.004 / 0.067, +0.018 / 0.060).
+FIT-3c attempt (292981): the device profiler cannot re-stamp the launch gap. Its build compiles our kernels' own zones
+(C_MM / C_PACK / C_WAIT* per block on the TRISCs, I0_* on the in0 sender, O1_* / F_* on the writer), which lengthen
+the own span by more than the gap: t5120 prep ibw 8 d1's profiled own span exceeds the timed in-replay period by 1.8-4.4 k
+cycles; sub84 in place d0 leaves 0.09-0.39 k. The re-stamp needs BSM's call-slot stamps (a store of the wall clock at
+kernel start / end per call into a CB, copied out every 16th call; no profiler) on a current 1D L1-output and DRAM-output
+program: still open (FIT-3c).
+
+**FIT6 (2026-12-19; debug hook 1D_DEDPUB=0 for the A / B): the dedicated in0 sender's pages queue behind the strip
+reads at the NoC0 doors.** Under the fabric bit, Galaxy 293527 (bh-glx-110-a09u02, tree abee598f987) measured FIT-3b's
+pick, the 1D program with the dedicated in0 sender (pcn 2 ibw 32 1x2 near, 56 cores + the sender), at 43.14-45.06 us.
+The head's BANDS P2 measured 40.75-42.63 on the same dies. Priced at each arm's own device clock, BANDS came out 1.4-1.7 %
+light and the 1D program 8.2-8.8 % light (39.39 at 1.165 GHz against 43.14). The miss was in the existing
+dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
+- Zones, Galaxy 295798 (bh-glx-110-a09u20 die 0; tree 376a7da1b49; in0d_rd / in0d_mc's own zones + D0_ISS, PLN3's strip
+  and compute zones; each core's own clock, the last of 6 profiled calls; scratchpad/fit6/an/zan.py):
+  - The sender's block 0: issued 0.2-6.4 k cycles (48 cycles a page; later blocks 4.0 k, 31 a page). It landed at
+    11.6 k, 5.2 k after its last request. The strips' block 0 landed at 6.9 k (median) and 9.0 k (max).
+  - Blocks 1-3 landed 10.1-11.1 k cycles after their issue started.
+  - The multicasts started at 11.7, 17.8, 23.9, 30.4 and 36.9 k: after block 0 the multicast chain binds (5.0-5.4 k a
+    multicast plus about 1 k of receiver credits).
+  - The price had put block 0's landing at L0 + rd0 (about 5 k) and its multicast's end at 11.0 k; the measured end is
+    16.8 k.
+- **Mechanism:** the sender reads its pages through the MRISC (NoC0) doors, the doors the 56 slices' strips use, and a
+  door serves requests in arrival order. The strip readers keep a block of requests at their doors (each re-issues as
+  soon as its block lands), so each sender block lands one strip block after its own read. The block's latency from
+  its issue start is lat = max(iss0, rd0) + max(L0, rd1ch), where rd1ch is the busiest door's strip block at the
+  channel, already priced; the queue covers the latency.
+  - Block 0's multicast starts at lat.
+  - RISCV_0 keeps two blocks in flight: cl >= lat / 2.
+  - A block's read waits for the multicast of block g - IN0_NSLOT: (lat + poll + multicast) / IN0_NSLOT.
+  - There is no wait for an L1 weight, which sends no strip request to a DRAM door.
+  - The in-place interleaved (il) weight's readers keep their NoC0 door requests the same way. There the queue ahead is
+    one il block at the doors, Rb / nb: ILCF2's read bound, which already counts the sender's pages at the NoC0 doors,
+    per K block.
+    - FAB's 288962 il_q27_inproj_m128 in place with the sender measured 74.73 us against a solved price of 69.67
+      (-7 %); it now prices 71.73 (-4 %).
+    - At the run's recorded clock (0.969 GHz) the il model is light even without the bit (the off arm prices 67.3
+      against 72.6 measured): an il-path residual outside the sender (open, §4).
+  - No new constant and no fitted term.
+  - At 1.182 GHz the multicast 0 end prices 16.57 k against the measured 16.8 k, and the chain from compute block 0 to
+    compute block 4 prices 25.2 k against 25.4 k.
+  - Priced at the device clocks, the 1D arms of 293527 and 295798 (10 runs, 4 dies) are +2.1 .. +2.4 % against the
+    sustained time (was -8.2 .. -8.9 %). The rest is outside the sender's chain: the period's launch / tail parts,
+    FIT-3c.
+- **Refuted first reading (kept for the record):** in0d_rd publishes block g - 1 only after it has issued block g, so
+  the publication lags by one issue. A first FIT6 price (376a7da1b49) priced that lag (block 0 at two issues, a loop
+  of IN0_NSLOT - 1 blocks). It matched the totals (-0.1 .. -0.7 %), but for the wrong reason. 295798's experiment P1
+  (in0d_rd patched in the job to publish block g - 1 before issuing block g) did not speed up: 42.61 / 42.69 against
+  42.53 / 42.58 on die 0, 45.13 against 42.12 / 42.18 on die 10. The zones show why: block 0 lands at 11.6 k, after the
+  two issues (10.5 k), so the publication never bound. Publishing earlier is no kernel fix.
+- Device, 295798 ABBA (us, a / b; BANDS = the pick of this change and of the head; 1D = forced ded with 1D_DEDPUB=0):
+  die 0 BANDS 40.09 / 40.20 vs 1D 42.53 / 42.58, die 10 BANDS 39.62 / 39.72 vs 1D 42.12 / 42.18. BANDS is 5.7-6.0 %
+  faster, as 293527 measured on its three dies (5.6-5.8 %). PCC 0.993304 every arm.
+Offline gates, final (model mode, head 47dc62b97b8 vs this branch merged with it, i.e. FIT-3b + FIT6; harness
+scratchpad/fit6/h, gates6.sh):
+- Fabric off: 0 / 332 and 0 / 498 picks move. 34 + 51 1D prices change, -0.1 .. -7.3 %: FIT-3b's parts in place of OVH,
+  as recorded above.
+- fabric=1: 1 pick moves, Galaxy il_q27_inproj_m128 prep, the dedicated sender pcn 2 ibw 16, in1 slots 2 -> 3 (head
+  72.41, now 74.76 against 75.01 for slots 2). Galaxy q27_qkvg_p128 prep stays on the head's BANDS P2.
+- Device check of the move, Galaxy 295965 (bh-glx-110-a09u14, tree 376a7da1b49, pinned configs, AMM_DEBUG=FABRIC_BIT=1;
+  template v2, end reset served, host reset on exit rc 0). ABBA, us, a / b:
+  - die 0: slots 3 72.86 / 73.71 vs slots 2 74.38 / 74.77.
+  - die 10: 75.96 / 76.15 vs 76.97 / 77.01.
+  - The new pick is 1.2-2.0 % faster. tt-metal's best (1d_in0 g12x8 ibw8 pcn2) measured 86.41-86.68 (new / tt 0.84).
+    PCC 0.999963 every arm.
+  - Priced at the runs' own clocks (0.93-0.98 GHz): slots 3 -5.4 .. -5.8 % and slots 2 -7.1 .. -7.3 %. The head priced
+    them at -4.9 .. -5.2 % and -13.4 .. -13.5 %: its slots-2 price was 8 % too light, which is why it picked slots 2.
+  - The common -5 .. -7 % of this compute-heavy il cell (bf8 HiFi2) is outside the sender (open, with FAB's il
+    residual).
+- Determinism: 3 fresh-thread reps of all 830 runs, fabric off and fabric=1, bit-identical to the main-thread run.
+  Planning max 71 ms.
+- 551: raw stamped -0.015 / 0.067, solved -0.001 / 0.056 (head -0.011 / 0.066, +0.002 / 0.056). Scorer +0.001 /
+  0.066, +0.015 / 0.058 (head -0.003 / 0.068, +0.011 / 0.060).
+- krn audit: 857 programs OK, 0 exposed, fabric off and fabric=1.
+Earlier offline gates (head 4407d8f6235 + fit3 merged = 00ee84f0021 vs FIT6 before the il term; harness
+scratchpad/fit6/h):
+- Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit). 551 identical
+  (raw stamped -0.015 / 0.067, solved -0.001 / 0.056; scorer +0.001 / 0.066, +0.015 / 0.058).
+- fabric=1: 3 + 3 prices change (all dedicated-sender programs on DRAM strips); 2 picks move:
+  - Galaxy q27_qkvg_p128 prep **1D ded 41.46 -> BANDS 41.98**: FIT-3b's fabric-on move is undone (the head's pick,
+    measured faster above).
+  - Galaxy il_q27_inproj_m128 prep, ded pcn 2 ibw 16: **in1 slots 2 -> 3** (75.01 vs 74.76; device ABBA in FIT6's
+    next job).
+  - QB2 il_q27_inproj_m128 prep (d0-d3) 58.34 -> 60.38, pick unchanged.
+- Determinism: 830 runs x 3 reps on fresh threads with fabric=1, bit-identical to the main-thread run; planning max
+  73 ms. Harness note: the fabric bit is thread-local (lock_detail::t_fabric), and pharn's thr=1 reps ran without it
+  until FIT6 set it on the body's thread. Earlier "fresh threads, fabric on" determinism runs were fabric-off runs.
+- krn audit (INT's krn_audit_hall): 857 programs OK, 0 exposed, fabric off and fabric=1. No kernel changed.
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
@@ -16971,6 +17107,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
   (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
+  (a) FIT-3b landed for 1D (§2.48 "FIT-3b"): span + the 1D launch gap in place of OVH (the replay boundary is the
+  scorer's: sust - replay10); 2D keeps OVH until its own launch gap is stamped. FIT-3c: re-stamp the 1D launch gap
+  (1107, stamped on a pre-fence tree) on current kernels in the next 1D device job.
 
 - **REL-1 (2026-12-18): open items recorded elsewhere, tracked here for the release (REL audit of 087797f1427).**
   - USE2-1..3 (§2.51): a dirty tree's plans are accepted by another dirty build of the same commit; the plan file's
