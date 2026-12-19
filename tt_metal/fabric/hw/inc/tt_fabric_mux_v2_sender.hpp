@@ -62,6 +62,9 @@ public:
     FabricMuxV2Sender() = default;
 
     // Builds a Mux sender using a binding token specified in KernelAdvancedOptions::FabricMuxBinding.
+    //
+    // To terminate the mux client, call open() and then close() on the sender. Failure to terminate the mux clients
+    // before kernel exit will put the runtime in an undefined state.
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
         return build_from_args(arg_idx);
@@ -95,6 +98,7 @@ public:
     // Wait for READY (unless EAGER_STAGING), publish location info, request open.
     // With EAGER_STAGING: enter Staging immediately; optional status_trid enables
     // non-blocking READY polls during staging.
+    // The kernel must call close() before it exits.
     void open(uint8_t status_trid = kInvalidStatusReadTrid) {
         if constexpr (EAGER_STAGING) {
             open_staging(status_trid);

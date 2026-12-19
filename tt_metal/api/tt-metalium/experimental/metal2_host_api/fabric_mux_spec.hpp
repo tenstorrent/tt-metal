@@ -69,14 +69,12 @@ namespace tt::tt_metal::experimental {
 // share a fabric connection with other kernel instances. The kernel accesses its mux client through a
 // device-side sender, built from the binding token.
 //
-// INSTANCING: One mux client for each kernel instance of a kernel that binds the mux. A fabric mux has
-//   at most 64 mux clients.
+// INSTANCING: One mux client for each kernel instance of a kernel that binds the mux.
 //
 // PLACEMENT: The node of its kernel instance.
 //
-// LIFETIME: Ends through an explicit call. Each kernel instance must end each of its mux clients before it
-//   returns, also a client that it does not use; otherwise the behavior is undefined. A kernel instance must not
-//   interact with a mux client after its lifetime ends.
+// LIFETIME: Starts with its program and ends through an explicit call. The kernel must end the lifetime of its mux
+//   clients, including those that were never opened. Failure to do so leaves the runtime in an undefined state.
 //
 // KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings.
 //   More than one KernelSpec may bind the same FabricMuxSpec.
@@ -126,7 +124,8 @@ struct FabricMuxSpec {
     //   ... send through mux ...
     //   tt::tt_fabric::fabric_client_disconnect(mux);
     //
-    // A kernel instance must end the lifetime of its mux client, after it disconnects the client, using:
+    // The kernel must end the lifetime of its mux client. If the client is connected, disconnect it first. Then end it
+    // using:
     //   tt::tt_fabric::fabric_endpoint_terminate(token);
     //
     // (V1 only) One mux client must be chosen as the termination master (see termination_master).
@@ -155,7 +154,7 @@ struct FabricMuxSpec {
     //   auto mux = tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(token);
     //   mux.open();
     //
-    // A kernel instance must end the lifetime of its mux client using:
+    // The kernel must end the lifetime of its mux client using:
     //   mux.close();
     struct V2Config {
         // The NOC on which the mux server sends packets to the fabric router.

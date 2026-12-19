@@ -23,10 +23,6 @@
 //   mux.close();
 // A kernel source that is used with and without the binding gets a pointer to the token, or nullptr:
 //   if (const auto* token = fabric_mux::v1::get_token_if_present<"to_receiver">()) { ... }
-//
-// Each kernel instance must end each of its mux clients before it returns, also a client that it does not use. V1:
-// disconnect the client if it is connected, then fabric_endpoint_terminate(token). V2: open() and close() the sender.
-// Otherwise the behavior is undefined. With the watcher, the firmware checks this after kernel_main() returns.
 
 class FabricMuxV1BindingToken;
 
@@ -40,6 +36,9 @@ uint32_t arg(FabricMuxV1BindingToken token, Word word);
 }  // namespace tt::tt_fabric
 
 // The binding of a kernel to a V1 fabric mux.
+//
+// Terminate its mux client with fabric_endpoint_terminate(token), after fabric_client_disconnect() if the client is
+// connected. Failure to terminate the mux clients before kernel exit will put the runtime in an undefined state.
 class FabricMuxV1BindingToken {
 public:
     explicit constexpr FabricMuxV1BindingToken(uint32_t rta_word, uint8_t num_buffers_per_client) noexcept :
@@ -60,6 +59,9 @@ private:
 };
 
 // The binding of a kernel to a V2 fabric mux.
+//
+// Terminate its mux client with open() and then close() on its sender. Failure to terminate the mux clients before
+// kernel exit will put the runtime in an undefined state.
 class FabricMuxV2BindingToken {
 public:
     explicit constexpr FabricMuxV2BindingToken(uint32_t rta_word, uint8_t num_buffers_per_client) noexcept :
