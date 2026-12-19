@@ -48,6 +48,16 @@ class stage:
         return False
 
 
+_NOTES = set()
+
+
+def note(msg):
+    """one log line per distinct message (which lever applied where, with DSV41_FZD on)"""
+    if msg not in _NOTES:
+        _NOTES.add(msg)
+        print(f"DSV41_FZD: {msg}", flush=True)
+
+
 def active():
     return _ACTIVE[0] > 0
 
@@ -58,7 +68,11 @@ def host_comb(md, io, prog):
         return io, prog
     from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as _CD
 
-    return _CD.host_prog(md, io, prog)
+    had = _CD.pending(md) is not None
+    io, prog = _CD.host_prog(md, io, prog)
+    if had:
+        note(f"COMB hosted ({len(getattr(prog, 'kernels', ()))} kernels in the host program)")
+    return io, prog
 
 
 def _grid_n(md):
@@ -87,6 +101,7 @@ def _run_groups(md, parts, ncores):
         if not grp:  # one part alone does not fit at base 0: impossible for the stock builders, which assert it
             grp.append(parts[i](0))
             i += 1
+        note(f"merged {len(grp)} programs ({ncores[i - len(grp)]} cores each)")
         if len(grp) == 1:
             ttnn.generic_op(*grp[0])
         else:
@@ -219,6 +234,7 @@ def ffn_front(tp, moe, h):
         _FAILED.add("ffn")
         print(f"DSV41_FZD_FFN: stock programs from now on ({type(e).__name__}: {str(e)[:200]})", flush=True)
         return None
+    note(f"FFN front as 3 programs (T={T})")
     return part, (w, idx)
 
 
@@ -261,6 +277,7 @@ def xmm_pair(x, w1, c1, dt1, w2, c2, dt2, nt1=None, nt2=None, tag="pair"):
         print(f"DSV41_FZD {tag}: stock programs from now on ({type(e).__name__}: {str(e)[:200]})", flush=True)
         return None
     ttnn.deallocate(mid)
+    note(f"xmm pair {tag}: rows {r1} + {r2}")
     return out
 
 

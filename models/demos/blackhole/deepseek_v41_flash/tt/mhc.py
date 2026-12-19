@@ -302,6 +302,13 @@ class DSV41MHC:
         -> (x_new, (pre, post, comb), h, h_tok) or None when the fused program does not apply (switch off, no pool, T > 16, y not bf16 token rows):
         the caller then runs expand + mixes_collapse as before. Bit-identical to those two calls."""
         T = int(residual.shape[0])
+        if getattr(self, "fzd_lane", False) and _fzd_on("LANE"):
+            from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+            fzd.note(
+                f"LANE T={T} lanepar={_flag('DSV41_MHC_LANEPAR')} pool={pool is not None} pre_fused_ok={self.pre_fused_ok(T)} "
+                f"v2={_flag('DSV41_MHC_EXPAND_V2', '1')} y={getattr(y, 'shape', None)} {getattr(y, 'dtype', None)}"
+            )
         if not (
             _flag("DSV41_MHC_LANEPAR")
             and (_flag("DSV41_MHC_LANEFUSE") or (getattr(self, "fzd_lane", False) and _fzd_on("LANE")))
