@@ -359,6 +359,16 @@ class PER_OPERAND_SRC_FORMATS(TemplateParameter):
 
 
 @dataclass
+class PER_TILE_RECONFIG(TemplateParameter):
+    """Reconfigure the SrcA/SrcB unpack and math formats before every tile, as op-to-op reconfig_data_format does."""
+
+    per_tile_reconfig: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_TILE_RECONFIG" if self.per_tile_reconfig else ""
+
+
+@dataclass
 class INP_FLOAT32(TemplateParameter):
     """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
 
