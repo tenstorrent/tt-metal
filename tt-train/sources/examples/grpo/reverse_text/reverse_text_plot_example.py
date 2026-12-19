@@ -6,7 +6,7 @@
 """Plot the grpo_metrics.csv written by the reverse-text GRPO run.
 
 With no arguments, plots the newest run under
-``${TT_METAL_RUNTIME_ROOT}/generated/tt-train/grpo_reverse_text_run/`` and writes
+``${TT_METAL_RUNTIME_ROOT}/generated/tt-train/grpo_run/`` and writes
 the PNG next to its CSV.
 
 Usage:
@@ -15,7 +15,7 @@ Usage:
 
 Examples:
     reverse_text_plot_example.py
-    reverse_text_plot_example.py generated/tt-train/grpo_reverse_text_run/*/grpo_metrics.csv
+    reverse_text_plot_example.py generated/tt-train/grpo_run/*/grpo_metrics.csv
     reverse_text_plot_example.py --metrics reward_mean eval_similarity --window 5
 """
 
@@ -31,7 +31,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-RUNS_SUBDIR = "generated/tt-train/grpo_reverse_text_run"
+RUNS_SUBDIR = "generated/tt-train/grpo_run"
 
 # Every column the built-in GRPOMonitor writes for the reverse-text run, in
 # reading order: the learning signal first, then what the policy is producing,

@@ -127,8 +127,48 @@ python3 eval_gsm8k.py --models Qwen/Qwen3-0.6B-Base=base ichovpanTT/qwen3-0.6b-b
 HuggingFace format first, then pass the output directory to `--models`:
 
 ```bash
-python3 convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
 ```
+
+### calc-gsm8k with tool calling (Qwen3-1.7B, remote rollouts)
+
+[`calc_gsm8k/calc_gsm8k_grpo.py`](calc_gsm8k/calc_gsm8k_grpo.py) trains with multi-turn rollouts that call a
+calculator tool (see [Multi-turn tool calling](../../../docs/GRPO_TRAINER.md#multi-turn-tool-calling)). It starts
+from a tool-calling SFT checkpoint of `Qwen/Qwen3-1.7B-Base` (40 steps on the same data) and trains on the
+`MU-NLPC/Calc-gsm8k` train split, with a correctness reward (1.0), a tool-use reward (0.1: the rollout called
+the calculator, no call failed, and no step was computed inline), and two penalties: -0.3 if the final turn has no
+answer, and -0.05 for each tool call that repeats an earlier call. The model writes each step as
+`<think>…</think>` + `<tool_call>{"name": "calculator", …}</tool_call>`, and the final answer as
+`<answer>N</answer>`.
+
+[`grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml`](../../../configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml):
+8 prompts x 8 rollouts per optimizer step, 300 steps, lr 1e-6, 1,024 tokens for all turns and tool responses,
+up to 16 turns. Rank 0 trains on 1 chip, rank 1 generates on 1 chip (`split_1_1`):
+
+```bash
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k
+# asynchronous rollouts:
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k \
+    --config tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_async.yaml
+```
+
+[`calc_gsm8k/eval_calc_gsm8k.py`](calc_gsm8k/eval_calc_gsm8k.py) prints the pass@k tables on the Calc-gsm8k
+test split and on all of `reasoning-machines/gsm-hard` (eval only), with 16 samples, T 1.0, the same tool loop,
+on 4 chips. Convert the GRPO checkpoints first:
+
+```bash
+cd tt-train/sources/examples/grpo/calc_gsm8k
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_300 <out dir>
+python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40=sft <out dir>=grpo300
+```
+
+Reference pass@1 of a similar recipe on a GPU (TRL, LoRA r=32 and lr 2e-5, Dr. GRPO loss), 1,319 questions x 16 samples:
+
+| Model | Calc-gsm8k test | gsm-hard |
+|---|---|---|
+| Qwen3-1.7B-Base, tool prompt | 28.3% | 12.1% |
+| Base + SFT (40 steps) | 39.6% | 22.8% |
+| Base + SFT + GRPO (300 steps) | 76.7% | 49.4% |
 
 ---
 
@@ -204,8 +244,9 @@ until rank 0 pushes its weights as version 0, before the first batch.
 | `grpo_config.weight_sync_every` | Push the policy weights to rank 1 at a generation-batch boundary once *N* optimizer steps have passed since the last push (default 1). |
 | `remote_rollout_config.mesh_shape` | Rank 1's parent mesh `[rows, cols]`, split into `rows * cols` `[1, 1]` submeshes that generate data-parallel. |
 | `remote_rollout_config.max_batch_size` | Per-submesh decode capacity. One tt-transformers call serves `max_batch_size * num_submeshes` completions; larger batches are split into several calls. |
-| `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. |
+| `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. With `multi_turn`, it must hold the longest prompt + 2 × `max_completion_length`. |
 | `remote_rollout_config.top_k` / `top_p` | On-device sampling settings (defaults 32 / 1.0). |
+| `remote_rollout_config.seed` | Seed of the on-device sampling (default `training_config.seed`; `null` for a random seed). With the same seeds, a `ttt_remote_sync` run repeats; a `ttt_remote_async` run does not, because the weight version of each batch depends on timing. |
 
 ### Adapting the rank bindings to other hardware
 

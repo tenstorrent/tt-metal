@@ -7,7 +7,7 @@ training_config:
 
   # HuggingFace Hub id of the SFT'd think-tagged Qwen3 checkpoint (the GRPO starting point).
   model_source: "ichovpanTT/qwen3-0.6b-base-think-sft"
-  # Seeds the training rank only: tt-transformers seeds rollout sampling randomly, so remote runs are not reproducible.
+  # Also seeds the rollout sampling (remote_rollout_config.seed overrides it), so a run repeats.
   seed: 42
 
   optimizer:

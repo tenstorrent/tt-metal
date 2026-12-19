@@ -16,7 +16,6 @@ import argparse
 import logging
 import os
 import re
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
 from datasets import load_dataset
@@ -207,12 +206,7 @@ if __name__ == "__main__":
         transformer_config.max_sequence_length = args.max_seq_len
     optimizer_dict = raw["training_config"]["optimizer"]
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_reverse_text_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-    grpo_config = get_grpo_config(raw, output_dir=output_dir)
+    grpo_config = get_grpo_config(raw)
     logging.info(
         "Loaded config %s | mesh_shape=%s (total_devices=%s) | max_sequence_length=%d | "
         "%d completions/prompt x %d prompts/batch",
