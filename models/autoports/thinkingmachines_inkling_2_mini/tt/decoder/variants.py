@@ -32,6 +32,7 @@ VARIANTS = (
     "INK_LOCAL_QKV",
     "INK_HALF_QKV",
     "INK_SIX_QKV",
+    "INK_HALF_MLP",
     "INK_LANE_QKV",
     "INK_FOLD_QKV",
     "INK_LOCAL_CTRL",
@@ -193,6 +194,18 @@ VARIANTS = (
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_HALF_MLP" in variant:
+        required = {
+            "INK_SIX_QKV",
+            "INK_HALF_QKV",
+            "INK_MOE_LOW_X",
+            "INK_MOE_PLANES",
+            "INK_ROUTE_SUM",
+            "INK_MOE_OUTER",
+            "INK_DIRECT",
+        }
+        if not required.issubset(variant) or {"INK_MOE_FOLD", "INK_TINY_HEADS", "INK_LIGHT_LATE"}.intersection(variant):
+            raise ValueError("Half expert inputs need paired, separately summed W13 and router products")
     if "INK_MOE_MASK_BATCH" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
         raise ValueError("Batched masks require masking the expert weights")
     if "INK_MOE_MASK_LOW" in variant and "INK_MOE_PLANES" not in variant:

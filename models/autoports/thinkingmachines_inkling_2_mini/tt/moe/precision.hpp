@@ -35,13 +35,48 @@ inline void ink_residual() {
         sfpi::dst_reg++;
     }
 }
+#ifdef INK_HALF_MLP
+template <bool Router>
+inline void merge_input() {
+    // High and residual rows were scaled by 64 and 8192. The router
+    // also uses a 16-bit exponent shift on its masked coefficients.
+    constexpr float hi_scale = Router ? 0x1p-22f : 0x1p-6f;
+    constexpr float lo_scale = Router ? 0x1p-29f : 0x1p-13f;
+#pragma GCC unroll 8
+    for (unsigned d = 0; d < 8; ++d) {
+        sfpi::vFloat high = sfpi::dst_reg[0];
+        sfpi::vFloat low = sfpi::dst_reg[16];
+        sfpi::dst_reg[0] = high * hi_scale + low * lo_scale;
+        sfpi::dst_reg++;
+    }
+}
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
 namespace ckernel {
 template <bool Split>
-inline void ink_residual_tile([[maybe_unused]] uint32_t tile) {
+#ifdef INK_MOE_WEIGHT_MASK
+// Keep the callback address in one basic block for TRISC relocation.
+__attribute__((noinline))
+#endif
+inline void
+ink_residual_tile([[maybe_unused]] uint32_t tile) {
     binop_with_scalar_tile_init();
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_residual, (Split), tile, VectorMode::R));
+}
+
+template <bool Router>
+#ifdef INK_HALF_MLP
+__attribute__((noinline))
+#endif
+inline void
+merge_input_tile(uint32_t tile) {
+#ifdef INK_HALF_MLP
+    binop_with_scalar_tile_init();
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, merge_input, (Router), tile, VectorMode::R));
+#else
+    ink_residual_tile<false>(tile);
+#endif
 }
 }  // namespace ckernel

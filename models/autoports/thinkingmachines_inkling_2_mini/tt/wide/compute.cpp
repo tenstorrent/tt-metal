@@ -44,6 +44,8 @@ void kernel_main() {
 #else
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, true, true);
 #endif
+#elif defined(INK_HALF_MLP)
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, false, true, 0, 0, false, true);
 #elif defined(INK_MOE_LOW_X)
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, p.mlp);
 #else

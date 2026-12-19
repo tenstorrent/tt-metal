@@ -81,7 +81,10 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
     if local_qkv:
         compute.dst_full_sync_en = True
     if mlp:
-        flags = [f for f in flags if f[0] not in ("INK_LOCAL_QKV", "INK_HALF_QKV")]
+        excluded = {"INK_LOCAL_QKV"}
+        if "INK_HALF_MLP" not in variant:
+            excluded.add("INK_HALF_QKV")
+        flags = [f for f in flags if f[0] not in excluded]
     if local_qkv and (not split or "qkv_planes" in w):
         raise ValueError("Local K masks require ordinary weights and paired inputs")
     if not share:

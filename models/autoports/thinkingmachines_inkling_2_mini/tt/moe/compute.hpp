@@ -64,6 +64,9 @@ inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
 
 template <uint32_t X, uint32_t W, uint32_t Block>
 inline void project_router() {
+#ifdef INK_HALF_MLP
+    ink::attn::half_inputs();
+#endif
     // Each plane has its own weight stream and reads the same input.
 #ifdef INK_ROUTE_SUM
     static_assert(INK_ROUTE_PLANES == 8);
@@ -143,6 +146,9 @@ inline void compute(uint32_t worker) {
     if (worker < 16) {
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
         matmul_block_init(0, 48);
+#ifdef INK_HALF_MLP
+        ink::attn::half_inputs();
+#endif
         tile_regs_acquire();
         project_into<0, 48, 24>(0);
         project_into<0, 48, 24>(0);
@@ -190,7 +196,7 @@ inline void compute(uint32_t worker) {
 #endif
 #endif
 #ifdef INK_MOE_LOW_X
-        ink_residual_tile<false>(0);
+        merge_input_tile<true>(0);
 #endif
         sigmoid_tile_init();
         sigmoid_tile(0);
@@ -257,8 +263,8 @@ inline void compute(uint32_t worker) {
         }
 #endif
 #ifdef INK_MOE_LOW_X
-            ink_residual_tile<false>(0);
-            ink_residual_tile<false>(1);
+            merge_input_tile<false>(0);
+            merge_input_tile<false>(1);
 #endif
 #ifdef INK_MOE_OUTER
             const auto gate_factor = count.read_tile_value<uint32_t>(0, 2 + 2 * wave);

@@ -47,6 +47,10 @@ def check(mesh, args, record=None):
         signs="INK_TP_SIGNS" in args.variant,
     )
     configure(net, Checkpoint(CHECKPOINT), args.route_planes)
+    if "INK_HALF_MLP" in args.variant:
+        from ..moe.input_format import configure as configure_half
+
+        configure_half(net, Checkpoint(CHECKPOINT))
     split_qkv(
         net, Checkpoint(CHECKPOINT), args.qkv_planes, full_depth=args.full_depth, half="INK_HALF_QKV" in args.variant
     )

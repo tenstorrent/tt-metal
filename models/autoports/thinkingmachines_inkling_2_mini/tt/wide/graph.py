@@ -100,6 +100,8 @@ class Workspace:
         index = VISITS[visit]
         save = index % 6 == 0
         raw, kv, ah, mh = cache
+        if w.get("half_mlp", False) != ("INK_HALF_MLP" in self.variant):
+            raise ValueError("W13 and router precision mismatch")
         paired = paired_cache(self.variant, visit, raw, kv)
         mesh = self.mesh
         assert (valid + 31) // 32 * 32 == self.rows
@@ -136,7 +138,7 @@ class Workspace:
             share = self.exchange is not None and (
                 plain
                 or (bool(prior) and not mlp and "qkv_planes" not in w)
-                or (mlp and self.rows >= 512 and len(inputs) >= 3)
+                or (mlp and self.rows >= 512 and len(inputs) >= 3 and "INK_HALF_MLP" not in self.variant)
             )
             local_rows = "INK_ROW_LOCAL" in self.variant
             private_ctrl = prior and ("ctrl_planes" in w or ("INK_LOCAL_CTRL" in self.variant and not local_rows))
@@ -251,6 +253,7 @@ class Workspace:
             **({"paired_gate": True} if "INK_WIDE_GATE_PAIR" in self.variant else {}),
             **({"fine_a": True} if "INK_MOE_FINE_A" in self.variant else {}),
             **({"mask_low": True} if "INK_MOE_MASK_LOW" in self.variant else {}),
+            **({"half_mlp": True} if "INK_HALF_MLP" in self.variant else {}),
             **({"weight_mask": True} if "INK_MOE_WEIGHT_MASK" in self.variant else {}),
             **({"mask_batch": True} if "INK_MOE_MASK_BATCH" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),

@@ -44,6 +44,9 @@ inline void route_pair() {
     for (uint32_t col = 0; col < 4; ++col) {
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         matmul_block_init(0, 1);
+#ifdef INK_HALF_MLP
+        ink::attn::half_inputs();
+#endif
         tile_regs_acquire();
         for (uint32_t plane = 0; plane < planes; ++plane) {
             for (uint32_t k = 0; k < 72; k += 8) {
@@ -57,8 +60,8 @@ inline void route_pair() {
                 weights.pop_front(8);
             }
         }
-        ink_residual_tile<false>(0);
-        ink_residual_tile<false>(2);
+        merge_input_tile<true>(0);
+        merge_input_tile<true>(2);
         sigmoid_tile_init();
         sigmoid_tile(0);
         sigmoid_tile(2);
@@ -153,7 +156,7 @@ void kernel_main() {
             tile_regs_acquire();
             project_router<router_input, router_weights, router_burst>();
 #ifdef INK_MOE_LOW_X
-            ink_residual_tile<false>(0);
+            merge_input_tile<true>(0);
 #endif
             sigmoid_tile_init();
             sigmoid_tile(0);
@@ -185,8 +188,8 @@ void kernel_main() {
         project_into<0, 1, 8>(0);
         project_into<0, 1, 8>(1);
 #if defined(INK_MOE_LOW_X)
-        ink_residual_tile<false>(0);
-        ink_residual_tile<false>(1);
+        merge_input_tile<false>(0);
+        merge_input_tile<false>(1);
 #endif
 #ifdef INK_MOE_OUTER
         const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * wave);

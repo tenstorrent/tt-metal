@@ -29,7 +29,9 @@
 namespace ink::decoder {
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
-#ifdef INK_HALF_QKV
+#ifdef INK_HALF_MLP
+    constexpr bool half_qkv = true;
+#elif defined(INK_HALF_QKV)
     const bool half_qkv = !mlp;
 #else
     [[maybe_unused]] constexpr bool half_qkv = false;

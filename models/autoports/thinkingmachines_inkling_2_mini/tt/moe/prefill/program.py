@@ -64,6 +64,7 @@ def program(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    half_mlp=False,
     weight_mask=False,
     mask_batch=False,
     signed_w13=False,
@@ -142,6 +143,10 @@ def program(
         flags.append(("INK_MOE_MASK_BATCH", "1"))
     if signed_w13:
         flags.append(("INK_MOE_SIGNED_W13", "1"))
+    if half_mlp:
+        if planes != 8 or not route_sum or fold or not scaled:
+            raise ValueError("Half inputs require masked router and W13 projections")
+        flags.append(("INK_HALF_MLP", "1"))
     if mask_low:
         if planes != 8:
             raise ValueError("Masking low terms requires eight projection planes")
@@ -362,6 +367,7 @@ def launch(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    half_mlp=False,
     weight_mask=False,
     mask_batch=False,
     signed_w13=False,
@@ -422,6 +428,7 @@ def launch(
         route_sum=route_sum,
         expert_sum=expert_sum,
         mask_low=mask_low,
+        half_mlp=half_mlp,
         weight_mask=weight_mask,
         mask_batch=mask_batch,
         signed_w13=signed_w13,

@@ -140,8 +140,8 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #ifdef INK_MOE_PHASES
     lap<2>();
 #endif
-    ink_residual_tile<false>(0);
-    ink_residual_tile<false>(1);
+    merge_input_tile<false>(0);
+    merge_input_tile<false>(1);
     const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * i);
     binop_with_scalar_tile_init();
     mul_unary_tile(0, gate_factor);

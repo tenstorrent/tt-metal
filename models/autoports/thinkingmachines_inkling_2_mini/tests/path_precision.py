@@ -203,6 +203,10 @@ def run(mesh, args):
     )
     split_qkv(net, ckpt, args.qkv_planes, full_depth=True, half="INK_HALF_QKV" in args.variant)
     routers(net, ckpt, args.route_planes)
+    if "INK_HALF_MLP" in args.variant:
+        from ..tt.moe.input_format import configure as configure_half
+
+        configure_half(net, Checkpoint(CHECKPOINT))
     dense(net, ckpt, args.dense_planes)
     store = [cache_pages(mesh, 1 + 32 * GROUPS, visit=v * GROUPS, variant=args.variant) for v in range(BUFFER_COUNT)]
     cache = [store[i // GROUPS] for i in range(len(VISITS))]

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifdef INK_HALF_MLP
+#include "../attention/half.hpp"
+#endif
 
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
@@ -229,6 +232,11 @@ inline void init_precise() {
 #else
     reconfig_data_format<SrcOrder::Reverse>(60, W);
     matmul_block_init<true>(60, W, 0, Columns, 1, 8);
+#endif
+#ifdef INK_HALF_MLP
+    if constexpr (X == 0) {
+        ink::attn::half_inputs();
+    }
 #endif
 }
 

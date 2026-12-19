@@ -1,4 +1,4 @@
-Current item: account for the 1M byte-correction pool in all graphs | started 2026-12-19 00:22:03 UTC | next: test scaled W13 and router inputs on the real checkpoint | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: scale W13 and router products and isolate TRISC address loads | started 2026-12-19 00:24:40 UTC | next: measure paired inputs on the full stack | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2893,3 +2893,9 @@ The six-bit signed path 3ddea475485 (.0372 h) changed 88 short sets and 6755 SWE
 #### Byte accounting
 
 Estimate .05 h and .01 h CPU for descriptors and tests. With six instead of eight 128×128 BF16 matrices per paired page, a 9232-page, eight-bank pool saves 4,840,226,816 bytes. Against the observed free space at 786432 that projects 620,898,304 B free per rank at 1M. The B1 32K read floor for correction data falls by .303064 ms before decompression. Propagate the exact physical stride for both forks and counters, reject mismatched geometry. The attention implementation at e57f541557a is still under standalone test. Wait for that result before full model runs.
+
+### Expert input precision and integrated relocation check
+
+The CPU scan over all 24 physical layers completed in 75.46 s. Inner W13 tiles round trip exactly through normal binary16 with exponent shifts 0 on layers 0–19 and 8 on 20–23. Router matrices admit shift 16. Use the same paired six-bit high and ten-bit residual activations as QKV, undo the shifts in the existing two-term merge and compensate W13's weight shift in its outer scale. Two additional multiplies per vector in 3 tiles per active wave should cost under 0.1 ms over 48 batch-one visits. The v10 p149 FP32 sensitivity check predicts removal of about 0.30 millionths of margin error from MLP input rounding. Estimate 0.24 h including a full model comparison.
+
+The integrated weight-mask trial aa1f9fe30e5 reached a loader assertion before producing a score. Disassembly of TRISC1 shows an unpaired HI20 for the residual callback at 0xe4a0 on a branch to 0xcecc. Keep the small SFPU wrapper out of line for weight masks to avoid sharing a low address instruction across branches. Expected cost under 10 µs over the model at batch one. Estimate 0.05 h, verify with the integrated job.
