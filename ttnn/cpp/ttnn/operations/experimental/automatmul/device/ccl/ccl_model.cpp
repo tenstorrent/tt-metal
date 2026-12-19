@@ -162,10 +162,10 @@ GatherKinds gather_kinds(const RingGeo& g, uint32_t tb) {
 
 double mc_link_us(uint32_t payload_bytes, double f_ghz, uint32_t hdr_b) {
     // GCL7 (DESIGN.md 2.83): the slower of the hop's forwarding and the link's bytes, AICLK cycles at f [H]. GCL9
-    // (DESIGN.md 2.89): FAB_LINK_C0 holds the 1D header's bytes (measured with it); a 2D header's further bytes move at
-    // FAB_LINK_CPB
-    const double extra = hdr_b > FAB_HDR_B ? double(hdr_b - FAB_HDR_B) : 0.0;
-    return pmax(FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * (double(payload_bytes) + extra)) / (f_ghz * 1e3);
+    // (DESIGN.md 2.89): under a 2D fabric (hdr_b > 0) the hop forwards at FAB_FWD_CYC_2D; the link law is the same
+    // (measured under 2D within 1.5 %)
+    return pmax(hdr_b > 0 ? FAB_FWD_CYC_2D : FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * double(payload_bytes)) /
+           (f_ghz * 1e3);
 }
 
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
