@@ -27,6 +27,8 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
@@ -215,12 +217,13 @@ void verify_runtime_page_size(
 // must move only the row: the rest of each slot keeps the kernel's 0xFF fill.
 void verify_explicit_page_size(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    std::shared_ptr<distributed::MeshBuffer> input_buffer) {
+    std::shared_ptr<distributed::MeshBuffer> input_buffer,
+    uint32_t num_rows = RM_NUM_ROWS) {
     constexpr uint32_t slot_size = 256;
     static_assert(slot_size >= RM_PAGE_SIZE);
     auto& cq = mesh_device->mesh_command_queue(0);
 
-    std::vector<uint16_t> input(RM_NUM_ROWS * RM_NUM_COLS);
+    std::vector<uint16_t> input(num_rows * RM_NUM_COLS);
     for (uint32_t i = 0; i < input.size(); i++) {
         input[i] = static_cast<uint16_t>(i + 1);
     }
@@ -233,7 +236,7 @@ void verify_explicit_page_size(
     workload.add_program(device_range, std::move(program));
     auto& prog = workload.get_programs().at(device_range);
 
-    constexpr uint32_t output_size = RM_NUM_PAGES * slot_size;
+    const uint32_t output_size = num_rows * slot_size;
     auto output_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = output_size},
         {.page_size = output_size, .buffer_type = BufferType::DRAM},
@@ -260,7 +263,7 @@ void verify_explicit_page_size(
         prog,
         kernel,
         KERNEL_CORE,
-        {input_buffer->address(), output_buffer->address(), RM_PAGE_SIZE, RM_NUM_PAGES, slot_size});
+        {input_buffer->address(), output_buffer->address(), RM_PAGE_SIZE, num_rows, slot_size});
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
@@ -269,7 +272,7 @@ void verify_explicit_page_size(
     distributed::EnqueueReadMeshBuffer(cq, result, output_buffer, true);
 
     constexpr uint32_t slot_elements = slot_size / RM_ELEMENT_SIZE;
-    for (uint32_t row = 0; row < RM_NUM_ROWS; row++) {
+    for (uint32_t row = 0; row < num_rows; row++) {
         for (uint32_t col = 0; col < slot_elements; col++) {
             const uint16_t expected = col < RM_NUM_COLS ? input[row * RM_NUM_COLS + col] : 0xFFFF;
             ASSERT_EQ(result[row * slot_elements + col], expected) << "row " << row << ", element " << col;
@@ -444,6 +447,24 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeRejectedForSharde
             [&]() { TensorAccessorArgs(*buffer, tensor_accessor::ArgConfig::RuntimePageSize); },
             ::testing::ThrowsMessage<std::runtime_error>(
                 ::testing::HasSubstr("RuntimePageSize is not supported for a sharded buffer")));
+    }
+}
+
+// A kernel that passes the unaligned row size of an interleaved ROW_MAJOR buffer reads each row from its page. The rows
+// wrap around the banks twice, so a page past the first wrap must sit a whole aligned page further into its bank.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeInterleavedDramRowMajor) {
+    for (auto& mesh_device : devices_) {
+        const uint32_t num_rows = (2 * mesh_device->allocator()->get_num_banks(BufferType::DRAM)) + 1;
+        auto buffer = create_interleaved_buffer(*mesh_device, RM_PAGE_SIZE, num_rows, BufferType::DRAM);
+        verify_explicit_page_size(mesh_device, buffer, num_rows);
+    }
+}
+
+TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeInterleavedL1RowMajor) {
+    for (auto& mesh_device : devices_) {
+        const uint32_t num_rows = (2 * mesh_device->allocator()->get_num_banks(BufferType::L1)) + 1;
+        auto buffer = create_interleaved_buffer(*mesh_device, RM_PAGE_SIZE, num_rows, BufferType::L1);
+        verify_explicit_page_size(mesh_device, buffer, num_rows);
     }
 }
 
