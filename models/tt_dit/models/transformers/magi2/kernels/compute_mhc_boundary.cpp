@@ -11,7 +11,8 @@
 //             coefficient 2 (c / 16) + c % 2 of row t; bit-identical to mode 0; the bf16 rounding in the pass, as
 //             typecast_tile's integer steps), the sums of squares as SFPI passes over 7 tiles: the new stream tiles to
 //             CB_OUT2 (DRAM), CB_SN (the statistics) and CB_SKEEP (kept for M); the partials to CB_PART (the writer
-//             sends them to the row's leader).
+//             sends them to the row's leader). WT > 1 (an M-modality mHC norm, phi one block per modality): the
+//             chunk's WT projection tiles reduced to the rows' blocks with the masks (CB_SEL) as mhc_coef(masks=...).
 //   C(i - 1)  leader only: the NQ chunks' partials (gathered in CB_GP) summed in chunk order, the lanes folded, the
 //             coefficients (compute_mhc_fincoef.cpp, verbatim): h_pre | h_post (CB_HP) and the Sinkhorn logits
 //             (CB_HR); the writer sends h_pre to the group.
@@ -182,14 +183,13 @@ constexpr uint32_t CB_Y = get_compile_time_arg_val(1);
 constexpr uint32_t CB_COL = get_compile_time_arg_val(2);
 constexpr uint32_t CB_PHI = get_compile_time_arg_val(3);
 constexpr uint32_t CB_SN = get_compile_time_arg_val(4);
-// compile-time arg 11 unused
 constexpr uint32_t CB_OUT2 = get_compile_time_arg_val(5);
 constexpr uint32_t CB_PART = get_compile_time_arg_val(6);
 constexpr uint32_t N = get_compile_time_arg_val(7);
 constexpr uint32_t CC = get_compile_time_arg_val(8);
 constexpr uint32_t WT = get_compile_time_arg_val(9);
 constexpr uint32_t J = get_compile_time_arg_val(10);
-constexpr uint32_t CB_BCAST = get_compile_time_arg_val(11);
+constexpr uint32_t CB_SEL = get_compile_time_arg_val(11);  // WT > 1: the rows' modality masks (column 0)
 constexpr uint32_t CB_SKEEP = get_compile_time_arg_val(12);
 constexpr uint32_t NQ = get_compile_time_arg_val(13);
 constexpr uint32_t CB_GP = get_compile_time_arg_val(14);
@@ -219,7 +219,7 @@ constexpr uint32_t RT = get_compile_time_arg_val(36);
 constexpr uint32_t N_COMB = N * N;
 constexpr uint32_t N_COEF = N_COMB + N;
 constexpr uint32_t KC = N * CC;
-constexpr uint32_t U = 1 + WT;
+constexpr uint32_t U = 2;  // partial tiles per chunk: squares, the (selected) projection
 constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t ONE = 0x3F800000u;
@@ -227,7 +227,6 @@ constexpr uint32_t D_ACC = 0, D_X = 1;
 constexpr uint32_t D_T = U;  // C: the partial sums' scratch tile
 constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4, C_SRES = 5, C_BRES = 6;
 constexpr uint32_t AB = (CC % 3 == 0) ? 3 : (CC % 2 == 0 ? 2 : 1);  // A: column tiles per pass (dest 1 + 2 AB)
-static_assert(WT == 1, "one projection tile (mhc_fincoef)");
 }  // namespace
 
 #ifdef MHC_B_SK
@@ -368,11 +367,29 @@ FORCE_INLINE void stage_post() {
             matmul_tiles(CB_SN, CB_PHI, k, k * WT + w, w);
         }
     }
+    if constexpr (WT > 1) {
+        // the row's modality block: select_rows' p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (compute_mhc_coef.cpp
+        // COEF_SEL's fp32 SFPU ops) per chunk; one-hot masks: the chunk sum of the selected partials is the
+        // selection of the summed ones
+        CircularBuffer cbs(CB_SEL);
+        cbs.wait_front(WT);
+        reconfig_data_format(CB_SEL, CB_SEL);
+        for (uint32_t m = 0; m < WT; ++m) {
+            unary_bcast_init<BroadcastType::COL>(CB_SEL);
+            unary_bcast<BroadcastType::COL>(CB_SEL, m, WT + m);
+            unary_bcast_uninit<BroadcastType::COL>(CB_SEL);
+            mul_binary_tile_init();
+            mul_binary_tile(m, WT + m, m);
+            if (m != 0) {
+                add_binary_tile_init();
+                add_binary_tile(0, m, 0);
+            }
+        }
+        cbs.pop_front(WT);
+    }
     tile_regs_commit();
     tile_regs_wait();
-    for (uint32_t w = 0; w < WT; ++w) {
-        pack_tile<true>(w, CB_PART, 1 + w);
-    }
+    pack_tile<true>(0, CB_PART, 1);
     tile_regs_release();
     reconfig_data_format_srca(CB_PHI, CB_X);
     cbp.push_back(U);
