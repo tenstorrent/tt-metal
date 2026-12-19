@@ -14,33 +14,27 @@ from PIL import Image
 import ttnn
 from models.common.utility_functions import is_blackhole
 
-from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-from ....utils.test import skip_if_unsupported_num_links
-from .device_params import line_params_flux2, line_params_flux2_klein
+from ....pipelines.flux2.pipeline_flux2 import Flux2KleinPipeline, Flux2Pipeline
+from ....utils.test import REQ_EXACT, preset_row, skip_if_unsupported_num_links
 
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
-@pytest.mark.parametrize(
-    "device_params",
-    [line_params_flux2],
-    indirect=True,
-)
 @pytest.mark.parametrize(("width", "height"), [(1024, 1024)])
 @pytest.mark.parametrize(
-    "variant, num_inference_steps, mesh_device, sp_axis, tp_axis, encoder_tp_axis, vae_tp_axis, topology, "
-    "num_links, is_fsdp, dynamic_load, traced",
+    "mesh_device, device_params, pipeline_config, variant, num_inference_steps, traced",
     [
-        # is_fsdp and dynamic_load are both mandatory for 2x2 -- the 32B transformer, the 24B encoder and the VAE
-        # cannot be co-resident on 4 chips.
-        ["dev", 12, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, False],
-        ["dev", 12, (1, 8), 0, 1, 1, 1, ttnn.Topology.Linear, 1, False, True, False],
-        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 4, True, False, True],
-        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True],
-        ["klein-4B", 4, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, True],
-        ["klein-4B", 4, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True],
+        preset_row(Flux2Pipeline, (2, 2), device=REQ_EXACT, extra=("dev", 12, False)),
+        preset_row(Flux2Pipeline, (1, 8), device=REQ_EXACT, extra=("dev", 12, False)),
+        # Four links (the preset has two) and FSDP.
+        preset_row(
+            Flux2Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4, "is_fsdp": True}, extra=("dev", 12, True)
+        ),
+        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, extra=("dev", 12, True)),
+        preset_row(Flux2KleinPipeline, (2, 2), device=REQ_EXACT, extra=("klein-4B", 4, True)),
+        preset_row(Flux2KleinPipeline, (4, 8), device=REQ_EXACT, extra=("klein-4B", 4, True)),
     ],
     ids=[
         "dev-2x2sp0tp1vaetp1nl2_linear_is_fsdp1",
@@ -50,7 +44,7 @@ from .device_params import line_params_flux2, line_params_flux2_klein
         "klein-4B-2x2sp0tp1vaetp1nl2_linear_is_fsdp0",
         "klein-4B-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
     ],
-    indirect=["mesh_device"],
+    indirect=["mesh_device", "device_params"],
 )
 def test_pipeline(
     *,
@@ -59,37 +53,22 @@ def test_pipeline(
     width: int,
     height: int,
     num_inference_steps: int,
-    sp_axis: int,
-    tp_axis: int,
-    encoder_tp_axis: int,
-    vae_tp_axis: int,
-    topology: ttnn.Topology,
-    num_links: int,
+    pipeline_config: dict,
     no_prompt: bool,
     traced: bool,
-    is_fsdp: bool,
-    dynamic_load: bool,
     model_location_generator,
     is_ci_env: bool,
 ) -> None:
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
-    pipeline = Flux2Pipeline.create_pipeline(
+    pipeline_class = Flux2KleinPipeline if variant.startswith("klein") else Flux2Pipeline
+    pipeline = pipeline_class.create_pipeline(
         mesh_device=mesh_device,
         checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.2-{variant}"),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        encoder_tp_axis=encoder_tp_axis,
-        vae_tp_axis=vae_tp_axis,
-        vae_h_axis=1 - vae_tp_axis,
-        vae_w_axis=None,
-        num_links=num_links,
-        topology=topology,
+        pipeline_config=pipeline_config,
         width=width,
         height=height,
         resolutions=[(width, height)],
-        is_fsdp=is_fsdp,
-        dynamic_load=dynamic_load,
         trace_warmup=traced,
         shard_prompt=True,
     )
@@ -139,17 +118,18 @@ def test_pipeline(
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), line_params_flux2_klein],
-        [(2, 2), line_params_flux2_klein],
-        [(4, 8), line_params_flux2_klein],
+        # The trace region holds every default size with and without a reference image, and the VAE's traces.
+        preset_row(Flux2KleinPipeline, (2, 4), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
+        preset_row(Flux2KleinPipeline, (2, 2), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
+        preset_row(Flux2KleinPipeline, (4, 8), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
     ],
     ids=["2x4", "2x2", "4x8"],
     indirect=["mesh_device", "device_params"],
 )
 def test_pipeline_sizes_and_editing(
-    *, mesh_device: ttnn.MeshDevice, model_location_generator: Callable[[str], str]
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model_location_generator: Callable[[str], str]
 ) -> None:
     """Klein 4B with its preset layout and default resolutions, with and without a reference image.
 
@@ -158,11 +138,12 @@ def test_pipeline_sizes_and_editing(
     """
     mesh_shape = tuple(mesh_device.shape)
     if not is_blackhole() and mesh_shape != (2, 4):
-        pytest.skip(f"no FLUX.2 preset for WH {mesh_shape}")
+        pytest.skip(f"FLUX.2 Klein sizes run on WH 2x4 only, not {mesh_shape}")
 
-    pipeline = Flux2Pipeline.create_pipeline(
+    pipeline = Flux2KleinPipeline.create_pipeline(
         mesh_device=mesh_device,
         checkpoint_name=model_location_generator("black-forest-labs/FLUX.2-klein-4B"),
+        pipeline_config=pipeline_config,
         trace_warmup=False,
     )
     reference = Image.open("models/sample_data/demo.jpeg")
