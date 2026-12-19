@@ -11397,3 +11397,49 @@ def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
         if trace_id is not None:
             ttnn.release_trace(mesh_device, trace_id)
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi], ids=["hifi2", "lofi"])
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"bf16": (ttnn.bfloat16, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            {**NON_CAUSAL_SHAPE_AXIS, "q384": (1536, 0, 384, 256)},
+        ],
+        set(),
+    ),
+)
+def test_mms_diag(fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size):
+    """DEV ONLY: matmul_row_sums diagnostics (TT_SDPA_MMS_DIAG), logged, no assert."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    bound = float(math.ceil(score_bound(*inputs[:2])))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    case = dict(heads_per_chip=4, local_seq=local_seq, pad_rows=pad_rows, q_chunk_size=q_chunk_size,
+                k_chunk_size=k_chunk_size, kv_dtype=kv_dtype, use_attention_sink=use_attention_sink, inputs=inputs,
+                compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                    runtime.mesh_device.arch(), math_fidelity=fidelity, math_approx_mode=False,
+                    fp32_dest_acc_en=False))  # fmt: skip
+    res = {}
+    try:
+        pack, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
+        for diag in ("0", "1", "2"):
+            for extra_name, extra in (("plain", {}), ("il", {"interleave_pv": True}),
+                                      ("st", {"interleave_pv": True, "stream_scores": True})):  # fmt: skip
+                key = f"diag{diag}-{extra_name}"
+                os.environ["TT_SDPA_MMS_DIAG"] = diag
+                runtime.mesh_device.clear_program_cache()
+                try:
+                    kwargs = {"score_bound": bound, "matmul_row_sums": True, **extra}
+                    out, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=kwargs, **case)
+                    res[key] = ("torch ok", compute_pcc_rmse(pack, out), (out / pack).nanmedian().item())
+                except AssertionError as e:
+                    res[key] = ("FAIL", str(e)[-120:])
+                os.environ.pop("TT_SDPA_MMS_DIAG", None)
+                runtime.mesh_device.clear_program_cache()
+                logger.info(f"MMS DIAG {fidelity} {key}: {res[key]}")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+    logger.info(f"MMS DIAG SUMMARY {fidelity}: {res}")
