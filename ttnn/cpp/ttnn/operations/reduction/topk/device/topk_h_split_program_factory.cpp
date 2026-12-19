@@ -17,7 +17,7 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
-ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProgramFactory::create_program_artifacts(
+ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKHSplitProgramFactory::create_program_artifacts(
     const TopkParams& operation_attributes, const TopkInputs& tensor_args, tensor_return_value_t& tensor_return_value) {
     const auto& args = operation_attributes;
     auto& output_tensors = tensor_return_value;
@@ -79,7 +79,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
     const uint32_t Ht = (input_shape[0] * input_shape[1] * input_shape[2]) / tile_height;
     const uint32_t Wt = (input_shape[3] / tile_width) + topk_reader_pad_tiles(tensor_args.input);
 
-    // Single core selection from the provided core grid
+    // Split tile rows (H) across the provided core grid
     const auto
         [total_number_of_cores,       // number of cores utilized
          core_range,                  // set of all cores used
@@ -90,7 +90,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
     ] = tt::tt_metal::split_work_to_cores(args.sub_core_grids, Ht, true);
     TT_FATAL(
         args.sub_core_grids.contains(core_range),
-        "TopK single-core program core grid {} must be contained in sub_core_grids {}",
+        "TopK H-split program core grid {} must be contained in sub_core_grids {}",
         core_range,
         args.sub_core_grids);
     const auto work_groups = {
@@ -151,7 +151,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
     const TensorParamName INDEX_TENSOR{"index"};
 
     ProgramSpec spec;
-    spec.name = "topk_single_core";
+    spec.name = "topk_h_split";
 
     // Dataflow Buffer Creations:
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
@@ -464,7 +464,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-ttnn::command_list::CmdListBindings TopKDeviceOperation::TopKSingleCoreProgramFactory::map_cmd_list_parameters(
+ttnn::command_list::CmdListBindings TopKDeviceOperation::TopKHSplitProgramFactory::map_cmd_list_parameters(
     const TopKDeviceOperation::operation_attributes_t&,
     const TopKDeviceOperation::tensor_args_t& tensor_args,
     const tt::tt_metal::ProgramSpec& spec,

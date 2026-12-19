@@ -35,7 +35,7 @@ Tie order: among equal logits the lowest token id comes first, as ``ttnn.argmax`
 ascending id order (within a shard by the stable top-k, across shards by the shard order). So the sampler draws from
 the vocabulary's top-k under the order (value descending, id ascending), the order of a stable torch sort of the whole
 row: any token of that top-32 has fewer than 32 tokens before it in its own shard, so it is among its shard's
-candidates. The stable top-k needs the power-of-two width for its multi-core path; at 31040 columns it runs on one
+candidates. The stable top-k needs the power-of-two width for its W-split path; at 31040 columns it runs on one
 core.
 
 A verify row bucket of b users (Qwen36Model._verify_bucket_body) has its own sampler trace: the same graph over the
@@ -62,7 +62,7 @@ from models.demos.blackhole.qwen36.tt.spec_argmax_fused import all_gather_dim3
 
 SAMPLER_ROWS = 32  # one ttnn.sampling call: a row per core, B * T <= 32 verify rows
 SAMPLER_TOP_K = 32  # candidates per vocabulary chunk; the plugin keeps a row with top-k above it on the host
-# Widths of the stable ttnn.topk's multi-core path: a power of two, at least 8192 and below 65535. Its single-core
+# Widths of the stable ttnn.topk's W-split path: a power of two, at least 8192 and below 65535. Its H-split
 # path, which any other width takes, needs milliseconds for a 31040-column shard.
 TOPK_MIN_WIDTH = 8 * 1024
 TOPK_MAX_WIDTH = 32 * 1024

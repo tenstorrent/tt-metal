@@ -6,7 +6,7 @@
 // their uint32 indices ([k, token] tile).  Each phase issues the instruction sequence of the ttnn op it replaces,
 // on CBs of the same data format and unpack mode, so the arithmetic (and the top-k tie order) is the chain's:
 //   softmax.cpp (numeric stable, no mask, fp32 dest, exp/recip precise)      -> cb_probs
-//   topk.cpp single-core insertion sort, Wt=16, one output tile, unstable   -> cb_vals_t / cb_idx_t (transposed)
+//   topk.cpp H-split insertion sort, Wt=16, one output tile, unstable       -> cb_vals_t / cb_idx_t (transposed)
 //   transpose_and_pack of the values                                        -> cb_vals + cb_pad_div ([token, k])
 //   reduce.cpp SUM REDUCE_ROW, accurate fp32 SFPU path, on cb_vals once the reader zeroed its padding -> cb_sums
 //   eltwise_binary_sfpu.cpp DIV (in0 * recip(in1)) then typecast fp32->bf16 -> cb_scores
@@ -165,7 +165,7 @@ void kernel_main() {
         sum_scaler.pop_front(1);
     }
 
-    // ---- topk.cpp single core, Wt tiles, output_tiles 1, largest, stable_sort false ----
+    // ---- topk.cpp H-split, Wt tiles, output_tiles 1, largest, stable_sort false ----
     // The running top 32 stays in DST 0 (values) / DST 2 (indices) instead of the kernel's result_prep CB round
     // trip; every new tile transposes into DST 1 / DST 3 exactly as the kernel's insertion loads it.
     DataflowBuffer index(cb_index);

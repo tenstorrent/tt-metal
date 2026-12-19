@@ -2305,11 +2305,11 @@ def _single_device_sampling_args(mesh_device, vocab_size, max_top_k=32, max_batc
 @pytest.mark.parametrize(
     "vocab_size",
     [
-        # Half the vocab is a power of two >= 8192, so each half reaches the multi-core top-k
+        # Half the vocab is a power of two >= 8192, so each half reaches the W-split top-k
         # factory. Mistral-7B-Instruct-v0.3 has exactly this vocab size.
-        pytest.param(32768, id="v32768_multicore_halves"),
-        # Half the vocab is not a power of two, so each half falls back to the single-core factory.
-        pytest.param(32000, id="v32000_single_core_halves"),
+        pytest.param(32768, id="v32768_w_split_halves"),
+        # Half the vocab is not a power of two, so each half falls back to the H-split factory.
+        pytest.param(32000, id="v32000_h_split_halves"),
         # Half the vocab exceeds ttnn.topk's 64K width limit, so TTSampling must cut the vocab
         # into four same-device chunks. Qwen3 has exactly this vocab size (#53064).
         pytest.param(151936, id="v151936_four_way_split"),
@@ -2324,7 +2324,7 @@ def test_ttsampling_topk_matches_argmax_on_single_device(vocab_size, mesh_device
 
     On a single device TTSampling splits the logits in half and runs ttnn.topk on each half
     (``multi_step_reduction``), so this covers the split path end to end for both top-k program
-    factories. Regression test for the half-width local indices buffer, which made the multi-core
+    factories. Regression test for the half-width local indices buffer, which made the W-split
     factory page its index tiles past the end of that buffer and return indices that did not
     belong to the values it returned.
     """
@@ -2519,7 +2519,7 @@ def test_ttsampling_greedy_tied_max_picks_lowest_index(vocab_size, mesh_device):
         # so the relaxed full-row call routes to the topk_large_indices composite.
         pytest.param(128256, id="v128256_routed_full_row"),
         # Non-pow2 mid-size vocab (GPT-2 padded family): fits a stock call width-wise but
-        # is structurally ineligible for the multi-core bitonic, so the full row routes too.
+        # is structurally ineligible for the W-split bitonic, so the full row routes too.
         pytest.param(50304, id="v50304_routed_full_row"),
     ],
 )

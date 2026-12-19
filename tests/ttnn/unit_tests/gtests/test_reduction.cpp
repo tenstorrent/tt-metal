@@ -636,11 +636,11 @@ TEST_F(ReductionSmoke, ArgmaxGlobalRowMajor) {
 }
 
 // ---------------------------------------------------------------------------
-// topk: single-core, multi-core with >32 rows, smallest, non-tile-multiple k,
+// topk: H-split, W-split with >32 rows, smallest, non-tile-multiple k,
 // index-dtype selection
 // ---------------------------------------------------------------------------
 
-TEST_F(ReductionSmoke, TopkSingleCoreLastDim) {
+TEST_F(ReductionSmoke, TopkHSplitLastDim) {
     auto& device = *device_;
     constexpr int h = 32, w = 64, k = 32;
     std::vector<float> data(h * w);
@@ -665,7 +665,7 @@ TEST_F(ReductionSmoke, TopkSingleCoreLastDim) {
     }
 }
 
-TEST_F(ReductionSmoke, TopkSingleCoreSmallest) {
+TEST_F(ReductionSmoke, TopkHSplitSmallest) {
     auto& device = *device_;
     constexpr int h = 32, w = 64, k = 32;
     std::vector<float> data(h * w);
@@ -734,11 +734,11 @@ TEST_F(ReductionSmoke, TopkFp32IndicesUint32) {
     }
 }
 
-TEST_F(ReductionSmoke, TopkMultiCoreRows64) {
+TEST_F(ReductionSmoke, TopkWSplitRows64) {
     auto& device = *device_;
-    // W=8192 (power of two, >= multi_core_min_width) with 64 flattened rows:
-    // the multi-core factory cell where issue #53453 lived. On SKUs where the
-    // L1 cost model rejects multi-core, this falls back to single-core and
+    // W=8192 (power of two, >= w_split_min_width) with 64 flattened rows:
+    // the W-split factory cell where issue #53453 lived. On SKUs where the
+    // L1 cost model rejects W-split, this falls back to H-split and
     // still checks correctness.
     constexpr int n = 1, ch = 2, h = 32, w = 8192, k = 50;
     constexpr int rows = ch * h;
@@ -781,15 +781,15 @@ TEST_F(ReductionSmoke, TopkMultiCoreRows64) {
 // - The core-rectangle orientation (selected_x/selected_y): the arrangement
 //   search takes the WIDEST (smallest-y) factorization that fits -- the
 //   arrangement the cost constants were fitted against on silicon.
-// - The Ht-gate domain (W in [multi_core_low_ht_min_width,
-//   multi_core_min_width) = [1024, 8192)) yields valid configs, including
+// - The Ht-gate domain (W in [w_split_low_ht_min_width,
+//   w_split_min_width) = [1024, 8192)) yields valid configs, including
 //   W=1024 right at the eligibility floor, where the start-split clamp in
 //   the sweep must bind.
 // - Non-tile-multiple K (50): Wt_final rounds K UP to the tile boundary
 //   (ceil(k/32) tiles per core, matching what the writer kernels physically
 //   gather), so k=50 must select the same config as k=64.
 //
-// The core range and tile sizes mirror what the multi-core factory passes on
+// The core range and tile sizes mirror what the W-split factory passes on
 // the p150a unit the constants were fitted on (bf16 values, uint16 indices,
 // BH L1; e.g. a 13x10 compute grid on that box -- p150a worker grids vary
 // per unit with harvesting, 12x10 on others, which is why production code
@@ -818,7 +818,7 @@ TEST(TopkCoreConfigModel, SelectsFittedMakespanMinimum) {
         {8192, 50, 512, 8, 2},  // == the k=64 row: Wt_final rounds k up to the tile boundary
         {8192, 32, 256, 8, 4},
         {32768, 64, 1024, 8, 4},
-        // Ht-gate domain (low-tile-row shapes below multi_core_min_width):
+        // Ht-gate domain (low-tile-row shapes below w_split_min_width):
         {1024, 32, 128, 8, 1},  // eligibility floor: 32 tiles < lp2(96 cores), the start-split clamp must bind
         {2048, 32, 128, 8, 2},
         {4096, 32, 256, 8, 2},

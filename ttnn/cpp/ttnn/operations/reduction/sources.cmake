@@ -42,8 +42,8 @@ set(TTNN_OP_REDUCTION_SRCS
     topk/device/topk_device_operation.cpp
     topk/device/topk_utils.cpp
     topk/topk.cpp
-    topk/device/topk_single_core_program_factory.cpp
-    topk/device/topk_multi_core_program_factory.cpp
+    topk/device/topk_h_split_program_factory.cpp
+    topk/device/topk_w_split_program_factory.cpp
     topk/device/topk_route_prep_device_operation.cpp
     topk/device/topk_route_prep_program_factory.cpp
     topk/device/topk_route_finish_device_operation.cpp

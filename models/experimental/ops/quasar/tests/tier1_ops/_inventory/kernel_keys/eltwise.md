@@ -206,7 +206,7 @@ The key is a stage list. It includes:
 | op | factory / path (Quasar) | key extras | cite |
 |---|---|---|---|
 | argmax | **NC path:** rank ≥ 3 and dim < rank-2 → `argmax_nc`. **RM over H:** W%32==0 → reshape + NC path, else TILE + SingleCore. **RM over last dim or all dims:** `ArgMaxMultiCore`. Everything else: `ArgMaxSingleCore` (reader variants RM / tile-H / tile-W) | dtype, keepdim, reduce_all | `reduction/argmax/argmax.cpp:24-113`, `device/argmax_device_operation.cpp:14-26` |
-| topk | always `SingleCore` on Quasar (multicore is gated off by arch, `topk_device_operation.cpp:58`) | `GENERATE_INDICES`, pad (W%64), largest/sorted/stable | `topk_device_operation.cpp:108-169`, `topk_single_core_program_factory.cpp:233-300` |
+| topk | always `HSplit` on Quasar (W-split is gated off by arch, `topk_device_operation.cpp:58`) | `GENERATE_INDICES`, pad (W%64), largest/sorted/stable | `topk_device_operation.cpp:108-169`, `topk_h_split_program_factory.cpp:233-300` |
 | experimental.topk_large_indices | BLACKHOLE-only: `TT_FATAL` on Quasar | body mode from snapped K' (512/1024/2048, program_factory.cpp:39-47,165-178); shrink: rows->2, width->33*K' (Classic) / K' (FusedEndToEnd) | `experimental/quasar/topk_large_indices/device/*device_operation.cpp:30` |
 | cumsum | `Accumulation`. **Tile-axis kernel:** dim H/W, forward, TILE, bf16 (fp32 excluded on Quasar); `SCAN_WIDTH` for W. **General kernel** otherwise; on Quasar it needs fp32/int32 | SCAN_W/H, int/float, COMPENSATED_SUM | `reduction/accumulation/device/accumulation_device_operation.cpp:98-133`, `accumulation_program_factory.cpp:265,322-340,492` |
 | experimental.fast_reduce_nc | single factory. Kernel: `reduce_nc.cpp`, or `reduce_nc_sfpu.cpp` for int32 (fp32 SFPU forced off on Quasar). One launch per dim | number of dims, dtype | `experimental/reduction/fast_reduce_nc/*` |
@@ -237,7 +237,7 @@ The key is a stage list. It includes:
 These properties only change runtime args, core counts or the output reshape, so records that differ only in them now share one key:
 - **binary:** the `uneven` shard flag (uneven only matters through the native/accessor decision, which stays in the key) and `inplace` (the op just writes its output into the lhs buffer).
 - **sum/mean/max/min:** `keepdim`. It only reshapes the result (`generic_reductions.cpp:162` `adjust_shape`); the MX native-path gate still reads it.
-- **topk:** `sorted`. Only `largest` and `stable_sort` are compile-time args (`topk_single_core_program_factory.cpp:402-403`).
+- **topk:** `sorted`. Only `largest` and `stable_sort` are compile-time args (`topk_h_split_program_factory.cpp:402-403`).
 - **argmax multicore:** `keepdim`. It only sizes the output (`argmax_multi_core_program_factory.cpp:204`). In the single-core factory keepdim is a compile-time arg and stays.
 
 These stay in the key, because each selects different kernels or adds device ops:

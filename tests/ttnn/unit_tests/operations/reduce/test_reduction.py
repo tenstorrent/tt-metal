@@ -607,10 +607,10 @@ def test_sum_4d_tensor_dims(device, batch_size, c, h, w, dim, keepdim):
 @pytest.mark.parametrize("dim", [1])
 @pytest.mark.parametrize("largest", [True])
 # One case per distinct code path, instead of the (dim2 x k x dtype) product:
-#   (8192,   50) width is a power of 2 and >= multi_core_min_width, and adjusted_k=64 <= 64, so
-#                this is the only case here that reaches the multi-core program factory
+#   (8192,   50) width is a power of 2 and >= w_split_min_width, and adjusted_k=64 <= 64, so
+#                this is the only case here that reaches the W-split program factory
 #   (50257,  50) width is not a multiple of 32 -> implicit padding in the last tile (GPT-2 vocab)
-#   (8192, 1024) k > 64 -> single-core, and Kt=32 exercises the multi-tile-k merge ramp
+#   (8192, 1024) k > 64 -> H-split, and Kt=32 exercises the multi-tile-k merge ramp
 #   bfloat8_b is paired with the large-k case: bfp8 unpack/pack reconfig plus the bfp8 L1 sizing
 #                path, which only matters when Kt is large
 

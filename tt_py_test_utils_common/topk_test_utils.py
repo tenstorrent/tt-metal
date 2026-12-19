@@ -21,10 +21,10 @@ def run_topk_test(N, C, H, W, k, dtype, dim, sorted, largest, device, sub_core_g
     # float32 sorts at full 32-bit precision (no bf16 downcast), so its single-core compute
     # buffers are ~2x the bf16 size. The result-prep (2*Kt) + output (Kt) tiles dominate L1, so
     # the ceiling is a tile count, not a width: measured max is 54 output tiles (k <= 1728) in
-    # Wormhole's ~1.5MB per-core L1; beyond that the buffers overflow. Multi-core can't help
+    # Wormhole's ~1.5MB per-core L1; beyond that the buffers overflow. W-split can't help
     # here (it requires k <= 64). Kt = ceil(k/32).
     if dtype == ttnn.float32 and (k + 31) // 32 > 54:
-        pytest.skip("exact float32 top-K exceeds single-core L1 beyond k=1728 (54 output tiles)")
+        pytest.skip("exact float32 top-K exceeds H-split per-core L1 beyond k=1728 (54 output tiles)")
 
     # Input tensor
     shape = [N, C, H, W]
