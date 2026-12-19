@@ -5,7 +5,9 @@ import argparse
 import json
 import time
 from pathlib import Path
+from unittest.mock import patch
 
+import fp32
 import torch
 from fp32 import Checkpoint, block, save_logits, snapshot_path
 from score import compare
@@ -21,6 +23,33 @@ def round_residual(x, bits):
     raw = x.contiguous().view(torch.int32)
     bias = (1 << (shift - 1)) - 1
     return ((raw + bias + ((raw >> shift) & 1)) & -(1 << shift)).view(torch.float32)
+
+
+def stable_groups(ckpt, i, x, gold, prompt):
+    """Separate the two routed MLP calls so prefix GEMM dimensions remain fixed.
+
+    CPU results may depend on the number of rows assigned to each expert.
+    Recompute the prefix at its original group sizes. Use the clean suffix
+    only for padding that call, never as part of the perturbed continuation.
+    """
+    original = fp32.routed
+
+    def routed(inputs, weight, trace):
+        assert torch.equal(inputs[:prompt], gold["shortcut"][:prompt]), i
+        live = original(inputs, weight, trace)
+        padded = torch.cat((inputs[:prompt], gold["shortcut"][prompt:]))
+        control = {}
+        reference = original(padded, weight, control)
+        for name in ("expert_ids", "expert_weights"):
+            assert torch.equal(trace[name][:prompt], control[name][:prompt]), (i, name)
+            assert torch.equal(control[name], gold[name]), (i, name)
+        assert torch.equal(reference, gold["routed_output"]), i
+        delta = (live[:prompt] - reference[:prompt]).abs()
+        trace["prefix_roundoff"] = float(delta.max())
+        return torch.cat((reference[:prompt], live[prompt:]))
+
+    with patch.object(fp32, "routed", routed):
+        return block(ckpt, i, x)
 
 
 @torch.inference_mode()
@@ -42,7 +71,10 @@ def probe(ckpt, root, out, bits, region):
         if kind not in "M*":
             continue
         gold = load(f"layer_{i:02d}")
-        state = block(ckpt, i, x)
+        if region == "continuation" and "expert_ids" in gold:
+            state = stable_groups(ckpt, i, x, gold, prompt)
+        else:
+            state = block(ckpt, i, x)
         x = state["output"]
         target = gold["output"]
         if bits == 23:
@@ -57,6 +89,8 @@ def probe(ckpt, root, out, bits, region):
             assert torch.equal(x[:prompt], target[:prompt]), i
         error = (x - target).flatten(1).norm(dim=1) / target.flatten(1).norm(dim=1)
         row = dict(layer=i, rel=float(error.mean()), prefix=float(error[:prompt].mean()), peak=float(error.max()))
+        if "prefix_roundoff" in state:
+            row.update(prefix_roundoff=state["prefix_roundoff"])
         if "expert_ids" in gold:
             changed = (state["expert_ids"].sort(-1).values != gold["expert_ids"].sort(-1).values).any(-1)
             row.update(prompt_changes=int(changed[:prompt].sum()), continuation_changes=int(changed[prompt:].sum()))

@@ -1,4 +1,4 @@
-Current item: Optimize admission of simultaneous medium prompts at 16 users | Started 2026-12-19T07:17:32Z | Next: Check residual sensitivity and B16 shared depth | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Preserve CPU expert GEMM dimensions in continuation-only diagnostics | Started 2026-12-19T07:23:03Z | Next: Validate idle score bins and expert DMA lead | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1831,3 +1831,7 @@ Small response caps must not automatically trigger larger groups. Simulating a f
 Predictions at B16 4096/128, 4.738 s, 36.55 tokens/s/user, 11.05 s overall, last TTFT 9.08 s vs 10.20 s control. At output lengths 32/64 expect 60.73/45.15 per user vs 44.82/33.89. Check all requests including IDs, throughput, wall and preemptions. 344 CPU checks (including independent step simulation of 360 queues) + 8 passed. .076 h estimate refinement, implementation and tests vs .12. Queue for .06 h.
 
 CPU residual replay ff957b04c42. 23 fraction bits exact 514/514 and all layers 79.80 s. 7 bits .102174/.482018 and 92.22% (66.29 s), 10 bits .073648/.27938 96.30% (52.69), 14 bits .038944/.188068 95.53% (54.41). BF16 residual only on the 127 prompt tokens .114049/.519059 92.02% (55.87). Continuation-only stopped at layer 9 on the strict CPU prefix equality assertion. Investigate CPU GEMM group sizes before continuing.
+
+#### 07:23 UTC • CPU prefix stability
+
+A continuation-only perturbation changed 17, 42 and 14 expert group sizes at L5,7,9. The 127-token prompt remained identical through L9 router inputs, selected IDs and weights. At L9 a single prompt row (100) changed by up to 9.54e−7 in routed output, 2.38e−7 in the residual. Holding L9 expert group sizes and order to the unperturbed values recovered all affected bits. CPU GEMM rounding varies with M even for earlier tokens at the same K. In this diagnostic only, run the routed MLP twice. Keep the prefix computed using the original clean group dimensions with suffix padding, and use the live MLP call for every continuation row. Assert prompt input and routing equality, exact control routed_output, and still require exact prompt output. The ordinary FP32 reference and scoring path are unchanged. .018 h diagnosis and code vs .04 h, .005 h for stopped trial plus targeted reproducer. Estimate .06 h for repeat and .04 h for additional 18/20 fraction-bit probes, still below FP32 storage.
