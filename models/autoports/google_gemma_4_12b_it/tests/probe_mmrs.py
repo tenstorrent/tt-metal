@@ -106,7 +106,8 @@ def main():
                         ttnn.deallocate(out)
                         print(f"{name} M={M}: {vn:18s} {dt*1e3:7.3f} ms", flush=True)
                     except Exception as e:  # noqa
-                        print(f"{name} M={M}: {vn:18s} FAILED {str(e).splitlines()[0][:200]}", flush=True)
+                        msg = " | ".join(x for x in str(e).splitlines() if x.strip() and "backtrace" not in x)[:600]
+                        print(f"{name} M={M}: {vn:18s} FAILED {msg}", flush=True)
                 gold = (a.double() @ w.double()).sum(0).float()  # fp32 sum of both chips' partials
                 for vn in ("mm+all_reduce", "mm_rs+all_gather"):
                     if vn in res:
