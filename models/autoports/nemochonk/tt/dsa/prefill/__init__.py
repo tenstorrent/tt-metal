@@ -167,6 +167,8 @@ def bind(
     dual_ring=False,
     relay_ring=False,
     peer_signals=False,
+    quick_pull=False,
+    short_packet=False,
     relay_prefetch=False,
     relay_pilot=False,
     mask_pairs=False,
@@ -249,6 +251,10 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if quick_pull or short_packet:
+        assert mask_pairs and peer_signals and lookahead and prefetch_index
+        assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
+        assert not (relay_pilot or retained_pairs or share_startup or paired)
     if retained_pairs:
         assert mask_pairs
     if sparse_table:
@@ -565,6 +571,18 @@ def bind(
         )
         formats = [fmt]
         for alias in aliases.get(index, ()):
+            if short_packet and alias in (7, 34):
+                # Four 4 KiB slots become eight 2 KiB slots in place.
+                assert index == 21 and tiles * page == 16384
+                formats.append(
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=alias,
+                        data_format=ttnn.float32,
+                        page_size=2048,
+                        tile=ttnn.TileDescriptor(ttnn.Tile([16, 32])),
+                    )
+                )
+                continue
             wide = alias in (7, 28, 29, 30, 31, 33, 34, 54)
             formats.append(
                 ttnn.CBFormatDescriptor(
@@ -1057,6 +1075,10 @@ def bind(
                 assert overlay.mixed_args == list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
                 defines.append(("DSA_OUT_ARGS", str(len(ct))))
                 compile_args = [*ct, *overlay.wide_args]
+        if quick_pull and name == "read.cpp":
+            defines.append(("NEMO_QUICK_PULL", "1"))
+        if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):
+            defines.append(("NEMO_SHORT_PACKET", "1"))
         if retained_pairs and name == "compute.cpp":
             defines.append(("RETAINED_PAIRS", "1"))
         if sparse_table and name == "read.cpp":

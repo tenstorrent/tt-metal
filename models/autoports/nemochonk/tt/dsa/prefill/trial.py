@@ -100,6 +100,8 @@ def main():
         "dual_ring",
         "relay_ring",
         "peer_signals",
+        "quick_pull",
+        "short_packet",
         "relay_prefetch",
         "relay_pilot",
         "mask_pairs",

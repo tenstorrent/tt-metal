@@ -1935,3 +1935,51 @@ Use `--paired-zero` in check_windows for the integrated timing
 comparison against repeat-exit. This option took 0.15 agent h
 including the new replay control within the original 0.7–1.2 agent h
 combined short-path estimate. All defaults remain unchanged.
+
+### Short score packets and fixed relay reads
+
+Run P811008 expanded replay 1797639473 with independent flags
+`--short-packet` and `--quick-pull`. Keep Q8/S6, tiled relay, peer
+signals, pilot bins, handoff and paired masks. Repeat against the
+paired adjacent window control at 32768/262144/811008/1044480. Both
+are off by default. The control replay measured 7.847 µs/query in
+scan, 1.442 in the initial region and 6.395 in streaming. Of that
+stream, 1.776 went to DMA issue including credit and arrival waits.
+
+A 32-key page needs just the front two FP32 faces. Scores occupy
+the upper eight rows, bounds or masks occupy the next eight. CB7
+and CB34 keep their 16 KiB allocation and hold eight 2 KiB pages.
+The pack program is installed after each single-page tilization,
+once on the first full pair in the contiguous tiled run, then
+restored to full shape when leaving selection. A single leading
+or trailing page is legal. The 256 pilot pages and all full pairs
+start on even offsets, so pairs do not straddle the new capacity.
+Blackhole pack Wstride addresses the full DST tile independently
+of face count. Dot products, weight reductions, threshold refresh,
+causal masking and tie resolution are unchanged.
+
+The relay repeats every 80 pages. Reader rotation repeats every
+six. Precompute 240 requests per worker as 2880 bytes in SUMS,
+offsets [20480,23360), above the saved suffix and below the first
+generation at 24576. Only the reader uses that interval between
+the IQ input and QK/PV. The static path preserves all six source
+and destination addresses and their order. Use the original loop
+for tails and streams shorter than 960 pages. The ARRIVED watermark,
+generations, reservations, DMA completion and credits are unchanged.
+The synthetic Blackhole listing executes about 302 vs 172 RISC
+instructions per full group with ready command buffers, excluding
+setup. The actual saving depends on stalls. An earlier event model
+estimated ~0.19 µs/query at 811008 from the deeper queue alone and
+0.26 even assuming half-cost issue. That gives roughly 1.0–1.3 s
+cold at 1M before any math improvement assuming proportional savings
+over the mean 2509 shared pages. Neither estimate is board evidence.
+
+CPU validation compared 864 rank descriptors and 108 rolling
+schedules. Combined aliases and ring depth ran through 696 simulated
+schedules (182918144 score tiles, 88939758 paired operations). A
+randomized 19-actor DMA model checked all source and destination
+addresses and request order, and delivered 36542944 pages across
+3066 cases with 32/64/128-token page tables. Synthetic BH
+compilation covered the live TRISCs and both RISC readers. Estimated
+1.5–2.5 agent hours for this series, 0.25 h through these two trials
+including the isolated two-face and merged-metadata resident tests.

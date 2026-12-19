@@ -1,4 +1,4 @@
-Current item: Combine sparse page tables with five-processor index refinement | Started 2026-12-19T04:02:03Z | Next: Check all 35 exact comparisons at seven prefix positions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Measure GDP output rotation at T4096 and review relay address reuse | Started 2026-12-19T04:03:30Z | Next: Check six-page pulls and two-face score transfers against native data | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3026,3 +3026,25 @@ before considering release.
 launcher. The team alone, team with sparse startup, and both
 with skew preserve adjacent projections and the original six
 shards. No default changes. 304 + 7 tests pass, .008 h CPU.
+
+04:03 UTC. 1797652907, .025 h device. The skewed
+team-refine and rank-window combination passed all 8
+transport checks and full recorded outputs vs 1797652818,
+13.2864 → 13.0097 µs/query. Mean/median gain .277/.270,
+7/8 faster. Last index .439 µs/query sooner, post-scan
+merge .449 sooner. The parallel work again saved time
+even with different shard boundaries. Tentative until the
+complete prompt, accuracy and HTTP tests.
+
+04:04 UTC. Six-page relay pull. 1797639473 spent 1.776 of
+6.395 streamed µs/query on DMA issue including credit waits.
+The 16 readers, five generations and six packets yield a
+240-request repeating schedule. Precompute it into 2880 dead
+bytes in SUMS. Synthetic compile shows ~302 → 172 instructions
+per six pages excluding setup. Upper projection along with
+short packets .26 µs/query at P811008 or ~1.3 s over cold
+million at 2509 mean pages. Try the pull alone before combining.
+See tt/dsa/prefill/MULTICAST.md for packet and address checks
+(36.54M pages, 3066 schedules). Total of .25 h agent work
+so far of 1.5–2.5 estimated plus .01 h for integration.
+304 + 7 CPU tests clean. Both switches default off.

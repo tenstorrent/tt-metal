@@ -504,7 +504,17 @@ ALWI void rank_scores(
                 continue;
             }
 #endif
+#ifdef NEMO_SHORT_PACKET
+            // A leading single may precede the first aligned pair.
+            // All following pairs have exactly the same full-tile
+            // BF16 sources and the same two-face FP32 destination.
+            if (k < shared_lo + 64) {
+                reconfig_data_format(source, IQ);
+                pack_reconfig_data_format<true>(LOGITS);
+            }
+#else
             configure(source, IQ, LOGITS);
+#endif
             cb_reserve_back(LOGITS, 2);
             cb_reserve_back(SECOND_LOGITS, 2);
             tile_regs_acquire();
@@ -565,7 +575,13 @@ ALWI void rank_scores(
             cb_reserve_back(four_consume::ring_id, 1);
         }
 #endif
+#ifdef NEMO_SHORT_PACKET
+        // Raw single pages run a full-tile tilizer between scores.
+        reconfig_data_format(source, IQ);
+        pack_reconfig_data_format<true>(LOGITS);
+#else
         configure(source, IQ, LOGITS);
+#endif
         cb_reserve_back(LOGITS, 1);
         if (both) {
             cb_reserve_back(SECOND_LOGITS, 1);
@@ -647,6 +663,10 @@ ALWI void rank_scores(
         cb_pop_front(key_filter::FIRST, 1);
         cb_pop_front(key_filter::SECOND, 1);
     }
+#endif
+#ifdef NEMO_SHORT_PACKET
+    // QK and later consumers use full-tile pack programs.
+    pack_reconfig_data_format<true>(SCORES);
 #endif
     cb_pop_front(WEIGHTS, 1);
     cb_pop_front(IQ, 4);

@@ -95,7 +95,12 @@ inline void consume_pair(
     invalidate_l1_cache();
     const auto input = get_read_ptr(cb);
     page<Half>(input, k, first, end, base, hist, sizes, threshold, perf);
-    page<Half>(input + 4096, k + 32, first, end, base, hist, sizes, threshold, perf);
+#ifdef NEMO_SHORT_PACKET
+    constexpr uint32_t stride = 2048;
+#else
+    constexpr uint32_t stride = 4096;
+#endif
+    page<Half>(input + stride, k + 32, first, end, base, hist, sizes, threshold, perf);
     cb_pop_front(cb, 2);
 }
 }  // namespace pf::mask_pairs

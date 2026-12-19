@@ -111,11 +111,79 @@ static_assert((SLOTS - 1) * READERS >= 15 + 2 + 3 * ring::PAGES);
 constexpr uint32_t tag(uint32_t page) { return 1 + (page / ring::PAGES) % 2; }
 #endif
 
-inline void fetch(uint32_t id, uint32_t first, uint32_t n, uint32_t pending = 0) {
+#ifdef NEMO_QUICK_PULL
+namespace quick {
+// The placement repeats after 16 readers x five generations. Restore
+// the request rotation as well: lcm(80, 6) = 240. The source route
+// remains a full NoC address for the reader's configured network.
+constexpr uint32_t START = 20 * 1024;
+constexpr uint32_t PERIOD = 240;
+constexpr uint32_t WIDTH = 3;
+constexpr uint32_t MINIMUM = 4 * PERIOD;
+static_assert(ring::PAGES == 6 && READERS == 16 && SLOTS == 5);
+static_assert(PERIOD % (READERS * SLOTS) == 0 && PERIOD % ring::PAGES == 0);
+static_assert(ring::SUFFIX + (TOKENS / ring::BLOCK + 4) * 4 <= START);
+static_assert(START + PERIOD * WIDTH * sizeof(uint32_t) <= OFFSET);
+static_assert(PAGE <= NOC_MAX_BURST_SIZE);
+#if defined(RELAY_PREFETCH) || defined(RELAY_PILOT)
+#error "Quick pull needs the untagged six-page stream starting at zero"
+#endif
+
+inline auto table() { return words(get_read_ptr(SUMS) + START); }
+
+// NCRISC is the sole writer and reader of these 2880 bytes between
+// suffix save and final ring consumption. No new mailbox or address.
+inline void prepare(uint32_t id) {
+    auto p = table();
+    for (uint32_t first = 0; first < PERIOD; first += ring::PAGES) {
+        uint32_t offset = id / SHARDS % ring::PAGES;
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < ring::PAGES; ++j) {
+            const auto page = first + offset;
+            const auto xy = get_arg_val<uint32_t>(9 + (page % READERS) * SHARDS + id % SHARDS);
+            const auto src = get_noc_addr(xy >> 16, xy & 65535, staging(page / READERS));
+            p[0] = static_cast<uint32_t>(src);
+            p[1] = static_cast<uint32_t>(src >> 32);
+            p[2] = offset * PAGE;
+            p += WIDTH;
+            if (++offset == ring::PAGES) {
+                offset = 0;
+            }
+        }
+    }
+}
+
+inline void read(uint32_t first, uint32_t dst) {
+    const auto p = table() + (first % PERIOD) * WIDTH;
+#pragma GCC unroll 6
+    for (uint32_t j = 0; j < ring::PAGES; ++j) {
+        const uint64_t lo = p[WIDTH * j];
+        const uint64_t hi = p[WIDTH * j + 1];
+        const uint32_t target = dst + p[WIDTH * j + 2];
+        noc_async_read_one_packet((hi << 32) | lo, target, PAGE);
+    }
+}
+}  // namespace quick
+#endif
+
+inline void fetch(uint32_t id, uint32_t first, uint32_t n, uint32_t pending = 0, [[maybe_unused]] uint32_t total = 0) {
     const auto block = (first + n - 1) / READERS;
     cb_reserve_back(RING_INPUT, 4 * (pending + n));
+#ifdef NEMO_QUICK_PULL
+    // Precompute only on long streams. Always retain the original
+    // request order, barrier, partial-group fallback and credits.
+    if (!first && total >= quick::MINIMUM) {
+        quick::prepare(id);
+    }
+#endif
     noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), block + 1);
     auto target = get_write_ptr(RING_INPUT);
+#ifdef NEMO_QUICK_PULL
+    if (total >= quick::MINIMUM && n == ring::PAGES) {
+        quick::read(first, target);
+        return;
+    }
+#endif
 #ifdef RELAY_PREFETCH
     // Reserve cumulatively. A nonzero pending count is exactly one
     // earlier full group. Wrap the address, never an individual group.
@@ -184,7 +252,7 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
 #ifdef RELAY_PREFETCH
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
 #endif
-        fetch(id, first_page, n);
+        fetch(id, first_page, n, 0, total);
     }
 #ifdef RELAY_PREFETCH
     noc_async_read_barrier_with_trid(tag(page));
@@ -210,7 +278,7 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
 #else
     else {
 #endif
-        fetch(id, next, ring::page_count(next, total));
+        fetch(id, next, ring::page_count(next, total), 0, total);
     }
 }
 

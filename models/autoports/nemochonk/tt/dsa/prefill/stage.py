@@ -110,6 +110,8 @@ class DSA:
     dual_ring = False
     relay_ring = False
     peer_signals = False
+    quick_pull = False
+    short_packet = False
     relay_prefetch = False
     relay_pilot = False
     mask_pairs = False
@@ -315,6 +317,8 @@ class DSA:
                     dual_ring=self.dual_ring,
                     relay_ring=self.relay_ring,
                     peer_signals=self.peer_signals,
+                    quick_pull=self.quick_pull,
+                    short_packet=self.short_packet,
                     relay_prefetch=self.relay_prefetch,
                     relay_pilot=self.relay_pilot,
                     mask_pairs=self.mask_pairs,

@@ -212,6 +212,8 @@ def run(
     dual_ring,
     relay_ring,
     peer_signals,
+    quick_pull,
+    short_packet,
     relay_prefetch,
     relay_pilot,
     mask_pairs,
@@ -471,6 +473,8 @@ def run(
         dual_ring=dual_ring,
         relay_ring=relay_ring,
         peer_signals=peer_signals,
+        quick_pull=quick_pull,
+        short_packet=short_packet,
         relay_prefetch=relay_prefetch,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
@@ -1029,6 +1033,8 @@ def check_case(mesh, args, ckpt, path):
                 a.dual_ring,
                 a.relay_ring,
                 a.peer_signals,
+                a.quick_pull,
+                a.short_packet,
                 a.relay_prefetch,
                 a.relay_pilot,
                 a.mask_pairs,
@@ -1152,6 +1158,8 @@ def main():
     parser.add_argument("--dual-ring", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--peer-signals", action="store_true")
+    parser.add_argument("--quick-pull", action="store_true")
+    parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
