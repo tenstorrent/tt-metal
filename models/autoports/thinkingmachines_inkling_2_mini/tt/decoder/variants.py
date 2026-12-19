@@ -87,6 +87,7 @@ VARIANTS = (
     "INK_TYPED_PLANES",
     "INK_TINY_HEADS",
     "INK_HEAD_CACHE",
+    "INK_PREFETCH_HEAD_PLANES",
     "INK_DENSE_HEADS",
     "INK_ALIGNED_HALF_RNE",
     "INK_DUAL_COEFF",
@@ -439,7 +440,7 @@ def paired_visits(variant):
         raise ValueError("The matrix row MOP requires 32 by 32 tiles")
     if "INK_TINY_HEADS" in variant:
         required = {"INK_HEAD_PLANES", "INK_FLOAT_ATTN", "INK_FLOAT_RING", "INKLING_LOW_GATE", "INKLING_LOW_WO"}
-        conflicts = {"INK_HALF_MLP"}
+        conflicts = {"INK_HALF_MLP", "INK_BURST_PAIR"}
         if not signed_scaled_front(variant):
             conflicts.update(("INK_HALF_QKV", "INK_HALF_WO"))
         elif "INK_HALF_WO" in variant and not {"INK_LOCAL_WO", "INK_PAIR_ALL"}.issubset(variant):
@@ -448,7 +449,7 @@ def paired_visits(variant):
             raise ValueError("Small attention operands require paired attention and compatible full-tile projections")
         if selected[0] != 48 and not {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_BYTE_KV"}.intersection(variant):
             raise ValueError("Small attention operands must be disabled with unpaired KV pages")
-    elif "INK_HEAD_CACHE" in variant or "INK_DENSE_HEADS" in variant:
+    elif {"INK_HEAD_CACHE", "INK_DENSE_HEADS", "INK_PREFETCH_HEAD_PLANES"}.intersection(variant):
         raise ValueError("Cached and dense 8-row schedules require small attention operands")
     if "INK_MIXED_CACHE" in variant:
         if selected not in ([30], [36], [42]) or "INK_BYTE_KV" not in variant:
@@ -520,6 +521,7 @@ def visit_schedule(variant, visit):
         "INK_TYPED_PLANES",
         "INK_TINY_HEADS",
         "INK_HEAD_CACHE",
+        "INK_PREFETCH_HEAD_PLANES",
         "INK_DENSE_HEADS",
         "INK_HALF_RNE",
         "INK_ALIGNED_HALF_RNE",

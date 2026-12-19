@@ -28,6 +28,7 @@ def buffers(
     tiny=False,
     tiny_heads=False,
     cache_heads=False,
+    prefetch_heads=False,
     expert_planes=False,
     local_wo=False,
     fold=False,
@@ -64,7 +65,7 @@ def buffers(
     if float_ring:
         options["float_ring"] = True
     if tiny_heads:
-        options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads)
+        options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads, prefetch_heads=prefetch_heads)
     attention = attention_buffers(cores, fixed=fixed, **options)
     if fold:
         # SDPA releases CB31 after its four BF16 stripes have been
@@ -173,6 +174,7 @@ def descriptor(
                 "INK_TYPED_PLANES",
                 "INK_TINY_HEADS",
                 "INK_HEAD_CACHE",
+                "INK_PREFETCH_HEAD_PLANES",
                 "INK_DENSE_HEADS",
                 "INK_HEAD_PLANES",
                 "INK_HEAD_VECTOR",
@@ -404,6 +406,7 @@ def descriptor(
             tiny=tiny,
             tiny_heads="INK_TINY_HEADS" in variant,
             cache_heads="INK_HEAD_CACHE" in variant,
+            prefetch_heads="INK_PREFETCH_HEAD_PLANES" in variant,
             expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
             local_wo=local_wo,
             fold=fold,

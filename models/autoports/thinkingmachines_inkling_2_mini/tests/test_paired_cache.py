@@ -112,6 +112,11 @@ class TestPairedCache(unittest.TestCase):
         for k in ("INK_TYPED_PLANES", "INK_HALF_QKV", "INK_HALF_WO", "INK_HALF_MLP"):
             with self.assertRaises(ValueError):
                 paired_visits(valid + (k,))
+        with self.assertRaises(ValueError):
+            paired_visits(fixed + ("INK_PAIR_ALL", "INK_PREFETCH_HEAD_PLANES"))
+        with self.assertRaises(ValueError):
+            paired_visits(valid + ("INK_BURST_PAIR",))
+        small = (*small, "INK_PREFETCH_HEAD_PLANES")
         split = fixed + ("INK_PAIR_FOUR",) + small
         with self.assertRaises(ValueError):
             paired_visits(split)
