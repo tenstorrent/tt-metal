@@ -778,6 +778,72 @@ double level(double cap, const std::vector<double>& others) {
     return left;
 }
 
+Coupled coupled_pace(
+    int noc,
+    const std::vector<XY>& readers,
+    const std::vector<std::vector<double>>& frac,
+    const std::vector<double>& own,
+    const std::vector<double>& door_cap) {
+    const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
+    const size_t n = readers.size();
+    // a backlogged reader (own = +inf) starts at the sum of its doors' capacities (it can never get more)
+    double cap_all = 0.0;
+    for (double c : door_cap) {
+        cap_all += c;
+    }
+    Coupled o{std::vector<double>(n), std::vector<double>(ep.size(), 0.0)};
+    for (size_t i = 0; i < n; ++i) {
+        o.pace[i] = std::min(own[i], cap_all);
+    }
+    // per door: the routes of the readers that use it (built once)
+    std::vector<std::vector<size_t>> who(ep.size());
+    std::vector<RulePrep> prep(ep.size());
+    for (size_t d = 0; d < ep.size(); ++d) {
+        Flows fl;
+        for (size_t i = 0; i < n; ++i) {
+            if (frac[i][d] > 0.0) {
+                fl.push_back({route(noc, readers[i], ep[d]), 1.0});
+                who[d].push_back(i);
+            }
+        }
+        prep[d] = rule_prep(fl);
+    }
+    for (size_t it = 0; it < 4 * n + 8; ++it) {
+        std::vector<double> np(n);
+        for (size_t i = 0; i < n; ++i) {
+            np[i] = std::min(own[i], cap_all);
+        }
+        std::fill(o.served.begin(), o.served.end(), 0.0);
+        for (size_t d = 0; d < ep.size(); ++d) {
+            if (who[d].empty()) {
+                continue;
+            }
+            RulePrep p = prep[d];
+            for (size_t j = 0; j < who[d].size(); ++j) {
+                p.dem[j] = o.pace[who[d][j]] * frac[who[d][j]][d];
+            }
+            Caps cap;
+            cap.dflt = std::numeric_limits<double>::infinity();
+            cap.special[Link::ej(noc, ep[d])] = door_cap[d];
+            const auto r = rule_run(p, cap);
+            for (size_t j = 0; j < who[d].size(); ++j) {
+                const size_t i = who[d][j];
+                np[i] = std::min(np[i], r[j] / frac[i][d]);
+                o.served[d] += r[j];
+            }
+        }
+        double ch = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            ch = std::max(ch, std::abs(np[i] - o.pace[i]) / std::max(1e-300, o.pace[i]));
+        }
+        o.pace = np;
+        if (ch < 1e-12) {
+            break;
+        }
+    }
+    return o;
+}
+
 XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
 
 // Each stream's cap is its RISC loop's rate in wire B/clk (pkt_bytes per loop_us, ETH_PKT_FLITS x FLIT on the wire);
