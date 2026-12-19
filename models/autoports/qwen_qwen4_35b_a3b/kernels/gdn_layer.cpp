@@ -85,6 +85,11 @@ constexpr bool WO_AFTER_XF = NCT("wo_after_xf") != 0;
 // proj_send_first: projection BRISC sends its tiles to the GDN cores before the conv-state DRAM writes (else each
 // tile's send waits behind its 3 DRAM writes in the same write barrier, under the wo / refill read stream)
 constexpr bool PROJ_SEND_FIRST = NCT("proj_send_first") != 0;
+// gz_split: the z tiles (only needed by out_norm) count on their own semaphore (SEM_GZ), so the GDN core starts on
+// q k v + b|a (SEM_GX, 13 tiles) without waiting for z, which 3-tile projection cores compute last.
+// ba_first: the b|a projection core computes its b|a tile (needed by every head's gates) first, not last.
+constexpr bool GZ_SPLIT = NCT("gz_split") != 0;
+constexpr bool BA_FIRST = NCT("ba_first") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -98,6 +103,10 @@ constexpr uint32_t NBF8 = BA_CORE < 110 ? 192 : 193;
 constexpr uint32_t proj_nw(uint32_t idx) { return idx < NBF8 - 2 * NPROJ ? 3 : 2; }
 constexpr uint32_t proj_nt(uint32_t idx) { return proj_nw(idx) + (idx == BA_CORE ? 1 : 0); }
 constexpr uint32_t proj_n(uint32_t idx, uint32_t i) { return (idx == BA_CORE && i == 2) ? NBF8 : idx + NPROJ * i; }
+// processing position p -> tile i (ba_first: on the b|a core the b|a tile, i = 2, goes first)
+constexpr uint32_t proj_i(uint32_t idx, uint32_t p) {
+    return (BA_FIRST && BA_CORE < 110 && idx == BA_CORE) ? (p == 0 ? 2 : p - 1) : p;
+}
 
 // common args (DM)
 enum : uint32_t {
@@ -497,7 +506,8 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
     }
     Q4_TS(10);  // proj inputs in (TRISC); 11: matmuls + conv done
     uint32_t ci = 0;
-    for (uint32_t i = 0; i < nt; i++) {
+    for (uint32_t p = 0; p < nt; p++) {
+        const uint32_t i = proj_i(idx, p);
         cb_reserve_back(cb_po, 1);
         if (proj_n(idx, i) == NBF8) {
             cb_wait_front(cb_wba, 64);
@@ -525,8 +535,8 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
         cb_push_back(cb_po, 1);
         cb_push_back(cb_pf, 1);
         if (proj_n(idx, i) < 128) {
-            cb_wait_front(cb_pf, i + 1);
-            conv1(i, ci++);
+            cb_wait_front(cb_pf, p + 1);
+            conv1(p, ci++);
         }
     }
     Q4_TS(11);
@@ -903,9 +913,11 @@ void kernel_main() {
             read_pages(CA(A_S), cb_S, 0, (b * 16 + h) * 16, 16, 1);
             if (first) {
                 first = false;
-                wait_sem(get_semaphore(SEM_GX), gdn::NX);
-                cb_reserve_back(cb_gx, gdn::NX);
-                cb_push_back(cb_gx, gdn::NX);
+                wait_sem(get_semaphore(SEM_GX), GZ_SPLIT ? gdn::NC + 1 : gdn::NX);
+                if constexpr (!GZ_SPLIT) {
+                    cb_reserve_back(cb_gx, gdn::NX);
+                    cb_push_back(cb_gx, gdn::NX);
+                }
                 cb_reserve_back(cb_gy, gdn::NC + 1);
                 cb_push_back(cb_gy, gdn::NC + 1);
                 stamp<cb_ts>(2);
@@ -917,6 +929,11 @@ void kernel_main() {
             noc_async_read(get_noc_addr(my_x[0], my_y[0], s_l1), get_write_ptr(cb_sv), 16 * 4096);
             noc_async_read_barrier();
             cb_push_back(cb_sv, 16);
+        }
+        if constexpr (GZ_SPLIT) {  // z tiles (out_norm gate)
+            wait_sem(get_semaphore(NCT("sem_gz")), gdn::NX - gdn::NC - 1);
+            cb_reserve_back(cb_gx, gdn::NX);
+            cb_push_back(cb_gx, gdn::NX);
         }
         noc_async_atomic_barrier();
     }
@@ -1046,7 +1063,7 @@ void kernel_main() {
         RowRuns rr;
         make_runs(inact, rr);
         uint32_t ci = 0;
-        auto cs_write = [&](uint32_t i, uint32_t ci, uint32_t n) {
+        auto cs_write = [&](uint32_t i, uint32_t ci, uint32_t n) {  // i: cb_po slot (processing position)
             // conv state shift: tap0 <- old tap1, tap1 <- old tap2, tap2 <- x
             if (inact) {
                 // inactive rows keep their old taps: merge in L1, then full-tile writes (the conv of this tile
@@ -1064,8 +1081,8 @@ void kernel_main() {
                 write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
             }
         };
-        for (uint32_t i = 0; i < nt; i++) {
-            const uint32_t n = proj_n(idx, i);
+        for (uint32_t i = 0; i < nt; i++) {  // i: processing position (cb_po / cb_pf slot)
+            const uint32_t n = proj_n(idx, proj_i(idx, i));
             uint32_t src, dst0, tsz;
             if (n < 128) {
                 cb_wait_front(cb_py, ci + 1);
@@ -1112,13 +1129,14 @@ void kernel_main() {
                 noc_async_write(src, get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), dst0 + ys * tsz), tsz);
             }
             noc_async_write_barrier();
+            const uint32_t sg = (GZ_SPLIT && n >= 128 && n < 192) ? get_semaphore(NCT("sem_gz")) : s_gx;
             for (uint32_t h = h0; h < h1; h++) {
-                noc_semaphore_inc(get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), s_gx), 1);
+                noc_semaphore_inc(get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), sg), 1);
             }
         }
         if constexpr (PROJ_SEND_FIRST) {
             for (uint32_t i = 0, c = 0; i < nt; i++) {
-                const uint32_t n = proj_n(idx, i);
+                const uint32_t n = proj_n(idx, proj_i(idx, i));
                 if (n < 128) {
                     cs_write(i, c++, n);
                 }
@@ -1286,6 +1304,9 @@ void kernel_main() {
         }
         cb_pop_front(cb_t1, 1);
         Q4_TS(4);
+        if constexpr (GZ_SPLIT) {  // z (gx) is pushed by NCRISC on its own semaphore, after the S reads
+            cb_wait_front(cb_gx, gdn::NX);
+        }
         gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out>(eps_bits);
         Q4_TS(5);
     }

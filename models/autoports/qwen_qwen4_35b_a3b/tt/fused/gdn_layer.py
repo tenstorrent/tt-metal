@@ -310,6 +310,7 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
         sem_go=11,
         sem_og=12,
         sem_twp=13,  # DRAM read chains (proj weights, out-proj weights)
+        sem_gz=13,  # GDN cores (gz_split: z tiles); same id as sem_twp, which lives on the projection cores only
         sem_two=14,
         sem_xw=15,  # HC cores: weight-read release from the hub (x_first; the hub counts x-ins on sem_wr)
     )
@@ -323,6 +324,8 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
     named += [("conv_early", int(os.environ.get("GDN_CONV_EARLY", "1")))]  # HC cores: conv inputs read at GO
     named += [("wo_after_xf", int(os.environ.get("GDN_WO_AFTER_XF", "1")))]  # wo_late: wo reads after xf lands
     named += [("proj_send_first", int(os.environ.get("GDN_PROJ_SEND_FIRST", "0")))]  # proj: sends before cs writes
+    named += [("gz_split", int(os.environ.get("GDN_GZ_SPLIT", "0")))]  # GDN core starts without the z tiles
+    named += [("ba_first", int(os.environ.get("GDN_BA_FIRST", "0")))]  # b|a core: b|a tile first
     named += [("xf_split", int(os.environ.get("GDN_XF_SPLIT", "0")))]  # hub xf multicast in 2 halves, both NOCs
     # xf_direct / h_direct: HC cores multicast mixed x, reducers multicast h, without the hub hop (moe_layer pattern)
     named += [
@@ -467,13 +470,14 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
             sem_wr=[HUB],
             sem_go=nohub,
             sem_og=[HUB],
-            sem_twp=PROJ,
+            sem_twp=PROJ + GDN,  # id 13: sem_twp on PROJ, sem_gz on GDN
             sem_two=HC,
             sem_xw=HCR,
         )
         sem_d = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
             for k, i in sems.items()
+            if k != "sem_gz"  # shares id 13 with sem_twp (core set PROJ + GDN)
         ]
         prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
         g = kr.get_group_by_arg("is_hub", 1)
