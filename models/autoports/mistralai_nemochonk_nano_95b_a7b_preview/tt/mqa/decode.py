@@ -314,7 +314,9 @@ class MQADecode:
         al = lambda n: -(-n // 64) * 64  # noqa: E731
         o_pt = 0
         # kring: this core's page-table entries; 16-bit block ids when the pool has <= 65536 blocks (PT16)
+        # (a pool over 65536 blocks keeps 32-bit entries; 16-bit entries are only built when every block id fits)
         self.pt16 = self.kring and int(getattr(cache, "num_blocks", 1 << 30)) <= 65536
+        assert not self.pt16 or int(cache.num_blocks) <= 65536, "PT16: block ids must fit 16 bits"
         o_xchg = o_pt + al(-(-npt // G) * (2 if self.pt16 else 4) if self.kring else ptb)
         o_keys = o_xchg + al(X_WORDS * 4)
         o_sel = o_keys + al(min(self.keycap, self.kl1 if self.kring else self.keycap) * self.kby)
