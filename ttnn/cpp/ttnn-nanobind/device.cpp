@@ -212,6 +212,39 @@ void py_device_module_types(nb::module_& m_device) {
             "largest_contiguous_bytes_free_per_bank",
             &tt::tt_metal::detail::MemoryView::largest_contiguous_bytes_free_per_bank)
         .def_ro("block_table", &tt::tt_metal::detail::MemoryView::block_table);
+
+    using tt::tt_metal::experimental::per_core_allocation::L1Allocation;
+    using tt::tt_metal::experimental::per_core_allocation::L1AllocationKind;
+    nb::enum_<L1AllocationKind>(
+        m_device,
+        "ExperimentalL1AllocationKind",
+        "Experimental. What holds an L1 allocation that ttnn.experimental_get_l1_allocations reports.")
+        .value("LOCKSTEP", L1AllocationKind::Lockstep, "At one address on every bank: lockstep allocator 0.")
+        .value("PER_CORE", L1AllocationKind::PerCore, "On this core alone: the core's bank allocator, bank id + 1.")
+        .value(
+            "MESH_BUFFER_MIRROR",
+            L1AllocationKind::MeshBufferMirror,
+            "A MeshBuffer's lockstep allocation, mirrored into the device's lockstep allocator 0.")
+        .value("PERSISTENT", L1AllocationKind::Persistent, "Persistent L1, outside the bank allocators.");
+
+    nb::class_<L1Allocation>(
+        m_device,
+        "ExperimentalL1Allocation",
+        "Experimental. One allocated L1 ``[start, end)`` byte range of one core, and what holds it.")
+        .def_ro("start", &L1Allocation::start)
+        .def_ro("end", &L1Allocation::end)
+        .def_ro("kind", &L1Allocation::kind)
+        .def_ro(
+            "allocator_id",
+            &L1Allocation::allocator_id,
+            "The bank allocator holding it: 0 for LOCKSTEP and MESH_BUFFER_MIRROR, the core's bank id + 1 for "
+            "PER_CORE, None for PERSISTENT.")
+        .def_ro(
+            "buffer_id",
+            &L1Allocation::buffer_id,
+            "The holding buffer's ID, as Tensor.buffer_unique_id() gives it; for a MESH_BUFFER_MIRROR, the "
+            "MeshBuffer's. None for PERSISTENT, and for a LOCKSTEP range held without a buffer, as synchronizing an "
+            "allocator with its submeshes leaves them.");
 }
 
 void device_module(nb::module_& m_device) {
@@ -696,6 +729,31 @@ void device_module(nb::module_& m_device) {
         nb::arg("mesh_device").noconvert(),
         nb::arg("device_coord"),
         get_l1_occupied_ranges_doc.data());
+
+    constexpr std::string_view get_l1_allocations_doc = R"doc(
+        Experimental. Return the allocated L1 ranges on one device of the mesh, each an ExperimentalL1Allocation
+        naming what holds it and the buffer, sorted by start: one per allocation, apart from persistent L1, whose
+        adjacent ranges are coalesced. Reads the allocators ExperimentalGetL1OccupiedRanges reads; a MeshBuffer's
+        lockstep allocation appears once, as its mirror on the device. With ``core``, returns a list for that core; without it, a dict mapping every L1-bank core to its list.
+        Requires the device to be opened with ``TT_METAL_ALLOCATOR_MODE_HYBRID=1``.
+    )doc";
+    m_device.def(
+        "ExperimentalGetL1Allocations",
+        [](const MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord, const CoreCoord& core) {
+            return tt::tt_metal::experimental::per_core_allocation::get_l1_allocations(mesh_device, device_coord, core);
+        },
+        nb::arg("mesh_device").noconvert(),
+        nb::arg("device_coord"),
+        nb::arg("core"),
+        get_l1_allocations_doc.data());
+    m_device.def(
+        "ExperimentalGetL1Allocations",
+        [](const MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
+            return tt::tt_metal::experimental::per_core_allocation::get_l1_allocations(mesh_device, device_coord);
+        },
+        nb::arg("mesh_device").noconvert(),
+        nb::arg("device_coord"),
+        get_l1_allocations_doc.data());
 
     constexpr std::string_view synchronize_device_doc = R"doc(
                 Synchronize the device with host by waiting for all operations to complete.
