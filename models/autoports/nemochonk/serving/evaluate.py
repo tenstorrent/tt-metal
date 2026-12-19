@@ -247,7 +247,12 @@ def main():
     p.add_argument("--swe-workers", type=int, help="Limit simultaneous SWE agents without changing server geometry")
     p.add_argument("--swe-images", type=Path, help="Use the qualified SWE image manifest, with digest checks")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
+    p.add_argument(
+        "--capture-turns", action="store_true", help="Keep SWE task token IDs for measured tool-delay and cache replay"
+    )
     args = p.parse_args()
+    if args.capture_turns and not args.task.startswith("swe"):
+        p.error("--capture-turns requires a SWE task")
     task_defaults(args)
     if args.swe_workers is not None and not (args.task.startswith("swe") and 1 <= args.swe_workers <= args.users):
         p.error("--swe-workers requires SWE and a count between one and the physical user capacity")
@@ -261,7 +266,7 @@ def main():
     if feature_flags(args) and not args.prefix_slots:
         p.error("Select --prefix-slots to enable model snapshots")
     options = [*flags(args), *feature_flags(args), "--log-replies"]
-    if args.task in ("swe-short", "swe-easy", "swe-hard"):
+    if args.capture_turns or args.task in ("swe-short", "swe-easy", "swe-hard"):
         options.append("--log-token-ids")
     if args.prefix_slots:
         try:

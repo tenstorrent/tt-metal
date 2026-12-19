@@ -113,6 +113,7 @@ class Release(unittest.TestCase):
                 cmd = prepare.args[0]
                 self.assertEqual(cmd[cmd.index("--workers") + 1], str(expected))
                 self.assertEqual(args.users, 16)
+                self.assertEqual(args.capture_turns, task == "swe100")
                 self.assertTrue(prepare.kwargs["check"] and agent.kwargs["check"])
 
     def test_expansion_trigger(self):

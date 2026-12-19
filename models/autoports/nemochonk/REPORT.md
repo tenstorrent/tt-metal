@@ -1,4 +1,4 @@
-Current item: Check repeated greedy code continuations against CPU FP32 | Started 2026-12-19T04:15:40Z | Next: Review staggered equivalence and batch measurements | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Measure prompt ID logging for a 100-task SWE concurrency replay | Started 2026-12-19T04:19:20Z | Next: Analyze measured B2/B4/B8 service gaps and pressure | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3171,3 +3171,34 @@ one disagreement has FP32 logit gap .142220. Add bounded
 rescore and first disagreement positions to reference/forced.py
 and check the start of the loop separately. Estimate .025 h,
 actual .014 h host changes. First full CPU trajectory .026 h.
+
+1797653528-a6bdc513fd stagger passed all 45 requests,
+76,202 output tokens including 37,269 both batched and
+solo. All 16 prompt/token sequences match, 30,771-token
+prompt continued and five agent turns restored exactly.
+53,792 tokens restored as expected, 0/49,144 host decode,
+0/45 host first tokens, peak 16, 60 parameters audited.
+439 s board vs .2 h allowance across three checks (122,
+242, 439 s, actual .223 h). Use these histories for comparisons.
+
+Row 4 prefix rescore took 81 s and identified the only
+divergence at zero-based 12, after ttnn.model_preprocessing.
+TT chose .common vs FP32 .pre, .1422 logit margin.
+Row 3 matched 2072/2080, including 1534/1534 after repeated
+32-grams. This shows reference continuation on synthetic
+histories, without establishing identical free generation.
+
+#### 04:19 UTC. SWE replay data
+
+Earlier 2-task pressure models projected a speedup of about
+9% for 14 workers if cache capacity holds. Need all 100 task
+lengths, actual turn times and prefix matches before choosing.
+On 44 turns and 1741331 tokens in 1797644933 the existing
+non-streaming path serialized IDs at 61.8 ns/token (eight
+CPU repetitions). At 100M tokens estimate 6.18 s CPU vs
+6353 s wall and about 538 MB disk. Include logging on the
+12-worker release run and repeat for final results. No
+sampling or server model parameters change. Logging change
+estimate .04 h actual .016 h, 305 + 7 CPU tests clean.
+Replay plan estimate .17 h, compare modeled 12 vs observed
+before using higher concurrency estimates.

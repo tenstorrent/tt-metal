@@ -99,7 +99,13 @@ def command(a):
         if action in SWE:
             args += ["--swe-python", str(harness / "swe-venv/bin/python")]
             if action == "swe100":
-                args += ["--swe-workers", "12", "--swe-images", str(harness / "swe100-astra-r1.json")]
+                args += [
+                    "--capture-turns",
+                    "--swe-workers",
+                    "12",
+                    "--swe-images",
+                    str(harness / "swe100-astra-r1.json"),
+                ]
         return "evaluate", args
 
     kind = action
