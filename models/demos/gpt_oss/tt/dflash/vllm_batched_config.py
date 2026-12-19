@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (vllm_batched.py) settings: the DFLASH_* environment variables every vllm_batched_* module reads,
-read once at import, and the plugin / vLLM patches some of them install at import (DFLASH_TOPK_ONLY,
-DFLASH_LOOKAHEAD, DFLASH_PREFILL_HOLD_MS)."""
+read once at import, and the plugin / vLLM patches some of them install at import
+(DFLASH_LOOKAHEAD, DFLASH_PREFILL_HOLD_MS)."""
 
 import os
 import time
@@ -99,48 +99,6 @@ PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-r
 # per round device copies staging -> inputs and the trace: no host write waits behind a running round
 B1STAGE = os.environ.get("DFLASH_B1STAGE", "0") == "1"
 TABSTAT = B1TAB
-# (lv) DFLASH_TOPK_ONLY: vLLM's host sampler (prefill first tokens: sample_on_device_mode decode_only) applies top-k
-# (override-generation-config top_k 32, no top-p) by sorting the whole 201K vocab because the TT platform is not "cpu";
-# its own apply_top_k_only (topk threshold, the same mask) is used instead for CPU logits with top-k only. Bitwise the
-# same logits; the first DFLASH_TOPK_CHECK calls run both and raise on any difference.
-TOPK_ONLY = os.environ.get("DFLASH_TOPK_ONLY", "0") == "1"
-
-
-def _topk_install():
-    import vllm.v1.sample.ops.topk_topp_sampler as _tts
-
-    orig = _tts.apply_top_k_top_p_pytorch
-    left = [int(os.environ.get("DFLASH_TOPK_CHECK", "50"))]
-    st = [0, 0.0]
-
-    def fast(logits, k, p, allow_cpu_sync=False):
-        if p is not None or k is None or logits.device.type != "cpu":
-            return orig(logits, k, p, allow_cpu_sync=allow_cpu_sync)
-        t_ = time.perf_counter()
-        ref = orig(logits.clone(), k.clone(), None, allow_cpu_sync=allow_cpu_sync) if left[0] > 0 else None
-        out = _tts.apply_top_k_only(logits, k.clone())
-        if ref is not None:
-            left[0] -= 1
-            if not torch.equal(ref, out):
-                raise RuntimeError("DFLASH_TOPK_ONLY: apply_top_k_only differs from the sorted top-k mask")
-            if left[0] == 0:
-                logger.info("gpt-oss batched DFlash: DFLASH_TOPK_ONLY matched the sorted top-k on every checked call")
-        else:
-            st[0] += 1
-            st[1] += time.perf_counter() - t_
-            if st[0] % 200 == 0:
-                logger.info(
-                    f"gpt-oss batched DFlash: DFLASH_TOPK_ONLY {st[0]} calls, {st[1] / st[0] * 1e3:.2f} ms/call"
-                )
-        return out
-
-    _tts.apply_top_k_top_p_pytorch = fast
-    logger.info("gpt-oss batched DFlash: DFLASH_TOPK_ONLY installed")
-
-
-if TOPK_ONLY:
-    _topk_install()
-
 # (lv) DFLASH_SHIFT: a row whose commit differs from the round queued for it takes the rest of the latest round that
 # wrote its positions (drafts past the commit, already verified there) instead of a synchronous round of its own.
 # DFLASH_FOLD: a row that still has no round offers no drafts this step and joins the queued round (its verify answer
