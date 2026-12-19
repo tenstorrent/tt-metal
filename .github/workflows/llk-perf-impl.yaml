@@ -183,14 +183,15 @@ jobs:
           RUN_TYPES: ${{ inputs.perf-run-types }}
           SOL: ${{ inputs.speed-of-light }}
         run: |
+          # The merge queue runs a subset, so L1_TO_L1 reads the full suite of the PR gate's base legs.
           if [ "$SOL" = true ]; then
             set -- llk-perf.yaml main schedule
           elif [ "$RUN_TYPES" = L1_TO_L1 ]; then
-            set -- merge-gate.yaml "" merge_group
+            set -- llk-perf-gate.yaml "" pull_request -base
           else
             set -- llk-perf-gate.yaml main schedule
           fi
-          .github/scripts/llk-fetch-test-durations.sh "$1" "$2" "$3" split-durations
+          .github/scripts/llk-fetch-test-durations.sh "$1" "$2" "$3" split-durations "${4:-}"
       # The legs read the outcome of this upload, so an artifact fault here
       # falls back to the tables instead of skipping every leg.
       - name: Upload test durations for the legs
