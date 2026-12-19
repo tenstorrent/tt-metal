@@ -351,6 +351,33 @@ def test_to_layout_sharded_batched_unpad(dtype, device):
     assert_quality(torch_input_tensor, ttnn.to_torch(output), dtype)
 
 
+def _straddling_height_sharded_input(device, shape, num_shards):
+    # One tile row per shard, so the padded matrices (96 and 64 rows) straddle shards.
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).bfloat16()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_shards - 1, 0))})
+    shard_spec = ttnn.ShardSpec(grid, [32, shape[-1]], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    return torch_input, ttnn.to_memory_config(tensor, memory_config)
+
+
+@pytest.mark.parametrize("shape, num_shards", [([1, 2, 80, 64], 6), ([2, 1, 33, 32], 4)])
+def test_to_layout_height_sharded_matrices_straddle_shards(device, shape, num_shards):
+    torch_input, tensor = _straddling_height_sharded_input(device, shape, num_shards)
+    output = ttnn.to_layout(tensor, ttnn.ROW_MAJOR_LAYOUT)
+    assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(torch_input, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("shape, num_shards", [([1, 2, 80, 64], 6), ([2, 1, 33, 32], 4)])
+def test_untilize_with_unpadding_height_sharded_rejects_straddling_matrices(device, shape, num_shards, expect_error):
+    _, tensor = _straddling_height_sharded_input(device, shape, num_shards)
+    output_end = [dim - 1 for dim in shape]
+    with expect_error(RuntimeError, "needs each shard to hold whole padded matrices"):
+        ttnn.untilize_with_unpadding(tensor, output_end)
+
+
 def _height_sharded_l1_config(grid_end, shard_shape):
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))])
     shard_spec = ttnn.ShardSpec(core_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
