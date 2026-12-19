@@ -1,4 +1,4 @@
-Current item: Validate four-way score consumption at ties and across whole prompt chunks | Started 2026-12-19T10:00:55Z | Next: Measure full-stack B16 startup and rank timing | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
+Current item: Audit B16 expert timing, validate complete session scorer and compare long rank pilots | Started 2026-12-19T10:03:15Z | Next: Check the altered GDP and attention overlap in a real prompt | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2312,3 +2312,9 @@ FP32 agent_33811 replay, .974 h vs 1.15 h estimate. Every one of 512 × 262144 l
 #### 10:00 UTC • Short sparse attention
 
 4c915e59bfc release notes. 1797674368 (.0053 h) with four score consumers exact heads and rank-local IDs against direct full selection on six prefixes from 2027 to 32768. T384 throughput includes index readback, 1.7499 ms at P32384. 1797637019 uses different profiling, suffix and compact modes. No speed claim from comparison. Tie stress followed by matched windows at 0, 4096, 12288, 20480, 28672 and 32768 to check the proposed 16–42 ms savings, estimated .05 h device. In parallel estimate 2–4 h agent investigation of another .05–.12 ms step saving from GDP beyond stagger50.
+
+#### 10:03 UTC • Complete session scoring and B16 startup
+
+A dedicated report_sessions.py for the three supplementary tool continuations plus the original three fixed teachers verifies logged metrics against logits in 128-token position buckets. Enforce all prompt and teacher IDs, mask counts, expected position spans, actual prefix restoration, bitwise cold comparisons and the same .003/.010/97% limits (96% long). The standard 512-position report stays unchanged. 1797673408 independent recomputation failed agent_33811, tool-control, stagger-0, matching the original analysis. .007 h CPU and .024 h development against .05 h estimate.
+
+1797674388 (.0483 h) batch 16 C32768, eight-step samples, three trials. Baseline feedback 19.8837 and 19.9196 ms. Selection only 19.5244. Priming only 19.7797. Both 19.5101 (68.42%), .392 ms improvement vs .3–.45 estimated. Eight DSA→E pairs contribute .1164 ms, twenty GDP→E .2734 ms. Forward marked expert improvement .3602 ms. Confirm on longer unmarked samples, because the feedback floor varies with selected expert count and this job uses a 13.3488 ms floor.
