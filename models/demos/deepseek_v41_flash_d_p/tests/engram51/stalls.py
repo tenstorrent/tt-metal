@@ -287,6 +287,10 @@ def diagnose(mesh, lookup, inputs, load, mode, collect, read_shards, emit):
             for layer in (1, 14):
                 assert torch.equal(collect(lookup.out[layer]), load("first" + str(layer))["rows"])
 
+    # The inbox allocation can still hold valid signatures from a previous
+    # layout. Only this run's first destination per worker owns a record.
+    if mode == "waits":
+        leaders = [[group[0] for group in lookup._sender_groups(divmod(q, lookup.C))[2]] for q in range(lookup.n)]
     lookup(*inputs)
     ttnn.synchronize_device(mesh)
     check()
@@ -314,10 +318,11 @@ def diagnose(mesh, lookup, inputs, load, mode, collect, read_shards, emit):
                 for q, tensor in enumerate(read_shards(lookup.inbox)):
                     page = tensor.flatten()[offset : offset + 1024].long().reshape(64, 16).tolist()
                     pairs = []
-                    for d in range(32):
+                    assert len(set(leaders[q])) == 8
+                    for worker, d in enumerate(leaders[q]):
                         r, s = page[d], page[32 + d]
-                        if not (r[7] == 0x51AA and s[13] == 0x51BB and s[11] == q and s[9] == d):
-                            continue
+                        assert r[7] == 0x51AA and s[13] == 0x51BB
+                        assert s[11] == q and s[10] == worker and s[9] == d
                         assert r[6] == d and r[4] == s[6] and r[5] == s[8]
                         pairs.append([r[:10], s])
                     assert sorted(s[10] for _, s in pairs) == list(range(8))
