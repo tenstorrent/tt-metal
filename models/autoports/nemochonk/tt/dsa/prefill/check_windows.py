@@ -128,6 +128,7 @@ def check(mesh, ckpt, args):
             pair.stage.relay_ring = False
             pair.stage.relay_depth = 1
             pair.stage.chain_relay = False
+            pair.stage.short_chain = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -258,7 +259,8 @@ def check(mesh, ckpt, args):
     else:
         variants = [setup(piece, True), setup(rows, False)]
     if args.paired_chain:
-        with patch.multiple(DSA, chain_relay=False, relay_depth=3):
+        depth = 1 if DSA.short_chain else 3
+        with patch.multiple(DSA, chain_relay=False, short_chain=False, relay_depth=depth):
             sibling.append(setup(rows, False))
     if args.paired_depth:
         with patch.object(DSA, "relay_depth", 1):
@@ -483,7 +485,7 @@ def check(mesh, ckpt, args):
                     )
                 )
             elif args.paired_chain:
-                tests.append(("three-block relay", rows))
+                tests.append(("single-block relay" if DSA.short_chain else "three-block relay", rows))
             elif args.paired_feed:
                 tests.append(("ordinary loader", rows))
             elif args.paired_depth:
@@ -611,7 +613,7 @@ def main():
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
-    p.add_argument("--paired-chain", action="store_true", help="Time the three-block relay beside the chain")
+    p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
     p.add_argument("--paired-feed", action="store_true", help="Compare tagged feeder reads to the ordinary loader")
     args = p.parse_args()
     if args.paired_feed and (
@@ -637,11 +639,11 @@ def main():
         or args.roll_six
         or args.rows != 4096
         or args.piece != 512
-        or not DSA.chain_relay
+        or DSA.chain_relay == DSA.short_chain
         or DSA.long_shards != 6
         or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_chain")
     ):
-        p.error("--paired-chain requires --chain-relay on six-shard BF16 T4096 without other probes")
+        p.error("--paired-chain needs either chain on six-shard BF16 T4096 without other probes")
     if args.paired_pilot and (
         any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_pilot")
         or args.compressed

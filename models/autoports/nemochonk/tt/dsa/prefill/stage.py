@@ -114,6 +114,7 @@ class DSA:
     relay_ring = False
     relay_depth = 1
     chain_relay = False
+    short_chain = False
     peer_signals = False
     twin_score = False
     twin_pack = False
@@ -344,6 +345,7 @@ class DSA:
                     relay_ring=self.relay_ring,
                     relay_depth=self.relay_depth,
                     chain_relay=self.chain_relay,
+                    short_chain=self.short_chain,
                     peer_signals=self.peer_signals,
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,

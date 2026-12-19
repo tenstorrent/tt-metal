@@ -637,6 +637,12 @@ void kernel_main() {
             constexpr uint32_t delay = 32;
 #endif
 #endif
+#if defined(NEMO_CHAIN_RELAY) && NEMO_CHAIN_RELAY == 3
+#if !defined(NEMO_SHORT_PACKET) || defined(NEMO_SCORE_AHEAD)
+#error "The three-slot chain requires eight short scores and the regular two-page lookahead"
+#endif
+            bool pending_forward = false;
+#endif
             uint32_t next = lo;
 #ifdef MASK_PAIRS
             const auto paired_end = lo + mask_pairs::limit(end, nr, start + i - lo + 4, hi - lo);
@@ -866,6 +872,8 @@ void kernel_main() {
 #endif
 #if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
                     relay::issue(id, stream.width + k - begin_shared, stream.size() / 32, credit, stream.width / 32);
+#elif defined(NEMO_CHAIN_RELAY) && NEMO_CHAIN_RELAY == 3
+                    chain::issue(id, k - begin_shared, stream.size() / 32, loader, pending_forward);
 #elif defined(NEMO_CHAIN_RELAY)
                     chain::issue(id, k - begin_shared, stream.size() / 32, loader);
 #elif defined(RELAY_RING)

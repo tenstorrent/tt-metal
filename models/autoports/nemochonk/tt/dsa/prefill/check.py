@@ -257,6 +257,7 @@ def run(
     twin_pack,
     quick_pull,
     chain_relay,
+    short_chain,
     relay_depth,
     score_ahead,
     short_packet,
@@ -536,6 +537,7 @@ def run(
         twin_pack=twin_pack,
         quick_pull=quick_pull,
         chain_relay=chain_relay,
+        short_chain=short_chain,
         relay_depth=relay_depth,
         score_ahead=score_ahead,
         short_packet=short_packet,
@@ -812,6 +814,7 @@ def run(
                     "sparse_table": False,
                     "relay_depth": 1,
                     "chain_relay": False,
+                    "short_chain": False,
                     "hit_path": False,
                     "idle_bins": False,
                     "pilot_lanes": False,
@@ -1132,6 +1135,7 @@ def check_case(mesh, args, ckpt, path):
                 a.twin_pack,
                 a.quick_pull,
                 a.chain_relay,
+                a.short_chain,
                 a.relay_depth,
                 a.score_ahead,
                 a.short_packet,
@@ -1271,6 +1275,7 @@ def main():
     parser.add_argument("--dual-ring", action="store_true")
     parser.add_argument("--relay-depth", type=int, choices=(1, 3), default=1)
     parser.add_argument("--chain-relay", action="store_true")
+    parser.add_argument("--short-chain", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--peer-signals", action="store_true")
     parser.add_argument("--twin-score", action="store_true")

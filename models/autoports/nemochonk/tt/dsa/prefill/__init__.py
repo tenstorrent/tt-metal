@@ -209,6 +209,7 @@ def bind(
     screen_rows=False,
     overlay=None,
     chain_relay=False,
+    short_chain=False,
     feed_ahead=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -282,13 +283,20 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
-    if chain_relay:
+    if short_chain:
+        # Reuse the original three TEMP slots. Eight short score
+        # packets fit while the loader advances to the next group.
+        assert short_packet and not (chain_relay or score_ahead)
+        assert pilot_bins and sample_threshold == 4 and pilot_tail == 81920
+        assert not (retained_pairs or spaced_cutoff or fifth_cutoff or pilot_histogram)
+    if chain_relay or short_chain:
         assert relay_ring and peer_signals and dual_sender and aligned_loaders and not isolated_loaders
-        assert score_ahead == 24 and relay_depth == 1 and mask_pairs and not (quick_pull or pilot_burst)
+        assert score_ahead == (0 if short_chain else 24)
+        assert relay_depth == 1 and mask_pairs and not (quick_pull or pilot_burst)
         assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
         assert not (relay_pilot or relay_prefetch or share_startup or paired)
         assert (grid.x, grid.y) == (11, 10)
-        chain_slots = 8
+        chain_slots = 3 if short_chain else 8
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
@@ -457,7 +465,7 @@ def bind(
                 # One loader per shard, with each reader retaining a
                 # different page. Only the ready counter is multicast.
                 loaders = loaders[:shards]
-                if chain_relay:
+                if chain_relay or short_chain:
                     # Six disjoint unicast paths. The final two positions
                     # remain the fabric senders. Each 18-core interval
                     # contains one loader, 16 readers and a spare for W1.
@@ -569,7 +577,7 @@ def bind(
     if ring_pairs:
         # The page table is live up to the first multicast. Reuse TEMP
         # for whole groups, then restore the table before the merge.
-        slots = chain_slots if chain_relay else (3 if ring_pairs == 3 else 5)
+        slots = chain_slots if chain_relay or short_chain else (3 if ring_pairs == 3 else 5)
         ring_tiles = ring_pairs * 8 * slots
         assert temp_tiles <= ring_tiles
         temp_tiles = ring_tiles
@@ -1192,7 +1200,7 @@ def bind(
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":
             defines.append(("NEMO_TWIN_PACK", "1"))
-        if chain_relay and name in ("read.cpp", "multicast.cpp"):
+        if (chain_relay or short_chain) and name in ("read.cpp", "multicast.cpp"):
             defines.append(("NEMO_CHAIN_RELAY", str(chain_slots)))
         if relay_depth != 1 and name in ("read.cpp", "multicast.cpp"):
             defines.append(("NEMO_RELAY_DEPTH", str(relay_depth)))
@@ -1275,7 +1283,7 @@ def bind(
             gate_peers = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, overlay.spare)]
 
     def network(core):
-        if chain_relay:
+        if chain_relay or short_chain:
             return directions[core.x, core.y]
         return int((core.x + core.y) % 3 != 0)
 

@@ -1,4 +1,4 @@
-Current item: Validate binary16 GDP output reductions and scale the convolution taps | Started 2026-12-19T10:43:30Z | Next: Implement the higher-precision GDP history in fused programs | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Test three-slot handoff across adjacent long-context query groups | Started 2026-12-19T10:49:02Z | Next: Finish fused GDP history and projection harness | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2449,3 +2449,13 @@ Test keeping all four history taps and the projected gate in 16-bit pages to avo
 c2091b3ead1 passed 396 + 8 checks. Probe built in .026 h plus .01 h CPU cross checks. W1 operand scaling estimate .03 h. Across 32 GDP layers the largest Cauchy bound on W1 from BF16 RMS weights was 414.84, L63. Smallest nonzero convolution tap 7.28e-10, largest .90234. Across all 2162688 taps, unscaled IEEE half changes 2042, loses 10 entirely. Scaling by 4096 or 32768 preserves every BF16 tap exactly as IEEE half. If subnormal inputs are flushed, at scale 32768 one tap changes to zero (.0000000000099 relative L2). Added isolated subnormal read/write diagnostics after the original full roundtrips.
 
 The independent GPU-free GDP W2 study tested 32 layers × 4 histories × 2 gate widths. A norm bound on each local weight shard gives maximum absolute rank value ≤287.05. Observed 245.96. All 256 local residual errors fell with binary16 TP. At 7/10-bit gate, BF16 TP RMS .081087/.057760%, half .057814/.010129%, FP32 .057360/.007166%. Of 940572672 partials per gate format, 87/106 tiny values lost with half. Verify TP replicas, decoded sums, fp32 goldens and cache equality across all batches. Estimate .04 h board plus .10 h six histories incl original 32768 suffix.
+
+#### 10:46–10:48 UTC • Shorter long-context transfers
+
+3a4e0f4321e passed 397 + 8 host tests. GDP TP agent .186 h. Higher precision GDP history estimated 1.5 h decoder plus .95 h prompt. W1 projection weights scaled by 64, convolution coefficients by 32768, undo 2^21 before SiLU. C++ under UBSan verified the separate beta and decay conversion on all 65536 binary16 inputs including NaN classification and both signed zeros. Estimated prompt cost 2.5–3.75 ms at T4096 before overlap.
+
+1797676849 (.0884 h) B16 instrumented feedback at P32768/4096 mode 0,1,7,15,repeat. 20.5025/19.6279, 20.4557/19.5776, 20.4153/19.5282, 20.3918/19.5154, 20.4944/19.6182 ms. Mode 15 saves .1067/.1077 ms vs bracket, close to .12 ms projection. Logits, selected IDs and tokens identical in every comparison. Unmarked serving required. Retain mode 15 in combined trials.
+
+1797677168 (.0269 h), 24 exact snapshots. T4096 residual delivery with pulsed data reduced 7495→7453 and 7242→7216 µs at L5/27. On the paired peer layout 7454/6716 µs control, ahead changed to 7461/6726, read to 7449/7107. Run all 28, estimate .05 h. 1797677266 (.0042 h) first early QK release passed byte comparisons against compact including state and history.
+
+For 1M attention, replace peer pulls with a three-slot chain across neighboring groups. Credits are per link, maximum adjacent skew one page. Forecast shared scan at P811008 6.00 → 4.47–4.79 µs/token at 560 feeder cycles/page, or 4.93–5.13 at 710 cycles. With hits, possible 4.04–4.22. Modeled 739328 B fits 749824 B recorded span. 4280 UBSan transport simulations, 43.27 million ordered score/ID checks incl ties and 2/4/6 tails. Agent since 10:33:37. Estimate .17 h board for direct A/B plus paired windows.
