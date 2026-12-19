@@ -97,6 +97,7 @@ def stage(
     packed_gdp=False,
     conv_sum=False,
     half_decay=False,
+    active_prep=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -286,6 +287,9 @@ def stage(
             flags.append(("NEMO_HALF_DECAY", "1"))
         if conv_sum and name == "prepare":
             flags.append(("NEMO_CONV_SUM", "1"))
+        if active_prep and name == "prepare":
+            assert rows == 4096 and direct and conv_sum and half_decay and reuse_tail and not round_sources
+            flags.append(("NEMO_ACTIVE_PREP", "1"))
         if batch_masks and name == "prepare":
             flags.append(("NEMO_BATCH_MASKS", "1"))
         if round_sources and name == "prepare":

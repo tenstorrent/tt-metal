@@ -960,6 +960,9 @@ class ProjectionPair:
                 batch_masks=direct and bool(self.mode & (1 << 57)),
                 conv_sum=(direct or bool(short_depth)) and bool(self.mode & (1 << 58)),
                 half_decay=(direct or bool(short_depth)) and bool(self.mode & (1 << 62)),
+                active_prep=bool(
+                    rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64) and self.mode & (1 << 72)
+                ),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=(streaming or bool(short_depth)) and bool(self.mode & (1 << 44)),

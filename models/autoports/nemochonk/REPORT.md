@@ -1,4 +1,4 @@
-Current item: Masked DSA twin score blend and resident proof | Started 2026-12-19T04:12:12Z | Next: Check prefix replay and staggered sessions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: GDP T4096 active faces for SiLU, beta and decay | Started 2026-12-19T04:12:54Z | Next: Verify staggered session output and release batch controls | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3130,3 +3130,21 @@ pages/window, 44 cycles on the critical path could save
 All 24 symbolic score and mask vectors checked including replay.
 Estimate .02 h integration, actual .01 h plus agent design and
 queued resident trial. Keep PACK separate pending its control.
+
+**Conversation replay.** 1797653286-02fb46dd22 matched
+all 80 replies cold vs warm in five 16-user waves. Example
+replies followed the expected repository inspection and edit
+reasoning. Warm 53.260 vs cold 104.638 s (projected 64.558 vs
+123.819). All 60 plugin settings for replay and teacher checked.
+
+**T4096 GDP preparation.** Worker prepares eight tokens in
+34.8 µs including ~12.92 µs convolved tail. Skip unused
+activation lanes, off-diagonal beta and the unused decay
+rows. Assembly saves 6 × 47 cycles/token and 2 × 268/chunk
+on SiLU and sigmoid alone, about 2.1 µs per eight. A serial
+upper estimate is 34 ms (512 chunks × 32 layers), ~7 ms if
+divided across five preparation workers. Recheck critical
+path with paired modes. Host masks and live lanes exact over
+2,048 synthetic chunks, compiled for both input modes.
+Estimate .3 agent h design plus .02 h integration.
+Integration .012 h, 305 + 7 CPU tests clean.

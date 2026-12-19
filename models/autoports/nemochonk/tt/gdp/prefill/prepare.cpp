@@ -15,6 +15,39 @@ constexpr uint32_t rate_tiles = 1, tails = 58, tail_start = 0;
 constexpr uint32_t rate_tiles = 2, tails = decays, tail_start = 2;
 #endif
 
+#ifdef NEMO_ACTIVE_PREP
+#ifdef TRISC_MATH
+// The scatter reads elements 0..703 and 708..771. In the last face
+// that is row zero, columns 0..3. Keep both column parities live.
+inline void active_silu() {
+#pragma GCC unroll 0
+    for (int face = 0; face < 3; ++face) {
+        sfpu::calculate_silu<DST_ACCUM_MODE, 8>();
+        _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    }
+    sfpu::calculate_silu<DST_ACCUM_MODE, 2>();
+    _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+}
+
+// Only faces 0 and 3 intersect the identity in solve(). The other
+// control lanes are +0, so leave +0 instead of sigmoid(0) times +0.
+inline void diagonal_beta() {
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; ++face) {
+        if (face == 0 || face == 3) {
+            sfpu::calculate_sigmoid<false, DST_ACCUM_MODE, 8>();
+        }
+        _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    }
+}
+#endif
+// Half decay expands eight rows into 32 after exp. Four vectors
+// cover those eight rows on each upper face before expansion.
+constexpr int rate_steps = 4;
+#else
+constexpr int rate_steps = 8;
+#endif
+
 ALWI void conv() {
     cb_wait_front(raw, 11);
 #ifndef NEMO_OVERLAP_PREPARE
@@ -39,7 +72,11 @@ ALWI void conv() {
         add_binary_tile(0, 2, 0);
 #endif
         silu_tile_init();
+#ifdef NEMO_ACTIVE_PREP
+        MATH((_llk_math_eltwise_unary_sfpu_params_(active_silu, 0, VectorMode::None)));
+#else
         silu_tile(0);
+#endif
         round_source(0);
         emit(activations, 1);
 #ifdef NEMO_OVERLAP_PREPARE
@@ -94,7 +131,11 @@ ALWI void decay() {
     copy_init(control);
     copy_tile(control, 0, 0);
     sigmoid_tile_init<false>();
+#ifdef NEMO_ACTIVE_PREP
+    MATH((_llk_math_eltwise_unary_sfpu_params_(diagonal_beta, 0, VectorMode::None)));
+#else
     sigmoid_tile<VectorMode::RC, false>(0);
+#endif
     round_source(0);
     emit(beta, 1);
     cb_push_back(beta, 1);
@@ -119,7 +160,7 @@ ALWI void decay() {
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_softplus,
-            (APPROX, DST_ACCUM_MODE),
+            (APPROX, DST_ACCUM_MODE, rate_steps),
             i,
             rate_mode,
             0x3f800000,
@@ -130,7 +171,7 @@ ALWI void decay() {
 #endif
     }
     exp_tile_init<false>();
-    exp_tile<false>(2, rate_mode);
+    exp_tile<false, false, InputClamping::ClampToNegative, rate_steps>(2, rate_mode);
     binop_with_scalar_tile_init();
     mul_unary_tile(2, 0xbf800000);
     mul_binary_tile_init();
@@ -155,7 +196,7 @@ ALWI void decay() {
     }
     exp_tile_init<false>();
     for (uint32_t j = 0; j < 2 * rate_tiles; ++j) {
-        exp_tile<false>(j, rate_mode);
+        exp_tile<false, false, InputClamping::ClampToNegative, rate_steps>(j, rate_mode);
     }
     binop_with_scalar_tile_init();
 #ifdef NEMO_HALF_DECAY
