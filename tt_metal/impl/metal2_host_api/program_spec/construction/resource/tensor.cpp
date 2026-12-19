@@ -86,15 +86,25 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
     // not. That implication runs only one way, so the flag does not reopen the reasoning above --
     // it declares a narrower equivalence class in which the page size is pinned, and the match
     // enforces it (tensor_spec_relaxations.cpp), so the CTA below cannot go stale.
-    const bool dyn_page = tensor_parameter.relaxations.dynamic_tensor_shape &&
-                          !tensor_parameter.relaxations.match_page_size && !is_sharded &&
-                          spec.layout() == Layout::ROW_MAJOR;
+    const bool relax_bt = tensor_parameter.relaxations.relax_buffer_type;
+    TT_FATAL(
+        !relax_bt || !is_sharded,
+        "TensorParameter '{}' is sharded, which does not support relax_buffer_type (interleaved DRAM <-> L1 only)",
+        tensor_parameter.unique_id);
+    const bool dyn_page = (tensor_parameter.relaxations.dynamic_tensor_shape &&
+                           !tensor_parameter.relaxations.match_page_size && !is_sharded &&
+                           spec.layout() == Layout::ROW_MAJOR) ||
+                          (relax_bt && !is_sharded);
     // dynamic_tensor_shape's runtime accessor fields would have no reader: a per-node binding builds only a
     // LocalTensorAccessor, which reads just its base address.
     const bool is_per_node = experimental::per_core_allocation::is_per_core_allocation(memory_config);
     TT_FATAL(
         !is_per_node || !tensor_parameter.relaxations.dynamic_tensor_shape,
         "TensorParameter '{}' is per-node allocated, which does not support dynamic_tensor_shape",
+        tensor_parameter.unique_id);
+    TT_FATAL(
+        !is_per_node || !relax_bt,
+        "TensorParameter '{}' is per-node allocated, which does not support relax_buffer_type",
         tensor_parameter.unique_id);
 
     tensor_accessor::ArgsConfig args_config;

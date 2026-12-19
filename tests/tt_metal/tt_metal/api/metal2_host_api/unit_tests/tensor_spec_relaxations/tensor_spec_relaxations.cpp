@@ -457,7 +457,7 @@ TEST(TensorSpecRelaxations, CPU_RelaxTensorLayoutAlignmentComposesWithMatchPageS
 
 // Build a relaxation from a bit pattern, one bit per flag, so the sweep below can enumerate every
 // combination rather than a hand-picked list.
-constexpr unsigned kNumRelaxationFlags = 5;
+constexpr unsigned kNumRelaxationFlags = 6;
 static_assert(
     sizeof(TensorSpecRelaxations) == kNumRelaxationFlags,
     "A TensorSpecRelaxations flag was added or removed. Update kNumRelaxationFlags and relaxation_from_bits, so the "
@@ -466,12 +466,48 @@ static_assert(
 
 TensorSpecRelaxations relaxation_from_bits(unsigned bits) {
     return TensorSpecRelaxations{
-        .match_padded_shape_only = (bits & 0b001u) != 0,
-        .dynamic_tensor_shape = (bits & 0b010u) != 0,
-        .relax_logical_rank = (bits & 0b100u) != 0,
-        .relax_tensor_layout_alignment = (bits & 0b10000u) != 0,
-        .match_page_size = (bits & 0b1000u) != 0,
+        .match_padded_shape_only = (bits & 0b000001u) != 0,
+        .dynamic_tensor_shape = (bits & 0b000010u) != 0,
+        .relax_logical_rank = (bits & 0b000100u) != 0,
+        .relax_tensor_layout_alignment = (bits & 0b010000u) != 0,
+        .match_page_size = (bits & 0b001000u) != 0,
+        .relax_buffer_type = (bits & 0b100000u) != 0,
     };
+}
+
+// Fix (d2): relax_buffer_type relaxes DRAM <-> L1 on interleaved tensors while pinning shape, dtype,
+// page_config, and memory_layout.
+TEST(TensorSpecRelaxations, CPU_RelaxBufferTypeToleratesDramAndL1) {
+    const TensorSpecRelaxations relax_bt{.relax_buffer_type = true};
+    const auto dram = make_spec(Shape{1, 1, 32, 32});
+    const auto l1 = TensorSpec(
+        Shape{1, 1, 32, 32},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+
+    // Strict rejects DRAM vs L1; relax_buffer_type accepts and produces equal hashes.
+    EXPECT_FALSE(tensorspecs_match_with_relaxation(dram, l1, TensorSpecRelaxations{}));
+    EXPECT_TRUE(tensorspecs_match_with_relaxation(dram, l1, relax_bt));
+    EXPECT_EQ(hash_tensorspec_with_relaxation(dram, relax_bt), hash_tensorspec_with_relaxation(l1, relax_bt));
+
+    // Shape and dtype remain pinned when only relax_buffer_type is set.
+    const auto diff_shape = make_spec(Shape{1, 1, 64, 64});
+    const auto diff_dtype = make_spec(Shape{1, 1, 32, 32}, Layout::TILE, DataType::FLOAT32);
+    EXPECT_FALSE(tensorspecs_match_with_relaxation(dram, diff_shape, relax_bt));
+    EXPECT_FALSE(tensorspecs_match_with_relaxation(dram, diff_dtype, relax_bt));
+
+    // Composes with dynamic_tensor_shape: DRAM + L1 with different shapes match.
+    const TensorSpecRelaxations both{.dynamic_tensor_shape = true, .relax_buffer_type = true};
+    const auto l1_bigger = TensorSpec(
+        Shape{1, 1, 64, 64},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+    EXPECT_TRUE(tensorspecs_match_with_relaxation(dram, l1_bigger, both));
+    EXPECT_EQ(hash_tensorspec_with_relaxation(dram, both), hash_tensorspec_with_relaxation(l1_bigger, both));
 }
 
 // The core contract, swept over every relaxation and spec pair: match <=> equal hash.
@@ -704,6 +740,14 @@ TEST(TensorSpecRelaxations, CPU_HashConsistentWithMatch) {
         // ...and the default-alignment tensor with the same padded shape, so the upper-dimension path is
         // also discriminated under match_padded_shape_only.
         make_spec(Shape{1, 4, 32, 32}),
+        // L1 interleaved entry with the same shape/dtype/layout as specs[0] (DRAM): discriminates
+        // relax_buffer_type across all 64 flag combinations.
+        TensorSpec(
+            Shape{1, 1, 32, 32},
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1})),
     };
 
     for (unsigned bits = 0; bits < (1u << kNumRelaxationFlags); ++bits) {

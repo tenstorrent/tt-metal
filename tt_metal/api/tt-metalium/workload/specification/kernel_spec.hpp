@@ -235,8 +235,9 @@ struct KernelSpec {
         // Array arguments: a fixed number of elements, which kernel code reads by index.
         // (Use these for arguments the kernel reads as elements of an indexed collection.)
         struct ArrayArgDecl {
-            std::string name;  // must be a unique, valid C++ identifier
-            uint32_t size;     // number of elements; must be > 0
+            std::string name;          // must be a unique, valid C++ identifier
+            uint32_t size;             // number of elements; must be > 0
+            bool allow_shorter = false;  // if true, runtime values with length <= size are accepted and zero-padded
         };
 
         // Runtime array arguments

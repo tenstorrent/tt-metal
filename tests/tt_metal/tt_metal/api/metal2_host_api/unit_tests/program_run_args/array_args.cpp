@@ -358,5 +358,69 @@ TEST_F(ProgramRunArgsTestGen1, CPU_MergeWithRepeatedArrayFails) {
             ::testing::HasSubstr("common runtime array arg 'd' is specified in more than one ProgramRunArgs")));
 }
 
+// Fix (d1): ArrayArgDecl::allow_shorter = true accepts shorter values and zero-pads trailing words,
+// while rejecting overflow and leaving allow_shorter = false (legacy strict mode) unchanged.
+TEST_F(ProgramRunArgsTestGen1, CPU_AllowShorterPadsTrailingZerosAndRejectsOverflow) {
+    using ::testing::ElementsAre;
+    ProgramSpec spec = MakeArrayRunArgsSpec();
+    // Make RTA array "x" (size 3) and CRTA array "d" (size 2) allow_shorter = true;
+    // leave RTA array "y" (size 2) at default allow_shorter = false (strict).
+    spec.kernels[0].runtime_arg_schema.runtime_array_args[0].allow_shorter = true;
+    spec.kernels[0].runtime_arg_schema.common_runtime_array_args[0].allow_shorter = true;
+
+    Program program(*mesh_device_, spec);
+
+    // 1. Exact length works on both allow_shorter=true and allow_shorter=false.
+    ProgramRunArgs::KernelRunArgs exact = MakeArrayKernelRunArgs(100);
+    program.set_program_run_args(WrapKernelRunArgs(exact));
+    ExpectArgsWithBase(program, 100);
+
+    // 2. Shorter length (including empty) is accepted and zero-pads trailing slots, overwriting
+    //    prior non-zero words from the exact-length call above.
+    ProgramRunArgs::KernelRunArgs shorter = MakeArrayKernelRunArgs(200);
+    shorter.runtime_array_arg_values["x"][kNodeA] = {77};       // 1 of 3 -> [77, 0, 0]
+    shorter.runtime_array_arg_values["x"][kNodeB] = {};         // 0 of 3 -> [0, 0, 0]
+    shorter.common_runtime_array_arg_values["d"] = {88};        // 1 of 2 -> [88, 0]
+    program.set_program_run_args(WrapKernelRunArgs(shorter));
+    EXPECT_THAT(RtaWords(program, kNodeA), ElementsAre(201, 77, 0, 0, 230, 231));
+    EXPECT_THAT(RtaWords(program, kNodeB), ElementsAre(202, 0, 0, 0, 240, 241));
+    EXPECT_THAT(CrtaWords(program), ElementsAre(250, 88, 0, 270, 271));
+
+    // 3. Partial update with shorter value also zero-pads trailing slots (no stale leak).
+    ProgramRunArgs::KernelRunArgs refill{.kernel = KernelSpecName{"dm_kernel"}};
+    refill.runtime_array_arg_values["x"][kNodeA] = {9, 8, 7};
+    refill.common_runtime_array_arg_values["d"] = {6, 5};
+    program.update_program_run_args(WrapKernelRunArgs(refill));
+    EXPECT_THAT(RtaWords(program, kNodeA), ElementsAre(201, 9, 8, 7, 230, 231));
+    EXPECT_THAT(CrtaWords(program), ElementsAre(250, 6, 5, 270, 271));
+
+    ProgramRunArgs::KernelRunArgs shrink_update{.kernel = KernelSpecName{"dm_kernel"}};
+    shrink_update.runtime_array_arg_values["x"][kNodeA] = {42};
+    shrink_update.common_runtime_array_arg_values["d"] = {};
+    program.update_program_run_args(WrapKernelRunArgs(shrink_update));
+    EXPECT_THAT(RtaWords(program, kNodeA), ElementsAre(201, 42, 0, 0, 230, 231));
+    EXPECT_THAT(CrtaWords(program), ElementsAre(250, 0, 0, 270, 271));
+
+    // 4. Overflow (> size) is still rejected even with allow_shorter = true.
+    ProgramRunArgs::KernelRunArgs overflow_rta = MakeArrayKernelRunArgs(300);
+    overflow_rta.runtime_array_arg_values["x"][kNodeA] = {1, 2, 3, 4};
+    EXPECT_THAT(
+        [&] { program.set_program_run_args(WrapKernelRunArgs(overflow_rta)); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("expects at most 3 elements, but 4")));
+
+    ProgramRunArgs::KernelRunArgs overflow_crta = MakeArrayKernelRunArgs(300);
+    overflow_crta.common_runtime_array_arg_values["d"] = {1, 2, 3};
+    EXPECT_THAT(
+        [&] { program.set_program_run_args(WrapKernelRunArgs(overflow_crta)); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("expects at most 2 elements, but 3")));
+
+    // 5. Legacy strict array ("y", allow_shorter = false) still rejects shorter values.
+    ProgramRunArgs::KernelRunArgs strict_short = MakeArrayKernelRunArgs(300);
+    strict_short.runtime_array_arg_values["y"][kNodeA] = {1};
+    EXPECT_THAT(
+        [&] { program.set_program_run_args(WrapKernelRunArgs(strict_short)); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("expects 2 elements, but 1")));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental
