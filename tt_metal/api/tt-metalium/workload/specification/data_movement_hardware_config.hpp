@@ -100,6 +100,11 @@ struct DataMovementHardwareConfig {
         bool disable_dfb_implicit_sync_for_all = false;
     };
     std::optional<DataMovement2XXConfig> config_2xx = std::nullopt;
+
+    // Opt-in: omit chlkc_descriptors.h and exclude hlk_desc from KernelCompileHash so a single DM
+    // ELF can be shared across DFB data formats. Kernels setting this must use runtime entry sizes
+    // (e.g., DataflowBuffer::get_entry_size()) rather than compile-time tile/format accessors.
+    bool dtype_invariant = false;
 };
 
 // Factory helper:

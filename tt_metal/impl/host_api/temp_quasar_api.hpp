@@ -68,6 +68,10 @@ struct QuasarDataMovementConfig {
 
     // Provide include paths for the kernel compiler (-I)
     std::vector<std::filesystem::path> compiler_include_paths;
+
+    // Opt-in: omit chlkc_descriptors.h and exclude hlk_desc from KernelCompileHash so a single DM
+    // ELF can be shared across DFB data formats.
+    bool dtype_invariant = false;
 };
 
 struct QuasarComputeConfig {

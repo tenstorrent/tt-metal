@@ -102,6 +102,7 @@ struct DataMovementConfigDescriptor {
     DataMovementProcessor processor = DataMovementProcessor::RISCV_0;
     NOC noc = NOC::RISCV_0_default;
     NOC_MODE noc_mode = NOC_MODE::DM_DEDICATED_NOC;
+    bool dtype_invariant = false;
 };
 struct ComputeConfigDescriptor {
     using UnpackToDestModes = std::vector<UnpackToDestMode>;

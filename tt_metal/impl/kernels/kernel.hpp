@@ -380,6 +380,9 @@ public:
 
     uint64_t compute_hash() const;
 
+    // When true, chlkc_descriptors.h is not generated and hlk_desc is excluded from KernelCompileHash.
+    virtual bool omits_hlk_desc() const { return false; }
+
     const std::string& get_full_kernel_name() const override;
     std::string get_observability_event_src_id() const override {
         return this->kernel_src_.observability_event_src_id();
@@ -711,6 +714,8 @@ public:
 
     std::string_view get_linker_opt_level() const override;
 
+    bool omits_hlk_desc() const override { return this->config_.dtype_invariant; }
+
 private:
     const DataMovementConfig config_;
 
@@ -1020,6 +1025,8 @@ public:
     std::string_view get_linker_opt_level() const override;
 
     const std::vector<DataMovementProcessor>& get_dm_processors() const { return this->dm_processors_; }
+
+    bool omits_hlk_desc() const override { return this->config_.dtype_invariant; }
 
 private:
     const QuasarDataMovementConfig config_;
