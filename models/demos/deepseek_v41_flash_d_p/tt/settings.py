@@ -1389,6 +1389,9 @@ TABLE = {
         "that reads it. Only the serving runtime reads "
         "it; the model's own layer calls take the end they are given",
     ),
+    "RELOAD_REPLICA_MAP": Setting(
+        "", why="Path to the Blaze reload ring producer map. Empty keeps the original served layers."
+    ),
     "COMPRESS_KV_SERVE": Setting(
         "sources",
         ("sources", "alias"),
