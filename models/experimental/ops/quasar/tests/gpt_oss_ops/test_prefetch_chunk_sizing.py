@@ -8,6 +8,8 @@ planner rounds the slice's tiles up to a multiple of its four compute threads an
 bytes, and the buffers together must fit L1.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 import ttnn
@@ -68,3 +70,16 @@ def test_sparse_prefill_down_at_1024_tokens(budget):
 def test_a_row_that_never_fits_still_returns_one():
     """The op, not the sizing, reports a single row that is too big."""
     assert prefetch._dense_chunk_tiles(8, 4000, ttnn.bfloat16, prefetch._BF16_TILE_BYTES, 4 * _MIB) == 1
+
+
+def test_mx_outputs_budget_bf16_partials_when_packer_l1_acc_disabled():
+    """MX outputs keep BF16 partials in Metal 2.0 matmul/sparse_matmul even with packer_l1_acc=False."""
+    cfg = SimpleNamespace(fp32_dest_acc_en=False, packer_l1_acc=False)
+    for attr in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"):
+        mx_dtype = getattr(ttnn, attr, None)
+        if mx_dtype is None:
+            continue
+        partial_bytes = prefetch._partial_tile_bytes({"compute_kernel_config": cfg}, mx_dtype)
+        assert partial_bytes == prefetch._BF16_TILE_BYTES
+        chunk = prefetch._dense_chunk_tiles(32, 45, mx_dtype, partial_bytes, 2 * _MIB)
+        assert _fits(chunk, 45, prefetch._tile_bytes(mx_dtype), prefetch._BF16_TILE_BYTES, 2 * _MIB)

@@ -412,7 +412,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // table gets a placeholder, built from no buffer, in its place.
     std::vector<uint32_t> acc_ct;
     for (const Tensor* tensor : {&t.x, &t.output, &t.counts, &t.regions, &t.global_expert_ids}) {
-        TensorAccessorArgs(*tensor->buffer()).append_to(acc_ct);
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(acc_ct);
     }
     TensorAccessorArgs(ttnn::as_optional_mesh_tensor(t.token_index)).append_to(acc_ct);
     TT_FATAL(!cfg.y_l1 || y_table.has_value(), "flat_routed_expert: y_l1 needs the combine's row table");

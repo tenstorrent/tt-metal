@@ -168,6 +168,7 @@ private:
 
     DeviceAddr interleaved_address_limit_{};
     uint32_t alignment_bytes_{};
+    uint32_t dram_alignment_bytes_{};
 
     /*******************************
      * Allocator-dependent members *

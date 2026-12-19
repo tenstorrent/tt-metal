@@ -155,26 +155,11 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1024, 1, 32, 128],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            },
-            {
-                "k": "t",
-                "shape": [1024, 1, 32, 128],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            },
-        ],
+        "outs": [],
         "notes": (
             "paged KV cache [max_num_blocks=1024, kv_heads/TP, block 32, 128] bf8; V uses sam"
-            "e spec as K | shrink: 1 user; input1 on core (0,0), input2 on core (1,0) | merge"
-            ": leftover block-float -> BFLOAT16"
+            "e spec as K | shrink: 1 user; input1 on core (0,0), input2 on core (1,0) | shrin"
+            "k: outs dropped (in-place cache op returns the shrunk cache)"
         ),
         "id": "01_4x1x32x128_mxfp8_i-dram_d03517",
         "kernel_key": [

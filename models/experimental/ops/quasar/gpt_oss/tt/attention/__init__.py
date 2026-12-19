@@ -119,6 +119,8 @@ class Attention:
         is_decode=True,
         user_id=0,
         batch_size=1,
+        chunk_page_table=None,
+        chunk_start_idx=None,
     ):
         """
         Forward pass - automatically dispatches to decode or prefill.
@@ -180,4 +182,6 @@ class Attention:
                 page_table=page_table,
                 ccl_manager=self.ccl_manager,
                 batch_size=batch_size,
+                chunk_page_table=chunk_page_table,
+                chunk_start_idx=chunk_start_idx,
             )

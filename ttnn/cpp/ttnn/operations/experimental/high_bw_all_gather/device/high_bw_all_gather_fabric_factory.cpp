@@ -757,6 +757,15 @@ ChipShardPageGeometry derive_shard_page_geometry(
                                                 ? tile_spec.get_width()
                                                 : (tile && dim == tensor_rank - 2 ? tile_spec.get_height() : 1);
     geometry.num_ranks = args.num_devices;
+    const uint32_t output_local_length = tensor_args.output_tensor.padded_shape()[dim] / args.num_devices;
+    TT_FATAL(
+        output_local_length % geometry.gather_dim_elements_per_page == 0 &&
+            (uint64_t{output_local_length} * geometry.pages_per_outer_slice) % geometry.local_gather_dim_length == 0,
+        "high_bw_all_gather: a rank's {} output rows along dim {} must be whole pages",
+        output_local_length,
+        dim);
+    geometry.output_pages_per_outer_slice = static_cast<uint32_t>(
+        uint64_t{output_local_length} * geometry.pages_per_outer_slice / geometry.local_gather_dim_length);
     if (tensor_args.has_gathered_prefix_metadata()) {
         const uint32_t full_gathered_length = shape[dim] * args.num_devices;
         TT_FATAL(
@@ -830,7 +839,8 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
     std::vector<uint32_t> sender{
         output.mesh_buffer().address(), shards_arrived_counter_address, downstream_started_counter_address};
     // the chip shard geometry: [0] prefix tensor address [1] valid pages per outer slice (host) [2] outer slices [3]
-    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab [8] active below
+    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab [8] output pages per
+    // outer slice
     const std::array<uint32_t, 9> geometry_block{
         tensor_args.has_gathered_prefix_metadata() ? tensor_args.gathered_prefix_tensor->mesh_buffer().address() : 0u,
         host_valid_pages_per_outer_slice(args, geometry),
@@ -840,7 +850,7 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
         args.gathered_slab_global,
         tensor_args.input_tensor.padded_shape()[args.dim] * args.num_devices,
         geometry.pages_per_kv_slab,
-        args.gathered_active_below};
+        geometry.output_pages_per_outer_slice};
     reader.insert(reader.end(), geometry_block.begin(), geometry_block.end());
     sender.insert(sender.end(), geometry_block.begin(), geometry_block.end());
     return {std::move(reader), std::move(sender)};
@@ -943,7 +953,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
     const Tensor& batch_index_tensor = cache_slot_from_metadata ? *tensor_args.input_batch_index_tensor : output_tensor;
     const Tensor& prefix_tensor = valid_prefix_from_metadata ? *tensor_args.gathered_prefix_tensor : output_tensor;
     auto append_accessor = [](std::vector<uint32_t>& compile_args, const Tensor& tensor) {
-        tt::tt_metal::TensorAccessorArgs(*tensor.buffer()).append_to(compile_args);
+        tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(compile_args);
     };
     auto reader_config = [&]() {
         std::vector<uint32_t> compile_args{

@@ -30,8 +30,9 @@
 //   outer slice       A chip shard is num_outer_slices outer slices of pages_per_outer_slice pages: the dims before the
 //                     gather dim index the outer slice, the gather dim and the dims after it index the page within it.
 //                     The output interleaves ranks per outer slice: output page of (rank, outer_slice, page_in_slice) =
-//                     (outer_slice * num_ranks + rank) * pages_per_outer_slice + page_in_slice. A gather along the tile
-//                     width has one outer slice per tile row; most gathers (the KV cache) have one.
+//                     (outer_slice * num_ranks + rank) * output_pages_per_outer_slice + page_in_slice, where a bounded
+//                     output holds fewer pages per outer slice than a chip shard. A gather along the tile width has one
+//                     outer slice per tile row; most gathers (the KV cache) have one.
 //   valid prefix      The first valid_pages_per_outer_slice pages of every outer slice: the part a partial gather moves
 //                     (gathered_dim_size, or the prefix tensor). The gather dim is the slowest index within an outer
 //                     slice, so a prefix of the gathered length is a prefix of pages.
@@ -89,12 +90,12 @@ struct ChipShardGeometry {
     uint32_t valid_pages_per_outer_slice;
     uint32_t pages_per_outer_slice;
     uint32_t num_ranks;
-    bool active;  // false: this chunk starts at or past gathered_active_below, so the op copies nothing
+    uint32_t output_pages_per_outer_slice;
 };
 
 inline uint32_t output_page_index(
     const ChipShardGeometry& geometry, uint32_t rank, uint32_t outer_slice, uint32_t page_in_slice) {
-    return (outer_slice * geometry.num_ranks + rank) * geometry.pages_per_outer_slice + page_in_slice;
+    return (outer_slice * geometry.num_ranks + rank) * geometry.output_pages_per_outer_slice + page_in_slice;
 }
 
 // Chunk numbers per outer slice. Every row block but the last is whole (num_dram_banks chunks); the last one has a

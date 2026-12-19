@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
+import os
+
 import pytest
+import torch
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
@@ -250,6 +254,7 @@ def test_eltwise_binary_broadcast_quasar(
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             BROADCAST_TYPE(broadcast_type),
@@ -278,7 +283,6 @@ def test_eltwise_binary_broadcast_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             TEST_FACE_DIMS(tile_shape.face_r_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -311,6 +315,32 @@ def test_eltwise_binary_broadcast_quasar(
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+
+    # Opt-in: keep each configuration's raw result, so two builds of the same ids can be compared bit for bit. The
+    # golden tolerance below cannot see a dropped or mis-stepped low-mantissa fidelity phase.
+    dump_dir = os.environ.get("LLK_RESULT_DUMP_DIR")
+    if dump_dir:
+        key = "|".join(
+            str(value)
+            for value in (
+                formats,
+                dest_acc,
+                mathop,
+                broadcast_type,
+                math_fidelity,
+                dest_sync,
+                tile_dimensions,
+                input_dimensions,
+                acc_to_dest,
+            )
+        )
+        os.makedirs(dump_dir, exist_ok=True)
+        torch.save(
+            {"key": key, "result": res_tensor},
+            os.path.join(
+                dump_dir, hashlib.sha256(key.encode()).hexdigest()[:24] + ".pt"
+            ),
+        )
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format

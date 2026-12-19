@@ -17,6 +17,7 @@ from helpers.perf.core import ALL_PERF_RUN_TYPES
 def test_perf_unpack_transpose(
     perf_report,
     formats,
+    dest_acc,
     unpack_transpose_faces,
     unpack_transpose_within_face,
     input_dimensions,
@@ -27,6 +28,7 @@ def test_perf_unpack_transpose(
 ):
     _func._run_unpack_transpose(
         formats,
+        dest_acc,
         unpack_transpose_faces,
         unpack_transpose_within_face,
         input_dimensions,
