@@ -29,6 +29,7 @@ template <bool normalize = true, bool fp32_dest_acc_en = DST_ACCUM_MODE, DataFor
 ALWI void hadamard_h128_init(
     const std::uint32_t in_cb_id, experimental::LLKOperand<FH, SH> h16, const std::uint32_t out_cb_id) {
     SAN_HOOK(unsupported());
+    PACK_MATH_CONTEXT(false /*matmul*/);
     static_assert(!(normalize && fp32_dest_acc_en), "hadamard_h128 normalize=true is not supported with fp32 dest");
     // Referenced only inside UNPACK/MATH, so PACK would otherwise warn -Wunused-but-set-variable.
     [[maybe_unused]] constexpr auto h16_descriptor = experimental::LLKOperand<FH, SH>::descriptor;
@@ -52,6 +53,7 @@ template <bool normalize = true, bool fp32_dest_acc_en = DST_ACCUM_MODE, DataFor
 ALWI void hadamard_h128_init_short(
     const std::uint32_t in_cb_id, experimental::LLKOperand<FH, SH> h16, const std::uint32_t out_cb_id) {
     SAN_HOOK(unsupported());
+    PACK_MATH_CONTEXT(false /*matmul*/);
     static_assert(!(normalize && fp32_dest_acc_en), "hadamard_h128 normalize=true is not supported with fp32 dest");
     [[maybe_unused]] constexpr auto h16_descriptor = experimental::LLKOperand<FH, SH>::descriptor;
     [[maybe_unused]] constexpr auto h16_register_format =
