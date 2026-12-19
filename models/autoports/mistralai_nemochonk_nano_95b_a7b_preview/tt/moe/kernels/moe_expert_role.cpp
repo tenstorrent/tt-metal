@@ -168,8 +168,9 @@ void kernel_main() {
         }
     }
     // the lead combine core's relay (1) or, at B = 1 and with NEMO_MOE_ROUTE_DIRECT, the B routers' records; with the
-    // two-phase route record (NEMO_MOE_FINAL2, B = 1) the weights come in a second write: wait for both (moe_route_nw)
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_nw"));
+    // two-phase route record (NEMO_MOE_FINAL2, B = 1) the ids come first (union, ctl, x: the TRISC starts on them) and
+    // the weights in a second write, waited for below (moe_route_nw) before the weight tiles
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_n"));
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr) + 2048);
@@ -181,6 +182,10 @@ void kernel_main() {
     cb_reserve_back(cb_x, RT * K);
     cb_push_back(cb_x, RT * K);
     tr.mark(0x201);
+    if constexpr (get_named_compile_time_arg_val("moe_route_nw") != get_named_compile_time_arg_val("moe_route_n")) {
+        noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_nw"));
+        invalidate_l1_cache();
+    }
     // weight tiles: the cb_wt ring (WT_SLOTS experts of RT pages) is zeroed once; per expert only the 3 row positions of
     // its routed tokens are written, and the rows a slot held from its previous expert are cleared (per-slot token
     // mask). Token records sorted by id once, so each expert needs one compare per token.
