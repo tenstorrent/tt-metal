@@ -9,6 +9,7 @@ import os
 from datetime import datetime, timezone
 
 from datasets import load_dataset
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
@@ -91,6 +92,10 @@ if __name__ == "__main__":
     )
 
     model_id = raw["training_config"].get("model_source") or DEFAULT_MODEL_ID
+    model_revision = raw["training_config"].get("model_revision")
+    if model_revision and not os.path.isdir(model_id):
+        # Fetch the pinned snapshot once; the tokenizer, the config and the weights then all load from it.
+        model_id = snapshot_download(model_id, revision=model_revision)
 
     assert training_config.model_config, "training_config.model_config must be set"
     transformer_config = get_model_config(training_config.model_config)
