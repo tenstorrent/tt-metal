@@ -1,4 +1,4 @@
-Current item: Prepare the long evaluation cohort and qualify DSA projection reuse | Started 2026-12-19T02:44:58Z | Next: Measure expert join and sparse handoff, then GPQA-198 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
+Current item: Run GPQA Diamond 198 on the audited standard settings | Started 2026-12-19T02:48:56Z | Next: T4096 routing and projection overlap study alongside evaluation | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2229,3 +2229,23 @@ SWE-100 queued at 02:45 after release session checks. At
 the frozen image manifest. Docker 29.2.0, one bridge, 1.2 TiB
 free and 93 GiB available RAM for 12 concurrent agents.
 Image summary suite passed 5 tests. Check .02 agent h.
+
+02:49 UTC. 1797648419 892d155bf1 99 s, stage 80 expert
+pages per reader during sparse attention, B1 C32768. 54
+exact route/logit/token comparisons. Sampled ms control
+6.3686, repeat 6.3690, times at 48/56/64/72/80/88k cycles
+6.3024/6.3105/6.3176/6.3033/6.3173/6.3151. 64 pages
+6.3529/6.3482 at 64/80k. Best vs control 66 µs vs expected
+32–64. Attention 114.74→135.61 µs while all experts average
+92.31→85.17 µs, GDP 61.02→59.97. Net improvement and
+need for unmarked validation. Earlier launch could avoid
+about 2 µs of final KV conflict per sparse layer (16 µs total)
+but also contend with key fetch. Allow .05 h to compare.
+Paired down timing test for all four standard physical
+prompt sizes, .04 h board. Both implemented with 293+7 CPU
+checks in .02 h vs .05 budget. T4096 W2 overlap study
+.35 agent h actual vs .60. Updated estimate .14–.35 ms per
+layer at 1 µs faster per group and 10 µs per TP interval
+depending on helper contention. Sender measurements pending.
+
+GPQA-198 job 1797648519 started 02:48:39 UTC at 111915076a.

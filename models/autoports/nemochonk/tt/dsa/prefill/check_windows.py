@@ -196,6 +196,9 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False)]
+    if args.paired_down:
+        with patch.object(DSA, "retain_down", False):
+            sibling.append(setup(rows, False))
     if args.paired_scatter:
         assert DSA.four_scatter and DSA.fast_scatter and not args.parts
         with patch.object(DSA, "four_scatter", False):
@@ -306,7 +309,7 @@ def check(mesh, ckpt, args):
                     )
                 )
             elif sibling:
-                tests.append(("two movers", rows))
+                tests.append(("streamed" if args.paired_down else "two movers", rows))
             if args.parts:
                 tests.extend((name, rows) for name in ("input projection", "attention", "output projection"))
             for i, (name, n) in enumerate(tests):
@@ -356,7 +359,22 @@ def main():
         action="store_true",
         help="After validation, measure non-scoring work omissions in a 384-row adjacent projection",
     )
+    p.add_argument(
+        "--paired-down",
+        action="store_true",
+        help="Compare retained and streamed output weights at all standard prompt sizes",
+    )
     args = p.parse_args()
+    if args.paired_down and (
+        not DSA.retain_down
+        or args.paired_scatter
+        or args.parts
+        or args.six_core
+        or args.time_pair
+        or args.rows != 4096
+        or args.piece != 512
+    ):
+        p.error("--paired-down needs --retain-down, --rows 4096 and --piece 512 with no other probes")
     if args.time_pair and (
         args.parts
         or args.six_core
@@ -387,7 +405,13 @@ def main():
         worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
     )
     try:
-        check(mesh, ckpt, args)
+        if args.paired_down:
+            for n in (128, 512, 2048, 4096):
+                args.rows = n
+                args.piece = min(n, 512)
+                check(mesh, ckpt, args)
+        else:
+            check(mesh, ckpt, args)
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -26,6 +26,7 @@ MODES = (
     "tail_delays",
     "tail_early",
     "sparse_ahead",
+    "sparse_unmarked",
     "late",
     "networks",
     "route_input",
@@ -172,6 +173,14 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "sparse_unmarked":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Sparse transfer timing needs the standard B1 programs")
+        return [
+            ("control", {}),
+            *((f"early{t}", {"E.sparse_ahead": (t * 1000, 80, 2)}) for t in (48, 44, 40, 36, 32, 28, 24, 20, 16, 52)),
+            ("repeat", {}),
         ]
     if mode == "sparse_ahead":
         if batch != 1:
@@ -414,7 +423,7 @@ def run(model, args, replay):
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
             case = copy(args)
-            if args.compare_schedules in ("tp_unmarked", "tail_delays", "tail_early") or (
+            if args.compare_schedules in ("tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked") or (
                 args.compare_schedules == "instrumentation" and name == "unmarked"
             ):
                 case.profile = 0
