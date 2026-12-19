@@ -295,6 +295,13 @@ def run(mesh, options):
         print("suffix decode s", perf_counter() - t, flush=True)
         scores = compare(load("logits"), logits, positions, mask)
         print("scored suffix", json.dumps(scores), flush=True)
+        if options.match_suffix is not None:
+            # Compare even the unscored rows. The adapter uses different
+            # physical page IDs and its own narrow and wide trace plans.
+            expected = torch.load(options.match_suffix, weights_only=True, map_location="cpu")
+            assert expected.dtype == logits.dtype == torch.float32
+            torch.testing.assert_close(expected.view(torch.int32), logits.view(torch.int32), rtol=0, atol=0)
+            print("adapter suffix bitwise exact", *logits.shape, flush=True)
         # Re-enter the same suffix from its aligned boundary. A prompt
         # replay at each complete page must equal the original B1 decode.
         for lo in range(start, len(text) - BLOCK + 1, BLOCK):
@@ -412,6 +419,7 @@ def options(argv=None):
     parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--chunk-trace", action="store_true")
     parser.add_argument("--score-suffix", action="store_true", help="Score the 32K teacher suffix on the timed plans")
+    parser.add_argument("--match-suffix", type=Path, help="Compare all 32K suffix words to a saved adapter tensor")
     limits = (65536, 131072, 262144, 524288, 786432, CONTEXT)
     parser.add_argument("--length", type=int, choices=(4096, 32768, *limits), default=32768)
     parser.add_argument("--capacity", type=int, choices=limits, default=CONTEXT)
@@ -434,6 +442,8 @@ def options(argv=None):
     args.qkv_planes = args.qkv_planes or 1
     args.dense_planes = args.dense_planes or 1
     args.route_planes = args.route_planes or 1
+    if args.match_suffix is not None and (not args.score_suffix or not args.match_suffix.is_file()):
+        parser.error("--match-suffix requires --score-suffix and an existing adapter tensor")
     if args.score_suffix and args.length != 32768:
         parser.error("The scored suffix follows exactly 32768 tokens")
     return args

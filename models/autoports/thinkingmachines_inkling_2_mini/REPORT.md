@@ -1,4 +1,4 @@
-Current item: account for interrupted eval streams during Terminal-Bench | started 2026-12-19 07:58:40 UTC | next: audit trial failures and measure the queued kernel changes | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: add full vocabulary equality to the prospective kernel comparison | started 2026-12-19 08:06:02 UTC | next: measure standalone controls at the end of Terminal-Bench | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2255,3 +2255,13 @@ b7623beaddb adds optional --calibrate to the profile. Host controls passed 125 t
 First two trials at 3d05333c791. cancel-async-tasks passed, 292.75 s. cobol-modernization failed, 932.43 s. AgentTimeoutError after 900.005 s of agent work at 07:57:40.763 UTC. Last reply HTTP 200, first token 4.760 s, connection reset 126.092 s into the stream without final usage. No unresponsive worker. Keep the incomplete transport and missing usage flags. Latency and usage reconciliation for this evaluation cannot be certified by the original equality check. Add an offline breakdown of the engine's own independent counts and sums to report partial service without substituting for audited usage. Estimate .035 h development and checks.
 
 Engine-only deltas matched 75,635 generated and 8,933,242 prompt tokens on the completed SWE run. Both synthetic interrupted cases preserved the missing client timing metrics. Only the internally consistent count case exposed the independent per-wall-second rate. On the first host suite the unrelated offline streaming fixture failed the 20 ms minimum after the first fragment once. Ten unchanged fixture runs, instrumented only on file readback, passed 100 replies with per-run minima between 20.923 and 25.491 ms. The mock emits fragments 25 ms apart, leaving 5 ms for scheduler delays. Keep the threshold and mock unchanged. Repeat the complete host suite and record any recurrence.
+
+At e7f9a50ae1a all 126 host tests passed together after the unchanged repeated mock trials. Actual .028 h through hooks. No serving changes.
+
+### Staging integrated program switches
+
+Pre-stage optional integration of compact-global K helpers (estimate .35 agent h) and W13 paired rows (.20 agent h) in separate scratch areas. Use the previous 25–40% compact cost recovery and ≥2 ms W13 savings at 2048 rows as thresholds. No effect on current generation. Compare standalone timing and exactness before building full traces. The latter must also preserve the decoder's per-visit memory and configuration bounds. Estimate .04 h review and .10 h for an integrated profile if these pass. Terminal-Bench failure triage estimate .02 h.
+
+cancel-async-tasks and count-dataset-tokens passed. The first two failures showed coherent agent work. COBOL stopped at step 33 with missing files and a wrong output (1/3 verifier checks). kv-store-grpc ended at step 22 with 5/7 checks passing and a schema mismatch. SetValRequest lacked the expected value field. Triage .011 h.
+
+**Exactness before promotion.** Add an optional whole-vocabulary check to the 32K integrated profile against the prior adapter scores, including the prefill prediction and all unscored positions. Matching rounded quality metrics alone would miss small changes. No change to serving or existing precision thresholds. Estimate .02 h host plus the already planned integrated profile.
