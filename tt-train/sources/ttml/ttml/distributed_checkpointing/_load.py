@@ -17,9 +17,11 @@ import json
 import os
 import time
 import zlib
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from math import prod
+from typing import Any
 
 import numpy as np
 import ttnn
@@ -453,6 +455,7 @@ def load(
     threads: int | None = None,
     trainable_only: bool = False,
     ranks: list[int] | None = None,
+    validate_header: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
 
@@ -482,7 +485,11 @@ def load(
     header passed to ``save``, the train state stored and the names restored.
 
     Everything that can be checked without reading tensor data is checked before the first tensor is placed: keys,
-    shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. A failure after that (a
+    shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. When
+    ``validate_header`` is given, it is called with a shallow copy of the checkpoint's user header dict inside the
+    pre-load check phase, before any FSDP resharding, device work or state mutation; any exception it raises fails the
+    load collectively on every rank as a ``CheckpointError`` (with the original exception as ``__cause__`` on the
+    failing rank). A failure after that (a
     read error, the device out of memory) leaves the model and optimizer partly restored; the ``CheckpointError`` raised
     then says, on every rank, how many tensors each rank that placed any had placed, and the model should be loaded
     again or discarded. On a mesh several ranks share, the ranks may then have placed different tensors, and such a mesh
@@ -507,6 +514,8 @@ def load(
             raise TypeError("load needs a model and/or an optimizer")
         if optimizer is not None and model is None:
             raise TypeError("optimizer state is keyed by the model's parameters; pass model= as well")
+        if validate_header is not None and not callable(validate_header):
+            raise TypeError(f"validate_header must be callable or None, got {type(validate_header).__name__}")
         check_threads(threads)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
         holding = mesh_holding() if group.subset else None
@@ -542,6 +551,8 @@ def load(
         index: Index = read_index(ckpt_dir)
         header = read_checked_header(ckpt_dir)
         train_state = train_state_of(header, ckpt_dir)
+        if validate_header is not None:
+            validate_header(dict(header["user"]))
         missing_state = missing_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         if strict and missing_state:
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)

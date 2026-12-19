@@ -1281,6 +1281,52 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
     assert not os.path.exists(target)
 
 
+def test_validate_header_fails_collectively_before_any_device_work(tmp_path, monkeypatch):
+    """A ``validate_header`` hook failing on one rank stops every rank with ``CheckpointError`` before any FSDP
+    resharding or tensor placement, and a non-callable hook fails every rank during argument checking. Passing a
+    validator that mutates its argument does not mutate ``LoadResult.header``."""
+    _, _, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    resharded: list[int] = []
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: (resharded.append(1), [])[1])
+
+    def fail_on_rank_2(rank: int):
+        def _check(header):
+            if rank == 2:
+                raise ValueError("bad step in header")
+
+        return _check
+
+    _, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, validate_header=fail_on_rank_2(group.rank)))
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert (
+            "reading the index and the train state failed on rank(s) [2] of 4: rank 2: ValueError: bad step in header"
+            in str(err)
+        ), (rank, str(err))
+    assert isinstance(errors[2].__cause__, ValueError)
+    assert resharded == [], "no rank resharded FSDP modules when validate_header failed on one rank"
+    assert shards == {}, "no rank placed tensors when validate_header failed on one rank"
+
+    _, errors = _run_ranks(
+        4, lambda group, fake: load_body(group, fake, validate_header="not-callable" if group.rank == 1 else None)
+    )
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (rank, str(err))
+        assert "validate_header must be callable or None" in str(err), (rank, str(err))
+    assert resharded == [] and shards == {}
+
+    def mutate_header(header):
+        header["mutated"] = True
+
+    results, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, validate_header=mutate_header))
+    assert errors == {}, errors
+    for rank, res in results.items():
+        assert "mutated" not in res.header, (rank, res.header)
+
+
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
     """With ranks=, save, load, assign_canonical, and assign_canonical_stream check that the listed ranks hold their
     meshes whole before any device work: four listed ranks of a context of five, each holding one device of an

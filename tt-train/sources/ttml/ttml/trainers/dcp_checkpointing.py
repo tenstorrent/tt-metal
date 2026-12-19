@@ -121,22 +121,16 @@ class DcpCheckpointing:
     def load(self, trainer: Any, directory: str | os.PathLike) -> int:
         """Restore the trainer's state from the checkpoint *directory*; returns its step."""
         directory = os.fspath(directory)
-        step: int | None = None
-        try:
-            step = _parse_header_step(dcp.read_header(directory), directory)
-        except dcp.CheckpointError:
-            # Let dcp.load() report missing/incomplete directories collectively across all ranks without hanging.
-            pass
-        dcp.load(
+        result = dcp.load(
             directory,
             model=trainer.model,
             optimizer=trainer.optimizer,
             dataloader=_stateful(trainer.train_dataloader),
+            rng=True,
             trainable_only=self.trainable_only,
+            validate_header=lambda header: _parse_header_step(header, directory),
         )
-        if step is None:
-            step = _parse_header_step(dcp.read_header(directory), directory)
-        return step
+        return _parse_header_step(result.header, directory)
 
     def saver(self, trainer: Any, path: str | None = None) -> str:
         """The trainer's ``checkpoint_saver``: ``save`` into the step's directory under its ``checkpoint_dir``, then
