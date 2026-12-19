@@ -126,7 +126,7 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-Long: long32k, positions 32768–33279 after a 32768-token prefill (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5% ok
+**Long, final (dcf77205c21, bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
 (rerun on the final setup pending).
 
 What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
