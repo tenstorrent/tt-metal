@@ -14680,6 +14680,35 @@ absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under
   1.05-1.13, q_gdn_in / q_attn_qkv 1024-4096 1.02-1.07, l70_ff2 4096 1.004; bf16 4: q_gdn_out 1024-4096 1.01-1.07,
   g3l8 4096 1.008).
 
+**Landing measurement (Galaxy 295845, a09u20, tree 0a850d6933d).**
+- Line ABBA over three (priced pick a / store-and-forward CCL_MC=0 a / tt a / tt b / store-and-forward b / pick b),
+  every AG shape of the release bench, S 512-4096, x bf8 and bf16, FABRIC_1D, us: pick / store-and-forward / tt's best
+  (pick / tt). Every pick is the multicast gather; 40 of 40 at or below tt (geomean 0.884; worst 0.992 q_attn_qkv
+  bf8 4096), and the multicast pick is faster than store-and-forward in all 40 (the head's programs: 19 over tt).
+
+  | op x | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 bf8 | 90.8 / 113.6 / 108.8 (0.834) | 175.5 / 215.7 / 192.7 (0.911) | 334.4 / 412.5 / 372.8 (0.897) | 683.2 / 844.2 / 730.2 (0.936) |
+  | q_gdn_in bf8 | 135.0 / 154.6 / 167.0 (0.808) | 260.0 / 290.3 / 278.0 (0.935) | 501.6 / 513.5 / 527.1 (0.952) | 1002.2 / 1076.2 / 1012.2 (0.990) |
+  | q_attn_qkv bf8 | 130.5 / 151.7 / 168.8 (0.773) | 256.4 / 285.9 / 279.5 (0.917) | 501.0 / 514.0 / 524.5 (0.955) | 1005.2 / 1045.6 / 1013.6 (0.992) |
+  | q_gdn_out bf8 | 97.0 / 123.4 / 111.0 (0.874) | 175.5 / 216.7 / 204.4 (0.859) | 362.0 / 416.3 / 395.3 (0.916) | 743.1 / 851.6 / 752.4 (0.988) |
+  | l70_ff2 bf8 | 74.4 / 79.4 / 82.7 (0.899) | 133.0 / 138.4 / 141.9 (0.937) | 255.3 / 271.9 / 270.2 (0.945) | 442.1 / 528.6 / 523.0 (0.845) |
+  | g3l8 bf16 | 129.0 / 154.7 / 157.0 (0.822) | 250.4 / 291.6 / 300.0 (0.835) | 505.3 / 580.0 / 584.1 (0.865) | 1021.0 / 1161.7 / 1139.4 (0.896) |
+  | q_gdn_in bf16 | 168.5 / 190.7 / 200.1 (0.842) | 315.2 / 346.0 / 371.8 (0.848) | 641.8 / 667.8 / 724.5 (0.886) | 1280.7 / 1400.8 / 1408.7 (0.909) |
+  | q_attn_qkv bf16 | 163.9 / 187.2 / 200.2 (0.819) | 311.9 / 338.3 / 373.2 (0.836) | 638.4 / 667.7 / 725.1 (0.880) | 1289.1 / 1391.0 / 1404.7 (0.918) |
+  | q_gdn_out bf16 | 138.8 / 172.0 / 173.5 (0.800) | 289.3 / 337.9 / 333.6 (0.867) | 598.3 / 669.3 / 637.9 (0.938) | 1208.5 / 1340.6 / 1252.1 (0.965) |
+  | l70_ff2 bf16 | 97.2 / 98.1 / 110.4 (0.880) | 187.8 / 190.2 / 207.6 (0.905) | 306.9 / 379.0 / 400.4 (0.767) | 609.0 / 750.8 / 768.2 (0.793) |
+
+- 100 k consumer race, multicast forced (CCL_MC=1), line, both axes, consumers on both NoCs, 8 paths (bf8 / bf4 x
+  4-tile incl. a prepared bf4 weight's absolute G, bf16 x 2-tile, bias, bf8 output, gdn_out shapes bf8 and the
+  one-chunk bf16 S 4096, the il weight): 16 records, 0 bad words, PCC >= 0.99997, comparator checks >= 1.
+  The same 8 paths with the multicast gather forced on the rings (FABRIC_1D_RING, two ranges per worker and the
+  range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
+  sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
+  all, 0 bad words on either consumer NoC.
+- fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
+  alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
+
 **Ring vs line: no planner choice [D].** The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's
 fabric connects the group's ends, FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted
 and ignored (§2.52). Where the fabric is a ring the ring dominates for either gather: every ring link carries at most
