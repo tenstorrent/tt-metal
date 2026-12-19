@@ -219,6 +219,7 @@ def run(
     pilot_pair,
     relay_pilot,
     mask_pairs,
+    hit_path,
     sparse_table,
     team_refine,
     rank_window,
@@ -482,6 +483,7 @@ def run(
         pilot_pair=pilot_pair,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
+        hit_path=hit_path,
         sparse_table=sparse_table,
         team_refine=team_refine,
         rank_window=rank_window,
@@ -1044,6 +1046,7 @@ def check_case(mesh, args, ckpt, path):
                 a.pilot_pair,
                 a.relay_pilot,
                 a.mask_pairs,
+                a.hit_path,
                 a.sparse_table,
                 a.team_refine,
                 a.rank_window,
@@ -1171,6 +1174,7 @@ def main():
     parser.add_argument("--pilot-pair", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
+    parser.add_argument("--hit-path", action="store_true")
     parser.add_argument("--sparse-table", action="store_true")
     parser.add_argument("--team-refine", action="store_true")
     parser.add_argument("--rank-window", action="store_true")

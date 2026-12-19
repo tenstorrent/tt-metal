@@ -117,6 +117,7 @@ class DSA:
     pilot_pair = False
     relay_pilot = False
     mask_pairs = False
+    hit_path = False
     sparse_table = False
     team_refine = False
     rank_window = False
@@ -326,6 +327,7 @@ class DSA:
                     pilot_pair=self.pilot_pair,
                     relay_pilot=self.relay_pilot,
                     mask_pairs=self.mask_pairs,
+                    hit_path=self.hit_path,
                     sparse_table=self.sparse_table,
                     team_refine=self.team_refine,
                     rank_window=self.rank_window,

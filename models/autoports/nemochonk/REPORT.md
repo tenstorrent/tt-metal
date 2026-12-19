@@ -1,4 +1,4 @@
-Current item: Start B16 GDP projection DMA as the preceding expert finishes | Started 2026-12-19T05:18:17Z | Next: Bound short expert sparse transfers and review long selector patches | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Shorten ordered appends for six-way long attention masks | Started 2026-12-19T05:19:30Z | Next: Bound expert exchange traffic at T4096 and qualify reduced query reads | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3648,3 +3648,7 @@ Use a restored long teacher with the same shuffled pages and short real-token co
 Test B16 --compare-schedules batch_next on row12_tall. Feedback markers in 1797647129 on the 28 eligible edges show 55.185 µs average to W1. Two edges are likely limited by dispatch. Depth 6 predicts 0.237 ms gross exposed W1 saving at C32768 (0.178–0.296 ms over the modeled bank and endpoint rates), before any loss on the expert side. No reduction in whole-step bytes. Move 135389184/201341952 useful B per chip at depth 4/6 from GDP to MoE (149323776/223985664 physical B). Use two immutable fragments per stripe in existing L1 beyond the live 12288-byte router range. All three down-weight readers per bank must finish before that bank's publishers read. No cross-program semaphore wait.
 
 Estimated 1–2 agent h, actual 0.322 agent h plus 0.01 h integration. Preflight 1728 synthetic TP rank pairs, 36 graphs, 409600 W1 packets under address and undefined behavior sanitizers, 27 Blackhole objects with 6 unchanged controls. CPU tests 320 + 7. Budget 0.04 board h per control/depth4/depth6/repeat comparison. Check exact logits, separate marked vs unmarked. A gain must cover both dependent stages and the effect on dispatch.
+
+#### 05:19 UTC • Masked score appends
+
+127+ seconds of 1M attention work justify another long-scan trial. Keep chronological append order, optimize packing two masks and separate positive thresholds from mixed signs. The branch-free inner loop advances the list pointer only when the candidate beats the threshold. No change when near compaction. Model savings 2.1–2.6 s at T1M from 25–26 to 15/20 issued instructions per hit. Delaying the final checkpoint had only 0.02–0.08 µs/query predicted benefit and would double hit traffic, so do not pursue it. See tt/dsa/prefill/MULTICAST.md. Estimated 0.5 agent h plus 0.05 h device, 0.35 agent h spent and .01 integration. Host tests include 262144 pairs under UBSan and 15300 instruction-level cases per version. Compare live expanded replay and pair the unmodified reader on seven T4096 windows with byte equality.

@@ -131,6 +131,7 @@ def check(mesh, ckpt, args):
             pair.stage.pilot_pair = False
             pair.stage.relay_pilot = False
             pair.stage.mask_pairs = False
+            pair.stage.hit_path = False
             pair.stage.sparse_table = False
             pair.stage.team_refine = False
             pair.stage.rank_window = False
@@ -215,6 +216,9 @@ def check(mesh, ckpt, args):
         variants = [setup(piece, True), setup(rows, False)]
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
+    if args.paired_hits:
+        with patch.object(DSA, "hit_path", False):
+            sibling.append(setup(rows, False))
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
             sibling.append(setup(rows, False))
@@ -268,7 +272,7 @@ def check(mesh, ckpt, args):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
-            if args.roll_six:
+            if args.roll_six or args.paired_hits:
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
                 )
@@ -308,7 +312,7 @@ def check(mesh, ckpt, args):
                         probe.verify()
                     for x, y in zip(whole, outputs(2, valid), strict=True):
                         assert torch.equal(x, y), ("sibling", prefix, valid)
-                        if args.roll_six:
+                        if args.roll_six or args.paired_hits:
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
@@ -353,6 +357,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_hits:
+                tests.append(("scalar hits", rows))
             elif args.paired_zero:
                 tests.append(("repeat exit", rows))
             elif args.paired_gather:
@@ -434,7 +440,27 @@ def main():
         "--paired-gather", action="store_true", help="Also time the baseline without --pipe-kv and --row-exp"
     )
     p.add_argument("--paired-zero", action="store_true", help="Time --repeat-exit beside --zero-scatter")
+    p.add_argument("--paired-hits", action="store_true", help="Time the masked pair reader without --hit-path")
     args = p.parse_args()
+    if args.paired_hits and (
+        args.paired_zero
+        or args.paired_gather
+        or args.paired_spares
+        or args.paired_consume
+        or args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.hit_path
+        or not DSA.mask_pairs
+        or DSA.long_shards != 6
+    ):
+        p.error("--paired-hits needs --hit-path on the BF16 six-shard T4096 layout without other probes")
     if args.paired_zero and (
         args.paired_gather
         or args.paired_spares

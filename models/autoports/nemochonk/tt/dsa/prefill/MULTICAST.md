@@ -1993,3 +1993,57 @@ The common interval starts at the latest of sixteen reader origins. Every one of
 NCRISC fills two groups of eight pages per arrival. It releases the staging block only after the final read barrier. Launching on the second logical page ahead limits common outstanding data to at most nine pages and raw data to two. The groups start at whole half-ring offsets. Pairing consumes two separate input pages, so a wrap is legal. Pair output starts only on even LOGITS slots and never spans a raw boundary. The common interval size is divisible by 16 and 6. Loader credits and six-page requests therefore resume at their original logical boundaries. The gated loader sends exactly one release, even for empty programs.
 
 Synthetic SFPI builds covered 20 objects for four settings. The paired binned score has identical 253 instructions apart from 32 weight addresses displaced by 64 DST rows for tile 2. Host proofs enumerated 550419 legal FIFO states and 302186880 pilot-origin schedules. Shuffled 19-actor simulations checked 55461600 page deliveries at block sizes 32, 64 and 128 for both ungated and tail-16 programs. These model through the loader release only. Independent descriptor mocks checked 1152 rank programs, 144 rolling schedules, 5040 rolling programs, 12 accepted CLI plans and 132 rejected ones. These checks cannot establish device progress or arithmetic. Compare all eight real captures with real-pair.sh first, then run window-2-pilot-burst.sh and baseline.sh from the repository root. For a loss, real-burst.sh isolates the loader. For a win, real-all.sh and window-4-pilot-burst.sh add short packets and quick pull. Keep every existing ID, score and cache check.
+
+### Ordered append in the six-shard mask reader
+
+The study estimated 1–2 agent h overall, 0.40 h for the first pass.
+This option, its bounds and CPU tests took 0.35 h (04:56–05:17 UTC).
+There are no device results for it yet. It is off by default.
+
+On P811008, replay 1797639473 spent 6.395 µs/query streaming, including
+1.897 consuming on the last worker. The skewed schedule in 1797652907
+measured 5.990 and 1.356. In the FP32 capture proxy the busiest 2.8%
+of four-row pages on shard five account for 48% of its mask survivors.
+Queue credits alone leave these bursts visible. With five relay blocks
+and paired output credits the event model at 695 cycles/page estimated
+5.74 µs/query versus 5.44 with essentially unlimited relay space.
+The upper bound from eliminating candidate service was 1.17 µs/query.
+At 490 cycles/page with twice the output space and half-cost pulls
+the corresponding bound was 1.27 µs/query.
+
+Use `--hit-path` with `--mask-pairs`, relay peers, lookahead and
+prefetch. The two data movers read each four-row packet as usual.
+Two packed low halfwords give one row. Swapping their inner bytes
+restores chronological order. Removing the lowest set bit and using
+a 32-entry map computes each packed score address. For nonnegative
+thresholds the signed bit comparison admits only positive candidates.
+For a negative threshold the unsigned transform handles both zero signs
+before comparing. Even a rejected candidate can write to the next dead
+slot because a row enters with at most 4032 active entries and appends
+at most 32. The cursor moves only for survivors. The next page uses
+the new live length. At higher occupancy the original consumer still
+decides compaction at every original boundary. Epochs, reduced
+histograms, public CB lengths, semaphore counts and ties are unchanged.
+
+The Blackhole compiler generated 15 or 20 instructions in the positive
+or mixed-sign loops versus 25–26 per hit in the isolated control.
+A host instruction interpreter checked 15300 randomized page calls per
+program under UBSan. An independent two-page harness compared both
+halves, thresholds including signed zeros and subnormals, maximum
+finite values, all low-word masks, caller-visible lengths and every
+modified live entry. The 262144 pairs included 242908 simulated
+occupancy reductions. It verified calls into the unmodified fallback.
+It did not simulate device ranking. A mocked descriptor comparison
+covered 1152 rank programs. Only the two reader and two writer defines
+changed per rank. Synthetic compilation with TT Blackhole headers
+succeeded for eight read/write objects, including the binned pilot,
+short packets, fast pull, team refinement and relay skew.
+
+Charging 34 cycles/hit and 50 per active row, versus 50 and 41 in
+the original model, projects 0.41 µs/query unskewed and 0.33 with skew.
+A sustained 0.33 above 262144 corresponds to about 2.1 s at T1M across
+eight layers. Run the 1797639473 expanded replay with `--hit-path`,
+then repeat the 1797640911 windows with `--hit-path` before the
+check name and `--paired-hits` after. The paired check times the
+otherwise identical scalar control and requires bitwise output and
+cache agreement. Keep the skewed team-refinement timing separate.

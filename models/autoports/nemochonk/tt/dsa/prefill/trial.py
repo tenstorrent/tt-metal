@@ -107,6 +107,7 @@ def main():
         "pilot_pair",
         "relay_pilot",
         "mask_pairs",
+        "hit_path",
         "sparse_table",
         "team_refine",
         "rank_window",

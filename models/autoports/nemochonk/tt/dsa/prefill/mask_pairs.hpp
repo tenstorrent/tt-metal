@@ -17,6 +17,53 @@ constexpr uint32_t limit(uint32_t total, uint32_t nr, uint32_t first, uint32_t e
     return (first < end - 1 ? first + 1 : end - 1) & ~63u;
 }
 
+#ifdef NEMO_HIT_PATH
+// Logical column -> packed score tile byte offset. Logical order is
+// essential when a retained score ties the selection boundary.
+constexpr auto offsets = []() {
+    struct Map {
+        uint16_t bytes[32];
+    };
+    Map result{};
+    for (uint32_t i = 0; i < 32; ++i) {
+        result.bytes[i] = 4 * score_offset(0, i);
+    }
+    return result;
+}();
+
+template <bool Positive>
+inline uint32_t append(uint32_t mask, uint32_t k, uint32_t row, uint32_t keys, uint32_t size, uint32_t floor) {
+    // size <= 4096 - 64. Even rejecting the last hit only touches
+    // the next free entry. Unconsumed slots never enter the shortlist.
+    auto out = keys + 4 * size;
+    auto consume_hit = [&](uint32_t col, uint32_t bits) {
+        constexpr auto sign = 0x80000000u;
+        if constexpr (Positive) {
+            words(out)[0] = bits ^ sign;
+            words(out + 16384)[0] = k + col;
+            out += 4 * (static_cast<int32_t>(bits) > static_cast<int32_t>(floor ^ sign));
+        } else {
+            // The ordered transform maps both zero signs to sign.
+            const auto ordered_key = (bits ^ ((0u - (bits >> 31)) | sign)) + (bits == sign);
+            words(out)[0] = ordered_key;
+            words(out + 16384)[0] = k + col;
+            out += 4 * (ordered_key > floor);
+        }
+    };
+    auto pop = [&]() {
+        const auto col = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= mask - 1;
+        return col;
+    };
+    auto load = [&](uint32_t j) { return words(row + offsets.bytes[j])[0]; };
+    do {
+        const auto i = pop();
+        consume_hit(i, load(i));
+    } while (mask);
+    return (out - keys) >> 2;
+}
+#endif
+
 template <uint32_t Half>
 inline void page(
     uint32_t input,
@@ -37,6 +84,19 @@ inline void page(
     if (!((a | b | c | d | e | f | g | h) & 65535u)) {
         return;
     }
+#ifdef NEMO_HIT_PATH
+    // Pack two low halves, then exchange the middle bytes of
+    // each nonempty row to recover the chronological mask.
+    auto join = [](uint32_t lo, uint32_t hi) { return (lo & 65535u) | (hi << 16); };
+    const uint32_t chunks[] = {join(a, b), join(c, d), join(e, f), join(g, h)};
+    for (uint32_t j = 0; j < 4; ++j) {
+        const auto raw = chunks[j];
+        if (!raw) {
+            continue;
+        }
+        const auto change = (raw ^ (raw >> 8)) & 0xff00u;
+        const auto mask = raw ^ change ^ (change << 8);
+#else
     const uint32_t bits[] = {
         key_filter::combine(a, b), key_filter::combine(c, d), key_filter::combine(e, f), key_filter::combine(g, h)};
     for (uint32_t j = 0; j < 4; ++j) {
@@ -44,6 +104,7 @@ inline void page(
         if (!mask) {
             continue;
         }
+#endif
         const auto row = 4 * Half + j;
         const auto keys = base + j * 32768;
         auto size = sizes[j];
@@ -68,6 +129,11 @@ inline void page(
             continue;
         }
         const auto floor = threshold[j];
+#ifdef NEMO_HIT_PATH
+        const auto src = input + row * 64;
+        size = floor >= 0x80000000u ? append<true>(mask, k, src, keys, size, floor)
+                                    : append<false>(mask, k, src, keys, size, floor);
+#else
         do {
             const auto col = __builtin_ctz(mask);
             const auto key = ordered(scores[score_offset(row, col)]);
@@ -77,6 +143,7 @@ inline void page(
             }
             mask &= mask - 1;
         } while (mask);
+#endif
         sizes[j] = size;
     }
 }
