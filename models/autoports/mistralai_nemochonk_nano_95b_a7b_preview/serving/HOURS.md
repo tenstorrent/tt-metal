@@ -76,3 +76,6 @@ penalties note 0.3 h.
 | `05676b6dfc5` merge v3 default (lead) | tt-metal | 00:29 | 00:29 | - | smoke_sampling2 queued at it |
 | `37f010b7177` grammar fold, opt-in | tt-metal | 00:30 | 00:36 | 1 h | job fold queued 00:36 |
 | `08c4ed5dbaf` one all-gather, opt-in | tt-metal | 00:36 | 00:40 | 0.7 h | job ag1 queued 00:40 |
+| `fdeb0114e2a` grammar fold default (lead) | tt-metal | 01:46 | 01:47 | - | job fold 01:39: PASS, grammar step 120.1 → 106.5 us (expected -20, measured -13.6 us; dense-mask reader cost 97 vs 11.5 us) |
+| `a011858848a` one all-gather default (lead) | tt-metal | 01:47 | 01:48 | - | job ag1 01:40: PASS, step 99.3 → 93.0 us (expected -6, measured -6.3 us) |
+| `faa0e6f190b` served B=16 gap instrumentation (step log, rows-out, served_timeline) | tt-metal | 00:45 | 01:05 | 1 h | served_prof cancelled (serve.sh at HEAD dies on the buckets L1 clash); served_prof2 queued with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536 |

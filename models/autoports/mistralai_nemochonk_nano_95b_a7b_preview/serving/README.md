@@ -409,16 +409,28 @@ Measured: exact vs torch.topk on 7 cases, test_sampler_card PASS, test_draw PASS
 span 54.7 us). Traced step **119.9 us** with grammar on, **101.2 us** off. test_sampler_card also PASS at the RC
 defaults of that time (draw + writer 2). Zones: stage 23.1, select 20.1 / 18.9 (BRISC / NCRISC), top-32 10.0 / 9.2,
 reduce 13.3, read 11.5 us. All-gathers 10.0 + 6.7 us, candidates + draw 25.4 us.
-**Grammar fold** (opt-in `NEMOCHONK_SAMPLER_GMASK=fold`, `37f010b7177`, job `fold`). `FoldedMask` hands the packed
+**Grammar fold** (`NEMOCHONK_SAMPLER_GMASK=fold`; default since `fdeb0114e2a`, after jobs `fold` at `37f010b7177`
+and `ag1`). `FoldedMask` hands the packed
 mask to LocalTopK v3 (`TK_MASK`): the reader sets -inf at the 0 bits of each 8-tile batch in L1 before the FPU reduce,
 and the merge re-applies its groups' mask words to the rows it reads from DRAM. No GrammarMask program runs, and the
 logits stay unmasked. It falls back to GrammarMask off the per-shard v3 path (forced argmax, multi-step reduction, a pad
 before top-k) and with logprobs, whose logits would otherwise be unmasked. Expected about -20 us on grammar steps with
-llguidance-like masks.
-**One all-gather** (opt-in `NEMOCHONK_SAMPLER_AG=one`, `08c4ed5dbaf`, job `ag1`). LocalTopK v3 writes values and the
+llguidance-like masks. **Measured -13.6 us**: traced grammar step 120.1 → 106.5 us with an llguidance-like mask (2000
+excluded, 16 rows) and 230.7 → 187.6 us with a dense mask (30 % excluded, every row). Exact vs torch.topk of the masked
+shards on 5 masks; test_sampler_card and test_draw PASS. It falls short of the estimate because masking in the reader
+costs more than estimated. Setting -inf at each 0 bit on NCRISC is about 23 cycles per excluded token: with the dense
+mask, TK-READ grows from 11.5 to 97 us and the masked LocalTopK spans 142.6 us. Sparse llguidance masks pay little of
+that. A word-level masked write (two bf16 per 32-bit store) would bound the dense case at about 50 us; not built,
+since real masks are sparse. `GMASK=fused` keeps GrammarMask.
+**One all-gather** (`NEMOCHONK_SAMPLER_AG=one`; default since `a011858848a`, after job `ag1` at `08c4ed5dbaf`). LocalTopK v3 writes values and the
 uint16 index bits as one bf16 [32, 64] (`TK_PACKED`). TTSampling (`models/common/sampling/tt_sampling.py`, opt-in hook)
 calls `local_topk(packed=True)` only when the candidate stage consumes the result, and gathers once. cand.cpp reads
-tiles 2t / 2t+1 (`CAND_PACKED`). Expected about -6 us per step.
+tiles 2t / 2t+1 (`CAND_PACKED`). Expected about -6 us per step; **measured -6.3 us** (traced step without grammar
+99.3 → 93.0 us). Packed output bit-exact on 7 cases; the same tokens as two gathers over 10 parameter sets on all
+chips; test_sampler_card PASS alone and with the fold; test_draw PASS. Profile with both: 3 programs (LocalTopK, one
+all-gather 7.2 us, candidates + draw 24.8 us), 0.9 us of gaps. `AG=two` keeps two all-gathers.
+Sampler step at these defaults: about 93 us without grammar and about 106 us with an llguidance-like mask (both
+traced, test_topk32 / test_draw; the target was <= 200 us).
 
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in
