@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// One remote 1024-element slice of the B1 GDP residual on a private core.
+// One remote 1024-element slice of the B1 residual on a private core.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -19,11 +19,23 @@ void kernel_main() {
     cb_reserve_back(4, 4);
     const uint32_t signal = get_semaphore(2);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
+#ifdef NEMO_EXPERT_GAINS
+    constexpr uint32_t stride = 8192;  // fourth page holds the latent contribution
+#else
+    constexpr uint32_t stride = 6144;
+#endif
     for (uint32_t i = 0; i < 4; ++i) {
-        noc_async_read_one_packet(ranks + i * 6144, get_write_ptr(4) + i * 2048, 2048);
+        noc_async_read_one_packet(ranks + i * stride, get_write_ptr(4) + i * 2048, 2048);
     }
     noc_async_read_barrier();
     cb_push_back(4, 4);
+#ifdef NEMO_EXPERT_GAINS
+    cb_reserve_back(16, 1);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), 1);
+    noc_async_read_one_packet(get_noc_addr(x, y, get_arg_val<uint32_t>(6)), get_write_ptr(16), 2048);
+    noc_async_read_barrier();
+    cb_push_back(16, 1);
+#endif
     cb_wait_front(13, 1);
     noc_async_write_one_packet(get_read_ptr(13), update, 2048);
     cb_wait_front(12, 1);
@@ -35,7 +47,7 @@ void kernel_main() {
     noc_async_write_barrier();
 #ifdef NEMO_SUBSTEP
     // Only the timer needs a notification. The next program always
-    // starts after both helpers complete their write barriers.
+    // starts after all helpers complete their write barriers.
     noc_semaphore_inc(get_noc_addr(x, y, signal), 1);
     noc_async_atomic_barrier();
 #endif

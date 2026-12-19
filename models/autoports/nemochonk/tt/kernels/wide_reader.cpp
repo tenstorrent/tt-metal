@@ -117,6 +117,23 @@ void kernel_main() {
     cb_push_back(4, 16);
     cb_reserve_back(16, 1);
     cb_push_back(16, 1);
+#ifdef NEMO_EXPERT_GAINS
+    static_assert(workers == 32);
+    // Each helper owns an independent copy of semaphores 2 and 7.
+    // Notify on TP completion, then on the existing 32-writer join.
+    auto publish = [](uint32_t id) {
+#ifdef NEMO_SUBSTEP
+        constexpr uint32_t first = 4 + workers;
+#else
+        constexpr uint32_t first = 3 + workers;
+#endif
+        for (uint32_t i = 0; i < 3; ++i) {
+            const auto xy = get_arg_val<uint32_t>(first + i);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(id)), 1);
+        }
+    };
+    publish(2);
+#endif
     cb_wait_front(15, 1);
     clock.mark(5);
     for (uint32_t i = 0; i < workers; ++i) {
@@ -127,8 +144,16 @@ void kernel_main() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), workers);
     clock.mark(6);
     cb_pop_front(15, 1);
+#ifdef NEMO_EXPERT_GAINS
+    publish(7);
+    noc_async_atomic_barrier();
+#ifdef NEMO_SUBSTEP
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 3);
+#endif
+#else
     cb_reserve_back(14, 3);
     cb_push_back(14, 3);
+#endif
 #else
     cb_reserve_back(4, 12);
     cb_push_back(4, 12);

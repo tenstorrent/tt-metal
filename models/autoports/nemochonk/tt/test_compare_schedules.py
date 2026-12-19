@@ -88,6 +88,22 @@ class Compare(unittest.TestCase):
                 self.assertFalse(any(layer.stage.parallel_gains for layer in layers))
                 self.assertTrue(all(layer.ahead == (50000, 80, 2) for layer in layers))
 
+    def test_expert_tail(self):
+        pattern = "M-" * 4 + "*EM" * 28
+        layers = [SimpleNamespace(dual=True, parallel_tail=0) for _ in pattern]
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for mode in ("expert_tail", "expert_tail_unmarked"):
+            self.assertIn(mode, schedules.MODES)
+            for batch, length in ((2, 32768), (1, 73729)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [length])
+            cases = schedules.plan(mode, 1, [4096, 32768])
+            self.assertEqual(cases[0][1], cases[-1][1])
+            for (_, changes), timer in zip(cases, (0, 100, 98, 96, 94, 0), strict=True):
+                with schedules.apply(model, changes):
+                    self.assertEqual([layer.parallel_tail for layer in layers], [0] * 8 + [0, timer, 0] * 28)
+                self.assertFalse(any(layer.parallel_tail for layer in layers))
+
     def test_early_qk(self):
         pattern = "M-" * 4 + "*EM" * 28
         layers = []

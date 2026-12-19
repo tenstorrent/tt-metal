@@ -14,6 +14,8 @@ GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
 
 MODES = (
     *GDP_SPARE,
+    "expert_tail",
+    "expert_tail_unmarked",
     "parallel_gains",
     "parallel_gains_unmarked",
     "early_qk",
@@ -106,6 +108,14 @@ def check_route_shapes(folder, batch, contexts, trials, steps):
 
 
 def plan(mode, batch, contexts):
+    if mode in ("expert_tail", "expert_tail_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Expert residual trials require standard B1")
+        return [
+            ("control", {}),
+            *((f"split{t}", {"E.parallel_tail": t}) for t in (100, 98, 96, 94)),
+            ("repeat", {}),
+        ]
     if mode in ("parallel_gains", "parallel_gains_unmarked"):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Parallel gains require standard B1")
@@ -860,6 +870,14 @@ def run(model, args, replay, *, sampler=None):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
+    if args.compare_schedules in ("expert_tail", "expert_tail_unmarked"):
+        if not model.stagger_input or any(
+            layer.parallel_tail or layer.shared_tp or layer.wide.moe_retain_mode != 5
+            for kind, layer in zip(model.pattern, model.layers, strict=True)
+            if kind == "E"
+        ):
+            raise ValueError("Expert residuals need --stagger-input and retained mode 5 with BF16 shared rank outputs")
+        check_spares(model, stagger=True)
     if args.compare_schedules in ("parallel_gains", "parallel_gains_unmarked"):
         if not model.stagger_input or any(
             layer.stage.parallel_gains or layer.wide.retain_mode != 6
@@ -926,6 +944,7 @@ def run(model, args, replay, *, sampler=None):
                 "gdp_sender_unmarked",
                 "gdp_spare_unmarked",
                 "parallel_gains_unmarked",
+                "expert_tail_unmarked",
                 "early_qk_unmarked",
                 "sampler",
                 "vocabulary",

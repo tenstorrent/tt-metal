@@ -47,7 +47,11 @@ void kernel_main() {
     constexpr uint32_t tiles = 3, slots = 4;
     constexpr uint32_t eps = 0x3727c5ac;
     normalize_residual<1, true>();
-#ifdef NEMO_RETAIN
+#if defined(NEMO_EXPERT_GAINS)
+#if !defined(MOE) || NEMO_RETAIN != 5 || defined(NEMO_FFN_TP) || !defined(NEMO_FP32_IN) || !defined(NEMO_FP32_OUT)
+#error "Parallel expert residuals require FP32 streams, BF16 shared rank outputs and mode 5"
+#endif
+#elif defined(NEMO_RETAIN)
     // These products depend only on the incoming residual. Prepare all
     // three retained streams while the projection workers are active.
     constexpr uint32_t retained = 18;
@@ -155,13 +159,18 @@ void kernel_main() {
     cb_pop_front(9, 1);
     cb_pop_front(16, 1);
     cb_pop_front(17, 1);
-#ifndef NEMO_EARLY_REDUCTION
+#ifdef NEMO_EXPERT_GAINS
+    cb_pop_front(cb_scaler, 1);
+    cb_pop_front(cb_res, 9);
+    cb_pop_front(cb_recv, 16);
+#elif !defined(NEMO_EARLY_REDUCTION)
     cb_wait_front(14, 3);
 #endif
 #else
     constexpr uint32_t stride = tiles;
     cb_wait_front(cb_recv, slots * stride);
 #endif
+#ifndef NEMO_EXPERT_GAINS
     cb_pop_front(cb_scaler, 1);
     compute_kernel_hw_startup(cb_recv, cb_res, 13);
     cb_reserve_back(12, 9);
@@ -370,5 +379,6 @@ void kernel_main() {
     cb_pop_front(cb_recv, slots * stride);
 #ifdef MOE
     cb_pop_front(14, 3);
+#endif
 #endif
 }

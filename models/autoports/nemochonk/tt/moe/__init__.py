@@ -381,6 +381,7 @@ class MoE:
     sparse_direct = None
     sparse_waves = None
     next_input = None
+    parallel_tail = 0  # B1 only. Nonzero selects helper cores and staging time in thousands of cycles.
     single_readers = 31
     weight_vc = None
     # Two RISCs each rank 256 expert scores for the standard W1.
@@ -572,6 +573,12 @@ class MoE:
                     and kernel.compile_time_args[0] == SHARED
                 ):
                     kernel.defines = [*kernel.defines, ("NEMO_NEXT_INPUT", str(staged.depth))]
+                    if self.parallel_tail:
+                        assert (staged.delay, staged.depth, staged.mode) == (100000, 6, "stagger")
+                        for core in shared.workers:
+                            rt = list(kernel.runtime_args[core.x][core.y])
+                            assert len(rt) == 12 and rt[11] == staged.delay
+                            kernel.runtime_args[core.x][core.y] = [*rt[:11], 1000 * self.parallel_tail]
                 if vc and Path(kernel.kernel_source).name == "weights.cpp":
                     assert vc in range(1, 10)
                     kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(vc))]
@@ -638,7 +645,16 @@ class MoE:
                                 ],
                             )
                         )
-            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
+            participants = all_cores
+            if self.parallel_tail:
+                from .tail import split_tail
+
+                if self.parallel_tail not in (100, 98, 96, 94) or self.shared_tp or precomputed:
+                    raise ValueError("Parallel expert tail needs BF16 shared rank outputs and local routing")
+                participants = split_tail(
+                    b, self.wide, res, b.sites[site][0], routed, update, out, all_cores, kernels, cbs
+                )
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0) for i in range(1, 8)]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
         program = b.sending_program(build, partial, site, producers)

@@ -1,4 +1,4 @@
-Current item: Bind the fused attention entry and TP drains in the million adapter | Started 2026-12-19T13:16:27Z | Next: Verify million profile headroom and score the extended session prefill | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
+Current item: Parallelize the B1 shared rank sum and expert residual | Started 2026-12-19T13:18:54Z | Next: Audit 245760-token admission and prefix reservation | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2332,3 +2332,15 @@ Dispatch four of sixteen shared page reads on NoC0 on even shards on streams of 
 ### Fused attention entry and TP exit in the million-token profile
 
 430+8 checks. 1797685960 (.0517 h) used MATH twin score, short packet, sparse table, relay skew and tail 16. All 56 activation comparisons and eight KV caches exact. Control → fused both, ms per T4096 on one layer, at P0/32768/81920/196608/200704/262144/811008/1044480. 16.508→20.104, 23.750→23.929, 27.979→26.729, 36.319→34.740, 36.397→34.852, 37.952→36.452, 57.720→56.374 and 65.208→63.680. Piecewise linear interpolation over chunks 8–255 for eight layers gives 94.099→91.351 s, plus ~.135 s penalty on the first eight chunks. Project 2.61 s net vs 2.77 estimated. Eleven launches replace nineteen on full chunks. Only the million profile amortizes the P0 cost. Also test in combination with three relay slots and idle histograms, using the decode workspace. Integration estimate .04 h. Budget .06 h paired windows and .1 h for the full teacher.
+
+### Rank reductions and the B1 expert residual
+
+Previous edge commit 430+8 checks. report_windows.py validated every recorded value and projects 1.1885 s for idle bins (1797685437), 3.1753 s for rolling (1797685660) from P32768, and 2.6145 s for both edges from P0 (1797685960). Different controls, no addition.
+
+1797686146 (.0236 h) prefix32 / full64_late2, all 11 saved tensors (last values plus suffix routes) matched both 1797684038 and 1797684694. T128/T4096/T32768 took .047877/.409365/3.584954 s with 5.11/19.45/18.04% FPU, slower by 4.27/21.94/171.14 ms than 1797684694. Use front_peer and dot-five-all pending further trials.
+
+B16 T4096 traffic model with 397 ms per prompt, 128 outputs. Enumerate all ordered partitions of 16 into up to five groups and fixed intervals 1,2,4,8 between admissions, holding all waiting at entry. Require no worse first, active, wall or last start than plain 16-step insertion. Two groups of eight, two-step insertion gives 4.529 s mean TTFT, 10.661 s wall and 37.48 t/s/user. Groups of 8,1,7 at one step give 4.805 s, 11.321 s and 40.31 t/s. Keep 8,8. Forecast exploration .012 h vs .03 h estimated, no added device trial.
+
+B1 schedule. Three idle workers start from one retained tile each, wait for shared sums, and preserve the order of the three contributions before the original join. Expected negligible gain at 100k cycles because the following GDP weight load is on the critical path, .055–.076 ms saved at 96k, .072 ms at 94k pending contention. 30 offline Blackhole objects, nine identical old/new controls. 216 old and disabled and 864 opt-in layouts. 1024 sanitizer runs, 44040192 exact host bytes. Host work .207 agent h vs .6–1.5 estimated. Integrate .04 h and verify exact layer and external route reference .005–.01 h plus .045–.07 h per sweep.
+
+1797686232 (.0708 h), inline restore and active decode reservation together. All 983040 KV slots used, 245631 and 15 × 49023 prompt tokens plus 129 per response. All 2064 cold output IDs matched warm and matched 1797672700 on the same input hashes. Serial cold total 161.9970→160.4093 s, longest 53.6499→53.3991 s. Concurrent completion 4.5774→4.3274 s, mean 4.2662 s. 980480 restored, 240 snapshots, 0 skipped, 0 preemptions, peak 16 users, 0/2176 decode steps and 0/32 first tokens on host. Exactly 2048 solo and 128 full steps. Retain this combination pending serving/evaluation confirmation. B1 tail controls and both 112-step external replay references checked before dispatch.
