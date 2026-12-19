@@ -14539,7 +14539,9 @@ PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Gala
   router's writes into the NoC1 doors (`rx_door_links`). A plan with no unshared placement is no fused plan (t_pair
   +inf, fused price +inf), and each search whose plan is dropped (an orientation's matmul-cheapest plan, or its
   one-chunk plan) runs again one column narrower, whose free column gives the gather workers distinct rows, with the
-  narrower plan's own one-chunk plan where it chunks; those are priced as any other. It is a structural avoidance rule
+  narrower plan's own one-chunk plan where it chunks; those are priced as any other. The rerun is a search over real
+  plans (cost2d's candidates on the narrower grid, each built and priced by the same fused price), not a fallback price
+  or a penalty on the dropped plan: a dropped plan has no price at all. It is a structural avoidance rule
   like the DRAM door rule, with no constant; its scope is the platform where M1 was measured, not a derivation (QB2
   shows the same census without the slowdown, below). Debug hooks XRD_NOC / XRD_PLACE still force any placement
   (A / B), and CCL_M1R=0 drops the rule (the GCL6 picks, checked offline on every moved case). Besides it, the
