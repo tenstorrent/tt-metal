@@ -81,10 +81,11 @@ A2A_MAX_K = 24
 # Fused all-gather matmul blockings (M block, K block, N block, subblock h, subblock w) on get_agmm_config's grid, per
 # (rows, K, N, fused SwiGLU, weight dtype), in place of its rule blocking. The refiner's up_gate (a row chunk of the
 # full-size shard), swept on the 4x8 Blackhole Galaxy (test_kern_rlin.py): a core's whole N width (20 tiles) in one
-# block reads in0 once instead of twice.
+# block reads in0 once instead of twice (8.69 -> 7.73 ms lossless, 6.72 -> 5.53 ms low precision). K blocks of 4 in
+# both: the bf8 weight's K block of 8 is as fast but its circular buffers clash with L1 buffers the pipeline holds.
 AGMM_CFG: dict[tuple, tuple] = {
     (32768, 4096, 5504, True, "DataType.BFLOAT16"): (8, 4, 20, 1, 4),
-    (32768, 4096, 5504, True, "DataType.BFLOAT8_B"): (8, 8, 20, 1, 4),
+    (32768, 4096, 5504, True, "DataType.BFLOAT8_B"): (8, 4, 20, 1, 4),
 }
 
 # The MoE sum's fused matmul + row reduce-scatter (MeshLayout.matmul_reduce_scatter, dim 2) at the full-size t2v
