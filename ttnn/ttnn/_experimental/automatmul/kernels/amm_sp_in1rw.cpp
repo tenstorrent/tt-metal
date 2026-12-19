@@ -28,7 +28,7 @@
 // tile, get_tile_size, into its page-sized slot, as tt-metal's in1 reader's in1_aligned_tile_size_bytes).
 // Compile-time args: TensorAccessorArgs of the weight, then of the mask / index tensor, then of the output (from 0);
 // the rest named. Runtime args: 0 weight address, 1 first weight column (x pcn), 2 output address, 3 first output column
-// (x pcn), 4 mask / index address, 5 group g.
+// (x pcn), 4 mask / index address, 5 group g (DOOR5: its rank mask when sp_P > 0).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -86,12 +86,13 @@ void kernel_main() {
 
     // 1. the item lists (scratch: the rows, then each item's slot and expert, then the inactive slots)
     const uint32_t scratch = get_write_ptr(cb_sp);
-    const amm_sp::List lst = amm_sp::build_list<true, ZF != 0, get_named_compile_time_arg_val("sp_T"),
+    const auto lst = amm_sp::build_list<true, ZF != 0, get_named_compile_time_arg_val("sp_T"),
                                                 get_named_compile_time_arg_val("sp_E"),
                                                 get_named_compile_time_arg_val("sp_pages"),
                                                 get_named_compile_time_arg_val("sp_page_bytes"),
                                                 get_named_compile_time_arg_val("sp_stride"), sp_idx,
-                                                get_named_compile_time_arg_val("sp_d0one"), sp_G, CAP>(
+                                                get_named_compile_time_arg_val("sp_d0one"), sp_G, CAP,
+                                                get_named_compile_time_arg_val("sp_P")>(
         TensorAccessor(sp_args, sp_addr), scratch, g);
     const uint32_t n = lst.n, nz = lst.nz;
     volatile tt_l1_ptr uint16_t* items = lst.slot;
@@ -136,9 +137,10 @@ void kernel_main() {
         cb_push_back(cb_bias, pcn);
     };
 #endif
-    // item j's output slot: its item index (expanded output, indexed mode), or its global rank g + j G (compact)
+    // item j's output slot: its item index (expanded output, indexed mode), or its global rank (compact: g + j G; DOOR5
+    // row-balanced: the group's j-th rank, amm_sparse.h Own::rank_of)
     auto o_base = [&](uint32_t j) -> uint32_t {
-        const uint32_t slot = CAP > 0 ? g + j * sp_G : uint32_t(items[j]);
+        const uint32_t slot = CAP > 0 ? lst.own.rank_of(j) : uint32_t(items[j]);
         return slot * out_slot_tiles + o_col0;
     };
 

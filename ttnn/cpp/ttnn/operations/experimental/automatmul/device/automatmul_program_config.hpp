@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -65,13 +66,128 @@ struct AutomatmulSparse {
     bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
     uint32_t vc = 0;          // SPM4: a DRAM-interleaved weight's read VCs: 0 VC 1, 1 bank & 3, 2 crossing-free per door
     bool frd = false;         // SPM4: a DRAM-interleaved weight's reads grouped by bank, stateful (AMM_SP_FASTRD)
+    bool bal = false;         // DOOR5: the item ranks row-balanced over the groups (sparse_rank_masks; kernels sp_P)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc", "vc", "frd");
+        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc", "vc", "frd",
+        "bal");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc, vc, frd);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc, vc, frd,
+                                     bal);
     }
 };
+// DOOR5 (DESIGN 2.89): the row-balanced sparse distribution. When the doors are backlogged, a DRAM reader's share of
+// them falls with its row's rank below the top row of the program's grid (NoC0 Y+ order: physical y = logical row + 2,
+// the top active row the highest), the same at every door and with per-bank VCs (Galaxy 296515: rowp rpa / rpc, one
+// bank per core, and sparse dshn, all banks per core, 4 VC arms each). Measured blocks per kcycle per row, normalised to
+// the top row and averaged over rpa (8 rows) / dshn (8) / rpc (6) / dshh (4): rank 0 1.00, 1 0.84, 2 0.56, 3 0.46,
+// 4 0.29, 5 0.21, 6 and below 0.20. [M]
+inline double sparse_row_rate(uint32_t rank_from_top) {
+    static constexpr double R[] = {1.00, 0.84, 0.56, 0.46, 0.29, 0.21, 0.20};
+    return R[rank_from_top < 6 ? rank_from_top : 6];
+}
+// The program's core of column part x of group g (build_sparse_program's placement): mc, each group on a row segment
+// (gpr = gx / s groups a row, part x at (g % gpr) s + s - 1 - x); else core i = g s + x row-major on gx columns.
+inline std::pair<uint32_t, uint32_t> sparse_core(uint32_t x, uint32_t g, uint32_t s, uint32_t gx, bool mc) {
+    const uint32_t gpr = std::max<uint32_t>(1, gx / s);
+    return mc ? std::pair<uint32_t, uint32_t>{(g % gpr) * s + (s - 1 - x), g / gpr}
+              : std::pair<uint32_t, uint32_t>{(g * s + x) % gx, (g * s + x) / gx};
+}
+// Each group's rate: its slowest core's row (every core of a group takes the group's items). Empty when the groups sit
+// on one row (nothing to balance).
+inline std::vector<double> sparse_group_rates(uint32_t s, uint32_t G, uint32_t gx, bool mc) {
+    std::vector<uint32_t> lo(G, 0), hi(G, 0);
+    uint32_t top = 0, bot = ~0u;
+    for (uint32_t g = 0; g < G; ++g) {
+        lo[g] = ~0u;
+        for (uint32_t x = 0; x < s; ++x) {
+            const uint32_t y = sparse_core(x, g, s, gx, mc).second;
+            lo[g] = std::min(lo[g], y);
+            hi[g] = std::max(hi[g], y);
+            top = std::max(top, y);
+            bot = std::min(bot, y);
+        }
+    }
+    if (G == 0 || top == bot) {
+        return {};
+    }
+    std::vector<double> r(G);
+    for (uint32_t g = 0; g < G; ++g) {
+        r[g] = sparse_row_rate(top - lo[g]);  // (the group's lowest row is its slowest)
+    }
+    return r;
+}
+// The rank masks: P = 32 positions apportioned to the groups in proportion to their rates (largest remainder, at least
+// one each), then laid out in smooth weighted round-robin order (every prefix of the period is near proportional, so a
+// small active count still goes to the fast rows first); mask[g] bit c set when position c is group g's. P = 0
+// (uniform, rank r to group r mod G) when there is nothing to balance or more than 32 groups.
+struct SparseRankMasks {
+    uint32_t P = 0;
+    std::vector<uint32_t> mask;
+    // the items group g takes of A active ones (ranks 0 .. A - 1)
+    uint32_t items(uint32_t g, uint32_t A, uint32_t G) const {
+        if (P == 0) {
+            return g < A ? (A - g + G - 1) / G : 0;
+        }
+        uint32_t n = uint32_t(__builtin_popcount(mask[g])) * (A / P);
+        for (uint32_t c = 0; c < A % P; ++c) {
+            n += (mask[g] >> c) & 1u;
+        }
+        return n;
+    }
+};
+inline SparseRankMasks sparse_rank_masks(const std::vector<double>& rate) {
+    SparseRankMasks m;
+    const uint32_t G = uint32_t(rate.size());
+    constexpr uint32_t P = 32;
+    if (G < 2 || G > P) {
+        return m;
+    }
+    double sum = 0.0;
+    for (double r : rate) {
+        sum += r;
+    }
+    std::vector<uint32_t> w(G, 1);
+    std::vector<double> rem(G, 0.0);
+    uint32_t left = P - G;
+    {
+        uint32_t used = 0;
+        for (uint32_t g = 0; g < G; ++g) {
+            const double want = std::max(0.0, rate[g] / sum * double(P) - 1.0);
+            const uint32_t f = std::min<uint32_t>(uint32_t(want), left - used);
+            w[g] += f;
+            used += f;
+            rem[g] = want - double(f);
+        }
+        left -= used;
+    }
+    while (left > 0) {  // largest remainder (ties: the lower group)
+        uint32_t b = 0;
+        for (uint32_t g = 1; g < G; ++g) {
+            if (rem[g] > rem[b]) {
+                b = g;
+            }
+        }
+        ++w[b];
+        rem[b] -= 1.0;
+        --left;
+    }
+    m.P = P;
+    m.mask.assign(G, 0u);
+    std::vector<int64_t> cur(G, 0);
+    for (uint32_t c = 0; c < P; ++c) {
+        uint32_t b = 0;
+        for (uint32_t g = 0; g < G; ++g) {
+            cur[g] += int64_t(w[g]);
+            if (cur[g] > cur[b] || (cur[g] == cur[b] && w[g] > w[b])) {
+                b = g;
+            }
+        }
+        cur[b] -= int64_t(P);
+        m.mask[b] |= 1u << c;
+    }
+    return m;
+}
 // the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
 // the rows at a 64 B stride, the lists (slot and aux, 2 B each per item; the in1 reader-writer also the inactive slots),
 // 64 B for the fence's aligned scratch

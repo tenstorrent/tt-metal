@@ -21,6 +21,10 @@
 // Distribution: core group g of G takes the active items of rank r = g (mod G), in order: ceil(nnz / G) items whatever
 // the mask (cost2d::plan_sparse prices exactly that). With zero fill (an expanded output, ttnn's zero_fill_on_matmul_cores
 // semantics) the inactive items are ranked the same way and group g writes zeros to its share of them.
+// DOOR5 (DESIGN 2.89): the row-balanced distribution (named arg sp_P = P > 0, P <= 32): the group's runtime argument is
+// a P-bit mask instead of g, and group g takes the ranks r whose position r mod P has its bit set. The host's masks
+// (sparse_rank_masks, automatmul_program_config.hpp) partition [0, P) over the G groups, so every rank still has
+// exactly one group; a group's share is its popcount / P, in proportion to its row's measured DRAM read rate.
 //
 // DRAM rules (AGENT_RULES): the mask / index pages are read by page id through their TensorAccessor built for this
 // RISC's noc_index (the bank's door for this NoC, static VC). Response-VC lock (posted output writes with a read-back
@@ -38,6 +42,41 @@
 #endif
 
 namespace amm_sp {
+
+// DOOR5: a group's share of the item ranks: uniform (P == 0: rank r is group key's when r mod G == key) or row-balanced
+// (P > 0: when bit r mod P of the mask key is set). Positions c = r mod period() cycle without a division.
+template <uint32_t G, uint32_t P>
+struct Own {
+    uint32_t key;
+    static constexpr uint32_t period() { return P ? P : G; }
+    bool has(uint32_t c) const {
+        if constexpr (P != 0) {
+            return ((key >> c) & 1u) != 0;
+        } else {
+            return c == key;
+        }
+    }
+    // the rank of this group's item j (a compact output's slot): key + j G uniform; balanced the j-th set position
+    uint32_t rank_of(uint32_t j) const {
+        if constexpr (P != 0) {
+            uint32_t r = 0, c = 0;
+            while (true) {
+                if ((key >> c) & 1u) {
+                    if (j == 0) {
+                        return r;
+                    }
+                    --j;
+                }
+                ++r;
+                if (++c == P) {
+                    c = 0;
+                }
+            }
+        } else {
+            return key + j * G;
+        }
+    }
+};
 
 // the largest DRAM read command on this RISC's NoC (NoC1: 1024 B, the response-VC rule)
 constexpr uint32_t RD_MAX = noc_index == 1 ? (AMM_SP_RD_MAX < 1024 ? AMM_SP_RD_MAX : 1024) : AMM_SP_RD_MAX;
@@ -71,11 +110,12 @@ inline void read_rows(const Acc& acc, uint32_t pages, uint32_t page_bytes, uint3
 // scratch + r * stride (stride a multiple of 64 B, so every row starts word aligned). Read a word (two entries) at a
 // time; without zero fill a zero word (two inactive entries, the common case of a sparse routing mask) costs one load,
 // one branch and the counter update.
-template <bool AUX_EXPERT, bool ZF>
+template <bool AUX_EXPERT, bool ZF, uint32_t G, uint32_t P>
 inline uint32_t mask_items(
-    uint32_t scratch, uint32_t stride, uint32_t per_row, uint32_t rows, bool d0_one, uint32_t g, uint32_t G,
+    uint32_t scratch, uint32_t stride, uint32_t per_row, uint32_t rows, bool d0_one, const Own<G, P>& own,
     volatile tt_l1_ptr uint16_t* slot, volatile tt_l1_ptr uint16_t* aux, volatile tt_l1_ptr uint16_t* zslot,
     uint32_t* nz) {
+    constexpr uint32_t PER = Own<G, P>::period();
     uint32_t n = 0, z = 0, ca = 0, cz = 0, t = 0;
     const uint32_t pairs = per_row >> 1;
     uint32_t row_addr = scratch;
@@ -83,19 +123,19 @@ inline uint32_t mask_items(
         volatile tt_l1_ptr uint32_t* wd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
         auto visit = [&](uint32_t v, uint32_t col) {
             if (v != 0) {
-                if (ca == g) {
+                if (own.has(ca)) {
                     slot[n] = uint16_t(t);
                     aux[n] = uint16_t(AUX_EXPERT ? col : (d0_one ? t : r));
                     ++n;
                 }
-                if (++ca == G) {
+                if (++ca == PER) {
                     ca = 0;
                 }
             } else if constexpr (ZF) {
-                if (cz == g) {
+                if (own.has(cz)) {
                     zslot[z++] = uint16_t(t);
                 }
-                if (++cz == G) {
+                if (++cz == PER) {
                     cz = 0;
                 }
             }
@@ -126,10 +166,30 @@ inline uint32_t mask_items(
 
 // Indexed mode: T = rows x k items, all active; group g takes t = g, g + G, ... (rank t). ids: the index row (k
 // UINT16). aux: the expert ids[j] (AUX_EXPERT) or the in0 batch (t when d0_one, else the outer batch a).
-template <bool AUX_EXPERT>
+// DOOR5: balanced (P > 0): every rank t visited once, the group's positions t mod P taken.
+template <bool AUX_EXPERT, uint32_t G, uint32_t P>
 inline uint32_t index_items(
-    volatile tt_l1_ptr uint16_t* ids, uint32_t k, uint32_t T, bool d0_one, uint32_t g, uint32_t G,
+    volatile tt_l1_ptr uint16_t* ids, uint32_t k, uint32_t T, bool d0_one, const Own<G, P>& own,
     volatile tt_l1_ptr uint16_t* slot, volatile tt_l1_ptr uint16_t* aux) {
+    if constexpr (P != 0) {
+        uint32_t n = 0, a = 0, j = 0, c = 0;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (own.has(c)) {
+                slot[n] = uint16_t(t);
+                aux[n] = uint16_t(AUX_EXPERT ? uint32_t(ids[j]) : (d0_one ? t : a));
+                ++n;
+            }
+            if (++c == P) {
+                c = 0;
+            }
+            if (++j == k) {
+                j = 0;
+                ++a;
+            }
+        }
+        return n;
+    }
+    const uint32_t g = own.key;
     uint32_t n = 0, a = 0, j = g;
     while (j >= k) {
         j -= k;
@@ -151,9 +211,23 @@ inline uint32_t index_items(
 // A compact output of `cap` slots (ttnn's nnz with a [1, nnz, M, N] output): group g's item j goes to slot g + j G, so
 // only its first ceil((cap - g) / G) items have a slot. A mask with more active entries than nnz (tt-metal hangs then)
 // writes nothing out of bounds here: the extra items are dropped (the in0 sender and the in1 reader-writer agree).
-inline uint32_t cap_items(uint32_t n, uint32_t g, uint32_t G, uint32_t cap) {
+// DOOR5: balanced, the group's ranks below cap (Own::rank_of: item j's slot).
+template <uint32_t G, uint32_t P>
+inline uint32_t cap_items(uint32_t n, const Own<G, P>& own, uint32_t cap) {
     uint32_t m = 0;
-    for (uint32_t s = g; s < cap && m < n; s += G) {
+    if constexpr (P != 0) {
+        uint32_t c = 0;
+        for (uint32_t r = 0; r < cap && m < n; ++r) {
+            if (own.has(c)) {
+                ++m;
+            }
+            if (++c == P) {
+                c = 0;
+            }
+        }
+        return m;
+    }
+    for (uint32_t s = own.key; s < cap && m < n; s += G) {
         ++m;
     }
     return m;
@@ -162,30 +236,34 @@ inline uint32_t cap_items(uint32_t n, uint32_t g, uint32_t G, uint32_t cap) {
 // This core's item list (both readers): the mask or the index row read to `scratch`, then slot[] / aux[] after the
 // rows, with ZF the inactive slots zslot[] after aux[]. Template arguments: the named compile-time args of
 // build_sparse_program (sp_T, sp_E: entries per row, E or k; sp_pages, sp_page_bytes, sp_stride, sp_idx: indexed,
-// sp_d0one, sp_G, sp_cap).
+// sp_d0one, sp_G, sp_cap, sp_P). key: the group's runtime argument (g, or with sp_P > 0 its rank mask).
+template <uint32_t G, uint32_t P>
 struct List {
     volatile tt_l1_ptr uint16_t* slot;
     volatile tt_l1_ptr uint16_t* aux;
     volatile tt_l1_ptr uint16_t* zslot;
     uint32_t n, nz;
+    Own<G, P> own;
 };
 template <bool AUX_EXPERT, bool ZF, uint32_t T, uint32_t E, uint32_t PAGES, uint32_t PB, uint32_t STRIDE, uint32_t IDX,
-          uint32_t D0ONE, uint32_t G, uint32_t CAP, typename Acc>
-inline List build_list(const Acc& acc, uint32_t scratch, uint32_t g) {
-    List l;
+          uint32_t D0ONE, uint32_t G, uint32_t CAP, uint32_t P, typename Acc>
+inline List<G, P> build_list(const Acc& acc, uint32_t scratch, uint32_t key) {
+    static_assert(P <= 32, "amm_sparse: a rank mask holds at most 32 positions");
+    List<G, P> l;
+    l.own.key = key;
     l.slot = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch + PAGES * STRIDE);
     l.aux = l.slot + T;
     l.zslot = l.aux + T;
     l.nz = 0;
     read_rows(acc, PAGES, PB, STRIDE, scratch);
     if constexpr (IDX != 0) {
-        l.n = index_items<AUX_EXPERT>(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch), E, T, D0ONE != 0, g, G,
-                                      l.slot, l.aux);
+        l.n = index_items<AUX_EXPERT, G, P>(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch), E, T, D0ONE != 0,
+                                            l.own, l.slot, l.aux);
     } else {
-        l.n = mask_items<AUX_EXPERT, ZF>(scratch, STRIDE, E, PAGES, D0ONE != 0, g, G, l.slot, l.aux, l.zslot, &l.nz);
+        l.n = mask_items<AUX_EXPERT, ZF, G, P>(scratch, STRIDE, E, PAGES, D0ONE != 0, l.own, l.slot, l.aux, l.zslot, &l.nz);
     }
     if constexpr (CAP > 0) {
-        l.n = cap_items(l.n, g, G, CAP);
+        l.n = cap_items<G, P>(l.n, l.own, CAP);
     }
     return l;
 }

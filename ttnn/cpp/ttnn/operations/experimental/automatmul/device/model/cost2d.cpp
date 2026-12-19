@@ -6557,12 +6557,14 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // block) and the next item of the same row replays the slots (no read). A core's items span at most
     // min(q, in0_rows) rows.
     const int res_max = sp.in0_rows ? 1 : 0;
-    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1:vc" ("*" any): only the matching candidates (a device sweep's A /
-    // B; the minimax-regret rule then picks among them); SPM4: vc 1 the weight reads on static VC bank & 3
+    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1:vc:bal" ("*" any): only the matching candidates (a device sweep's
+    // A / B; the minimax-regret rule then picks among them); SPM4: vc 1 the weight reads on static VC bank & 3; DOOR5:
+    // bal 0 the uniform ranks, 1 the row-balanced ranks wherever the groups span rows (else the planner's rule)
     struct SpForce {
         int64_t v[5] = {-1, -1, -1, -1, -1};
         int64_t s1 = 0;
         int64_t vc = -1;
+        int64_t bal = -1;
         bool ok(int64_t pcn, int64_t G, int64_t ibw, int res, int mc) const {
             const int64_t c[5] = {pcn, G, ibw, res, mc};
             for (int i = 0; i < 5; ++i) {
@@ -6575,11 +6577,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     } spf;
     if (const auto f = debug::get("SP_FORCE"); f && !f->empty()) {
         size_t p = 0;
-        for (int i = 0; i < 7 && p <= f->size(); ++i) {
+        for (int i = 0; i < 8 && p <= f->size(); ++i) {
             const size_t e = std::min(f->find(':', p), f->size());
             const std::string t = f->substr(p, e - p);
             if (!t.empty() && t != "*") {
-                (i < 5 ? spf.v[i] : i == 5 ? spf.s1 : spf.vc) = std::stoll(t);
+                (i < 5 ? spf.v[i] : i == 5 ? spf.s1 : i == 6 ? spf.vc : spf.bal) = std::stoll(t);
             }
             p = e + 1;
         }
@@ -6669,6 +6671,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     struct In1 {
                         double iss = 0.0, blk = 0.0, first = 0.0;  // us: the reader's period, with the link, the first block
                         double dt = 0.0;                           // cycles: the slowest door's page time (SPM6)
+                        bool sat = false;  // DOOR5: a door backlogged (its blocks in flight past the MVA knee)
                     };
                     auto in1_at = [&](int64_t Av, double zx, double wpb) {
                         In1 r;
@@ -6689,6 +6692,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                 const double S = pat.parts[size_t(b)] * double(conc);
                                 const double dt = sp_dt / sp_door_share(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0);
                                 iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1, wpb * sp_wdt, zx));
+                                // DOOR5: the door's closed cycle (sp_door_period: N = S a blocks, service D, delay Z) is
+                                // past its knee N* = (Z + D) / D: requests queue at the door
+                                {
+                                    const double Dd = pat.blk[size_t(b)] * dt + wpb * sp_wdt;
+                                    const double Zd = std::max(0.0, sp_rt - dt) + loop1 + zx;
+                                    r.sat = r.sat || double(std::max<int64_t>(1, int64_t(std::llround(S * ahead)))) * Dd >= Zd + Dd;
+                                }
                                 first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * S * dt);
                                 r.dt = std::max(r.dt, dt);
                             }
@@ -6745,12 +6755,38 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
                     // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
                     // read per bank written
+                    // DOOR5 (DESIGN 2.89): the row-balanced ranks. A DRAM reader's share of a backlogged door falls with its
+                    // row's rank below the grid's top row (sparse_row_rate), so with uniform ranks the low rows' groups
+                    // finish last at their own pace with the doors under-used. The balanced program gives each group
+                    // ranks in proportion to its row's rate (sparse_rank_masks): every group then drains with the doors,
+                    // the door-shared work at the mean items a group A / G, each group's own path at its own items (the
+                    // most a group gets). The uniform price below has no such tail (each core at the doors' fair share),
+                    // so it is the uniform program's lower bound: the balanced program is taken when its price is no
+                    // higher at every priced count (it moves no work onto a binding own path), the groups span rows
+                    // (at most 32 groups), the weight is in DRAM, a core has more than one block, and a door is
+                    // backlogged at A (In1::sat: the gradient needs a queue). SP_FORCE's bal overrides the rule.
+                    const SparseRankMasks bmask = (!kw.l1b && spf.bal != 0 && nb * q > 1)
+                                                      ? sparse_rank_masks(sparse_group_rates(uint32_t(s), uint32_t(G), grid.first, mc != 0))
+                                                      : SparseRankMasks{};
+                    auto items_max = [&](int64_t Av) {
+                        int64_t m = 0;
+                        for (int64_t g = 0; g < G; ++g) {
+                            m = std::max<int64_t>(m, bmask.items(uint32_t(g), uint32_t(Av), uint32_t(G)));
+                        }
+                        return m;
+                    };
+                    auto wpb_at = [&](int64_t Av) {
+                        const int64_t Zv = sp.zero_fill ? T - Av : 0;
+                        const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
+                        return io.dout && qv > 0 ? double((qv + zqv) * Mt * pcn) * sp.out_share / double(qv * nb) : 0.0;
+                    };
+                    const bool bal_ok = bmask.P > 0 && (spf.bal == 1 || in1_at(A, xb / double(nb), wpb_at(A)).sat);
                     // the price at Av active items (the rest zero-filled when the output is expanded)
-                    auto price = [&](int64_t Av) {
+                    auto price = [&](int64_t Av, bool bal) {
                         const int64_t Zv = sp.zero_fill ? T - Av : 0;
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
                         // SPM7: the core's posted output pages per K block at its busiest bank (zeros included)
-                        const double wpb = io.dout && qv > 0 ? double((qv + zqv) * Mt * pcn) * sp.out_share / double(qv * nb) : 0.0;
+                        const double wpb = wpb_at(Av);
                         const In1 i1 = in1_at(Av, xb / double(nb), wpb);
                         const double blk = std::max({i1.blk, in0_us, comp_us});
                         const double blk_rep = std::max(i1.blk, comp_us);  // a replayed activation block: no read
@@ -6763,10 +6799,22 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                                ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
                                                : 0.0;
                         // (SPM5: plus the first block's landing, once per core: the reader's pipeline fill)
-                        const double core = std::max({lat0 + double(rv) * item + double(qv - rv) * item_rep +
-                                                          double(qv) * (act_us + bias_us),
-                                                      lat0 + double(qv + zqv) * out_us + double(qv * nb) * i1.iss}) +
-                                            (qv > 0 ? i1.first : 0.0) + fen;
+                        double core = std::max({lat0 + double(rv) * item + double(qv - rv) * item_rep +
+                                                    double(qv) * (act_us + bias_us),
+                                                lat0 + double(qv + zqv) * out_us + double(qv * nb) * i1.iss}) +
+                                      (qv > 0 ? i1.first : 0.0) + fen;
+                        if (bal) {  // DOOR5: the door-shared work at the mean items qd, the own path at the most qo
+                            const double qd = double(Av) / double(G), zqd = double(Zv) / double(G);
+                            const int64_t qo = items_max(Av);
+                            const double rvd = res ? std::min(qd, double(sp.in0_rows)) : qd;
+                            const int64_t rvo = res ? std::min<int64_t>(qo, sp.in0_rows) : qo;
+                            const double own_i = (double(nb) * own_c + xb) / fk, own_r = (double(nb) * own_rep_c + xb_rep) / fk;
+                            core = std::max({lat0 + std::max(rvd * double(nb) * blk + (qd - rvd) * double(nb) * blk_rep,
+                                                             double(rvo) * own_i + double(qo - rvo) * own_r) +
+                                                 double(qo) * (act_us + bias_us),
+                                             lat0 + double(qo) * out_us + zqd * out_us + qd * double(nb) * i1.iss}) +
+                                   (qo > 0 ? i1.first : 0.0) + fen;
+                        }
                         // the activation rows read: every item's on each of the s column parts, or (resident) each
                         // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
                         const double in0_reads = res ? double(std::min<int64_t>(G, Av)) * double(rv) : double(Av);
@@ -6817,7 +6865,20 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     };
                     std::vector<double> pv;
                     for (const int64_t Av : Avs) {
-                        pv.push_back(price(Av));
+                        pv.push_back(price(Av, false));
+                    }
+                    bool bal = false;
+                    if (bal_ok) {  // DOOR5: the balanced program where it costs nothing (or forced)
+                        std::vector<double> pb;
+                        bool le = true;
+                        for (size_t i = 0; i < Avs.size(); ++i) {
+                            pb.push_back(price(Avs[i], true));
+                            le = le && pb.back() <= pv[i];
+                        }
+                        if (le || spf.bal == 1) {
+                            bal = true;
+                            pv = std::move(pb);
+                        }
                     }
                     const double t = pv.back();  // the price at A (every item when nnz is unknown)
                     {
@@ -6834,7 +6895,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.Mt = Mt;
                         ch.cfg.Nt = Nt;
                         ch.cfg.budget = budget;
-                        ch.cfg.bq = uint32_t(q);  // the most active items a group can get (the upper bound's)
+                        ch.cfg.bq = uint32_t(bal ? items_max(A) : q);  // the most active items a group can get (the upper bound's)
+                        ch.cfg.sp_bal = bal;  // DOOR5
                         ch.cfg.bg = uint32_t(G);
                         ch.cfg.sp_res = res != 0;
                         ch.cfg.sp_s1 = uint32_t(s1);

@@ -391,11 +391,17 @@ static Mm2dProgram build_sparse_program(
         (!mc || i % s == 0 ? snd_cores : rcv_cores).push_back(cores[i]);
     }
     const CoreRangeSet all = hw::rects_crs(cores);
+    // DOOR5 (DESIGN 2.89): the row-balanced ranks (sp.bal): each group's rank mask over P positions, from its row's
+    // measured read rate (sparse_rank_masks; plan_sparse prices the same masks); the group's runtime argument is then its
+    // mask. P = 0: rank r to group r mod G (the runtime argument g).
+    const SparseRankMasks rmask = sp.bal ? sparse_rank_masks(sparse_group_rates(s, G, w.gx, mc)) : SparseRankMasks{};
+    auto gkey = [&](uint32_t g) { return rmask.P ? rmask.mask[g] : g; };
     // amm_sparse.h build_list's arguments: entries per row (E, or k for the index row), indexed, in0 batch = t
     const std::vector<std::pair<std::string, uint32_t>> sp_named{
         {"sp_T", sp.T},          {"sp_E", sp.k ? sp.k : sp.E},     {"sp_pages", sp.pages},
         {"sp_page_bytes", sp.page_bytes}, {"sp_stride", stride}, {"sp_idx", sp.k ? 1u : 0u},
-        {"sp_d0one", sp.D0 == 1 ? 1u : 0u}, {"sp_G", G},        {"sp_cap", sp.cap}};
+        {"sp_d0one", sp.D0 == 1 ? 1u : 0u}, {"sp_G", G},        {"sp_cap", sp.cap},
+        {"sp_P", rmask.P}};
     // the mask's reads on NoC1 (the in0 sender) are <= 1024 B by amm_sparse.h; under the NoC-split scheme every read
     const std::string sp_rd = LOCK_RD_SPLIT ? "1024" : "16384";
     // in0: as the batched mode's (ct 0-27 tt-metal's layout, IN0_DRAM at 28), then the mask accessor
@@ -425,7 +431,7 @@ static Mm2dProgram build_sparse_program(
         if (mc && x > 0) {  // SPM2: a receiver: its group's sender (NoC coordinates), the mask, the group
             const Core sc = cores[i - x];
             const auto& v = w.co.at({sc.first, sc.second});
-            rtr[cc] = {v[0], v[1], io.sp_addr, g};
+            rtr[cc] = {v[0], v[1], io.sp_addr, gkey(g)};
             out.io_slots.push_back(IoSlot{3, cc, 2, 4, 0});
         } else {
             uint32_t r[4] = {0, 0, 0, 0};
@@ -438,11 +444,11 @@ static Mm2dProgram build_sparse_program(
                 r[2] = vb[0];
                 r[3] = vb[1];
             }
-            rt0[cc] = {io.a_addr, 0, r[0], r[1], r[2], r[3], Mt, io.sp_addr, g};
+            rt0[cc] = {io.a_addr, 0, r[0], r[1], r[2], r[3], Mt, io.sp_addr, gkey(g)};
             out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
             out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
         }
-        rt1[cc] = {io.w_addr, x * pcn, io.out_addr, x * pcn, io.sp_addr, g};
+        rt1[cc] = {io.w_addr, x * pcn, io.out_addr, x * pcn, io.sp_addr, gkey(g)};
         if (bias) {
             rt1[cc].push_back(io.bias_addr);
             out.io_slots.push_back(IoSlot{1, cc, 6, 3, 0});

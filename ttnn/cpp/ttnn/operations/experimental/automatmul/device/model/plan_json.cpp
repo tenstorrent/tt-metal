@@ -59,7 +59,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw, tern, ta_tb, tbb, tern_s1] = c;
+           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, sp_bal, natw, bq, bg, tw, tern, ta_tb, tbb, tern_s1] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -102,6 +102,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("sp_mc", sp_mc);  // SPM2: its activation multicast
     fn("sp_vc", sp_vc);  // SPM4: its weight reads' static VC per bank
     fn("sp_frd", sp_frd);  // SPM4: its grouped stateful weight reads
+    fn("sp_bal", sp_bal);  // DOOR5: its row-balanced item ranks
     fn("natw", natw);
     fn("bq", bq);
     fn("bg", bg);
@@ -346,8 +347,9 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
-                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles)
-                if (std::string_view(n) == "snd" || std::string_view(n) == "tw") {
+                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles); DOOR5:
+                // before Cfg::sp_bal (uniform ranks)
+                if (std::string_view(n) == "snd" || std::string_view(n) == "tw" || std::string_view(n) == "sp_bal") {
                     return;
                 }
                 bad(at + "." + n);

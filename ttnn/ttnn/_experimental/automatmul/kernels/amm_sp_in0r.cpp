@@ -32,7 +32,7 @@ void kernel_main() {
     const uint32_t snd_x = get_arg_val<uint32_t>(0), snd_y = get_arg_val<uint32_t>(1);
     const uint32_t sp_addr = get_arg_val<uint32_t>(2), g = get_arg_val<uint32_t>(3);
 
-    const amm_sp::List lst = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
+    const auto lst = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
                                                 get_named_compile_time_arg_val("sp_E"),
                                                 get_named_compile_time_arg_val("sp_pages"),
                                                 get_named_compile_time_arg_val("sp_page_bytes"),
@@ -40,7 +40,8 @@ void kernel_main() {
                                                 get_named_compile_time_arg_val("sp_idx"),
                                                 get_named_compile_time_arg_val("sp_d0one"),
                                                 get_named_compile_time_arg_val("sp_G"),
-                                                get_named_compile_time_arg_val("sp_cap")>(
+                                                get_named_compile_time_arg_val("sp_cap"),
+                                                get_named_compile_time_arg_val("sp_P")>(
         TensorAccessor(sp_args, sp_addr), get_write_ptr(get_named_compile_time_arg_val("cb_sparsity")), g);
     const uint32_t ntot = lst.n * nblocks;
 

@@ -407,6 +407,7 @@ Tensor sparse_matmul(
     sp.mc = c.cfg.sp_mc;
     sp.vc = c.cfg.sp_vc;  // SPM4
     sp.frd = c.cfg.sp_frd;
+    sp.bal = c.cfg.sp_bal;  // DOOR5
     ch.sparse = sp;
     prim::NativeLaunch L;
     L.weight = layout;

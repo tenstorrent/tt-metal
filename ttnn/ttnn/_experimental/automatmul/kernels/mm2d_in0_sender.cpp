@@ -80,7 +80,7 @@ void kernel_main() {
     // compute threads. Mask / index accessor args from ct AMM_SP_ACC_OFF; scratch: cb_sparsity (the rows, the lists).
     constexpr auto sp_args = TensorAccessorArgs<AMM_SP_ACC_OFF>();
     const uint32_t sp_addr = get_arg_val<uint32_t>(7), sp_g = get_arg_val<uint32_t>(8);
-    const amm_sp::List sp_list = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
+    const auto sp_list = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
                                                     get_named_compile_time_arg_val("sp_E"),
                                                     get_named_compile_time_arg_val("sp_pages"),
                                                     get_named_compile_time_arg_val("sp_page_bytes"),
@@ -88,7 +88,8 @@ void kernel_main() {
                                                     get_named_compile_time_arg_val("sp_idx"),
                                                     get_named_compile_time_arg_val("sp_d0one"),
                                                     get_named_compile_time_arg_val("sp_G"),
-                                                    get_named_compile_time_arg_val("sp_cap")>(
+                                                    get_named_compile_time_arg_val("sp_cap"),
+                                                    get_named_compile_time_arg_val("sp_P")>(
         TensorAccessor(sp_args, sp_addr), get_write_ptr(get_named_compile_time_arg_val("cb_sparsity")), sp_g);
     const uint32_t sp_n = sp_list.n;
     auto sp_in0_of = [&](uint32_t j) -> uint32_t { return sp_list.aux[j]; };
