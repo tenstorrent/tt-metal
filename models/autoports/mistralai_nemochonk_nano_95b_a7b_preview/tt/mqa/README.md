@@ -207,6 +207,14 @@ the fp32-select overlap / margin / gains alongside; 4042b4ff35c). The fp32-score
   u12 t=7361 1.00120), bf16 wI alone up to 1.5e-3, and swapping the golden's 2048th for its 2049th key moves wo-gain
   up to 1.1e-3. Lead: the 16-bit select is an accuracy-for-speed trade out of bounds: bound a 32-bit select + hi/lo
   wI on CPU over the 91 rows (emu_sel32.py) and build it if most misses close.
+- Known limits, top-k ties (mqa_ties, 16-bit select, fp8idx; DIFF8 = the keys where the device and golden.fp8_indexer
+  sets differ). Expected: inside an exact-zero tie run the device keeps the lowest positions per core / chip quota and
+  the reference keeps its own order, so the swapped keys all score the threshold. Measured: b1 u0 t=5000 thr 0, 345
+  keys at 0, 59 swapped (device-only 59 at thr; golden-only 57 at thr + 2 at <= 2.25e-4, 16-bit bucket), fp8-sel gain
+  0.97066 / wo 0.96187; b16 u15 t=9200 thr 0, 747 at 0, 153 swapped (152 + 1 at 2.2e-4), 0.99530 / 0.99867; b16 u5
+  t=3070 thr 0, 248 at 0, 21 swapped (all at thr), 0.99488 / 0.99571. The other DIFF8 rows (u4, u7, u9-u14) are
+  boundary misses: 1-2 keys within ~1e-3 of a nonzero threshold, 1 key at thr (the 16-bit select; sel24 closes them on
+  CPU). Still scored and printed, not excluded.
 - CPU bound (scratchpad emu_sel32 / emu_sel24 / emu_tf32 / emu_split.py; 70 inputs, exact fp8 q / k, chunked dots,
   reversed head order; vs fp32 attention over the golden selection, chip 0's heads): 16-bit keys + bf16 w 40 / 91
   (non-tie 40 / 86, worst 7.4e-3); 32-bit keys + bf16 w 52 / 91 (4.9e-3); 32-bit + hi/lo w 91 / 91 (5.9e-8); 24-bit +
