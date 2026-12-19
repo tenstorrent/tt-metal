@@ -66,6 +66,11 @@ void kernel_main() {
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#if defined(NEMO_ACTIVE_ROWS) && defined(TRISC_PACK)
+    static_assert(NEMO_PACK_ACT == 2 && k == 24 && get_compile_time_arg_val(2) == 128);
+    uint32_t active_rows = count >> 16;
+    count &= 65535;
+#endif
     [[maybe_unused]] constexpr bool blocked =
         (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
     [[maybe_unused]] constexpr bool strided =
@@ -280,9 +285,31 @@ void kernel_main() {
         if (g == 0 || NEMO_PACK_ACT == 1) {
             tanh_tile_init_pack();
         }
+#if defined(NEMO_ACTIVE_ROWS) && defined(TRISC_PACK)
+        // A pair of SFPU iterations covers four rows of a face.
+        // R visits the left and right faces of the first sixteen rows.
+        if (g && g % 8 == 0) {
+            active_rows = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
+        }
+        const uint32_t code = (active_rows >> (2 * (g % 8))) & 3;
+        for (uint32_t j = 0; j < cols; ++j) {
+#if NEMO_ACTIVE_ROWS == 2
+            if (code == 3) {
+                _llk_math_eltwise_unary_sfpu_params_(prompt_face_steps<2>, j, VectorMode::R);
+                continue;
+            }
+            if (code == 2) {
+                _llk_math_eltwise_unary_sfpu_params_(prompt_face_steps<4>, j, VectorMode::R);
+                continue;
+            }
+#endif
+            _llk_math_eltwise_unary_sfpu_params_(prompt_face, j, code ? VectorMode::R : VectorMode::RC);
+        }
+#else
         for (uint32_t j = 0; j < cols; ++j) {
             PACK((_llk_math_eltwise_unary_sfpu_params_(prompt_face, j, VectorMode::RC)));
         }
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #else
         tile_regs_wait();

@@ -828,6 +828,15 @@ void run() {
 #endif
                 const uint32_t ready = start + 32 >= batch ? (batch + n - 1) / n : done / n;
                 for (uint32_t p = previous / n; p < ready; ++p) {
+#ifdef NEMO_SHORT_ROUTE
+                    // The last tile releases rows 56..111 and 112..127.
+                    // Only the latter belong to the 16 shortcut helpers.
+                    static_assert(batch == 128 && n == 56 && shared_workers == 16);
+                    if (p == 2) {
+                        signal(tilers + 56, 16, 4);
+                        continue;
+                    }
+#endif
                     signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
                 }
             }

@@ -69,8 +69,19 @@ inline sfpi::vFloat positive_tanh(sfpi::vFloat value) {
     return x;
 }
 #endif
-inline void prompt_face() {
-    for (int i = 0; i < 8; ++i) {
+#if NEMO_ACTIVE_ROWS == 2
+#define NEMO_FACE_STEPS steps
+template <int steps>
+inline void prompt_face_steps()
+#else
+#define NEMO_FACE_STEPS 8
+inline void prompt_face()
+#endif
+{
+#if NEMO_ACTIVE_ROWS == 2
+    static_assert(steps == 2 || steps == 4 || steps == 8);
+#endif
+    for (int i = 0; i < NEMO_FACE_STEPS; ++i) {
         auto x = sfpi::vFloat(sfpi::dst_reg[0]) * 0.0625f;
 #if NEMO_PROMPT_ACTIVATION == 3
         auto y = rational_tanh(x);
@@ -83,6 +94,10 @@ inline void prompt_face() {
         sfpi::dst_reg++;
     }
 }
+#undef NEMO_FACE_STEPS
+#if NEMO_ACTIVE_ROWS == 2
+inline void prompt_face() { prompt_face_steps<8>(); }
+#endif
 #endif
 template <int Rows>
 inline void activate_prompt(uint32_t tile) {

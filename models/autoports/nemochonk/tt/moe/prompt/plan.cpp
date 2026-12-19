@@ -76,7 +76,14 @@ void kernel_main() {
 #ifdef NEMO_STREAM_PLAN
         const uint32_t batch = base / chunk;
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + batch / route_slice::slots));
+#ifdef NEMO_SHORT_ROUTE
+        static_assert(rows == 128 && chunk == 56 && NEMO_PLAN_WORKERS == 56);
+        // The packed third byte counts only the 16 additional selectors.
+        const uint32_t final_adjust = batch == 2 ? 40u << route_slice::shift(2) : 0;
+        noc_semaphore_wait_min(ready, 56 * route_slice::prefix(batch) - final_adjust);
+#else
         noc_semaphore_wait_min(ready, 56 * route_slice::prefix(batch));
+#endif
         if (!base) {
             events::stamp(1);
         }
@@ -186,6 +193,22 @@ void kernel_main() {
 #endif
                 }
             }
+#if NEMO_SHORT_ROUTE >= 3
+            // Later rows can append to a record, never replace its ID.
+            // Advertise just those IDs while the rest of the list grows.
+            if (i == 3) {
+                lane_plan::save_prefix(records, groups);
+                asm volatile("fence" ::: "memory");
+                for (uint32_t j = 0; j < NEMO_PLAN_WORKERS; ++j) {
+                    if (j < 32 && (j & 3) == 3) {
+                        continue;  // weighted sum, no expert payload
+                    }
+                    const auto xy = get_arg_val<uint32_t>(1 + j);
+                    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(5)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+#endif
 #ifdef NEMO_STREAM_TAIL
             // Group IDs increase on first use. Each panel needs only
             // groups up to this mark, even if later rows use some of them too.

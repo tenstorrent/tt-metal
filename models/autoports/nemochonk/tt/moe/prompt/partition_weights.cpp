@@ -23,7 +23,7 @@
 #include "sum_panels.hpp"
 #endif
 #include "assignment.hpp"
-#ifdef NEMO_WIDE_PLAN
+#if defined(NEMO_WIDE_PLAN) || NEMO_SHORT_ROUTE >= 3
 #include "lane_plan.hpp"
 #endif
 #ifdef NEMO_READER_STORE
@@ -59,6 +59,23 @@ void kernel_main() {
         return;
     }
 #endif
+#if NEMO_SHORT_ROUTE >= 3
+    static_assert(NEMO_SHORT_LIST == 2 && NEMO_COMPACT_DMA == 1 && NEMO_PLANE_ISSUE == 2);
+    static_assert(get_compile_time_arg_val(2) == 128 && MOE_LANES == 3);
+    const auto phase = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    noc_semaphore_wait_min(phase, 1);  // local projection complete
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+    // The planner could not publish this prefix until every first-wave
+    // selector had retired its CB22 stores, even on a split gate.
+    const auto planner = get_arg_val<uint32_t>(12);
+    const auto address = get_write_ptr(20) + 2 * (lane * lane_plan::words + lane_plan::preview);
+    noc_async_read_one_packet(get_noc_addr(planner >> 16, planner & 65535, address), get_write_ptr(22), 32);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const auto ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(22));
+    const uint32_t preloaded = ids[0];
+    constexpr uint32_t banks = assignment::banks;
+#else
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     invalidate_l1_cache();
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
@@ -66,6 +83,7 @@ void kernel_main() {
     constexpr uint32_t banks = assignment::banks;
     const uint32_t first = (bank % banks) * MOE_LANES + lane;
     const uint32_t groups = assignment::size(first, count);
+#endif
 #if defined(NEMO_EXPERT_VC) || defined(NEMO_WEIGHT_STALLS) || defined(NEMO_EXPERT_VC_LOG)
     static_assert(noc_mode == DM_DEDICATED_NOC);
     auto read_control = []() { return NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL); };
@@ -125,7 +143,40 @@ void kernel_main() {
 #ifdef NEMO_PLANE_ISSUE
     plane_dma::start();
 #endif
+#if NEMO_SHORT_ROUTE >= 3
+#ifdef NEMO_WEIGHT_STALLS
+    auto trace = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29) + 128);
+    trace[0] = events::Stalls::read();
+#endif
+    for (uint32_t i = 0; i < preloaded; ++i) {
+        const uint32_t id = ids[i + 1];
+        const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64));
+        plane_dma::submit(i, src + (id % 64) * 96 * 896, true, waits);
+    }
+    // Every high is ready. Leave the last low outstanding just like
+    // the main loop. There are enough slots for the entire prefix, so
+    // the producer cannot need a consumer before the list is complete.
+#ifdef NEMO_WEIGHT_STALLS
+    trace[1] = events::Stalls::read();
+#endif
+    noc_semaphore_wait(phase, 2);
+    invalidate_l1_cache();
+    auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
+    const uint32_t groups = assignment::size(lane, records[0]);
+#ifdef NEMO_WEIGHT_STALLS
+    trace[2] = events::Stalls::read();
+    trace[3] = preloaded;
+    uint32_t mismatch = preloaded > groups;
+    for (uint32_t j = 0; j < preloaded; ++j) {
+        mismatch |= ids[j + 1] != records[(j + 1) * stride];
+    }
+    trace[4] = mismatch;
+    waits.charge(3);
+#endif
+    for (uint32_t i = preloaded; i < groups; ++i) {
+#else
     for (uint32_t i = 0; i < groups; ++i) {
+#endif
 #ifdef NEMO_LANE_PLAN
         static_assert(!MOE_BALANCE && !MOE_PAIRS && MOE_LANES == 3);
         const uint32_t g = i;

@@ -29,6 +29,39 @@ constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride +
 static_assert(rows == 128 && marks == 9 && header == 1 && capacity == 536 && words * 2 == 12288);
 constexpr uint32_t bytes_for(uint32_t groups) { return ((header + groups) * stride * 2 + 63) / 64 * 64; }
 static_assert(bytes_for(0) >= 2 * marks && bytes_for(179) == 2 * words);
+#ifdef NEMO_ACTIVE_ROWS
+// Two bits per W1 activation. A zero always requests all four faces.
+// The first packet shares the PACK group count's high halfword.
+static_assert(NEMO_ACTIVE_ROWS == 1 || NEMO_ACTIVE_ROWS == 2);
+template <typename Records>
+inline uint32_t pack_mask(Records records, uint32_t first, uint32_t groups) {
+    uint32_t bits = 0;
+    for (uint32_t j = 0; j < 8 && first + j < groups; ++j) {
+        const uint32_t n = records[(header + first + j) * stride + 1];
+        const uint32_t code = n > 16 ? 0 : (NEMO_ACTIVE_ROWS == 1 || n > 8 ? 1 : (n > 4 ? 2 : 3));
+        bits |= code << (2 * j);
+    }
+    return bits;
+}
+#endif
+#if NEMO_SHORT_ROUTE >= 3
+// A private, aligned 32-byte region in each 68-byte header. The final
+// count and replicated watermarks touch only the first nine halfwords.
+constexpr uint32_t preview = 16;
+static_assert(NEMO_SHORT_ROUTE <= 5 && preview >= marks && preview + 16 <= stride);
+template <typename Records>
+inline void save_prefix(Records records, uint32_t groups) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const auto n = (groups + lanes - 1 - lane) / lanes;
+        const uint32_t used = n < NEMO_SHORT_ROUTE ? n : NEMO_SHORT_ROUTE;
+        auto local = records + lane * words;
+        local[preview] = used;
+        for (uint32_t j = 0; j < used; ++j) {
+            local[preview + 1 + j] = local[(j + header) * stride];
+        }
+    }
+}
+#endif
 #else
 static_assert(words * 2 == (rows == 4096 ? 40384 : 69440));
 #endif

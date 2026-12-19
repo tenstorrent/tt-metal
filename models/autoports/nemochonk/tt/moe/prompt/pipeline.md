@@ -517,3 +517,24 @@ All 192 streams reached 2048 rows with all acknowledgments, local
 addresses, original credit thresholds and fabric headers checked.
 A separate compile built 24 synthetic Blackhole data mover objects.
 Static CB usage peaked at 747648 bytes with profiling on 12 layouts.
+
+## T128 preview of route IDs and partial groups
+
+Use the initial four rows to feed expert weights before all 128
+routes are known. In four rows an expert can be selected at most
+four times, so no 32-row group can be split. The first occurrences
+are a stable prefix of the final lane list. Keep them in order and
+check the prefix counts in the profiled comparison. The normal
+payload comparison includes the ten Q25 mixture weights per token.
+
+The options for extra depth repurpose the unused upper projection
+panel after checking its live range. Test the three, four and five
+slot queues with verify_short.py. For sparse gathers fetch only the
+active rows. The PACK message may also describe group occupancy to
+the activation kernel. Across a layer the nominal 29271 SFPU
+vectors become 15874 if activation rounds up to 16-row faces or
+7443 at 4/8/16/32 rows. At 40 cycles per vector this removes at most
+132 or 216 µs per lane, before overlap. Do not change the MATH
+order or the active arguments of SiLU. The DRAM limit at 475 GB/s
+caps the estimated net gain from sparse work near 90 µs/layer.
+Measure against tail16-third and active-list using the same weights.

@@ -51,7 +51,7 @@ def expert_channel(mode, previous, core, bank, lane, k):
     return (bank + lane + shift) % 4
 
 
-def dual_weights(workers, projection, compact=False):
+def dual_weights(workers, projection, compact=False, slots=3):
     # Keep the production 208896-byte region. Before routing the BF16
     # projection takes 72 and 24 pages across the two buffers. Afterwards
     # each holds two complete expert payloads (CB1 slots pad to 128 tiles).
@@ -61,7 +61,8 @@ def dual_weights(workers, projection, compact=False):
     low = bridge().bfp2(2)
     # Three exact 96-tile slots cover the same single-use projection
     # aliases (72 and 30 BF16 pages) with 81 and 45 pages respectively.
-    pages = (288, 288) if compact else (256, 192)
+    assert slots == 3 or (compact and slots in (4, 5))
+    pages = (96 * slots, 96 * slots) if compact else (256, 192)
     for size, descriptor, alias in [(pages[0] * 576, high, 26), (pages[1] * 320, low, 3)]:
         formats = [descriptor]
         if projection:
@@ -184,6 +185,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         lane_size = (((capacity + lanes - 1) // lanes + 1) * 68 + 63) // 64 * 64
         assert lane_size == 12288
         plan_flags = [("NEMO_LANE_PLAN", "3"), ("NEMO_SHORT_LIST", str(full.short_list))]
+        if full.short_route:
+            plan_flags.append(("NEMO_SHORT_ROUTE", str(full.short_route)))
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -213,12 +216,15 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     if full:
         if not large:
             cbs.append(raw(workers, 22, 4224))
+        # Short projection consumers need only two 24-tile stripes.
+        # The tilers hold four six-tile rows and W1 has twelve outputs.
+        panel_bytes = 98304 if full.short_route >= 4 else (393216 if full.prefetch else 196608)
         for index, other_index, fmt, tile, nbytes, width in [
-            (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 393216 if full.prefetch else 196608, page),
+            (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), panel_bytes, page),
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
         ]:
             if index == 1 and layer.dual:
-                cbs.extend(dual_weights(workers, True, compact=bool(full.short_dma)))
+                cbs.extend(dual_weights(workers, True, compact=bool(full.short_dma), slots=max(3, full.short_route)))
                 continue
             cbs.append(
                 ttnn.CBDescriptor(
@@ -400,6 +406,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     else ([0, 0] + own if own else [])
                 ),
             ]
+            if full and full.short_route >= 2:
+                # All 56 writers select a second row after projection.
+                values = list(wr[c.x][c.y])
+                assert not own and not any(values[17:22])
+                values[17:22] = list(rd[c.x][c.y])[11:16]
+                wr[c.x][c.y] = values
             if full and full.front_replica and (k == 32 or lane >= 2):
                 # Words 17..35 were reserved for the assembly table.
                 # Gate writers use 17..21 for the streamed router instead.
@@ -486,6 +498,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                             *kernels[-1].defines,
                             ("NEMO_OVERLAP_SCATTER", str(full.short_tilize - 1)),
                         ]
+                if full.short_sparse & (1 if k == 24 else 2):
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SPARSE_PEERS", "1")]
                 if k == 32 and full.short_faces:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SHORT_FACES", str(full.short_faces))]
             if configure_vc:
@@ -561,6 +575,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(pack_activation))]
+            if full and full.short_activation:
+                assert rows == 128 and pack_activation == 2 and len(movers) == 1 and lane_plan == 3
+                for op in kernels[-2:]:
+                    op.defines = [*op.defines, ("NEMO_ACTIVE_ROWS", str(full.short_activation))]
         if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):

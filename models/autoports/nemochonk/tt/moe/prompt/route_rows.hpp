@@ -28,7 +28,13 @@ void route_rows() {
 #endif
 #ifdef NEMO_STREAM_PLAN
     constexpr uint32_t chunk = route_slice::release;
+#ifdef NEMO_SHORT_ROUTE
+    static_assert(rows == 128 && chunk == 56);
+    constexpr uint32_t primary = NEMO_SHORT_ROUTE == 1 ? 112 : 56;
+    for (uint32_t base = 0; base < primary; base += chunk) {
+#else
     for (uint32_t base = 0; base < rows; base += chunk) {
+#endif
 #ifdef NEMO_GATE_PANELS
         static_assert(rows <= route_slice::rows * 4 * route_slice::slots);
         static_assert(rows <= chunk * 4 * route_slice::slots && chunk % 56 == 0);

@@ -116,6 +116,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         print(k, "rel", err.item(), "first", pred[0, :4].tolist(), expected[0, :4].tolist(), flush=True)
         good &= bool(err < 0.02)
     snapshots = dict(scores=scores, ids=ids, latent=host(view["latent"])[:n])
+    if n == 128:
+        snapshots["selected_weights"] = record.view(torch.int32)[:, 16:26]
     old_out = None
     for key in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
         ref = gold[key][:n].reshape(n, -1)
@@ -277,6 +279,27 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             cost = w[:, :, :3] / w[:, :, 6:] / 1350
                             print("weights", label, lane, "us/group credit, issue, barrier", cost.mean((0, 1)).tolist())
                             print("weights", label, lane, "ns/group by rank bank", (cost * 1000).round().int().tolist())
+                            if prompt.short_route >= 3:
+                                indices = slice(first + lane, first + 24, 3)
+                                stamps = rank_times[:, indices, :3]
+                                prefix = ticks[:, indices, 3]
+                                # Four rows cannot fill a 32-row group. Each distinct ID
+                                # has contributed exactly one entry at the early release.
+                                early = ids[:4].unique().numel()
+                                entries = min(prompt.short_route, (early + 2 - lane) // 3)
+                                assert entries >= 3 and (prefix == entries).all()
+                                assert (ticks[:, indices, 4] == 0).all()
+                                assert (stamps[:, :, 1:] >= stamps[:, :, :-1]).all()
+                                print(
+                                    "early weights",
+                                    label,
+                                    lane,
+                                    "groups",
+                                    prefix[:, 0].tolist(),
+                                    "start/highs ready/list seen us mean and latest",
+                                    stamps.mean((0, 1)).tolist(),
+                                    stamps.amax((0, 1)).tolist(),
+                                )
                             if prompt.peer_reads and prompt.peer_reads[int(label == "W2")]:
                                 # Separate the activation side of the weight reader.
                                 # Only the tagged version has an independent fence.

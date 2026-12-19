@@ -33,6 +33,34 @@ def short_schedules():
         "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
         **panels,
         **{
+            name: dict(panels["tail16-third"], lists=2, **opts)
+            for name, opts in (
+                ("route-tail", dict(route=1)),
+                ("route-dual", dict(route=2)),
+                ("route-three", dict(route=3)),
+                ("route-four", dict(route=4)),
+                ("route-five", dict(route=5)),
+                ("sparse-up", dict(sparse=1)),
+                ("sparse-down", dict(sparse=2)),
+                ("sparse-both", dict(sparse=3)),
+                ("act16", dict(active_rows=1)),
+                ("act4", dict(active_rows=2)),
+                ("act16-sparse", dict(active_rows=1, sparse=3)),
+                ("act4-sparse", dict(active_rows=2, sparse=3)),
+                ("route-three-act4", dict(route=3, active_rows=2)),
+                ("route-five-act4", dict(route=5, active_rows=2)),
+                ("route-three-both", dict(route=3, active_rows=2, sparse=3)),
+                ("route-five-both", dict(route=5, active_rows=2, sparse=3)),
+                ("route-three-sparse", dict(route=3, sparse=3)),
+                ("route-five-sparse", dict(route=5, sparse=3)),
+                ("route-three-split", dict(route=3, split_gate=True)),
+                ("route-five-split", dict(route=5, split_gate=True)),
+                ("route-three-faces", dict(route=3, faces=2)),
+                ("route-five-faces", dict(route=5, faces=2)),
+                ("route-three-overlap", dict(route=3, tilize=2)),
+            )
+        },
+        **{
             name: dict(panels["tail16-third"], lists=2, faces=mode, split_gate=split)
             for name, mode, split in (("active-early", 1, False), ("active-faces", 2, False), ("split-faces", 2, True))
         },

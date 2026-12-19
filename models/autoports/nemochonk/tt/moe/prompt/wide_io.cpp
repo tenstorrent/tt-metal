@@ -6,6 +6,9 @@
 #include "ckernel_defs.h"
 #include "../topk.hpp"
 #include "weighted_io.hpp"
+#ifdef NEMO_SHORT_ROUTE
+#include "short_routes.hpp"
+#endif
 
 namespace {
 constexpr uint32_t rows = get_compile_time_arg_val(0);
@@ -183,7 +186,10 @@ void kernel_main() {
         events::flush(56);
     }
 #endif
-#ifdef NEMO_FEED
+#ifdef NEMO_SHORT_ROUTE
+    static_assert(rows == 128 && helpers == 16 && shared_workers == 16 && links == 2);
+    short_routes::select<2, 4, 7>(first, get_arg_val<uint32_t>(plan), get_write_ptr(22));
+#elif defined(NEMO_FEED)
     feed_latents(first);
 #elif defined(NEMO_STAGE_SHARED)
     // All shortcut workers have identical local CB addresses. Publish

@@ -273,6 +273,7 @@ class Prompt:
         self.short_tail = self.short_dma = 0
         self.short_list = self.short_tilize = self.short_faces = 0
         self.short_split_gate = False
+        self.short_route = self.short_sparse = self.short_activation = 0
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -297,6 +298,9 @@ class Prompt:
                 "tilize",
                 "faces",
                 "split_gate",
+                "route",
+                "sparse",
+                "active_rows",
             }
             if "channel" in self.short_reads:
                 assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
@@ -330,6 +334,16 @@ class Prompt:
             self.short_tilize = self.short_reads.get("tilize", 0)
             self.short_faces = self.short_reads.get("faces", 0)
             self.short_split_gate = self.short_reads.get("split_gate", False)
+            self.short_route = self.short_reads.get("route", 0)
+            self.short_sparse = self.short_reads.get("sparse", 0)
+            self.short_activation = self.short_reads.get("active_rows", 0)
+            if self.short_route or self.short_sparse or self.short_activation:
+                assert self.short_activation in (0, 1, 2)
+                assert self.short_list == 2 and self.short_route in (0, 1, 2, 3, 4, 5)
+                assert self.short_sparse in (0, 1, 2, 3) and self.short_reads.get("channel") == "late2"
+                assert not (self.prefetch or self.share_tiles or self.stage_shared or self.early_shared)
+                assert not (self.front_replica or self.front_half or self.front_gate)
+                assert not self.short_tilize or self.short_route <= 3
             if self.short_list or self.short_tilize or self.short_faces or self.short_split_gate:
                 assert self.short_tail == 4 and self.short_dma == 1 and self.short_lag
                 assert self.short_list in (0, 1, 2) and self.short_tilize in (0, 1, 2, 3)
@@ -565,6 +579,9 @@ class Prompt:
             # The first 56 entries still name the expert workers, in the
             # order used for panel release and tiler acknowledgement.
             rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
+            if self.short_route and k == 24:
+                assert len(self.spares) == 16 and len(self.tilers + self.gate + self.down) == 56
+                rt.extend(coords(self.mesh, self.spares))
             if self.fourth_start and k == 32:
                 rt.extend(coords(self.mesh, self.spares[8:]))
             if self.feed and k == 24:
@@ -845,6 +862,10 @@ class Prompt:
             # Only the old residual and gamma pass. No registration as
             # a fabric consumer and no alias of any receive pages.
             space = [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
+            if self.short_route:
+                assert self.paired_shared == 2 and n == 128 and not extra
+                ks[0].defines = [*ks[0].defines, ("NEMO_SHORT_ROUTE", str(self.short_route))]
+                space.append(raw(grid, 22, 4224))
             if self.stage_shared:
                 space.extend([cb(grid, [25], 12, BF16), cb(grid, [27], 96, BF16)])
             if self.feed:

@@ -14,6 +14,9 @@
 #include "ckernel_defs.h"
 
 #include "events.hpp"
+#if NEMO_SHORT_ROUTE >= 2
+#include "short_routes.hpp"
+#endif
 #ifdef MOE_PAYLOAD
 #include "projection_io.hpp"
 #ifdef NEMO_GATE_READERS
@@ -30,7 +33,9 @@ constexpr uint32_t lead = MOE_AHEAD;
 #ifdef MOE_PAYLOAD
 // CB16 shares the projection tiles in CB27. W1 outputs use the whole
 // buffer. After projection W2 keeps one immutable column above its ring.
-#ifdef NEMO_PROJECTION_AHEAD
+#if NEMO_SHORT_ROUTE >= 4
+constexpr uint32_t tile_bytes = 98304;
+#elif defined(NEMO_PROJECTION_AHEAD)
 constexpr uint32_t tile_bytes = 393216;
 #else
 constexpr uint32_t tile_bytes = 196608;
@@ -109,6 +114,12 @@ void kernel_main() {
     }
 #endif
     events::stamp(1);
+#if NEMO_SHORT_ROUTE >= 3
+    // On ordinary workers the projection has retired CB26 and CB3.
+    // Split gates project on the reader itself, which cannot start
+    // the prefix until its own projection has returned.
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+#endif
     const uint32_t slot = get_arg_val<uint32_t>(0);
     const uint32_t bank = slot / readers, lane = slot % readers, planner = get_arg_val<uint32_t>(1);
     const uint32_t list = get_write_ptr(20), tiles = get_write_ptr(16);
@@ -144,6 +155,13 @@ void kernel_main() {
 #endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
+#if NEMO_SHORT_ROUTE >= 2
+    // Keep CB22 private to the first selector. CB0 has yet to receive
+    // any expert inputs and this temporary use advances no CB pointers.
+    static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && lead == 8 && ring > lead);
+    static_assert(65536 + rows * 64 <= tile_bytes && 2 * k * bytes >= 4224);
+    short_routes::select<1, 5, 19>(get_arg_val<uint32_t>(17), planner, get_write_ptr(0));
+#endif
 #ifdef NEMO_SHORT_FACES
     // This worker just drained the final stores to its own 64-byte
     // column. Its projection no longer uses CB27, alias of CB16.
@@ -277,10 +295,20 @@ void kernel_main() {
 #ifdef NEMO_READER_STORE
     noc_semaphore_set(reader_store::signal(), 0);
 #endif
+#if NEMO_SHORT_ROUTE >= 3
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 2);
+#else
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+#endif
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
+#ifdef NEMO_ACTIVE_ROWS
+    static_assert(k == 24 && rows == 128 && NEMO_SHORT_LIST == 2 && NEMO_LANE_PLAN == 3);
+    const auto packet = groups | (lane_plan::pack_mask(records, 0, groups) << 16);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, packet);
+#else
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
+#endif
 #ifdef NEMO_FEED
     static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && MOE_GROUP == 32);
     constexpr uint32_t producer = 0;
@@ -819,6 +847,15 @@ void kernel_main() {
     for (uint32_t t = 0; t < groups + lag; ++t) {
         if (t < groups) {
             const auto g = t;
+#ifdef NEMO_ACTIVE_ROWS
+            // A result from this octet cannot be required to send its
+            // mask. Lag one has already retired the first of the previous
+            // eight, so PACK consumed that packet even on a slow core.
+            static_assert(lag == 1);
+            if (g && g % 8 == 0) {
+                ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, lane_plan::pack_mask(records, g, groups));
+            }
+#endif
             if (g == groups / 4) {
                 events::stamp(5);
             }
@@ -862,6 +899,10 @@ void kernel_main() {
                 uint32_t dst = get_write_ptr(0);
                 uint32_t base = (k == 24 ? x_base : tiles) + (g % (k == 24 ? slots_x : ring)) * cols * bytes;
                 constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
+#ifdef NEMO_SPARSE_PEERS
+                static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && bytes == 2048 && peers == 4);
+                const bool top = record(g)[1] <= 16;
+#endif
                 for (uint32_t j = 0; j < 8; ++j) {
                     uint32_t c = (j + bank) % 8;
                     // Standalone probe. Once the first two W2 inputs have
@@ -875,6 +916,19 @@ void kernel_main() {
                         noc_semaphore_wait_min(count(c), g + 1);
                     }
                     if (!(MOE_LATENT_PUSH && k == 24) && (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2)) {
+#ifdef NEMO_SPARSE_PEERS
+                        // Only the first two faces contain live rows. Keep
+                        // every tile in its usual position and retain the
+                        // complete 32-row matmul and activation sequence.
+                        if (top) {
+                            const auto src = remote(get_arg_val<uint32_t>(peers + c), base);
+#pragma GCC unroll 4
+                            for (uint32_t i = 0; i < cols; ++i) {
+                                noc_async_read_one_packet(src + i * bytes, dst + (c * cols + i) * bytes, 1024);
+                            }
+                            continue;
+                        }
+#endif
                         noc_async_read(
                             remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);
                     }
