@@ -21,6 +21,7 @@
 
 namespace tt::tt_metal {
 
+class CrossAllocatorPlacement;
 class DriscL1Allocation;
 class IDevice;
 
@@ -70,7 +71,11 @@ public:
         const std::function<const PrefetcherPipeConfigPages&(const distributed::MeshCoordinate&)>& pages_on) const;
 
 private:
-    void allocate_from_arena(const CoreRangeSet& cores, uint32_t ring_size, uint32_t config_page_size);
+    void allocate_from_arena(
+        const CoreRangeSet& cores,
+        uint32_t ring_size,
+        uint32_t config_page_size,
+        const CrossAllocatorPlacement& placement);
     void allocate_from_allocator(const CoreRangeSet& cores, uint32_t ring_size, uint32_t config_page_size);
     void release() noexcept;
 

@@ -10,6 +10,7 @@
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe_dram_sender_internal.hpp"
+#include "impl/addressed_allocation/spanning_meshes.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
@@ -257,9 +258,12 @@ PrefetcherPipeSpaceL1::PrefetcherPipeSpaceL1(
     TT_FATAL(
         source != PrefetcherPipeL1Source::Default,
         "PrefetcherPipeSpaceL1 requires a resolved L1 source (internal error)");
+    // Outlives the release() of a refused arena placement, whose L1 would otherwise refuse another thread's.
+    std::optional<CrossAllocatorPlacement> placement;
     try {
         if (source == PrefetcherPipeL1Source::PersistentArena) {
-            allocate_from_arena(cores, ring_size, config_page_size);
+            placement.emplace(*device_, device_->allocator_impl().get(), /*what=*/std::nullopt);
+            allocate_from_arena(cores, ring_size, config_page_size, *placement);
         } else {
             allocate_from_allocator(cores, ring_size, config_page_size);
         }
@@ -276,7 +280,10 @@ distributed::MeshCommandQueue& PrefetcherPipeSpaceL1::command_queue() const {
 }
 
 void PrefetcherPipeSpaceL1::allocate_from_arena(
-    const CoreRangeSet& cores, uint32_t ring_size, uint32_t config_page_size) {
+    const CoreRangeSet& cores,
+    uint32_t ring_size,
+    uint32_t config_page_size,
+    const CrossAllocatorPlacement& placement) {
     const uint32_t l1_alignment = l1_alignment_for(device_);
     auto& arena = device_->allocator_impl()->persistent_l1();
 
@@ -293,7 +300,8 @@ void PrefetcherPipeSpaceL1::allocate_from_arena(
     const DeviceAddr persistent_begin = std::min(data_allocation.address, config_allocation.address);
     const DeviceAddr persistent_end =
         std::max(data_allocation.address + data_allocation.size, config_allocation.address + config_allocation.size);
-    for (const CoreCoord& core : corerange_to_cores(cores)) {
+    const std::vector<CoreCoord> domain = corerange_to_cores(cores);
+    for (const CoreCoord& core : domain) {
         const auto& bank_ids = device_->allocator_impl()->get_bank_ids_from_logical_core(BufferType::L1, core);
         TT_FATAL(bank_ids.size() == 1, "Expected one L1 bank for PrefetcherPipeSpace core {}", core.str());
         const auto lowest_global_allocation =
@@ -305,6 +313,20 @@ void PrefetcherPipeSpaceL1::allocate_from_arena(
             persistent_end,
             lowest_global_allocation.value_or(0),
             core.str());
+    }
+    // L1 this mesh's allocator does not hold: that of the chips' own allocators and of the other meshes over them.
+    for (const auto& [allocator, mesh_id] : placement.others()) {
+        for (const auto& allocation : {data_allocation, config_allocation}) {
+            auto held = allocator->get_l1_occupants(allocation.address, allocation.address + allocation.size, domain);
+            if (!held.empty()) {
+                held.front().mesh_id = mesh_id;
+                TT_THROW(
+                    "PrefetcherPipeSpace persistent L1 region [{}, {}) overlaps an existing L1 allocation: {}",
+                    allocation.address,
+                    allocation.address + allocation.size,
+                    held.front().describe());
+            }
+        }
     }
 }
 

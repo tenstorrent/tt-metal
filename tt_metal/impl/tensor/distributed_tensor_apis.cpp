@@ -49,6 +49,12 @@ MeshTensor mesh_tensor_from_buffer_with_topology(
 
 MeshTensor allocate_mesh_tensor_on_device_with_topology(
     distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology) {
+    return allocate_mesh_tensor_on_device_with_topology(
+        mesh_device, std::move(spec), std::move(topology), /*address=*/std::nullopt);
+}
+
+MeshTensor allocate_mesh_tensor_on_device_with_topology(
+    distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology, std::optional<DeviceAddr> address) {
     // Stop an FP8 or MX tensor on an arch without that format here, before programs that use it misbehave.
     // Use the data-format capability check, not an arch list, so that new arches stay correct.
     // Only FP8 and MX are checked: is_data_format_supported says what the compute pipeline can unpack and pack,
@@ -61,7 +67,7 @@ MeshTensor allocate_mesh_tensor_on_device_with_topology(
             dtype,
             mesh_device.arch());
     }
-    auto mesh_buffer = tensor_impl::allocate_device_buffer(&mesh_device, spec);
+    auto mesh_buffer = tensor_impl::allocate_device_buffer(&mesh_device, spec, address);
     return mesh_tensor_from_buffer_with_topology(std::move(*mesh_buffer), std::move(spec), std::move(topology));
 }
 

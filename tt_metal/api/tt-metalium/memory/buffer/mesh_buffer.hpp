@@ -247,7 +247,7 @@ private:
         MeshDevice* mesh_device,
         std::shared_ptr<Buffer> backing_buffer) :
         config_(config),
-        device_local_config_(device_local_config),
+        device_local_config_(without_requested_addresses(device_local_config)),
         mesh_device_(mesh_device->shared_from_this()),
         devices_lifetime_(devices_lifetime_of(*mesh_device)),
         address_(backing_buffer->address()),
@@ -265,7 +265,7 @@ private:
         DeviceAddr device_local_size,
         MeshDevice* mesh_device) :
         config_(config),
-        device_local_config_(device_local_config),
+        device_local_config_(without_requested_addresses(device_local_config)),
         mesh_device_(mesh_device->shared_from_this()),
         devices_lifetime_(devices_lifetime_of(*mesh_device)),
         address_(address),
@@ -276,6 +276,10 @@ private:
 
     void initialize_device_buffers();
     static std::weak_ptr<const void> devices_lifetime_of(MeshDevice& mesh_device);
+    // The config a MeshBuffer keeps, which its device buffers and views are built from: the caller's, without the
+    // addresses it asked to be allocated at (experimental/addressed_allocation/buffer.hpp), which only its creation
+    // reads.
+    static DeviceLocalBufferConfig without_requested_addresses(DeviceLocalBufferConfig config);
     MeshBufferConfig config_;
     DeviceLocalBufferConfig device_local_config_;
     std::weak_ptr<MeshDevice> mesh_device_;

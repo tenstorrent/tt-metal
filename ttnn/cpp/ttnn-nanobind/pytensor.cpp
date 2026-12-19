@@ -59,6 +59,7 @@
 
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
@@ -1819,13 +1820,20 @@ void pytensor_module(nb::module_& mod) {
 
     mod.def(
         "experimental_allocate_single_device_tensor",
-        [](distributed::MeshDevice& mesh, const distributed::MeshCoordinate& coord, const TensorSpec& spec) {
+        [](distributed::MeshDevice& mesh,
+           const distributed::MeshCoordinate& coord,
+           const TensorSpec& spec,
+           std::optional<std::unordered_map<CoreCoord, DeviceAddr>> per_core_addresses) {
             // Reserve storage on the selected parent-mesh device without uploading any bytes.
             TT_FATAL(spec.memory_config().buffer_type() == BufferType::L1, "Extent acquisition requires SRAM");
-            const auto sharding_args = spec.compute_buffer_sharding_args();
+            auto sharding_args = spec.compute_buffer_sharding_args();
             TT_FATAL(
                 experimental::per_core_allocation::is_per_core_allocation(sharding_args),
                 "Extent acquisition requires per-core allocation");
+            if (per_core_addresses.has_value()) {
+                experimental::addressed_allocation::set_per_core_allocation_addresses(
+                    sharding_args, std::move(*per_core_addresses));
+            }
             auto buffer = experimental::per_core_allocation::create_on_single_device(
                 tt::tt_metal::distributed::ReplicatedBufferConfig{.size = spec.compute_packed_buffer_size_bytes()},
                 tt::tt_metal::distributed::DeviceLocalBufferConfig{
@@ -1842,8 +1850,11 @@ void pytensor_module(nb::module_& mod) {
         nb::arg("mesh_device").noconvert(),
         nb::arg("coord"),
         nb::arg("tensor_spec"),
+        nb::arg("per_core_addresses") = nb::none(),
         nb::keep_alive<0, 1>(),
-        "Allocate per-core SRAM on one device without initializing or uploading any bytes.");
+        "Allocate per-core SRAM on one device without initializing or uploading any bytes. per_core_addresses, a "
+        "dict of each core of the shard grid to its address, places each shard there instead of first fit, and "
+        "raises, naming what holds the range, when any of it is not free.");
     mod.def(
         "experimental_to_single_device",
         [](const Tensor& host_tensor,

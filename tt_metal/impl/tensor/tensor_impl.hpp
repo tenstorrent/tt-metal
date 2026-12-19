@@ -14,6 +14,7 @@
 
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
+#include <optional>
 #include <vector>
 
 namespace tt::tt_metal {
@@ -27,8 +28,11 @@ namespace tt::tt_metal::tensor_impl {
 //                           Data reader, writer, and initializers
 // ======================================================================================
 
+// `address`: at that address on every bank instead of first fit (experimental/addressed_allocation/buffer.hpp).
 std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
-    distributed::MeshDevice* mesh_device, const TensorSpec& tensor_spec);
+    distributed::MeshDevice* mesh_device,
+    const TensorSpec& tensor_spec,
+    std::optional<DeviceAddr> address = std::nullopt);
 
 HostBuffer allocate_host_buffer(const TensorSpec& tensor_spec);
 

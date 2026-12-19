@@ -16,6 +16,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -140,10 +141,32 @@ std::unordered_map<CoreCoord, uint32_t> get_required_buffer_sizes(IDevice& devic
 }
 
 // Allocates the shards for `program` on `device`: one per-core-allocated Buffer per shard size, each core in the one of
-// its size.
-std::vector<KernelConfigBufferImpl::Shards> allocate_shards(IDevice& device, Program& program, bool bottom_up) {
+// its size. With `addresses`, each core's shard goes at its address there.
+std::vector<KernelConfigBufferImpl::Shards> allocate_shards(
+    IDevice& device,
+    Program& program,
+    bool bottom_up,
+    const std::unordered_map<CoreCoord, DeviceAddr>* addresses = nullptr) {
+    const std::unordered_map<CoreCoord, uint32_t> buffer_sizes = get_required_buffer_sizes(device, program);
+    if (addresses != nullptr) {
+        for (const auto& [core, buffer_size] : buffer_sizes) {
+            TT_FATAL(
+                addresses->contains(core),
+                "No kernel config buffer address for core {} of device {}, which has kernels",
+                core.str(),
+                device.id());
+        }
+        for (const auto& [core, address] : *addresses) {
+            TT_FATAL(
+                buffer_sizes.contains(core),
+                "Kernel config buffer address {:#x} for core {} of device {}, which has no kernels",
+                address,
+                core.str(),
+                device.id());
+        }
+    }
     std::map<uint32_t, std::vector<CoreRange>> cores_by_size;
-    for (const auto& [core, buffer_size] : get_required_buffer_sizes(device, program)) {
+    for (const auto& [core, buffer_size] : buffer_sizes) {
         cores_by_size[buffer_size].emplace_back(core);
     }
 
@@ -157,6 +180,13 @@ std::vector<KernelConfigBufferImpl::Shards> allocate_shards(IDevice& device, Pro
             ShardSpecBuffer(cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_cores, 1}),
             TensorMemoryLayout::HEIGHT_SHARDED);
         per_core_allocation::set_per_core_allocation(sharding_args, true);
+        if (addresses != nullptr) {
+            std::unordered_map<CoreCoord, DeviceAddr> shard_addresses;
+            for (const CoreRange& range : core_list) {
+                shard_addresses.emplace(range.start_coord, addresses->at(range.start_coord));
+            }
+            addressed_allocation::set_per_core_allocation_addresses(sharding_args, std::move(shard_addresses));
+        }
         auto buffer = BufferImpl::create(
             &device,
             static_cast<DeviceAddr>(buffer_size) * num_cores,
@@ -173,28 +203,67 @@ std::vector<KernelConfigBufferImpl::Shards> allocate_shards(IDevice& device, Pro
 
 }  // namespace
 
-KernelConfigBuffer CreateKernelConfigBuffer(
-    distributed::MeshDevice& device, distributed::MeshWorkload& workload, bool bottom_up) {
+namespace {
+
+KernelConfigBuffer create_kernel_config_buffer(
+    distributed::MeshDevice& device,
+    distributed::MeshWorkload& workload,
+    bool bottom_up,
+    const KernelConfigBufferAddresses* addresses) {
     TT_FATAL(
         !MetalContext::instance(device.impl().get_context_id()).rtoptions().get_fast_dispatch(),
         "A kernel config buffer can only be allocated in slow dispatch mode: fast dispatch places kernel binaries in "
         "its own ring buffer");
+    if (addresses != nullptr) {
+        const auto& programs = workload.get_programs();
+        for (const auto& on_device : *addresses) {
+            const distributed::MeshCoordinate& coord = on_device.first;
+            TT_FATAL(
+                std::any_of(
+                    programs.begin(),
+                    programs.end(),
+                    [&coord](const auto& program) { return program.first.contains(coord); }),
+                "Kernel config buffer addresses for device {}, which runs no program of the workload",
+                coord);
+        }
+    }
     // Laid out as launch lays it out, so launch reuses this. Nothing to do if the caller already compiled it.
     program_preparation::compile(device, workload);
 
     // Each local device gets shards for the program that runs on it.
+    const std::unordered_map<CoreCoord, DeviceAddr> no_addresses;
     std::vector<KernelConfigBufferImpl::Shards> shards;
     for (auto& [device_range, program] : workload.get_programs()) {
         for (const distributed::MeshCoordinate& coord : device_range) {
             if (!device.impl().is_local(coord)) {
                 continue;
             }
-            auto device_shards = allocate_shards(*device.impl().get_device(coord), program, bottom_up);
+            const std::unordered_map<CoreCoord, DeviceAddr>* device_addresses = nullptr;
+            if (addresses != nullptr) {
+                const auto on_device = addresses->find(coord);
+                device_addresses = on_device != addresses->end() ? &on_device->second : &no_addresses;
+            }
+            auto device_shards =
+                allocate_shards(*device.impl().get_device(coord), program, bottom_up, device_addresses);
             std::move(device_shards.begin(), device_shards.end(), std::back_inserter(shards));
         }
     }
     TT_FATAL(!shards.empty(), "The workload has no Tensix kernels on this host's devices, so no kernel binaries");
     return KernelConfigBuffer(std::make_unique<KernelConfigBufferImpl>(std::move(shards), device));
+}
+
+}  // namespace
+
+KernelConfigBuffer CreateKernelConfigBuffer(
+    distributed::MeshDevice& device, distributed::MeshWorkload& workload, bool bottom_up) {
+    return create_kernel_config_buffer(device, workload, bottom_up, /*addresses=*/nullptr);
+}
+
+KernelConfigBuffer CreateKernelConfigBuffer(
+    distributed::MeshDevice& device,
+    distributed::MeshWorkload& workload,
+    const KernelConfigBufferAddresses& addresses) {
+    return create_kernel_config_buffer(device, workload, /*bottom_up=*/false, &addresses);
 }
 
 void EnqueueMeshWorkload(

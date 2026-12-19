@@ -34,6 +34,8 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include "impl/buffers/generate_buffer_page_mapping.hpp"
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
+#include "impl/addressed_allocation/spanning_meshes.hpp"
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 
@@ -511,13 +513,20 @@ BufferImpl::BufferImpl(
     shard_spec_(sharding_args.shard_spec()),
     buffer_distribution_spec_(sharding_args.buffer_distribution_spec()),
     per_core_allocation_(experimental::per_core_allocation::is_per_core_allocation(sharding_args)),
-    range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)) {
+    range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)),
+    requested_address_(experimental::addressed_allocation::get_allocation_address(sharding_args)),
+    requested_per_core_addresses_(
+        experimental::addressed_allocation::get_per_core_allocation_addresses(sharding_args)) {
     TT_FATAL(this->device_ != nullptr, "Device needs to not be null.");
     // BufferShardingArgs does not know the buffer type; this is the first point where both are visible.
     TT_FATAL(
         !this->range_lockstep_allocation_ || buffer_type == BufferType::L1,
         "range_lockstep_allocation is only supported for L1 buffers, but this buffer is {}",
         enchantum::to_string(buffer_type));
+    // BufferImpl::create checks a buffer over memory it does not own before it gets here.
+    if (owns_data) {
+        validate_requested_addresses(buffer_type, sharding_args, size, /*view_address=*/std::nullopt);
+    }
     if (this->sub_device_id_.has_value()) {
         validate_sub_device_id(this->sub_device_id_, this->device_, buffer_type, shard_spec_);
         this->sub_device_manager_id_ = this->device_->get_active_sub_device_manager_id();
@@ -580,6 +589,31 @@ std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
     return create_owning(device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, unique_id);
 }
 
+void BufferImpl::validate_requested_addresses(
+    BufferType buffer_type,
+    const BufferShardingArgs& sharding_args,
+    DeviceAddr size,
+    std::optional<DeviceAddr> view_address) {
+    const bool lockstep_request = experimental::addressed_allocation::get_allocation_address(sharding_args).has_value();
+    if (!lockstep_request &&
+        experimental::addressed_allocation::get_per_core_allocation_addresses(sharding_args).empty()) {
+        return;
+    }
+    TT_FATAL(
+        !view_address.has_value(),
+        "A buffer at {:#x} over memory it does not own is not allocated, so it cannot be allocated at a given address",
+        view_address.value_or(0));
+    TT_FATAL(
+        buffer_type == BufferType::L1,
+        "Allocation at a given address is only supported for L1 buffers, but this buffer is {}",
+        enchantum::to_string(buffer_type));
+    TT_FATAL(
+        experimental::per_core_allocation::is_per_core_allocation(sharding_args) != lockstep_request,
+        "A per-core buffer takes an address per core (set_per_core_allocation_addresses), and a lockstep buffer one "
+        "address (set_allocation_address)");
+    TT_FATAL(size != 0, "A buffer of size 0 takes no L1, so it cannot be allocated at a given address");
+}
+
 std::shared_ptr<Buffer> BufferImpl::create_owning(
     IDevice* device,
     DeviceAddr size,
@@ -634,6 +668,7 @@ std::shared_ptr<Buffer> BufferImpl::create(
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id) {
     LIGHT_METAL_TRACE_FUNCTION_ENTRY();
+    validate_requested_addresses(buffer_type, sharding_args, size, address);
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, false /* owns data */));
 
@@ -714,12 +749,30 @@ Allocator* Buffer::allocator() const { return impl_->allocator_->view().get(); }
 
 void BufferImpl::allocate_impl(Buffer& self) {
     if (GraphTracker::instance().hook_allocate(&self)) {
+        if (requested_address_.has_value() || !requested_per_core_addresses_.empty()) {
+            GraphTracker::instance().hook_deallocate(&self);
+            TT_THROW(
+                "A graph capture hook skips allocation, so buffer {} cannot be allocated at a given address",
+                unique_id_);
+        }
         address_ = 0;
         hooked_allocation_ = true;
     } else {
         validate_sub_device_manager_id(sub_device_manager_id_, device_);
 
-        address_ = allocator_->allocate_buffer(&self);
+        if (requested_address_.has_value() || !requested_per_core_addresses_.empty()) {
+            // The chips' L1 is also tracked by the other allocators over it (the chips' own, every MeshDevice spanning
+            // them), which this allocator does not see, so pass them in. Sub-device allocators own L1 none of them
+            // reports, so a placement cannot be checked while a sub-device manager is loaded.
+            TT_FATAL(
+                device_->get_active_sub_device_manager_id() == device_->get_default_sub_device_manager_id(),
+                "Allocation at a given address does not support a loaded sub-device manager");
+            const CrossAllocatorPlacement placement(*device_, allocator_, "Allocation at a given address");
+            address_ = allocator_->allocate_buffer(&self, placement.others());
+            requested_address_.reset();
+        } else {
+            address_ = allocator_->allocate_buffer(&self);
+        }
 
         // Assertion here because buffer class returns a u32 when address is queried
         // Requires updating all use cases of buffer address to accept a u64 to remove
