@@ -174,9 +174,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
-        // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
-        // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
-        // the INIT zone before the measured TILE_LOOP.
+        // SFPU uses ADDR_MOD_6/7 and does not overwrite the datacopy MOP's
+        // ADDR_MOD_0/1 or bank-0 programming, so both initializers are
+        // independent. L1_TO_L1 also re-runs them per tile (see TILE_LOOP).
         _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
 
         if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
@@ -210,6 +210,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     if constexpr (!unpack_to_dest)
                     {
+                        // L1_TO_L1 re-inits datacopy and SFPU per tile, as the WH/BH ternary kernel does,
+                        // so both arches time the per-tile init cost a fused production loop pays.
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+                        }
                         for (std::uint32_t i = 0; i < OPERAND_TILES_PER_RESULT; ++i)
                         {
                             _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
@@ -219,6 +225,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                         _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    }
+
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
                     }
 
                     // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
