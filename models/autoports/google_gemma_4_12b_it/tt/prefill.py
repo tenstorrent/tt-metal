@@ -30,6 +30,15 @@ from .fused import pnorm, pqkv
 from .kv_cache import GLOBAL_BLOCK, SLIDING_BLOCK, KVCache
 from .model_config import Gemma4Config
 
+# Global-layer (causal, no window) chunked SDPA: opt-ins of the op (ttnn/cpp/ttnn/operations/gemma4_opt_in.hpp), read
+# when a program is built, so set before the first one. SINGLE_Q deals Q chunks to cores singly instead of in zigzag
+# pairs (8 heads x 32 Q chunks of a 4096 chunk on 110 cores: 4 on the busiest core -> 3); KV_CHAINS forwards K/V
+# chunks along the cores of the 8 Q heads of the KV head. tests/probe_prefill_ops.py gbound, ms, 4096 rows at prefix
+# 0 / 4096 / 28672 / 61440 / 126976: stock 2.68 / 7.48 / 36.9 / - / -; SINGLE_Q 2.60 / 6.29 / 29.6 / 61.4 / 125.5;
+# both 3.27 / 6.68 / 27.9 / 57.1 / 116.5; 256 rows at 1280: 0.85 -> 0.50. Outputs equal (same pcc vs fp32 in every case).
+for _k in ("TTNN_GEMMA4_CHUNKED_SINGLE_Q", "TTNN_GEMMA4_CHUNKED_KV_CHAINS"):
+    os.environ.setdefault(_k, "1")
+
 CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
 ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
 # chunks up to this many rows use _cfg_1d. Its kernel's numerics (fused GELU: ~1 bf16 ulp) differ from minimal_matmul's,
