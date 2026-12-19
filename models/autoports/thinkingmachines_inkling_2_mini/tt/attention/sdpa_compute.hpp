@@ -82,7 +82,12 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
             low -= layout.fifo_size << 4;
         }
         if constexpr (!stage_codes) {
-#ifdef INK_PROBE_KEY_HELPER
+#ifdef INK_FUSED_KEY_HELPER
+            // CB21 arrived fully expanded. Preserve all address handshakes.
+            if constexpr (B != 21) {
+                expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));
+            }
+#elif defined(INK_PROBE_KEY_HELPER)
             // Keep the UNPACK/PACK address handshake for both runtime modes.
             if (B != 21 || !get_arg_val<uint32_t>(3)) {
                 expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));

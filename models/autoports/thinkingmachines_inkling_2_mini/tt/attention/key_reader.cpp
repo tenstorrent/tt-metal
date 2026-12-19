@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Probe only. One helper streams keys for two distinct fixed-split owners.
+// One helper streams keys for two distinct fixed-split owners.
 #include "sdpa_dm.hpp"
+#include "key_route.hpp"
 
 namespace {
 void issue(unsigned ticket) {
@@ -53,7 +54,8 @@ void kernel_main() {
             if (!i) {
                 // Credit 1 is posted after the owners' K/V publication
                 // barrier. Later pages have no writer in this program.
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2 + side)), 1);
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(key_route::signal + side)), 1);
             }
             unsigned owner = first + 16 * side;
             auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + 64 + side * 32768);

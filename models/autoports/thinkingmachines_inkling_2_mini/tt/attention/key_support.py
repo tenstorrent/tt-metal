@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Descriptor extension and raw K operand checks for the standalone probe."""
+"""Descriptor extension and raw K operand checks for the key helpers."""
 
 
 def first_owner(helper):
@@ -30,7 +30,10 @@ def setup(mesh, cores, xy, batch, active, flags, pos, pages, kv, witness, buffer
         raise ValueError("The 72 owners and 32 helpers must be disjoint")
     # Replace only the original CB21. One shared descriptor provides the
     # same address on every worker even if other CBs have different sizes.
-    buffers[1] = buffer(scope, 21, ttnn.bfloat16, 32)
+    if "INK_FUSED_KEY_HELPER" not in names:
+        buffers[1] = buffer(scope, 21, ttnn.bfloat16, 32)
+    elif not active or not timed:
+        raise ValueError("The fused helper requires active mode without the standalone witness")
     buffers.extend(
         [
             buffer(helpers, 0, ttnn.bfloat16, 4 * 32),

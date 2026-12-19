@@ -34,6 +34,7 @@ def buffers(
     up_input=False,
     fold=False,
     expert_rows=False,
+    key_scope=None,
 ):
     if stripe:
         from ..stripe.program import buffers as front_buffers
@@ -102,7 +103,9 @@ def buffers(
         # 48 accommodates both 6-tile control and 16-tile key streams.
         front[-1] = ttnn.CBDescriptor(
             total_size=48 * 2048,
-            core_ranges=cores,
+            # The helper writer needs the same CB21 base as the owner.
+            # Its spare CB15 alias has no producer or consumer.
+            core_ranges=cores if key_scope is None else key_scope,
             format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (15, 21)
             ],
@@ -154,6 +157,9 @@ def descriptor(
     fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None, variant=()
 ):
     variant = expert_schedule(variant)
+    key_requested = "INK_KEY_GLOBAL" in variant
+    if key_requested:
+        variant = tuple(k for k in variant if k != "INK_KEY_GLOBAL")
     fold = "INK_MOE_FOLD" in variant
     index = VISITS[visit]
     ctrl = 18 <= visit < 42
@@ -402,6 +408,30 @@ def descriptor(
             compute_flags.append(("INK_MOE_FOLD_ACT", "1"))
     if dual:
         compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
+    # Only non-chunk decode against an actual six-plane cache. The outer
+    # segments of visit_schedule have already removed INK_BYTE_KV.
+    key_scope, extra_buffers, helpers = None, [], []
+    if key_requested and full and paired and not chunk and "INK_BYTE_KV" in variant:
+        from ..attention.key_support import setup
+
+        if not {"INK_RESIDENT", "INKLING_DUAL_KV", "INKLING_FIXED_SPLITS", "INKLING_FAST_DECODE"}.issubset(variant):
+            raise ValueError("Global key helpers need the 48-tile ring and independent V reader")
+        # Append the helper coordinate after the weights, keeping every
+        # existing offset unchanged. Helpers use no rank-specific operands.
+        compute_flags.append(("INK_FUSED_KEY_HELPER", str(len(read_args))))
+        key_scope, helper_xy, helpers = setup(
+            fabric.mesh,
+            cores,
+            xy,
+            batch,
+            True,
+            [*compute_flags, ("INKLING_TIMING", "1")],
+            positions,
+            pages,
+            kv,
+            None,
+            extra_buffers,
+        )
     flags = compute_flags.copy()
     if stats is not None:
         flags.append(("INK_PROFILE", "1"))
@@ -415,13 +445,17 @@ def descriptor(
 
     def kernels(rank):
         common = [(c, [*args, *fabric.worker_args(rank, i), *xy]) for i, (c, args) in enumerate(cargs)]
+        requests = [(c, [*a, *read_args]) for c, a in common]
+        if helpers:
+            for i, (_, args) in enumerate(requests):
+                args.append(helper_xy[(i // 32) * 16 + i % 16] if i < 64 else 0)
         return [
             kernel(
                 "../decoder/reader.cpp",
                 cores,
                 read_tensors,
                 ttnn.ReaderConfigDescriptor(),
-                [(c, [*a, *read_args]) for c, a in common],
+                requests,
                 flags,
             ),
             kernel(
@@ -433,9 +467,11 @@ def descriptor(
                 flags,
             ),
             kernel("../decoder/compute.cpp", cores, [], compute, cargs, compute_flags),
+            *helpers,
         ]
 
-    sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
+    scope = cores if key_scope is None else key_scope
+    sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=scope, initial_value=0) for i in range(3)]
     program = fabric.program(
         kernels,
         buffers(
@@ -455,7 +491,9 @@ def descriptor(
             up_input=local_ctrl and "INK_CTRL_UP_INPUT" in variant,
             fold=fold,
             expert_rows=expert_rows,
-        ),
+            key_scope=key_scope,
+        )
+        + extra_buffers,
         sem,
         extra_semaphores=semaphores(cores),
         variant=variant,

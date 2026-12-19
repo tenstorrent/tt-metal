@@ -1,4 +1,4 @@
-Current item: add full vocabulary equality to the prospective kernel comparison | started 2026-12-19 08:06:02 UTC | next: measure standalone controls at the end of Terminal-Bench | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: profile the opt-in decoder and paired prompt schedules | started 2026-12-19 08:38:15 UTC | next: compare saved adapter words and the 32K step and prefill gaps | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2265,3 +2265,51 @@ Pre-stage optional integration of compact-global K helpers (estimate .35 agent h
 cancel-async-tasks and count-dataset-tokens passed. The first two failures showed coherent agent work. COBOL stopped at step 33 with missing files and a wrong output (1/3 verifier checks). kv-store-grpc ended at step 22 with 5/7 checks passing and a schema mismatch. SetValRequest lacked the expected value field. Triage .011 h.
 
 **Exactness before promotion.** Add an optional whole-vocabulary check to the 32K integrated profile against the prior adapter scores, including the prefill prediction and all unscored positions. Matching rounded quality metrics alone would miss small changes. No change to serving or existing precision thresholds. Estimate .02 h host plus the already planned integrated profile.
+
+a9b90552122 adds --match-suffix for all 462 × 200,058 FP32 logits against the saved adapter tensor. Host check detected a one-bit perturbation, actual .016 h through hooks. Device comparison pending the kernel timings.
+
+**Capped Pi reply.** largest-eigenval failed 3 of 27 checks. I verified the failing cases test_speedup[4], [6], [7] in the verifier summary. The eighth trajectory step followed six prior assistant turns and reached the configured 16,384 output tokens, with no tool call or visible final answer in reply 92. There was prior implementation and testing progress and no indication of repetition or corruption. Review .009 h. The public recipe gives no verified larger cap. Keep the preselected 16,384 tokens and all native task limits the same across both runs, and disclose the truncation. No selective rerun.
+
+Reviewed optional W13 thresholding with two exclusive choices. Both keep the per-visit decoder schedule unchanged, select only ordered direct experts and choose by the padded width of the prompt. The check from the repository root passed. Staging and CPU checks .09 agent h vs .20 h planned, including 4,608 wide and 480 decode visits and 159 launch descriptors. Real history exercises widths 128 and 2048. Any selected threshold below 2048 also needs the full-pool test. The K-helper descriptor checks are separate. No default change.
+
+**K helper integration review.** .27 agent h vs .35 estimated. All 95 private offline links and 824 inactive and 40 active descriptor checks passed. The candidate affects global decode visits 17/23/29/35. On the B16 profiled owner kernel the linked estimate including 4,096 bytes of metadata is 170,720 of 171,104 bytes, leaving 384 bytes. The distinct helper group is 6,816 bytes. Validate the actual link and full CB layout on hardware if the standalone gain warrants it. The 48-tile CB21 has three slots of 16. Grouped 32-tile reservations protect two slots and the two 16-tile pushes handle wraparound. The helper writes high and low before signaling completion. 7,864,320 stripe schedules and 1,015,810 simulated transfers passed. Dry-run merge with the prefill proposal verified. Actual review .011 h.
+
+torch-tensor-parallelism reached its final response in 25 steps. Tests finished in 52.89 s, 12 failures and one pass across the column and row parallel linear tests. No tool timeout, server failure or transport symptom. Review .007 h.
+
+The nine serial trials finished. Launch the queued K expansion and paired W13 probes only after server teardown. Compare every timed mode to its in-run controls.
+
+### Terminal-Bench 2.1 subset at 3d05333c791
+
+**4/9, 44.44% (Wilson 95% 18.88–73.33%)**, vs the card's 71.6% on 89. The difference of −27.16 points on nine selected tasks is inconclusive. Easy 0/1 (0–79.35%), medium 3/5 (23.07–88.24%), hard 1/3 (6.15–79.23%). No missing or unscored trials. Serial wall time 3,465.12 s, .96253 h vs 1.2 h estimated. End-to-end job 7,136 s including API cases, sweep, sessions, SWE and startup. Pi 0.83.0, Harbor 0.29.0, Terminal-Bench 2.1 revision 2, high reasoning, temperature 1, top-p 1, top-k and min-p 0, no turn limit, original 900 s agent limit, 16,384 per reply, task image networking. Prior assistant reasoning was present on 144/144 requests with history, 1,135/1,558 prior turns. This counts fields sent by the client. Exact preservation of all turns, sampling, limits, network and harness settings on the card are unknown. Full suite excluded due to restricted tasks.
+
+| Trial | Seconds | Result |
+|---|---:|---|
+| cancel-async-tasks | 292.75 | pass |
+| cobol-modernization | 932.43 | timeout, incomplete work |
+| count-dataset-tokens | 179.54 | pass |
+| kv-store-grpc | 215.56 | wrong protobuf schema |
+| largest-eigenval | 326.00 | 3 performance tests failed, capped |
+| log-summary-date-ranges | 75.24 | pass |
+| merge-diff-arc-agi-task | 187.32 | pass |
+| torch-tensor-parallelism | 661.98 | 12 test failures |
+| write-compressor | 587.45 | missing /app/data.comp, capped |
+
+write-compressor attempted five tool calls then the verifier failed all three checks on the absent output. The seven trajectory steps alone did not show the cap. Reply 153 reached 16,384 tokens without a final tool call or visible content. No garbling or loop identified. Last review .005 h.
+
+**Service.** Host sampling 0/170,580 steps and zero preemptions. All 153 TTFT samples and 170,428 engine intervals reconcile internally to 170,581 generated tokens, giving 1.10655 s engine TTFT, 63.36 tokens/s per user between tokens and 49.23 tokens/s generated per wall second. The timeout left 6,652 generated tokens without proxy usage, so engine versus usage equality is false. Client-side TTFT averaged 1.18759 s, complete streamed calls gave 63.85 tokens/s and 163,929 reported tokens over 152 usage records (47.31 per wall second). Neither generated count is a count of tokens consumed by the agent. Prompt sources were 187,960 computed and 1,795,840 cached, total 1,983,800. Of 182,969 new positions with client usage, 129,129 repeated past work, including 120,320 eligible complete-page positions in 125 requests. 10,752 cached positions extended beyond the observed within-session history. Worker prefill took 160.912 s on 195 calls, estimated share 5.80% vs 2,613.47 s modeled decode. 170,427 resident submission intervals averaged 15.769 vs 15.322 ms modeled, leaving .447 ms including sampling. Maximum position 62,971, with 36,284 steps extrapolated beyond the 32K timing. Total analysis including per-task review ~.068 h vs .09 estimated.
+
+### Compact K on adjacent workers at 85bfc3050dc
+
+28/28 exact comparisons passed including ragged and inactive rows. Per global visit, microseconds, stand-alone. “Four” covers just the four compact global visits and estimates the step impact, positive for time saved.
+
+| Case | Expanded | SAT | Standby | Active | Four, ms |
+|---|---:|---:|---:|---:|---:|
+| B1 128 | 48.48 | 78.87 | 78.09 | 88.17 | −.0372 |
+| B1 4096 | 94.52 | 160.31 | 158.41 | 165.60 | −.0211 |
+| B1 32768 | 248.39 | 536.96 | 538.55 | 433.40 | .4142 |
+| B16 32768 | 2723.10 | 7015.28 | 7019.91 | 4994.31 | 8.0839 |
+| B1 1048448 | 5211.09 | 13788.28 | 13798.30 | 9740.87 | 16.1896 |
+
+Full-page expanded control uses the same numerical representation in more memory. Compact active recovered 35.9%, 47.1% and 47.2% of that gap at B1 and B16 32K and B1 final page. The 4K and 128 regressions are .15% and .27% of a measured step. Test in the fused program. No gain assumed for prefill. At 32K the projected B1/B16 steps are 15.693/85.941 ms, compared with 16.107/94.025 ms. Actual .037 h device.
+
+**First paired results.** The first two 2,048-row controls showed zero delta and 3.99–4.00 ms gains per qualifying visit. Check all four, then 1, 17, 64, 128, 512, 1024 and 2047 live rows, including incomplete teams, before selecting any threshold. Estimate .045 h extra device time. At 16 chunks times 12 visits this would save ~.77 s per 32K prefill. The upcoming 32K integrated trial exercises 2,048 rows only above 128, independent of the 1024 choice. New switches opt in only for this trial. No change in deployed settings.

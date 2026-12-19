@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
+# Prefill consumes the padded width before per-visit flags are lowered.
+WIDE_W13_ROWS = {"INK_WIDE_W13_1024": 1024, "INK_WIDE_W13_2048": 2048}
+
 # Only paired wide visits consume these stages. Keep their order stable
 # across command lines and drop them together at the unpaired boundary.
 WIDE_FLOAT_STAGES = {
@@ -60,6 +63,7 @@ VARIANTS = (
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
     "INK_ORDERED_DIRECT",
+    *WIDE_W13_ROWS,
     "INK_ORDERED_EXPERTS_6",
     "INK_ORDERED_EXPERTS_12",
     "INK_ORDERED_EXPERTS_18",
@@ -277,6 +281,7 @@ VARIANTS = (
     "INK_MOE_OUTER",
     "INK_MOE_LOW_X",
     "INK_MOE_LOW_A",
+    "INK_KEY_GLOBAL",
 )
 
 
@@ -295,6 +300,9 @@ def signed_scaled_front(variant):
 
 def expert_schedule(variant):
     """Folded expert groups occupy the sparse product scratch and supply both terms."""
+    widths = WIDE_W13_ROWS.keys() & set(variant)
+    if widths and (len(widths) != 1 or "INK_ORDERED_DIRECT" not in variant):
+        raise ValueError("Choose one W13 prefill threshold with direct ordered experts")
     if "INK_WIDE_FOLD_TUNE" in variant and "INK_WIDE_FOLD_DUO" not in variant:
         raise ValueError("Tuned prefill requires the cooperative W13 schedule")
     if "INK_WIDE_FOLD_DUO" in variant and "INK_WIDE_FOLD_DOWN" not in variant:
@@ -338,6 +346,18 @@ ORDERED_BANKS = {"INK_ORDERED_EXPERTS_6": 6, "INK_ORDERED_EXPERTS_12": 12, "INK_
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_KEY_GLOBAL" in variant:
+        required = {
+            "INK_MIXED_CACHE",
+            "INK_SAT_BYTES",
+            "INK_HEAD_CACHE",
+            "INK_RESIDENT",
+            "INKLING_FIXED_SPLITS",
+            "INKLING_DUAL_KV",
+            "INKLING_FAST_DECODE",
+        }
+        if not required.issubset(variant):
+            raise ValueError("Global key helpers require resident mixed SAT with dual readers and fixed cached heads")
     if ORDERED_BANKS.keys() & set(variant) and rows == 1 and "INK_MOE_SINGLE" not in variant:
         raise ValueError("Ordered single-row experts require the single-row dataflow")
     variant = expert_schedule(variant)
@@ -703,7 +723,7 @@ def visit_schedule(variant, visit):
         ):
             raise ValueError("Ordered expert visits must fit entirely on expanded banks")
         # Limit changes to a whole number of six-visit banks.
-        drop = ordered | {"INK_ORDERED_DIRECT"}
+        drop = ordered | {"INK_ORDERED_DIRECT", *WIDE_W13_ROWS}
         restore = ()
         if visit < limit:
             drop.update(

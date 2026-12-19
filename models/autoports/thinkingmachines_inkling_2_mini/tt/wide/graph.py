@@ -10,7 +10,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import expert_schedule, paired_cache, visit_schedule, wide_attention_options
+from ..decoder.variants import WIDE_W13_ROWS, expert_schedule, paired_cache, visit_schedule, wide_attention_options
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -47,6 +47,9 @@ class Workspace:
             raise ValueError("Unexpected correction buffer")
         self.byte_workspace = byte_workspace
         variant = expert_schedule(variant)
+        self.w13_rows = any(key in variant and rows >= cutoff for key, cutoff in WIDE_W13_ROWS.items())
+        if "INK_KEY_GLOBAL" in variant:
+            variant = tuple(k for k in variant if k != "INK_KEY_GLOBAL")
         if "INK_LOCAL_WO" in variant:
             variant = tuple(k for k in variant if k != "INK_WO_SUM")
         self.variant = variant
@@ -288,6 +291,7 @@ class Workspace:
             **({"separate_low": True} if "INK_MOE_SEPARATE_LOW" in self.variant else {}),
             **({"first_low": True} if "INK_MOE_FIRST_LOW" in self.variant else {}),
             **({"direct_low": True} if "INK_MOE_DIRECT_LOW" in self.variant else {}),
+            **({"w13_rows": True} if self.w13_rows and "INK_MOE_DIRECT_LOW" in self.variant else {}),
             **({"wide_load": True} if "INK_MOE_WIDE_LOAD" in self.variant else {}),
             **({"mask_batch": True} if "INK_MOE_MASK_BATCH" in self.variant else {}),
             **({"route_signs": True} if "INK_ROUTE_SIGNS" in self.variant else {}),

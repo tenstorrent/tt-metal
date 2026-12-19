@@ -5,6 +5,9 @@
 #include "prologue_dm.hpp"
 #include "sdpa.hpp"
 #include "burst.hpp"
+#if defined(INK_FUSED_KEY_HELPER) || defined(INK_PROBE_KEY_HELPER)
+#include "key_route.hpp"
+#endif
 #ifdef INK_TAGGED_KV
 #include "tagged_kv.hpp"
 #endif
@@ -403,15 +406,25 @@ inline void sdpa_read(
         }
 #endif
         unsigned absolute_page = plan.page(i);
-#ifdef INK_PROBE_KEY_HELPER
+#if defined(INK_PROBE_KEY_HELPER) || defined(INK_FUSED_KEY_HELPER)
+#ifdef INK_FUSED_KEY_HELPER
+#if !defined(INK_RESIDENT) || !defined(INKLING_DUAL_KV) || !defined(INK_SAT_BYTES) || !defined(INK_HEAD_CACHE)
+#error "The fused helper requires the resident 48-tile bank, dual reads and cached SAT heads"
+#endif
+        constexpr bool assisted = true;
+        constexpr unsigned route = workers + INK_FUSED_KEY_HELPER;
+#else
 #if !defined(INKLING_SDPA) || !defined(INKLING_DUAL_KV) || !defined(INK_SAT_BYTES) || !defined(INK_HEAD_CACHE)
 #error "The diagnostic helper requires compact cached heads and a separate V reader"
 #endif
-        if (get_arg_val<uint32_t>(grid.coord_offset + workers)) {
-            // Probe-only extension after the 72 owner coordinates. Each
-            // request grants exactly one full CB21 handoff to the helper.
+        const bool assisted = get_arg_val<uint32_t>(grid.coord_offset + workers);
+        constexpr unsigned route = workers + 1;
+#endif
+        if (assisted) {
+            // One credit grants two successive 16-tile slots. The writer
+            // issues the split transfers before publishing the completion.
             keys.reserve_back(32);
-            noc_semaphore_inc(grid.remote(workers + 1, get_semaphore(2 + (worker / 16) % 2)), 1);
+            noc_semaphore_inc(grid.remote(route, get_semaphore(key_route::signal + (worker / 16) % 2)), 1);
             if (plan.relative(i)) {
                 rel.reserve_back(4);
                 for (unsigned j = 0; j < 4; ++j) {
@@ -421,12 +434,18 @@ inline void sdpa_read(
                 }
                 noc_async_read_barrier();
             }
-            auto received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+            auto received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(key_route::signal));
             noc_semaphore_wait_min(received, i + 1);
             if (i + 1 == plan.count) {
                 noc_semaphore_set(received, 0);
             }
+#ifdef INK_FUSED_KEY_HELPER
+            // Each 16-tile advance wraps exactly at the 48-tile boundary.
+            keys.push_back(16);
+            keys.push_back(16);
+#else
             keys.push_back(32);
+#endif
             if (plan.relative(i)) {
                 rel.push_back(4);
             }
