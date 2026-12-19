@@ -513,6 +513,21 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   - The ">128K LSE combine defect" is not in the combine. sdpa_stats2 vs fp32 torch: chunk stats are right, and an
     empty chunk gets weight 0. The bias is one-call SDPA on long sparse masks (gain +0.8-1% at 2048 of 16-32K keys) on
     the whole-key path at or below 128K. It is in every measured KL. Known limit.
+- 21:2xZ MoE B=1 work closed (MoE agent; tt/moe/README.md, HOURS.md; last commit cb68581b2cf).
+  - moe_allf, every new default on vs all off, at context ~21: B=1 step 5.208 vs 5.296 ms (-0.088 ms/step), logits sha
+    equal.
+  - MoE program 83.8 -> 80.7 us against a 49.7 us DRAM floor. B=16 sha unchanged; the 1M build passes.
+  - Defaults RED2, UPUSH and W2UP_STAGE are bit-identical. FINAL2 (no gain) and NC1 (slower) were rejected.
+  - The largest gap left is the tail after the experts: 17.4 us with DRAM idle against a ~9 us chain floor, spread over
+    hops of at most 2.9 us each.
+  - Not done, each bounded at or below 0.06 ms/step except B:
+    - norm-after-up -0.056 (not bit-identical);
+    - weight ring 4: -0.03..-0.06 (+104 KB L1 per expert core);
+    - A.2: -0.01;
+    - A.6: -0.006;
+    - B (prefetch the next mixer's weights during the tail): <= -0.27 ms, ~-0.18 realistic, 12-14 h, blocked by L1
+      (bucket-1 residents 318.2 of 320 KB).
+  - The b1/32K DRAM-util figure in the status line (5.584 ms) predates these and is remeasured at the final config.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
