@@ -30,6 +30,10 @@ from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_p
 from models.demos.blackhole.deepseek_v41_flash.tt.spec_model import SpecRunner
 
 UBS = [int(x) for x in os.environ.get("QW_UBS", "1").split(",") if x.strip()]
+ROUTES_ON = os.environ.get("QW_ROUTES", "1") == "1"  # 0: natural routing (the router's own ids), no forced routes
+DIAG = (
+    os.environ.get("QW_DIAG", "0") == "1"
+)  # per mesh row / block row checks + a full arm with the other users' tokens changed
 ALT = int(os.environ.get("QW_ALT", "3"))
 SEEDS = int(os.environ.get("QW_SEEDS", "1"))
 WALLS = os.environ.get("QW_WALLS", "M,A,B1,B2,SRV_s,H_s").split(",")
@@ -73,10 +77,48 @@ def _diff(a, b):
     if torch.is_tensor(a) and torch.is_tensor(b):
         if a.shape != b.shape:
             return f"shape {tuple(a.shape)} vs {tuple(b.shape)}"
-        return int((a != b).sum())
+        n = int((a != b).sum())
+        if n and a.is_floating_point():
+            return [
+                n,
+                round(float((a.float() - b.float()).abs().max()), 6),
+                [round(x, 5) for x in a.reshape(-1)[:5].tolist()],
+                [round(x, 5) for x in b.reshape(-1)[:5].tolist()],
+            ]
+        return n
     if isinstance(a, (list, tuple)):
         return [_diff(x, y) for x, y in zip(a, b)]
     return None if a == b else f"{a} vs {b}"
+
+
+def _diag(*a):
+    try:
+        return _diag0(*a)
+    except Exception as e:  # noqa: BLE001 (diagnostics only)
+        return f"diag failed: {type(e).__name__}: {e}"
+
+
+def _diag0(lg, lg_ref, pk, pk_ref, rows, cols, Ub, n):
+    """per mesh row: logits PCC and bit equality of the live block rows, argmax of the logits (columns concatenated) against the pack's argmax
+    ids of both sides (checks the row selection), argmax equality per block row j"""
+    out = []
+    for r in range(rows):
+        a = torch.cat([lg[r * cols + c] for c in range(cols)], dim=-1)
+        b = torch.cat([lg_ref[r * cols + c] for c in range(cols)], dim=-1)
+        am, bm = a.argmax(-1), b.argmax(-1)
+        ids = pk[0][r * Ub : (r + 1) * Ub].reshape(-1)[: Ub * n].long() if torch.is_tensor(pk[0]) else None
+        ids_ref = pk_ref[0][r * Ub : (r + 1) * Ub].reshape(-1)[: Ub * n].long() if torch.is_tensor(pk_ref[0]) else None
+        out.append(
+            dict(
+                row=r,
+                pcc=round(D._pcc([a], [b]), 6),
+                bitexact=bool(torch.equal(a.view(torch.int32), b.view(torch.int32))),
+                argmax_eq_per_j=[bool(x) for x in (am == bm).tolist()],
+                logit_argmax_vs_pack=None if ids is None else bool(torch.equal(am, ids)),
+                ref_logit_argmax_vs_pack=None if ids_ref is None else bool(torch.equal(bm, ids_ref)),
+            )
+        )
+    return out
 
 
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
@@ -85,8 +127,7 @@ def _diff(a, b):
 @torch.no_grad()
 def test_qw292_bucket_ab(mesh_device):
     md = mesh_device
-    assert D.ROUTES, "MB_ROUTES"
-    Z = dict(np.load(D.ROUTES))
+    Z = dict(np.load(D.ROUTES)) if ROUTES_ON else {}
     out_dir = RP.OUT
     os.makedirs(out_dir, exist_ok=True)
     D._set_flags(None)
@@ -107,9 +148,9 @@ def test_qw292_bucket_ab(mesh_device):
     )
     Xw = torch.cat([X, X[:, :1].repeat(1, 8)], dim=1)[:, :8]
     routes = {}
-    for k, r in full.items():
+    for k, r in full.items() if ROUTES_ON else ():
         routes[("full", k)] = (D._Routes(md, r.dec, Z[f"off_k{k}_s0"]), None)
-    for Ub, rs in buckets.items():
+    for Ub, rs in buckets.items() if ROUTES_ON else ():
         for k, br in rs.items():
             routes[(Ub, k)] = (D._Routes(md, br.dec, _sub_routes(Z[f"off_k{k}_s0"], rows, U, Ub, br.n)), Ub)
     from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
@@ -194,8 +235,9 @@ def test_qw292_bucket_ab(mesh_device):
 
                 per_draw = {}
                 for s in range(SEEDS):
-                    routes[("full", k)][0].set(Z[f"off_k{k}_s{s}"])
-                    routes[(Ub, k)][0].set(_sub_routes(Z[f"off_k{k}_s{s}"], rows, U, Ub, n))
+                    if ROUTES_ON:
+                        routes[("full", k)][0].set(Z[f"off_k{k}_s{s}"])
+                        routes[(Ub, k)][0].set(_sub_routes(Z[f"off_k{k}_s{s}"], rows, U, Ub, n))
                     walls, checks, ref_f, ref_b = {"full": [], "bucket": []}, [], None, None
                     for i, v in enumerate(["full", "bucket"] * ALT):
                         x, xr, bs = (r, Xf, base) if v == "full" else (br, Xb, bb)
@@ -232,11 +274,30 @@ def test_qw292_bucket_ab(mesh_device):
                                 chk["logits_bitexact"] and chk["pack_equal"] and chk["served_greedy_equal"] is not False
                             )
                             ok_all &= chk["pass"]
+                            if DIAG:
+                                chk["diag"] = _diag(lg_s, ref_f[0], pk, ref_f[1], rows, cols, Ub, n)
                         checks.append(chk)
                         walls[v].append(w)
                         D._log(
                             f"QWB_ARM Ub={Ub} k={k} s={s} {json.dumps(chk, default=str)} walls {json.dumps({a: round(b, 4) for a, b in w.items()})}"
                         )
+                    if DIAG:
+                        dead = [i for i in range(Bf) if i not in set(phys.tolist())]
+                        Xp = Xf.clone()
+                        Xp[dead] = torch.randint(
+                            1000, 100000, (len(dead), n), generator=torch.Generator().manual_seed(11)
+                        )
+                        lg, pk, sg, _ = one(r, Xp, base)
+                        lg_s = _sel_logits(lg, rows, cols, U, Ub, n)
+                        dchk = dict(
+                            v="full_other_users_changed",
+                            logits_bitexact=D._eq(lg_s, ref_f[0]),
+                            logits_pcc=round(D._pcc(lg_s, ref_f[0]), 7),
+                            pack_diff=_diff(_sel_rows(pk, phys, Bf), ref_f[1]),
+                            diag=_diag(lg_s, ref_f[0], _sel_rows(pk, phys, Bf), ref_f[1], rows, cols, Ub, n),
+                        )
+                        checks.append(dchk)
+                        D._log(f"QWB_DIAG Ub={Ub} k={k} s={s} {json.dumps(dchk, default=str)}")
                     med = {v: {nm: statistics.median([w[nm] for w in walls[v]]) for nm in walls[v][0]} for v in walls}
                     per_draw[s] = dict(
                         walls=walls,

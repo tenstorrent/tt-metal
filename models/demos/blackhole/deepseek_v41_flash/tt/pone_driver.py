@@ -1309,6 +1309,14 @@ def _bucket_key(gen, U):
     sets = getattr(gen, "spec_bucket_sets", None)
     if not U or not sets or os.environ.get("DSV41_QW292_PLACE", "0") != "1":
         return None
+    sw = os.environ.get("DSV41_QW292_PLACE_FILE")
+    if sw:  # live switch (A/B inside one boot): a file holding 0 = the shipped placement
+        try:
+            with open(sw) as f_:
+                if f_.read().strip() == "0":
+                    return None
+        except OSError:
+            pass
     return gen.slots.bucket_after(U, sorted(sets) + [U])
 
 
