@@ -1,4 +1,4 @@
-Current item: Preserve ten fraction bits inside the shared decode expert | Started 2026-12-19T10:11:07Z | Next: Check B1 and multi-user activation transfers and GDP timing | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
+Current item: Parallelize three stream updates at the end of single-user GDP | Started 2026-12-19T10:15:14Z | Next: Test independent query release and staged attention reads | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2338,3 +2338,9 @@ reference/shared_format.py, .009 h CPU, .02 h design vs .05 h total estimate. 64
 Decode --wide-shared, .04 h implementation vs .18 h including device check. Round live rows to ten fraction bits once and double on-chip payload only between the shared activation and W2. Increase 32 × 32 × 64 bytes per user and layer, injection floor 1.33 µs × B per step at 32 parallel sources and 32 B/cycle, unchanged DRAM. 256 host mock configurations, identical control descriptors, peak B16 shared worker buffers 735360 bytes, remaining 48384. Check live allocations and layer goldens before combining with routed changes.
 
 10:13 UTC. First CPU suite caught a sweep serialization mismatch. A false option emits --no-wide-shared, which the one-sided flag rejected (112 errors). Added the explicit negative form to the launcher before any board test, keeping the option off by default. .009 h test attempt.
+
+#### 10:15 UTC • Single-user residual update
+
+17903c9cc81 passed 392 + 8 CPU checks after adding the negative argument form. 1797674990 (.0603 h, 76f6d64faf1). All nine schedules matched external routes on both legs. Feedback bracket 6.3108/6.3149 ms. Tail52, output52, both52, both48, both56, later52 and table52 changes in µs saved −62.05/−14.25/−11.05/−126.65/−46.35/−18.15/+.35. Table52 does not separate from the bracket noise. Drop all seven.
+
+Two idle cores can update separate residual pages after each GDP rank sum. 1797674242 measured 4.325 µs from receipt to completion. Perfect three-way scaling saves .092 ms over 32 GDP blocks. At .60 µs transfers, .44 µs control and 1.35 µs arithmetic, expect .051–.062 ms including staggering. Same arithmetic and DRAM, opt-in on the measured B1 setting. CPU 360 controls, 720 variants, eight negative cases, 1024 sanitizer schedules comparing 44040192 result bytes. 38 synthetic builds including eight byte-identical control pairs. Estimate .04 h integration plus .15 h device against 1797666547 stagger50 and isolated controls.

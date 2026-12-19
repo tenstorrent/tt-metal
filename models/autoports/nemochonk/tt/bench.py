@@ -585,6 +585,7 @@ def main():
             "sparse_waves_unmarked",
             "dsa_unmarked",
             "gdp_spare_unmarked",
+            "parallel_gains_unmarked",
             "early_qk_unmarked",
             "sampler",
             "shared_unmarked",

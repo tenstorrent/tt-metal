@@ -65,6 +65,7 @@ def main():
         "--mixed-replicas", action="store_true", help="Compare mixed W1 with and without replica columns"
     )
     parser.add_argument("--early-qk", type=int, choices=(1, 2), help="Split the B1 convolution around the W1 join")
+    parser.add_argument("--parallel-gains", type=int, choices=(1, 2), default=0, help="Split the B1 TP residual")
     parser.add_argument("--bank-profile", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
@@ -79,6 +80,10 @@ def main():
         args.mixed_replicas and args.gdp_readout == 3 and not (args.split_values or args.register_solve)
     ):
         parser.error("--early-qk requires --mixed-replicas --gdp-readout 3 and the standard solve")
+    if args.parallel_gains and not (
+        args.control and args.wide_fp32 and args.wide_retain == 6 and args.gdp_readout == 3 and not args.split_values
+    ):
+        parser.error("--parallel-gains requires --wide-fp32 --wide-retain 6 --control --gdp-readout 3")
     if args.register_solve and (args.gdp_readout != 3 or not args.control or GDP.round_compact):
         parser.error("--register-solve requires --gdp-readout 3 --control and standard sources")
     args.rebalance |= args.defer_w2
@@ -141,6 +146,7 @@ def main():
                     layer.wide.retain_mode = 0
                     layer.stage.defer_w2 = False
                     layer.stage.early_qk = 0
+                    layer.stage.parallel_gains = 0
                     layer.stage.early_gate = layer.stage.pipelined = False
                     base, x0, y0 = layer.bind(b, 0, res, out)
                     base()
@@ -149,6 +155,7 @@ def main():
                     layer.stage.early_gate = args.early_gate
                     layer.stage.pipelined = args.pipelined
                 layer.wide.retain_mode = args.wide_retain
+                layer.stage.parallel_gains = args.parallel_gains
                 layer.stage.defer_w2 = args.defer_w2
                 layer.stage.early_qk = args.early_qk if args.early_qk and replicas else 0
                 layer.stage.readout_mode = args.gdp_readout | (4 if args.register_solve else 0)

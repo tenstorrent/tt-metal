@@ -64,6 +64,7 @@ class GDP:
     single_row = False
     single_notify = 0
     early_qk = 0
+    parallel_gains = 0
     single_release = 0
     defer_w2 = True
     readout_mode = 0
@@ -575,6 +576,25 @@ class Mixer(stream._BankStreamOp):
             if early_qk:
                 writer.defines = [*writer.defines, qk_flag]
                 sems.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, gate_cores, 0))
+            if not indexer and self.stage.parallel_gains:
+                from .gdp.parallel import add_helpers
+
+                assert early is not None and self.stage.compact and not (split or self.head_waves)
+                workers = add_helpers(
+                    self.stage.parallel_gains,
+                    b,
+                    self.wide,
+                    res,
+                    b.sites[site][0],
+                    update,
+                    out,
+                    participants.merge(fragment[0].core_ranges),
+                    kernels,
+                    extra,
+                )
+                # Helpers wait at their own semaphore 2 for the TP join.
+                assert sems[1].id == 2
+                sems[1] = ttnn.SemaphoreDescriptor(2, ttnn.CoreType.WORKER, participants.merge(workers), 0)
             if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(

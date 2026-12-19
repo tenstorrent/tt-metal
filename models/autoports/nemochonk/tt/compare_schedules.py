@@ -14,6 +14,8 @@ GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
 
 MODES = (
     *GDP_SPARE,
+    "parallel_gains",
+    "parallel_gains_unmarked",
     "early_qk",
     "early_qk_unmarked",
     "em_notify",
@@ -78,6 +80,15 @@ MODES = (
 
 
 def plan(mode, batch, contexts):
+    if mode in ("parallel_gains", "parallel_gains_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Parallel gains require standard B1")
+        return [
+            ("control", {}),
+            ("one_port", {"M.parallel_gains": 1}),
+            *((f"two_ports_{t}", {"M.parallel_gains": 2, "E.ahead": (t * 1000, 80, 2)}) for t in (50, 49, 48)),
+            ("repeat", {}),
+        ]
     if mode in ("early_qk", "early_qk_unmarked"):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Early QK requires the standard B1 program")
@@ -730,6 +741,14 @@ def run(model, args, replay, *, sampler=None):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
+    if args.compare_schedules in ("parallel_gains", "parallel_gains_unmarked"):
+        if not model.stagger_input or any(
+            layer.stage.parallel_gains or layer.wide.retain_mode != 6
+            for c, layer in zip(model.pattern, model.layers, strict=True)
+            if c == "M"
+        ):
+            raise ValueError("Parallel gains need --stagger-input and retained mode 6")
+        check_spares(model, stagger=True)
     if args.compare_schedules in ("early_qk", "early_qk_unmarked"):
         if not model.stagger_input:
             raise ValueError("Early QK needs --stagger-input")
@@ -780,6 +799,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_startup_unmarked",
                 "batch_front_unmarked",
                 "gdp_spare_unmarked",
+                "parallel_gains_unmarked",
                 "early_qk_unmarked",
                 "sampler",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):

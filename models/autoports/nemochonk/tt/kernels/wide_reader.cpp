@@ -98,6 +98,20 @@ void kernel_main() {
     noc_semaphore_wait_min(ready, 4);
     clock.mark(4);
     noc_semaphore_set(ready, 0);
+#ifdef NEMO_PARALLEL_GAINS
+    // The same TP completion that releases CB4 locally permits the two
+    // helpers to read their four pages from this site's receive slots.
+    static_assert(workers == 32 && MIXER == 6);
+#ifdef NEMO_SUBSTEP
+    constexpr uint32_t first = 4 + workers + MIXER;
+#else
+    constexpr uint32_t first = 3 + workers + MIXER;
+#endif
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto xy = get_arg_val<uint32_t>(first + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(2)), 1);
+    }
+#endif
 #ifdef MOE
     cb_reserve_back(4, 16);
     cb_push_back(4, 16);
@@ -121,9 +135,20 @@ void kernel_main() {
 #endif
     cb_pop_front(10, 3);
     clock.mark(7);
+#ifdef NEMO_PARALLEL_GAINS
+    noc_async_atomic_barrier();
+#endif
 #if defined(NEMO_SUBSTEP) && !defined(MOE)
+#ifdef NEMO_PARALLEL_GAINS
+    // W1 already counted all 32 arrivals on this core's semaphore 2.
+    // Marker 6 records local completion. Marker 5 includes both helpers.
+    cb_wait_front(15, 1);
+    clock.mark(6);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), workers + 2);
+#else
     // Marker 7 precedes the compute tail. CB12 is the final packed output.
     cb_wait_front(12, 9);
+#endif
     clock.mark(5);
 #endif
 }

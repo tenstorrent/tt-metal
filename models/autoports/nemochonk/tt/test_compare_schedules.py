@@ -40,6 +40,26 @@ class Compare(unittest.TestCase):
                 pass
             layers[-1].rebalance = False
 
+    def test_parallel_gains(self):
+        pattern = "M-" * 4 + "*EM" * 28
+        layers = [
+            SimpleNamespace(dual=True, ahead=(50000, 80, 2), stage=SimpleNamespace(parallel_gains=0)) for _ in pattern
+        ]
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for mode in ("parallel_gains", "parallel_gains_unmarked"):
+            for batch, length in ((16, 32768), (1, 1048576)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [length])
+            cases = schedules.plan(mode, 1, [32768])
+            self.assertEqual(cases[0][1], cases[-1][1])
+            for (_, changes), trial, lead in zip(cases, (0, 1, 2, 2, 2, 0), (50, 50, 50, 49, 48, 50), strict=True):
+                with schedules.apply(model, changes):
+                    for kind, layer in zip(pattern, layers, strict=True):
+                        self.assertEqual(layer.stage.parallel_gains, trial if kind == "M" else 0)
+                        self.assertEqual(layer.ahead, ((lead if kind == "E" else 50) * 1000, 80, 2))
+                self.assertFalse(any(layer.stage.parallel_gains for layer in layers))
+                self.assertTrue(all(layer.ahead == (50000, 80, 2) for layer in layers))
+
     def test_early_qk(self):
         pattern = "M-" * 4 + "*EM" * 28
         layers = []
