@@ -272,29 +272,31 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 }
                 schedule[1 + slot] = expert;
                 matrix[32 * slot] = record[8 + k];
+#ifdef INK_MOE_FOLD
+                matrix[32 * slot + 31] = 1;
+#endif
             }
         } else {
 #endif
-            uint32_t seen[4] = {};
+#ifdef INK_MOE_FOLD
+            // One sorted slot per three selected tokens. Keep a
+            // packed vector of 1-based row IDs at the end of its scale row.
+            uint32_t cursors[128] = {};
             for (uint32_t row = 0; row < rows; ++row) {
                 const auto record = storage + 256 + row * 16;
                 for (uint32_t k = 0; k < 8; ++k) {
-                    const uint32_t e = record[k];
-                    seen[e >> 5] |= 1u << (e & 31);
+                    ++cursors[record[k]];
                 }
             }
-            // Sort once for all rows. The last wave may have unused slots.
             uint32_t count = 0;
-            uint32_t slots[128];
-            for (uint32_t i = 0; i < 128; ++i) {
-                if (seen[i >> 5] & (1u << (i & 31))) {
-                    slots[i] = count;
-                    schedule[1 + count++] = i;
+            for (uint32_t expert = 0; expert < 128; ++expert) {
+                const unsigned groups = (cursors[expert] + 2) / 3;
+                cursors[expert] = count * 3;
+                for (unsigned g = 0; g < groups; ++g) {
+                    schedule[1 + count++] = expert;
                 }
             }
-#ifdef INK_MOE_TRIM
             schedule[129] = (count - 1) % 8 + 1;
-#endif
             while (count % 8) {
                 schedule[1 + count++] = 0;
             }
@@ -302,9 +304,45 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             for (uint32_t row = 0; row < rows; ++row) {
                 const auto record = storage + 256 + row * 16;
                 for (uint32_t k = 0; k < 8; ++k) {
-                    matrix[slots[record[k]] * 32 + row] = record[8 + k];
+                    const unsigned pos = cursors[record[k]]++;
+                    const unsigned slot = pos / 3;
+                    const unsigned lane = pos % 3;
+                    matrix[32 * slot + lane] = record[8 + k];
+                    matrix[32 * slot + 31] = matrix[32 * slot + 31] | ((row + 1) << (5 * lane));
                 }
             }
+#else
+        uint32_t seen[4] = {};
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto record = storage + 256 + row * 16;
+            for (uint32_t k = 0; k < 8; ++k) {
+                const uint32_t e = record[k];
+                seen[e >> 5] |= 1u << (e & 31);
+            }
+        }
+        // Sort once for all rows. The last wave may have unused slots.
+        uint32_t count = 0;
+        uint32_t slots[128];
+        for (uint32_t i = 0; i < 128; ++i) {
+            if (seen[i >> 5] & (1u << (i & 31))) {
+                slots[i] = count;
+                schedule[1 + count++] = i;
+            }
+        }
+#ifdef INK_MOE_TRIM
+        schedule[129] = (count - 1) % 8 + 1;
+#endif
+        while (count % 8) {
+            schedule[1 + count++] = 0;
+        }
+        schedule[0] = count / 8;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto record = storage + 256 + row * 16;
+            for (uint32_t k = 0; k < 8; ++k) {
+                matrix[slots[record[k]] * 32 + row] = record[8 + k];
+            }
+        }
+#endif
 #ifdef INK_MOE_ROUTE
         }
         const uint32_t bytes = 1024 + schedule[0] * 1024;
@@ -393,7 +431,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
             const auto scale = matrix + 32 * (wave * 8 + stripe / 9);
             for (uint32_t row = 0; row < 32; ++row) {
+#ifdef INK_MOE_FOLD
+                const uint32_t value = row < 3 ? scale[row] : 0;
+#else
                 const uint32_t value = scale[row];
+#endif
                 const uint32_t offset = (row / 16) * 512 + (row % 16) * 16;
 #pragma GCC unroll 16
                 for (uint32_t j = 0; j < 16; ++j) {

@@ -115,6 +115,7 @@ def check(
     mask_low=False,
     parts=(),
     signed_w13=False,
+    fold=False,
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -158,6 +159,8 @@ def check(
             baseline = None
             for version in variants:
                 flags = () if version == "base" else tuple(version.split("+"))
+                if fold:
+                    flags = (*flags, "FOLD")
                 if signed_w13:
                     flags = (*flags, "SIGNED_W13")
                 if precise_situ:
@@ -221,7 +224,11 @@ def check(
                 if rows == 1:
                     phase_times(timing, flags)
                 else:
-                    wave_times(timing, dev_ids[0].unique().numel(), flags)
+                    if fold:
+                        slots = int(((dev_ids[0].flatten().bincount() + 2) // 3).sum())
+                    else:
+                        slots = dev_ids[0].unique().numel()
+                    wave_times(timing, slots, flags)
                 if baseline is None:
                     baseline = (partials, record)
                 else:
@@ -266,7 +273,10 @@ def main():
         help="Compare + separated diagnostics to the early dual-reader baseline, e.g. PUSH PUSH+ROUTE",
     )
     ap.add_argument("--signed-w13", action="store_true")
+    ap.add_argument("--fold", action="store_true")
     args = ap.parse_args()
+    if args.fold and (args.planes != 8 or args.mask_low or args.parts or args.fine_a or args.expert_sum):
+        ap.error("--fold requires ordinary high-only expert masks")
     if args.signed_w13 and not all(int(v[-1]) in (2, 3) for v in args.parts or (str(args.expert_sum),)):
         ap.error("--signed-w13 requires W13 quarters in sum mode 2 or 3")
     if args.parts and (args.expert_sum or args.fine_a or args.planes != 8 or args.modes != ["XA"]):
@@ -356,6 +366,7 @@ def main():
                 args.mask_low,
                 args.parts,
                 args.signed_w13,
+                args.fold,
             )
     finally:
         ttnn.close_mesh_device(mesh)

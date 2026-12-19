@@ -15,6 +15,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #ifdef INK_MOE_PLANES
 #include "planes.hpp"
+#ifdef INK_MOE_FOLD
+#include "fold.hpp"
+#endif
 #endif
 #ifdef INK_MOE_OUTER
 #include "precision.hpp"
@@ -220,27 +223,39 @@ inline void compute(uint32_t worker) {
         const uint32_t live = wave + 1 == waves ? tail : 8;
         if (worker < 9 * live) {
 #endif
-#ifdef INK_MOE_WRITER_ROWS
+#if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
+#if defined(INK_MOE_PUSH) || !defined(INK_MOE_TRIM) || !defined(INK_MOE_LOW_A) || !defined(INK_MOE_LOW_X)
+#error "Folded decode needs trimmed ordered stripes with both activation terms"
+#endif
+            const unsigned code = count.read_tile_value<uint32_t>(0, 64 + wave * 8 + worker / 9);
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
-                gate_and_up<51>();
-#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
-            } else if (split_w13(worker)) {
-                // Both weight streams have the same BF16 tile format.
-                reconfig_data_format<SrcOrder::Reverse>(0, 51);
-                matmul_block_init(0, 51);
-                tile_regs_acquire();
-                project_into<0, 51, 8>(0);
-                project_into<0, 48, 24>(1);
-#endif
-            } else
-#endif
-            {
-#ifdef INK_MOE_W13
-                gate_and_up<48, 24>();
-#else
-                gate_and_up<1>();
-#endif
+                fold::narrow_gate<51>(code);
+            } else {
+                fold::narrow_gate<1>(code);
             }
+#else
+#ifdef INK_MOE_WRITER_ROWS
+        if (worker < 9 * INK_MOE_WRITER_ROWS) {
+            gate_and_up<51>();
+#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
+        } else if (split_w13(worker)) {
+            // Both weight streams have the same BF16 tile format.
+            reconfig_data_format<SrcOrder::Reverse>(0, 51);
+            matmul_block_init(0, 51);
+            tile_regs_acquire();
+            project_into<0, 51, 8>(0);
+            project_into<0, 48, 24>(1);
+#endif
+        } else
+#endif
+        {
+#ifdef INK_MOE_W13
+            gate_and_up<48, 24>();
+#else
+            gate_and_up<1>();
+#endif
+        }
+#endif
 #ifdef INK_MOE_LOW_X
             ink_residual_tile<false>(0);
             ink_residual_tile<false>(1);
@@ -281,12 +296,16 @@ inline void compute(uint32_t worker) {
 #elif defined(INK_MOE_PUSH)
             activation.wait_front(pushed);
 #else
-            activation.wait_front(72);
+        activation.wait_front(72);
 #endif
-        tile_regs_acquire();
-        if (wave != 0) {
-            load_scalar_tile<49>(0);
-        }
+#if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
+        fold::narrow_down(wave, waves, live);
+        activation.pop_front(72);
+#else
+            tile_regs_acquire();
+            if (wave != 0) {
+                load_scalar_tile<49>(0);
+            }
 #ifdef INK_MOE_PLANES
         init_precise<47, 48>();
 #else
@@ -307,6 +326,7 @@ inline void compute(uint32_t worker) {
         } else {
             store_tiles<49>();
         }
+#endif
     }
 #ifdef INK_MOE_OUTER
     count.pop_front(1);

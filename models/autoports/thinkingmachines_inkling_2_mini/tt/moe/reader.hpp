@@ -89,6 +89,11 @@ inline void reader(
     };
 #ifdef INK_MOE_OUTER
     auto* records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr());
+#ifdef INK_MOE_FOLD
+    for (unsigned i = 0; i < waves * 8; ++i) {
+        records[64 + i] = schedule[256 + 32 * i + 31];
+    }
+#endif
     for (uint32_t i = 0; i < waves; ++i) {
         const uint32_t expert = schedule[1 + i * 8 + expert_row];
         records[2 + i * 2] = records[512 + expert * 2];

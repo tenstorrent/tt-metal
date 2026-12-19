@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// Three selected tokens, each with eight high K-lanes and one
+// unmasked low term. A single 32x32 matmul forms all 27 partials.
+namespace ink::moe::fold {
+inline unsigned length(unsigned code) { return code >> 10 ? 3 : code >> 5 ? 2 : 1; }
+inline unsigned row(unsigned code, unsigned i) { return ((code >> (5 * i)) & 31) - 1; }
+
+#ifdef TRISC_PACK
+// A 32-bit word contains two adjacent BF16 coefficients. Keep one
+// coefficient from each K octave in the corresponding matrix row.
+template <bool Compact>
+__attribute__((noinline)) void expand(
+    const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, unsigned code, unsigned tiles) {
+    constexpr unsigned vl = 8;
+    const auto zeros = __riscv_vmv_v_x_u32m2(0, vl);
+    const auto cols = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
+    auto mask = [&](unsigned p) {
+        auto keep = __riscv_vmseq_vx_u32m2_b16(cols, p / 2, vl);
+        return __riscv_vmerge_vxm_u32m2(zeros, p % 2 ? 0xffff0000u : 0xffffu, keep, vl);
+    };
+    const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
+    const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
+    for (unsigned t = 0; t < length(code); ++t) {
+        const unsigned input = Compact ? t : row(code, t);
+        const unsigned base = (t >> 1) * 256 + (t & 1) * 64;
+        for (unsigned off = 0; off < tiles * 512; off += 512) {
+            for (unsigned f = 0; f < 256; f += 128) {
+                const uint32_t* p = src + off + f + 8 * input;
+                uint32_t* q = dst + off + f;
+                const auto v = __riscv_vle32_v_u32m2(p, vl);
+                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+                auto put = [&](unsigned k, vuint32m2_t m) {
+                    __riscv_vse32_v_u32m2(q + base + 8 * k, __riscv_vand_vv_u32m2(v, m, vl), vl);
+                };
+                put(0, m0);
+                put(1, m1);
+                put(2, m2);
+                put(3, m3);
+                put(4, m4);
+                put(5, m5);
+                put(6, m6);
+                put(7, m7);
+                __riscv_vse32_v_u32m2(q + 320 + 8 * t, lo, vl);
+            }
+        }
+    }
+}
+
+inline vfloat32m4_t add(vfloat32m4_t a, vfloat32m4_t b) { return __riscv_vfadd_vv_f32m4(a, b, 16); }
+inline vfloat32m4_t load(const float* p) { return __riscv_vle32_v_f32m4(p, 16); }
+inline vfloat32m4_t reduce(const float* p) {
+    auto a = add(load(p), load(p + 16));
+    auto b = add(load(p + 32), load(p + 48));
+    auto c = add(load(p + 64), load(p + 80));
+    auto d = add(load(p + 96), load(p + 112));
+    return add(add(a, b), add(c, d));
+}
+__attribute__((noinline)) void gate(
+    const float* __restrict__ src, float* __restrict__ dest, unsigned code, unsigned first) {
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        for (unsigned t = 0; t < length(code); ++t) {
+            const unsigned base = (t >> 1) * 512 + (t & 1) * 128;
+            for (unsigned f = 0; f < 512; f += 256) {
+                const float* p = src + ch * 1024 + f;
+                float* q = dest + ch * 1024 + f + 16 * (first + t);
+                auto v = reduce(p + base);
+                auto lo = load(p + 640 + 16 * t);
+                __riscv_vse32_v_f32m4(q, v, 16);
+                __riscv_vse32_v_f32m4(q + 512, lo, 16);
+            }
+        }
+    }
+}
+__attribute__((noinline)) void accumulate(
+    const float* __restrict__ src, float* __restrict__ dest, unsigned offset, unsigned t) {
+    const unsigned base = (t >> 1) * 512 + (t & 1) * 128;
+    for (unsigned f = 0; f < 512; f += 256) {
+        auto v = reduce(src + base + f);
+        auto lo = load(src + 640 + f + 16 * t);
+        float* q = dest + offset + f;
+        auto sum = add(load(q), add(v, lo));
+        __riscv_vse32_v_f32m4(q, sum, 16);
+    }
+}
+inline void clear(float* out, unsigned words) {
+    const auto zero = __riscv_vfmv_v_f_f32m4(0, 16);
+    for (unsigned i = 0; i < words; i += 16) {
+        __riscv_vse32_v_f32m4(out + i, zero, 16);
+    }
+}
+#endif
+
+template <bool Compact, unsigned Group, unsigned Columns, unsigned W>
+inline void product(uint32_t addr, unsigned code, unsigned weight, unsigned dst) {
+    DataflowBuffer x(60);
+    x.reserve_back(Group);
+#ifdef TRISC_PACK
+    expand<Compact>(
+        reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(x.get_write_ptr() << 4), code, Group);
+#else
+    (void)addr;
+    (void)code;
+#endif
+    x.push_back(Group);
+    x.wait_front(Group);
+    matmul_block_k<true>(60, W, 0, weight, dst, 0, Columns, 1, Group, Group, Columns);
+    x.pop_front(Group);
+}
+
+// Wait for the actual L1 write, then hand the tile address to PACK.
+// The caller retires the scratch after the RVV reads.
+template <unsigned Pages>
+inline uint32_t capture() {
+    DataflowBuffer tmp(61);
+    tile_regs_commit();
+    tmp.reserve_back(Pages);
+    tile_regs_wait();
+    pack_reconfig_data_format(61);
+    for (unsigned i = 0; i < Pages; ++i) {
+        pack_tile(i, 61);
+    }
+    tile_regs_release();
+    tmp.push_back(Pages);
+    tmp.wait_front(Pages);
+    return tmp.get_tile_address(0);
+}
+inline void gate_ready(unsigned code, unsigned first) {
+    [[maybe_unused]] uint32_t addr = capture<2>();
+#ifdef TRISC_PACK
+    gate(
+        reinterpret_cast<const float*>(addr),
+        reinterpret_cast<float*>(DataflowBuffer(62).get_write_ptr() << 4),
+        code,
+        first);
+#else
+    (void)code;
+    (void)first;
+#endif
+    DataflowBuffer(61).pop_front(2);
+}
+inline void restore() {
+    DataflowBuffer ready(62);
+    ready.push_back(2);
+    ready.wait_front(2);
+    tile_regs_acquire();
+    reconfig_data_format_srca(62);
+    copy_init(62);
+    copy_tile(62, 0, 0);
+    copy_tile(62, 1, 1);
+    ready.pop_front(2);
+}
+
+#ifndef INK_MOE_RESIDENT
+template <unsigned W>
+inline void narrow_gate(unsigned code) {
+    DataflowBuffer(62).reserve_back(2);
+    const auto addr = DataflowBuffer(0).get_tile_address(0);
+    DataflowBuffer weights(W);
+    reconfig_data_format<SrcOrder::Reverse>(60, W);
+    matmul_block_init<true>(60, W, 0, 1, 1, 8);
+    tile_regs_acquire();
+    for (unsigned half = 0; half < 2; ++half) {
+        for (unsigned k = 0; k < 72; k += 8) {
+            weights.wait_front(8);
+            product<false, 8, 1, W>(addr + 2048 * k, code, 0, half);
+            weights.pop_front(8);
+        }
+    }
+    gate_ready(code, 0);
+    restore();
+}
+inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
+    DataflowBuffer meta(50), wt(48), out(16);
+    const auto addr = DataflowBuffer(47).get_tile_address(0);
+    if (!wave) {
+        out.reserve_back(1);
+#ifdef TRISC_PACK
+        clear(reinterpret_cast<float*>(out.get_write_ptr() << 4), 1024);
+#endif
+    }
+    reconfig_data_format<SrcOrder::Reverse>(60, 48);
+    matmul_block_init<true>(60, 48, 0, 1, 1, 3);
+    for (unsigned slot = 0; slot < live; ++slot) {
+        const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
+        wt.wait_front(9);
+        tile_regs_acquire();
+        for (unsigned k = 0; k < 9; k += 3) {
+            product<true, 3, 1, 48>(addr + 2048 * (9 * slot + k), code, k, 0);
+        }
+        wt.pop_front(9);
+        [[maybe_unused]] uint32_t src = capture<1>();
+#ifdef TRISC_PACK
+        for (unsigned t = 0; t < length(code); ++t) {
+            accumulate(
+                reinterpret_cast<const float*>(src),
+                reinterpret_cast<float*>(out.get_write_ptr() << 4),
+                16 * row(code, t),
+                t);
+        }
+#endif
+        DataflowBuffer(61).pop_front(1);
+    }
+    if (wave + 1 == waves) {
+        out.push_back(1);
+    }
+}
+#endif
+}  // namespace ink::moe::fold

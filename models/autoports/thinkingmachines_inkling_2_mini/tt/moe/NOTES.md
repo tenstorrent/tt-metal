@@ -103,6 +103,13 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:54 | Batch eight RHS masks, subtract signed W13 quarters | 0.11 | 0.044 | Five-controller native builds passed narrow and wide. FP64 signed controls at 1/8/72 tiles recovered the original outputs exactly. |
 | 23:58 | Isolate left-oriented sparse products and strided activation transpose | 0.10 | 0.041 | 100 host tile permutations and native builds passed. |
 
+## Attempts on 19 December 2026
+
+| Start UTC | Work | Estimate h | Actual h | Outcome |
+|---|---|---:|---:|---|
+| 00:07 | b5f804934f sparse RHS narrow timings | 0.04 | 0.018 | All 20 schedule comparisons passed on five visits. B16 median fell from 4573 to 1435 µs, B1 rose from 140 to 243 µs. |
+| 00:08 | Folded lanes for narrow W13 and W2 | 0.23 | 0.084 | 724 schedule tables and 192 exact sparse host contractions passed. Five RISC builds passed and all five instruction streams match when disabled. |
+
 ### Device results on 8f3296e606b
 
 A frozen 1×4 diagnostic ran all 72 workers and traced each of visits 0, 5, 18, 23 and 47 on micro_fp32. The diagnostic includes reading a redundant 10.62 MB of input per chip, the output and timing writes, and dispatch. Each row matched all selected expert IDs from BF16-input CPU routing. Maximum route weight difference was 0.000522. Each batch shared a prefix with the next. All shared TP sums matched bit for bit.
@@ -640,3 +647,13 @@ Test a sign correction for additive accumulation bias with --expert-sum 3 --sign
 ### Sparse left-oriented controls
 
 Run --sparse in the dot comparison to replace full tile masks with nonzero-row updates on each RHS. In the left-oriented case the two added variants consume an already transposed activation, or fuse the transpose into masking via a strided load. Compare each variant against the full mask of the same orientation, including padded zero rows. The 72-tile inner loop has a 27.31 µs HiFi4 floor and 13.65 µs HiFi2 floor. An additional 10.6 MB of unmasked weight reads costs at least 20.7 µs per launch and is not amortized across repeated rows in this diagnostic.
+
+### Sparse weight mask, narrow results
+
+With eight masked high and low lanes and ordinary XA at b5f804934f, both optimized schedules matched the reference device routes and all output bits in all comparisons at visits 0/5/18/23/47. At B16 the weight mask reduced the stage median 4573→1435 µs and full trace median 4644→1509 µs. W13 in the first visit took 170.5 µs per wave before arrival of the activation, versus 635.8 µs. At B1 the sparse weights cost 243 µs per stage against 140 µs for input masks because the latter skip all unused token rows. Retain single-token input masking.
+
+### Folding three tokens into each W13 and W2 group
+
+INK_MOE_FOLD is a separate --fold narrow experiment. Group up to three tokens per expert, leaving expert IDs in ascending order and increasing token IDs within a group. For each selected token multiply eight high rows with disjoint K modulo eight lanes and a single unmasked low row. Reduce the eight FP32 results by a balanced tree. SiTU uses the recovered high and low sums and applies the route weight once. W2 uses the same expansion and reduction. Its PACK controller adds each recovered dot directly to the token's FP32 stripe. This changes the accumulation order relative to serial masks. Require raw bit equality across batches and the corresponding wide fold before use.
+
+Across 444 B16 slabs from the first 12 short visits, mean requested expert slots rise from 44.90 to 62.14 in 8.19 waves. Across 256 slabs from the first two 2048-token visits those counts rise from 47.61 to 64.18 in 8.48 waves. Each full wave requires 63 µs for weight reads and 10.24 µs for matrix work at peak. The nominal DRAM floor is about 0.49–0.51 ms per B16 visit. The initial target is 0.8 ms. CB60 uses 24 BF16 tiles. CB61 and CB62 stage two FP32 tiles each.

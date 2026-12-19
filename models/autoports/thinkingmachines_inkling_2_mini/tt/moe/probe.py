@@ -80,9 +80,22 @@ def program(
     x, *weights, out = tensors
     coords, cores = workers(72)
     assert 1 <= rows <= 32
+    copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if "FOLD" in diagnostic:
+        if (
+            capture
+            or mask_low
+            or fine_a
+            or expert_sum
+            or {"PUSH", "CACHE", "AHEAD", "W13", "WEIGHT_MASK"}.intersection(diagnostic)
+            or planes != 8
+            or not writer_rows
+        ):
+            raise ValueError("Folded rows need sorted, trimmed XA and ordinary high masks")
+        copies = (*copies, 62)
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
-        unpack_to_dest_fp32=(*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES,
+        unpack_to_dest_fp32=copies,
         math_approx_mode=False,
     )
     factor = []
@@ -103,6 +116,8 @@ def program(
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if "FOLD" in diagnostic:
+        scratch.extend(buffer(cores, i, ttnn.float32, 2) for i in (61, 62))
     if capture:
         if (
             planes != 8
