@@ -251,6 +251,7 @@ class MeshLayout:
         self.cfg_rows: int | None = None
         self.ag_chunk_rows = 0  # rows_full_mm's fused all-gather matmul on fixed row chunks of this many rows (0: all)
         self.mmrs_rows = True  # matmul_sum on the row-split residual by the fused matmul + row reduce-scatter
+        self.rows_ag = True  # rows_full_ag: an MoE layer's rows from its split linear's all-gather matmul
         self._gathered: dict = {}
         # the fused matmul + reduce-scatter's permanent L1 counter arrays, made while L1 holds nothing else: made at
         # first use they would sit below whatever L1 buffers are live then and cap later ops' circular buffers
@@ -343,14 +344,31 @@ class MeshLayout:
             s._gathered = (xc, o)
         return xc
 
+    def rows_full_ag(self, xn: ttnn.Tensor, lin: MagiLinear) -> ttnn.Tensor | None:
+        """In place of rows_full(xn) for a sublayer whose first consumer of the gathered rows is `lin` (one modality,
+        no bias): an all-to-all rows -> columns and lin's fused all-gather matmul (the gather under the matmul); the
+        gathered rows are the matmul's gather buffer, lin's result is left in lin (`MagiLinear.forward` returns it
+        when called with the returned rows). The returned rows are the CCL manager's persistent ping-pong buffer: not
+        to be freed, valid until the next all-gather matmul of that buffer shape but one. None where it does not
+        apply (then rows_full)."""
+        if not (self.rows_ag and self.tp > 1 and lin.num_modality == 1 and lin.bias is None
+                and not self.ag_chunk_rows):  # fmt: skip
+            return None
+        xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
+        y, rows = self.ag_matmul(xc, lin.weight.data, lin.compute, gathered=True)
+        ttnn.deallocate(xc)
+        lin._gathered = (rows, y)
+        return rows
+
     def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24,
                   chunk_sizes: list[int] | None = None, swiglu_mode=ttnn.experimental.SwigluMode.Off,
-                  cfg_rows: int | None = None) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+                  cfg_rows: int | None = None, gathered: bool = False):  # fmt: skip
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
         all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it).
         `chunk_sizes`: the output's columns as separate tensors of these widths (a list). `swiglu_mode`: a SwiGLU of
         w's tile-pair-interleaved [gate | up] columns fused (output N / 2 wide). `cfg_rows`: xc is a row chunk of
-        that many rows: their config (blocking)."""
+        that many rows: their config (blocking). `gathered`: (the product, the gather buffer holding the gathered x).
+        """
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
@@ -368,7 +386,8 @@ class MeshLayout:
             force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=mux_buffers,
             chunks=len(chunk_sizes) if chunk_sizes else 1, chunk_sizes=chunk_sizes or [], swiglu_mode=swiglu_mode,
             dtype=ttnn.bfloat16)  # fmt: skip
-        return outs if chunk_sizes else outs[0]
+        out = outs if chunk_sizes else outs[0]
+        return (out, buf) if gathered else out
 
     def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute, dim: int = 3) -> ttnn.Tensor:
         """Sum over TP of x @ w (x [1, 1, R, K_local], w this device's [K_local, N] rows of a row-parallel weight),
