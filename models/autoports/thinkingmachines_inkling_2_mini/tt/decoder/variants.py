@@ -21,6 +21,8 @@ VARIANTS = (
     "INK_POST_CTRL",
     "INK_POST_WO",
     "INK_COMPACT_PLAIN_MOE",
+    "INK_PLAIN_EXPERTS_24",
+    "INK_PLAIN_EXPERTS_30",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
     "INK_BYTE_WINDOW",
@@ -300,6 +302,7 @@ def expert_schedule(variant):
     return tuple(k for k in variant if k not in skip)
 
 
+PLAIN_BANKS = {"INK_PLAIN_EXPERTS_24": 24, "INK_PLAIN_EXPERTS_30": 30}
 ORDERED_BANKS = {"INK_ORDERED_EXPERTS_6": 6, "INK_ORDERED_EXPERTS_12": 12}
 
 
@@ -600,6 +603,18 @@ def visit_schedule(variant, visit):
         variant = tuple(k for k in variant if k != "INK_POST_RESIDENT")
         if visit >= paired_visits(variant):
             variant += late
+    plain = PLAIN_BANKS.keys() & set(variant)
+    if plain:
+        required = {"INK_MIXED_CACHE", "INK_PAIR_SIX", "INK_MOE_FOLD", "INK_MOE_PLANES"}
+        if (
+            len(plain) != 1
+            or not required.issubset(variant)
+            or {"INK_POST_EXPERT", "INK_COMPACT_PLAIN_MOE"}.intersection(variant)
+        ):
+            raise ValueError("Use one expert cutoff within the four compact KV banks")
+        # This changes only the arithmetic over existing high and low
+        # operands. Keep the physical layout and compact KV correction.
+        plain_limit = PLAIN_BANKS[next(iter(plain))]
     ordered = ORDERED_BANKS.keys() & set(variant)
     if ordered:
         if len(ordered) != 1:
@@ -622,6 +637,11 @@ def visit_schedule(variant, visit):
             if "INK_MOE_SINGLE" not in variant:
                 restore += ("INK_MOE_WEIGHT_MASK", "INK_MOE_SEPARATE_LOW", "INK_MOE_WIDE_LOAD")
         variant = (*(k for k in variant if k not in drop), *(k for k in restore if k not in variant))
+    if plain:
+        if visit >= plain_limit:
+            plain.update(EXPERT_MASKS)
+            plain.add("INK_MOE_ROWSEND")
+        variant = tuple(k for k in variant if k not in plain)
     if "INK_COMPACT_PLAIN_MOE" in variant and "INK_MIXED_CACHE" not in variant:
         raise ValueError("A distinct middle expert path requires mixed KV")
     if {"INK_POST_WO", "INK_POST_CTRL", "INK_POST_EXPERT"}.intersection(variant):

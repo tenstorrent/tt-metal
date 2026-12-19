@@ -89,6 +89,12 @@ for _name in (
         CASES[f"{_name}_order{_n}"] = (*CASES[_name], f"INK_ORDERED_EXPERTS_{_n}")
 
 
+for _end in (24, 30, 36):
+    for _stages, _extra in (("base", ()), ("proj", ("INK_POST_CTRL", "INK_POST_WO"))):
+        _cut = () if _end == 36 else (f"INK_PLAIN_EXPERTS_{_end}",)
+        CASES[f"mixed12_late{_end}_{_stages}"] = (*CASES["mixed12_scaled_order12"], *_cut, *_extra)
+
+
 class Fixture:
     def __init__(self, mesh, name, layers):
         self.name = name

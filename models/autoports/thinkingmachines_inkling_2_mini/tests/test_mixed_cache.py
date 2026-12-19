@@ -54,6 +54,33 @@ class MixedCache(unittest.TestCase):
                 self.assertNotIn("INK_MOE_SEPARATE_LOW", single)
                 self.assertEqual("INK_MOE_CACHE" in single, i < 12)
 
+    def test_expert_suffix(self):
+        flags = (
+            *self.base,
+            "INK_PAIR_SIX",
+            "INK_ORDERED_EXPERTS_12",
+            "INK_PROMPT_SLOTS",
+            "INK_MOE_PLANES",
+            "INK_MOE_FOLD",
+            "INK_MOE_ROWSEND",
+            "INK_WIDE_FOLD_DOWN",
+            "INK_WIDE_FOLD_DUO",
+        )
+        for n in (24, 30):
+            trial = (*flags, f"INK_PLAIN_EXPERTS_{n}")
+            for i in range(48):
+                use = visit_schedule(trial, i)
+                self.assertEqual(cache_planes(use, i), cache_planes(flags, i))
+                self.assertEqual("INK_MOE_SEPARATE_LOW" in use, i < 12)
+                self.assertEqual("INK_MOE_FOLD" in use, 12 <= i < n)
+                self.assertEqual("INK_WIDE_FOLD_DUO" in use, 12 <= i < n)
+                self.assertEqual("INK_MOE_PLANES" in use, i < n)
+                self.assertEqual("INK_MOE_ROWSEND" in use, 12 <= i < n)
+                self.assertEqual("INK_BYTE_KV" in use, 12 <= i < 36)
+            for key in ("INK_POST_EXPERT", "INK_COMPACT_PLAIN_MOE", f"INK_PLAIN_EXPERTS_{54-n}"):
+                with self.assertRaises(ValueError):
+                    visit_schedule((*trial, key), 34)
+
     def test_independent_boundaries(self):
         flags = (*self.base, "INK_PAIR_SIX", "INK_ORDERED_EXPERTS_6", "INK_PROMPT_SLOTS", "INK_MOE_FOLD")
         for i in range(48):

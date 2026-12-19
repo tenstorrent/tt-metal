@@ -1,4 +1,4 @@
-Current item: check staged device model and async accounting against the integrated run | started 2026-12-19 04:14:33 UTC | next: rank largest sustained costs by cache bank | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: separate late expert precision from attention storage | started 2026-12-19 04:17:22 UTC | next: check first-exchange scores and full-context replay timings | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2693,3 +2693,184 @@ Device .0213 h. All eight output comparisons exact, including an unaligned 2039-
 **Worker accounting.** The smoke test estimates prefill share by summing request times, which overlaps across simultaneous clients. Measure prefill entries and returns, decode submission intervals, actual active rows and maximum cache length on the worker instead. Estimate .10 h implementation, .025 h CPU tests, up to ~180 MiB at four million steps. Forecast under 0.1% recording overhead against a 15 ms step, benchmark on CPU first. Enable only when explicitly collecting timings. No text, IDs, seeds or page tables in this stream. Export the same current counters for synchronization, also after each completed prefill. Validate end-to-end with the next serving selection and its 22 API checks.
 
 **Worker timing validation.** The 36-byte worker record took 1.762 µs on average for 200,000 calls on this filesystem with four CPU positions and a fresh layout every 32 calls. All 193750 uninterrupted intervals were recovered using a real QB2 calibration table. Three CPU tests passed, covering incomplete files, count selection, context position after feedback and negative residuals. Estimated cost 0.012% at 15 ms, 144 MB per four million steps. Reader and writer are standalone here. No serving behavior change. The residual estimate includes sampler, queue overhead and differences between the workload and a linear interpolation of per-bucket device times at the longest active context. Prefill intervals include any time blocked on an earlier submission.
+
+### Integrated faster mixed-cache profile at 1ba3bf043c8
+
+Device .08745 h. At B1 32K, block mixing and QKV decreased from 7.510 to 3.795 ms and the total from 20.547 to 16.070 ms, with the same physical capacity. All 15 shared and 15 restored measurements agreed with their solo checks. All three suffix pages were exact. Signed routing and folded experts throughout gave mean KL .010238, p95 .025487 and 97.02% top-1 on 436 positions. Do not promote over 643740188b9. Timings for 128/4096/32768 prompt rows were .1604/3.0245/26.2266 s. The two-task scheduling model with 12 widths at 1/2/4/8/16 users projects 23.30/16.34/14.27/12.32/10.72 hours for 100 tasks, 4-user p90 2459 s. At 8 users 49 would exceed 3000 s. Keep concurrency 4 as the leading option.
+
+**Late expert arithmetic.** The measured six-visit banks with folded experts at 24–29 and 30–35 cost 1.806 and 1.816 seconds each in expert work on the same 32K prefix. The two subsequent banks use ordinary high and low products and cost .591 and .586 s each. Keep attention storage and all early arithmetic fixed. Test ordinary products after the fourth and fifth banks, predicting ~2.44 and 1.22 s savings respectively. Also test retaining precise output and gate products on the last two banks independently of this change. No weight conversion. The earlier full middle-bank substitution first changed a SWE set at visit 13 and is excluded. Estimate .055 h to prepare, .07 h device, require the same accuracy checks before using it.
+
+<details><summary>Full integrated experiment and per-bank timing at 1ba3bf043c8</summary>
+
+
+## Faster mixed-cache experiment at 1ba3bf043c8
+
+The 9232-page pool has 12 expanded, 24 compact and 12 ordinary visits. Signed scaled QKV and router, folded expert accumulation through the first 36 visits, compact head rows, pairwise input sharing, resident ordinary attention.
+
+### Shared prefixes
+
+The second table under each decode heading gives measured time, useful DRAM time and excess time in microseconds.
+
+| Batch | Cached tokens | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 13.2120 | 5.0150 | 37.96% |
+| 1 | 4,096 | 14.0112 | 5.2176 | 37.24% |
+| 1 | 32,768 | 16.0696 | 5.9058 | 36.75% |
+| 2 | 128 | 20.4811 | 6.8277 | 33.34% |
+| 2 | 4,096 | 21.6200 | 7.7850 | 36.01% |
+| 2 | 32,768 | 25.3309 | 8.2126 | 32.42% |
+| 4 | 128 | 27.1848 | 9.2478 | 34.02% |
+| 4 | 4,096 | 31.2241 | 10.4860 | 33.58% |
+| 4 | 32,768 | 38.1851 | 11.7222 | 30.70% |
+| 8 | 128 | 35.8293 | 12.7349 | 35.54% |
+| 8 | 4,096 | 41.5295 | 13.3062 | 32.04% |
+| 8 | 32,768 | 57.3765 | 18.0958 | 31.54% |
+| 16 | 128 | 48.9734 | 15.5646 | 31.78% |
+| 16 | 4,096 | 60.8528 | 18.6201 | 30.60% |
+| 16 | 32,768 | 92.5095 | 28.1138 | 30.39% |
+
+| Batch | Cached tokens | Block mixes + gates + QKV | Attention + O | TP sums + conv | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3790 / 1157 / 2633 | 3064 / 361 / 2703 | 818 / 6 / 812 | 4847 / 3041 / 1806 | 693 / 450 / 243 |
+| 1 | 4,096 | 3795 / 1157 / 2638 | 3826 / 563 / 3262 | 854 / 6 / 848 | 4848 / 3041 / 1807 | 689 / 450 / 238 |
+| 1 | 32,768 | 3795 / 1157 / 2638 | 5866 / 1252 / 4614 | 880 / 6 / 874 | 4850 / 3041 / 1808 | 679 / 450 / 229 |
+| 2 | 128 | 6754 / 1157 / 5598 | 4377 / 379 / 3998 | 941 / 12 / 929 | 7700 / 4830 / 2870 | 709 / 450 / 259 |
+| 2 | 4,096 | 6754 / 1157 / 5597 | 5389 / 784 / 4604 | 900 / 12 / 888 | 7869 / 5382 / 2488 | 708 / 450 / 258 |
+| 2 | 32,768 | 6742 / 1157 / 5585 | 9473 / 2161 / 7312 | 890 / 12 / 878 | 7501 / 4433 / 3068 | 726 / 450 / 276 |
+| 4 | 128 | 9169 / 1157 / 8012 | 5051 / 416 / 4635 | 1215 / 23 / 1192 | 10990 / 7202 / 3789 | 759 / 450 / 309 |
+| 4 | 4,096 | 9174 / 1157 / 8018 | 8679 / 1227 / 7453 | 1218 / 23 / 1195 | 11360 / 7629 / 3730 | 793 / 450 / 343 |
+| 4 | 32,768 | 9173 / 1157 / 8016 | 16778 / 3979 / 12799 | 1252 / 23 / 1229 | 10172 / 6113 / 4059 | 810 / 450 / 360 |
+| 8 | 128 | 11141 / 1157 / 9984 | 5254 / 490 / 4764 | 1795 / 46 / 1749 | 16758 / 10592 / 6166 | 881 / 450 / 431 |
+| 8 | 4,096 | 11141 / 1157 / 9984 | 11727 / 2111 / 9616 | 1934 / 46 / 1888 | 15921 / 9542 / 6379 | 807 / 450 / 356 |
+| 8 | 32,768 | 11139 / 1157 / 9982 | 28003 / 7616 / 20387 | 1803 / 46 / 1757 | 15579 / 8827 / 6752 | 854 / 450 / 403 |
+| 16 | 128 | 13053 / 1157 / 11896 | 6563 / 637 / 5926 | 3119 / 92 / 3026 | 25467 / 13228 / 12239 | 772 / 450 / 322 |
+| 16 | 4,096 | 13056 / 1157 / 11899 | 18164 / 3879 / 14284 | 3221 / 92 / 3129 | 25526 / 13041 / 12485 | 885 / 450 / 435 |
+| 16 | 32,768 | 13049 / 1157 / 11892 | 50598 / 14889 / 35708 | 3180 / 92 / 3088 | 24669 / 11525 / 13144 | 1015 / 450 / 564 |
+
+### Restored final positions
+
+| Batch | Cached tokens | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 127 | 13.2403 | 5.0149 | 37.88% |
+| 1 | 4,095 | 13.7193 | 5.2176 | 38.03% |
+| 1 | 32,767 | 15.8117 | 5.9057 | 37.35% |
+| 2 | 127 | 20.4949 | 6.9207 | 33.77% |
+| 2 | 4,095 | 21.3689 | 7.5906 | 35.52% |
+| 2 | 32,767 | 25.1395 | 8.2437 | 32.79% |
+| 4 | 127 | 27.5611 | 9.7215 | 35.27% |
+| 4 | 4,095 | 29.6564 | 10.5947 | 35.73% |
+| 4 | 32,767 | 36.9573 | 12.2975 | 33.27% |
+| 8 | 127 | 36.3303 | 13.5114 | 37.19% |
+| 8 | 4,095 | 39.8815 | 13.6948 | 34.34% |
+| 8 | 32,767 | 56.4161 | 19.1843 | 34.01% |
+| 16 | 127 | 49.1284 | 16.9775 | 34.56% |
+| 16 | 4,095 | 58.3434 | 18.2153 | 31.22% |
+| 16 | 32,767 | 91.1867 | 29.4276 | 32.27% |
+
+| Batch | Cached tokens | Block mixes + gates + QKV | Attention + O | TP sums + conv | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 127 | 3796 / 1157 / 2639 | 3016 / 361 / 2655 | 820 / 6 / 815 | 4853 / 3041 / 1812 | 755 / 450 / 305 |
+| 1 | 4,095 | 3794 / 1157 / 2637 | 3538 / 563 / 2974 | 785 / 6 / 779 | 4840 / 3041 / 1799 | 763 / 450 / 313 |
+| 1 | 32,767 | 3800 / 1157 / 2643 | 5625 / 1252 / 4374 | 766 / 6 / 760 | 4848 / 3041 / 1807 | 773 / 450 / 323 |
+| 2 | 127 | 6769 / 1157 / 5612 | 4329 / 379 / 3950 | 908 / 12 / 897 | 7738 / 4923 / 2814 | 751 / 450 / 301 |
+| 2 | 4,095 | 6767 / 1157 / 5610 | 5126 / 784 / 4341 | 863 / 12 / 851 | 7809 / 5188 / 2622 | 805 / 450 / 355 |
+| 2 | 32,767 | 6767 / 1157 / 5610 | 9236 / 2161 / 7076 | 838 / 12 / 827 | 7488 / 4464 / 3024 | 810 / 450 / 360 |
+| 4 | 127 | 9170 / 1157 / 8013 | 4939 / 415 / 4524 | 1142 / 23 / 1119 | 11423 / 7676 / 3747 | 888 / 450 / 437 |
+| 4 | 4,095 | 9170 / 1157 / 8013 | 6994 / 1226 / 5768 | 1244 / 23 / 1221 | 11460 / 7738 / 3722 | 789 / 450 / 338 |
+| 4 | 32,767 | 9174 / 1157 / 8017 | 15084 / 3979 / 11105 | 1147 / 23 / 1124 | 10618 / 6688 / 3929 | 936 / 450 / 485 |
+| 8 | 127 | 11139 / 1157 / 9982 | 5127 / 489 / 4639 | 1742 / 46 / 1696 | 17452 / 11370 / 6082 | 870 / 450 / 419 |
+| 8 | 4,095 | 11140 / 1157 / 9983 | 10088 / 2111 / 7977 | 1636 / 46 / 1590 | 15997 / 9931 / 6066 | 1021 / 450 / 571 |
+| 8 | 32,767 | 11140 / 1157 / 9983 | 26281 / 7616 / 18665 | 1680 / 46 / 1633 | 16322 / 9915 / 6407 | 994 / 450 / 544 |
+| 16 | 127 | 13047 / 1157 / 11890 | 6214 / 635 / 5579 | 2604 / 92 / 2512 | 26293 / 14643 / 11650 | 970 / 450 / 520 |
+| 16 | 4,095 | 13048 / 1157 / 11892 | 16748 / 3879 / 12869 | 2649 / 92 / 2557 | 24886 / 12637 / 12248 | 1012 / 450 / 562 |
+| 16 | 32,767 | 13046 / 1157 / 11889 | 49137 / 14889 / 34248 | 2619 / 92 / 2527 | 25313 / 12839 / 12474 | 1071 / 450 / 621 |
+
+### Tokens 0 + 128
+
+Uninstrumented 0.160418 s, 1.226% useful FPU utilization. The second replay took 0.156916 s, with 0.155167 s between stage clocks. Maximum marker 1.446 µs. Maximum rank spread 0.0512 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 82.7020 | 1.3107 | 34.3571 | 48.3449 |
+| front_qkv | 29.1503 | 0.4723 | 1.5787 | 27.5716 |
+| attention | 17.9407 | 0.0159 | 0.1111 | 17.8296 |
+| mlp_mix | 9.3987 | 0.0238 | 0.5551 | 8.8435 |
+| project | 6.8170 | 0.1430 | 0.3686 | 6.4483 |
+| mlp_tp_conv | 4.3619 | 0.0000 | 0.2246 | 4.1372 |
+| attn_tp_conv | 4.1076 | 0.0000 | 0.2062 | 3.9014 |
+| other | 0.6890 | 0.0015 | 0.4513 | 0.2377 |
+
+### Tokens 0 + 4,096
+
+Uninstrumented 3.024472 s, 2.214% useful FPU utilization. The second replay took 3.024125 s, with 2.985713 s between stage clocks. Maximum marker 1.451 µs. Maximum rank spread 1.0954 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 1500.3507 | 41.9430 | 83.3460 | 1417.0047 |
+| front_qkv | 634.4552 | 15.1130 | 17.5343 | 616.9210 |
+| attention | 429.0787 | 4.5763 | 3.6204 | 424.5023 |
+| project | 173.3717 | 4.5756 | 1.8432 | 168.7961 |
+| mlp_mix | 93.1097 | 0.7626 | 16.0402 | 77.0695 |
+| mlp_tp_conv | 78.9737 | 0.0000 | 7.0874 | 71.8863 |
+| attn_tp_conv | 74.1451 | 0.0000 | 6.4976 | 67.6475 |
+| other | 2.2287 | 0.0015 | 0.9372 | 1.2915 |
+
+### Tokens 4,096 + 2,048
+
+Uninstrumented 1.543119 s, 2.250% useful FPU utilization. The second replay took 1.541180 s, with 1.521437 s between stage clocks. Maximum marker 1.443 µs. Maximum rank spread 1.3987 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 749.4209 | 20.9715 | 38.3410 | 711.0799 |
+| front_qkv | 317.2456 | 7.5565 | 8.7671 | 308.4785 |
+| attention | 244.2581 | 3.5166 | 1.9456 | 240.7415 |
+| project | 86.7016 | 2.2878 | 0.9216 | 84.4138 |
+| mlp_mix | 46.5810 | 0.3813 | 8.0201 | 38.5609 |
+| mlp_tp_conv | 38.9923 | 0.0000 | 3.5450 | 35.4473 |
+| attn_tp_conv | 37.1225 | 0.0000 | 3.2501 | 33.8724 |
+| other | 1.1154 | 0.0015 | 0.4686 | 0.6468 |
+
+### Tokens 0 + 32,768
+
+Uninstrumented 26.226605 s, 2.344% useful FPU utilization. The second replay took 26.212334 s, with 25.864540 s between stage clocks. Maximum marker 1.509 µs. Maximum rank spread 3.4335 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 11969.1434 | 335.5443 | 604.4826 | 11364.6608 |
+| attention | 5441.9977 | 115.4947 | 35.3313 | 5326.5030 |
+| front_qkv | 5075.5135 | 120.9040 | 140.2741 | 4935.2394 |
+| project | 1387.4997 | 36.6048 | 14.7456 | 1350.8949 |
+| mlp_mix | 744.9179 | 6.1008 | 128.3213 | 616.5967 |
+| mlp_tp_conv | 630.5601 | 0.0000 | 56.7173 | 573.8429 |
+| attn_tp_conv | 597.0736 | 0.0000 | 51.9987 | 545.0749 |
+| other | 17.8340 | 0.0015 | 7.4978 | 10.3362 |
+
+### Tokens 32,768 + 2,048
+
+Uninstrumented 1.793034 s, 2.465% useful FPU utilization. The second replay took 1.791877 s, with 1.767494 s between stage clocks. Maximum marker 1.453 µs. Maximum rank spread 1.8177 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 748.3278 | 20.9715 | 46.8480 | 701.4799 |
+| attention | 490.9383 | 13.0067 | 2.6337 | 477.9316 |
+| front_qkv | 317.2869 | 7.5565 | 8.7671 | 308.5198 |
+| project | 86.7030 | 2.2878 | 0.9216 | 84.4152 |
+| mlp_mix | 46.5814 | 0.3813 | 8.0201 | 38.5613 |
+| mlp_tp_conv | 39.2797 | 0.0000 | 3.5450 | 35.7347 |
+| attn_tp_conv | 37.2612 | 0.0000 | 3.2501 | 34.0112 |
+| other | 1.1153 | 0.0015 | 0.4686 | 0.6467 |
+
+### 32K bank breakdown in milliseconds
+
+| Visits | front_qkv | sliding | project | attn_tp_conv | mlp_mix | experts | mlp_tp_conv | global | Total ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0–5 | 602.224 | 287.099 | 200.119 | 75.978 | 88.779 | 1768.180 | 78.565 | 389.709 | 3490.653 |
+| 6–11 | 621.868 | 287.144 | 200.196 | 75.713 | 49.648 | 1787.232 | 79.093 | 389.620 | 3490.514 |
+| 12–17 | 636.718 | 393.784 | 200.268 | 75.013 | 55.158 | 1801.627 | 79.606 | 400.997 | 3643.171 |
+| 18–23 | 660.129 | 393.766 | 200.228 | 74.215 | 128.073 | 1813.272 | 79.147 | 400.922 | 3749.752 |
+| 24–29 | 673.861 | 393.777 | 200.142 | 73.935 | 133.980 | 1805.865 | 79.061 | 400.922 | 3761.543 |
+| 30–35 | 659.977 | 393.785 | 200.187 | 73.613 | 128.136 | 1815.920 | 79.835 | 400.900 | 3752.353 |
+| 36–41 | 568.326 | 276.497 | 93.223 | 73.529 | 99.979 | 590.730 | 77.520 | 178.236 | 1958.041 |
+| 42–47 | 652.410 | 276.550 | 93.137 | 75.076 | 61.164 | 586.319 | 77.732 | 178.291 | 2000.680 |
+
+</details>
