@@ -5,7 +5,8 @@ side with emit_rm) per arm, with kf_tail's FPF weight state emulated as the serv
 first arm (the 0.29.1 front), traced us per call.
 
 Env: MHCP_OUT (json dir), MHCP_T (token rows, default 4,6,8,12,16,24), MHCP_ARMS (default fpf,fz), MHCP_N (calls per trace, 20),
-MHCP_REPS (timed replays, 7), MHCP_SEEDS (data seeds per T, default 2), MHCP_SIM=1 (ttsim: no trace, bits only).
+MHCP_REPS (timed replays, 7), MHCP_SEEDS (data seeds per T, default 2), MHCP_SIM=1 (ttsim: no trace, bits only), MHCP_STRESS=n
+(n rounds of both fronts per later arm, each output compared with the first arm's).
 The catalog env of the served B is expected in the process env (the job passes it). With TT_METAL_DEVICE_PROFILER=1 the profiler
 is read after every timed arm.
 """
@@ -25,6 +26,7 @@ REPS = int(os.environ.get("MHCP_REPS", "7"))
 SEEDS = int(os.environ.get("MHCP_SEEDS", "2"))
 SIM = os.environ.get("MHCP_SIM") == "1"
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
+STRESS = int(os.environ.get("MHCP_STRESS", "0"))  # rounds of the stress loop per arm after the first (0 = off)
 
 _FPF = {
     "DSV41_KF_TAIL_FPF": "1",
@@ -207,6 +209,18 @@ def part_mhc(md, res):
                                 os.path.join(OUT, f"diff_T{T}_{arm}_s{si}.pt"),
                             )
                 r = {"defer": CD.enabled(T), "bits": bits}
+                if STRESS and refs and arm != MHC_ARMS[0]:
+                    # stress loop: STRESS rounds of both fronts on alternating seeds, every output compared with the first arm's
+                    bad_n = 0
+                    for it in range(STRESS):
+                        si = it % len(dsel)
+                        cur["x"], cur["p"] = dsel[si]
+                        (pre, post, comb), h, rm = ffn()
+                        outs = [host(t) for t in (pre, post, comb, h, rm)]
+                        (pre, post, comb), h = attn()
+                        outs += [host(t) for t in (pre, post, comb, h)]
+                        bad_n += any(not torch.equal(a, b) for a, b in zip(refs[si], outs))
+                    r["stress"] = {"rounds": STRESS, "mismatches": bad_n}
                 if not SIM:
                     cur["x"], cur["p"] = dsel[0]
                     r["attn_front_us"] = traced_us(md, attn)

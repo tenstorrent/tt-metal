@@ -74,7 +74,7 @@ def front_job(mhc, T):
         return None
     wt = mhc._wt(plan, bf16=False)
     NW = 4 * plan.TPJ
-    fz = mhc_pre.fzmhc_flags(plan.G, ff, mhc_pre.mhc_front_xfirst(), False, False)
+    fz = mhc_pre.fzmhc_flags(plan.G, ff, mhc_pre.mhc_front_xfirst(), False, False, T)
     KS = (
         2 if fz and fz["gs"] and plan.G >= 2 else 1
     )  # DSV41_FZMHC gs: the twin projection cores (the next S cores) get the same blocks

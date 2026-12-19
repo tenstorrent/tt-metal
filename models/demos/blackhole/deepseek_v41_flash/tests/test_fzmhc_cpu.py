@@ -157,7 +157,14 @@ def emulate_fz(T, xs=True, gs=True):
 
 
 def test_flag_default_off(monkeypatch):
-    for k in ("DSV41_FZMHC", "DSV41_FZMHC_XS", "DSV41_FZMHC_GS", "DSV41_FZMHC_AE", "DSV41_FZMHC_GS_G"):
+    for k in (
+        "DSV41_FZMHC",
+        "DSV41_FZMHC_XS",
+        "DSV41_FZMHC_GS",
+        "DSV41_FZMHC_AE",
+        "DSV41_FZMHC_GS_G",
+        "DSV41_FZMHC_TMAX",
+    ):
         monkeypatch.delenv(k, raising=False)
     assert MP.fzmhc_flags(2, True, False, False, False) is None
     monkeypatch.setenv("DSV41_FZMHC", "1")
@@ -176,6 +183,10 @@ def test_flag_default_off(monkeypatch):
     monkeypatch.setenv("DSV41_FZMHC_GS_G", "3")
     assert MP.fzmhc_flags(2, True, False, False, False)["gs"] is False
     assert MP.fzmhc_flags(3, True, False, False, False)["gs"] is True
+    assert MP.fzmhc_flags(6, True, False, False, False, 16) is not None
+    assert MP.fzmhc_flags(6, True, False, False, False, 24) is None  # DSV41_FZMHC_TMAX default 16
+    monkeypatch.setenv("DSV41_FZMHC_TMAX", "24")
+    assert MP.fzmhc_flags(6, True, False, False, False, 24) is not None
     monkeypatch.setenv("DSV41_FZMHC_XS", "0")
     monkeypatch.setenv("DSV41_FZMHC_AE", "0")
     assert MP.fzmhc_flags(4, True, False, False, False) == {"xs": False, "gs": True, "ae": False}
@@ -243,7 +254,7 @@ def test_fpf_job_twins(monkeypatch):
         assert sorted(kft_fpf.front_job(M(), T)["bases"]) == sorted(AVAIL[:40])  # gs off by default: no twins
     monkeypatch.setenv("DSV41_FZMHC_GS", "1")
     assert sorted(kft_fpf.front_job(M(), 4)["bases"]) == sorted(AVAIL[:40])  # one group: no twins
-    for T in (6, 8, 12, 16, 24):
+    for T in (6, 8, 12, 16):
         b = kft_fpf.front_job(M(), T)["bases"]
         assert sorted(b) == sorted(AVAIL[:80])
         assert all(b[AVAIL[40 + r]] == b[AVAIL[r]] == r * 16 for r in range(40))

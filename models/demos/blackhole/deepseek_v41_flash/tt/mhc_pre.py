@@ -118,7 +118,7 @@ def mhcpost_flags(T, TL, emit_rm, ff):
     }
 
 
-def fzmhc_flags(G, ff, xf, wbank, wbf16):
+def fzmhc_flags(G, ff, xf, wbank, wbf16, T=None):
     """fz_mhc lane switches (call time, default off; bit-identical to the stock front: same tiles in the same L1 places, same compute):
     DSV41_FZMHC=1 turns on, for the FRONT_FAST reader in the stock order with fp32 interleaved weights:
       xs (DSV41_FZMHC_XS, default 1): the x gather issued on two NoCs (face 0 by the projection reader, face 1 by the projection writer)
@@ -130,9 +130,13 @@ def fzmhc_flags(G, ff, xf, wbank, wbf16):
           prefetch inside the call_post, which costs more than the front gains at B=8;
       ae (DSV41_FZMHC_AE, default 1): the collapse cores build A before the x rows arrive, and the norm exchange takes the mhcpost
           unicast path (DSV41_MHCPOST_XCH=2) when the catalog leaves it off.
+    DSV41_FZMHC_TMAX (default 16): fronts with more token rows keep the stock program (40-layer B=16 k=5, T=24: +0.08 ms per round
+    with FZ although the front alone is faster on one chip; not understood yet).
     -> dict or None."""
     e = os.environ.get
     if e("DSV41_FZMHC", "0") != "1" or not ff or xf or wbank or wbf16:
+        return None
+    if T is not None and T > int(e("DSV41_FZMHC_TMAX", "16")):
         return None
     return {
         "xs": e("DSV41_FZMHC_XS", "1") == "1",
@@ -192,7 +196,7 @@ def mhc_mixes_cn(
     avail = [(cx, cy) for cy in range(gy) for cx in range(4, gx)]
     lp0 = os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
     ff0 = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp0
-    fz = fzmhc_flags(G, ff0, ff0 and mhc_front_xfirst(), wbank, wbf16)
+    fz = fzmhc_flags(G, ff0, ff0 and mhc_front_xfirst(), wbank, wbf16, T)
     if fz and resident is None:
         # without the FPF buffer (drafter fronts) twins would double the DRAM weight stream (2.6 MB) that bounds those fronts
         fz["gs"] = False
