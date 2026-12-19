@@ -99,3 +99,102 @@ ALWI void untilize_all_blocks_from_dfb(DFBOut& dfb_out, DFBOutRm& dfb_out_rm, co
     pack_untilize_uninit(dfb_out_rm.get_id());
 }
 #endif
+
+#ifdef FP32_SFPU_AFFINE
+#include "api/compute/sfpu_binary_bcast.h"
+
+/*
+ * Apply exact FP32 SFPU affine `(x * gamma + beta)` across `block_size` tiles from `src_dfb`
+ * into `out_dfb`. Callers handle wait_front / reserve_back / pop_front / push_back and
+ * pack_reconfig_data_format(out_dfb). `param_index(tile_in_block)` maps the local tile index
+ * to the gamma/beta tile index (local for streaming large-tensor, global for row-cached compact).
+ */
+template <typename ParamIndexFn>
+ALWI void apply_fp32_sfpu_gamma_beta_affine_block(
+    uint32_t src_dfb,
+    uint32_t gamma_dfb,
+    uint32_t beta_dfb,
+    uint32_t out_dfb,
+    uint32_t block_size,
+    ParamIndexFn&& param_index) {
+    constexpr uint32_t data_dst = 0;
+    constexpr uint32_t gamma_dst = 1;
+    constexpr uint32_t beta_dst = 2;
+    reconfig_data_format_srca(src_dfb);
+    copy_init(src_dfb);
+    sfpu_mul_bcast_row_init();
+    for (uint32_t tile_in_block = 0; tile_in_block < block_size; ++tile_in_block) {
+        const uint32_t param_tile = param_index(tile_in_block);
+        tile_regs_acquire();
+        copy_tile(src_dfb, tile_in_block, data_dst);
+        reconfig_data_format_srca(src_dfb, gamma_dfb);
+        copy_init(gamma_dfb);
+        copy_tile(gamma_dfb, param_tile, gamma_dst);
+        reconfig_data_format_srca(gamma_dfb, beta_dfb);
+        copy_init(beta_dfb);
+        copy_tile(beta_dfb, param_tile, beta_dst);
+        sfpu_mul_bcast_row(data_dst, gamma_dst);
+        sfpu_add_bcast_row(data_dst, beta_dst);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(data_dst, out_dfb);
+        tile_regs_release();
+        reconfig_data_format_srca(beta_dfb, src_dfb);
+        copy_init(src_dfb);
+    }
+}
+
+/*
+ * Apply exact FP32 SFPU single-parameter affine (`x * gamma` when `IsGamma == true`, else
+ * `x + beta`) two tiles at a time across `block_size` tiles from `src_dfb` into `out_dfb`.
+ */
+template <bool IsGamma, typename ParamIndexFn>
+ALWI void apply_fp32_sfpu_single_affine_block(
+    uint32_t src_dfb, uint32_t param_dfb, uint32_t out_dfb, uint32_t block_size, ParamIndexFn&& param_index) {
+    constexpr uint32_t data0_dst = 0;
+    constexpr uint32_t data1_dst = 1;
+    constexpr uint32_t param0_dst = 2;
+    constexpr uint32_t param1_dst = 3;
+    reconfig_data_format_srca(src_dfb);
+    copy_init(src_dfb);
+    if constexpr (IsGamma) {
+        sfpu_mul_bcast_row_init();
+    } else {
+        sfpu_add_bcast_row_init();
+    }
+    for (uint32_t tile_in_block = 0; tile_in_block < block_size; tile_in_block += 2) {
+        const bool has_second_tile = tile_in_block + 1 < block_size;
+        tile_regs_acquire();
+        copy_tile(src_dfb, tile_in_block, data0_dst);
+        if (has_second_tile) {
+            copy_tile(src_dfb, tile_in_block + 1, data1_dst);
+        }
+        reconfig_data_format_srca(src_dfb, param_dfb);
+        copy_init(param_dfb);
+        copy_tile(param_dfb, param_index(tile_in_block), param0_dst);
+        if (has_second_tile) {
+            copy_tile(param_dfb, param_index(tile_in_block + 1), param1_dst);
+        }
+        if constexpr (IsGamma) {
+            sfpu_mul_bcast_row(data0_dst, param0_dst);
+            if (has_second_tile) {
+                sfpu_mul_bcast_row(data1_dst, param1_dst);
+            }
+        } else {
+            sfpu_add_bcast_row(data0_dst, param0_dst);
+            if (has_second_tile) {
+                sfpu_add_bcast_row(data1_dst, param1_dst);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(data0_dst, out_dfb);
+        if (has_second_tile) {
+            pack_tile(data1_dst, out_dfb);
+        }
+        tile_regs_release();
+        reconfig_data_format_srca(param_dfb, src_dfb);
+        copy_init(src_dfb);
+    }
+}
+#endif
