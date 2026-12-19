@@ -15659,6 +15659,32 @@ JIT's flags (riscv-tt-elf-g++, 2D and 1D routing, 7 classes, 0 warnings). lint_r
 - FABRIC_1D lines, the 1D default (unpaced), same node: q_gdn_out bf16 2048 / 4096 598.5 / 1208.6, bf8 360.5 / 737.5
   (the 1D CCL_PACE=32 arms were refused by the same check; pacing 1D lines is not measured: stays off).
 
+**On the transposed fused AG (int-v e3a143587c9 + the fix = 979e5e344e9; Galaxy 296966 / 296991, a09u02).** GCL6's
+transposed plans move 48 of the 143 2D picks (21 transposed multicast on lines, all paced: the 2D audit differs from
+int-v only by XAG_PACE on the 55 line-multicast cases).
+- 100 k consumer race under FABRIC_2D with the transposed plan forced (CCL_TR=2; offline every case is a transposed
+  multicast fused plan): bf8x_fused, nat_fused, go16_1c, bf8x_go, qkv16_1024, both axes, consumers on NoC0 and NoC1:
+  10 records, 1 M producer calls, 0 bad words, PCC >= 0.999994, comparator checks 1. test_fabric_2d 30 / 30.
+- ABBA (a / CCL_TR=0 a / CCL_F2D=0 a / tt a / tt b / CCL_F2D=0 b / CCL_TR=0 b / b), us, pick / untransposed / the
+  head's route / tt's best (16 of the 18 lines' picks transposed; bf8 q_gdn_out / q_gdn_in S 1024 untransposed):
+
+  | cell | pick | CCL_TR=0 | CCL_F2D=0 | tt | pick / tt |
+  |---|---|---|---|---|---|
+  | g3l8 bf16 1024 / 2048 / 4096 | 239.2 / 477.8 / 1002.8 | 248.7 / 501.3 / 1004.5 | 300.1 / 562.3 / 1081.5 | 325.4 / 636.7 / 1215.7 | 0.74 / 0.75 / 0.82 |
+  | l70_ff2 bf16 1024 / 2048 / 4096 (axis 1 lines) | 183.1 / 288.5 / 569.0 | 187.2 / 295.2 / 583.4 | 220.8 / 377.9 / 751.1 | 228.8 / 437.3 / 825.8 | 0.80 / 0.66 / 0.69 |
+  | q_attn_qkv bf16 1024 / 2048 / 4096 | 311.6 / 640.6 / 1233.6 | 310.9 / 641.7 / 1255.8 | 400.4 / 754.7 / 1501.3 | 405.6 / 787.3 / 1503.5 | 0.77 / 0.81 / 0.82 |
+  | q_gdn_out bf16 1024 / 2048 / 4096 | 267.4 / 534.7 / 1083.4 | 280.8 / 572.1 / 1147.4 | 324.6 / 617.3 / 1205.8 | 347.0 / 667.5 / 1261.7 | 0.77 / 0.80 / 0.86 |
+  | q_attn_qkv bf8 1024 / 4096 | 275.6 / 1002.3 | 275.0 / 1001.9 | 307.4 / 1003.7 | 320.9 / 1123.3 | 0.86 / 0.89 |
+  | q_gdn_in bf8 1024 / 4096 | 280.9 / 1001.8 | 282.0 / 1001.8 | 294.2 / 1003.2 | 334.2 / 1336.3 | 0.84 / 0.75 |
+  | q_gdn_out bf8 1024 / 4096 | 180.0 / **744.6** | 180.3 / 747.8 | 200.2 / **701.9** | 207.2 / 751.3 | 0.87 / 0.99 |
+  | l70_ff2 bf16 1024, axis 1 rings of 4 (FABRIC_2D_TORUS_X) | **153.7** (fused, transposed) | **151.7** (split) | 166.8 | 177.0 | 0.87 |
+
+  Every pick is under tt. Paced + transposed q_gdn_out bf16 S 4096 1083.4 (0.86 of tt, 0.90 of the route). Over an
+  arm: q_gdn_out bf8 S 4096 over the head's route (1.061: GCL11-1, the transposed plan does not change it); the
+  ring-of-4 flip l70_ff2 bf16 S 1024 on the torus (fused 153.7 vs CCL_TR=0's split 151.7, 1.013; one CCL_TR=0 round;
+  priced 145.9 vs 158.4: GCL11-2, §4); q_attn_qkv S 1024 bf16 / bf8 1.002 vs CCL_TR=0, a tie (the paired rounds differ
+  in sign: a 308.45 / 308.58, b 314.73 / 313.20; bf8 a 275.43 / 278.68, b 275.82 / 271.31).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -17358,7 +17384,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   automatmul's matmul 700.6 us, 1.047; under tt 751.0; 296948).** Priced 619.9: the paced 2D 4-tile path still misses
   ~18 % (bf16 S 4096: 6.5 %). Open: the 2D router under merged streams (a 2D line all-to-all with explicit senders under
   topology Mesh, not measured), zone stamps of the paced gates; pacing 1D lines (CCL_PACE=32 under FABRIC_1D) is not
-  measured.
+  measured. On int-v's transposed plan (296991): 744.6 vs 701.9, 1.061; under tt (751.3).
+- **GCL11-2: the ring-of-4 split -> fused flip of int-v (l70_ff2 / ff2 x bf16 S 1024 under a 2D torus) measured
+  slower than CCL_TR=0's split (296991, FABRIC_2D_TORUS_X, a09u02: 153.7 vs 151.7 us, 1.013, one CCL_TR=0 round;
+  priced 145.9 vs 158.4).** The transposed ring fused price is ~5 % low there; not GCL11's code (ring: store-and-
+  forward, unpaced).
 - **GCL-7: the tt-metal side of the Galaxy comparison is the models' configs, not a tuner sweep.** Per point: the Qwen
   port's AGMM (default and its tuned table), all_gather + linear / minimal_matmul (default configs), linear /
   minimal_matmul + reduce_scatter_minimal_async, the fused MMRS with the H3 FF2 Galaxy config. A §0.1-item-3 sweep of
