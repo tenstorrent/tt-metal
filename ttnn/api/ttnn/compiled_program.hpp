@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -104,6 +105,25 @@ inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffe
     const tt::tt_metal::experimental::KernelConfigBufferAddresses& addresses) {
     require_compiled_for(mesh_device, compiled);
     return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), addresses);
+}
+
+// The kernel config block of `core_type` in `compiled`'s program on the device at `device_coord`
+// (experimental::GetKernelConfigLayout).
+inline tt::tt_metal::experimental::KernelConfigLayout kernel_config_layout(
+    CompiledProgram& compiled,
+    const tt::tt_metal::distributed::MeshCoordinate& device_coord,
+    tt::tt_metal::HalProgrammableCoreType core_type = tt::tt_metal::HalProgrammableCoreType::TENSIX) {
+    return tt::tt_metal::experimental::GetKernelConfigLayout(compiled.workload(), device_coord, core_type);
+}
+
+// Where the static circular buffers of `compiled`'s program on the device at `device_coord` end on each core
+// (experimental::GetStaticCircularBufferEnds). `mesh_device` must be the MeshDevice `compiled` was compiled for.
+inline std::unordered_map<tt::tt_metal::CoreCoord, tt::tt_metal::DeviceAddr> static_circular_buffer_ends(
+    ttnn::MeshDevice& mesh_device,
+    CompiledProgram& compiled,
+    const tt::tt_metal::distributed::MeshCoordinate& device_coord) {
+    require_compiled_for(mesh_device, compiled);
+    return tt::tt_metal::experimental::GetStaticCircularBufferEnds(mesh_device, compiled.workload(), device_coord);
 }
 
 namespace detail {

@@ -35,6 +35,26 @@ tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
 }  // namespace
 
 void py_module(nb::module_& mod) {
+    using tt::tt_metal::experimental::KernelConfigLayout;
+    nb::class_<KernelConfigLayout>(mod, "KernelConfigLayout", R"doc(
+            A program's kernel config block for one core type, in bytes from the start of the block: the start of the
+            KERNEL_CONFIG window in slow dispatch, a slot of it in fast dispatch. One layout serves every core of the
+            type. Unique runtime args run from ``rta_offset``, common ones from
+            ``crta_offset`` up to ``sem_offset``. The kernel binaries end the block; when they run from a kernel config
+            buffer, the window holds only the ``kernel_text_offset`` bytes before them. Experimental API; may change.
+        )doc")
+        .def_ro("size", &KernelConfigLayout::size, "The whole block, kernel binaries included.")
+        .def_ro("rta_offset", &KernelConfigLayout::rta_offset)
+        .def_ro("crta_offset", &KernelConfigLayout::crta_offset)
+        .def_ro("sem_offset", &KernelConfigLayout::sem_offset)
+        .def_ro("sem_size", &KernelConfigLayout::sem_size)
+        .def_ro("cb_offset", &KernelConfigLayout::cb_offset)
+        .def_ro("cb_size", &KernelConfigLayout::cb_size, "Local and remote CB configs.")
+        .def_ro("dfb_offset", &KernelConfigLayout::dfb_offset)
+        .def_ro("dfb_size", &KernelConfigLayout::dfb_size)
+        .def_ro("kernel_text_offset", &KernelConfigLayout::kernel_text_offset)
+        .def_ro("kernel_text_size", &KernelConfigLayout::kernel_text_size);
+
     nb::class_<ttnn::device_operation::CompiledProgram>(mod, "CompiledProgram", R"doc(
             An operation's program, compiled and laid out for one set of arguments, outside the program cache.
             Run it with arguments that have the same program cache key, optionally from a kernel config buffer.
@@ -45,7 +65,31 @@ void py_module(nb::module_& mod) {
         .def_prop_ro(
             "operation_name",
             &ttnn::device_operation::CompiledProgram::operation_name,
-            "The device operation it was compiled from.");
+            "The device operation it was compiled from.")
+        .def(
+            "kernel_config_layout",
+            [](ttnn::device_operation::CompiledProgram& self, const ttnn::MeshCoordinate& device_coord) {
+                return ttnn::device_operation::kernel_config_layout(self, device_coord);
+            },
+            nb::arg("device_coord"),
+            R"doc(
+                The Tensix kernel config block of the program on the device at ``device_coord``: the bytes it takes in
+                the KERNEL_CONFIG window, and where each part of it sits there.
+            )doc")
+        .def(
+            "static_circular_buffer_ends",
+            [](ttnn::device_operation::CompiledProgram& self,
+               ttnn::MeshDevice& device,
+               const ttnn::MeshCoordinate& device_coord) {
+                return ttnn::device_operation::static_circular_buffer_ends(device, self, device_coord);
+            },
+            nb::arg("device"),
+            nb::arg("device_coord"),
+            R"doc(
+                Where the statically allocated circular buffers of the program on the device at ``device_coord`` end
+                on each core that has one, as a dict mapping the core to the L1 address: where its run placed them or,
+                before it has run, where a run places them now. ``device`` must be the device it was compiled for.
+            )doc");
 
     nb::class_<tt::tt_metal::experimental::CoreL1Region>(mod, "CoreL1Region", R"doc(
             ``size`` bytes of one core's L1 from ``address``. Experimental API; may change.

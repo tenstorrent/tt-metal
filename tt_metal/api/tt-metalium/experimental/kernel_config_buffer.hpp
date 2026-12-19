@@ -88,6 +88,45 @@ using KernelConfigBufferAddresses =
 KernelConfigBuffer CreateKernelConfigBuffer(
     distributed::MeshDevice& device, distributed::MeshWorkload& workload, const KernelConfigBufferAddresses& addresses);
 
+// The kernel config block a program lays out for one programmable core type, in bytes from the start of the block: the
+// start of that type's KERNEL_CONFIG window in slow dispatch, a slot of it in fast dispatch. One layout serves every
+// core of the type; the sections are in this order, each aligned.
+struct KernelConfigLayout {
+    // The whole block, kernel binaries included: what the window holds when the binaries run from it.
+    uint32_t size = 0;
+    // Unique runtime args from rta_offset, then common runtime args from crta_offset up to sem_offset.
+    uint32_t rta_offset = 0;
+    uint32_t crta_offset = 0;
+    uint32_t sem_offset = 0;
+    uint32_t sem_size = 0;
+    // Local and remote CB configs.
+    uint32_t cb_offset = 0;
+    uint32_t cb_size = 0;
+    uint32_t dfb_offset = 0;
+    uint32_t dfb_size = 0;
+    // The kernel binaries, after the CrossNodeDFB and PrefetcherPipe indexes when the program has them. With a kernel
+    // config buffer, the window holds only the kernel_text_offset bytes before them.
+    uint32_t kernel_text_offset = 0;
+    uint32_t kernel_text_size = 0;
+};
+
+// The kernel config block of `core_type` in the program `workload` runs on the device at `device_coord`: empty when no
+// core of that type runs it. Needs the workload compiled (program_preparation::compile).
+KernelConfigLayout GetKernelConfigLayout(
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord,
+    HalProgrammableCoreType core_type = HalProgrammableCoreType::TENSIX);
+
+// Where the statically allocated circular buffers of the program `workload` runs on the device at `device_coord` end on
+// each core that has one, as an L1 address: where launch placed them or, before a launch has, where it places them now.
+// They start above the persistent L1 of their cores, which launch reads from `mesh_device` in fast dispatch and, in
+// slow dispatch, from the MeshDevice that the first local device of the program's device range last joined (its newest
+// submesh), for every device of the range.
+std::unordered_map<CoreCoord, DeviceAddr> GetStaticCircularBufferEnds(
+    distributed::MeshDevice& mesh_device,
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord);
+
 // distributed::EnqueueMeshWorkload, with the workload's Tensix kernel binaries written to and run from
 // `buffer`, each core's at its own address. `buffer` must have a shard on each Tensix core of each device's
 // program that fits the binaries of the core's kernel group. The rest of the kernel config must still fit

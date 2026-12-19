@@ -12,6 +12,7 @@
 #include <optional>
 #include <utility>
 
+#include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -27,6 +28,7 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "distributed/mesh_workload_impl.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
@@ -264,6 +266,94 @@ KernelConfigBuffer CreateKernelConfigBuffer(
     distributed::MeshWorkload& workload,
     const KernelConfigBufferAddresses& addresses) {
     return create_kernel_config_buffer(device, workload, /*bottom_up=*/false, &addresses);
+}
+
+namespace {
+
+// The program `workload` runs on the device at `device_coord`.
+Program& program_on(distributed::MeshWorkload& workload, const distributed::MeshCoordinate& device_coord) {
+    for (auto& [device_range, program] : workload.get_programs()) {
+        if (device_range.contains(device_coord)) {
+            return program;
+        }
+    }
+    TT_THROW("The workload runs no program on the device at {}", device_coord);
+}
+
+}  // namespace
+
+KernelConfigLayout GetKernelConfigLayout(
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord,
+    HalProgrammableCoreType core_type) {
+    auto& program = program_on(workload, device_coord).impl();
+    // Slow dispatch lays out each program on its own; fast dispatch lays out the workload's programs together.
+    TT_FATAL(
+        program.is_finalized() || workload.impl().is_finalized(),
+        "The program on the device at {} is not laid out: compile the workload first",
+        device_coord);
+    const auto& hal = MetalContext::instance(program.get_context_id()).hal();
+    const uint32_t index = hal.get_programmable_core_type_index(core_type);
+    TT_FATAL(
+        index < hal.get_programmable_core_type_count(),
+        "This architecture has no {} cores",
+        enchantum::to_string(core_type));
+    const ProgramConfig& config = program.get_program_config(index);
+    const auto& kernel_groups = program.get_kernel_groups(index);
+    const uint32_t size = program.get_program_config_sizes()[index];
+    if (size == 0 || kernel_groups.empty()) {
+        // No core of this type runs the program, though fast dispatch can lay out a block for it that programs sharing
+        // the layout use.
+        return {};
+    }
+    return {
+        .size = size,
+        .rta_offset = config.rta_offset,
+        // Every kernel group's common runtime args start at the same offset, after the largest group's unique ones.
+        .crta_offset = kernel_groups.front()->crta_offsets.front(),
+        .sem_offset = config.sem_offset,
+        .sem_size = config.sem_size,
+        .cb_offset = config.cb_offset,
+        .cb_size = config.cb_size,
+        .dfb_offset = config.dfb_offset,
+        .dfb_size = config.dfb_size,
+        .kernel_text_offset = config.kernel_text_offset,
+        .kernel_text_size = config.kernel_text_size};
+}
+
+std::unordered_map<CoreCoord, DeviceAddr> GetStaticCircularBufferEnds(
+    distributed::MeshDevice& mesh_device,
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord) {
+    TT_FATAL(
+        device_coord.dims() == mesh_device.shape().dims() &&
+            distributed::MeshCoordinateRange(mesh_device.shape()).contains(device_coord),
+        "Device {} is not in the mesh of shape {}",
+        device_coord,
+        mesh_device.shape());
+    // The device launch places them against: slow dispatch launches a program on the first local device of its range
+    // and reuses that placement on the others, against that device's own MeshDevice (ConfigureDeviceWithProgram);
+    // fast dispatch places them against the mesh the workload is enqueued on.
+    for (auto& [device_range, program] : workload.get_programs()) {
+        if (!device_range.contains(device_coord)) {
+            continue;
+        }
+        TT_FATAL(mesh_device.impl().is_local(device_coord), "Device {} is not local to this host", device_coord);
+        if (MetalContext::instance(mesh_device.impl().get_context_id()).rtoptions().get_fast_dispatch()) {
+            return program.impl().static_circular_buffer_ends(&mesh_device);
+        }
+        IDevice* first_local = nullptr;
+        for (const distributed::MeshCoordinate& coord : device_range) {
+            if (mesh_device.impl().is_local(coord)) {
+                first_local = mesh_device.impl().get_device(coord);
+                break;
+            }
+        }
+        TT_FATAL(first_local != nullptr, "No local device runs the program on device {}", device_coord);
+        const std::shared_ptr<distributed::MeshDevice> device_mesh = first_local->get_mesh_device();
+        return program.impl().static_circular_buffer_ends(device_mesh ? device_mesh.get() : first_local);
+    }
+    TT_THROW("The workload runs no program on the device at {}", device_coord);
 }
 
 void EnqueueMeshWorkload(
