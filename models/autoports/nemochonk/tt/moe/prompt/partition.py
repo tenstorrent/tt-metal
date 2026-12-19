@@ -70,6 +70,17 @@ def dual_weights(workers, projection, compact=False, slots=3):
         yield ttnn.CBDescriptor(total_size=size, core_ranges=workers, format_descriptors=formats)
 
 
+def quad_endpoints(group):
+    """Check translated coordinates. Keep multicast corners separate from the bank order."""
+    assert len(group) == len(set(group)) == 8
+    result = []
+    for start in (0, 4):
+        line = sorted(group[start : start + 4])
+        assert line == list(range(line[0], line[0] + 4)) and line[0] >> 16 == line[-1] >> 16
+        result.extend(line)
+    return result
+
+
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
     if layer.dual:
@@ -109,6 +120,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.asymmetric or Pipeline.bank_networks)
             previous = preceding_channels(mesh, vc_mode, layer.after_dsa)
     up, down, shared, other = placement(mesh)
+    cast = full and full.cast_lag
+    if full and full.cast_layout:
+        up, down, other = full.up, full.down, [full.plan]
     lanes = Pipeline.lanes
     if lanes != 3:
         assert not (full or Pipeline.pairs or Pipeline.assemble_up or Pipeline.balance)
@@ -255,7 +269,20 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.extend(dual_weights(workers, False))
         else:
             cbs.append(cb(1, ttnn.bfloat8_b, 1088, 2 * 96))
-    if large:
+    if cast:
+        # Same CB0 address on all 56 workers. CB4's last K piece has
+        # retired at planner release. CB0 holds four W1 or three W2 groups.
+        assert rows == 4096 and lane_plan == 3 and full.pair_columns == 3 and not bonus
+        assert m == 32 and large and full.l1 and not full.share_tiles
+        inputs = ttnn.CBDescriptor(
+            total_size=96 * page,
+            core_ranges=workers,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=page) for i in (0, 4)
+            ],
+        )
+        cbs.extend([inputs, raw(workers, 22, 4224)])
+    elif large:
         # Preserve the same CB16 base on all up and down workers.
         cbs.append(raw(ranges(up), 22, 4224))
     plan_peers = up + down + bonus
@@ -279,7 +306,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
         common.cores = active = ranges(cores)
-        if Pipeline.pairs and k == 24:
+        if cast:
+            if k == 32:
+                # CB28 is live only during paired latent projection.
+                cbs.append(cb(28, BF16, page, 4))
+        elif Pipeline.pairs and k == 24:
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             slots = max(2, Pipeline.w1_lag) if k == 24 else 2
@@ -440,6 +471,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 assert len(rd[c.x][c.y]) == 16 + int(configure_vc)
                 rd[c.x][c.y] = [*rd[c.x][c.y], out.buffer_address()]
             dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
+            if cast and k == 24 and lane < lanes:
+                # No W1 activation gather in this schedule. The destination
+                # is a multicast rectangle, with stripe offset set by bank.
+                dest = quad_endpoints(dest)
             if k == 32 and 2 <= Pipeline.latent_push <= 4:
                 # This is also W2's source list. Preserve its bank order
                 # for both the gather offsets and per-source counters.
@@ -557,6 +592,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if cast:
+                    assert not split and len(movers) == 1
+                    writer = kernels[-1]
+                    writer.defines = [*writer.defines, ("NEMO_GROUP_CAST", str(cast))]
                 if full.lane_tilers:
                     assert split and len(movers) == 1
                     for op in kernels[-2:]:
@@ -695,7 +734,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 op.defines = [*op.defines, ("NEMO_DOT_ROWS", "1" if full.short_dot == 4 else "2")]
         # The separate lane tiler leaves the W2 TRISCs entirely on
         # the fast dual-plane matmul and inline pack-untilize path.
-        if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize) and not full.lane_tilers:
+        if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize) and not (full.lane_tilers or cast):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
@@ -706,10 +745,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
             if Pipeline.fast_dual:
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_FAST_DUAL", "1")]
-    if full and full.lane_tilers:
+    if full and (full.lane_tilers or cast):
         assert lane_plan == 3 and lanes == len(full.latent_workers) == 3 and lane_size == 40384
         assert rows == 4096 and len(down) == 24 and len(up) == 32
-        window, burst = full.lane_tilers
+        window, burst = (4, 2) if cast else full.lane_tilers
         common.cores = extra = ranges(full.latent_workers)
         # Four full 32 by 768 BF16 input and output groups. Each producer
         # keeps a private copy of its own lane's order and panel marks.
@@ -718,13 +757,18 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for lane, c in enumerate(full.latent_workers):
             rd[c.x][c.y] = [lane, address, latent.buffer_address()]
-            wr[c.x][c.y] = [lane, *coords(mesh, down[lane::3]), *coords(mesh, up[lane::4])]
+            targets = coords(mesh, up[lane::4])
+            if cast:
+                targets = quad_endpoints(targets)
+            wr[c.x][c.y] = [lane, *coords(mesh, down[lane::3]), *targets]
         ct = [rows, burst, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()]
         reader = kernel("lane_tiler_read.cpp", extra, ttnn.ReaderConfigDescriptor(), ct, rd, group_rows=m)
         reader.defines = [*reader.defines, *plan_flags, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
         if full.triple_queue:
             reader.defines = [*reader.defines, ("NEMO_TRIPLE_QUEUE", str(full.triple_queue))]
         writer = kernel("lane_tiler_write.cpp", extra, ttnn.WriterConfigDescriptor(), [window], wr)
+        if cast:
+            writer.defines = [*writer.defines, ("NEMO_GROUP_CAST", str(cast))]
         kernels.extend([reader, writer, kernel("lane_tiler_compute.cpp", extra, compute(), [], [])])
     if readback is not None:
         for cores in (up, down):

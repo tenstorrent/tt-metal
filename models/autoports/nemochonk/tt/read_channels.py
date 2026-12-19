@@ -290,6 +290,29 @@ def column_schedules():
     }
 
 
+def cast_schedules():
+    """Two four-worker multicast rectangles on each routed stage."""
+    base = column_schedules()["columns_peer16"]
+    return {
+        "cast_control": base,
+        **{
+            f"cast{layout}_{name}": dict(
+                base, cast_layout=layout, cast_lag=lag, peer_reads=() if lag else base["peer_reads"], **opts
+            )
+            for layout in (1, 2)
+            for name, lag, opts in (
+                ("place", 0, {}),
+                ("one", 1, {}),
+                ("two", 2, {}),
+                ("pull", 1, dict(half_transport=1)),
+                ("join", 1, dict(half_transport=3, norm_prefix=64, split_expand=2)),
+                ("both", 2, dict(half_transport=3, norm_prefix=64, split_expand=2)),
+            )
+        },
+        "cast_repeat": base.copy(),
+    }
+
+
 def peer_schedules():
     base = prefix_schedules()["prefix32"]
     mixed = replica_schedules()["front_mix"]
@@ -454,6 +477,7 @@ def available():
         **peer_schedules(),
         "front_peer16": dict(peer_schedules()["front_peer"], early_odd=16),
         **column_schedules(),
+        **cast_schedules(),
         **stream_schedules(),
         **tiler_schedules(),
         **residual_schedules(),

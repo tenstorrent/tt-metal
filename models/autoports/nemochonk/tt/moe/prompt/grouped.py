@@ -158,6 +158,68 @@ def placement(mesh):
     return (*groups, [ttnn.CoreCoord(*c) for c in sorted(free)])
 
 
+def group_placement(groups, layout):
+    """Two vertical quads per lane. Use the original bank and lane order."""
+    up, down, shared, other = groups
+    assert (len(up), len(down), len(shared), len(other)) == (32, 24, 32, 20)
+    # Leave the two fabric senders untouched. The right four banks
+    # stay at x >= 7 even on ranks with a more westerly DRAM endpoint.
+    # Each table contains three W1 quads per side, followed by three W2
+    # quads. The eight y indices in each row follow weight bank order.
+    rows = {
+        1: (
+            (2, 10, (1, 0, 2, 3, 3, 2, 5, 4)),
+            (3, 8, (9, 7, 8, 6, 5, 3, 6, 4)),
+            (2, 9, (6, 5, 7, 4, 8, 5, 6, 7)),
+            (0, 9, (9, 8, 7, 6, 2, 1, 3, 4)),
+            (1, 7, (6, 4, 7, 5, 3, 1, 2, 4)),
+            (1, 7, (2, 0, 1, 3, 9, 6, 8, 7)),
+        ),
+        2: (
+            (2, 8, (1, 0, 2, 3, 3, 2, 5, 4)),
+            (1, 8, (6, 4, 7, 5, 9, 6, 7, 8)),
+            (3, 9, (6, 5, 7, 4, 8, 7, 6, 5)),
+            (3, 9, (2, 0, 1, 3, 3, 1, 2, 4)),
+            (1, 10, (2, 0, 1, 3, 3, 1, 2, 4)),
+            (0, 7, (9, 6, 8, 7, 7, 4, 6, 5)),
+        ),
+    }[layout]
+    nodes = {(c.x, c.y): c for part in groups for c in part}
+    assert set(nodes) == {(x, y) for x in range(11) for y in range(10)} - {(0, 1), (0, 2)}
+    targets = []
+    for x, east, order in rows:
+        targets.append([(x if b < 4 else east, y) for b, y in enumerate(order)])
+    routed = [q for lane in targets for q in lane]
+    assert len(set(routed)) == 48 and set(routed) <= nodes.keys()
+    old = {(c.x, c.y) for i, c in enumerate(up) if i % 4 < 3} | {(c.x, c.y) for c in down}
+    free = old.difference(routed)
+
+    def keep(cores):
+        result = []
+        for c in cores:
+            if (c.x, c.y) in routed:
+                # Prefer the same column, then the same row for displaced helpers.
+                xy = min(
+                    free,
+                    key=lambda p: (p[0] != c.x, p[1] != c.y, abs(p[0] - c.x) + abs(p[1] - c.y), p),
+                )
+                free.remove(xy)
+                c = nodes[xy]
+            result.append(c)
+        return result
+
+    tilers = keep(other[17:])
+    sums = keep(up[3::4])
+    helpers = keep(other[1:17])
+    shared = keep(shared)
+    rest = keep(other[:1]) + helpers + tilers
+    assert not free
+    up = [nodes[targets[j][b]] if j < 3 else sums[b] for b in range(8) for j in range(4)]
+    down = [nodes[targets[3 + j][b]] for b in range(8) for j in range(3)]
+    assert {(c.x, c.y) for c in up + down + shared + rest} == nodes.keys()
+    return up, down, shared, rest
+
+
 def raw(cores, index, size):
     return ttnn.CBDescriptor(
         total_size=size,

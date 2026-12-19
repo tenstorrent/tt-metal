@@ -1,4 +1,4 @@
-Current item: Measure 173 KiB configuration ring in standard B1 and B16, unmarked and marked | Started 2026-12-19T11:21:07Z | Next: Resolve long prompt score and rank stalls | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Test two-column activation multicasts on full prompt experts | Started 2026-12-19T11:22:58Z | Next: Resolve long prompt scan stalls after rolling relay | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1993,3 +1993,13 @@ Sender prototype estimate .25 h CPU and .15 h device, CPU .109 h through mock te
 ### Standard configuration capacity
 
 Estimate .05 h host and .15 h board. At 149 KiB, GDP after MoE from first TP receipt to completion shows 73.1 µs summed excess over the per-layer median on marked B1 (1797677985, 20/29/38/47) and 72.8 µs B16 (1797668425, 20/29). At 117 KiB B16 showed 693.9 µs (1797639082). Compare +24 KiB to 1797674242 B1 and 1797647486 B16 with direct equality of route arrays. Unmarked improvement may be zero if event writes cause the pressure. Smallest observed standard free L1 margin 33152 B in 1797675208 would leave 8576 B. Scope excludes the longer pools with much less space.
+
+1797679166, .0272 h. Direct final ranking with skewed relay over the eight P811008 captures, all heads and ordered IDs exact. Versus 1797663368, mean mesh index 8.949→8.423 µs/query, of which scan 7.454→7.350 and remainder 1.495→1.073. Host 13.094→12.574, six wins. Need uninstrumented window test, especially the later layers (48/57/64 had +.27/+.21/+.29 µs after scanning).
+
+Tool-reply CPU ablation, .2778 h. All 12 configurations within bounds on 720 tokens. Physical base .001236/.006754/98.75%, IEEE half GDP history and TP plus 10-bit input bundle .001163/.005653/98.61%. Every 128-position bucket of this configuration passed on both tool histories including the short final bucket. Check hardware separately.
+
+### Long prompt expert multicast
+
+1797676640 control 191.594 ms over all 28 expert layers at 4096. Per-layer averages 1535 groups, 520 reused weights, 1.397 GB routed weight traffic (2.73 ms DRAM floor), 1.408 GB routed activations, routed FPU floor at the assigned workers 2.33 ms. Use one tiler per lane and two four-worker column multicasts instead of individual transfers across eight banks on each projection. Expected injection .352 GB, same receiver volume. Estimated improvement 15 ms for 1.2 µs less per group and 8/6 µs off TP/combine per panel in the trace model. Relocation and competing reads can reverse it. Compare identical placement without multicast plus two lag depths across both layouts. Forecast .11 h lead integration and .15 h device checks.
+
+1797679264 (.0319 h) twelve active rows, batch 16 P32768. MoE bypass inactive slots reduced measured feedback from 18.3074/18.3087 to 18.1196 ms, within .002 ms of the .187 ms forecast. Short inactive path only 18.2742. Exact tokens, 4194304 logits and 107520 routes. Next check with startup overlaps, full width and partial, plus unmarked service.

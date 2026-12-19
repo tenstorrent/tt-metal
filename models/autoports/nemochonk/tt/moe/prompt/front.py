@@ -13,7 +13,7 @@ from ...gdp.connection import Port
 from ...gdp.prefill_op import cb, compute_config
 from ...terminal.head import compute
 from .. import ranges
-from .grouped import Pipeline, expert_parts, kernel, placement, raw
+from .grouped import Pipeline, expert_parts, group_placement, kernel, placement, raw
 
 
 def buffers(grid, k, partition=False, l1=False, double_output=False):
@@ -101,6 +101,8 @@ class Prompt:
     stream_groups = ()
     triple_queue = 0
     lane_tilers = ()
+    cast_layout = 0
+    cast_lag = 0
     residual_stream = 0
     peer_guard = False
     group_batch = ()
@@ -223,6 +225,8 @@ class Prompt:
             "stream_groups",
             "triple_queue",
             "lane_tilers",
+            "cast_layout",
+            "cast_lag",
             "residual_stream",
             "half_transport",
             "peer_guard",
@@ -262,7 +266,14 @@ class Prompt:
             else:
                 value = (reads or {}).get(name, getattr(self, name))
                 setattr(self, name, value if rows == 4096 else 0)
-        self.up, self.down, self.shared, other = placement(self.mesh)
+        groups = placement(self.mesh)
+        if self.cast_layout:
+            assert self.cast_layout in (1, 2) and rows == 4096 and Pipeline.lanes == 3
+            assert not (
+                Pipeline.shared_network or Pipeline.move_readers or Pipeline.reader_mode or Pipeline.lane_pairing
+            )
+            groups = group_placement(groups, self.cast_layout)
+        self.up, self.down, self.shared, other = groups
         self.plan = other[0]
         if self.projection_lead:
             assert self.projection_lead in (1, 2, 3) and self.gate_readers == 2
@@ -602,6 +613,20 @@ class Prompt:
             assert up in (0, 1, 2) and down in (0, 1, 2) and scatter in (0, 1, 2)
             assert up or down or scatter
         self.latent_workers = []
+        if self.cast_layout or self.cast_lag:
+            assert self.cast_layout and self.cast_lag in (0, 1, 2)
+            assert self.pair_columns == 3 and self.front_half and self.front_gate and self.input_mix == 2
+            assert self.lane_reuse == 96 and self.prefer_lane == 4 and self.expanded_l1 and self.gate_readers == 2
+            assert self.stream_plan and self.window == 128 and self.hidden_reader and self.tilize_latent
+            assert not (self.lane_tilers or self.lane_drain or self.triple_queue or self.group_batch)
+            assert not (self.stream_groups or self.overlap_scatter or self.weight_noc1 or self.assist_input)
+            assert not (Pipeline.async_notify or Pipeline.read_mode or Pipeline.w1_lag or Pipeline.defer_scatter)
+            assert not (self.front_replica or self.push_w1 or self.projection_overlap or self.tagged_input)
+            assert self.expert_channel == "late2" and self.peer_reads == (() if self.cast_lag else (3, 3, 2))
+            if self.cast_lag:
+                self.latent_workers = other[17:20]
+                active = self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan]
+                assert len(active) == 107 and len({(c.x, c.y) for c in active + self.latent_workers}) == 110
         if self.lane_tilers:
             window, burst = self.lane_tilers
             assert window in (8, 16, 24) and burst in (1, 2)
@@ -625,7 +650,7 @@ class Prompt:
             assert not (self.front_replica or self.front_probe or self.front_gate or self.front_half)
             assert not (self.tagged_input or self.input_mix)
             assert not (self.projection_lead or Pipeline.async_notify)
-        if self.peer_reads or self.group_batch or self.push_w1:
+        if self.peer_reads or self.group_batch or self.push_w1 or self.cast_lag:
             assert (self.medium or rows == 4096) and self.tilize_latent and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.prefer_lane == 4 and self.expanded_l1
             assert not (self.plane_issue or self.row_gather or self.feed or self.prefetch or self.early_column)
@@ -716,6 +741,11 @@ class Prompt:
             if self.short_route and k == 24:
                 assert len(self.spares) == 16 and len(self.tilers + self.gate + self.down) == 56
                 rt.extend(coords(self.mesh, self.spares))
+            if self.cast_lag and k == 24:
+                # The fourth W1 lane computes sums and ignores the extra argument.
+                assert len(rt) == 95
+                lane = slot % 4
+                rt.extend(coords(self.mesh, [self.latent_workers[lane if lane < 3 else 0]]))
             if self.lane_tilers and k == 32:
                 assert len(rt) == 95
                 rt.extend(coords(self.mesh, [self.latent_workers[slot % 3]]))

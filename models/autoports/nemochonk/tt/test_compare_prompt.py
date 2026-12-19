@@ -206,6 +206,27 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[key], case)
             self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
 
+    def test_cast_schedules(self):
+        from .read_channels import available, cast_schedules
+
+        cases = cast_schedules()
+        base = available()["columns_peer16"]
+        self.assertEqual(cases["cast_control"], base)
+        self.assertEqual(cases["cast_repeat"], base)
+        for layout in (1, 2):
+            first = f"cast{layout}_"
+            placed = dict(base, cast_layout=layout, cast_lag=0)
+            self.assertEqual(cases[first + "place"], placed)
+            single = dict(placed, peer_reads=(), cast_lag=1)
+            self.assertEqual(cases[first + "one"], single)
+            self.assertEqual(cases[first + "two"], dict(single, cast_lag=2))
+            self.assertEqual(cases[first + "pull"], dict(single, half_transport=1))
+            split = dict(single, half_transport=3, norm_prefix=64, split_expand=2)
+            self.assertEqual(cases[first + "join"], split)
+            self.assertEqual(cases[first + "both"], dict(split, cast_lag=2))
+        for name, case in cases.items():
+            self.assertEqual(available()[name], case)
+
     def test_medium_schedules(self):
         from .read_channels import available, medium_schedules, prefix_schedules
 

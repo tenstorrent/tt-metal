@@ -90,6 +90,9 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 #ifdef NEMO_LANE_REUSE
 #include "lane_reuse.hpp"
 #endif
+#ifdef NEMO_GROUP_CAST
+#include "group_cast.hpp"
+#endif
 #ifdef NEMO_PUSH_W1
 #include "direct_w1.hpp"
 #endif
@@ -171,6 +174,11 @@ void kernel_main() {
         }
     }
 #endif
+#ifdef NEMO_GROUP_CAST
+    if constexpr (k == 24) {
+        noc_semaphore_set(group_cast::ready(), 0);
+    }
+#endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
 #if NEMO_SHORT_ROUTE >= 2
@@ -220,6 +228,14 @@ void kernel_main() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
 #endif
     events::stamp(2);
+#ifdef NEMO_GROUP_CAST
+    // All paired projection inputs have retired before this release.
+    if constexpr (k == 24) {
+        if (!bank && lane < MOE_LANES) {
+            group_cast::advertise(list);
+        }
+    }
+#endif
 #ifdef NEMO_LANE_TILER
     // Every projection and every CB24 counter reset precedes the
     // planner release. W2 bank zero sends its lane tiler the shared
@@ -363,7 +379,7 @@ void kernel_main() {
 #else
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
 #endif
-#ifdef NEMO_LANE_TILER
+#if defined(NEMO_LANE_TILER) || defined(NEMO_GROUP_CAST)
     constexpr uint32_t producer = 0;
 #elif defined(NEMO_FEED)
     static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && MOE_GROUP == 32);
@@ -913,6 +929,9 @@ void kernel_main() {
         cb_pop_front(16, 4);
     };
 #endif
+#ifdef NEMO_GROUP_CAST
+    group_cast::stream(bank, groups, record, out, publish, retire);
+#else
     events::Stalls stalls;
     stalls.start();
 #ifdef NEMO_PEER_READS
@@ -1285,6 +1304,7 @@ void kernel_main() {
     }
 #endif
     stalls.finish(groups);
+#endif  // NEMO_GROUP_CAST
 #endif
     events::stamp(7);
 #ifdef NEMO_MOE_STALLS

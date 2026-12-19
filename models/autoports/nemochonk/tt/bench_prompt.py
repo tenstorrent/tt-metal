@@ -421,6 +421,7 @@ def main():
             "half",
             "triple",
             "columns",
+            "cast",
         ),
         const="base",
         help="Compare T4096 shared W1-W2 handoff and PACK or expansion transfers",

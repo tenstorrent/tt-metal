@@ -57,6 +57,7 @@ def schedules():
     handoff = dict(local, prefer_lane=4, hidden_l1=True, hidden_reader=True, expanded_l1=True, combine_gains=True)
     mixed = dict(handoff, norm_prefix=32, front_half=True, front_gate=True, input_mix=2, peer_reads=(3, 3, 2))
     replica = dict(mixed, front_replica=1)
+    columns = dict(mixed, pair_columns=3, early_odd=16)
     assist = dict(mixed, pair_columns=3, projection_overlap=3, assist_input=True)
     # The last two columns select the W1 activation and first normalized panel.
     return {
@@ -76,6 +77,23 @@ def schedules():
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
+        "cast-control": (columns, 2, 128),
+        **{
+            f"cast{layout}-{name}": (
+                dict(columns, cast_layout=layout, cast_lag=lag, peer_reads=() if lag else mixed["peer_reads"], **opts),
+                2,
+                128,
+            )
+            for layout in (1, 2)
+            for name, lag, opts in (
+                ("place", 0, {}),
+                ("one", 1, {}),
+                ("two", 2, {}),
+                ("pull", 1, dict(half_transport=1)),
+                ("join", 1, dict(half_transport=3, norm_prefix=64, split_expand=2)),
+                ("both", 2, dict(half_transport=3, norm_prefix=64, split_expand=2)),
+            )
+        },
         **{
             f"triple-{base}-{name}": (dict(settings, triple_queue=mode), 2, 128)
             for base, settings in (

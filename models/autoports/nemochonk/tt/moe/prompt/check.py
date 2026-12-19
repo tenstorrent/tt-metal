@@ -22,7 +22,7 @@ from ...store_trials import controls
 from .. import MoE
 from . import pipeline_cases
 from .front import Prompt
-from .grouped import Pipeline, placement
+from .grouped import Pipeline
 
 
 def host(t):
@@ -215,7 +215,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     latest = marks.amax(1)
                     assert (latest[:, -1] < rank_times[:, 1, 3]).all()
                     print("front us latest", label, latest.median(0).values.round().tolist(), flush=True)
-            if prompt.lane_tilers:
+            if prompt.lane_tilers or prompt.cast_lag:
                 # The lane writer uses the first three idle lines
                 # between the shared stamps and the 48 weight records.
                 tiler_marks = ticks[:, 58:61]
@@ -262,7 +262,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             and not Prompt.guard_projection
         ):
             if Pipeline.partition:
-                up, down, _, _ = placement(mesh)
+                up, down = prompt.up, prompt.down
                 print("W1 placement", [(c.x, c.y) for i, c in enumerate(up) if i % 4 < 3])
                 print("W2 placement", [(c.x, c.y) for c in down])
                 for lane in range(3):
@@ -341,7 +341,11 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                                 "stalls",
                                 label,
                                 lane,
-                                "mean us/group reserve, issue, read, reorder, compute, send",
+                                (
+                                    "mean us/group reserve, arrivals, push, credits, compute, send"
+                                    if prompt.cast_lag
+                                    else "mean us/group reserve, issue, read, reorder, compute, send"
+                                ),
                                 rates.mean((0, 1)).tolist(),
                                 flush=True,
                             )
