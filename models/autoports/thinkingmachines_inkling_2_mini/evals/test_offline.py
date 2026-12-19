@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from reply_log import Reply, pin_request
 from report import generate, iter_rows, read_json, read_rows, score, write_json
-from run import HERE, gpqa_question
+from run import HERE, gpqa_question, harbor_groups, swe_checkpoint
 
 
 class CaptureIDs(unittest.TestCase):
@@ -146,6 +146,28 @@ def write_gpqa_fixture(path):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_swe100_checkpoint(self):
+        swe = read_json(HERE / "tasks.json")["swe"]
+        first, rest = harbor_groups("swe100", swe["swe100"])
+        self.assertEqual([len(first), len(rest)], [10, 90])
+        self.assertEqual(first + rest, swe["swe100"])
+        self.assertEqual(harbor_groups("swe10", first), [first])
+        self.assertEqual(harbor_groups("swe-short", swe["short"]), [[t] for t in swe["short"]])
+        with self.assertRaises(ValueError):
+            harbor_groups("swe100", first * 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trial = root / "harbor" / "swe100-01" / "trial"
+            trial.mkdir(parents=True)
+            write_json(trial / "result.json", {"task_name": first[0]["id"], "trial_name": "trial"})
+            swe_checkpoint(root, first, 3600)
+            actual = read_json(root / "swe10-checkpoint.json")
+            self.assertEqual(actual["raw"]["overall"], score(0, 10))
+            self.assertEqual(actual["missing"], [t["id"] for t in first[1:]])
+            self.assertEqual(actual["unscored"], [first[0]["id"]])
+            self.assertEqual(actual["elapsed_hours"], 1)
+            self.assertFalse((root / "summary.json").exists())
+
     def test_incremental_replies(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "replies.jsonl"

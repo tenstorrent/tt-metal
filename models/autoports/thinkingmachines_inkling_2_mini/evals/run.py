@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from reply_log import Reply, log_line, proxy
-from report import generate, read_json, write_json
+from report import generate, harbor_trials, read_json, summarize, write_json
 
 HERE = Path(__file__).resolve().parent
 SUITES = (
@@ -406,11 +406,35 @@ def harbor_command(args, plan, address, tasks):
     return command
 
 
+def harbor_groups(suite, tasks):
+    if suite == "swe-short":
+        return [[task] for task in tasks]
+    if suite == "swe100":
+        if len(tasks) != 100 or len({task["id"] for task in tasks}) != 100:
+            raise ValueError("Expected 100 distinct SWE tasks")
+        return [tasks[:10], tasks[10:]]
+    return [tasks]
+
+
+def swe_checkpoint(root, tasks, elapsed):
+    """Report preliminary raw results. All ten remain in the final audit."""
+    results = harbor_trials(root, tasks, "swe")
+    passed = {key for key, result in results.items() if result["passed"]}
+    summary = {
+        "raw": summarize(tasks, passed),
+        "elapsed_hours": elapsed / 3600,
+        "missing": [task["id"] for task in tasks if task["id"] not in results],
+        "unscored": [key for key, result in results.items() if result["unscored"]],
+    }
+    write_json(root / "swe10-checkpoint.json", summary)
+    print("SWE-10 before audit", json.dumps(summary), flush=True)
+
+
 def harbor_run(args, plan, tasks, address, token):
     version = subprocess.check_output([args.harbor, "--version"], text=True).strip()
     if not re.search(rf"(?<!\d){re.escape(plan['harbor_version'])}(?![\d.])", version):
         raise ValueError(f"Pinned Harbor {plan['harbor_version']} required. Installed {version!r}.")
-    groups = [[task] for task in tasks] if args.suite == "swe-short" else [tasks]
+    groups = harbor_groups(args.suite, tasks)
     env = {
         key: os.environ[key]
         for key in (
@@ -428,11 +452,14 @@ def harbor_run(args, plan, tasks, address, token):
     }
     env["INKLING_EVAL_PROXY_KEY"] = token
     env["PYTHONPATH"] = str(HERE) + os.pathsep + env.get("PYTHONPATH", "")
+    started = time.monotonic()
     for part, group in enumerate(groups, 1):
         command = harbor_command(args, plan, address, group)
         command.extend(("--job-name", f"{args.suite}-{part:02d}"))
         log_line(args.output / "events.jsonl", {"command": command})
         subprocess.run(command, env=env, check=True)
+        if args.suite == "swe100" and part == 1:
+            swe_checkpoint(args.output, group, time.monotonic() - started)
 
 
 def main():
