@@ -41,8 +41,22 @@ sfpi_inline void calculate_erfinv_body(sfpi::vFloat x, sfpi::vFloat& p, sfpi::vF
     t = t * u + 0x1.93939cp-1f;
 }
 
-template <bool APPROXIMATION_MODE>
+}  // namespace sfpu
+}  // namespace ckernel
+
+#include "ckernel_sfpu_erfinv_bf16.h"
+
+namespace ckernel {
+namespace sfpu {
+
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfinv() {
+    if constexpr (!is_fp32_dest_acc_en) {
+        if (bf16_dest_erfinv()) {
+            calculate_erfinv_bf16<8>();
+            return;
+        }
+    }
     constexpr int ITERATIONS = 8;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat p, t, u_plus_7;
@@ -58,7 +72,7 @@ inline void calculate_erfinv() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true>
 void erfinv_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     log_init<false, false, true>();
