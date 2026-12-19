@@ -419,12 +419,14 @@ static Mm2dProgram build_sparse_program(
     using RT = std::map<Core, std::vector<uint32_t>>;
     RT rt0, rt1, rtr;
     Mm2dProgram out;
-    // SPM10 (DESIGN 2.93): one in0 kernel for the senders and the receivers (mm2d_in0_sender.cpp AMM_SP_ROLE, rt 9 the
-    // role), so the program is one kernel group: tt-metal sends each kernel group's binaries once per core range of the
-    // group, and with several groups a row the separate receiver kernel (amm_sp_in0r.cpp) split the cores into two groups
-    // of several rectangles each (2.4-2.6 k cycles later kernel start, Galaxy 297309). Debug hook SP_SPLIT_IN0=1: the
-    // separate receiver kernel (the A / B)
-    const bool role = mc && debug::get_or("SP_SPLIT_IN0", "0") != "1";
+    // SPM10 (DESIGN 2.93): where the senders or the receivers span several rectangles (several groups a row), one in0
+    // kernel for both (mm2d_in0_sender.cpp AMM_SP_ROLE, rt 9 the role), so the program is one kernel group: tt-metal
+    // sends each kernel group's binaries once per core range of the group, and the separate receiver kernel
+    // (amm_sp_in0r.cpp) split such cores into two groups of 3 rectangles each: kernels started 2.4-2.6 k cycles later
+    // (Galaxy 297309), the role removes it (297590: 0.85-0.98 of the split program). With one rectangle each (one group a
+    // row) the split program stays (297590: the role 0.99-1.01 there). Debug hook SP_SPLIT_IN0=1: always split (A / B)
+    const bool role = mc && debug::get_or("SP_SPLIT_IN0", "0") != "1" &&
+                      (hw::rects_crs(snd_cores).ranges().size() > 1 || hw::rects_crs(rcv_cores).ranges().size() > 1);
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s;
         const Core cc = cores[i];
