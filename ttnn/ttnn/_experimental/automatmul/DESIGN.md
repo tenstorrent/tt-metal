@@ -15066,6 +15066,12 @@ natw itself: rm tests (296517: 131 passed; test_rm_natw), races rm_d2_big (the d
 plant 1 caught; the forced-natw door audit (scratchpad/nat21/krn/cases_natw.txt, hook 2D_NATW=force) builds every natw
 program OK. Zones (spans, ticks): dt_up natw 157.5 k (296517, with the assembly) against the strips' 190.7 k (296287),
 m2048 natw 2-chunk 188.1 k + 219.8 k = 407.9 k (296670) against the strips' 1-chunk 452.6 k (same job, gather off). §4 NAT21-3.
+Device (landing (b) tree c3f7ecfd1d7, Galaxy 296897 a09u14): rm tests 131 passed, races rm_d2_big / rm_d2 clean; ABBA us,
+new / the head's route (old_to_layout) / best tt: m32 41.56 / 41.70 / 48.23, m256 111.17 / 118.35 / 125.39, m2048
+489.81 / 529.55 / 695.68 (0.925 of the route), m1000 49.33 / 66.14 / 74.67, q27 59.66 / 59.82 / 81.58, notra 14.12 /
+14.23 / 18.79, dt_up 181.84 / 234.68 / 250.14 (0.775), il_head 725.80 / 744.15 / 903.96, il_head prep 695.98 / 715.78 /
+903.97: every cell below the route and below tt. Priced new / route: m2048 0.959, dt_up 0.887, m1000 0.831 (orders
+right); q27 1.005 against 0.997 measured (a 0.3 % tie: the route is planned, the head's behaviour).
 
 ### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
 
