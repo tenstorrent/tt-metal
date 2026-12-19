@@ -11,6 +11,7 @@ from .check_turns import plan, verify
 from .project_eval import (
     Agents,
     RetainedPages,
+    account_rejections,
     concurrent_tasks,
     delays,
     gpqa,
@@ -23,6 +24,52 @@ from .project_eval import (
 
 
 class TestReplay(unittest.TestCase):
+    def test_terminal_rejection(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "swe100"
+
+            def save(path, data):
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text(json.dumps(data))
+
+            save(root / "server.json", dict(flags=["--context", "1024"]))
+            save(folder / "agent_dataset/test.json", [dict(instance_id="a", problem_statement="broken interface")])
+            save(
+                folder / "agent/a/a.traj.json", dict(info=dict(exit_status="ContextWindowExceededError", submission=""))
+            )
+            path = root / "replies" / "bad.body"
+            save(path.with_suffix(".timing"), dict(start_ns=202, end_ns=220))
+            save(path.with_suffix(".request"), dict(messages=[dict(role="user", content="Fix broken interface")]))
+            error = dict(
+                type="BadRequestError",
+                code=400,
+                param="input_tokens",
+                message=(
+                    "This model's maximum context length is 1024 tokens. However, your prompt contains 1111 input tokens, "
+                    "which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. "
+                    "(parameter=input_tokens, value=1111)"
+                ),
+            )
+            save(path, dict(error=error))
+            spans = [dict(id="1", start=120, end=200, sidecar=True), dict(id=None, start=202, end=220, sidecar=True)]
+            rows = [
+                dict(id="1", task="a"),
+                dict(id=None, task="a", body="bad.body", flags=["api_error"], prompt=None, output=None, finish=None),
+            ]
+            self.assertEqual(account_rejections(root, folder, rows, spans)[0]["prompt"], 1111)
+            for a, b in ((rows[:1], spans), (rows, spans[:1]), (rows + rows[-1:], spans), (rows, spans + spans[-1:])):
+                with self.assertRaises(ValueError):
+                    account_rejections(root, folder, a, b)
+            for k, v in (("type", "server"), ("code", 500), ("param", "model"), ("message", "blocked")):
+                save(path, dict(error={**error, k: v}))
+                with self.assertRaises(ValueError):
+                    account_rejections(root, folder, rows, spans)
+            save(path, dict(error=error))
+            spans[0]["end"] = 203
+            with self.assertRaises(ValueError):
+                account_rejections(root, folder, rows, spans)
+
     def test_concurrent_task_replay(self):
         account = dict(start_ns=100, end_ns=220)
         manifest = dict(workers=2, tasks=[dict(id=x) for x in "abc"])

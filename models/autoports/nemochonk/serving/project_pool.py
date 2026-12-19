@@ -56,9 +56,9 @@ SUFFIX_MS = {
 }
 
 
-def observed(path):
+def observed(path, *, rejections=None):
     result = []
-    for task in recorded_tasks(path):
+    for task in recorded_tasks(path, rejections=rejections):
         for (_, previous, _), (_, current, _) in zip(task, task[1:]):
             if len(current) <= len(previous) or overlap(previous, current) != len(previous) // BLOCK * BLOCK:
                 raise ValueError("Need increasing histories with all prior complete pages reusable")
@@ -558,6 +558,11 @@ def main():
     cli.add_argument("--host-ms", type=float, default=2, help="Extra host cost per scheduled prompt fragment")
     cli.add_argument("--fit", type=Path, help="JSON from serving.fit_pool, trained on completed jobs")
     cli.add_argument("--inline", action="store_true", help="Checkpoint a full page during the final trace")
+    cli.add_argument(
+        "--account-rejections",
+        action="store_true",
+        help="Project admitted work and separately list verified terminal 400 requests",
+    )
     args = cli.parse_args()
     if args.check_turns:
         for path in args.jobs:
@@ -565,12 +570,14 @@ def main():
         return
     if args.seeds < 1:
         cli.error("Select at least one seed")
-    tasks = [task for job in args.jobs for task in observed(job)]
+    rejections = [] if args.account_rejections else None
+    tasks = [task for job in args.jobs for task in observed(job, rejections=rejections)]
     if args.synthetic:
         tasks = stress(tasks)
     common = {
         k: v for k, v in vars(args).items() if k not in ("jobs", "synthetic", "users", "tokens", "seeds", "check_turns")
     }
+    common.pop("account_rejections")
     path = common.pop("fit")
     fit = None
     if path is not None:
@@ -587,6 +594,7 @@ def main():
                 json.dumps(
                     dict(
                         projected=True,
+                        terminal_rejections=rejections,
                         fit=str(path) if fit is not None else None,
                         jobs=[job.name for job in args.jobs],
                         synthetic=args.synthetic,

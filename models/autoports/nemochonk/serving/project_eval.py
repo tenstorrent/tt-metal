@@ -13,6 +13,7 @@ import heapq
 import json
 import math
 import random
+import re
 from collections import Counter, OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -229,7 +230,81 @@ def concurrent_tasks(account, manifest, rows, spans, token_log):
     return result
 
 
-def recorded_tasks(root):
+def account_rejections(root, folder, rows, spans):
+    """Separate terminal HTTP 400s from generation in a SWE timing projection.
+
+    Preserve all valid turns and require independent proof of each rejected
+    prompt. Do not invent tokens for the missing continuation. The scan,
+    timing and scoring reports always retain the original HTTP attempts.
+    """
+    rejected = []
+    errors = [r for r in rows if r["id"] is None]
+    if not errors:
+        raise ValueError("No rejected HTTP requests to account for")
+    replies = root / "replies"
+    flags = read(root / "server.json")["flags"]
+    context = int(flags[flags.index("--context") + 1])
+    dataset = read(folder / "agent_dataset/test.json")
+    problems = {item["instance_id"]: item["problem_statement"] for item in dataset}
+    rejected_tasks = set()
+    times = Counter((s["start"], s["end"], s["sidecar"]) for s in spans if s["id"] is None)
+    successful = {s["id"]: s["end"] for s in spans if s["id"] is not None}
+    for row in errors:
+        path = replies / row["body"]
+        task = row["task"]
+        body = read(path)
+        error = body.get("error", {})
+        timing = read(path.with_suffix(".timing"))
+        start, end = timing["start_ns"], timing["end_ns"]
+        stamp = (start, end, True)
+        request = read(path.with_suffix(".request"))
+        first = next((m.get("content") for m in request["messages"] if m["role"] == "user"), None)
+        matched = [name for name, text in problems.items() if text and isinstance(first, str) and text in first]
+        match = re.fullmatch(
+            r"This model's maximum context length is (\d+) tokens\. However, your prompt contains (\d+) input tokens, "
+            r"which exceeds this limit even without any output tokens\. Please reduce the length of the input prompt\. "
+            r"\(parameter=input_tokens, value=(\d+)\)",
+            error.get("message", ""),
+        )
+        if (
+            matched != [task]
+            or task in rejected_tasks
+            or "api_error" not in row["flags"]
+            or set(body) != {"error"}
+            or error.get("type") != "BadRequestError"
+            or error.get("code") != 400
+            or error.get("param") != "input_tokens"
+            or not match
+            or int(match[1]) != context
+            or int(match[2]) <= context
+            or match[2] != match[3]
+            or row["output"] is not None
+            or row["prompt"] is not None
+            or row["finish"] is not None
+            or start > end
+            or times[stamp] != 1
+        ):
+            raise ValueError(f"Unverified rejection {path}")
+        info = read(folder / "agent" / task / (task + ".traj.json"))["info"]
+        previous = [successful[r["id"]] for r in rows if r["task"] == task and r["id"] is not None]
+        if (
+            info["exit_status"] != "ContextWindowExceededError"
+            or info.get("submission")
+            or not previous
+            or max(previous) > start
+        ):
+            raise ValueError(f"Expected terminal rejection without a submission for {task}")
+        rejected_tasks.add(task)
+        del times[stamp]
+        rejected.append(
+            dict(task=task, prompt=int(match[2]), context=context, body=path.name, http_s=(end - start) * 1e-9)
+        )
+    if times:
+        raise ValueError("Unmatched HTTP rejection timings")
+    return rejected
+
+
+def recorded_tasks(root, *, rejections=None):
     """Match concurrent tool delays to unique HTTP request IDs on each task."""
     account = read(root / "accounting.json")
     if account["task"] in ("swe100", "swe10"):
@@ -243,7 +318,14 @@ def recorded_tasks(root):
             or catalog["missing_captures"]
         ):
             raise ValueError(f"Require a complete {expected}-task run")
-        return concurrent_tasks(account, manifest, catalog["rows"], windows(root, {}), lines(root / "token-ids.jsonl"))
+        rows, spans = catalog["rows"], windows(root, {})
+        if rejections is not None:
+            rejections.extend(account_rejections(root, root / account["task"], rows, spans))
+            rows = [r for r in rows if r["id"] is not None]
+            spans = [s for s in spans if s["id"] is not None]
+        return concurrent_tasks(account, manifest, rows, spans, lines(root / "token-ids.jsonl"))
+    if rejections is not None:
+        raise ValueError("Terminal rejection accounting needs a concurrent SWE evaluation")
     if account["task"] != "swe-short":
         return [single_task(root)]
     spans = {r["id"]: r for r in windows(root, {})}
