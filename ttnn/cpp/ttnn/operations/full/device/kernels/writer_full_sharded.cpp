@@ -67,7 +67,7 @@ void kernel_main() {
     for (uint32_t shard_row_id = 0; shard_row_id < num_pages_per_shard_col; ++shard_row_id) {
         uint32_t curr_page_id = start_page_id;
         for (uint32_t shard_col_id = 0; shard_col_id < num_pages_per_shard_row; ++shard_col_id) {
-            noc.async_write(dfb, dst_accessor, dst_accessor.get_aligned_page_size(), {}, {.page_id = curr_page_id});
+            noc.async_write(dfb, dst_accessor, page_size, {}, {.page_id = curr_page_id});
             curr_page_id++;
         }
         start_page_id += tensor_width_in_pages;
