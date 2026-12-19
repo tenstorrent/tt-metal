@@ -26,6 +26,7 @@ import ttnn
 from models.autoports.google_gemma_4_12b_it.tests.standin_core import Gemma4StandinCore
 from models.autoports.google_gemma_4_12b_it.tt.generator import ROWS, VOCAB, Gemma4Generator
 from models.autoports.google_gemma_4_12b_it.tt.kv_layout import standalone_layout
+from models.autoports.google_gemma_4_12b_it.tt.l1cfg import device_kwargs
 
 MAX_LEN = int(os.environ.get("TEST_MAX_LEN", 32768))
 NUM_BLOCKS = int(os.environ.get("TEST_NUM_BLOCKS", 2048))
@@ -686,7 +687,7 @@ def main(names):
     print("opening mesh", flush=True)
     # GEMMA4_TRACE_REGION: trace region bytes (traced prefill, GEMMA4_PREFILL_TRACE=1, needs more than decode's 64 MB)
     region = int(os.environ.get("GEMMA4_TRACE_REGION", 64 << 20))
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=region, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), **device_kwargs(trace_region_size=region, l1_small_size=24576))
     failed = []
     try:
         c = Ctx(mesh)

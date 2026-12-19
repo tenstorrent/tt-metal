@@ -18,6 +18,7 @@ import ttnn
 
 from ..tt.core import Gemma4Core
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 
 BW = 512e9
 OUT = "/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/sweep.json"
@@ -52,19 +53,8 @@ def main():
     args = ap.parse_args()
     pts = [tuple(int(v) for v in p.split(":")) for p in args.points]
     max_ctx = max(c for _, c in pts)
-    # GEMMA4_CFG_RING_EXTRA=<bytes>: shrink worker L1 by that much, which enlarges the kernel-config ring
-    extra = int(os.environ.get("GEMMA4_CFG_RING_EXTRA", "0"))
-    kw = (
-        dict(  # this binding takes worker_l1_size only with every other keyword given
-            # DEFAULT_WORKER_L1_SIZE is 0 ("hardware default"); the p150 default is 1460288 B (L1 view, 22:30Z)
-            worker_l1_size=int(os.environ.get("GEMMA4_WORKER_L1_DEFAULT", "1460288")) - extra,
-            l1_small_size=int(ttnn._ttnn.device.DEFAULT_L1_SMALL_SIZE),
-            dispatch_core_config=ttnn.device.DispatchCoreConfig(),
-        )
-        if extra
-        else {}
-    )
-    dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024, **kw)
+    # worker L1 / kernel-config ring as every opener of this model (tt/l1cfg.py; GEMMA4_CFG_RING_EXTRA=<bytes>)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=96 * 1024 * 1024))
     results = []
     gap_fail = []
     try:

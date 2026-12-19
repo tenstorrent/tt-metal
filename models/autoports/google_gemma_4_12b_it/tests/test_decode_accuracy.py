@@ -15,6 +15,7 @@ import ttnn
 
 from ..tt.core import Gemma4Core
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 from ..tt.prefill import contiguous_page_tables
 
 G = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
@@ -46,7 +47,7 @@ def main():
     max_len = 2048
     while max_len < max(S):
         max_len *= 2
-    dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=64 * 1024 * 1024))
     try:
         core = Gemma4Core(dev, max_seq_len=max_len, load_prefill=args.prefill > 0)
         tables, nb = contiguous_page_tables(R, max_len, standalone_layout(num_blocks=1, max_seq_len=max_len))

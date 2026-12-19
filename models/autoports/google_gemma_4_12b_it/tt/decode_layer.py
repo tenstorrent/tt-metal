@@ -12,6 +12,7 @@ import torch
 import ttnn
 
 from .cores import m_cores
+from .l1cfg import L1_ALLOC_BASE_DEFAULT, cfg_ring_extra
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.join(os.path.dirname(HERE), "kernels")
@@ -289,8 +290,24 @@ class DecodeLayerM:
         """Weight ring: as many bfp8 tiles as fit between the static CBs and the lowest L1 buffer (`floor`, from
         l1_floor() when the programs are built), 8 KB spare. Non-ring static CB bytes measured from the clash reports:
         158144 at TH 4, 282560 at TH 16 (linear in TH)."""
+        # The static CBs start at the L1 allocator base, which moves up by the bytes worker L1 gives to the
+        # kernel-config ring (tt/l1cfg.py); the non-ring CBs were measured as 116672 B at the default base.
+        base = ttnn.device.GetAllocatorBaseAddress(self.dev, ttnn.BufferType.L1)
+        shift = base - L1_ALLOC_BASE_DEFAULT
+        if shift != cfg_ring_extra():
+            if cfg_ring_extra() != 0:
+                raise RuntimeError(
+                    f"L1 allocator base {base}, tt/l1cfg.py expects {L1_ALLOC_BASE_DEFAULT + cfg_ring_extra()}: open "
+                    "the device with **l1cfg.device_kwargs(...) (serve.sh passes worker_l1_size from it)"
+                )
+            if not getattr(DecodeLayerM, "_base_warned", False):  # default worker L1: keep the ring as measured
+                print(
+                    f"WARNING: L1 allocator base {base} != {L1_ALLOC_BASE_DEFAULT} at the default worker L1", flush=True
+                )
+                DecodeLayerM._base_warned = True
+            shift = 0
         # fp32 CB_SL (sl_fp32): NSL more bf16-tile-sized pages (512 B per activation row)
-        auto = (floor - 8192 - (116672 + (10368 + 512 * sl_fp32()) * self.th)) // 1088 // 8 * 8
+        auto = (floor - 8192 - (116672 + shift + (10368 + 512 * sl_fp32()) * self.th)) // 1088 // 8 * 8
         self.ring_tiles = self.ring_fixed or auto
 
     def wv_tensor(self, w_post_attn, w_post_ff):

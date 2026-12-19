@@ -24,6 +24,7 @@ import torch
 
 import ttnn
 from models.autoports.google_gemma_4_12b_it.tt.kv_layout import allocate_shared_kv, standalone_layout
+from models.autoports.google_gemma_4_12b_it.tt.l1cfg import device_kwargs
 from models.autoports.google_gemma_4_12b_it.tt.prefill import Gemma4Prefill, Segment, contiguous_page_tables
 from models.autoports.google_gemma_4_12b_it.tt.weights import Gemma4Config, Gemma4Weights
 
@@ -51,7 +52,8 @@ def gain(tt, ref):
 def open_dev():
     # GEMMA4_TRACE_REGION: trace region bytes (0: traces allocated in DRAM on demand)
     return ttnn.open_device(
-        device_id=0, l1_small_size=24576, trace_region_size=int(os.environ.get("GEMMA4_TRACE_REGION", "0"))
+        device_id=0,
+        **device_kwargs(l1_small_size=24576, trace_region_size=int(os.environ.get("GEMMA4_TRACE_REGION", "0"))),
     )
 
 

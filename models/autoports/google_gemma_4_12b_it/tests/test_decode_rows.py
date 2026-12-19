@@ -16,6 +16,7 @@ import ttnn
 
 from ..tt.core import Gemma4Core
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 from ..tt.prefill import contiguous_page_tables
 
 G = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
@@ -81,7 +82,7 @@ def main():
     ids = [torch.load(f"{G}/{t}/ids.pt").long() for t in args.texts]
     steps = min(args.steps, max(len(x) for x in ids))
     max_len = 2048
-    dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=64 * 1024 * 1024))
     ok = True
     try:
         core = Gemma4Core(dev, max_seq_len=max_len, load_prefill=False)

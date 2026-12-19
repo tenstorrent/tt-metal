@@ -16,6 +16,7 @@ import ttnn
 
 from ..tt.core import Gemma4Core
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 from ..tt.prefill import contiguous_page_tables
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,7 +39,7 @@ def main():
     p0 = args.prefill
     want = [int(p) for p in gold["positions"] if p0 <= int(p) < p0 + args.steps]
     max_len = 33792
-    dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=64 * 1024 * 1024))
     try:
         core = Gemma4Core(dev, max_seq_len=max_len, load_prefill=True)
         tables, nb = contiguous_page_tables(1, max_len, standalone_layout(num_blocks=1, max_seq_len=max_len))

@@ -97,7 +97,11 @@ if [ -n "$SNAP" ]; then
 fi
 ARCH=Gemma4P150ForCausalLM
 TRACE_REGION=100000000; [ $PTRACE = 1 ] && TRACE_REGION=356000000
-TT_CFG='{"tt": {"sample_on_device_mode": "all", "trace_mode": "all", "trace_region_size": '$TRACE_REGION', "enable_model_warmup": true}}'
+# worker L1 as every opener of the model (tt/l1cfg.py: kernel-config ring size; GEMMA4_CFG_RING_EXTRA overrides)
+L1CFG=$MODEL_DIR/tt/l1cfg.py; [ -n "$SNAP" ] && L1CFG=$SNAPDIR/models/autoports/google_gemma_4_12b_it/tt/l1cfg.py
+WL1=$(python3 "$L1CFG") || exit 2
+WL1_CFG=; [ "$WL1" != 0 ] && WL1_CFG=', "worker_l1_size": '$WL1
+TT_CFG='{"tt": {"sample_on_device_mode": "all", "trace_mode": "all", "trace_region_size": '$TRACE_REGION', "enable_model_warmup": true'$WL1_CFG'}}'
 CHAT_KW=()
 [ $THINK = off ] && CHAT_KW=(--default-chat-template-kwargs '{"enable_thinking": false}')
 ARGS=(

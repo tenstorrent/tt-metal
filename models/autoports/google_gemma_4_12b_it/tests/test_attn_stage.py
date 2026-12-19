@@ -17,6 +17,7 @@ import ttnn
 
 from ..tt.attn_stage import OFF_HIN, OFF_KVP, OFF_QROWS, AttnStage, _l1_rm
 from ..tt.cores import m_cores
+from ..tt.l1cfg import device_kwargs
 from ..tt.weights import Checkpoint, Gemma4Config, rope_cos_sin
 
 GOLD = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
@@ -535,7 +536,7 @@ def main():
         faulthandler.dump_traceback_later(int(os.environ["ATTN_PYSTACK_S"]), repeat=True)
     torch.manual_seed(0)
     cfg = Gemma4Config.from_snapshot()
-    dev = ttnn.open_device(device_id=0)
+    dev = ttnn.open_device(device_id=0, **device_kwargs())
     ok = True
     try:
         H = Harness(dev, cfg, args.max_pos)

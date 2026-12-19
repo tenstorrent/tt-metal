@@ -14,6 +14,7 @@ import ttnn
 from ..tt.core import Gemma4Core
 from ..tt.decode_layer import NSL, MBuffers
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 from ..tt.prefill import contiguous_page_tables
 
 G = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
@@ -74,7 +75,7 @@ def main():
     ids = torch.load(f"{G}/{args.text}/ids.pt").long()
     S = len(ids)
     max_len = 2048 if S <= 2048 else 4096
-    dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=64 * 1024 * 1024))
     res = {"text": args.text, "pos": {}}
     try:
         core = Gemma4Core(dev, max_seq_len=max_len, load_prefill=False)

@@ -13,6 +13,7 @@ import torch
 import ttnn
 
 from ..tt.decode_layer import NSL, DecodeLayerM, MBuffers
+from ..tt.l1cfg import device_kwargs
 
 TH = int(os.environ.get("GEMMA4_TH", "16"))
 ACT_TILE = ttnn.Tile([TH, 32])
@@ -63,7 +64,7 @@ def main():
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     cfg = Gemma4Config.from_snapshot()
-    dev = ttnn.open_device(device_id=0)
+    dev = ttnn.open_device(device_id=0, **device_kwargs())
     try:
         W = Gemma4Weights(dev, cfg, n_layers=max(args.layers) + 1, load_lm_head=args.lmhead)
         ck = Checkpoint()

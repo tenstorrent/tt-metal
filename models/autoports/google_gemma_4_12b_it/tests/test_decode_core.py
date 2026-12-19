@@ -13,6 +13,7 @@ import ttnn
 
 from ..tt.core import Gemma4Core
 from ..tt.kv_layout import standalone_layout
+from ..tt.l1cfg import device_kwargs
 
 
 def main():
@@ -23,7 +24,7 @@ def main():
         "--carry-check", action="store_true", help="logits with cross-layer carry off and on are bitwise equal"
     )
     args = ap.parse_args()
-    dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
+    dev = ttnn.open_device(device_id=0, **device_kwargs(trace_region_size=64 * 1024 * 1024))
     try:
         t0 = time.time()
         core = Gemma4Core(dev, max_seq_len=8192, load_prefill=False)
