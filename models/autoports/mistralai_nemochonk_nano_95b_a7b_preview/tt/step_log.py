@@ -77,6 +77,10 @@ class StepLog:
             finally:
                 n1 = count()
                 if n1 != n0:
+                    log._compile_record(op, args, n1 - n0)
+
+        def record(op, args, n):
+            if True:
                     shapes = []
                     for a in list(args)[:4]:
                         try:
@@ -84,8 +88,15 @@ class StepLog:
                         except Exception:
                             shapes.append(type(a).__name__)
                     log.buf.append({"f": "compile", "t0": time.perf_counter_ns(), "op": op.python_fully_qualified_name,
-                                    "n": n1 - n0, "in": shapes, "call": log.cur, "at": log._frames()})
+                                    "n": n, "in": shapes, "call": log.cur, "at": log._frames()})
 
+        def safe(op, args, n):
+            try:
+                record(op, args, n)
+            except Exception as e:  # diagnosis only: never break an op
+                log.buf.append({"f": "compile", "t0": time.perf_counter_ns(), "n": n, "call": log.cur, "error": repr(e)})
+
+        self._compile_record = safe
         dec.FastOperation.__call__ = call
 
     def wrap_unsafe(self):
@@ -103,6 +114,14 @@ class StepLog:
         def call():
             r = fn()
             if r is True:
+                try:
+                    log._unsafe_record()
+                except Exception as e:  # diagnosis only: never break the re-capture
+                    log.buf.append({"f": "unsafe", "t0": time.perf_counter_ns(), "call": log.cur, "error": repr(e)})
+            return r
+
+        def record():
+            if True:
                 ctx, tbs = {}, {}
                 for t in gen._traces():
                     for bid, c in dict(get_unsafe_tracked_ids(gen.mesh, t)).items():
@@ -116,8 +135,8 @@ class StepLog:
                     agg[c] = agg.get(c, 0) + 1
                 log.buf.append({"f": "unsafe", "t0": time.perf_counter_ns(), "call": log.cur, "n": len(ctx),
                                 "ctx": agg, "tb": {str(k): v for k, v in tbs.items()}})
-            return r
 
+        self._unsafe_record = record
         gen._traces_unsafe = call
 
     def _counters(self):
@@ -159,7 +178,7 @@ class StepLog:
                 c1 = self._counters()
                 rec = {"f": "gen.prefill", "t0": t0, "t1": time.perf_counter_ns(),
                        "starts": [int(x) for x in starts], "ends": [int(x) for x in ends], "slots": [int(x) for x in slots]}
-                d = {k: c1[k] - c0[k] for k in c1 if c1[k] != c0.get(k)}
+                d = {k: c1[k] - c0.get(k, 0) for k in c1 if c1[k] != c0.get(k, 0)}
                 if d:
                     rec["d"] = d
                 self.buf.append(rec)
@@ -205,7 +224,7 @@ class StepLog:
                         pass
                 elif name.startswith("warmup"):
                     rec["programs"] = c1["programs"]
-                d = {k: c1[k] - c0[k] for k in c1 if c1[k] != c0.get(k)}
+                d = {k: c1[k] - c0.get(k, 0) for k in c1 if c1[k] != c0.get(k, 0)}
                 if d:
                     rec["d"] = d
                 if self.prof is not None:
