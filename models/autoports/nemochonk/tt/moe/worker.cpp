@@ -18,6 +18,9 @@ constexpr uint32_t role = get_compile_time_arg_val(0);
 #include "decode_projection.hpp"
 #include "activation.hpp"
 #include "expert_math.hpp"
+#if NEMO_ROUTED_PRECISION & 4
+#include "../kernels/routed_tp.hpp"
+#endif
 #include "gate_math.hpp"
 
 template <uint32_t x, uint32_t w, uint32_t kt>
@@ -155,7 +158,7 @@ void kernel_main() {
             cb_pop_front(4, 24);
         }
         if constexpr (role == latent) {
-            // W2 and TP partials remain BF16, including when W1 reads TF32.
+            // W2 and TP partials keep the BF16 page format even when W1 reads TF32.
             if constexpr (latent_bytes == 128) {
                 pack_reconfig_data_format(17);
             }
@@ -186,6 +189,9 @@ void kernel_main() {
 #endif
                 cb_pop_front(2, 32);
             }
+#if NEMO_ROUTED_PRECISION & 4
+            routed_tp::send();
+#endif
             emit<17>();
         }
     }

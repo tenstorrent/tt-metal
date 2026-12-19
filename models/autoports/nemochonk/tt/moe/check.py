@@ -82,6 +82,23 @@ def check_projection(layer, bind, gold, pos, ckpt, index):
         scores = read("scores").view(torch.int32)
         selection = read("selected").view(torch.int32)
         route = torch.cat((scores, selection[..., :10], selection[..., 16:26]), -1)
+        if model.routed_precision & 4:
+            # Inspect the actual 4 x 4-page receive buffers before reuse.
+            tail = read("tp_recv", 16).reshape(4, batch, 4, 4096)[..., 3072:].view(torch.int16)
+            assert torch.equal(tail, tail[0].expand_as(tail)), "TP payload differs across replicas"
+            assert not tail[..., 768:].any(), "TP padding changed"
+            bits = tail[0, ..., :768]
+            magnitude = bits.int() & 0x7FFF
+            assert ((magnitude >= 128) & (magnitude < 0x7C80)).all(), "Invalid TP code"
+            a, b, c, d = ((bits - 128).view(torch.float16).float() * 8).unbind(1)
+            reduced = (a + b) + (c + d)
+            gamma = ckpt(f"layers.{index}.routed_expert_norm.weight")
+            expected = rms(reduced, gamma)
+            actual = read("normalized").float()[..., :768]
+            assert torch.equal(actual, actual[0].expand_as(actual)), "Normalized TP sum differs across replicas"
+            rel = (actual[0] - expected).norm() / expected.norm()
+            assert rel < 0.01, (index, batch, rel)
+            print(f"L{index} B{batch} TP normalize rel {rel.item():.8g}")
         raw = read("latent", model.latent_pages)
         value = raw.view(torch.float32) if model.latent_pages == 2 else raw.float()
         value = value[..., :768]

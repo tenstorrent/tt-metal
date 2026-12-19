@@ -112,8 +112,8 @@ def interleave_options(parser):
     parser.add_argument(
         "--routed-precision",
         type=int,
-        choices=range(4),
-        help="Decode latent precision bits, 1 for a second input plane and 2 for ten mantissa bits at expert W1",
+        choices=range(8),
+        help="Decode precision bits, 1 for paired latent input, 2 for a ten-bit fraction at W1, 4 for scaled FP16 partials",
     )
     parser.add_argument(
         "--gate-fraction",

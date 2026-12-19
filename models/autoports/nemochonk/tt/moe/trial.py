@@ -41,7 +41,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
-    p.add_argument("--routed-precision", type=int, choices=range(4), default=0)
+    p.add_argument("--routed-precision", type=int, choices=range(8), default=0)
     p.add_argument(
         "--gate-fraction",
         type=int,

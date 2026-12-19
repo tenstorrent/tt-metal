@@ -571,6 +571,7 @@ def bind_moe(
             out,
             batch,
             gamma=layer.gamma,
+            routed_tp=bool(layer.routed_precision & 4),
             split_expansion=batch == 16 and bool(layer.split_expansion),
         )
 
@@ -697,4 +698,5 @@ def bind_moe(
         ffn_input=b.x,
         ffn_output=b.update,
         output=out,
+        **({"tp_recv": b.sites[site][0]} if layer.routed_precision & 4 else {}),
     )

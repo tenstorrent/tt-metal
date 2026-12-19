@@ -116,7 +116,7 @@ class Wide:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None):
+    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None, *, routed_tp=False):
         recv, sem = b.sites[site]
         cb = b._cb
         cbs = [
@@ -139,9 +139,8 @@ class Wide:
         variant = [("MOE", "1")] if moe else []
         if moe:
             routed, latent, gamma = moe
-            cbs.extend(
-                [cb(14, 6144, tensor=routed), cb(15, 2048, tensor=latent), cb(16, 2048, tensor=gamma), cb(17, 2048)]
-            )
+            subtotal = cb(17, 4096, ttnn.float32) if routed_tp else cb(17, 2048)
+            cbs.extend([cb(14, 6144, tensor=routed), cb(15, 2048, tensor=latent), cb(16, 2048, tensor=gamma), subtotal])
         if mixer:
             variant = [("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))]
         if self.substep:
@@ -171,6 +170,7 @@ class Wide:
             runtime_args=args(b.core, self.scalars),
             defines=self.formats(res, out)
             + ([("MOE", "1")] if moe else [])
+            + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
             config=self.compute(res, moe=bool(moe), retain=retain),
         )

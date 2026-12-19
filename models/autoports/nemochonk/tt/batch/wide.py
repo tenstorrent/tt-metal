@@ -106,7 +106,21 @@ class Boundary:
             result += [self.routed, self.normed]
         return result
 
-    def program(self, wide, site, peers, res, out, batch, mixer=(), done=0, gamma=None, *, split_expansion=False):
+    def program(
+        self,
+        wide,
+        site,
+        peers,
+        res,
+        out,
+        batch,
+        mixer=(),
+        done=0,
+        gamma=None,
+        *,
+        split_expansion=False,
+        routed_tp=False,
+    ):
         """Add one row-local wide compute and NCRISC per active row. BRISCs run the senders."""
         if batch not in (2, 4, 8, 16) or batch > self.capacity:
             raise ValueError("Invalid wide batch")
@@ -146,7 +160,8 @@ class Boundary:
             cb(13, 3, self.update),
         ]
         if moe:
-            cbs.extend([cb(14, 3, self.routed), cb(15, 1, self.normed), cb(16, 1), cb(17, 1)])
+            subtotal = cb(17, 1, dtype=ttnn.float32 if routed_tp else BF16)
+            cbs.extend([cb(14, 3, self.routed), cb(15, 1, self.normed), cb(16, 1), subtotal])
         if retain:
             assert wide.direct_unpack and wide.accum_update
             cbs.append(cb(18, 9, dtype=ttnn.float32))
@@ -191,6 +206,7 @@ class Boundary:
             config=wide.compute(res, moe=moe, retain=retain),
             defines=([("MOE", "1")] if moe else [])
             + wide.formats(res, out)
+            + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
         )
         return cbs, [reader, mix]

@@ -136,7 +136,7 @@ def configure_weights():
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
         MoE.gate_fraction = int(os.getenv("NEMO_GATE_FRACTION", "0"))
         MoE.routed_precision = int(os.getenv("NEMO_ROUTED_PRECISION", "0"))
-        if MoE.routed_precision not in range(4) or (MoE.routed_precision and MoE.gate_fraction != 3):
+        if MoE.routed_precision not in range(8) or (MoE.routed_precision and MoE.gate_fraction != 3):
             raise ValueError("Unexpected routed decode precision")
         if scale := os.getenv("NEMO_RMS_SCALE"):
             from ..tt.dense import Wide

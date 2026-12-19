@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../terminal/readout.hpp"
+#ifdef NEMO_ROUTED_TP
+#include "routed_tp.hpp"
+#endif
 #if defined(NEMO_RETAIN) && NEMO_RETAIN == 7
 #ifdef MOE
 #error "MoE uses a separate expansion in the residual update"
@@ -69,10 +72,14 @@ void kernel_main() {
     for (uint32_t r = 0; r < 4; ++r) {
         copy_tile(cb_recv, 4 * r + 3, r);
     }
+#ifdef NEMO_ROUTED_TP
+    routed_tp::reduce();
+#else
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
+#endif
     tile_regs_commit();
     cb_reserve_back(17, 1);
     tile_regs_wait();
@@ -81,6 +88,9 @@ void kernel_main() {
     tile_regs_release();
     cb_push_back(17, 1);
     cb_wait_front(17, 1);
+#ifdef NEMO_ROUTED_TP
+    reconfig_data_format(17, 17);
+#endif
     tile_regs_acquire();
     mul_init(17, 17);
     mul_tiles(17, 17, 0, 0, 0);
@@ -115,6 +125,9 @@ void kernel_main() {
     tile_regs_acquire();
     mul_bcast_scalar_init(17, 9);
     mul_tiles_bcast_scalar(17, 9, 0, 0, 0);
+#ifdef NEMO_ROUTED_TP
+    reconfig_data_format_srca(16);
+#endif
     copy_init(16);
     copy_tile(16, 0, 1);
     mul_binary_tile_init();

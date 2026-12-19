@@ -16,6 +16,9 @@
 
 #include "activation.hpp"
 #include "expert_math.hpp"
+#if NEMO_ROUTED_PRECISION & 4
+#include "../kernels/routed_tp.hpp"
+#endif
 #include "gate_math.hpp"
 #ifdef NEMO_PARALLEL_SHORTCUT
 #include "../terminal/readout.hpp"
@@ -323,6 +326,9 @@ void kernel_main() {
                     }
                     cb_pop_front(2, 32);
                 }
+#if NEMO_ROUTED_PRECISION & 4
+                routed_tp::send();
+#endif
                 emit<17>();
             }
         }

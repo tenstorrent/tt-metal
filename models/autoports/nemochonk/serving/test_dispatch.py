@@ -208,7 +208,10 @@ class TestDispatch(unittest.TestCase):
 
         base = ["--dual", "--gate-fraction", "3"]
         self.assertEqual(launch.weight_environment(options(base))["NEMO_ROUTED_PRECISION"], "0")
-        for mode in (1, 2, 3):
+        for mode in (-1, 8):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--routed-precision", str(mode)])
+        for mode in range(1, 8):
             extra = ["--routed-precision", str(mode)]
             cfg = options(flags(options(base + extra)))
             self.assertEqual(cfg.routed_precision, mode)

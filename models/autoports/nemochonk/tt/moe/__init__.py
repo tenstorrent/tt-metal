@@ -395,9 +395,10 @@ class MoE:
     gate_fraction = 0
     # Decode only. Bit 0 reads both existing gate planes for the latent
     # projection. Bit 1 rounds the result to nearest TF32 for expert W1.
+    # Bit 2 carries scaled binary16 W2 partials over the TP exchange.
     routed_precision = int(os.getenv("NEMO_ROUTED_PRECISION", "0"))
-    if routed_precision not in range(4):
-        raise ValueError("NEMO_ROUTED_PRECISION must be 0, 1, 2 or 3")
+    if routed_precision not in range(8):
+        raise ValueError("NEMO_ROUTED_PRECISION must be in [0, 7]")
 
     @property
     def latent_pages(self):
@@ -457,7 +458,15 @@ class MoE:
 
         def build():
             cbs, kernels = self.wide.program(
-                b, site, shared.peers, res, x, out, update, moe=(routed, normed, self.gamma)
+                b,
+                site,
+                shared.peers,
+                res,
+                x,
+                out,
+                update,
+                moe=(routed, normed, self.gamma),
+                routed_tp=bool(self.routed_precision & 4),
             )
 
             def add(fragment):
@@ -648,4 +657,5 @@ class MoE:
             latent=projected,
             normalized=normed,
             acts=acts,
+            **({"tp_recv": b.sites[site][0]} if self.routed_precision & 4 else {}),
         )
