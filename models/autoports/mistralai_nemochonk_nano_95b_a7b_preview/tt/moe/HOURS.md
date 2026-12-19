@@ -39,3 +39,4 @@
 | SFPU rows R=1 fix (lane geometry), whole-step A/B, default flips | 0.3 | 0.3 | B=1 5.469 -> 5.309 ms/step; B=16 unchanged |
 | MoEResident mode="routes" (fused-block request: B=16 route dump under the L1 contract) | 0.1 | 0.1 | |
 | in-step phase trace with the new defaults (moe_step3), weight ring depth knob + A/B | 0.3 | 0.3 | B=1 -4.0 us/program at ring 3 |
+| ring 3 under decode buckets 1,16 (moe_wringbk failed on the framework's B=16 shadow defect, rerun after 81856b3 as moe_wringbk3) | 0.1 | 0.2 | B=1 -0.114, B=16 -0.126 ms/step; KL identical |

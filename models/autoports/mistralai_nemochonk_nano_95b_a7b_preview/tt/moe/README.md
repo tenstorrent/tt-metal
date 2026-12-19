@@ -318,7 +318,7 @@ Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, sinc
 | EPB=4 | experts -10 | experts -3.3, head +3.1 (gate streamers off the bank rows), program +1.7 | unchanged | opt-in |
 | SFPU passes over the occupied rows only (`NEMO_MOE_SFPU_ROWS`) | experts -8..-10 (B=1) | B=1 93.1 -> 89.4 (moe_rows2; first version FAIL, see below); B=16 445.9 -> 433.1 (moe_rows) | identical | default (314a60d) |
 | tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG`) | -3 | 93.1 -> 90.5 (moe_tailag); with SFPU rows 87.9 (moe_rows2) | identical (z rel 1.01e-3, gain 1.00001) | default (ad4a3a8) |
-| weight ring depth (`NEMO_MOE_WRING`, experts of 96 tiles) | B=1 experts -5..-7 | B=1 ring 2/3/4: 87.94 / 83.96 / 83.70; B=16 ring 2/3: 441.0 / 434.4 (moe_wring) | identical | opt-in (decode freeze); L1 check with buckets 1,16: moe_wringbk |
+| weight ring depth (`NEMO_MOE_WRING`, experts of 96 tiles) | B=1 experts -5..-7 | B=1 ring 2/3/4: 87.94 / 83.96 / 83.70; B=16 ring 2/3: 441.0 / 434.4 (moe_wring) | identical | opt-in (decode freeze); buckets 1,16 at ring 3 run clean (moe_wringbk3 at 7166de6): step B=1 5.218 -> 5.104, B=16 16.223 -> 16.097 ms/step vs ring 2, switching KL identical (mean 4.09e-4, max 5.64e-3, top1 36/36) |
 
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
