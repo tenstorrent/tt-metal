@@ -22,22 +22,47 @@ inline uint32_t w1_offset(uint32_t chunk) {
 #endif
 
 #ifdef NEMO_HEAD_READY
-// Four counters per destination. Each nibble receives one credit from
-// each of seven producers, so later panels cannot carry into earlier ones.
+#ifdef NEMO_WAVE_HEAD
+constexpr uint32_t head_rows = 64;
+#else
+constexpr uint32_t head_rows = 128;
+#endif
+// Four counters per destination, one credit from each producer per panel.
 inline uint32_t head_counter(uint32_t word) { return get_semaphore(word == 3 ? 6 : word); }
 
-inline void await_head(uint32_t panel) {
+inline void await_head(uint32_t panel, [[maybe_unused]] uint32_t head) {
+#ifdef NEMO_WAVE_HEAD
+    // Each slot has two cumulative 16-bit counts. Even panels use
+    // the high half first. Its next increment (p+7 for odd p) needs
+    // entry p+7, hence all scans through p and this wait. Each of the
+    // writers retires the preceding panel's halo writes first.
+    const auto goal = (7 + (head == 5)) * (1 + panel / 8);
+    const auto addr = head_counter(panel / 2 % 4);
+    auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    noc_semaphore_wait_min(ready, (goal << 16) | ((panel % 2) ? goal : 0));
+#else
     for (uint32_t word = 0; word <= panel / 8; ++word) {
         const uint32_t used = word == panel / 8 ? panel % 8 + 1 : 8;
         const uint32_t expected = 0x77777777u & (~0u << (4 * (8 - used)));
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(head_counter(word));
         noc_semaphore_wait_min(ready, expected);
     }
+#endif
 }
 
 inline void publish_head(uint32_t idx, uint32_t panel, uint32_t head, bool split) {
+#ifdef NEMO_WAVE_HEAD
+    // Worker 37 only reads X. Include its completion in the last
+    // head so even this padding worker finishes before X can wrap.
+    if (head == 6) {
+        head = 5;
+    }
+    const auto addr = head_counter(panel / 2 % 4);
+    const uint32_t amount = panel % 2 ? 1 : 65536;
+#else
     const uint32_t addr = head_counter(panel / 8);
     const uint32_t amount = 1u << (4 * (7 - panel % 8));
+#endif
     for (uint32_t h = head; h <= head + split && h < 6; ++h) {
         for (uint32_t g = 0; g < NEMO_DIRECT_W1; ++g) {
             const uint32_t xy = get_arg_val<uint32_t>(idx + 4 + 6 * g + h);

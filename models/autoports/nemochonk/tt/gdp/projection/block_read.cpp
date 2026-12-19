@@ -191,6 +191,33 @@ void stream() {
 #ifdef NEMO_WAVE_W1
     if constexpr (!protect) {
         static_assert(depth * chunk == up * 96);
+#ifdef NEMO_WAVE_PULL_X
+        // CB1 holds all 32 weight slices. Its read and write positions
+        // stay fixed while the activation ring cycles independently.
+        static_assert(get_compile_time_arg_val(5) == 1 && cb == 1);
+        if (get_arg_val<uint32_t>(10)) {
+            const auto index = get_arg_val<uint32_t>(11);
+            auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(12)));
+            const auto helper_base = get_write_ptr(52);
+            for (uint32_t wave = 0; wave < rows / 64; ++wave) {
+                noc_semaphore_wait_min(ready, wave + 1);
+                for (uint32_t block = 0; block < 8; ++block) {
+                    cb_reserve_back(2, 2 * chunk);
+                    const auto dst = get_write_ptr(2);
+                    for (uint32_t r = 0; r < 8; ++r) {
+                        const auto i = (index + r) % 8;
+                        const auto page = wave * 2 + i / 4;
+                        const auto helper = (4 * block + i % 4 + 8 * page) % 32;
+                        const auto xy = get_arg_val<uint32_t>(13 + helper);
+                        const auto src = get_noc_addr(xy >> 16, xy & 65535, helper_base + (page % 16) * 6144);
+                        noc_async_read(src, dst + i * 6144, 6144);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(2, 2 * chunk);
+                }
+            }
+        }
+#else
         // Reuse precisely the same read order on every 64-row wave.
         for (uint32_t start = 64; start < rows; start += 64) {
             for (uint32_t k = 0; k < up * 96; k += chunk) {
@@ -198,6 +225,7 @@ void stream() {
                 cb_push_back(cb, chunk);
             }
         }
+#endif
     }
 #endif
     if constexpr (get_compile_time_arg_val(5) == 1) {

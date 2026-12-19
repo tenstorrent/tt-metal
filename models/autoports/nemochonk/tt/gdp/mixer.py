@@ -63,6 +63,7 @@ class Sync:
         self.direct_groups = 0
         self.w1_packets = False
         self.head_ready = False
+        self.wave_heads = False
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -269,13 +270,19 @@ class ProjectionPair:
         # Bits 64–65 select 64-row waves on the shadow-V prompt path.
         # Values 1–3 fetch up to 0–2 slices of the next wave before writing.
         wave_w1 = (self.mode >> 64) & 3 if shadow and sync.streaming and rows == 4096 else 0
+        wave_heads = bool(wave_w1 and self.mode & (1 << 71))
+        wave_pull = (self.mode >> 69) & 3 if wave_w1 else 0
         if wave_w1:
             assert dedicated and up_layout is not None and up_cols == 4 and len(layout.assignments) == 38
-            assert sync.direct_groups == 5 and not sync.counters and sync.weight_cache and not sync.head_ready
+            assert sync.direct_groups == 5 and not sync.counters and sync.weight_cache
+            assert sync.head_ready == wave_heads and not self.mode & (1 << 56)
+            if wave_heads:
+                assert not self.mode & ((1 << 38) | (1 << 49) | (1 << 67))
             assert not sync.w1_packets and self.mode & 8192
             assert self.profile is None or self.profile.shape[0] == prefill_op.CADENCE_ROWS
         rolling_w1 = bool(wave_w1 and self.mode & (1 << 66))
         if rolling_w1:
+            assert not wave_heads
             assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
         if short_depth >= 32:
             assert rows == 128 and dedicated and sync.direct_groups == 5 and sync.counters == 1
@@ -305,7 +312,7 @@ class ProjectionPair:
         publish_x = ((self.mode >> 60) & 3) if ahead else 0
         if publish_x:
             assert publish_x in (1, 3) and directed and not joint and not head_ready and sync.direct_groups
-        if directed or joint or head_ready:
+        if directed or joint or (head_ready and not wave_heads):
             assert share == 2 and ahead and not self.mode & (1 << 42)
         if share:
             assert self.mode & 524288 and not self.mode & 33554432
@@ -429,6 +436,15 @@ class ProjectionPair:
             else:
                 base, slot, high = pair.up_weight(b, r)
                 start = r * up_cols
+            # On BFP8_B W1 workers all weights are resident after the
+            # initial DMA. Select the same owner of CB2 on both RISCs.
+            pull = False
+            if wave_pull:
+                assert len(helper_xy) == 32 and len(gate_xy) == 6 and len(cache_xy) == 38
+                # 1 moves all resident workers. 2 moves even stripes,
+                # 3 only those spanning two heads (two writes per row).
+                cross = (index * 256) % 1568 + 256 > 1568 and index * 256 < 5 * 1568
+                pull = not high and (wave_pull == 1 or (wave_pull == 2 and index % 2 == 0) or cross)
             if blocked:
                 # An offset past the final slice selects direct DRAM only.
                 cache_start = 9 * r if up_cols == 5 else 40 if r < 2 else 9 * (r - 2)
@@ -444,6 +460,7 @@ class ProjectionPair:
                     output,
                     high,
                     *([cache_xy[index], cache_start] if cache_xy else []),
+                    *([int(pull), index, sync(c, "up")[0], *helper_xy] if wave_pull else []),
                 ]
             else:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
@@ -461,6 +478,8 @@ class ProjectionPair:
             if strips:
                 deps = strips.peers[index].copy()
             deps.extend(gate_xy)
+            if wave_pull:
+                deps.append(int(pull))
             if directed:
                 deps.extend([peer_xy[sources[index]], peer_xy[targets[index]]])
             elif share:
@@ -523,6 +542,8 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
+                + ([("NEMO_WAVE_PULL_X", "1")] if wave_pull else [])
+                + ([("NEMO_WAVE_HEAD", "1")] if wave_heads and name == "io" else [])
                 + ([("NEMO_ROLLING_W1", "38")] if rolling_w1 and name == "io" else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + (
@@ -884,6 +905,7 @@ class ProjectionPair:
                         edge.entry_ahead = bool(self.mode & (1 << 49))
                         if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64):
                             edge.mix_between = bool(self.mode & (1 << 67))
+                            edge.defer_direct = bool(self.mode & (1 << 68))
                         if rows in (2048, 4096, 8192) and (self.tp_plan != "control" or self.tp_profile):
                             pull, edge.publish_rows, edge.local_w2, edge.heartbeat_lead = self.tp_plans[self.tp_plan]
                             edge.pull_rows = pull or edge.pull_rows
@@ -907,7 +929,10 @@ class ProjectionPair:
             state = [stage.packed, history, memory]
             local_gate = [] if helpers and len(helpers) == 32 and self.mode & 128 else None
             direct = streaming and bool(self.mode & (1 << 43))
-            sync.head_ready = direct and bool(self.mode & (1 << 56))
+            sync.wave_heads = (
+                rows == 4096 and self.decode.shadow_v and bool(self.mode & (3 << 64)) and bool(self.mode & (1 << 71))
+            )
+            sync.head_ready = direct and (bool(self.mode & (1 << 56)) or sync.wave_heads)
             sync.w1_packets = direct and bool(self.mode & (1 << 63))
             if sync.w1_packets:
                 assert helper_outputs and self.mode & 8192 and self.mode & 2147483648

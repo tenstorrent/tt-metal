@@ -1,4 +1,4 @@
-Current item: Pair uninterrupted 4096-row adapter runs with alternating GDP schedules | Started 2026-12-19T04:06:41Z | Next: Qualify the conversation teacher and compare saved logits | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Verify conversation teacher logits, then schedule T4096 input and output overlap | Started 2026-12-19T04:08:10Z | Next: Run cold versus restored checks on staggered replies | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -11,7 +11,7 @@ Validation is in progress on four Blackhole chips. These checkpoints span differ
 | Sampled decode on seeded KV | B1 4096/32768 6.2186/6.3668 ms at 73.26/73.35% (1797647431). B16 20.1622/20.9528 ms at 66.74/66.82% (1797647486). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Measure the effect on HTTP decode. |
 | Cold prompt through adapter | 1797646190 B16 capacity T128/4096/32768 0.04685/0.41961/3.66540 s, 5.22/18.97/17.64% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797647996, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 163.06/160.08/155.84 t/s and TTFT .05033/.42230/3.66220 s. All three targets met. B16 51.68/30.63/33.31 t/s/user and TTFT .26700/5.17106/37.46814 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
-| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
+| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797653163 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
 | Served evaluations | GPQA Diamond 176/198 (88.89%, 95% Wilson 83.75–92.55%) in 4148.95 s, 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Run SWE 100. Validate final defaults including the longer GPQA comparison. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md) and [20:28–01:15 UTC](EXPERIMENTS_03.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -265,7 +265,7 @@ superseded BFP8_B shared projection setup.
 The following checkpoints use the conversation pool and the million-token
 pool, respectively. Recheck both after selecting the final schedules.
 
-### 1797639862-e622db89d7
+### 1797653163-0e1267c0a7
 
 | Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
 |---|---|---:|---:|---:|---:|---|
@@ -3036,7 +3036,7 @@ merge .449 sooner. The parallel work again saved time
 even with different shard boundaries. Tentative until the
 complete prompt, accuracy and HTTP tests.
 
-04:04 UTC. Six-page relay pull. 1797639473 spent 1.776 of
+04:04 UTC. Six-page relay pull. 1797639473 spent 1.740 of
 6.395 streamed µs/query on DMA issue including credit waits.
 The 16 readers, five generations and six packets yield a
 240-request repeating schedule. Precompute it into 2880 dead
@@ -3078,3 +3078,34 @@ interval. Compare every output to the cold reference and
 retain the earlier per-layer synchronized checks. 305 + 7
 tests including order, final verification, rejected counts
 and error cleanup passed. Implementation .019 h.
+
+04:08 UTC. Conversation 1797653163 at 0e1267c0a7, 122 s,
+60 launch parameters verified. All three FP32 gates pass.
+Recomputed every position bucket. All cold/restored session
+logits agreed, including five consecutive agent turns with
+0/1312/2208/7744/11776 restored tokens. Also compared every
+input, position and logit in all eight session files against
+1797639862. Zero differing logits. Review .015 h of
+.03 estimated. Corrected earlier issue accounting to 1.740
+µs/query for streaming plus .036 for direct reads.
+
+#### Additional direct W2 delay and W1 overlap
+
+At 1797647006 W2 cadence was 53.5 µs per 64 rows,
+consistent with (77 µs transport + 29 response and norm)
+over two iterations. Trade one of the six entry leads for
+another panel of reduction lag. This would give ~35 µs
+at three iterations with independent sender work around
+40 µs. Entry n+8 still requires all helpers to have retired
+n, as entry lead plus lag stays seven. Also try using the
+idle BFP8 weight reader for activation pulls and notifying
+each head from its W1 workers. 184/220 slowest W1 sends
+were resident BFP8, 107/220 crossing head boundaries.
+Include the padding worker in the last head's wait.
+Improving ~53 to ~47 µs over 62 intervals in 31 layers
+would save 11.5 ms before drain. Initial estimate .85 h,
+actual .31 agent h so far plus .01 h integration. 400
+randomized four-rank schedules with 20.8M events, host
+W1 address checks, sanitizer and synthetic Blackhole
+compilation passed. 305 + 7 CPU tests clean. Require
+isolated checks and uninterrupted paired replays.

@@ -27,12 +27,24 @@ void kernel_main() {
 #else
     constexpr uint32_t waves = 2;
 #endif
+#ifdef NEMO_WAVE_PULL_X
+    if (w == 1) {
+        cb_wait_front(1, 96 * up);
+    }
+#endif
     for (uint32_t panel = 0; panel < waves; ++panel) {
         cb_reserve_back(16, m * up);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 96; k += chunk) {
             cb_wait_front(2, m * chunk);
             for (uint32_t c = 0; c < up; ++c) {
+#ifdef NEMO_WAVE_PULL_X
+                if (w == 1) {
+                    // Resident slices were placed in K-block, column order.
+                    matmul_block_k<true>(2, 1, 0, up * k + c * chunk, m * c, 0, 1, m, chunk, chunk, 1);
+                    continue;
+                }
+#endif
                 cb_wait_front(w, chunk);
                 matmul_block_k<true>(2, w, 0, 0, m * c, 0, 1, m, chunk, chunk, 1);
                 cb_pop_front(w, chunk);
@@ -47,5 +59,10 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(16, m * up);
     }
+#ifdef NEMO_WAVE_PULL_X
+    if (w == 1) {
+        cb_pop_front(1, 96 * up);
+    }
+#endif
     pack_untilize_uninit(16);
 }

@@ -49,6 +49,9 @@ void kernel_main() {
     const uint32_t scan_xy = sync;
     sync += 6;
 #endif
+#ifdef NEMO_WAVE_PULL_X
+    const bool pull_x = get_arg_val<uint32_t>(sync++) != 0;
+#endif
 #ifdef NEMO_NEIGHBOR_X
     const uint32_t peer = get_arg_val<uint32_t>(sync++);
     const uint32_t arrival = get_semaphore(1);
@@ -489,7 +492,14 @@ void kernel_main() {
                 // is still being packed. Never block publication on entry.
                 const uint32_t first_block = prefetched;
                 prefetched = 0;
-                for (uint32_t step = first_block; step < 8 + NEMO_WAVE_W1; ++step) {
+#ifdef NEMO_WAVE_PULL_X
+                // On resident readers the weight RISC can stream the
+                // next panel independently of output and notification.
+                const uint32_t limit = pull_x ? 0 : 8 + NEMO_WAVE_W1;
+#else
+                constexpr uint32_t limit = 8 + NEMO_WAVE_W1;
+#endif
+                for (uint32_t step = first_block; step < limit; ++step) {
                     if (step >= 8) {
                         // Two-panel launches count all helper arrivals per byte.
                         // A single streaming leader instead sends one credit per panel.
@@ -614,8 +624,9 @@ void kernel_main() {
                     stamps.mark(event + 2);
                 }
 #ifdef NEMO_LOCAL_W2
-                // No worker can produce wave n+8 until it has combined
-                // n+6, which requires every helper to have retired n.
+                // Entry lead plus reduction lag is seven panels. All
+                // helpers retire n before entry for n+8, hence before
+                // any W2 writer can see the scan output for n+8.
                 // Rotate writes so simultaneous stripes use distinct ports.
                 for (uint32_t t = 0; t < 32; ++t) {
                     const uint32_t j = (index + t) % 32;
@@ -719,7 +730,7 @@ void kernel_main() {
 #endif
 #ifdef NEMO_HEAD_READY
             static_assert(up == 4 && groups == 6 && first == 0 && stop == 1);
-            publish_head(sync, start / 128, page, span < bytes);
+            publish_head(sync, start / head_rows, page, span < bytes);
 #elif defined(NEMO_PAIR_PUBLISH)
             const uint32_t units = start + 64 < rows ? 2 : 1;
 #ifdef NEMO_ROTATE_W1

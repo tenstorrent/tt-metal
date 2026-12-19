@@ -54,7 +54,20 @@ class Prefill:
     ordered_layers = 0
     rolling_gdp = False
     tp_4096 = "control"
-    wave64_trials = {"wave64": 0, "wave64_roll": 1, "wave64_mix": 2, "wave64_both": 3}
+    # Bit offsets from mode bit 66, for paired T4096 GDP profiling.
+    wave64_trials = {
+        "wave64": 0,
+        "wave64_roll": 1,
+        "wave64_mix": 2,
+        "wave64_both": 3,
+        "wave64_lag": 4,
+        "wave64_pull": 8,
+        "wave64_lag_pull": 12,
+        "wave64_lag_heads": 36,
+        "wave64_lag_pull_heads": 44,
+        "wave64_lag_even_heads": 52,
+        "wave64_lag_pull_heads_scan": 44,
+    }
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
@@ -95,6 +108,8 @@ class Prefill:
                         pair.mode |= 3 << 64
                         if layer.shadow_v:
                             pair.mode |= self.wave64_trials[self.tp_4096] << 66
+                            if self.tp_4096 == "wave64_lag_pull_heads_scan":
+                                pair.mode |= 3 << 58
                         pair.tp_plan = "direct8lead8"
                     else:
                         pair.tp_plan = self.tp_4096

@@ -183,7 +183,7 @@ def stage(
         sync.direct_groups = groups
         if sync.head_ready:
             # Each preparation worker receives slot 0 from the up -> prepare
-            # edge. Each extra slot covers another eight 128-row panels.
+            # edge. Slots 1, 2 and 6 hold the remaining panel counts.
             assert groups == 5 and len(workers) == 38 and rows <= 4096
             for slot in (1, 2, 6):
                 sync.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in preparers})
@@ -267,6 +267,8 @@ def stage(
                 flags.append(("NEMO_W1_PACKETS", "1"))
             if sync.head_ready:
                 flags.append(("NEMO_HEAD_READY", "1"))
+                if sync.wave_heads:
+                    flags.append(("NEMO_WAVE_HEAD", "1"))
         if direct and cache_weights and name in ("prepare_read", "prepare_write"):
             flags.append(("NEMO_DIRECT_CACHE", "1"))
         if local_gate is not None and name == "scan_write":

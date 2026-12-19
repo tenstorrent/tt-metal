@@ -75,7 +75,7 @@ void kernel_main() {
     Markers stamps;
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
 #ifdef NEMO_HEAD_READY
-        await_head(start / 128);
+        await_head(start / head_rows, head);
 #elif defined(NEMO_GDP_PANELS)
         await_panel(9, 1 + start / 64);
 #endif

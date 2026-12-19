@@ -112,6 +112,7 @@ class Boundary:
         self.extra_lag = 0
         self.entry_ahead = False
         self.mix_between = False
+        self.defer_direct = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -204,6 +205,14 @@ class Boundary:
         if self.heartbeat_lead:
             assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
             assert self.heartbeat_lead % self.publish_rows == 0
+        if self.defer_direct:
+            # Give the TP senders a second panel. Shorten the entry lead
+            # by one so that W1 n+8 still requires all helpers to have
+            # consumed both rank bundles from n before reuse of CB4.
+            assert rows == 4096 and self.entry and self.exit and self.local_w2 and self.pair_entry
+            assert not self.mix_between
+            assert not self.combine_pipeline and not self.extra_lag and not self.entry_ahead
+            stream_flags.extend([("NEMO_GDP_AHEAD", "320"), ("NEMO_GDP_EXTRA_LAG", "64")])
         if self.mix_between:
             assert rows == 4096 and self.streaming and self.entry and self.exit
             assert self.helper_down and self.pair_entry and self.lagged_output and self.rowwise and n == 32
