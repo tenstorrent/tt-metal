@@ -97,7 +97,7 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--gdp-transport",
-        choices=("lead8", "direct8", "direct8lead8"),
+        choices=("lead8", "direct8", "direct8lead8", "wave64"),
         help="4096-row GDP output transfer and next input release schedule",
     )
     parser.add_argument(

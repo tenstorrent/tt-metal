@@ -1,4 +1,4 @@
-Current item: Select direct expert transfers, verify paired GDP and gated attention | Started 2026-12-19T01:17:36Z | Next: Check 64-row GDP, next input prefetch and final T128 channels | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Qualify 64-row GDP and the next-input B1 lead | Started 2026-12-19T01:18:53Z | Next: Time final T128 variants and test long sparse reads | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1242,3 +1242,19 @@ First projection requests wait for the pilot, goal ≥1.6 µs
 per query after accounting for slower attention and before
 edge costs. 512 placements, 1M CPU registrations and 384 C++
 schedules checked.
+
+01:18 UTC. 1797643042 195b4fccb9 39 s. Across all 32 GDP layers
+in forward/reverse order, T4096 control M 123.754/124.571 ms vs
+direct8lead8 121.824/121.328. 57/64 layer pairs won vs .059 ms
+expected per layer. E times 226.244/225.688 vs 226.784/226.143.
+Net 1.39–2.79 ms saved in M+E. Same final logits and 28,409,856
+bytes of state, repeated in reverse. Select direct8lead8 with the
+rolling trace. Validate with the shorter schedules in the served
+stack. Prior 274+7 CPU checks passed with direct expansion.
+
+01:18 UTC. 1797643081 977a18d601 29 s. All three projection and TP
+schedules exact. Control 3831.496 µs, one and two possible next
+slices 3787.154 and 3720.075. Best gain 111.42 µs vs 50–120
+projection. Estimate .04 h code + .015 h board for second paired
+transfer trial. Expected maximum .00357 s per T4096 if this holds
+on every layer. Check the actual state and total expert overlap.

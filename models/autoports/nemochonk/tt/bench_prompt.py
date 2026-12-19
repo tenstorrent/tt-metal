@@ -69,7 +69,11 @@ class PairedPrefill(Prefill):
             print("workspace", role, hex(value.buffer_address()), flush=True)
         primary = self.bindings[n].programs
         if self.paired_transport:
-            assert self.tp_4096 == "control" and self.rolling_gdp and n == 4096
+            assert self.rolling_gdp and n == 4096
+            if self.paired_transport == "wave64":
+                assert self.tp_4096 == "direct8lead8"
+            else:
+                assert self.tp_4096 == "control"
             self.tp_4096 = self.paired_transport
         else:
             self.gdp_mode = self.paired_mode
@@ -322,7 +326,7 @@ def main():
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
         "--paired-transport",
-        choices=("direct8lead8", "lead8", "direct8"),
+        choices=("direct8lead8", "lead8", "direct8", "wave64"),
         help="Compare T4096 GDP transport against rolling projections",
     )
     p.add_argument("--trace-bytes", type=int, default=128000000)

@@ -51,6 +51,8 @@ class Profile:
             "--ring-kib",
             "149",
             "--rolling-gdp",
+            "--gdp-transport",
+            "direct8lead8",
             "--short-projection",
             "--row-decode",
             "--early-experts",

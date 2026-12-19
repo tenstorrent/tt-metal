@@ -125,7 +125,7 @@ class TestDispatch(unittest.TestCase):
 
     def test_gdp_transport(self):
         flags0 = "--prefill-4096 --dual --shadow-v --rolling-gdp".split()
-        for name in ("lead8", "direct8", "direct8lead8"):
+        for name in ("lead8", "direct8", "direct8lead8", "wave64"):
             selected = ["--gdp-transport", name]
             config = options(flags(options(flags0 + selected)))
             self.assertEqual(config.gdp_transport, name)
