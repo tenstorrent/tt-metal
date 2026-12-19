@@ -110,6 +110,24 @@ FORCE_INLINE void read_cb_and_transpose(const uint32_t dfb, const uint32_t base_
 }
 
 /**
+ * Copy one tile from a dataflow buffer to the destination register
+ * On Quasar, the unpack thread writes an unpack-to-dest copy to the destination register. Between
+ * tile_regs_acquire and tile_regs_commit the math thread holds the part of the destination register that
+ * the kernel works on, so the math thread must lend that part to the unpack thread for the copy.
+ * tile_regs_borrow starts the loan and tile_regs_return ends it. Both calls do nothing on other
+ * architectures and in kernels without unpack-to-dest.
+ *
+ * @param dfb             Dataflow buffer id to read the tile from; copy_init must already target it
+ * @param tile_index      Index of the tile within the buffer
+ * @param dst_tile_index  Index in the destination register where the tile is stored
+ */
+FORCE_INLINE void copy_tile_to_dest(const uint32_t dfb, const uint32_t tile_index, const uint32_t dst_tile_index) {
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    copy_tile(dfb, tile_index, dst_tile_index);
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+}
+
+/**
  * Utility function: Wait for tiles and pop them from front of dataflow buffer
  * Refactored to reduce code duplication
  *
@@ -175,7 +193,10 @@ void kernel_main() {
     constexpr bool network_stable = stable_sort && !rank_stamped;
 
     // Initialize kernel components
-    compute_kernel_hw_startup(input_val_dfb_index, input_ind_dfb_index, output_val_dfb_index);
+    // This kernel has no SrcB operand: every tile it unpacks goes to SrcA or straight to the dest register.
+    // The data format of the buffer that compute_kernel_hw_startup gets for SrcB still matters (see #69839).
+    // The input values buffer is therefore given for SrcB as well as for SrcA.
+    compute_kernel_hw_startup(input_val_dfb_index, output_val_dfb_index);
     ckernel::topk_tile_init<false, rank_stamped>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
 
@@ -385,12 +406,12 @@ void kernel_main() {
                 // Load existing sorted values into dest reg 0
                 reconfig_data_format_srca(dfb1, dfb0);
                 copy_init(dfb0);
-                copy_tile(dfb0, 0, DST_VAL);
+                copy_tile_to_dest(dfb0, 0, DST_VAL);
 
                 // Load existing sorted indices into dest reg 2
                 reconfig_data_format_srca(dfb0, dfb1);
                 copy_init(dfb1);
-                copy_tile(dfb1, 0, DST_IND);
+                copy_tile_to_dest(dfb1, 0, DST_IND);
 
                 if (first_sort_from_transposed) {
                     // Avoid indexed reads across the CB wrap boundary: once tile 0 is in DST,
@@ -402,12 +423,12 @@ void kernel_main() {
                 // Load new input values into dest reg 1
                 reconfig_data_format_srca(transposed_ind_dfb_index, transposed_val_dfb_index);
                 copy_init(transposed_val_dfb_index);
-                copy_tile(transposed_val_dfb_index, transposed_offset, 1);
+                copy_tile_to_dest(transposed_val_dfb_index, transposed_offset, 1);
 
                 // Load new input indices into dest reg 3
                 reconfig_data_format_srca(transposed_val_dfb_index, transposed_ind_dfb_index);
                 copy_init(transposed_ind_dfb_index);
-                copy_tile(transposed_ind_dfb_index, transposed_offset, 3);
+                copy_tile_to_dest(transposed_ind_dfb_index, transposed_offset, 3);
 
                 // Perform merge and sort operation
                 // Merge and sort 64 elements (32 existing + 32 new) using topk_local_sort

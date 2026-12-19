@@ -22,12 +22,14 @@ from helpers.llk_params import (
     DestSync,
     EltwiseBinaryReuseDestType,
     MathFidelity,
+    MathOperation,
     PerfRunType,
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
@@ -108,14 +110,16 @@ def reuse_dest_input_dimensions(tile_dimensions) -> list:
     return [[INPUT_TILE_COUNT * tile_rows, tile_cols]]
 
 
-def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
+def output_dimensions_for(
+    formats, dest_sync, tile_dimensions, dest_acc, output_tile_count=OUTPUT_TILE_COUNT
+) -> list:
     # Multi-block output accumulates wrongly: the kernel uses block-relative indexing.
     tile_rows, tile_cols = tile_dimensions
-    out_dims = [OUTPUT_TILE_COUNT * tile_rows, tile_cols]
+    out_dims = [output_tile_count * tile_rows, tile_cols]
     try:
         num_blocks, _ = get_num_blocks_and_num_tiles_in_block(
             dest_sync,
-            DestAccumulation.No,
+            dest_acc,
             formats,
             out_dims,
             (tile_rows, tile_cols),
@@ -126,6 +130,32 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     if num_blocks > 1:
         return []
     return [out_dims]
+
+
+# The kernel datacopies every input tile into Dest before the first multiply, so the input tiles of a
+# block must fit in the whole Dest (the sync mode only splits it for the pack handshake). A 32-bit Dest
+# holds half as many tiles as a 16-bit one, so the wide-Dest cases take half the tiles and keep the same
+# accumulation depth (four input tiles per output tile). With 16 input tiles a 32-bit Dest wraps the
+# datacopy onto its first tiles and the multiply reads the wrong tiles.
+WIDE_DEST_INPUT_TILE_COUNT = INPUT_TILE_COUNT // 2
+WIDE_DEST_OUTPUT_TILE_COUNT = OUTPUT_TILE_COUNT // 2
+
+
+def wide_dest_input_dimensions(tile_dimensions) -> list:
+    tile_rows, tile_cols = tile_dimensions
+    return [[WIDE_DEST_INPUT_TILE_COUNT * tile_rows, tile_cols]]
+
+
+def wide_dest_output_dimensions(formats, dest_sync, tile_dimensions, dest_acc) -> list:
+    return output_dimensions_for(
+        formats, dest_sync, tile_dimensions, dest_acc, WIDE_DEST_OUTPUT_TILE_COUNT
+    )
+
+
+def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
+    return output_dimensions_for(
+        formats, dest_sync, tile_dimensions, DestAccumulation.No
+    )
 
 
 @pytest.mark.quasar
@@ -159,6 +189,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    dest_acc=DestAccumulation.No,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -176,10 +207,17 @@ def test_eltwise_binary_reuse_dest_quasar(
 
     inner_dim = tile_cnt_input // tile_cnt_output
 
+    # The kernel datacopies all input tiles into Dest first; more than the whole Dest holds would wrap.
+    dest_tile_capacity = max_dest_tiles(dest_acc, DestSync.Full)
+    assert tile_cnt_input <= dest_tile_capacity, (
+        f"{tile_cnt_input} input tiles do not fit in a Dest that holds {dest_tile_capacity} tiles "
+        f"(dest_acc {dest_acc.name})"
+    )
+
     tile_dimensions_tuple = (tile_rows, tile_cols)
     output_num_blocks, output_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         dest_sync,
-        DestAccumulation.No,
+        dest_acc,
         formats,
         output_dimensions,
         tile_dimensions_tuple,
@@ -244,9 +282,16 @@ def test_eltwise_binary_reuse_dest_quasar(
             # A Float32 input does not name its own register family and the
             # golden refuses to guess. Read it off the same rule the kernel was
             # configured from rather than restating the answer here.
-            dest_format=infer_unpack_out(
-                formats.input_format, formats.output_format, DestAccumulation.No
+            # Dest is 32-bit exactly when accumulation is on, and the golden then derives
+            # Float32 itself; a 16-bit register format would contradict dest_acc.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else infer_unpack_out(
+                    formats.input_format, formats.output_format, dest_acc
+                )
             ),
+            dest_acc=dest_acc,
             inner_dim=inner_dim,
             output_tiles_in_block=output_tiles_in_block,
             num_faces=num_faces,
@@ -305,7 +350,7 @@ def test_eltwise_binary_reuse_dest_quasar(
             use_dense_tile_dimensions=True,
         ),
         "unpack_to_dest": False,
-        "dest_acc": DestAccumulation.No,
+        "dest_acc": dest_acc,
     }
 
     configuration = create_test_or_perf_config(
@@ -340,7 +385,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         context=(
             f"{formats.input_format}->{formats.output_format} "
             f"{mathop.name} {math_fidelity.name} {reuse_dest_type.name} "
-            f"{dest_sync_mode.name} in={input_dimensions} "
+            f"{dest_sync.name} in={input_dimensions} "
             f"out={output_dimensions} inner_dim={inner_dim} "
             f"tiles_in_block={output_tiles_in_block}"
         ),
@@ -402,4 +447,100 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
         output_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# 32-bit Dest. A Float16_b Dest operand then reaches its source register as Tf32 while the L1 operand stays
+# Float16_b, so DEST_TO_SRCB gives a narrow SrcA with a wide SrcB (2 phases at HiFi3 and HiFi4, fidelity
+# step 2) and DEST_TO_SRCA gives two phases at step 1. Float16 and Float32 take the schedule of their own
+# width. The 16-bit sweeps above reach a HiFi schedule only with Float16 on both operands, so none of
+# these combinations ran the phase-major path with a step other than 1 or with a 32-bit Dest.
+REUSE_DEST_WIDE_DEST_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_wide_dest_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        dest_acc=dest_acc,
+    )
+
+
+# The kernel runs datacopy, binary init and the multiplies once per loop, so with loop_factor 2 the second pass starts from the
+# Dest the first pass left, with init format equal to the data format.
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=[DestSync.Half],
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_run_twice_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        2,
+        dest_acc=dest_acc,
     )

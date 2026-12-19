@@ -365,7 +365,7 @@ bool StageCompiledProgram(
         // them (matches LaunchProgram and the non-emule path below).
         ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-        emule::execute_program_emulated(device, program);
+        emule::execute_program_emulated(device, program, kernel_config_buffer);
         return false;
     }
 #endif
@@ -1088,21 +1088,6 @@ LightMetalBinary LightMetalEndCapture() {
 }
 
 }  // namespace experimental::lightmetal
-
-void PushCurrentCommandQueueIdForThread(uint8_t cq_id) {
-    auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    cq_stack.push_back(cq_id);
-}
-
-uint8_t PopCurrentCommandQueueIdForThread() {
-    auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    TT_FATAL(!cq_stack.empty(), "Current command queue id stack is empty!");
-    uint8_t cq_id = cq_stack.back();
-    cq_stack.pop_back();
-    return cq_id;
-}
-
-uint8_t GetCurrentCommandQueueIdForThread() { return MetalContext::current_command_queue_id_for_thread(); }
 
 namespace experimental {
 
