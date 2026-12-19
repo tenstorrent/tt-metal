@@ -373,6 +373,16 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   checks PASS. 1M buckets PASS (KL max 0.0065), with row 0 at 32K: bucket 16 17.14 ms/step, bucket 1 5.97. The soaks
   were cut by the logging artifact and are requeued (mqaf16_e4 at f1af3eef5ab: fused + qlnx at B=16 by default). That
   lands only after both soaks pass and a served run.
+- 14:05Z Host near-misses:
+  - Memory: the session's memory pressure reached 51-55 % for ~30 s while moe_tail1 loaded (systemd-oomd kills at 50 %
+    for 20 s). Every whole-model load since 10:29Z peaked at 25-38 %. The cause is page-cache refaults: the 117.6 GB
+    weight cache doesn't stay resident next to everything else (72.5 GB of it was cached; tt-metal's kernel cache is
+    109.6 GB, hf 97.4 GB). Fix: tools/drop_cache.py evicts the weight cache's pages (fadvise DONTNEED; the files are
+    unchanged), so the next load reads from disk (NVMe 4.8 GB/s measured) without refault stalls; devjob.sh runs it
+    before every whole-board job. Jobs already waiting run the old devjob.sh (bash reads it from its open inode; the
+    new file was swapped in by rename), so a watcher runs the drop when each of them starts.
+  - Disk: / had 3 GB free. 459 snapshot worktrees (239 GB) were removed (446 older than 3 h and unused). snapjob.sh
+    now prunes unused snapshots older than 6 h. 237 GB free after.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
