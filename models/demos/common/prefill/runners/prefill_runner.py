@@ -18,7 +18,12 @@ from ttnn.stream_hang_detection import StreamHangDetector
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, PrefillRunParams, get_adapter
+from models.demos.common.prefill.adapter import (
+    PrefillModelAdapter,
+    PrefillRunParams,
+    selected_adapter,
+    validate_manifest_model,
+)
 from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
@@ -90,6 +95,8 @@ def _apply_manifest_env():
         if val is not None:
             os.environ.setdefault(key, str(val))
 
+    validate_manifest_model(manifest)
+    sd("PREFILL_MODEL", (manifest.get("model") or {}).get("variant"))
     for key, val in manifest.get("env", {}).items():
         sd(key, val)
 
@@ -119,8 +126,10 @@ LAYER_ACK_FIFO_SIZE_BYTES = int(os.environ.get("PREFILL_LAYER_ACK_FIFO_BYTES", 4
 LAYER_ACK_RECORD_BYTES = 64
 
 
-ADAPTER = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
-MODEL_CFG = ADAPTER.model_config
+# Importing host helpers without a launch selection must not load a model.
+ADAPTER = selected_adapter() if __name__ == "__main__" or os.environ.get("PREFILL_MODEL") else None
+_CAPABILITIES = ADAPTER or PrefillModelAdapter
+MODEL_CFG = ADAPTER.model_config if ADAPTER else None
 
 _sp = int(os.environ.get("PREFILL_SP", 8))
 _tp = int(os.environ.get("PREFILL_TP", 4))
@@ -145,7 +154,7 @@ def _local_first_shard() -> int:
 H2D_MAPPER_CONFIG = axis_mapper_config(ttnn.PlacementShard(0), ttnn.PlacementReplicate(), SP_AXIS)
 D2D_MAPPER_CONFIG = axis_mapper_config(
     ttnn.PlacementShard(2),
-    ttnn.PlacementShard(3) if ADAPTER.pipeline_activation_emb_tp_sharded else ttnn.PlacementReplicate(),
+    ttnn.PlacementShard(3) if _CAPABILITIES.pipeline_activation_emb_tp_sharded else ttnn.PlacementReplicate(),
     SP_AXIS,
 )
 # Indexer indices: rows (dim 2) over SP, top-k (dim 3) over TP.
@@ -161,10 +170,10 @@ _SEGMENT_PLACEMENTS = {
         2,
         (
             (lambda: ttnn.PlacementShard(3))
-            if ADAPTER.pipeline_activation_emb_tp_sharded
+            if _CAPABILITIES.pipeline_activation_emb_tp_sharded
             else (lambda: ttnn.PlacementReplicate())
         ),
-        3 if ADAPTER.pipeline_activation_emb_tp_sharded else None,
+        3 if _CAPABILITIES.pipeline_activation_emb_tp_sharded else None,
     ),
     id(INDEX_MAPPER_CONFIG): (lambda: ttnn.PlacementShard(2), 2, lambda: ttnn.PlacementShard(3), 3),
 }
@@ -227,8 +236,8 @@ def _send_op(outbound, payload, metadata):
 
 # A looped model (GLM-5.4) is split over its layer PASSES, not its layers (pass_schedule.py): there NUM_LAYERS and
 # PREFILL_PP_LAYER_COUNTS count pass positions, and MODEL_POSITIONS is the pass count.
-PASS_SCHEDULE = ADAPTER.pipeline_schedule()
-MODEL_POSITIONS = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else MODEL_CFG.NUM_LAYERS
+PASS_SCHEDULE = ADAPTER.pipeline_schedule() if ADAPTER else None
+MODEL_POSITIONS = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else (MODEL_CFG.NUM_LAYERS if MODEL_CFG else 0)
 NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", MODEL_POSITIONS))
 # Capacity probes: shift every rank's layers by this many, so a 2-rank run on one Galaxy stands in for two
 # later pipeline stages (SC4 4x4 stages 6 and 7: PREFILL_PP_LAYER_OFFSET=72 PREFILL_NUM_LAYERS=21
@@ -246,7 +255,7 @@ assert (
 ), f"PREFILL_FORWARD_TOKENS_BUDGET={FORWARD_TOKENS_BUDGET} must be a multiple of PREFILL_CHUNK_SIZE={CHUNK_SIZE}"
 FORWARD_CHUNKS = FORWARD_TOKENS_BUDGET // CHUNK_SIZE
 # Without the adapter's prefill_forward, a forward of several chunks runs prefill_chunk once per chunk.
-PER_CHUNK_FORWARDS = FORWARD_CHUNKS > 1 and not ADAPTER.supports_packed_forward
+PER_CHUNK_FORWARDS = FORWARD_CHUNKS > 1 and not _CAPABILITIES.supports_packed_forward
 # Each chunk's output is written at a tile-row offset of the forward's activation (ttnn.fill_cache).
 assert not PER_CHUNK_FORWARDS or (CHUNK_SIZE // _sp) % 32 == 0, (
     f"PREFILL_CHUNK_SIZE={CHUNK_SIZE} over PREFILL_SP={_sp} is {CHUNK_SIZE // _sp} rows per chip, "
@@ -255,15 +264,15 @@ assert not PER_CHUNK_FORWARDS or (CHUNK_SIZE // _sp) % 32 == 0, (
 MAX_SEQ_LEN = int(os.environ.get("PREFILL_MAX_SEQ_LEN", CHUNK_SIZE * 16))
 NUM_USERS = int(os.environ.get("PREFILL_NUM_USERS", 2))
 CAPACITY_FACTOR = int(os.environ.get("PREFILL_CAPACITY_FACTOR", 8))
-_gate_mode_name = os.environ.get("PREFILL_GATE_FALLBACK_MODE", ADAPTER.default_gate_mode)
-DFLASH_MODEL = os.environ.get("DFLASH_HF_MODEL") or ADAPTER.dflash_model_default
-DFLASH_ENABLED = ADAPTER.supports_dflash and os.environ.get("PREFILL_DFLASH", "0") == "1" and bool(DFLASH_MODEL)
+_gate_mode_name = os.environ.get("PREFILL_GATE_FALLBACK_MODE", _CAPABILITIES.default_gate_mode)
+DFLASH_MODEL = os.environ.get("DFLASH_HF_MODEL") or _CAPABILITIES.dflash_model_default
+DFLASH_ENABLED = _CAPABILITIES.supports_dflash and os.environ.get("PREFILL_DFLASH", "0") == "1" and bool(DFLASH_MODEL)
 
-MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0)) if ADAPTER.supports_mtp else 0
+MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0)) if _CAPABILITIES.supports_mtp else 0
 assert MTP_LEVELS >= 0, f"PREFILL_MTP_LEVELS must be >= 0, got {MTP_LEVELS}"
 # Decode runs this many MTP levels on ONE shared KV cache, so prefill computes only the first (MTP_LEVELS = 1)
 # and the KV table publishes the rest as aliases of its rows, acked with it.
-MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS)) if ADAPTER.supports_mtp else 0
+MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS)) if _CAPABILITIES.supports_mtp else 0
 assert MTP_DECODE_LEVELS == MTP_LEVELS or (
     MTP_LEVELS == 1 and MTP_DECODE_LEVELS > 1
 ), f"PREFILL_MTP_DECODE_LEVELS={MTP_DECODE_LEVELS} needs PREFILL_MTP_LEVELS=1 or equal to it, got {MTP_LEVELS}"
@@ -290,9 +299,9 @@ if D2D_FIFO_SIZE_BYTES < _D2D_FIFO_MIN_BYTES:
         f"PREFILL_PP_D2D_FIFO_BYTES={D2D_FIFO_SIZE_BYTES} must be >= {_D2D_FIFO_MIN_BYTES} B "
         f"(the {D2D_METADATA_SIZE_BYTES} B D2D record, in 256 B steps)"
     )
-TP_SHARD_KV = os.environ.get("PREFILL_TP_SHARD_KV", str(int(ADAPTER.tp_shard_kv_default))) == "1"
+TP_SHARD_KV = os.environ.get("PREFILL_TP_SHARD_KV", str(int(_CAPABILITIES.tp_shard_kv_default))) == "1"
 assert (
-    not TP_SHARD_KV or ADAPTER.supports_tp_shard_kv
+    not TP_SHARD_KV or _CAPABILITIES.supports_tp_shard_kv
 ), f"PREFILL_TP_SHARD_KV=1: model {ADAPTER.name!r} does not support a TP-deduped KV cache"
 CHUNK_TIMEOUT_SECONDS = float(os.environ.get("TT_PREFILL_CHUNK_TIMEOUT_SECONDS", 0))
 # Floor on Metal's operation timeout through model build, compile/warm-up and trace capture (_with_warmup_timeout). On a
@@ -307,10 +316,12 @@ if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_
     os.environ["TRIAGE_OUTPUT_DIR"] = os.environ["TT_TRIAGE_OUTPUT_DIR"]
 # Env-overridable so re-bisecting does not need a rebuild. #54834's fix removed the AttnRes floor
 # that used to make this a narrow band; what is left is MLA's chunked-attention ceiling.
-_L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size))
+_L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", _CAPABILITIES.l1_small_size))
 # A model on the MoE block (tt/moe_impl.py) needs a fabric payload of one combine row; its L1_SMALL_SIZE already holds
 # the block's persistent words.
-_FABRIC_PAYLOAD_SIZE = moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size())
+_FABRIC_PAYLOAD_SIZE = (
+    moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size()) if ADAPTER else None
+)
 if MTP_LEVELS:
     _L1_SMALL_SIZE += 512
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
@@ -319,7 +330,7 @@ HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
 
 # Migration copies native index keys. Configure the same cache format on every rank and on decode.
 INDEXER_CACHE_DTYPE = None
-if "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
+if ADAPTER and "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
     _indexer_dtype_name = os.environ["PREFILL_INDEXER_CACHE_DTYPE"]
     INDEXER_CACHE_DTYPE = ADAPTER.indexer_cache_dtypes.get(_indexer_dtype_name)
     if INDEXER_CACHE_DTYPE is None:
@@ -348,7 +359,7 @@ _TRACE_REGION_SIZE = int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 
 
 assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DFLASH=1 are mutually exclusive"
 assert (
-    not MEDIA_MAX_REFS or ADAPTER.supports_media
+    not MEDIA_MAX_REFS or _CAPABILITIES.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
 # Traced media: a model that splices under trace (supports_traced_media) and D2H acks, as kimi_k3_1_media.json runs.
 # Packed, the first rank's traced record takes the chunk metadata without the refs (_ack_metadata); at one chunk per
@@ -382,7 +393,7 @@ check_packed_forward_support(
     dflash=DFLASH_ENABLED,
     use_trace=USE_TRACE,
     d2h_acks=os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1",
-    **packed_forward_capabilities(ADAPTER),
+    **packed_forward_capabilities(_CAPABILITIES),
 )
 
 # DFlash runs traced, and only traced. The eager drafter path is no longer a supported configuration:
@@ -396,7 +407,8 @@ assert not (DFLASH_ENABLED and not USE_TRACE), (
     "traced path. Unset PREFILL_USE_TRACE (the dflash manifest pins it to 1) or drop PREFILL_DFLASH."
 )
 
-os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
+if ADAPTER:
+    os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
 
 _shutdown = False
 
@@ -610,10 +622,10 @@ D2D_OUTBOUND_LINK_GROUP = "d2d-outbound"
 
 # TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1 puts inter-mesh traffic on VC0 and turns on the D2D relay. The adapter sets the
 # default; TT_METAL_FABRIC_DISABLE_INTERMESH_VC=0 turns it off. It must be set before the runtime starts.
-if ADAPTER.d2d_relay_default:
+if ADAPTER and ADAPTER.d2d_relay_default:
     os.environ.setdefault("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "1")
 D2D_RELAY = os.environ.get("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "0") == "1"
-if ADAPTER.d2d_relay_default and not D2D_RELAY:
+if ADAPTER and ADAPTER.d2d_relay_default and not D2D_RELAY:
     logger.warning(
         f"[prefill] TT_METAL_FABRIC_DISABLE_INTERMESH_VC=0: {ADAPTER.name} runs without the relay, slower than deployed"
     )
@@ -1642,7 +1654,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     import zlib
 
     fields = {
-        "PREFILL_MODEL": os.environ.get("PREFILL_MODEL") or f"<unset -> default:{DEFAULT_MODEL}>",
+        "PREFILL_MODEL": os.environ.get("PREFILL_MODEL"),
         "adapter": ADAPTER.name,
         "num_layers": NUM_LAYERS,
         "chunk_size": CHUNK_SIZE,
@@ -1699,6 +1711,8 @@ def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank
 
 
 def main() -> None:
+    if ADAPTER is None:
+        raise ValueError("Set PREFILL_MODEL or PREFILL_MANIFEST before loading the runner")
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     # Stacks on SIGUSR1 and an uncaught-exception marker for run_multirank_pcc.sh's watchdogs.

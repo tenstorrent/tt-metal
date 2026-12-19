@@ -20,7 +20,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import build_weights
-from models.demos.deepseek_v3_d_p.tests.test_mla import run_mla_inference
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
@@ -55,138 +54,12 @@ from tt_py_test_utils_common.utils_for_testing import assert_equal
     ids=["torus-xy"],
     indirect=True,
 )
-@pytest.mark.parametrize("use_pretrained", [False, True], ids=["random", "pretrained"])
-@pytest.mark.parametrize("seq_len", [5 * 1024], ids=["seq5k"])
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi"])
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.timeout(0)
-def test_kimi_kv_cache_table(
-    use_pretrained,
-    request,
-    mesh_device,
-    seq_len,
-    variant,
-    device_params,
-):
-    """
-    Readback test for the Kimi (non-balanced / sequential) KV chunk address table.
-
-    Runs Kimi MLA (variant kimi_k2_7) to fill a sequentially laid-out KVPE cache,
-    builds the table with create_kv_chunk_address_table_block_cyclic, then reads every chunk
-    back through the table and checks it against the gathered cache. The sequential
-    gather is already position-continuous, so no chunk reorder is needed.
-    """
-
-    # Conditionally load fixtures - only load what we need!
-    if use_pretrained:
-        config, sd = request.getfixturevalue("pretrained_transformer_weights")
-        weights = sd["layers"][0]["mla_weights"]
-    else:
-        config, weights = request.getfixturevalue("random_weights")
-
-    assert config.num_attention_heads == 64, f"Not Kimi config: {config.num_attention_heads} heads"
-
-    logger.info(f"model={variant.name} num_heads={config.num_attention_heads} hidden={config.hidden_size}")
-
-    topology = per_axis_topology(device_params["fabric_config"])
-
-    sp_axis = 0
-    tp_axis = 1
-    mesh_shape = list(mesh_device.shape)
-    config.max_seq_len = seq_len
-
-    # Test forward pass comparison
-    logger.info("=" * 80)
-    logger.info(f"Testing forward pass comparison (seq_len={seq_len})")
-    logger.info("=" * 80)
-
-    # Initialize KVPE cache
-    kvpe_cache_head_dim = config.qk_rope_head_dim + config.kv_lora_rank  # 576
-
-    num_kvpe_cache_layers = 1
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BFP8_TILE,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=num_kvpe_cache_layers,
-    )
-
-    # Create and populate KV chunk address table using utility function
-    CHUNK_SIZE_BYTES = 19584  # [1, 1, 32, 576] bfp8
-    lookup_table_config = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
-    lookup_table_config.num_layers = num_kvpe_cache_layers
-    lookup_table_config.max_sequence_length = seq_len
-    lookup_table_config.num_slots = 1
-    lookup_table_config.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    lookup_table_config.chunk_size_bytes = CHUNK_SIZE_BYTES
-
-    lookup_table = create_kv_chunk_address_table_block_cyclic(
-        config=lookup_table_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
-        sp_axis=sp_axis,
-        kvpe_cache=tt_kvpe_cache.storage,
-        chunk_size_bytes=CHUNK_SIZE_BYTES,
-    )
-
-    # Run MLA inference using utility function
-    # Fill first layer with actual kv cache
-    # Layer 1 remains zeros
-    run_mla_inference(
-        config=config,
-        weights=weights,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        topology=topology,
-        tt_kvpe_cache=tt_kvpe_cache,
-    )
-
-    tt_kvpe_cache_torch = ttnn.to_torch(
-        tt_kvpe_cache.storage,
-        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
-    ).to(torch.bfloat16)
-
-    # remember layer0 results
-    tt_kvpe_cache_torch_layer0 = tt_kvpe_cache_torch[:1, :1, :, :]
-
-    # Walk every chunk in layer 0, read it back via the address table, and compare
-    # against the corresponding 32-token slice of the gathered cache.
-    chunk_shape = [1, 1, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, kvpe_cache_head_dim]
-    for position in range(0, seq_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
-        raw_bytes = lookup_table.read_device_chunk(layer=0, position=position, slot=0)
-        chunk_tt = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes(raw_bytes, chunk_shape)
-        chunk_torch = ttnn.to_torch(chunk_tt).to(torch.bfloat16)
-        expected_chunk = tt_kvpe_cache_torch_layer0[:, :, position : position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, :]
-        assert_equal(chunk_torch, expected_chunk)
-
-
-# sp x tp
-@pytest.mark.parametrize(
-    "mesh_device",
-    [(8, 4)],
-    ids=["8x4"],
-    indirect=True,
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [torus_xy_device_params()],
-    ids=["torus-xy"],
-    indirect=True,
-)
 @pytest.mark.parametrize("seq_len", [5 * 1024, 10 * 1024, 25 * 1024], ids=["seq5k", "seq10k", "seq25k"])
 @pytest.mark.parametrize("num_users", [1, 2], ids=["1user", "2users"])
 @pytest.mark.parametrize("num_layers", [1, 2], ids=["1layer", "2layers"])
 @pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
 @pytest.mark.timeout(0)
-def test_kimi_kv_cache_mock(
+def test_dense_mla_kv_cache_mock(
     mesh_device,
     seq_len,
     num_users,
@@ -289,7 +162,7 @@ def test_kimi_kv_cache_mock(
 @pytest.mark.parametrize("scratch_slots", [0, 1], ids=["no-scratch", "scratch"])
 @pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
 @pytest.mark.timeout(0)
-def test_kimi_runner_kv_cache_table(
+def test_dense_mla_runner_kv_cache_table(
     mesh_device, seq_len, num_users, num_layers, scratch_slots, device_params, monkeypatch
 ):
     from types import SimpleNamespace
@@ -300,7 +173,7 @@ def test_kimi_runner_kv_cache_table(
     sp_axis, tp_axis = 0, 1
     mesh_shape = tuple(mesh_device.shape)
     sp, tp = mesh_shape
-    hf_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)  # Kimi-K2.7 / DeepSeek MLA geometry
+    hf_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)  # Dense MLA geometry
     kvpe_dim = hf_config.kv_lora_rank + hf_config.qk_rope_head_dim
     cache_num_users = num_users + scratch_slots
     num_slots = cache_num_users * num_layers
@@ -624,7 +497,7 @@ def test_dflash_kv_cache_mock(
     head_dim,
     device_params,
 ):
-    """DFlash analogue of test_kimi_kv_cache_mock (mock caches -> table -> readback). Global cache shape
+    """DFlash analogue of test_dense_mla_kv_cache_mock (mock caches -> table -> readback). Global cache shape
     [num_users*num_layers, num_kv_heads, cache_seq, head_dim], dim0 user-major (slot = user*num_layers + layer):
     dim1 kv-heads TP-sharded (2/chip), dim2 seq SP-sharded + block-cyclic, ND ROUND_ROBIN_1D."""
     sp_axis, tp_axis = 0, 1
@@ -895,7 +768,7 @@ def test_dflash_kv_cache_stage_layout_equivalence(mesh_device, seq_len, num_user
     logger.info(f"[dflash] staged == local for {compared} entries ({num_kv_heads} heads x {seq_len} tok)")
 
 
-# sp x tp -- GLM-5.3 KV-dedup (TP-sharded) chunk address table. Same shape as test_kimi_kv_cache_mock
+# sp x tp -- GLM-5.3 KV-dedup (TP-sharded) chunk address table. Same shape as test_dense_mla_kv_cache_mock
 # above: build the block-cyclic cache on the host, build the table over it, read every 32-token chunk
 # back. Only the sharding differs -- linear chip L = s*tp + t owns tokens [c*5120 + L*(5120/(sp*tp)), +),
 # so each device holds a DISTINCT sub-slice instead of a whole row replicated across its tp columns.
@@ -991,7 +864,7 @@ def test_glm53_tp_sharded_kv_cache_mock(
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
     )
 
-    # Populated directly; test_kimi_runner_kv_cache_table covers the builder path.
+    # Populated directly; test_dense_mla_runner_kv_cache_table covers the builder path.
     CHUNK_SIZE_BYTES = 19584  # [1, 1, 32, 576] bfp8
     # Compacted: publish on a GLOBAL layer axis strictly wider than the cache's dense rows, mapped
     # non-contiguously (dense d -> global 2*d + 1), exactly what the merged builder does for a compacted
@@ -1452,133 +1325,3 @@ def test_glm53_tp_sharded_pipeline_stage_addresses():
         )
 
     logger.info(f"[glm53] merged 2-stage TP-sharded table matches the per-rank walk over {len(merged)} entries")
-
-
-# sp x tp -- Mistral-Small-4-119B (dense MLA, no DSA indexer) KV chunk address table.
-# Follows test_kimi_kv_cache_table (the dense-MLA, single-config template) rather than the GLM ones:
-# those reach into mla_tt._indexer and build a 2-config table for the sparse index-key cache, which
-# Mistral 4 has no equivalent of (resolve_has_indexer is False for its config).
-#
-# The point of the test is the NARROWER kvpe row: kv_lora_rank(256) + qk_rope_head_dim(64) = 320, vs
-# 512 + 64 = 576 for DeepSeek/Kimi. 320 is 10 tiles of 32, so a 32-token DRAM-bank chunk is 10 bfp8
-# tiles, not 18 -- every byte size below is derived from the config rather than copied. The cache is
-# TP-replicated (init_kvpe_cache stamps PlacementReplicate), so the 320 row is never split across the
-# 4 TP columns -- 320/4 = 80 would not be tile-aligned.
-@pytest.mark.parametrize(
-    "mesh_device",
-    [(8, 4)],
-    ids=["8x4"],
-    indirect=True,
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
-    ids=["line"],
-    indirect=True,
-)
-@pytest.mark.parametrize("seq_len", [5 * 1024], ids=["seq5k"])
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral-Small-4 requires Blackhole")
-@pytest.mark.timeout(0)
-def test_mistral4_kv_cache_table(
-    mesh_device,
-    seq_len,
-    variant,
-    random_weights,
-    device_params,
-):
-    """
-    Readback test for the Mistral-Small-4-119B (non-balanced / sequential) KV chunk address table.
-
-    Runs one dense Mistral 4 MLA layer with random weights (SP=8 on axis 0, TP=4 on axis 1) to fill a
-    sequentially laid-out KVPE cache, builds the table with create_kv_chunk_address_table_block_cyclic, then
-    reads every 32-token chunk back through the table and checks it against the gathered cache. The
-    sequential gather is already position-continuous, so no chunk reorder is needed.
-    """
-    config, weights = random_weights
-
-    assert config.num_attention_heads == 32, f"Not Mistral 4 config: {config.num_attention_heads} heads"
-
-    logger.info(f"model={variant.name} num_heads={config.num_attention_heads} hidden={config.hidden_size}")
-
-    topology = per_axis_topology(device_params.get("fabric_config", ttnn.FabricConfig.FABRIC_1D))
-
-    sp_axis = 0
-    tp_axis = 1
-    mesh_shape = list(mesh_device.shape)
-    config.max_seq_len = seq_len
-
-    # Test forward pass comparison
-    logger.info("=" * 80)
-    logger.info(f"Testing forward pass comparison (seq_len={seq_len})")
-    logger.info("=" * 80)
-
-    # Initialize KVPE cache
-    kvpe_cache_head_dim = config.qk_rope_head_dim + config.kv_lora_rank  # 320
-    assert kvpe_cache_head_dim == 320, f"expected a 320-wide Mistral 4 kvpe row, got {kvpe_cache_head_dim}"
-
-    num_kvpe_cache_layers = 1
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BFP8_TILE,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=num_kvpe_cache_layers,
-    )
-
-    # Create and populate KV chunk address table using utility function.
-    # Derived, not the 19584 the 576-wide models use: a [1, 1, 32, 320] bfp8 chunk is 10 tiles and a
-    # 32x32 bfp8 tile is 1024 data + 64 exponent bytes (cf. GLM's 128-wide index cache: 4 * 1088).
-    CHUNK_SIZE_BYTES = (kvpe_cache_head_dim // 32) * 1088  # [1, 1, 32, 320] bfp8 = 10 tiles = 10880
-    lookup_table_config = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
-    lookup_table_config.num_layers = num_kvpe_cache_layers
-    lookup_table_config.max_sequence_length = seq_len
-    lookup_table_config.num_slots = 1
-    lookup_table_config.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    lookup_table_config.chunk_size_bytes = CHUNK_SIZE_BYTES
-
-    lookup_table = create_kv_chunk_address_table_block_cyclic(
-        config=lookup_table_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
-        sp_axis=sp_axis,
-        kvpe_cache=tt_kvpe_cache.storage,
-        chunk_size_bytes=CHUNK_SIZE_BYTES,
-    )
-
-    # Run MLA inference using utility function
-    # Fill the single cache layer with the actual kv cache
-    run_mla_inference(
-        config=config,
-        weights=weights,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        topology=topology,
-        tt_kvpe_cache=tt_kvpe_cache,
-    )
-
-    tt_kvpe_cache_torch = ttnn.to_torch(
-        tt_kvpe_cache.storage,
-        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
-    ).to(torch.bfloat16)
-
-    # remember layer0 results
-    tt_kvpe_cache_torch_layer0 = tt_kvpe_cache_torch[:1, :1, :, :]
-
-    # Walk every chunk in layer 0, read it back via the address table, and compare
-    # against the corresponding 32-token slice of the gathered cache.
-    chunk_shape = [1, 1, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, kvpe_cache_head_dim]
-    for position in range(0, seq_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
-        raw_bytes = lookup_table.read_device_chunk(layer=0, position=position, slot=0)
-        chunk_tt = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes(raw_bytes, chunk_shape)
-        chunk_torch = ttnn.to_torch(chunk_tt).to(torch.bfloat16)
-        expected_chunk = tt_kvpe_cache_torch_layer0[:, :, position : position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, :]
-        assert_equal(chunk_torch, expected_chunk)
-    logger.info(f"[mistral4] kvpe-cache (320-wide bfp8) address-table readback verified over {seq_len} tokens")
