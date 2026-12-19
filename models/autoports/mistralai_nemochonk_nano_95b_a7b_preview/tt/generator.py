@@ -51,10 +51,10 @@ DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
 # 64 (ttnn.sampling's 64-candidate variant) passes tests/test_sampler_card.py but costs +35 us per sampler step, so it is
 # opt-in (serving/README.md "64 candidates").
 SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
-# Decode buckets (opt-in until the bucket-switching check passes): NEMOCHONK_DECODE_BUCKETS="1,16" builds one DecodeStep
-# and one model trace per bucket; a step runs the smallest bucket that holds every active row (rows are compact: the
-# plugin condenses them, slot = row). The largest bucket is always max_batch. Default: max_batch only.
-DECODE_BUCKETS = os.environ.get("NEMOCHONK_DECODE_BUCKETS", "")
+# Decode buckets: NEMOCHONK_DECODE_BUCKETS="1,16" (default since job decode_buckets6) builds one DecodeStep and one
+# model trace per bucket; a step runs the smallest bucket that holds every active row (rows are compact: the plugin
+# condenses them, slot = row). The largest bucket is always max_batch. NEMOCHONK_DECODE_BUCKETS="" = max_batch only.
+DECODE_BUCKETS = os.environ.get("NEMOCHONK_DECODE_BUCKETS", "1,16")
 
 
 def decode_buckets(max_batch):
