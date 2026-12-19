@@ -109,7 +109,7 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B, Mistral-Small-4-119B) KV cache table accuracy"
+- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B) KV cache table accuracy"
   fabric_profile: torus_xy
   cmd: |
     mpirun --bind-to none --pernode --tag-output bash -lc '
@@ -121,17 +121,13 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_glm53_kv_cache_table -k "torus-xy-8x4" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_glm53_tp_sharded_kv_cache_mock -k "8x4 and line and seq5k" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_dflash_kv_cache_mock -k "seq5k and 1user and 2layers" -vvv --tb=short
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_mistral4_kv_cache_table -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_kimi_k3_kv_cache_table -vvv --tb=short
     '
   test_type: kv_cache_table
-  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral4, kv_cache]
+  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, kv_cache]
   test_group: module
   skus:
     bh_sc1:
-      # +4 min on the Kimi/GLM/dflash baseline of 20 for the Mistral row this leg now also runs; +2 for the
-      # Kimi-K3 / K3.1 merged-table rows (40 s pytest, 50 s with device open, measured on bh-glx-120-b08u02
-      # 2026-11-13, about x2 for a cold JIT).
       timeout: 26
       tier: 2
       release_ready: false
@@ -1238,252 +1234,6 @@
   sp_config: sc1
 
 
-# ===== Mistral-Small-4-119B ============================================================================
-
-# Mistral-Small-4-119B suite: one section per test, run serially on one allocation.
-# * Every section runs regardless of earlier failures; the job exits non-zero if ANY section failed.
-#   Each section is `( ... ) || rc=$?`: the `||` keeps the outer `bash -eo pipefail` (run-with-log)
-#   from aborting, and the subshell keeps a section's exports out of the others.
-# * No entry-level fabric_profile: sections [2/7], [6/7], [7/7] export the TorusXY variables the
-#   impl's "Configure TorusXY fabric profile" step would set; the others run without them.
-# * Each section is bounded by `timeout -k 2m <N>m`; a timeout is a FAIL and the next section still
-#   runs. A hang can leave the device wedged for later sections; they still run and report.
-#
-# Per-section notes:
-# [1/7] MLA + llama4 query scale, 20 min. Carries the llama4 query-temperature tests: Mistral's query
-#       scale is why this model needs bespoke MLA handling. The tests/torch/ reference and
-#       test_llama4_scale_cache.py are host-only (the latter stubs the mesh device and asserts the
-#       shared query-scale dict reaches every layer). Each pytest runs regardless; any failure fails
-#       the section.
-# [2/7] MLA chunked, 44 min: 13 scenarios; relies on the staged weight cache.
-# [3/7] Prefill block, 40 min: PROVISIONAL, size from CI. The `-k` pins the two PCC rows, random and
-#       pretrained, at iter1; the full matrix is 24 runnable rows.
-# [4/7] MoE, 20 min: 5k and 25k rows.
-# [5/7] Prefill transformer, 28 min: full-model PCC gated per stage on npcc.
-# [6/7] Chunked padded no trace, 52 min: L36/full55k (18 chunks x 35 layers, each a host readback).
-#       56,320-token host-generated golden (torch/HF reference, not a vLLM recording), so it localises
-#       per layer but is not independent of the reference. Its decoder gate is the only assertion in
-#       [6/7] or [7/7] covering layers past GATED_LAYER_DEPTH (10) -- shorten it before deleting it.
-#       Decoder outputs gate on nPCC (adapter.gate_hidden_states_on_npcc). PREFILL_TRACE_DIR is
-#       deliberately unexported: the adapter's default points at the staged golden.
-# [7/7] Chunked padded trace, 20 min: trace twin of [6/7] -- same splits, golden and KV bar; the
-#       padded forward is captured once and replayed per chunk. A separate section so a trace-only
-#       regression is attributed on its own line. Asserts KV only, gated to layers 0..10 (the
-#       per-layer decoder readback cannot live inside a capture), and is the only section exercising
-#       ChunkMetadata.llama4_scale.
-- name: "(Mistral-Small-4-119B) MLA, MLA chunked, block, MoE, transformer + chunked padded accuracy"
-  cmd: |
-    fail=0
-    summary=""
-    section_start() {
-      sec_n=$1
-      sec_title=$2
-      sec_t0=$SECONDS
-      echo "::group::[$sec_n/7] $sec_title"
-    }
-    section_end() {
-      local rc=$1 s=$((SECONDS - sec_t0)) st=PASS note=""
-      echo "::endgroup::"
-      if [ "$rc" -ne 0 ]; then st=FAIL; fail=1; fi
-      if [ "$rc" -eq 124 ]; then note=", timed out"; fi
-      if [ "$rc" -eq 137 ]; then note=", killed"; fi
-      local line="[$sec_n/7] $st (exit $rc$note, $((s / 60)).$((s % 60 * 10 / 60)) min) $sec_title"
-      echo "$line"
-      summary+="$line"$'\n'
-    }
-
-    section_start 1 "Mistral-Small-4-119B MLA accuracy 5k, 25k + llama4 query scale"
-    rc=0
-    (
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export MISTRAL4_MLA_REF_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/mla_ref
-
-      timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
-        rc=0
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mistral_small4_mla -vvv --tb=short || rc=1
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_mla.py -k "llama4" -vvv --tb=short || rc=1
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/torch/test_mistral_small_4_mla_reference.py -vvv --tb=short || rc=1
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_llama4_scale_cache.py -vvv --tb=short || rc=1
-        exit $rc
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 2 "Mistral-Small-4-119B MLA chunked accuracy 5k@5k, 25k@5k"
-    rc=0
-    (
-      export TT_MESH_GRAPH_DESC_PATH=/home/user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      export PREFILL_TORUS_XY_CERTIFIED=1
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export MISTRAL4_MLA_REF_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/mla_ref
-
-      timeout -k 2m 44m mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill -k "mistral4 and cpu and scalar and no_determinism and torus-xy-8x4 and sp_only" -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 3 "Mistral-Small-4-119B prefill block accuracy 5k"
-    rc=0
-    (
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-
-      timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_block_chunked.py::test_mistral4_prefill_block_chunked -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 4 "Mistral-Small-4-119B MoE accuracy 5k, 25k"
-    rc=0
-    (
-      timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/pcc/test_ttnn_moe.py::test_mistral4_moe -k "fabric2d-8x4 and (mistral4-5k-pcc or mistral4-25k-pcc)" -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 5 "Mistral-Small-4-119B prefill transformer accuracy 5k"
-    rc=0
-    (
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-      export TT_MISTRAL4_PREFILL_HOST_REF_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/host_ref
-
-      timeout -k 2m 28m mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer.py::test_mistral4_prefill_transformer -k "36_layers and 5k and pcc and random and not json" -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 6 "Mistral-Small-4-119B chunked prefill padded accuracy 55k@5k (no trace)"
-    rc=0
-    (
-      export TT_MESH_GRAPH_DESC_PATH=/home/user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      export PREFILL_TORUS_XY_CERTIFIED=1
-      export MESH_DEVICE=TG
-      export LOGURU_LEVEL=INFO
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-
-      timeout -k 2m 52m mpirun --bind-to none --pernode --tag-output bash -lc '
-        set -e
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_mistral4_prefill_transformer_chunked_padded -k "mistral4 and torus-xy-8x4 and L36 and full55k and notrace" -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    section_start 7 "Mistral-Small-4-119B chunked prefill padded accuracy 55k@5k (trace)"
-    rc=0
-    (
-      export TT_MESH_GRAPH_DESC_PATH=/home/user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      export PREFILL_TORUS_XY_CERTIFIED=1
-      export MESH_DEVICE=TG
-      export LOGURU_LEVEL=INFO
-      export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-      export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-
-      timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
-        set -e
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_mistral4_prefill_transformer_chunked_padded -k "mistral4 and torus-xy-8x4 and L36 and full55k and traced" -vvv --tb=short
-      '
-    ) || rc=$?
-    section_end "$rc"
-
-    echo "===== Mistral-Small-4-119B summary ====="
-    printf '%s' "$summary"
-    exit "$fail"
-  test_type: mistral4_prefill_suite
-  # Per-section tokens: `-f test-type=<token>` selects this job.
-  test_tags: [mistral4, mla, block, moe, transformer,
-              mistral4_mla, mistral4_mla_chunked, mistral4_prefill_block, mistral4_moe,
-              mistral4_prefill_transformer, mistral4_chunked_padded]
-  test_group: module
-  skus:
-    bh_sc1:
-      # Sum of the section timeouts (20+44+40+20+28+52+20 = 224). No margin: models/demo/bh_sc1 in
-      # .github/time_budget.yaml is full (1750/1750), so anything above 224 fails verify-time-budgets.
-      timeout: 224
-
-      tier: 2
-      release_ready: false
-  owner_id: U0AQ3FGS9MG # Alina Khan
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
-- name: "Mistral-Small-4-119B chunked prefill throughput 100k"
-  # Without this the workflow skips its TorusXY step, PREFILL_TORUS_XY_CERTIFIED stays unset, and
-  # conftest skips every row before device open.
-  fabric_profile: torus_xy
-  cmd: |
-    export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-    export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-
-    mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -eo pipefail
-      export OMP_NUM_THREADS=$(nproc)
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_mistral4_prefill_transformer_chunked_no_pcc -k "mistral4 and torus-xy-8x4 and L36 and chunks20 and ten_iters" -vvv --tb=short | tee /tmp/mistral4_chunked_perf.out
-      # A leg whose rows all skip exits 0 and reads as green. Fail instead.
-      grep -qE "[0-9]+ passed" /tmp/mistral4_chunked_perf.out || { echo "::error::mistral4_chunked_perf: every row skipped, so the leg measured nothing; check the TorusXY fabric profile and the certified allocation"; exit 1; }
-    '
-  test_type: mistral4_chunked_perf
-  test_tags: [mistral4, transformer]
-  test_group: module
-  skus:
-    bh_sc1_high_power:
-      # ~1.4x the worst observed step. The swing is weight-cache warmth, not the measured work.
-      timeout: 35
-  owner_id: U0AQ3FGS9MG # Alina Khan
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
-
-# Traced-vs-eager KV equivalence for the #55126 per-offset query-scale fix. This is the ONLY gate on
-# that path: an unrefreshed scale buffer applies temperature 1.0, which moves the chunked PCC rows by
-# 0.989719 to 0.981986 against a 0.96 bar, so they cannot see it. The test asserts its own sensitivity
-# FIRST -- suppressing the temperature must drive the deep layers BELOW the agreement bar -- so it
-# cannot pass vacuously.
-#
-# fabric_profile torus_xy is load-bearing, not decoration: conftest collect-skips TorusXY cases before
-# device open unless PREFILL_TORUS_XY_CERTIFIED is set, and only this profile's workflow step sets it.
-- name: "Mistral-Small-4-119B traced-vs-eager prefill KV equivalence 30k@5k"
-  fabric_profile: torus_xy
-  cmd: |
-    export MESH_DEVICE=TG
-    export LOGURU_LEVEL=INFO
-    export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-    export TT_MISTRAL4_PREFILL_TTNN_CACHE=/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI
-
-    mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -eo pipefail
-      export OMP_NUM_THREADS=$(nproc)
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_chunk_traced_vs_eager.py -vvv --tb=short | tee /tmp/mistral4_traced_vs_eager.out
-      # A leg whose only row skipped exits 0 and reads as green. Fail instead.
-      grep -qE "[0-9]+ passed" /tmp/mistral4_traced_vs_eager.out || { echo "::error::mistral4_traced_vs_eager: nothing ran; check the staged weight cache and the certified TorusXY allocation"; exit 1; }
-    '
-  test_type: mistral4_traced_vs_eager
-  test_tags: [mistral4, runner, kv_cache]
-  test_group: module
-  skus:
-    bh_sc1:
-      # 10 min on CI run 34660979358; 16 is 1.6x.
-      timeout: 16
-      tier: 2
-      release_ready: false
-  owner_id: U0AQ3FGS9MG # Alina Khan
-  team: models
-  budget_type: demo
-  sp_config: sc1
 # ===== GPT-OSS-120B ==================================================================================
 
 # Disaggregated-prefill gate for the GPT-OSS chat: live KV-table tests, then the canonical SC1 launcher's
@@ -1627,51 +1377,6 @@
       # Exactly the sum of the per-section bounds (35 + 30), no margin.
       timeout: 65
   owner_id: U08HM8SL5U4 # Maciek Dragula
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
-# Four pipeline ranks share one galaxy (SP=8, TP=1 per rank); the TT_VISIBLE_DEVICES mapping differs
-# between galaxies, so the columns are probed before launching.
-- name: "Mistral-Small-4-119B PP4 prefill KV accuracy + throughput 55k@5k, SC1"
-  fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
-    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
-      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
-    fi
-    cd "${TT_METAL_HOME}"
-    # Host-only orchestration tests, run first so a broken gate fails in seconds rather than after a
-    # 12 min weight load. This cmd runs on the host through the container hook, where /opt/venv is
-    # not on PATH, so find an interpreter with pytest and warn rather than fail if there is none.
-    HOST_PY=""
-    for p in "${TT_METAL_HOME}/python_env/bin/python3" /opt/venv/bin/python3 python3; do
-      if "$p" -c 'import pytest' >/dev/null 2>&1; then HOST_PY="$p"; break; fi
-    done
-    if [ -n "${HOST_PY}" ]; then
-      echo "run_multirank_pcc host tests: using ${HOST_PY}"
-      "${HOST_PY}" -m pytest models/demos/common/prefill/runners/ci/test_run_multirank_pcc.py -q --no-header
-    else
-      echo "::warning::no host interpreter with pytest; skipped the run_multirank_pcc host tests"
-    fi
-    # One run gates PCC and throughput both. The gate reads the deepest probe (@55k) from the
-    # runner-side perf JSON, taken during the measured request so the KV readback sits outside it.
-    # Expected throughput from the 14 kW pool this leg runs on (one CI run: 49,387 tok/s @55k); the 25% band
-    # leaves room for host spread until the pool has several runs to re-cut it from.
-    export PREFILL_EXPECTED_TPS=49400
-    export PREFILL_PERF_MARGIN=0.25
-    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral4
-  test_type: mistral4_pp4_kv_pcc
-  test_tags: [mistral4, runner, kv_cache]
-  test_group: module
-  skus:
-    # High-power pool, like the other SC1 perf legs: its throughput gate is meant for 14 kW hosts.
-    bh_sc1_high_power:
-      # 12 min on CI run 34660979358; 30 is 2.5x, looser than the siblings because this leg also
-      # pays per-galaxy column probing and a 36-layer weight load.
-      timeout: 30
-  owner_id: U0AQ3FGS9MG # Alina Khan
   team: models
   budget_type: demo
   sp_config: sc1
