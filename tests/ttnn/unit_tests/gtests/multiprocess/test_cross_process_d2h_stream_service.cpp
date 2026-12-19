@@ -17,13 +17,13 @@
 
 #include "gtest/gtest.h"
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/distributed_context.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
@@ -133,7 +133,7 @@ tt::tt_metal::distributed::MeshWorkload build_d2h_metadata_worker_workload(
         const tt::tt_metal::CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
         const uint32_t write_ack_counter_addr = static_cast<uint32_t>(service.get_write_ack_counter_addr(coord));
 
-        auto program = tt::tt_metal::CreateProgram();
+        auto program = tt::tt_metal::CreateProgram(*mesh_device);
         auto cb_cfg = tt::tt_metal::CircularBufferConfig(page_size, {{scratch_cb_index, tt::DataFormat::UInt32}})
                           .set_page_size(scratch_cb_index, page_size);
         tt::tt_metal::CreateCircularBuffer(program, tt::tt_metal::CoreRangeSet(worker_cores), cb_cfg);
@@ -230,7 +230,7 @@ void run_owner(
         auto host_src = ttnn::distributed::distribute_tensor(Tensor::from_vector<uint32_t>(data, global_spec), *mapper);
         auto& backing = const_cast<Tensor&>(service.get_backing_tensor());
         copy_to_device(host_src, backing);
-        Finish(mesh_device->mesh_command_queue());
+        Finish(mesh_device->mesh_command_queue(0));
         service.notify_backing_ready();
         g_cross_rank_world->barrier();
         g_cross_rank_world->barrier();
@@ -302,7 +302,7 @@ void run_owner_sharded(
         auto host_src = ttnn::distributed::distribute_tensor(Tensor::from_vector<uint32_t>(data, global_spec), *mapper);
         auto& backing = const_cast<Tensor&>(service.get_backing_tensor());
         copy_to_device(host_src, backing);
-        Finish(mesh_device->mesh_command_queue());
+        Finish(mesh_device->mesh_command_queue(0));
         service.notify_backing_ready();
         g_cross_rank_world->barrier();
         g_cross_rank_world->barrier();
@@ -397,10 +397,10 @@ void run_owner_metadata(
     for (uint32_t iter = 0; iter < cs.num_iterations; ++iter) {
         const auto metadata = make_metadata_pattern(iter, cs.metadata_size_bytes);
         write_worker_metadata(mesh_device, service, worker_cores, metadata);
-        EnqueueMeshWorkload(mesh_device->mesh_command_queue(), worker_workload, /*blocking=*/false);
+        EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), worker_workload, /*blocking=*/false);
         g_cross_rank_world->barrier();
         g_cross_rank_world->barrier();
-        Finish(mesh_device->mesh_command_queue());
+        Finish(mesh_device->mesh_command_queue(0));
     }
     g_cross_rank_world->barrier();
 }
@@ -475,7 +475,7 @@ void run_owner_metadata_only(
         ttnn::experimental::outbound_socket_service_sync(service, /*input=*/std::nullopt, /*metadata=*/record_dev);
         g_cross_rank_world->barrier();  // release the connector to read this iteration's record
         g_cross_rank_world->barrier();  // wait until it has finished reading
-        Finish(mesh_device->mesh_command_queue());
+        Finish(mesh_device->mesh_command_queue(0));
     }
     g_cross_rank_world->barrier();
 }

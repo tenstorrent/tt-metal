@@ -18,8 +18,6 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -27,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -36,7 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.tt_transformers.tt.ccl import get_num_links
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @contextmanager
@@ -64,7 +63,12 @@ def shared_expert_sub_device(mesh_device):
     [
         # Every case runs the one prefill ISL, so the matmul program configs come out shaped the
         # way prefill builds them.
-        (PREFILL_CHUNK_TOKENS_PER_CHIP, KimiK27Config.EMB_SIZE, KimiK27Config.MOE_INTERMEDIATE_SIZE, ACTIVATION_SILU),
+        (
+            PREFILL_CHUNK_TOKENS_PER_CHIP,
+            Moe7168x2048.EMB_SIZE,
+            Moe7168x2048.MOE_INTERMEDIATE_SIZE,
+            ACTIVATION_SILU,
+        ),
         # Kimi-K3: one shared-expert MLP at moe_intermediate_size * num_shared_experts = 3072 * 2.
         # Worth its own case because every prior model has num_shared_experts == 1, so hidden_dim and
         # the shared intermediate coincided and 6144 was never exercised here.
@@ -88,15 +92,15 @@ def shared_expert_sub_device(mesh_device):
         # v4_pro variant, which leaves this the only cover for that branch.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_SILU,
         ),
         # ...and the same shape on the activation the V4 checkpoints actually use.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_CLAMPED_SILU_GLU,
         ),
     ],
@@ -105,11 +109,12 @@ def shared_expert_sub_device(mesh_device):
     ids=["isl_5k", "isl_5k-k3-6144", "isl_5k-k3-6144-situ", "isl_5k-v4pro-3072", "isl_5k-v4pro-3072-clamped"],
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
+    "mesh_device, device_params, num_links, tp_axis",
     [
         pytest.param(
             (1, 4),
             torus_x_device_params(),
+            1,
             1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 4), topology="ring"),
             id="torus-x-1x4",
@@ -117,6 +122,7 @@ def shared_expert_sub_device(mesh_device):
         pytest.param(
             (2, 4),
             fabric2d_device_params(),
+            1,
             1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
@@ -127,8 +133,26 @@ def shared_expert_sub_device(mesh_device):
             (8, 4),
             torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring, SP on the axis-0 line.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            1,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            1,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -141,6 +165,7 @@ def test_shared_expert_pcc(
     hidden_dim: int,
     activation: str,
     num_links: int,
+    tp_axis: int,
 ):
     """
     Test TtSharedExpert PCC against TorchExpert reference.
@@ -157,7 +182,8 @@ def test_shared_expert_pcc(
 
     activations_dtype = ttnn.bfloat16
     weights_dtype = ttnn.bfloat8_b
-    topology = per_axis_topology(device_params["fabric_config"])[1]
+    sp_axis = 1 - tp_axis
+    topology = per_axis_topology(device_params["fabric_config"])[tp_axis]
     # Only read on the SiTU path; TorchExpert and TtSharedExpert must be given the same pair or the
     # comparison silently measures two different activations.
     situ_betas = dict(
@@ -167,7 +193,7 @@ def test_shared_expert_pcc(
     # Only read on the clamped path. The reference's default weight init leaves the projections
     # far short of the clamp, so the gate and up weights are scaled up to reach it.
     is_clamped = activation == ACTIVATION_CLAMPED_SILU_GLU
-    clamp_limit = DeepSeekV4ProConfig.SWIGLU_LIMIT
+    clamp_limit = ProShape.SWIGLU_LIMIT
     gate_up_scale = 4.5 if is_clamped else 1.0
 
     num_devices = mesh_device.get_num_devices()
@@ -179,8 +205,8 @@ def test_shared_expert_pcc(
     signpost(f"SharedExpert PCC test - {mesh_shape=} {seq_len_per_chip=} {activation=} {num_links=} {topology=}")
 
     # Query available ethernet links
-    actual_num_links = get_num_links(mesh_device, cluster_axis=1)  # Query along mesh columns
-    logger.debug(f"Available ethernet links along mesh columns: {actual_num_links}")
+    actual_num_links = get_num_links(mesh_device, cluster_axis=tp_axis)  # Query along the TP axis
+    logger.debug(f"Available ethernet links along the TP axis: {actual_num_links}")
     logger.debug(f"Using num_links={num_links}, topology={topology}")
 
     # ========================================
@@ -221,6 +247,7 @@ def test_shared_expert_pcc(
             subdevice_id=subdevice_id,
             subdevice_cores=subdevice_cores,
             clamped_silu_glu_limit=clamp_limit,
+            tp_axis=tp_axis,
             **situ_betas,
         )
 
@@ -229,14 +256,16 @@ def test_shared_expert_pcc(
         # ========================================
         # 3D input matching test_ttnn_moe.py convention (post all-gather):
         #   shape = [dispatch_group_size, seq_len_per_chip, emb_dim]
-        # Sharded along dim 0 across mesh rows (DP), replicated across mesh cols (TP).
-        dispatch_group_size = mesh_shape[0]
+        # Sharded along dim 0 across the SP axis, replicated across the TP axis.
+        dispatch_group_size = mesh_shape[sp_axis]
         torch_input = torch.randn(dispatch_group_size, seq_len_per_chip, emb_dim, dtype=torch.float32)
         logger.debug(f"Created torch input: {torch_input.shape}")
 
         tt_input = ttnn.from_torch(
             torch_input,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(0, None)),
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=mesh_device.shape, dims=(0, None) if sp_axis == 0 else (None, 0)
+            ),
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             dtype=activations_dtype,
@@ -260,7 +289,9 @@ def test_shared_expert_pcc(
         logger.debug("Converting TTNN output to torch for comparison")
         tt_output_torch = ttnn.to_torch(
             tt_output,
-            mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_device.shape, dims=(0, -1)),
+            mesh_composer=ttnn.ConcatMesh2dToTensor(
+                mesh_device, mesh_shape=mesh_device.shape, dims=(0, -1) if tp_axis == 1 else (-1, 0)
+            ),
         )
         logger.debug(f"TTNN output converted to torch: {tt_output_torch.shape}")
 

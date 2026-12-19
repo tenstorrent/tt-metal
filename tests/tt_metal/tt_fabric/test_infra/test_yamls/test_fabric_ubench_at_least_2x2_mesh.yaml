@@ -1,7 +1,7 @@
 allocation_policies:
     receiver:
       policy: RoundRobin
-      max_configs_per_core: 4
+      max_configs_per_core: 1
 
 Tests:
   ### NEIGHBOR EXCHANGE BANDWIDTH TESTS ###

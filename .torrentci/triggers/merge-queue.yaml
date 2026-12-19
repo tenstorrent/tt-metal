@@ -1,0 +1,24 @@
+---
+# Runs the Shadow PR Gate and Shadow Merge Gate on every merge-queue entry.
+# Their checks are not required.
+triggers:
+  - id: shadow-pr-gate-merge-queue
+    kind: automatic
+    events: [push]
+    # Queue entries are gh-readonly-queue/main/pr-<n>-<sha>.
+    pattern: refs/heads/gh-readonly-queue/main/*
+    concurrency:
+      group: ref
+      supersede: never
+    # Members run to completion after the entry merges or is evicted, so every
+    # entry gets a final verdict to compare with GitHub Actions
+    # (tenstorrent/torrentci#5164, #4997). Revert to `cancel` when TorrentCI's
+    # checks become the required ones or the buy-in decision is called,
+    # whichever comes first (tenstorrent/torrentci#4997).
+    on-ref-retired: keep
+    # Merge-queue entries gate merges, so they outrank pull-request runs (100);
+    # lower number runs first.
+    priority: 64
+    targets:
+      jobs: []
+      dashboards: [shadow-pr-gate, shadow-merge-gate]

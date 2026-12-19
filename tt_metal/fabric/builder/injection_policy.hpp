@@ -17,8 +17,8 @@ namespace tt::tt_fabric {
 // ============ Injection-flag policies ============
 //
 // The per-slot decision that selects a sender's flow-control guard. What differs between families
-// is the decision, not the walk: one slot walk serves both. The VC gate also exposes the open VC2
-// question -- non-express excludes VC1 but not VC2, express excludes both.
+// is the decision, not the walk: one slot walk serves both. Both gate on the VCs that run bubble
+// flow control (VC0 and VC1); VC2 carries no guard.
 class InjectionPolicy {
 public:
     virtual ~InjectionPolicy() = default;
@@ -32,8 +32,7 @@ public:
 
 // The frozen axis-turn heuristic, named so it can be driven from a host test: the worker channel
 // is always an injection channel, and on Torus a "turn channel" (a producer whose axis differs
-// from this router's) is one too; Linear/Mesh and VC1 carry no guard at all. Byte-identical
-// preservation of the standing decision is the whole point of this class.
+// from this router's) is one too, on VC0 and VC1; Linear/Mesh carry no guard at all.
 class NonExpressInjectionPolicy : public InjectionPolicy {
 public:
     NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing);
@@ -52,8 +51,7 @@ private:
 // leaf attachment, and both producers share one axis pair, so each producer's total effect is
 // derived from the protected-ring facts and only an acquisition becomes an injection channel.
 // Every fact arrives bound, so the policy is drivable from a host-side ring model without a
-// ControlPlane. VC-independent: the wiring primitive's one VC-sensitive case (a boundary
-// producer) is answered from the VC argument, so one policy serves every VC of the router.
+// ControlPlane. One policy serves every VC of the router.
 class ExpressInjectionPolicy : public InjectionPolicy {
 public:
     ExpressInjectionPolicy(
@@ -61,7 +59,8 @@ public:
         const PerDirectionCapabilities& capabilities,
         ZPortRole chip_z_role,
         RoutingDirection egress,
-        EdgeCapability egress_capability);
+        EdgeCapability egress_capability,
+        bool intermesh_vc_disabled);
 
     bool participates(uint32_t vc) const override;
     bool worker_is_injection(uint32_t vc) const override;
@@ -73,6 +72,8 @@ private:
     ZPortRole chip_z_role_;
     RoutingDirection egress_;
     EdgeCapability egress_capability_;
+    // IntermeshVCConfig::intermesh_vc_disabled: a Z boundary producer then wires on VC0.
+    bool intermesh_vc_disabled_;
 };
 
 // One slot walk for every family: size from the mapping, worker from the policy, producers from
