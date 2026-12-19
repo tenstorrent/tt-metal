@@ -1,4 +1,4 @@
-STATUS: current item: long evals on the release build 027c884b645 (GPQA-198, tau2); queued: API suite 22/22 with seeded requests on the host sampler (SEEDED_POLICY=host), P2 reader-count test | started at: 2026-12-19T17:30Z | next item: card-scored evals MMLU-Pro (subset), AIME 2026, MRCR 8-needle ~128K (harnesses being built) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: card-scored evals on c651c24e994 (MMLU-Pro 800, AIME 2026 x4, MRCR 8-needle 64K-128K) | started at: 2026-12-19T20:45Z | next item: final REPORT pass (eval table vs card, hours, cost) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -485,6 +485,10 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   coarse grid) takes the lowest vocab id on the device since 6fe61571c90, as vLLM's host argmax does; before, a greedy
   request could change at such a tie when a logprobs or penalty request moved its batch to the host sampler.
 
+- A seeded request samples on the device until a logprobs, penalty or min_tokens request joins its batch; that
+  batch then samples on vLLM's host sampler, whose random stream for the same seed differs. A seeded request is
+  reproducible alone and among device-sampled companions, not under such mixed traffic. `SEEDED_POLICY=host`
+  (serve.sh) makes seeds traffic-independent at 47.3 vs 15.6 ms per token for batches holding a seeded request.
 ## Not done yet (estimates, agent-hours)
 - Prefill chunks of <= 256 rows (128-token TTFT, agent turns): the 1D matmuls run at 2.5-3.7x their weight-read floors
   (down 154 vs 61 µs, qkv 81 vs 33, o 47 vs 16 at 256 rows) and every stock alternative tried is slower
