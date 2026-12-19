@@ -110,8 +110,10 @@ def gather_pieces() -> bool:
     decomposition of the rest), so the set of all_gather programs is bounded (<= 7 sizes per cache kind). Every
     all_gather program in the program cache keeps its global semaphores in L1_SMALL (all_gather_*_factory.cpp:
     create_global_semaphore, parked on the WorkloadDescriptor); one program per key bucket Lb grew L1_SMALL with every
-    new prefix length until rc_served4 (fad8742fa3f) died: 'Out of Memory ... L1_SMALL' in this all_gather."""
-    return os.environ.get("NEMOCHONK_MQA_GATHER_PIECES", "0") != "0"
+    new prefix length until rc_served4 (fad8742fa3f) died: 'Out of Memory ... L1_SMALL' in this all_gather.
+    Default on after job l1small1 (582544b3250): L1_SMALL +512 B per bank in all and +0 over the last 20 calls over
+    every key bucket to 192K (off: +6400 B), gathers bit-identical; =0 restores the single all_gather."""
+    return os.environ.get("NEMOCHONK_MQA_GATHER_PIECES", "1") != "0"
 
 
 def _pieces(nb: int, B: int) -> list:
