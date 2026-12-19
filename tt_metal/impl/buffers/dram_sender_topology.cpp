@@ -19,6 +19,7 @@
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
+#include "llrt/tensor_prefetcher_worker_dm.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
@@ -219,7 +220,7 @@ std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx
         return DramSenderPlacement::DramCore;
     }
     // The dispatch engine's endpoints are served by the Tensor prefetcher kernels fast dispatch launches
-    // with the CQ kernels.
+    // with the CQ kernels: on the engine, or through the DM Quasar worker firmware keeps on every tile.
     if (hal.has_programmable_core_type(HalProgrammableCoreType::DISPATCH) &&
         metal_ctx.rtoptions().get_fast_dispatch() &&
         dispatch_engine_hosts_tensor_prefetcher(
@@ -227,13 +228,15 @@ std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx
             metal_ctx.get_dispatch_core_manager().get_dispatch_core_type(),
             num_hw_cqs,
             metal_ctx.dispatch_mem_map())) {
-        return DramSenderPlacement::DispatchEngine;
+        return tt::llrt::tensor_prefetcher_worker_dm_enabled() ? DramSenderPlacement::ReceiverTile
+                                                               : DramSenderPlacement::DispatchEngine;
     }
     return std::nullopt;
 }
 
 bool dram_senders_on_dispatch_engine(const distributed::MeshDevice& mesh_device) {
-    return mesh_device.impl().dram_sender_placement() == DramSenderPlacement::DispatchEngine;
+    const auto placement = mesh_device.impl().dram_sender_placement();
+    return placement == DramSenderPlacement::DispatchEngine || placement == DramSenderPlacement::ReceiverTile;
 }
 
 CoreCoord dram_sender_dispatch_engine(ContextId context_id, ChipId device_id) {
@@ -243,7 +246,7 @@ CoreCoord dram_sender_dispatch_engine(ContextId context_id, ChipId device_id) {
 namespace {
 
 // The core holding DRAM-sender endpoint `sender_logical`'s state on `device`: the endpoint's own DRAM
-// core, or the dispatch engine that holds every endpoint's.
+// core, or the dispatch engine that holds every endpoint's (its sender page, or under ReceiverTile its directory).
 struct DramSenderStateCore {
     CoreCoord logical;
     CoreType core_type = CoreType::DRAM;
@@ -256,13 +259,17 @@ DramSenderPlacement placement_of(const distributed::MeshDevice& mesh_device) {
 }
 
 HalProgrammableCoreType state_core_programmable_type(DramSenderPlacement placement) {
-    return placement == DramSenderPlacement::DispatchEngine ? HalProgrammableCoreType::DISPATCH
-                                                            : HalProgrammableCoreType::DRAM;
+    switch (placement) {
+        case DramSenderPlacement::DramCore: return HalProgrammableCoreType::DRAM;
+        case DramSenderPlacement::DispatchEngine:
+        case DramSenderPlacement::ReceiverTile: return HalProgrammableCoreType::DISPATCH;
+    }
+    TT_THROW("Unknown DramSenderPlacement {}", static_cast<int>(placement));
 }
 
 DramSenderStateCore dram_sender_state_core(
     const distributed::MeshDevice& mesh_device, const IDevice* device, const CoreCoord& sender_logical) {
-    if (placement_of(mesh_device) == DramSenderPlacement::DispatchEngine) {
+    if (placement_of(mesh_device) != DramSenderPlacement::DramCore) {
         return {dram_sender_dispatch_engine(mesh_device.impl().get_context_id(), device->id()), CoreType::DISPATCH};
     }
     return {sender_logical, CoreType::DRAM};

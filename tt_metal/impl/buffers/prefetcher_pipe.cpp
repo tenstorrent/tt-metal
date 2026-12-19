@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "hostdev/remote_dfb_config_layout.h"
+#include "hostdev/tensor_prefetcher_worker.h"
 #include "llrt/tt_cluster.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -70,6 +71,16 @@ PrefetcherPipeConfigPageLayout compute_prefetcher_pipe_config_page_layout(
         .sent_offset = sent_offset,
         .acked_offset = acked_offset,
         .page_size = page_size};
+}
+
+// The sender page each receiver tile holds under DramSenderPlacement::ReceiverTile: its tile's DM credits that
+// tile's receiver alone, on one lane.
+PrefetcherPipeConfigPageLayout receiver_tile_sender_page_layout(uint32_t l1_alignment) {
+    return compute_prefetcher_pipe_config_page_layout(/*num_receivers=*/1, /*num_credit_lanes=*/1, l1_alignment);
+}
+
+bool senders_on_receiver_tiles(const distributed::MeshDevice* device) {
+    return device->impl().dram_sender_placement() == DramSenderPlacement::ReceiverTile;
 }
 
 uint32_t l1_alignment_for(const distributed::MeshDevice* device) {
@@ -617,10 +628,18 @@ void PrefetcherPipeSpaceImpl::set_dram_sender_cores(std::span<const CoreCoord> d
     // is fixed, so reserving another sender later does not move any co-resident kernel's layout.
     // Allocate into a local map first so a full zone leaves the reservations as they were.
     std::unordered_map<CoreCoord, std::shared_ptr<DriscL1Allocation>> allocations;
+    std::unordered_map<CoreCoord, std::shared_ptr<DriscL1Allocation>> tile_allocations;
+    const bool on_receiver_tiles = senders_on_receiver_tiles(device_);
+    const uint32_t tile_page_size = receiver_tile_sender_page_layout(l1_alignment_for(device_)).page_size;
     for (const CoreCoord& sender : new_senders) {
         allocations.emplace(sender, device_->impl().drisc_l1_arena().allocate_on(sender, layout_.page_size, alignment));
+        if (on_receiver_tiles) {
+            tile_allocations.emplace(
+                sender, device_->impl().receiver_tile_arena().allocate_on(sender, tile_page_size, alignment));
+        }
     }
     dram_sender_allocations_.merge(allocations);
+    receiver_tile_allocations_.merge(tile_allocations);
 }
 
 // The checks a DRAM carve shares with every other DRAM carve, single-pipe or batched. The
@@ -757,8 +776,15 @@ PrefetcherPipeImpl::PrefetcherPipeImpl(
     recv_index_base_(recv_index_base),
     tensor_prefetcher_factory_id_(tensor_prefetcher_factory_id),
     tensor_prefetcher_factory_num_pipes_(tensor_prefetcher_factory_num_pipes),
-    drisc_config_page_(std::move(drisc_config_page)) {
+    drisc_config_page_(std::move(drisc_config_page)),
+    receiver_tile_page_(
+        space.receiver_tile_allocations_.contains(dram_sender) ? space.receiver_tile_allocations_.at(dram_sender)
+                                                               : nullptr) {
     TT_FATAL(drisc_config_page_ != nullptr, "DRAM-sender PrefetcherPipe requires reserved DRISC L1");
+    TT_FATAL(
+        (receiver_tile_page_ != nullptr) == senders_on_receiver_tiles(space.get_device()),
+        "DRAM-sender PrefetcherPipe on {} has no page reserved on its receiver tiles",
+        dram_sender.str());
     space_->validate_dram_carve(sender_core_, receiver_cores_);
     space_->claim(receiver_cores_, *this);
     space_->claimed_dram_senders_.insert(sender_core_);
@@ -881,6 +907,18 @@ void PrefetcherPipeImpl::build_dram_sender_config_pages() {
     const uint32_t receiver_sent_base = space_->config_address() + layout.sent_offset;
 
     const distributed::MeshDevice* mesh_device = space_->get_device();
+    const bool on_receiver_tiles = senders_on_receiver_tiles(mesh_device);
+    const auto tile_page_addr = static_cast<uint32_t>(receiver_tile_sender_page());
+    const auto tile_layout = receiver_tile_sender_page_layout(l1_alignment);
+    const PrefetcherPipePageCommon tile_common{
+        .layout = tile_layout,
+        .l1_alignment = l1_alignment,
+        .credit_lane_capacity = 1,
+        .num_receivers = 1,
+        .data_base_addr = common.data_base_addr,
+        .ring_size = common.ring_size,
+        .applied_entry_size = common.applied_entry_size};
+    auto& cluster = mesh_device->impl().metal_env().get_cluster();
     config_pages_.clear();
     std::map<distributed::MeshCoordinate, PrefetcherPipeConfigPages> device_pages;
     for (auto* target_device : mesh_device->impl().get_devices()) {
@@ -888,6 +926,40 @@ void PrefetcherPipeImpl::build_dram_sender_config_pages() {
         receiver_phys.reserve(receivers.size());
         for (const CoreCoord& receiver : receivers) {
             receiver_phys.push_back(target_device->worker_core_from_logical_core(receiver));
+        }
+        PrefetcherPipeConfigPages& pages = device_pages[mesh_device->get_view().find_device(target_device->id())];
+        if (on_receiver_tiles) {
+            // The endpoint's directory on the dispatch engine, which its coordinator kernel reads: a sender page
+            // in the dispatch-engine format, for its receiver table, that names the tile page in place of the
+            // write-cursor checkpoint no one reads there.
+            auto directory = build_sender_config_page(common, 0, receiver_phys);
+            directory[tensor_prefetcher_worker::kDirectoryTilePageWord] = tile_page_addr;
+            write_dram_sender_l1(
+                *mesh_device, target_device, sender_core_, sender_page_addr, std::as_bytes(std::span(directory)));
+            // Each receiver tile r holds, at the endpoint's tile page address, a one-receiver sender page whose
+            // peer counters are r's SENT slot on the receiver page beside it; r's receiver page in turn names its
+            // own tile as the sender and that page's ACKED slot as its ack target. Written over PCIe now, as the
+            // DRAM-core page below is: it lies in the worker region the firmware reserves, which only this
+            // endpoint's pipes use.
+            const uint64_t tile_l1_noc_offset =
+                mesh_device->impl().metal_env().get_hal().get_l1_noc_offset(HalProgrammableCoreType::TENSIX);
+            for (uint32_t r = 0; r < num_receivers; ++r) {
+                const uint32_t receiver_sent_slot = receiver_sent_base + r * credit_lane_capacity * l1_alignment;
+                const auto sender_page =
+                    build_sender_config_page(tile_common, receiver_sent_slot - tile_page_addr, {receiver_phys[r]});
+                cluster.write_core(
+                    target_device->id(),
+                    tt_cxy_pair(target_device->id(), receiver_phys[r]),
+                    std::as_bytes(std::span(sender_page)),
+                    tile_l1_noc_offset + tile_page_addr);
+                auto receiver_page = build_receiver_config_page(
+                    common, r, tile_page_addr + tile_layout.acked_offset - space_->config_address(), receiver_phys[r]);
+                if (!config_pages_.contains(receivers[r])) {
+                    config_pages_.emplace(receivers[r], receiver_page);
+                }
+                pages.emplace(receivers[r], std::move(receiver_page));
+            }
+            continue;
         }
         const auto sender_page = build_sender_config_page(common, receiver_sent_base - sender_page_addr, receiver_phys);
         // Written over PCIe now rather than through the queue like the receiver pages below. Those
@@ -901,7 +973,6 @@ void PrefetcherPipeImpl::build_dram_sender_config_pages() {
             *mesh_device, target_device, sender_core_, sender_page_addr, std::as_bytes(std::span(sender_page)));
 
         const CoreCoord sender_virtual = dram_sender_virtual_core(*mesh_device, target_device, sender_core_);
-        PrefetcherPipeConfigPages& pages = device_pages[mesh_device->get_view().find_device(target_device->id())];
         for (uint32_t r = 0; r < num_receivers; ++r) {
             const uint32_t sender_acked_slot =
                 sender_page_addr + layout.acked_offset + r * credit_lane_capacity * l1_alignment;
@@ -917,6 +988,10 @@ void PrefetcherPipeImpl::build_dram_sender_config_pages() {
 }
 
 SenderCoreType PrefetcherPipeImpl::sender_core_type() const { return sender_core_type_; }
+
+DeviceAddr PrefetcherPipeImpl::receiver_tile_sender_page() const {
+    return receiver_tile_page_ == nullptr ? 0 : receiver_tile_page_->addr();
+}
 
 DeviceAddr PrefetcherPipeImpl::sender_state_drisc_l1_base() const {
     return drisc_config_page_ == nullptr ? 0 : drisc_config_page_->addr();

@@ -12,6 +12,8 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 
+#include "llrt/tensor_prefetcher_worker_dm.hpp"
+
 /**
  * The APIs in this file are for initial support of Quasar, our next-generation architecture.
  * These are temporary, placeholder APIs that will be replaced soon.
@@ -34,13 +36,16 @@ static constexpr uint32_t QUASAR_NUM_DM_CORES_PER_CLUSTER = 8;
 // Tensix WORKER clusters reserve DM0 (ISR) and DM1 (remapper) for runtime use; CreateKernel
 // assigns user kernels to DM2..DM7 only. Dispatch-engine cores do not apply this reservation.
 static constexpr uint32_t QUASAR_NUM_RESERVED_DM_CORES_PER_CLUSTER = 2;
-static constexpr uint32_t QUASAR_NUM_USER_DM_CORES_PER_CLUSTER =
-    QUASAR_NUM_DM_CORES_PER_CLUSTER - QUASAR_NUM_RESERVED_DM_CORES_PER_CLUSTER;
+// User DMs per worker cluster: DM2..DM7, or DM2..DM6 when firmware keeps DM7 for the Tensor prefetcher
+// (TT_METAL_TENSOR_PREFETCHER_WORKER_DM).
+inline uint32_t quasar_num_user_dm_cores_per_cluster() {
+    return QUASAR_NUM_DM_CORES_PER_CLUSTER - tt::llrt::quasar_reserved_worker_dm_cores();
+}
 static constexpr uint32_t QUASAR_NUM_TENSIX_ENGINES_PER_CLUSTER = 4;
 
 struct QuasarDataMovementConfig {
-    // Number of data movement cores per cluster to use (max is QUASAR_NUM_USER_DM_CORES_PER_CLUSTER)
-    uint32_t num_threads_per_cluster = QUASAR_NUM_USER_DM_CORES_PER_CLUSTER;
+    // Number of data movement cores per cluster to use (max is quasar_num_user_dm_cores_per_cluster())
+    uint32_t num_threads_per_cluster = quasar_num_user_dm_cores_per_cluster();
 
     std::vector<uint32_t> compile_args;
 

@@ -270,7 +270,7 @@ void RunMultiWriterTest(
         spec.compile_time_args["num_pushes"] = NUM_PUSHES_MULTI;
         if (sem_wrap) {
             spec.compiler_options.defines["WATCHER_RINGBUF_SEM_WRAP"] = "1";
-            spec.compile_time_args["num_dm_threads"] = QUASAR_USER_DM_CORES_PER_NODE;
+            spec.compile_time_args["num_dm_threads"] = quasar_user_dm_cores_per_node();
             spec.compile_time_args["num_tensixes"] = QUASAR_TENSIX_ENGINES_PER_NODE;
             spec.compile_time_args["head_addr"] = head_addr;
         }
@@ -285,7 +285,7 @@ void RunMultiWriterTest(
     if (is_quasar) {
         add_spec(
             "dm",
-            {.num_threads = QUASAR_USER_DM_CORES_PER_NODE,
+            {.num_threads = quasar_user_dm_cores_per_node(),
              .compiler_options = {.defines = {{"MULTI_DM_TEST", "1"}}},
              .hw_config = DataMovementHardwareConfig{}});
         add_spec(
@@ -299,10 +299,10 @@ void RunMultiWriterTest(
         const uint32_t first_trisc_hw_id =
             hal.get_processor_index(HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE, 0);
         append_expected_writers(
-            expected, tensix_name, QUASAR_USER_DM_CORES_PER_NODE, QUASAR_RESERVED_DM_CORES_PER_NODE);
+            expected, tensix_name, quasar_user_dm_cores_per_node(), QUASAR_RESERVED_DM_CORES_PER_NODE);
         append_expected_writers(expected, tensix_name, num_trisc_writers, first_trisc_hw_id);
         if (sem_wrap) {
-            const uint32_t total_pushes = (QUASAR_USER_DM_CORES_PER_NODE + num_trisc_writers) * NUM_PUSHES_MULTI;
+            const uint32_t total_pushes = (quasar_user_dm_cores_per_node() + num_trisc_writers) * NUM_PUSHES_MULTI;
             expected_head = total_pushes - total_pushes / 2;
             // Cleared so a kernel that never hands the head over fails the check.
             const uint32_t zero = 0;

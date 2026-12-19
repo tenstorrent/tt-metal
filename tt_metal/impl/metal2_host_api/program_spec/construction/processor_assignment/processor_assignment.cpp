@@ -16,6 +16,8 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
+#include "llrt/tensor_prefetcher_worker_dm.hpp"
+
 namespace tt::tt_metal {
 
 // Kernel -> ComputeEngineMask map (Gen2/Quasar only).
@@ -137,7 +139,9 @@ class NodeUsageTracker {
 public:
     DMProcessorMask& get_used_mask(const NodeCoord& node) {
         if (!node_used_masks_.contains(node)) {
-            node_used_masks_[node] = DMProcessorMask{0b11};  // Reserve DM0, DM1
+            // Reserve DM0, DM1, and the Tensor prefetcher's DM when firmware keeps one.
+            node_used_masks_[node] =
+                tt::llrt::tensor_prefetcher_worker_dm_enabled() ? DMProcessorMask{0b1000'0011} : DMProcessorMask{0b11};
         }
         return node_used_masks_[node];
     }

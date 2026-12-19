@@ -12,6 +12,8 @@
 #include <tt-umd/types/arch.hpp>
 #include <unordered_set>
 #include <variant>
+
+#include "llrt/tensor_prefetcher_worker_dm.hpp"
 #include <vector>
 
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -31,8 +33,12 @@ namespace tt::tt_metal {
 // TODO: These constants should be queriable from the public API (currently HAL, for consistency)
 //       They are currently also hardcoded in the temporary Quasar host_api.hpp. Need to clean this up.
 static constexpr uint32_t QUASAR_DM_CORES_PER_NODE = 8;
-static constexpr uint32_t QUASAR_RESERVED_DM_CORES_PER_NODE = 2;  // DM0 and DM1 reserved for internal use
-static constexpr uint32_t QUASAR_USER_DM_CORES_PER_NODE = QUASAR_DM_CORES_PER_NODE - QUASAR_RESERVED_DM_CORES_PER_NODE;
+// DM0 (ISR) and DM1 (remapper) are reserved for internal use, so user DMs start at DM2.
+static constexpr uint32_t QUASAR_RESERVED_DM_CORES_PER_NODE = 2;
+// DM0, DM1 and, with TT_METAL_TENSOR_PREFETCHER_WORKER_DM, DM7 (Tensor prefetcher) are reserved.
+inline uint32_t quasar_user_dm_cores_per_node() {
+    return QUASAR_DM_CORES_PER_NODE - tt::llrt::quasar_reserved_worker_dm_cores();
+}
 static constexpr uint32_t QUASAR_TENSIX_ENGINES_PER_NODE = 4;
 
 // ============================================================================

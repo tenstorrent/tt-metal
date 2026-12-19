@@ -69,6 +69,10 @@ HalCoreInfoType create_tensix_mem_map(IpVariant variant) {
 
     std::vector<uint32_t> mem_map_sizes;
     mem_map_sizes.resize(static_cast<std::size_t>(HalL1MemAddrType::COUNT), 0);
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::TENSOR_PREFETCHER_WORKER)] =
+        MEM_TENSOR_PREFETCHER_WORKER_BASE;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::TENSOR_PREFETCHER_WORKER)] =
+        MEM_TENSOR_PREFETCHER_WORKER_SIZE;
     const uint32_t l1_size = get_l1_size(variant);
     const DeviceAddr unreserved_base = mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)];
     TT_FATAL(
