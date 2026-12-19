@@ -1,4 +1,4 @@
-Current item: Separate expert summation reads and output writes on idle movers | Started 2026-12-19T16:27:56Z | Next: Evaluate long window resident and rank timing | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Cache NoC coordinates while all selected K and V rows are local | Started 2026-12-19T16:30:26Z | Next: Check 1M resident gains and single-slot FP32 agreement | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2145,3 +2145,11 @@ e204d06d271 passed 462+8 host tests. 1797697436 at d0acb661cb1 (.0525 h), T4096 
 Estimate .3–.6 h, first handoff .13 agent h, integration ~.05 h, isolated .02–.04 board h and full .03–.06 h. On eight sum workers move product pulls to NCRISC. Read 16 gate pages in one contiguous request and allow two buffered writes while draining both halves at the original watermarks. Replay with 20–40 µs/panel saving projects .56–1.12 ms with full exposure or .10–.56 ms accounting for the TP half-panel dependency. Test on top of the unchanged peer and product paths. 44 offline Blackhole signatures, 22 controls unchanged, 1213 unmodified launches and 72 paired bindings, 14 schedule tests, 3-thread sanitized replay and 11 mutations. No precision change.
 
 463+8 CPU tests passed. Also bound the next resident trial using the 1024-row feeder simulation. Three relay credits rather than one with resident bins forecast .52 s additional saving (.19–.81 s) above 524288 for a 1M prompt. Estimate .04 board h. Changing R2/W2 lead with six slots would yield only .02 s and R3/W2 with seven slots .22 s at most in this model, so avoid additional allocations.
+
+d528229eb9a. 1797697626 (.0403 h) controlled comparison of resident-four against ordinary pulls on seven prefixes, projected 5.2937 s saved at T1048576. Loses .472–.568 ms/layer per chunk on the five points through 262144. Saves 5.549 and 6.898 ms at 811008 and 1044480. Separate compiled traces under 262144 would reclaim about 0.27 s based on these measurements. Check early resident scheduling before adding trace storage.
+
+### Reuse peer coordinates on contiguous attention ranges
+
+Long attention agent total .66 h. Held + dense + coordinate agent .558 h at first quick handoff. Estimated .3–.55 agent h for the latter incremental change, .04 h integration and .1 h device. At P8192 in 1797693286, K delivery took ~74 µs, 27–36 scalar instructions per half-row plus spills. Hoisting 96 peer coordinates and unrolling the all-local path leaves 12 instructions/row or 16 with the larger held layout. Estimate 10–18 µs per sparse window, .45–.85 ms at T4096, 2–4 ms T32768 or 4–9 ms with held K/V. 8308 eligible and 17570 fallback rows simulated, 768 descriptors, 35 offline builds including 7 byte-identical disabled objects. Keep the sparse hole and partial tail path. Require the same 12 extra verification lengths as for held rows.
+
+464+8 host tests. Add the 1048064-token carry trial with the new tuned flags except resident_twin_adjacent, half GDP protection and KV phase retained. Estimate .09 h device at the measured ~190 s prefill plus load. Compare all 512 rows to the previous checkpoints.

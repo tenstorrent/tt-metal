@@ -51,7 +51,7 @@ def read(lines):
     required = VALID
     if other in {"ordinary W1", "serial first", "ordinary adjacent"}:
         required = VALID | {255, 256, 640, 641, 3712, 3713}
-    if other == "without decode workspace":
+    if other in {"without decode workspace", "uncached coordinates"}:
         required = VALID | {255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049, 3712, 3713}
     if other == "row-major dense K/V":
         required = VALID | {255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049}

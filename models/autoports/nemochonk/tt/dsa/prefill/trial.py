@@ -69,6 +69,7 @@ def main():
         "local_kv",
         "spare_kv",
         "pipe_kv",
+        "quick_local",
         "row_exp",
         "dense_pages",
         "hold_kv",

@@ -117,6 +117,35 @@ inline uint32_t gather_stamp() {
 #include "dense_pages.hpp"
 #endif
 
+#ifdef NEMO_QUICK_LOCAL
+// Keep the full group translation out of the issue loop. This avoids
+// spilling the lookup pointers, divisor and current K/V credit state.
+template <typename Ptr>
+__attribute__((noinline)) void prepare_local(Ptr selected, Ptr low, Ptr route, Ptr peers) {
+    const auto base = get_read_ptr(KV_ROWS);
+#ifdef NEMO_HELD_KV
+    const auto delta = get_read_ptr(KV_PREFIX) - (base - 160u * 1024);
+#endif
+    auto address = [&](uint32_t row) {
+#ifdef NEMO_HELD_KV
+        const auto origin = base - 160u * 1024 + (delta & (0u - (row < RESIDENT_PREFIX)));
+#else
+        const auto origin = base;
+#endif
+        return origin + row / WORKERS * 1024;
+    };
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < 16; j += 2) {
+        const auto a = selected[j], b = selected[j + 1];
+        const auto xy0 = peers[a % WORKERS], xy1 = peers[b % WORKERS];
+        low[j] = address(a);
+        low[j + 1] = address(b);
+        route[j] = xy0;
+        route[j + 1] = xy1;
+    }
+}
+#endif
+
 template <uint32_t Half>
 inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     static_assert(ALL_HEADS && EPOCH == TOKENS && Half < 2);
@@ -200,10 +229,32 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     const auto begin = measure ? gather_stamp() : 0;
     uint32_t credit[2] = {}, issue = 0, barrier = 0, key_end = 0;
 #endif
+#ifdef NEMO_QUICK_LOCAL
+    // A full top-k inside the contiguous local range has no tail and
+    // needs neither skipped-row remapping nor a page table lookup.
+    // Cache this mover's NoC coordinate words once. INFO[0,256) holds
+    // metadata, and scan timing starts at byte 1024. BRISC writes its
+    // own gather timing at byte 256 after consuming its table.
+    static_assert(TOP == 2048 && LOCAL_ROWS == 1 && WORKERS == 96 && POS_BYTES <= 256);
+    auto peers = words(info + (Half ? 256 : 640));
+    const bool all_local = !skip && count > TOP;
+    if (all_local) {
+        for (uint32_t i = 0; i < WORKERS; ++i) {
+            const auto xy = get_arg_val<uint32_t>(9 + i);
+            peers[i] = get_noc_addr(xy >> 16, xy & 65535, 0) >> 32;
+        }
+    }
+#endif
 #ifdef NEMO_PIPE_KV
     // Translate the first 16 addresses per mover before issuing K.
     // The remaining groups can be translated while reads are in flight.
     auto prepare = [&](uint32_t k) {
+#ifdef NEMO_QUICK_LOCAL
+        if (all_local) {
+            prepare_local(words(ids) + k + Half * 16, physical + k / 2, high + k / 2, peers);
+            return;
+        }
+#endif
 #else
     for (uint32_t k = 0; k < valid; k += 32) {
 #endif

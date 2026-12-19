@@ -39,6 +39,14 @@ class WindowReport(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read(lines(name, missing))
 
+    def test_coordinate_boundaries(self):
+        extra = (255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049, 3712, 3713)
+        name = "uncached coordinates"
+        self.assertEqual(read(lines(name, extra)), (name, {4096: 1.0, 12288: 3.0}))
+        for skip in range(len(extra)):
+            with self.assertRaises(ValueError):
+                read(lines(name, extra[:skip] + extra[skip + 1 :]))
+
     def test_held_page_boundaries(self):
         extra = (255, 256, 257, 639, 640, 641, 1792, 1793, 2048, 2049, 3712, 3713)
         name = "without decode workspace"

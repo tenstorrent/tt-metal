@@ -223,6 +223,7 @@ def bind(
     kv_workspace=None,
     carry_kv=False,
     tail_order=False,
+    quick_local=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -944,6 +945,10 @@ def bind(
         cache_options.append(("NEMO_SPARE_KV", "1"))
     if dense_pages:
         cache_options.append(("NEMO_DENSE_PAGES", "1"))
+    if quick_local:
+        assert local_kv and local_index == 4 and pipe_kv and pos.shape[-1] <= 64
+        assert not (kv_slots or spare_kv or trim_merge or overlay is not None)
+        cache_options.append(("NEMO_QUICK_LOCAL", "1"))
     if pipe_kv or row_exp:
         assert local_kv and not (cold_segments or kv_slots)
         if pipe_kv:

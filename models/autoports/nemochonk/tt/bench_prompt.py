@@ -421,7 +421,7 @@ def main():
     p.add_argument(
         "--short-dsa",
         nargs="+",
-        choices=("pipe-kv", "row-exp", "dense-pages", "hold-kv"),
+        choices=("pipe-kv", "row-exp", "dense-pages", "hold-kv", "quick-local"),
         help="Enable individual standard T4096 attention changes in a full worker measurement",
     )
     p.add_argument("--paired-adjacent", choices=DSA.adjacent_choices, help="Compare T4096 adjacent DSA projections")
@@ -518,6 +518,8 @@ def main():
             and any(n >= 4096 for n in a.lengths)
         ):
             p.error("--short-dsa requires a standard 16-user T4096 worker with --early-experts")
+        if "quick-local" in a.short_dsa and "pipe-kv" not in a.short_dsa:
+            p.error("quick-local requires pipe-kv")
         for option in a.short_dsa:
             name = option.replace("-", "_")
             assert hasattr(DSA, name), option

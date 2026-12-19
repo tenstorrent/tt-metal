@@ -67,6 +67,7 @@ class DSA:
     local_kv = False
     spare_kv = False
     pipe_kv = False
+    quick_local = False
     row_exp = False
     dense_pages = False
     hold_kv = False
@@ -462,6 +463,7 @@ class DSA:
                 local_kv=self.local_kv and parallel,
                 spare_kv=self.spare_kv and parallel,
                 pipe_kv=self.pipe_kv and parallel,
+                quick_local=self.quick_local and parallel,
                 row_exp=self.row_exp and parallel,
                 dense_pages=self.dense_pages and parallel,
                 kv_workspace=self.kv_workspace if parallel else None,

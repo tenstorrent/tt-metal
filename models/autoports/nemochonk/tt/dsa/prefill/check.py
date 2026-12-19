@@ -310,6 +310,7 @@ def run(
     resident_bins=False,
     hold_kv=False,
     tail_order=False,
+    quick_local=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -532,6 +533,7 @@ def run(
         local_kv=local_kv,
         spare_kv=spare_kv,
         pipe_kv=pipe_kv,
+        quick_local=quick_local,
         row_exp=row_exp,
         dense_pages=dense_pages,
         kv_workspace=kv_workspace,
@@ -1229,6 +1231,7 @@ def check_case(mesh, args, ckpt, path):
                 balance_readers=a.balance_readers,
                 dense_pages=a.dense_pages,
                 hold_kv=a.hold_kv,
+                quick_local=a.quick_local,
                 resident_early=a.resident_early,
                 resident_bins=a.resident_bins,
                 tail_order=a.tail_order,
@@ -1303,6 +1306,7 @@ def main():
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--spare-kv", action="store_true")
     parser.add_argument("--pipe-kv", action="store_true")
+    parser.add_argument("--quick-local", action="store_true")
     parser.add_argument("--row-exp", action="store_true")
     parser.add_argument("--dense-pages", action="store_true")
     parser.add_argument("--hold-kv", action="store_true")
