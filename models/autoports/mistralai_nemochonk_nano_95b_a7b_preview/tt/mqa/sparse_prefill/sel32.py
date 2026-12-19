@@ -1,4 +1,5 @@
-"""Exact fp32 indexer selection for the dense MQA prefill (NEMOCHONK_MQA_SEL32=1, opt-in; needs NEMOCHONK_MQA_FP8IDX).
+"""Exact fp32 indexer selection for the dense MQA prefill (NEMOCHONK_MQA_SEL32; default on with NEMOCHONK_MQA_FP8IDX,
+which it needs; =0 off).
 
 indexer_score_dsa sums the 4 heads in bf16 and returns bf16 scores, so the dense path's top-2048 is decided on
 bf16-rounded scores (a known defect, README "bf16 selection"). Here:
@@ -32,7 +33,9 @@ STATS = None
 
 
 def enabled() -> bool:
-    return os.environ.get("NEMOCHONK_MQA_SEL32", "0") != "0"
+    from .. import prefill as P  # one switch (default on with the fp8 indexer, sel32_t5)
+
+    return P._sel32()
 
 
 def _cfg():

@@ -222,7 +222,7 @@ keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), co
 - Known defect, bf16 selection: indexer_score_dsa accumulates the 4 heads in bf16 DEST (fp32_dest_acc_en TT_FATAL)
   and returns bf16; topk_large_indices takes bf16 only. Sized by the CPU bound in test_p0_buckets (fp8 inputs,
   bf16-rounded scores, ties kept) in ovl_off / ovl_on.
-- SEL32 (sel32.py, kernels/sel32.cpp; opt-in, needs FP8IDX): fp32 scores from 4 ttnn matmuls of the e4m3-valued qI /
+- SEL32 (sel32.py, kernels/sel32.cpp; default with FP8IDX since sel32_t5, =0 off): fp32 scores from 4 ttnn matmuls of the e4m3-valued qI /
   kI (exact products, fp32 accumulation) times the fp32 head weights (h @ the unscaled bf16 checkpoint weights_proj,
   W_SCALE in fp32: bf16(W * W_SCALE) would round), causal -inf; tau_b by topk_large on bf16(sc32); the kernel finds
   the fp32 2048th largest among the scores within one bf16 step of tau_b (monotone rounding: the fp32 2048th is
@@ -267,7 +267,20 @@ keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), co
 - sel32_model1 (27ee1a7a4e5, test_sel32_model, TT on vs off, teacher-forced tech_reports text to 32K): past 2048 KL
   mean 1.17e-3, p95 5.1e-3, max 1.5e-2, top-1 agree 98.75 % (rule: KL < 1e-4 and top-1 > 99.5 % keeps bf16);
   next-token accuracy vs the text equal on and off (71.56 %) in every bucket; prefill time on ~ off (32K 7.0 / 7.6 s).
-  Decision with the lead.
+  Lead: SEL32 becomes the default after (1) the keep-mask fix and (2) a bf16 fallback on the key-chunked path (past
+  128K keys, known limit, 601c076fbdf), and a passing sel32_t5.
+- sel32_t32 (9aaee74889c): every bitcast variant of the uint32 column is bit-equal on 48 / 128 rows (ttnn.bitcast
+  uint32 -> fp32 truncates to tf32). An fp32 out tensor written by the kernel, raw and sliced, is 128 / 128. Fix
+  300247b8b2d: select() hands the kernel an fp32 [R, 32] out tensor. The uint32 rerun only runs with STATS.
+- sel32_t5 (300247b8b2d, lane all): PASS. Keep mask equal to torch at L 2080 / 4128 / 8192 (0 differences), tau32
+  bit-equal 256 / 256, rescan path used (50 / 81 overflow rows), 0 err rows. Overlap vs the fp32 golden: mean 0.99993
+  (L 4096), 0.99987 (L 9216). test_sel32_keep A (select()): 0 differences. The remaining strict FAILS are a subset of
+  sel32_t4's: scores not exact fp32 (FPU trap), overlap L 9216, and L 2080 not exercising overflow. test_st_cap with
+  SEL32 at the 32M cap: y (chip sum), kv and idx caches identical to uncapped at 57344+8192, 122880+8192 and
+  3037+263. Peak per chip over the start: 0.709 GiB at Lb 64K and 0.776 GiB at 128K (uncapped 1.293 / 2.496), under
+  the 1.06 GiB headroom. Cost per layer at the 32M cap: 210.2 ms at 57344+8192 (bf16 selection, stcap_t2: 127.2) and
+  431.2 ms at 122880+8192 (stkc_t1: 242.6), +65-78 % on the MQA layer past 64K. Model prefill at 32K is unchanged
+  (sel32_model1). Default since this check (with FP8IDX, its prerequisite; NEMOCHONK_MQA_SEL32=0 off).
 
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a

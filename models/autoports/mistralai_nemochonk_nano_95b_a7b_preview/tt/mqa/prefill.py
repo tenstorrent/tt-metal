@@ -228,11 +228,15 @@ def _debug_keep(keep, first_pos, R):
 
 
 def _sel32() -> bool:
-    return os.environ.get("NEMOCHONK_MQA_SEL32", "0") != "0"
+    """NEMOCHONK_MQA_SEL32: exact fp32 top-2048 (sparse_prefill/sel32.py). Default on with the fp8 indexer (its
+    prerequisite; default since sel32_t5, 300247b8b2d: keep mask bit-equal to torch, y / caches identical under the
+    32M row cap; sel32_model1: KL vs bf16 selection mean 1.17e-3), off with NEMOCHONK_MQA_FP8IDX=0; =0 off, =1 on."""
+    v = os.environ.get("NEMOCHONK_MQA_SEL32")
+    return C.IDX_FP8 if v is None else v != "0"
 
 
 def _sel32_keep(w, hq, qI, kI, first_pos):
-    """NEMOCHONK_MQA_SEL32=1 (opt-in): the exact fp32 top-2048 of the sub-chunk's rows (sparse_prefill/sel32.py)."""
+    """NEMOCHONK_MQA_SEL32 (default with the fp8 indexer): the exact fp32 top-2048 of the sub-chunk rows (sel32.py)."""
     from .sparse_prefill import sel32 as SEL
 
     assert C.IDX_FP8, "NEMOCHONK_MQA_SEL32 needs NEMOCHONK_MQA_FP8IDX=1 (e4m3-valued qI / kI)"
