@@ -97,6 +97,7 @@ class Prompt:
     peer_reads = ()
     peer_guard = False
     group_batch = ()
+    push_w1 = ()
     prefer_lane = 0
     tilize_latent = False
     packed_split = False
@@ -194,6 +195,7 @@ class Prompt:
             "peer_reads",
             "peer_guard",
             "group_batch",
+            "push_w1",
             "prefer_lane",
             "tilize_latent",
             "packed_split",
@@ -495,7 +497,15 @@ class Prompt:
         if self.group_batch:
             up, down = self.group_batch
             assert up in (1, 2, 4) and down in (1, 2, 4) and max(up, down) > 1
-        if self.peer_reads or self.group_batch:
+        if self.push_w1:
+            flight, lag, defer = self.push_w1
+            assert flight in (0, 1, 2) and lag in (1, 2) and defer in (0, 1)
+            assert flight or (lag == 2 and not defer)
+            assert self.lane_reuse == 96 and not (self.peer_reads or self.group_batch or self.overlap_scatter)
+            assert not (self.front_replica or self.front_probe or self.front_gate or self.front_half)
+            assert not (self.tagged_input or self.input_mix)
+            assert not (self.projection_lead or Pipeline.async_notify)
+        if self.peer_reads or self.group_batch or self.push_w1:
             assert rows == 4096 and self.tilize_latent and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.prefer_lane == 4 and self.expanded_l1
             assert not (self.plane_issue or self.row_gather or self.feed or self.prefetch or self.early_column)

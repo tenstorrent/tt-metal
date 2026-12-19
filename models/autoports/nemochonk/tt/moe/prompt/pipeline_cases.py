@@ -170,6 +170,21 @@ def schedules():
             for mode in (1, 2)
         },
         **{
+            f"prefix32-{suffix}": (dict(handoff, norm_prefix=32, push_w1=options), 2, 128)
+            # W2 input slots credited ahead, W1 gather lag, deferred write fence.
+            for suffix, options in (
+                ("lag2", (0, 2, 0)),
+                ("push7", (1, 1, 0)),
+                ("push6", (2, 1, 0)),
+                ("push7-lag2", (1, 2, 0)),
+                ("push6-lag2", (2, 2, 0)),
+                ("push7-overlap", (1, 1, 1)),
+                ("push6-overlap", (2, 1, 1)),
+                ("push7-lag2-overlap", (1, 2, 1)),
+                ("push6-lag2-overlap", (2, 2, 1)),
+            )
+        },
+        **{
             f"{base}-peer{suffix}": (dict(handoff, **settings, peer_reads=split, **options), 2, 128)
             for base, settings in (
                 ("prefix32", dict(norm_prefix=32)),

@@ -87,6 +87,9 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 #ifdef NEMO_LANE_REUSE
 #include "lane_reuse.hpp"
 #endif
+#ifdef NEMO_PUSH_W1
+#include "direct_w1.hpp"
+#endif
 #ifdef NEMO_GROUP_BATCH
 #include "group_batch.hpp"
 static_assert(NEMO_TILIZE_LATENT && NEMO_LANE_REUSE && ring == 24 && latent_ring == 32);
@@ -152,6 +155,13 @@ void kernel_main() {
         const auto xy = get_arg_val<uint32_t>(projection::tilers + 56 + part * 3 + lane);
         noc_semaphore_inc(remote(xy, get_semaphore(sem)), value);
     };
+#endif
+#ifdef NEMO_PUSH_W1
+    if constexpr (k == 24) {
+        if (lane < 3) {
+            direct_w1::reset();
+        }
+    }
 #endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
@@ -660,6 +670,14 @@ void kernel_main() {
 #elif NEMO_ROW_GATHER == 2
         invalidate_l1_cache();
 #endif
+#ifdef NEMO_PUSH_W1
+        // CB22 is retired by the planner barrier. Use the same atomic
+        // fence as the startup arrivals below.
+        if (groups) {
+            cb_reserve_back(0, k);
+            direct_w1::advertise(bank);
+        }
+#endif
         // Columns are immutable until every group finishes. The three
         // pipelines only synchronize here and in the routing preamble.
         for (uint32_t j = 0; j < 3; ++j) {
@@ -816,7 +834,14 @@ void kernel_main() {
     // launches before awaiting W2, which seeds the first lead entries.
 #ifdef NEMO_LANE_PLAN
     static_assert(!MOE_W1_LAG && !MOE_STAGES && !MOE_DEFER_SCATTER);
+#ifdef NEMO_PUSH_LAG
+    // UNPACK returns g before PACK publishes g. Gather g+2 into the
+    // same CB0 slot before draining g from the 24-slot CB16 ring.
+    static_assert(k == 24 && rows == 4096 && NEMO_TILIZE_LATENT && NEMO_LANE_PLAN == 3 && NEMO_PUSH_LAG == 2);
+    constexpr uint32_t lag = NEMO_PUSH_LAG;
+#else
     constexpr uint32_t lag = NEMO_LANE_PLAN >= (k == 24 ? 3 : 2) ? 1 : 0;
+#endif
 #else
     constexpr uint32_t lag = k == 24 && MOE_W1_LAG ? MOE_W1_LAG : ((MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0);
 #endif
@@ -841,6 +866,14 @@ void kernel_main() {
         ready(assignment::index(stream, g + 1));
 #endif
     };
+#ifdef NEMO_PUSH_DEFER
+    static_assert(k == 24 && NEMO_PUSH_W1 && lag <= 2);
+    auto finish_push = [&]() {
+        noc_async_write_barrier();
+        publish(4, 0, bank);
+        cb_pop_front(16, 4);
+    };
+#endif
     events::Stalls stalls;
     stalls.start();
 #ifdef NEMO_PEER_READS
@@ -881,7 +914,11 @@ void kernel_main() {
             if (g == groups / 2) {
                 events::stamp(6);
             }
-#ifndef NEMO_PEER_READS
+#ifdef NEMO_PUSH_W1
+            if constexpr (k == 24) {
+                cb_reserve_back(0, k);
+            }
+#elif !defined(NEMO_PEER_READS)
             cb_reserve_back(0, k);
 #endif
             stalls.charge(0);
@@ -934,6 +971,12 @@ void kernel_main() {
                     {
                         noc_semaphore_wait_min(count(c), g + 1);
                     }
+#ifdef NEMO_PUSH_W1
+                    if constexpr (k == 32) {
+                        // This bank's W1 writes have already drained.
+                        continue;
+                    }
+#endif
                     if (!(MOE_LATENT_PUSH && k == 24) && (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2)) {
 #ifdef NEMO_SPARSE_PEERS
                         // Only the first two faces contain live rows. Keep
@@ -1001,6 +1044,17 @@ void kernel_main() {
                 stalls.charge(0);
             }
 #endif
+#ifdef NEMO_PUSH_W1
+            if constexpr (k == 32) {
+                // Reserve before the next credit, including the tail
+                // where no more tilized latents will be published.
+                direct_w1::reserve_next(g, groups);
+                stalls.charge(0);
+                if (direct_w1::tail_credit(g, groups)) {
+                    publish(4, 0, bank);
+                }
+            }
+#endif
             if constexpr (k == producer) {
                 if (g + lead < groups) {
 #if NEMO_SHORT_FACES == 2
@@ -1027,6 +1081,14 @@ void kernel_main() {
             continue;
         }
         if constexpr (k == 24) {
+#ifdef NEMO_PUSH_DEFER
+            // Fence after gathering the next input. Keep the source
+            // live, and withhold the arrivals until all writes drain.
+            if (t > lag) {
+                finish_push();
+                stalls.charge(5);
+            }
+#endif
 #ifdef NEMO_GROUP_BATCH
             const uint32_t n = collect_batch(t - lag);
             stalls.charge(4);
@@ -1039,8 +1101,21 @@ void kernel_main() {
                 feeder(j, 2 + (t - lag) % NEMO_FEED, 1);
             }
 #endif
+#ifdef NEMO_PUSH_W1
+            direct_w1::send(bank, t - lag, groups);
+            stalls.charge(3);  // W1 credit waits and packet issue. Bucket 5 retains fence and publication.
+#endif
+#ifdef NEMO_PUSH_DEFER
+            if (t + 1 == groups + lag) {
+                finish_push();
+            }
+#else
+#ifdef NEMO_PUSH_W1
+            noc_async_write_barrier();
+#endif
             publish(4, 0, bank);
             cb_pop_front(16, 4);
+#endif
 #endif
         } else {
             const auto g = t - lag;

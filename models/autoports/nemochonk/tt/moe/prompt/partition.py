@@ -281,6 +281,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # activation without increasing peak L1 over the control.
                 slots = 2 if lane_plan >= 2 else 1
                 column_bytes = 98304 if rows == 8192 else 131072
+                if full.push_w1 and full.push_w1[0]:
+                    # CB25 and CB28 never need more than 32 pages here.
+                    # No immutable column survives on the tilized path.
+                    assert rows == 4096 and lane_plan == 3 and full.tilize_latent and not full.front_replica
+                    slots, column_bytes = 3, 65536
                 columns = [(column_bytes, [23, 25, 28])]
                 if full.front_replica:
                     # No immutable column in the tilized path. Leave
@@ -498,6 +503,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                             *kernels[-1].defines,
                             ("NEMO_OVERLAP_SCATTER", str(full.short_tilize - 1)),
                         ]
+                if full.push_w1:
+                    assert rows == 4096 and not split and len(movers) == 1
+                    flight, lag, defer = full.push_w1
+                    io = kernels[-1]
+                    if flight:
+                        io.defines = [*io.defines, ("NEMO_PUSH_W1", str(flight))]
+                    if k == 24 and lag == 2:
+                        io.defines = [*io.defines, ("NEMO_PUSH_LAG", "2")]
+                    if k == 24 and defer:
+                        io.defines = [*io.defines, ("NEMO_PUSH_DEFER", "1")]
                 if full.short_sparse & (1 if k == 24 else 2):
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SPARSE_PEERS", "1")]
                 if k == 32 and full.short_faces:
