@@ -1,8 +1,8 @@
-Current item: Halve score packet bytes and combine DSA metadata at 1M | Started 2026-12-19T03:56:27Z | Next: Verify synthetic Blackhole layout then time matched score rows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Measure sparse page-table reads and rebalanced index work at 811008 | Started 2026-12-19T03:59:48Z | Next: Isolate the additional team-refinement benefit and qualify exact windows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 02:43 UTC, 19 December
+## Checkpoint at 03:59 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
@@ -12,7 +12,7 @@ Validation is in progress on four Blackhole chips. These checkpoints span differ
 | Cold prompt through adapter | 1797646190 B16 capacity T128/4096/32768 0.04685/0.41961/3.66540 s, 5.22/18.97/17.64% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797647996, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 163.06/160.08/155.84 t/s and TTFT .05033/.42230/3.66220 s. All three targets met. B16 51.68/30.63/33.31 t/s/user and TTFT .26700/5.17106/37.46814 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
 | FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
-| Served evaluations | GPQA 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
+| Served evaluations | GPQA Diamond 176/198 (88.89%, 95% Wilson 83.75–92.55%) in 4148.95 s, 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Run SWE 100. Validate final defaults including the longer GPQA comparison. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md) and [20:28–01:15 UTC](EXPERIMENTS_03.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
 
@@ -96,6 +96,7 @@ Worker settings verified against the release launcher and plugin `6b5d58cb06a420
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | gpqa10 1797644400-183e0deff3 | 10/10 | 10/10 | 72.25%–100.00% | 482.24 | included | 137647 | 1.011 | 71.69 | 285.43 | 0/47792 (0.00%) |
 | swe-short 1797644933-bb5a63c5ef | 1/2 | 1/2 | 9.45%–90.55% | 347.80 | 120.01 | 51761 | 0.591 | 118.24 | 148.83 | 0/40854 (0.00%) |
+| gpqa198 1797648519-111915076a | 176/198 | 176/198 | 83.75%–92.55% | 4148.95 | included | 3056115 | 0.293 | 49.76 | 736.60 | 0/221171 (0.00%) |
 
 Wall includes prompt processing and agent tool calls. SWE verification runs separately. Per-user decode rates exclude the first token. GPQA uses client stream timestamps and SWE uses server request timings.
 
@@ -106,6 +107,24 @@ Wall includes prompt processing and agent tool calls. SWE verification runs sepa
 | gpqa10 1797644400-183e0deff3 | Hard graduate level | 4/4 | 51.01%–100.00% | 4/4 | 51.01%–100.00% | — |
 | swe-short 1797644933-bb5a63c5ef | <15 min fix | 1/1 | 20.65%–100.00% | 1/1 | 20.65%–100.00% | — |
 | swe-short 1797644933-bb5a63c5ef | 1-4 hours | 0/1 | 0.00%–79.35% | 0/1 | 0.00%–79.35% | — |
+| gpqa198 1797648519-111915076a | Easy undergraduate level | 48/52 | 81.83%–96.97% | 48/52 | 81.83%–96.97% | — |
+| gpqa198 1797648519-111915076a | Hard undergraduate level | 59/62 | 86.71%–98.34% | 59/62 | 86.71%–98.34% | — |
+| gpqa198 1797648519-111915076a | Hard graduate level | 67/82 | 71.99%–88.59% | 67/82 | 71.99%–88.59% | — |
+| gpqa198 1797648519-111915076a | Unrated | 1/1 | 20.65%–100.00% | 1/1 | 20.65%–100.00% | — |
+| gpqa198 1797648519-111915076a | Post-graduate level | 1/1 | 20.65%–100.00% | 1/1 | 20.65%–100.00% | — |
+
+| GPQA run | Domain | Score | 95% Wilson | Cap | Hit cap | Output | At cap | Misses by cause |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| gpqa10 1797644400-183e0deff3 | All | 10/10 | 72.25%–100.00% | 65536 | 0 | 137647 | 0 | 0 / 0 / 0 / 0 |
+| gpqa10 1797644400-183e0deff3 | Biology | 1/1 | 20.65%–100.00% | 65536 | 0 | 1726 | 0 | 0 / 0 / 0 / 0 |
+| gpqa10 1797644400-183e0deff3 | Chemistry | 5/5 | 56.55%–100.00% | 65536 | 0 | 111810 | 0 | 0 / 0 / 0 / 0 |
+| gpqa10 1797644400-183e0deff3 | Physics | 4/4 | 51.01%–100.00% | 65536 | 0 | 24111 | 0 | 0 / 0 / 0 / 0 |
+| gpqa198 1797648519-111915076a | All | 176/198 | 83.75%–92.55% | 65536 | 11 | 3056115 | 720896 | 11 / 0 / 11 / 0 |
+| gpqa198 1797648519-111915076a | Biology | 16/19 | 62.43%–94.48% | 65536 | 1 | 260350 | 65536 | 1 / 0 / 2 / 0 |
+| gpqa198 1797648519-111915076a | Chemistry | 79/93 | 76.30%–90.82% | 65536 | 10 | 2157700 | 655360 | 10 / 0 / 4 / 0 |
+| gpqa198 1797648519-111915076a | Physics | 81/86 | 87.10%–97.49% | 65536 | 0 | 638065 | 0 | 0 / 0 / 5 / 0 |
+
+At cap counts all tokens from length-limited responses. Misses list capped replies, other unparsed answers, wrong letters and request errors in that order. Request errors take precedence. All responses remain in the denominator.
 
 No matching card scores were found for these tasks. See [evaluation setup](eval/notes.md).
 
@@ -113,8 +132,43 @@ No matching card scores were found for these tasks. See [evaluation setup](eval/
 |---|---:|---:|---:|---:|---:|---:|---|
 | gpqa10 1797644400-183e0deff3 | 16 | 1916 | 0 | 0 | 0 | 0.01 | None |
 | swe-short 1797644933-bb5a63c5ef | 16 | 1689570 | 1567904 | 0 | 0 | 8.53 | possible_retrieval × 15 |
+| gpqa198 1797648519-111915076a | 16 | 47796 | 0 | 0 | 0 | 0.01 | output_cap × 11, repeated_passage × 5 |
 
-GPQA used the standard profile and both SWE tasks ran concurrently
+| Run | Calls | Cached tokens/call | Prefill calls (s) | Share of wall | Share of dispatch time | Steady steps matched | Served ms | Device ms | Est. gap ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa10 1797644400-183e0deff3 | 10 | 0.0 | 0.97 | 0.20% | 0.20% | 18066/47759 | 7.2879 | 7.3495 | -0.0616 |
+| swe-short 1797644933-bb5a63c5ef | 44 | 35634.2 | 23.52 | 6.76% | 6.88% | 29820/40661 | 6.6830 | 6.3651 | 0.3179 |
+| gpqa198 1797648519-111915076a | 198 | 0.0 | 19.31 | 0.47% | 0.54% | 198487/220372 | 19.2345 | 19.9995 | -0.7650 |
+
+Prefill calls measure adapter wall time. Dispatch share estimates device occupancy from step starts, including any waits before the next dispatch. The estimated host gap subtracts the nearest measured seeded decode at the same physical batch and sampling path from steady server intervals. The signed difference includes context, routing, padding and overlap effects. Missing matches are excluded.
+
+**GPQA Diamond.** The standard 65,536-token run at
+111915076acfc7f04f00223bddaf6e452acaddc7 scored 88.89%.
+The release audit matched all 63 worker parameters and
+plugin 6b5d58cb06a4207866c5af700f62704afd10b6eb.
+Every one of 198 prompts matched a captured reply. There
+were 187 normal stops and 11 length stops, all in reasoning
+with no final answer, and no parse or transport errors.
+Capped generations consumed 23.59% of output tokens.
+The two latest caps rectlyG9pCAAuWhoB and recuyeuT5rQ6qDt8F
+did not repeat any 24-word span three times. All five
+repeated-passage flags ended correctly. Four are discussed
+in the notes below. The fifth, rec1oj2DveQWl9Rpw, repeats
+a mathematical expression and finishes with 489 distinct
+24-word sequences in its final 512 words. No intervention,
+filtered response or partial retry.
+
+Of 4148.95 s, 4109.56 s were steady decode, 16.98 s decode
+transitions and 22.36 s from prompt dispatch to next dispatch.
+Useful tokens filled 97.44% of physical decode slots. The
+physical B1/2/4/8/16 traces ran 12008/2258/8405/11243/187257
+decode steps and steady steps averaged 6.499/10.723/12.140/
+14.746/20.054 ms. The initial host gap estimate uses only B1
+and B16 seeded references. Seeded contexts and expert choices
+differ from the live traffic. A negative estimate is not a
+negative host latency.
+
+**Short runs.** GPQA used the standard profile and both SWE tasks ran concurrently
 on the 16-slot conversation server. Both patches submitted.
 The verifier completed both, with no empty patches or errors.
 I matched all 44 turns to captures and reviewed all 100 commands.
@@ -593,31 +647,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 03:51:24 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1424 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1424 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 03:59:42 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1425 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1425 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,437.6484 API-equivalent · 4,496,979,410 tokens
+$2,454.6381 API-equivalent · 4,525,943,881 tokens
 
-26.6605 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+26.7988 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4485912295 | 4445404840 | 0 | 8370776 | 4494283071 | 2437.0526 | 133.9751 |
+| gpt-6.3-astra | 4514808507 | 4473945678 | 0 | 8439035 | 4523247542 | 2454.0423 | 134.6464 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
+| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1872094920 | 1856604543 | 0 | 2815407 | 1874910327 | 979.1811 | 26.6605 |
+| main | 1885994322 | 1870432292 | 0 | 2831315 | 1888825637 | 985.9218 | 26.7988 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 1016449883 | 1007092074 | 0 | 2174256 | 1018624139 | 564.6695 | 26.4958 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 1022112490 | 1012624872 | 0 | 2191774 | 1024304264 | 568.6219 | 26.6458 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 164923238 | 162997362 | 0 | 419987 | 165343225 | 97.4054 | 4.6004 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 125524953 | 123870493 | 0 | 340999 | 125865952 | 76.4238 | 4.1929 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 26.6248 |
-| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 168754162 | 166727421 | 0 | 435918 | 169190080 | 100.3416 | 4.7403 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 131028232 | 129320725 | 0 | 359901 | 131388133 | 79.7844 | 4.3092 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 26.7516 |
+| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1410,7 +1464,13 @@ $2,437.6484 API-equivalent · 4,496,979,410 tokens
 | Reduce serial W2 release among GDP projection workers | 5982231 | 5912124 | 0 | 9379 | 5991610 | 3.3009 | 0.0443 |
 | Bound million-token DSA selection after the index scan | 9081137 | 8979976 | 0 | 12667 | 9093804 | 4.9080 | 0.0250 |
 | Fuse final index remapping with both chronological histograms | 6103880 | 6054477 | 0 | 10583 | 6114463 | 3.2403 | 0.0236 |
-| Total (elapsed) | 4488589854 | 4448008572 | 0 | 8389556 | 4496979410 | 2437.6484 | 26.6605 |
+| Audit remaining GPQA caps and reconcile the device and cost ledgers | 5370598 | 5278619 | 0 | 8441 | 5379039 | 3.1849 | 0.0180 |
+| Account for GPQA misses and generation budget per domain | 4172104 | 4126987 | 0 | 13069 | 4185173 | 2.5345 | 0.0219 |
+| Bound T128 cold TTFT outside expert and GDP work | 2752287 | 2723143 | 0 | 8067 | 2760354 | 1.6451 | 0.0172 |
+| Reuse exact fused expert activation and prioritize W1 in dense prefill | 5449232 | 5404023 | 0 | 13833 | 5463065 | 3.0766 | 0.0270 |
+| Halve score packet bytes and combine DSA metadata at 1M | 3487069 | 3428348 | 0 | 5527 | 3492596 | 2.0622 | 0.0140 |
+| Validate the end of GPQA-198 and account for reply lengths | 7664922 | 7579718 | 0 | 19322 | 7684244 | 4.4864 | 0.0402 |
+| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -2922,3 +2982,15 @@ integration .006 h so far. 22 synthetic Blackhole objects
 compiled, including all 441 identical SFPU words in serial
 vs PACK and exactly 56 expected address differences vs
 control. All 304 + 7 CPU tests pass.
+
+03:59 UTC. Audited 1797648519 GPQA-198, 0.036 h for reply
+review, comparison and planning vs .05 h expected. 29 replies
+used at least 32768 output tokens, 19 at least 49152 and 11
+hit the cap. Refit the continuation projection on all completions
+using seed 22171, 500 resamples. The estimated mean excess
+above 65536 is 33802 tokens. Standard median/p95 1.17/1.34 h
+vs 1.15 h measured. The 122880-token sensitivity run projects
+1.34/1.56 h, median/p95 peak 580316/751088, two caps on
+average. 234/500 exceed the standard token pool, none exceed
+983040. Use the 16-user conversation profile, keep the original
+question order and report both runs. These are planning estimates.
