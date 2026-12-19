@@ -1,4 +1,4 @@
-Current item: GDP T4096 active faces for SiLU, beta and decay | Started 2026-12-19T04:12:54Z | Next: Verify staggered session output and release batch controls | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check repeated greedy code continuations against CPU FP32 | Started 2026-12-19T04:15:40Z | Next: Review staggered equivalence and batch measurements | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3148,3 +3148,18 @@ path with paired modes. Host masks and live lanes exact over
 2,048 synthetic chunks, compiled for both input modes.
 Estimate .3 agent h design plus .02 h integration.
 Integration .012 h, 305 + 7 CPU tests clean.
+
+#### 04:15 UTC. Forced completion diagnostics
+
+Stagger job 1797653528 starts each request at a distinct offset
+in the long repository source. These are not chat prompts.
+Greedy output continues past EOS up to a fixed length. Row 0
+stops at token 958 but is forced to 10241. Rows 3 and 4 cover
+only 514 and 150 distinct 32-grams before their fixed 2080
+and 1920 ends. Row 1 contains highly patterned lists. Check
+FP32 next-token choices on all four exact trajectories and
+separate repeated histories from those after stop. Select by
+prior 32 tokens only. This diagnostic cannot prove how the
+trajectory would have started with a different precision.
+Estimate .06 h host engineering and .18 h CPU. Initial tool
+.009 h. No change to the serving test or to its comparisons.
