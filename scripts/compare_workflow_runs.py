@@ -232,12 +232,18 @@ def compare_runs(branch_run: WorkflowRun, main_run: Optional[WorkflowRun]) -> di
 
     Failed branch jobs with no verdict in main_run (absent, skipped, or cancelled) land in
     "unmatched_failures"; call resolve_unmatched_failures() with older main runs to classify them.
+    A failed branch workflow with no failed jobs needs review, including a workflow that failed to start.
     """
     result = {
         "workflow": branch_run.workflow_name,
         "branch_url": branch_run.url,
         "branch_status": branch_run.status,
         "branch_conclusion": branch_run.conclusion,
+        "unexplained_branch_failure": (
+            branch_run.status == "completed"
+            and branch_run.conclusion in ("failure", "startup_failure")
+            and not any(job_failed(job) for job in branch_run.jobs)
+        ),
         "main_url": main_run.url if main_run else None,
         "main_status": main_run.status if main_run else None,
         "main_conclusion": main_run.conclusion if main_run else None,
@@ -386,6 +392,9 @@ def print_comparison(comparison: dict):
         print("  Main:   ⚠️  No matching run found")
 
     # Job-level details
+    if comparison["unexplained_branch_failure"]:
+        print("  Branch workflow failed but no failed jobs were returned. Check the workflow run above.")
+
     if comparison["main_history_scanned"]:
         print(
             f"  Note:   {len(comparison['history_baseline']) + len(comparison['unmatched_failures'])} failed branch"
@@ -474,9 +483,10 @@ def main():
 def compute_exit_code(comparisons: list[dict]) -> int:
     """Exit status for a set of comparisons; independent of the output format (text or --json).
 
-    1 = new failures, or failed branch jobs without a main verdict; 0 otherwise (including "still running").
+    1 = new failures, failed branch jobs without a main verdict, or unexplained branch workflow failures.
+    0 otherwise (including "still running").
     """
-    if any(c["new_failures"] or c["unmatched_failures"] for c in comparisons):
+    if any(c["new_failures"] or c["unmatched_failures"] or c["unexplained_branch_failure"] for c in comparisons):
         return 1
     return 0
 
@@ -650,6 +660,7 @@ def run():
         total_same_failures = sum(len(c["same_failures"]) for c in comparisons)
         total_in_progress = sum(len(c["in_progress"]) for c in comparisons)
         total_unmatched = sum(len(c["unmatched_failures"]) for c in comparisons)
+        total_unexplained = sum(c["unexplained_branch_failure"] for c in comparisons)
 
         print("\n" + "=" * 60)
         print("📊 OVERALL SUMMARY")
@@ -659,6 +670,8 @@ def run():
             print(f"🚨 {total_new_failures} NEW FAILURES - These need investigation!")
         elif total_unmatched > 0:
             print(f"❓ {total_unmatched} failed jobs have no recent main verdict - check them by hand")
+        elif total_unexplained > 0:
+            print(f"❓ {total_unexplained} branch workflows failed without failed job results")
         elif total_in_progress > 0:
             print(f"🔄 {total_in_progress} jobs still running - check back later")
         elif total_same_failures > 0:
@@ -680,6 +693,8 @@ def run():
             print("❌ VERDICT: New failures detected - review needed")
         elif total_unmatched > 0:
             print("❌ VERDICT: Failed jobs on branch have no verdict in recent main runs - review needed")
+        elif total_unexplained > 0:
+            print("❌ VERDICT: Branch workflows failed without failed job results - review needed")
         elif total_in_progress > 0:
             print("⏳ VERDICT: Workflows still running - run again later")
         else:
