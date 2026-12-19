@@ -28,7 +28,16 @@ constexpr uint32_t masks(uint32_t phase) { return MASK_BASE + (phase & 1) * BANK
 constexpr uint32_t peer(uint32_t id, uint32_t lane) { return id - (id / SHARDS % LANES) * SHARDS + lane * SHARDS; }
 constexpr uint32_t lane(uint32_t id) { return id / SHARDS % LANES; }
 constexpr uint32_t target(uint32_t id, uint32_t i) { return (lane(id) + i) % LANES; }
+#ifdef NEMO_RESIDENT_EARLY
+// The full pilot and the 8192 and 32768 updates cover the whole
+// shared interval here. The largest query end cannot reach the
+// six-shard reduction at 81920. Keep the ordinary relay for the
+// transition window and short suffixes.
+constexpr bool early(uint32_t start) { return start >= 262144 && start <= SHARDS * FINAL_CUTOFF - TOKENS; }
+constexpr bool active(uint32_t start, uint32_t live) { return (early(start) || start >= 524288) && live == TOKENS; }
+#else
 constexpr bool active(uint32_t start, uint32_t live) { return start >= 524288 && live == TOKENS; }
+#endif
 
 struct Plan {
     uint32_t id, rank, start, lo, hi;
@@ -36,6 +45,11 @@ struct Plan {
         return boundary(start + group_start(0, peer(id, q)) + (rank + 1) * QUERIES, id % SHARDS);
     }
     constexpr uint32_t pages() const { return (hi - lo) / 32; }
+#ifdef NEMO_RESIDENT_EARLY
+    constexpr uint32_t phases() const { return early(start) ? 3 : 4; }
+#else
+    static constexpr uint32_t phases() { return 4; }
+#endif
     constexpr uint32_t rounds() const { return (pages() + PAGES - 1) / PAGES; }
     static constexpr uint32_t cut(uint32_t phase) {
         return phase == 1 ? SECOND_CUTOFF : phase == 2 ? THIRD_CUTOFF : FINAL_CUTOFF;
@@ -44,7 +58,7 @@ struct Plan {
         // Every query must have consumed its own cutoff before the
         // next phase. Three pages of origin skew plus seven of round
         // alignment still leave room before the first mask refresh.
-        return phase == 3 ? rounds() : (origin(3) + cut(phase + 1) - lo + KEYS - 1) / KEYS;
+        return phase == phases() - 1 ? rounds() : (origin(3) + cut(phase + 1) - lo + KEYS - 1) / KEYS;
     }
     constexpr uint32_t metadata(uint32_t phase, uint32_t key, uint32_t q) const {
         const auto old = key < origin(q) + cut(phase) + key_filter::DELAY;

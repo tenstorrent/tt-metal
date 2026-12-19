@@ -217,6 +217,7 @@ def bind(
     resident_four=False,
     split_feed=False,
     balance_readers=False,
+    resident_early=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -289,6 +290,8 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
+    if resident_early:
+        assert resident_four and window_stream and key_masks
     if resident_four:
         # Four query groups score a common pair of pages per worker.
         # Keep the ordinary single-reader program for private segments.
@@ -1300,6 +1303,8 @@ def bind(
                 compile_args = [*ct, *overlay.wide_args]
         if resident_four and name in ("read.cpp", "write.cpp", "compute.cpp"):
             defines.append(("NEMO_RESIDENT_FOUR", "1"))
+            if resident_early:
+                defines.append(("NEMO_RESIDENT_EARLY", "1"))
         if twin_score and name in ("read.cpp", "write.cpp", "compute.cpp"):
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":

@@ -49,7 +49,7 @@ inline void compute(const Plan& p) {
     reconfig_data_format(KEY, RING_INPUT);
     pack_reconfig_data_format<true>(PACKETS);
     uint32_t g = 0;
-    for (uint32_t phase = 0; phase < 4; ++phase) {
+    for (uint32_t phase = 0; phase < p.phases(); ++phase) {
         if (phase) {
             cb_pop_front(key_filter::FIRST, 1);
             cb_pop_front(key_filter::SECOND, 1);

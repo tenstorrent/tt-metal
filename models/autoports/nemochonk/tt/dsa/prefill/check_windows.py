@@ -135,6 +135,7 @@ def check(mesh, ckpt, args):
             pair.stage.chain_relay = False
             pair.stage.short_chain = False
             pair.stage.resident_four = False
+            pair.stage.resident_early = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -298,7 +299,7 @@ def check(mesh, ckpt, args):
     else:
         variants = [setup(piece, True), setup(rows, False, rolling=bool(args.roll_edges))]
     if args.paired_resident:
-        with patch.object(DSA, "resident_four", False):
+        with patch.multiple(DSA, resident_four=False, resident_early=False):
             sibling.append(setup(rows, False))
     if args.paired_chain:
         depth = 1 if DSA.short_chain else 3

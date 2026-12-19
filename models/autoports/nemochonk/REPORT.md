@@ -1,4 +1,4 @@
-Current item: Restore both BF16 sources before decay broadcast in the binary16 kernel | Started 2026-12-19T15:58:59Z | Next: Run layer 0 position 17 and the six accuracy controls | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Check three-phase attention dispatch and all previous source controls | Started 2026-12-19T16:01:48Z | Next: Collect B16 lane routing and ordered attention replays | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2068,3 +2068,13 @@ Hypothesis from CPU replay with saved FP32 state and convolution taps. Discardin
 The strict report for 1797695772 (.0464 h) failed all six accuracy bounds. Top-1 short/long/agent 47.175/34.025/29.102%, tool control/reply/clipped 46.094/46.528/43.385%. Confirmed scalar uses B2D in tt_metal/hw/inc/api/compute/bcast.h. CPU suite 458+8 passed. Launch an unchanged test with the two-source fix before either protected or standard mixed precision teacher comparison. All failures remain in the ledger.
 
 The earlier three-phase DSA study has a first incremental patch at .17 h, 35 offline builds. Defer integration until after submitting the history fix.
+
+### Carry the long-window resident path into the middle range
+
+25e8e2ebd27. After the position-17 failure the B1 correction replay is ahead of the two wide normalized input comparisons. Separate B2/4/8/16 tests and prompt alignment cover the three controls that did not run past the original assertion. Later teachers without widened normalized input will also see the new source at snapshot time.
+
+The three-phase case applies to full windows starting at 262144–491008. The final 81920-per-shard cutoff lies at or beyond the common upper bound. Use the existing four-phase case from 524288, and the established fallback elsewhere. Preserve exact input counts, choices and outputs. The barrier target is twice the live phase count times four resident lanes plus one. Change off by default. Preflight 753666 starts, 1080 descriptors, 144 rolling assignments, 23899415 ordered key and ID comparisons, 35 offline builds. Estimate .025 h integration, .046 h comparing eight actual heads at P262144, .045 h synthetic boundary tests, .06 h for the first paired T4096 probe. Estimated .97–1.17 s at T1048576.
+
+1797695940 (began 15:59:00 before the fix), unprotected GDP. Reproduces the same failure. Mean KL 2.1520 short, 2.8514 long, 3.5787 agent, 2.0223 tool-control, 2.4065 tool-reply and 2.5999 clipped. Six strict failures. These two faulty precision runs will never serve as speed or quality candidates.
+
+Three-phase implementation review and checks .025 h, .025 estimated. 458+8 checks passed and the formatter condensed one constexpr function. Verified the P262144 capture files exist before launch. Paired and rolling probes use 258048, 262144, 327680, 393216, 487424, 491520, 524288, 811008, 1044480. The separate synthetic trials include 491008 and partially filled windows at transition points.

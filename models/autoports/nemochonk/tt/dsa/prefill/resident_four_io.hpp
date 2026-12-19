@@ -153,7 +153,7 @@ inline ScanCost read(
     const Plan& p, uint32_t first, uint32_t end, uint32_t* sizes, uint32_t* threshold, Counters& perf, Credit credit) {
     ScanCost cost;
     uint32_t begin = 0;
-    for (uint32_t phase = 0; phase < 4; ++phase) {
+    for (uint32_t phase = 0; phase < p.phases(); ++phase) {
         const auto before = stamp();
         prepare(p, phase);
         cost.issue += stamp() - before;
@@ -173,7 +173,7 @@ inline ScanCost read(
     // No key or packet slot may be reused for a private suffix until
     // the local BRISC has consumed the last packet.
     const auto finish = stamp();
-    noc_semaphore_wait(words(get_semaphore(GATE)), 8 * LANES + 1);
+    noc_semaphore_wait(words(get_semaphore(GATE)), 2 * p.phases() * LANES + 1);
     cost.stall += stamp() - finish;
     cost.consume -= cost.cutoff;
     return cost;
@@ -182,7 +182,7 @@ inline ScanCost read(
 inline void write(const Plan& p, uint32_t first, uint32_t end, uint32_t* sizes, uint32_t* threshold, Counters& perf) {
     ScanCost cost;
     uint32_t begin = 0;
-    for (uint32_t phase = 0; phase < 4; ++phase) {
+    for (uint32_t phase = 0; phase < p.phases(); ++phase) {
         notify(p.id, get_semaphore(GATE));
         const auto stop = p.limit(phase);
         for (uint32_t g = begin; g < stop + WRITE_LEAD; ++g) {
