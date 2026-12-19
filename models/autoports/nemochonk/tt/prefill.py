@@ -50,6 +50,7 @@ class Prefill:
     # Five readers per bank with directed next-panel delivery.
     gdp_mode = 5658840892669947
     dense_pipeline = 1
+    dense_alias = False
     long_layout = True
     standard_dsa = True
     four_scatter = False
@@ -145,7 +146,9 @@ class Prefill:
             if kind == "E":
                 op, _ = bind_prompt(layer, self.exchange, x[(i - 1) % 3], src, dst, rows)
             elif kind == "-":
-                op, _, _ = bind_dense(layer, self.exchange, src, dst, rows, pipeline=self.dense_pipeline)
+                op, _, _ = bind_dense(
+                    layer, self.exchange, src, dst, rows, pipeline=self.dense_pipeline, alias_down=self.dense_alias
+                )
             else:
                 mode = self.gdp_mode
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:

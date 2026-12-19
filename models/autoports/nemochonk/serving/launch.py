@@ -274,6 +274,9 @@ def interleave_options(parser):
         help="Use four expert streams after the first three groups on the T128 trace",
     )
     parser.add_argument(
+        "--dense-alias", action=argparse.BooleanOptionalAction, help="Share dense W2 scratch with its remote address"
+    )
+    parser.add_argument(
         "--dense-pipeline",
         type=int,
         choices=(1, 9, 18),
@@ -588,6 +591,8 @@ def options(argv=None):
         parser.error("--split-expansion requires --users 16, --batch-route, and the 8-row bit of --early-tp")
     if args.short_fourth and not args.dual:
         parser.error("--short-fourth requires split expert storage")
+    if args.dense_alias and not args.dense_pipeline:
+        parser.error("--dense-alias requires --dense-pipeline")
     if args.dense_pipeline and not (args.dual and args.shadow_v):
         parser.error("--dense-pipeline requires --dual and --shadow-v")
     if args.retain_down and not (args.four_scatter and args.prefill_4096):
@@ -732,6 +737,7 @@ def weight_environment(args):
         NEMO_RETAIN_DOWN=str(int(bool(getattr(args, "retain_down", False)))),
         NEMO_TILED_UP=str(int(bool(getattr(args, "tiled_up", False)))),
         NEMO_JOIN_FIRST=str(int(bool(getattr(args, "join_first", False)))),
+        NEMO_DENSE_ALIAS=str(int(bool(getattr(args, "dense_alias", False)))),
         NEMO_DENSE_PIPELINE=str(getattr(args, "dense_pipeline", None) or 1),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),

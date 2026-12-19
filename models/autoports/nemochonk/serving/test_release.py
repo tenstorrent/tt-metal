@@ -198,6 +198,18 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(argv)
 
+    def test_dense_address(self):
+        for profile in (release.STANDARD, MILLION):
+            for mode in ("1", "9", "18"):
+                opt = launch.options(profile.server() + ["--dense-pipeline", mode, "--dense-alias"])
+                self.assertIn("--dense-alias", flags(opt))
+                disabled = launch.options(profile.server() + ["--dense-pipeline", mode, "--no-dense-alias"])
+                self.assertIn("--no-dense-alias", flags(disabled))
+                self.assertEqual(launch.weight_environment(disabled)["NEMO_DENSE_ALIAS"], "0")
+                self.assertEqual(launch.weight_environment(opt)["NEMO_DENSE_ALIAS"], "1")
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(["--dense-alias"])
+
     def test_dense_pipeline(self):
         for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
             for mode in ("1", "9", "18"):

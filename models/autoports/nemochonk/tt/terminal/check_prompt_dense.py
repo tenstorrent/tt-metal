@@ -18,7 +18,7 @@ from ..probe import traced_us
 from .prompt_dense import bind_dense
 
 
-def check(mesh, dense, exchange, ref, rows, start, blocked, resident, pipeline):
+def check(mesh, dense, exchange, ref, rows, start, blocked, resident, pipeline, *, alias_down=False):
     print("checking", rows, "prompt rows starting at", start, flush=True)
     count = len(ref["post_attention"])
     sl = torch.arange(start, start + rows)
@@ -30,7 +30,9 @@ def check(mesh, dense, exchange, ref, rows, start, blocked, resident, pipeline):
         original, old_x, old_update = bind_dense(dense, exchange, res, control, rows)
         original()
         reference = [ttnn.to_torch(ttnn.get_device_tensors(t)[0]).clone() for t in (old_x, old_update, control)]
-    op, x, update = bind_dense(dense, exchange, res, out, rows, blocked=blocked, resident=resident, pipeline=pipeline)
+    op, x, update = bind_dense(
+        dense, exchange, res, out, rows, blocked=blocked, resident=resident, pipeline=pipeline, alias_down=alias_down
+    )
     op()
     eager = []
     for name, t, limit in [("ffn_input", x, 0.01), ("ffn_output", update, 0.04), ("output", out, 0.02)]:
@@ -61,7 +63,12 @@ def main():
     p.add_argument("--blocked", action="store_true")
     p.add_argument("--resident", action="store_true")
     p.add_argument("--pipeline", type=int, nargs="+", choices=range(1, 19))
+    p.add_argument(
+        "--pair-alias", action="store_true", help="Also test six-tile W2 output with the remote address alias"
+    )
     args = p.parse_args()
+    if args.pair_alias and not args.pipeline:
+        p.error("--pair-alias requires a pipeline")
     if args.pipeline and (args.blocked or args.resident or any(r % 64 for r in args.rows)):
         p.error("Pipeline comparisons require whole 64-row panels and the ordered control")
     torch.set_num_threads(4)
@@ -76,8 +83,20 @@ def main():
             ref = torch.load(args.goldens / f"layer_{index-1:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
             for n in args.rows:
                 for mode in args.pipeline or [0]:
-                    print("pipeline", mode, flush=True)
-                    check(mesh, layer, exchange, ref, n, args.start, args.blocked, args.resident, mode)
+                    for alias in (False, True) if args.pair_alias else (False,):
+                        print("pipeline", mode, "alias" if alias else "original", flush=True)
+                        check(
+                            mesh,
+                            layer,
+                            exchange,
+                            ref,
+                            n,
+                            args.start,
+                            args.blocked,
+                            args.resident,
+                            mode,
+                            alias_down=alias,
+                        )
     finally:
         ttnn.close_mesh_device(mesh)
 

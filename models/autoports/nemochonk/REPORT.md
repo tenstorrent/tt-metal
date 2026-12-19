@@ -1,4 +1,4 @@
-Current item: Keep T128 expert projection and weighted products in L1 | Started 2026-12-19T12:05:48Z | Next: Check million-token prefill memory and wider GDP input | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Share the W2 output buffer with the remote address in the dense prompt pipeline | Started 2026-12-19T12:08:17Z | Next: Validate prompt cache memory and GDP ingress precision | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2117,3 +2117,13 @@ Observed 1797666975 and 1797668425. W2 readers consume 24×20480 B on one hot so
 ### Keep T128 latent and products on chip
 
 Initial bound 1797673660. 30.472 ms expert total and 172 repeated groups, perfect reuse alone <.55 ms. 431→475 GB/s alone ~1.90 ms. Need to recover ≥39.5 µs/layer beyond that for 3 ms. Model predicts 3.23 ms at 55 µs startup saving and 470 GB/s, 1.98 at 40 and 450. Retain packed latent rows on the W2 workers in CB28, send ordered products directly to eight sum workers through CB1. Saves 3.93 MB/chip and 10240 DRAM writes. Trim live activation faces (113.8→77 MB with original packet count or 41.5 MB with 1.88× packets). Keep old schedule assumptions for all controls. Design budget 1.3 agent h, .05 integration and .11 board. CPU 76 synthetic data movement objects, 208+1018 legacy snapshots unchanged, seven groups of 47 schedules, four negative probes. 743808 B per marked worker at peak.
+
+e16ef97935b passed 416+8 tests. T128 latent path trial queued. 1797681927 (.0197 h), original 1M profile T4096 prompt .435887 s, 18.265% FPU, single sample. B1 trace allocated 58400768 B of 96010240 B, DRAM free 482220032 B per rank. T512 dense layout 11, 17 static CBs, high water 749568 B, minimum remaining L1 320 B. The 149 KiB kernel ring is unchanged.
+
+1797681998 (.0056 h) L2 marked GDP at T4096, mode 59957577149168189435, 3914.112 µs, 737280 B static. All five comparisons exact, 9437184 native shadow entries identical. FP32 normalized/update/residual relative deviations .002356/.004972/.002357. Rank 2 last entry W1 scan W2 output at 3377.9/3433.4/3516.4/3641.0/3723.6 µs. 1797682019 (.0072 h) layer 5 T384, implicit first and spare KV. Eight out of eight exact outputs and IDs. P11904/11905/16384/19584/19585/24576/32384/32385 took 1.043/0.983/1.191/1.238/1.257/1.305/1.555/2.823 ms including readback. Crossing 32768 cost 1.268 ms in this path.
+
+### Reuse the address of dense W2 output storage
+
+The dense W2 input is always read remotely. On those 32 workers, CB52 is only a base address for 32 W1 workers, but reserves 3 × 16 BF16 tiles alongside six output tiles in CB16. Alias the six output tiles with an independent CB52 pointer before allocating weights on the two grids. The 32 helpers and 32 W1 workers still have 3 × 16 tiles. All three regions start at the same address. Peak total then falls from (288 + 24 + 48 + 6) × 2048 to (288 + 24 + 48) × 2048 = 737280 B (12288 B saved). DSA at 739328 B then sets the expected whole-model peak. No expected speed change. Estimate .04 h integration and .05 h validation. Test both packet schedules, including trace replay and ordered comparisons at all four dense layers.
+
+The first CPU validation of the flag stopped before any device job. The generic option forwarder emits --no-dense-alias for an explicit false, which store_true did not parse (119 test errors including a dependent mock). Use BooleanOptionalAction with the same default behavior as the other switches and test both spellings.

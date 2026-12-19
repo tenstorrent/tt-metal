@@ -14,7 +14,7 @@ from .head import compute
 HERE = Path(__file__).resolve().parent
 
 
-def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False, pipeline=0):
+def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False, pipeline=0, alias_down=False):
     """Bind a row-major residual pair for a contiguous prefill sequence."""
     mesh = dense.mesh_device
     if exchange.capacity:
@@ -26,7 +26,11 @@ def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False
         x, update = [allocate(mesh, rows, HIDDEN) for _ in range(2)]
     if pipeline and rows % 64 == 0:
         partial = exchange.scratch("mixer_partial", rows, HIDDEN)
-        return bind_pipeline(dense, exchange, res, out, rows, x, update, partial, pipeline), x, update
+        return (
+            bind_pipeline(dense, exchange, res, out, rows, x, update, partial, pipeline, alias_down=alias_down),
+            x,
+            update,
+        )
     blocked = blocked or resident
     hidden = None
     if not blocked or 0 < rows % WINDOW <= 64:
@@ -203,7 +207,7 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
     return edge.bind([(kernels, cbs, [], [dense.weights])], [])
 
 
-def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
+def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m, *, alias_down=False):
     """Pipeline three consecutive columns on each of two disjoint grids."""
     mesh = dense.mesh_device
     assert 1 <= m <= 18 and rows >= 64 and rows % 64 == 0
@@ -253,7 +257,10 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
         dense.wide, res, x, partial, update, out, rows, layout.cores, sync, first=("up", up), last=("down", down)
     )
     assert len(edge.helpers) == 32
-    edge.local_x = layout.cores
+    # CB52 has to be the first local allocation on the source and
+    # destination cores. W2 workers need its base for remote reads
+    # from W1, but they never store or pop anything through CB52.
+    edge.local_x = core_set(up) if alias_down else layout.cores
     edge.lagged_output = long
     edge.rowwise = edge.panels = edge.blocks = True
     sync.pipeline("entry", edge.helpers, "up")
@@ -356,5 +363,12 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     cbs = [cb(layout.cores, [1], 288, BF16), cb(layout.cores, [2], 12 if dual else 24, BF16)]
     if dual:
         cbs.append(cb(layout.cores, [3], 12, BF16))
-    cbs.append(cb(core_set(down), [16], 6, BF16))
+    if alias_down:
+        # The down workers are disjoint from both the helpers and W1.
+        # Their first buffer is the regular two-slot BF16 output. CB16
+        # advances normally while the independent CB52 pointer stays put.
+        assert not any(edge.local_x.contains(c) or edge.reserved.contains(c) for c in down)
+        cbs.insert(0, cb(core_set(down), [52, 16], 6, BF16))
+    else:
+        cbs.append(cb(core_set(down), [16], 6, BF16))
     return edge.bind([(kernels, cbs, [], [dense.weights])], [])
