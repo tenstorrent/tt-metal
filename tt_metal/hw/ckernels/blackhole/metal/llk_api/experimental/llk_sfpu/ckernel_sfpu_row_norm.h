@@ -475,9 +475,9 @@ template <std::uint32_t NUM_ROWS, bool APPROXIMATION_MODE, bool FAST_APPROX, boo
 sfpi_inline void scale_add_rsqrt(
     sfpi::vFloat& top, sfpi::vFloat& bot, const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
     {
-        const sfpi::vFloat eps = Converter::as_float(epsilon_bits);
+        const sfpi::vFloat eps = load_fp32_scalar(epsilon_bits);
         if constexpr (SCALE_SUM) {
-            const sfpi::vFloat inv_w = Converter::as_float(inv_width_bits);
+            const sfpi::vFloat inv_w = load_fp32_scalar(inv_width_bits);
             top = top * inv_w + eps;
             if constexpr (NUM_ROWS == 8) {
                 bot = bot * inv_w + eps;
@@ -520,7 +520,7 @@ template <
     int HALF>
 sfpi_inline void layernorm_half(const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
     sfpi::vFloat mean = sum_values_half<TILE_H, NUM_TILES, HALF>();
-    mean *= Converter::as_float(inv_width_bits);
+    mean *= load_fp32_scalar(inv_width_bits);
     sfpi::vFloat inv_std = sum_centered_squares_half<TILE_H, NUM_TILES, HALF>(mean);
     sfpi::vFloat unused;
     scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, true>(inv_std, unused, inv_width_bits, epsilon_bits);
@@ -620,7 +620,7 @@ __attribute__((noinline)) inline void _calculate_row_layernorm_(
         {
             sfpi::vFloat mean;
             row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused);
-            mean *= Converter::as_float(inv_width_bits);
+            mean *= load_fp32_scalar(inv_width_bits);
             row_norm::store_packed_stat<SCRATCH_TILE, 0, NUM_ROWS, is_fp32_dest_acc_en>(mean, unused);
             row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, inv_std, unused);
         }
@@ -632,7 +632,7 @@ __attribute__((noinline)) inline void _calculate_row_layernorm_(
     } else {
         sfpi::vFloat mean, inv_std, unused;
         row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused);
-        mean *= Converter::as_float(inv_width_bits);
+        mean *= load_fp32_scalar(inv_width_bits);
         row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, inv_std, unused);
         row_norm::scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, true>(
             inv_std, unused, inv_width_bits, epsilon_bits);
@@ -656,7 +656,7 @@ __attribute__((noinline)) inline void _calculate_row_reduce_mean_(const std::uin
         STATS_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>, "row_norm: STATS_TILE exceeds DEST capacity");
     sfpi::vFloat top, bot;
     row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(top, bot);
-    const sfpi::vFloat inv_w = Converter::as_float(inv_width_bits);
+    const sfpi::vFloat inv_w = load_fp32_scalar(inv_width_bits);
     top *= inv_w;
     if constexpr (NUM_ROWS == 8) {
         bot *= inv_w;

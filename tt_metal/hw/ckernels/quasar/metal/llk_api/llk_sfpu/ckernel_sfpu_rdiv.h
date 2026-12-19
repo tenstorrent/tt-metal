@@ -16,7 +16,7 @@ namespace sfpu {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, RoundingMode rounding_mode, int ITERATIONS>
 inline void calculate_rdiv(const uint value) {
-    sfpi::vFloat val = Converter::as_float(value);
+    sfpi::vFloat val = load_fp32_scalar(value);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[0];

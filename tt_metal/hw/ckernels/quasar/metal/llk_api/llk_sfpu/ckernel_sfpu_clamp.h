@@ -10,6 +10,7 @@
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
+#include "ckernel_sfpu_converter.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -30,8 +31,8 @@ namespace sfpu {
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_clamp(std::uint32_t min_val, std::uint32_t max_val) {
-    sfpi::vFloat min_bound = sfpi::as<sfpi::vFloat>(sfpi::vUInt(min_val));
-    sfpi::vFloat max_bound = sfpi::as<sfpi::vFloat>(sfpi::vUInt(max_val));
+    sfpi::vFloat min_bound = load_fp32_scalar(min_val);
+    sfpi::vFloat max_bound = load_fp32_scalar(max_val);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];

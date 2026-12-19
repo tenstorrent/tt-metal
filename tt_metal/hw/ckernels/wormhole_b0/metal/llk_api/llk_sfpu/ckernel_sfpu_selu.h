@@ -25,8 +25,8 @@ inline void selu_init() {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
-    const sfpi::vFloat scale_val = Converter::as_float(scale);
-    const sfpi::vFloat scale_alpha = Converter::as_float(scale) * Converter::as_float(alpha);
+    const sfpi::vFloat scale_val = load_fp32_scalar(scale);
+    const sfpi::vFloat scale_alpha = load_fp32_scalar(scale) * load_fp32_scalar(alpha);
     // expm1's top Horner coefficient, loaded once and held in an LReg for the whole loop (the three
     // Cody-Waite constants come from Prgm0/1/2, see the init above; sfpi (as of 7.93.0) never hoists a literal out
     // of a loop by itself). With scale_val live as well there is no LReg for the second one, so it

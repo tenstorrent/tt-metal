@@ -17,8 +17,8 @@ namespace sfpu {
 template <bool APPROXIMATION_MODE>
 inline void init_remainder(const uint value, const uint recip) {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = Converter::as_float(value);
-    sfpi::vConstFloatPrgm1 = Converter::as_float(recip);
+    sfpi::vConstFloatPrgm0 = load_fp32_scalar(value);
+    sfpi::vConstFloatPrgm1 = load_fp32_scalar(recip);
 }
 
 // Unary uint32 remainder mirrors the tensor-tensor kernel in ckernel_sfpu_binary_remainder.h.

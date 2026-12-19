@@ -37,7 +37,7 @@ inline void calculate_hardshrink(uint32_t param0) {
     // truncation on SFPU preserves the BF16 value exactly. For FP32 inputs,
     // lambda is passed as full FP32, so both input and lambda undergo the same
     // FP32→FP19b truncation, keeping comparisons consistent.
-    sfpi::vFloat lambda = Converter::as_float(param0);
+    sfpi::vFloat lambda = load_fp32_scalar(param0);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];

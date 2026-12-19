@@ -136,12 +136,12 @@ inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         v_if(x > 0.0f) {  // positive
-            sfpi::vFloat alpha_p = Converter::as_float(param0);
+            sfpi::vFloat alpha_p = load_fp32_scalar(param0);
             _xielu_mad_<is_fp32_dest_acc_en>(alpha_p * x, x, 0.5f * x);
         }
         v_elseif(x >= sfpi::vConstFloatPrgm1) {  // very small negative
             sfpi::vFloat exp_term = sfpi::vConstFloatPrgm2 - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            _xielu_mad_<is_fp32_dest_acc_en>(load_fp32_scalar(param1), exp_term, 0.5f * x);
         }
         v_elseif(x > -0.5f) {  // moderate negative region
             // For small x >- 0.5: use Taylor series to avoid cancellation
@@ -159,11 +159,11 @@ inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
                                         8.333188481628894805908203125e-3f,
                                         1.400390756316483020782470703125e-3f,
                                         1.99588379473425447940826416015625e-4f);
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            _xielu_mad_<is_fp32_dest_acc_en>(load_fp32_scalar(param1), exp_term, 0.5f * x);
         }
         v_else {  // large negative
             sfpi::vFloat exp_term = _sfpu_neg_exp_f32_(x) - 1.0f - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            _xielu_mad_<is_fp32_dest_acc_en>(load_fp32_scalar(param1), exp_term, 0.5f * x);
         }
         v_endif;
         sfpi::dst_reg++;

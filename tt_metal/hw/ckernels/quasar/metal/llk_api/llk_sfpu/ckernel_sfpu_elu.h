@@ -21,7 +21,7 @@ inline constexpr bool elu_bf16_whole_tile = false;
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_elu(uint slope) {
-    sfpi::vFloat alpha = Converter::as_float(slope);
+    sfpi::vFloat alpha = load_fp32_scalar(slope);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2

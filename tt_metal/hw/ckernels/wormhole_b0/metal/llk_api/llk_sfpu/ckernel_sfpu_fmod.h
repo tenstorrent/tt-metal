@@ -16,8 +16,8 @@ namespace sfpu {
 template <bool APPROXIMATION_MODE>
 inline void init_fmod(const uint value, const uint recip) {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    sfpi::vConstFloatPrgm0 = Converter::as_float(value);
-    sfpi::vConstFloatPrgm1 = Converter::as_float(recip);
+    sfpi::vConstFloatPrgm0 = load_fp32_scalar(value);
+    sfpi::vConstFloatPrgm1 = load_fp32_scalar(recip);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>

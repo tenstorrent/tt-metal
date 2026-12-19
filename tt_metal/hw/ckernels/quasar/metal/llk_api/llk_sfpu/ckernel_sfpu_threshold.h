@@ -40,13 +40,8 @@ inline void _calculate_threshold_(T threshold, T value) {
 
     sfpi::vFloat v_threshold;
     sfpi::vFloat v_value;
-    if constexpr (std::is_same_v<T, float>) {
-        v_threshold = threshold;
-        v_value = value;
-    } else if constexpr (std::is_same_v<T, std::uint32_t>) {
-        v_threshold = Converter::as_float(threshold);
-        v_value = Converter::as_float(value);
-    }
+    v_threshold = load_fp32_scalar(threshold);
+    v_value = load_fp32_scalar(value);
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
         sfpi::vFloat in0 = sfpi::dst_reg[0];

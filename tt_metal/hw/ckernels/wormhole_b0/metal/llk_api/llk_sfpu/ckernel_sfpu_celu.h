@@ -65,8 +65,8 @@ sfpi_inline void celu_loop(sfpi::vFloat alpha, sfpi::vFloat alpha_recip) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 sfpi_inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
-    sfpi::vFloat alpha = Converter::as_float(param0);
-    sfpi::vFloat alpha_recip = Converter::as_float(param1);
+    sfpi::vFloat alpha = load_fp32_scalar(param0);
+    sfpi::vFloat alpha_recip = load_fp32_scalar(param1);
     // param0 is the alpha bit pattern, a literal in the generated kernel: the sign test is decided
     // on the RISC, outside the loop, so alpha > 0 (the default) keeps the unclamped instruction
     // stream.

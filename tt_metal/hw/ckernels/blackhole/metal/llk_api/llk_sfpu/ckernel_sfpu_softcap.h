@@ -31,8 +31,8 @@ inline void softcap_init() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_d
 // beta and its reciprocal arrive as fp32 bit patterns.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_softcap(std::uint32_t param0, std::uint32_t param1) {
-    sfpi::vFloat beta = Converter::as_float(param0);
-    sfpi::vFloat inv_beta = Converter::as_float(param1);
+    sfpi::vFloat beta = load_fp32_scalar(param0);
+    sfpi::vFloat inv_beta = load_fp32_scalar(param1);
 
     for (int d = 0; d < ITERATIONS; d++) {
         // Round after the beta rescale, not before: the multiply amplifies discarded bits.

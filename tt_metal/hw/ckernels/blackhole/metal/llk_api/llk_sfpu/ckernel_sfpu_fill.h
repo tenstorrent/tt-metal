@@ -16,7 +16,7 @@ namespace ckernel::sfpu {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
     // SFPU microcode
-    sfpi::vFloat fill_val = value;
+    sfpi::vFloat fill_val = load_fp32_scalar(value);
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[0] = fill_val;
@@ -49,7 +49,7 @@ inline void _calculate_fill_int_(const std::uint32_t value) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
     // SFPU microcode
-    sfpi::vFloat fill_val = Converter::as_float(value_bit_mask);
+    sfpi::vFloat fill_val = load_fp32_scalar(value_bit_mask);
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[0] = fill_val;
@@ -64,7 +64,7 @@ inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
 // range cuts is stored under a lane predicate on the lane's row, vConstTileId / 16 (tile id = 2 * lane).
 template <bool APPROXIMATION_MODE>
 inline void _calculate_fill_rows_(const std::uint32_t row_begin, const std::uint32_t row_end, const float value) {
-    const sfpi::vFloat fill_val = value;
+    const sfpi::vFloat fill_val = load_fp32_scalar(value);
     for (std::uint32_t band = 0; band < 8; band++) {  // tile rows 4 * band .. 4 * band + 3
         const std::uint32_t r0 = 4 * band;
         const std::uint32_t lo = row_begin > r0 ? row_begin - r0 : 0;  // first lane row of the band in the range
@@ -124,7 +124,7 @@ sfpi_inline void _fill_rows_band_ct_(const sfpi::vFloat fill_val) {
 }
 template <bool APPROXIMATION_MODE, std::uint32_t ROW_BEGIN, std::uint32_t ROW_END>
 inline void _calculate_fill_rows_ct_(const float value) {
-    const sfpi::vFloat fill_val = value;
+    const sfpi::vFloat fill_val = load_fp32_scalar(value);
     _fill_rows_band_ct_<ROW_BEGIN, ROW_END, 0>(fill_val);
     _fill_rows_band_ct_<ROW_BEGIN, ROW_END, 1>(fill_val);
     _fill_rows_band_ct_<ROW_BEGIN, ROW_END, 2>(fill_val);

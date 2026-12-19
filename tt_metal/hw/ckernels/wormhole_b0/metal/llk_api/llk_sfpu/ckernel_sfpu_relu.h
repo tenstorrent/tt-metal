@@ -24,7 +24,7 @@ constexpr bool is_supported_relu_type_v = std::is_same_v<T, float> || std::is_sa
 
 template <bool APPROXIMATION_MODE>
 inline void _calculate_lrelu_(const int iterations, std::uint32_t slope) {
-    const sfpi::vFloat slope_v = Converter::as_float(slope);
+    const sfpi::vFloat slope_v = load_fp32_scalar(slope);
 #pragma GCC unroll 8
     for (int d = 0; d < iterations; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
@@ -60,7 +60,8 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
 // Float relu_max with a per-call scalar threshold. The threshold is parked in vConstFloatPrgm1
 // (LREG13) for the duration of the call: SFPSWAP writes both of its operands, so a threshold held
 // in a general LReg costs an SFPMOV copy per row, while a write to a constant register is dropped.
-// One SFPCONFIG (+2 SFPLOADI) per call buys one instruction per row: 5 instead of 6, 11 before.
+// One SFPCONFIG plus the scalar load per call buys one instruction per row: 5 instead of 6, 11 before.
+// The load is one SFPLOADI when the threshold's low 16 bits are zero, and two otherwise.
 //
 // Prgm1 is call-scoped here. relu_max_init programs nothing, and every production caller runs its
 // init next to its call (ttnn unary chains emit `<op>_init(); <op>(idst);` per op per tile), so no
@@ -72,7 +73,7 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
 // compiler error (lra-constraints), so do not "simplify" this into _relu_max_body_.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _relu_max_float_impl_(const int iterations, const float threshold) {
-    sfpi::vConstFloatPrgm1 = threshold;
+    sfpi::vConstFloatPrgm1 = load_fp32_scalar(threshold);
     for (int d = 0; d < iterations; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = sfpi::max(sfpi::min(v, sfpi::vFloat(sfpi::vConstFloatPrgm1)), 0.0f);
@@ -175,7 +176,7 @@ inline void _relu_min_(T threshold) {
             std::is_same_v<VectorType, sfpi::vFloat>,
             "A float threshold requires VectorType == sfpi::vFloat: the LREG2 load below bit-casts the float, which is "
             "meaningless for an integer datapath");
-        _sfpu_load_imm32_(p_sfpu::LREG2, __builtin_bit_cast(std::uint32_t, threshold));
+        _sfpu_load_fp32_(p_sfpu::LREG2, __builtin_bit_cast(std::uint32_t, threshold));
     } else if constexpr (std::is_same_v<T, std::uint32_t>) {
         if constexpr (std::is_same_v<VectorType, sfpi::vInt>) {
             // SFPSWAP orders its operands as sign+magnitude, and INT32_2S_COMP is the load
@@ -197,7 +198,7 @@ inline void _relu_min_(T threshold) {
             }
             _sfpu_load_imm32_(p_sfpu::LREG2, sign_mag);
         } else {
-            _sfpu_load_imm32_(p_sfpu::LREG2, threshold);
+            _sfpu_load_fp32_(p_sfpu::LREG2, threshold);
         }
     } else {
         static_assert(
@@ -336,7 +337,7 @@ inline void relu_min_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 template <bool APPROXIMATION_MODE>
 inline void relu_min(uint uint_threshold) {
-    vFloat threshold = Converter::as_float(uint_threshold);
+    vFloat threshold = load_fp32_scalar(uint_threshold);
     for (int d = 0; d < 8; d++) {
         vFloat a = dst_reg[0];
         v_if(a < threshold) { a = threshold; }
@@ -350,7 +351,7 @@ inline void relu_max_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 template <bool APPROXIMATION_MODE>
 inline void relu_max(uint uint_threshold) {
-    vFloat threshold = Converter::as_float(uint_threshold);
+    vFloat threshold = load_fp32_scalar(uint_threshold);
     for (int d = 0; d < 8; d++) {
         vFloat a = dst_reg[0];
         v_if(a > threshold) { a = threshold; }

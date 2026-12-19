@@ -36,7 +36,7 @@ inline void calculate_heaviside(std::uint32_t value) {
     // rather than a float compare, so NaN lands where it did: a NaN with a clear sign bit is
     // 1.0, with a set one 0.0. Device coverage of those classes, bit-exact: test_vif_equiv_sweep.py's
     // test_equiv_float_nonfinite (+-inf, NaN) and test_equiv_signed_zero (-0.0, +0.0).
-    _sfpu_load_imm32_(p_sfpu::LREG4, value);
+    _sfpu_load_fp32_(p_sfpu::LREG4, value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

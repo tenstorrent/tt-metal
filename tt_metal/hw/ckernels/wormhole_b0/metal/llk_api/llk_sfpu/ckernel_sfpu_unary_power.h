@@ -213,7 +213,7 @@ template <int ITERATIONS>
 inline void _sfpu_unary_power_bf16_(const std::uint32_t exponent) {
     // Convert exponent to float
     const float pow_scalar = Converter::as_float(exponent);
-    const sfpi::vFloat pow = pow_scalar;
+    const sfpi::vFloat pow = load_fp32_scalar(pow_scalar);
 
     if (pow_scalar >= 0.0f) {
 #pragma GCC unroll 8
@@ -238,7 +238,7 @@ inline void _sfpu_unary_power_fp32_(const std::uint32_t exponent) {
     // the same result with both, and the core then needs no per-row check for an infinite pow.
     const bool pow_is_inf = (exponent & 0x7fffffffu) == 0x7f800000u;
     const float pow_scalar = Converter::as_float(pow_is_inf ? exponent - 1 : exponent);
-    const sfpi::vFloat pow = pow_scalar;
+    const sfpi::vFloat pow = load_fp32_scalar(pow_scalar);
 
     if (pow_scalar >= 0.0f) {
 #pragma GCC unroll 8

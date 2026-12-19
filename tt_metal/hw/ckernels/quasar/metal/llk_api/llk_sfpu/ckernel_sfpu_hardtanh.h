@@ -19,8 +19,8 @@ inline void hardtanh_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_hardtanh(uint param0, uint param1) {
     // Materialize both bounds outside the loop for better performance
-    sfpi::vFloat min_val = Converter::as_float(param0);
-    sfpi::vFloat max_val = Converter::as_float(param1);
+    sfpi::vFloat min_val = load_fp32_scalar(param0);
+    sfpi::vFloat max_val = load_fp32_scalar(param1);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];

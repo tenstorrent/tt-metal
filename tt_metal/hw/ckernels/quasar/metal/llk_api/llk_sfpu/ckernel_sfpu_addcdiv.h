@@ -25,7 +25,7 @@ inline void calculate_addcdiv(
 
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
-    const sfpi::vFloat value_float = Converter::as_float(value);
+    const sfpi::vFloat value_float = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
