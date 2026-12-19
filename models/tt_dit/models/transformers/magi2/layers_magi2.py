@@ -78,6 +78,15 @@ MM_A2A_CFG: dict[tuple, tuple] = {(96, 96): (*_MM_GRID, 16, 8, 4, 1, 4)}
 # All-to-all + full-K matmul for row-parallel linears up to this many K tiles per device (the attention projection)
 A2A_MAX_K = 24
 
+# Fused all-gather matmul blockings (M block, K block, N block, subblock h, subblock w) on get_agmm_config's grid, per
+# (rows, K, N, fused SwiGLU, weight dtype), in place of its rule blocking. The refiner's up_gate (a row chunk of the
+# full-size shard), swept on the 4x8 Blackhole Galaxy (test_kern_rlin.py): a core's whole N width (20 tiles) in one
+# block reads in0 once instead of twice.
+AGMM_CFG: dict[tuple, tuple] = {
+    (32768, 4096, 5504, True, "DataType.BFLOAT16"): (8, 4, 20, 1, 4),
+    (32768, 4096, 5504, True, "DataType.BFLOAT8_B"): (8, 8, 20, 1, 4),
+}
+
 # The MoE sum's fused matmul + row reduce-scatter (MeshLayout.matmul_reduce_scatter, dim 2) at the full-size t2v
 # preview's rows, swept on the 4x8 Blackhole Galaxy (test_mmrs_rows_sweep.py): M blocks of 8 over the rules' 6,
 # 1.188 / 1.147 ms against 1.241 / 1.155 ms (bf16 / bf8 weight).
@@ -368,6 +377,11 @@ class MeshLayout:
         _, cfg, workers = get_agmm_config(cfg_rows or m, k, n, full_grid=grid,
                                           cluster_size=self.tp, num_links=ccl.num_links, fuse_swiglu=glu,
                                           force_transpose=True)  # fmt: skip
+        tab = AGMM_CFG.get((cfg_rows or m, k, n, glu, str(w.dtype)))
+        if tab is not None:
+            mb, kb, nb, sh, sw = tab
+            cfg = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh,
+                                           subblock_w=sw, compute_with_storage_grid_size=cfg.compute_with_storage_grid_size)  # fmt: skip
         buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)
         outs = ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=compute,
