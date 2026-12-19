@@ -1,14 +1,14 @@
-Current item: Widen gated activations before GDP output projection | Started 2026-12-19T09:57:43Z | Next: Validate unmarked stage timings and narrow expert plans | B1 32768 decode DRAM utilization: 74.626% sampled unmarked at 6.2582 ms (1797673855), 74.699% marked (1797666547). Release control 73.353% (1797647431)
+Current item: Locate first routing changes in agent suffix against exact FP32 | Started 2026-12-19T09:59:47Z | Next: Bound remaining GDP cost and review attention fragments | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 09:55 UTC, 19 December
+## Checkpoint at 09:59 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 6.2186/6.3668 ms at 73.26/73.35% (1797647431). B16 20.1622/20.9528 ms at 66.74/66.82% (1797647486). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Candidate B1 32768 6.2582 ms unmarked (74.626%, 1797673855), B16 20.4082 ms unmarked (68.604%, 1797664549). Verify together on HTTP. |
+| Sampled decode on seeded KV | B1 4096/32768 6.2186/6.3668 ms at 73.26/73.35% (1797647431). B16 20.1622/20.9528 ms at 66.74/66.82% (1797647486). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Candidate B1 4096 and 32768 6.0954 and 6.2474 ms unmarked (74.74% and 74.75%, 1797674242), B16 20.4082 ms unmarked (68.604%, 1797664549). Verify together on HTTP. |
 | Cold prompt through adapter | 1797646190 B16 capacity T128/4096/32768 0.04685/0.41961/3.66540 s, 5.22/18.97/17.64% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797647996, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 163.06/160.08/155.84 t/s and TTFT .05033/.42230/3.66220 s. All three targets met. B16 51.68/30.63/33.31 t/s/user and TTFT .26700/5.17106/37.46814 s. Host sampled 0/4431 timed decode steps. | B16 T32768 trial 78.06 t/s/user with 37.47 s TTFT. In a separate comparison, cohorts with finish bursts reached 77.50, 11904 IDs exact (1797670917 and 1797671216). Run million-token profile over HTTP. |
 | FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797653163 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Extended 245760 profile matched all 3425 logit rows on the 33811 and shorter prompts and all 2560 rotating rows at 32K. On a 245631-token prompt plus suffix and full-pool warm reuse, 2064 exact token IDs in 1797672700. Final-page FP32 pending. A truncated tool stress case diverges even with one BF16 cast in FP32. A complete 197-token control exceeds KL limits (.00490/.02588 on 128 continuations). Complete 720-token reply p95 .010138. FP32 prompt state helps the complete reply but regresses agent p95 to .010655. |
@@ -2302,3 +2302,9 @@ Estimated .05 h to verify timing signs and interpolate synthetic deltas only ove
 GPQA length sensitivity, .006 h vs .03 h estimate. Use project_eval.calibrated_steps on 1797648519, gpqa() on 512 shuffles (Python seed 20261219) preserving every uncapped length and extending every capped reply. With 16 slots, medians at cap 65536/94208/122880/196608/237568 are 1.183/1.348/1.520/1.951/2.178 h, peak tokens 461K/597K/772K/1364K/1761K, over 983040 on 0/0/9/512/512 shuffles. This excludes recomputations and startup. Use conversation at 122880 for a longer test.
 
 Widen only GDP gate to W2 with ten fraction bits. No extra DRAM or persistent history. Offline CPU .388 h through validation vs 1.42 h budget. Five layers and four histories show relative residual RMS .2525%→.2379%, versus .1772% for full W1 precision already queued. Frozen-history router margin RMS improves 6–7% across three corpora but mismatches 585→592 of 37600. No evidence yet of improved KL. 228 synthetic compiles, 57 byte-identical controls, 696 descriptors. Estimate .04 h integration and .10 h paired measurements plus teacher.
+
+#### 09:59 UTC • Agent suffix localization
+
+0a92267effc, 389 + 8 CPU checks. Gate work total .422 h. 1797674242 (.0348 h), 840ac09328b. All 31360 feedback route IDs exact at 32768. GDP stagger50, sparse48, 7 trials of 16 sampled steps. Versus 1797647431, 6.2186→6.0954 ms at 4096 and 6.3668→6.2474 at 32768. 74.737/74.754%, both marker effects −.0005 ms. At 32768 measured/floor in ms per stage, GDP 1.860793/1.347176, DSA 1.082227/.574104, dense .363267/.294960, MoE 2.385448/2.036153, vocabulary .520329/.417804, isolated sampler .040275. Adjusted for 10418688 B of next GDP weights read in MoE. Check served gains on combined schedule.
+
+FP32 agent_33811 replay, .974 h vs 1.15 h estimate. Every one of 512 × 262144 logits bit-identical. Peak RSS 7.13 GiB. Saved 40 residual and routing checkpoints at positions 33811–34322. Use the four largest divergences for layer diagnosis on normal and FP32 prompt settings, estimate .17 h device. Keep all 512 tokens in the aggregate.
