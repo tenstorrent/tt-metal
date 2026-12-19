@@ -817,6 +817,7 @@ public:
         struct ArraySlots {
             size_t first_slot = 0;
             size_t size = 0;
+            bool allow_shorter = false;
         };
         std::unordered_map<std::string, ArraySlots> runtime_array_arg_slots;
         std::unordered_map<std::string, ArraySlots> common_runtime_array_arg_slots;

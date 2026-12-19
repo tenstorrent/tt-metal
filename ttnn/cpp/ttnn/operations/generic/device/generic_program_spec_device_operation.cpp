@@ -151,22 +151,26 @@ void check_kernel_run_args(
     // so every call checks the lengths first.
     for (const auto& array : schema.common_runtime_array_args) {
         const std::size_t length = run_args.common_runtime_array_arg_values.find(array.name)->second.size();
+        const bool length_ok = array.allow_shorter ? (length <= array.size) : (length == array.size);
         TT_FATAL(
-            length == array.size,
-            "generic_op: kernel '{}' declares common runtime array '{}' with {} values, but its run args give {}",
+            length_ok,
+            "generic_op: kernel '{}' declares common runtime array '{}' with {}{} values, but its run args give {}",
             kernel.unique_id,
             array.name,
+            array.allow_shorter ? "at most " : "",
             array.size,
             length);
     }
     for (const auto& array : schema.runtime_array_args) {
         for (const auto& [node, value] : run_args.runtime_array_arg_values.find(array.name)->second) {
+            const bool length_ok = array.allow_shorter ? (value.size() <= array.size) : (value.size() == array.size);
             TT_FATAL(
-                value.size() == array.size,
-                "generic_op: kernel '{}' declares runtime array '{}' with {} values, but its run args give {} on node "
-                "{}",
+                length_ok,
+                "generic_op: kernel '{}' declares runtime array '{}' with {}{} values, but its run args give {} on "
+                "node {}",
                 kernel.unique_id,
                 array.name,
+                array.allow_shorter ? "at most " : "",
                 array.size,
                 value.size(),
                 node.str());

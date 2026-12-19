@@ -153,7 +153,7 @@ auto setter_accepts_none() { return nb::for_setter(nb::arg("value").none()); }
 // or note why Python leaves it out, then update the count. DFBAdvancedOptions has none: Python binds only
 // alias_with, which Blaze uses, and the other advanced options stay C++ only until a caller needs them. Python
 // binds no varargs: Metal 2.0 keeps them only to ease migration, and array arguments replace them.
-static_assert(reflect::size<m2::TensorSpecRelaxations>() == 5);
+static_assert(reflect::size<m2::TensorSpecRelaxations>() == 6);
 static_assert(reflect::size<m2::TensorParameter>() == 3);
 static_assert(reflect::size<m2::GlobalSemaphoreParameter>() == 1);
 static_assert(reflect::size<m2::DataflowBufferSpec>() == 7);
@@ -169,7 +169,7 @@ static_assert(reflect::size<ComputeConfig>() == 8);
 static_assert(reflect::size<m2::KernelSpec::SourceCode>() == 1);
 static_assert(reflect::size<m2::KernelSpec::CompilerOptions>() == 3);
 static_assert(reflect::size<m2::KernelSpec::RuntimeArgSchema>() == 4);
-static_assert(reflect::size<m2::ArrayArgDecl>() == 2);
+static_assert(reflect::size<m2::ArrayArgDecl>() == 3);
 static_assert(reflect::size<m2::DFBBinding>() == 5);
 static_assert(reflect::size<m2::SemaphoreBinding>() == 2);
 static_assert(reflect::size<m2::ScratchpadBinding>() == 2);
@@ -358,25 +358,29 @@ void bind_tensor_parameter(nb::module_& mod) {
                bool dynamic_tensor_shape,
                bool relax_logical_rank,
                bool relax_tensor_layout_alignment,
-               bool match_page_size) {
+               bool match_page_size,
+               bool relax_buffer_type) {
                 new (self) m2::TensorSpecRelaxations{
                     .match_padded_shape_only = match_padded_shape_only,
                     .dynamic_tensor_shape = dynamic_tensor_shape,
                     .relax_logical_rank = relax_logical_rank,
                     .relax_tensor_layout_alignment = relax_tensor_layout_alignment,
-                    .match_page_size = match_page_size};
+                    .match_page_size = match_page_size,
+                    .relax_buffer_type = relax_buffer_type};
             },
             nb::kw_only(),
             nb::arg("match_padded_shape_only") = relaxation_defaults.match_padded_shape_only,
             nb::arg("dynamic_tensor_shape") = relaxation_defaults.dynamic_tensor_shape,
             nb::arg("relax_logical_rank") = relaxation_defaults.relax_logical_rank,
             nb::arg("relax_tensor_layout_alignment") = relaxation_defaults.relax_tensor_layout_alignment,
-            nb::arg("match_page_size") = relaxation_defaults.match_page_size)
+            nb::arg("match_page_size") = relaxation_defaults.match_page_size,
+            nb::arg("relax_buffer_type") = relaxation_defaults.relax_buffer_type)
         .def_rw("match_padded_shape_only", &m2::TensorSpecRelaxations::match_padded_shape_only)
         .def_rw("dynamic_tensor_shape", &m2::TensorSpecRelaxations::dynamic_tensor_shape)
         .def_rw("relax_logical_rank", &m2::TensorSpecRelaxations::relax_logical_rank)
         .def_rw("relax_tensor_layout_alignment", &m2::TensorSpecRelaxations::relax_tensor_layout_alignment)
-        .def_rw("match_page_size", &m2::TensorSpecRelaxations::match_page_size);
+        .def_rw("match_page_size", &m2::TensorSpecRelaxations::match_page_size)
+        .def_rw("relax_buffer_type", &m2::TensorSpecRelaxations::relax_buffer_type);
 
     nb::class_<m2::TensorParameter>(
         mod,
@@ -749,14 +753,16 @@ void bind_kernel_spec(nb::module_& mod) {
         "The name and length of a runtime array argument. Kernel code reads it as get_arg(args::<name>)[i].")
         .def(
             "__init__",
-            [](m2::ArrayArgDecl* self, std::string name, uint32_t size) {
-                new (self) m2::ArrayArgDecl{.name = std::move(name), .size = size};
+            [](m2::ArrayArgDecl* self, std::string name, uint32_t size, bool allow_shorter) {
+                new (self) m2::ArrayArgDecl{.name = std::move(name), .size = size, .allow_shorter = allow_shorter};
             },
             nb::kw_only(),
             nb::arg("name"),
-            nb::arg("size"))
+            nb::arg("size"),
+            nb::arg("allow_shorter") = false)
         .def_rw("name", &m2::ArrayArgDecl::name)
-        .def_rw("size", &m2::ArrayArgDecl::size);
+        .def_rw("size", &m2::ArrayArgDecl::size)
+        .def_rw("allow_shorter", &m2::ArrayArgDecl::allow_shorter);
 
     const m2::KernelSpec::RuntimeArgSchema schema_defaults{};
     schema

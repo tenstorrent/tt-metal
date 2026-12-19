@@ -123,12 +123,15 @@ void ValidateSuppliedArrayArgValues(
                 "node.",
                 kernel_name,
                 node.str());
+            const bool length_ok =
+                slots->second.allow_shorter ? (value.size() <= slots->second.size) : (value.size() == slots->second.size);
             TT_FATAL(
-                value.size() == slots->second.size,
-                "Kernel '{}' node {} RTA array '{}' expects {} elements, but {} were provided",
+                length_ok,
+                "Kernel '{}' node {} RTA array '{}' expects {}{} elements, but {} were provided",
                 kernel_name,
                 node.str(),
                 name,
+                slots->second.allow_shorter ? "at most " : "",
                 slots->second.size,
                 value.size());
         }
@@ -140,11 +143,14 @@ void ValidateSuppliedArrayArgValues(
             "Kernel '{}' sets CRTA array '{}' which is not declared in the schema.",
             kernel_name,
             name);
+        const bool length_ok =
+            slots->second.allow_shorter ? (value.size() <= slots->second.size) : (value.size() == slots->second.size);
         TT_FATAL(
-            value.size() == slots->second.size,
-            "Kernel '{}' CRTA array '{}' expects {} elements, but {} were provided",
+            length_ok,
+            "Kernel '{}' CRTA array '{}' expects {}{} elements, but {} were provided",
             kernel_name,
             name,
+            slots->second.allow_shorter ? "at most " : "",
             slots->second.size,
             value.size());
     }
@@ -158,17 +164,20 @@ void CheckArrayArgValueLength(
     const ArrayArgValue& value,
     std::string_view kernel_name,
     std::string_view array_name) {
+    const bool length_ok = slots.allow_shorter ? (value.size() <= slots.size) : (value.size() == slots.size);
     TT_FATAL(
-        value.size() == slots.size,
-        "Kernel '{}' array '{}' expects {} elements, but {} were provided",
+        length_ok,
+        "Kernel '{}' array '{}' expects {}{} elements, but {} were provided",
         kernel_name,
         array_name,
+        slots.allow_shorter ? "at most " : "",
         slots.size,
         value.size());
 }
 
 // Write an array arg's value to its slots in a dispatch buffer. Checks the length first, even under
-// ValidationMode::SKIP (see CheckArrayArgValueLength).
+// ValidationMode::SKIP (see CheckArrayArgValueLength). When allow_shorter is true, unused trailing
+// slots [value.size(), slots.size) are zero-padded so stale words from prior enqueues never leak.
 void WriteArrayArgValue(
     uint32_t* buffer,
     const KernelRTASchema::ArraySlots& slots,
@@ -177,7 +186,7 @@ void WriteArrayArgValue(
     std::string_view array_name) {
     CheckArrayArgValueLength(slots, value, kernel_name, array_name);
     for (size_t i = 0; i < slots.size; ++i) {
-        buffer[slots.first_slot + i] = value[i].to_uint32();
+        buffer[slots.first_slot + i] = (i < value.size()) ? value[i].to_uint32() : 0u;
     }
 }
 
@@ -1418,7 +1427,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
                     CheckArrayArgValueLength(slots, value, kernel_name.get(), name);
                     auto& node_rtas = named_rtas_by_node[node];
                     for (size_t i = 0; i < slots.size; ++i) {
-                        node_rtas.emplace_back(slots.first_slot + i, value[i].to_uint32());
+                        node_rtas.emplace_back(slots.first_slot + i, (i < value.size()) ? value[i].to_uint32() : 0u);
                     }
                 }
             }

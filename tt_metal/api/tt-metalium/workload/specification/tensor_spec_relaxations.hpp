@@ -131,6 +131,21 @@ struct TensorSpecRelaxations {
     //    than a dynamic common runtime argument (the default dynamic_tensor_shape behavior).
     //  - For any other tensor layout, it has no effect.
     bool match_page_size = false;
+
+    // Permit interleaved tensor arguments whose MemoryConfig::buffer_type() differs from the
+    // declared spec (e.g., BufferType::DRAM <-> BufferType::L1), while keeping memory_layout,
+    // shard_spec, dtype, and page_config pinned.
+    //
+    // Notes:
+    //  - Interleaved tensors only: sharded and per-node tensors are rejected at Program build time.
+    //  - Forbidden on any TensorParameter referenced by DataflowBufferSpec::borrowed_from (which
+    //    requires L1 residency).
+    //  - Because DRAM (64B) and L1 (16B) have different allocator alignments, aligned_page_size is
+    //    promoted to a runtime CRTA (ArgConfig::RuntimePageSize) whenever relax_buffer_type is set.
+    //  - Device-side DRAM <-> L1 switching in TensorAccessor requires ArgConfig::RuntimeIsDram
+    //    (see M2 Fix a); until RuntimeIsDram is wired into TensorAccessor, kernels that use
+    //    relax_buffer_type must dispatch buffer_type via runtime args or pair with RuntimeIsDram.
+    bool relax_buffer_type = false;
 };
 
 // Do two TensorSpecs "match" under a TensorSpecRelaxations?

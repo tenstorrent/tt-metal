@@ -46,6 +46,7 @@ struct PertinentFields {
     // shard_distribution below still pin what those CTAs bake.
     bool alignment = false;
 
+    bool logical_shape = false;
     bool padded_shape = false;
     bool logical_rank = false;
 
@@ -63,6 +64,9 @@ struct PertinentFields {
     // the geometry is pinned with it, since it is a pure function of that shape plus the shard spec
     // -- and memory_config, load-bearing everywhere, pins the shard spec.
     bool shard_distribution = false;
+
+    // MemoryConfig::buffer_type() (e.g. DRAM vs L1). Pinned unless relax_buffer_type is set.
+    bool buffer_type = false;
 };
 
 // Both functions below must consume every member; if one gains a term the other does not, they
@@ -71,27 +75,52 @@ struct PertinentFields {
 // a proof -- also extend the flag-combination sweep in the tensor_spec_relaxations unit tests, which is
 // what actually detects a disagreement.
 static_assert(
-    sizeof(PertinentFields) == 6,
+    sizeof(PertinentFields) == 8,
     "A PertinentFields member was added or removed. Wire the new term into BOTH "
     "hash_tensorspec_with_relaxation and tensorspecs_match_with_relaxation, then update this count.");
 
-// The relaxed paths compare tensor_layout field by field, so that the alignment can be left out.
-// TensorLayout's own operator== compares every field, so a field added to TensorLayout would be
-// compared by the strict path but silently skipped by the relaxed ones.
+// The relaxed paths compare tensor_layout field by field, so that the alignment and buffer_type can
+// be left out. TensorLayout's own operator== compares every field, so a field added to TensorLayout
+// would be compared by the strict path but silently skipped by the relaxed ones.
 static_assert(
     std::tuple_size_v<decltype(std::declval<const tt::tt_metal::TensorLayout&>().attribute_values())> == 4,
-    "TensorLayout gained or lost a field. Add it to layout_hash_except_alignment and "
-    "layouts_match_except_alignment, then update this count.");
+    "TensorLayout gained or lost a field. Add it to layout_hash_except_alignment_and_buffer_type and "
+    "layouts_match_except_alignment_and_buffer_type, then update this count.");
 
-// tensor_layout minus its alignment: the floor every relaxed set pins.
-ttsl::hash::hash_t layout_hash_except_alignment(const tt::tt_metal::TensorLayout& layout) {
+static_assert(
+    std::tuple_size_v<decltype(std::declval<const tt::tt_metal::MemoryConfig&>().attribute_values())> == 7,
+    "MemoryConfig gained or lost a field. Update memory_config_hash_except_buffer_type and "
+    "memory_configs_match_except_buffer_type, then update this count.");
+
+ttsl::hash::hash_t memory_config_hash_except_buffer_type(const tt::tt_metal::MemoryConfig& mc) {
+    const auto& [layout, /*buffer_type*/ _, shard_spec, nd_shard_spec, created_nd, per_core, range_lockstep] =
+        mc.attribute_values();
     return ttsl::hash::hash_objects_with_default_seed(
-        layout.get_data_type(), layout.get_page_config(), layout.get_memory_config());
+        layout, shard_spec, nd_shard_spec, created_nd, per_core, range_lockstep);
 }
 
-bool layouts_match_except_alignment(const tt::tt_metal::TensorLayout& a, const tt::tt_metal::TensorLayout& b) {
+bool memory_configs_match_except_buffer_type(
+    const tt::tt_metal::MemoryConfig& a, const tt::tt_metal::MemoryConfig& b) {
+    const auto& [a_layout, a_bt, a_shard, a_nd_shard, a_created_nd, a_per_core, a_range] = a.attribute_values();
+    const auto& [b_layout, b_bt, b_shard, b_nd_shard, b_created_nd, b_per_core, b_range] = b.attribute_values();
+    (void)a_bt;
+    (void)b_bt;
+    return a_layout == b_layout && a_shard == b_shard && a_nd_shard == b_nd_shard && a_created_nd == b_created_nd &&
+           a_per_core == b_per_core && a_range == b_range;
+}
+
+// tensor_layout minus its alignment and memory_config.buffer_type: the floor every relaxed set pins.
+ttsl::hash::hash_t layout_hash_except_alignment_and_buffer_type(const tt::tt_metal::TensorLayout& layout) {
+    return ttsl::hash::hash_objects_with_default_seed(
+        layout.get_data_type(),
+        layout.get_page_config(),
+        memory_config_hash_except_buffer_type(layout.get_memory_config()));
+}
+
+bool layouts_match_except_alignment_and_buffer_type(
+    const tt::tt_metal::TensorLayout& a, const tt::tt_metal::TensorLayout& b) {
     return a.get_data_type() == b.get_data_type() && a.get_page_config() == b.get_page_config() &&
-           a.get_memory_config() == b.get_memory_config();
+           memory_configs_match_except_buffer_type(a.get_memory_config(), b.get_memory_config());
 }
 
 PertinentFields pertinent_fields(const TensorSpecRelaxations& relaxation) {
@@ -104,12 +133,25 @@ PertinentFields pertinent_fields(const TensorSpecRelaxations& relaxation) {
             .logical_rank = !relaxation.relax_logical_rank,
             .page_size = relaxation.match_page_size,
             .shard_distribution = true,
+            .buffer_type = !relaxation.relax_buffer_type,
         };
     }
     if (relaxation.match_padded_shape_only) {
         // The padded shape is pinned. The alignment is too, unless relaxed: the tensor argument may then
         // reach the same padded shape from a different logical shape and alignment.
-        return PertinentFields{.alignment = !relaxation.relax_tensor_layout_alignment, .padded_shape = true};
+        return PertinentFields{
+            .alignment = !relaxation.relax_tensor_layout_alignment,
+            .padded_shape = true,
+            .buffer_type = !relaxation.relax_buffer_type,
+        };
+    }
+    if (relaxation.relax_buffer_type) {
+        // Buffer type alone is relaxed: logical shape and alignment remain pinned.
+        return PertinentFields{
+            .alignment = true,
+            .logical_shape = true,
+            .buffer_type = false,
+        };
     }
     // relax_logical_rank is inert on its own, as its doc states: neither the strict comparison nor
     // padded-shape matching carries a separable rank term that dropping it could loosen. Note what
@@ -172,9 +214,16 @@ std::uint64_t hash_tensorspec_with_relaxation(
         // compares values that were never meant to line up.
         return ttsl::hash::hash_objects_with_default_seed(spec.logical_shape(), spec.tensor_layout());
     }
-    ttsl::hash::hash_t hash = relaxation_fields::layout_hash_except_alignment(spec.tensor_layout());
+    ttsl::hash::hash_t hash =
+        relaxation_fields::layout_hash_except_alignment_and_buffer_type(spec.tensor_layout());
+    if (fields.buffer_type) {
+        hash = ttsl::hash::hash_objects(hash, spec.tensor_layout().get_memory_config().buffer_type());
+    }
     if (fields.alignment) {
         hash = ttsl::hash::hash_objects(hash, spec.tensor_layout().get_alignment());
+    }
+    if (fields.logical_shape) {
+        hash = ttsl::hash::hash_objects(hash, spec.logical_shape());
     }
     if (fields.padded_shape) {
         hash = ttsl::hash::hash_objects(hash, spec.padded_shape());
@@ -212,10 +261,17 @@ bool tensorspecs_match_with_relaxation(
     if (fields.whole_spec) {
         return a == b;
     }
-    if (!relaxation_fields::layouts_match_except_alignment(a.tensor_layout(), b.tensor_layout())) {
+    if (!relaxation_fields::layouts_match_except_alignment_and_buffer_type(a.tensor_layout(), b.tensor_layout())) {
+        return false;
+    }
+    if (fields.buffer_type &&
+        a.tensor_layout().get_memory_config().buffer_type() != b.tensor_layout().get_memory_config().buffer_type()) {
         return false;
     }
     if (fields.alignment && !(a.tensor_layout().get_alignment() == b.tensor_layout().get_alignment())) {
+        return false;
+    }
+    if (fields.logical_shape && !(a.logical_shape() == b.logical_shape())) {
         return false;
     }
     if (fields.padded_shape && !(a.padded_shape() == b.padded_shape())) {

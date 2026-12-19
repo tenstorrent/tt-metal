@@ -593,13 +593,29 @@ LoweredKernel LowerKernel(
     }
     // Array name -> slots, copied from the placement the kernel was given above.
     using ArraySlots = detail::ProgramImpl::KernelRTASchema::ArraySlots;
-    for (const ArrayArgLayout& array : kernel->get_array_args().runtime) {
+    const auto& rta_array_decls = kernel_spec.runtime_arg_schema.runtime_array_args;
+    const auto& placed_rta_arrays = kernel->get_array_args().runtime;
+    for (size_t i = 0; i < placed_rta_arrays.size(); ++i) {
+        const ArrayArgLayout& array = placed_rta_arrays[i];
         runtime_schema.runtime_array_arg_slots.emplace(
-            array.name, ArraySlots{.first_slot = array.word_offset, .size = array.size});
+            array.name,
+            ArraySlots{
+                .first_slot = array.word_offset,
+                .size = array.size,
+                .allow_shorter = rta_array_decls[i].allow_shorter,
+            });
     }
-    for (const ArrayArgLayout& array : kernel->get_array_args().common_runtime) {
+    const auto& crta_array_decls = kernel_spec.runtime_arg_schema.common_runtime_array_args;
+    const auto& placed_crta_arrays = kernel->get_array_args().common_runtime;
+    for (size_t i = 0; i < placed_crta_arrays.size(); ++i) {
+        const ArrayArgLayout& array = placed_crta_arrays[i];
         runtime_schema.common_runtime_array_arg_slots.emplace(
-            array.name, ArraySlots{.first_slot = array.word_offset, .size = array.size});
+            array.name,
+            ArraySlots{
+                .first_slot = array.word_offset,
+                .size = array.size,
+                .allow_shorter = crta_array_decls[i].allow_shorter,
+            });
     }
 
     // Varargs schema now lives on KernelAdvancedOptions.

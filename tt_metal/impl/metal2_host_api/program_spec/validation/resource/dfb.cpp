@@ -56,6 +56,12 @@ void ValidateBorrowedMemory(
         tp_name);
     const TensorSpec& tensor_spec = it->second->spec;
     TT_FATAL(
+        !it->second->relaxations.relax_buffer_type,
+        "DFB '{}' borrows memory from TensorParameter '{}', which has relax_buffer_type=true. "
+        "A borrowed-memory DFB requires L1 residency and cannot relax buffer_type.",
+        dfb.unique_id,
+        tp_name);
+    TT_FATAL(
         tensor_spec.memory_config().is_l1(),
         "DFB '{}' borrows memory from TensorParameter '{}', but its TensorSpec is not L1-resident (L1 is "
         "required). Both L1 and L1_SMALL are accepted.",
