@@ -1,4 +1,4 @@
-Current item: audit SWE tasks 11 to 20 and monitor four-worker throughput | started 2026-12-19 13:46:42 UTC | next: review 512K FP32 completion and the next SWE block | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: review SWE trials 25 onward with FP32 512K now ready | started 2026-12-19 15:43:46 UTC | next: measure four-worker throughput and check all new reply flags | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,33 +111,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 14:47:45 UTC
+## Run cost at 2026-12-19 15:43:46 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,354.2726 API-equivalent · 2,555,758,667 tokens
+$1,373.2916 API-equivalent · 2,585,644,925 tokens
 
-23.4208 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+24.3543 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2541601352 | 2522087217 | 0 | 4700423 | 2546301775 | 1352.9649 | 104.5858 |
+| gpt-6.3-astra | 2571412881 | 2551358582 | 0 | 4775152 | 2576188033 | 1371.9839 | 108.8345 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
+| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1082069761 | 1074184105 | 0 | 1824643 | 1083894404 | 565.7446 | 23.4208 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 530993430 | 526714424 | 0 | 1036201 | 532029631 | 286.3659 | 23.4123 |
+| main | 1082802090 | 1074853899 | 0 | 1826180 | 1084628270 | 566.5743 | 24.3543 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 545567304 | 540946882 | 0 | 1064281 | 546631585 | 295.9134 | 23.6883 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 558334390 | 553802224 | 0 | 1104348 | 559438738 | 301.9521 | 23.2258 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 572839716 | 568171337 | 0 | 1149460 | 573989176 | 310.5940 | 23.5847 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.0836 |
-| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.7637 |
+| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -594,8 +594,8 @@ $1,354.2726 API-equivalent · 2,555,758,667 tokens
 | audit SWE-100 first ten and bound the next B1 decode improvements | 26642924 | 26332960 | 0 | 70849 | 26713773 | 15.5685 | 0.5708 |
 | audit long trials and stage the next exact single-user probes | 1230950 | 1190838 | 0 | 5712 | 1236662 | 0.7921 | 1.6660 |
 | reconcile SWE-10 timing and verifier outcomes | 644574 | 631788 | 0 | 3060 | 647634 | 0.4774 | 0.1219 |
-| audit SWE tasks 11 to 20 and monitor four-worker throughput | 862221 | 849222 | 0 | 2593 | 864814 | 0.5474 | 1.0177 |
-| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
+| audit SWE tasks 11 to 20 and monitor four-worker throughput | 30673750 | 30120587 | 0 | 77322 | 30751072 | 19.5664 | 1.9512 |
+| Total (elapsed) | 2580818116 | 2560549086 | 0 | 4826809 | 2585644925 | 1373.2916 | 24.3543 |
 
 <!-- /measured-costs -->
 
@@ -2548,3 +2548,12 @@ The first ten finished in 8,450.60 s with two workers. No missing or unscored tr
 The checkpoint lay in a 49.37 s gap between worker forwards (23.095 s after the previous forward, 26.279 s before the next). Cumulative steps/prefill tokens 8,660/3,485 to 265,559/541,912. This covers 256,899 decode steps, 450,048 active rows, 725.24 s in 896 prefill forwards, 8,405.15 s worker span. B1/B2/B4 counts 64,594/191,461/844. Even at two workers, a generation can overlap its successor after a timeout. The predeclared 6,600 s threshold for switching to four workers was crossed. The other 90 started with four on the same model and recipe.
 
 At 17 completed and 14 raw passes, 12 solves survived review. astropy-13977 failed eight required and four existing ufunc fallback tests. No additional reply flags. With the first hours of four-worker service available for offline analysis, recheck whether the remaining folded expert passes can save 1.2 s at 32K or 12 ms at 128 (.2 agent hours estimate, up to 1.5 h prototype). Also review the remaining four-position accuracy gap for missed sources of error (.25 h and up to 1 h). Preserve the validation data and release settings.
+
+#### Review at 24 trials and 512K reference
+
+At 24/100, raw 18 and audited 15. Both django-10097 (failed) and django-11433 (passed) retrieved upstream patches. The others since trial 17 had no such findings. Two incomplete streams remain the only flags across 1,892 calls. Overall 57.51 known tokens/s over 4.288 h. Estimate ~9–16 h for the remaining 76, then ~5 h of device validations.
+
+The CPU reference at 524,749 tokens completed all 48 visits in 74,344.04 s (20.651 h in parallel, eight threads, chunk 8,192, peak 68.75 GiB). Verified finite FP32 tensors at 462 positions, 524,287–524,748, 436 scored. Logits width 200,058, hidden width 2,304, reference mean NLL 1.855184. Allow .55 h on the chips to check cold and resumed results.
+
+- An offline review of the 32K top-1 deficit found that inactive QK clipping scales by .99999994. Restoring unity and the active epsilon in a simulation reduced the affected signal's median error .113 to .061 ppm. A larger candidate is W2, where direct ordered visits accumulate across experts inside the matrix engine. Per-expert independent FP32 accumulation reduced isolated error from 2.823 to .611 ppm in earlier Blackhole tests. A new W2-only probe keeps W13 and dot ordering unchanged. Linked 82 offline images. The simulation still has a ~2 ppm split operand floor and no guarantee of four more top-1 matches. Actual .27 agent h. Estimate .1 h for first on-device measurement.
+- The 24 folded prefill visits need at least 3.125 ms saved each per 2,048 rows to gain 1.2 s at 32K. Pack 15 rows per partition when possible, combine W2 triples into nine bursts, stagger independent router reads, expand the next W13 triple early. Modeled 32K savings .63/1.03/1.28 s under constrained/central/favorable assumptions, no 128 change. 100 offline builds, disabled path byte-identical and no CB size change. Actual .36 agent h including .14 h for bounds. Estimate .15 h for first isolated device measurement. Neither proposal changed serving.
