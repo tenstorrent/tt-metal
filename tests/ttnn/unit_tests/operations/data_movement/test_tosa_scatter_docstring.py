@@ -114,3 +114,68 @@ def test_tosa_scatter_docstring_supported_index_inputs(index_dtype, index_layout
 
         assert output.memory_config() == input_tensor.memory_config()
         assert_exact(_expected(input_tensor, index, source), ttnn.to_torch(output), signed_zeros=exact)
+
+
+def _check_docstring_says(sentence):
+    """Fail the test unless the ttnn.tosa_scatter docstring says ``sentence``, wherever its lines wrap, so a test of
+    that rule fails once the sentence changes."""
+    if sentence not in " ".join(ttnn.tosa_scatter.__doc__.split()):
+        pytest.fail(f"the ttnn.tosa_scatter docstring no longer says: {sentence!r}")
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["TILE", "ROW_MAJOR"])
+@pytest.mark.parametrize(
+    "input_shape, index_shape",
+    [((2, 8, 4), (2, 0)), ((2, 8, 0), (2, 3))],
+    ids=["empty-index", "empty-input"],
+)
+def test_tosa_scatter_docstring_empty_operand_returns_input(input_shape, index_shape, layout, device):
+    """An empty input or index gives back the input tensor itself, in its own buffer and memory configuration, even
+    with an L1 memory_config for a DRAM input."""
+    _check_docstring_says(
+        "If `input` or `index` has no elements, returns `input` itself, without copying it or applying `memory_config`."
+    )
+    N, W = index_shape
+    C = input_shape[2]
+    input_tensor = ttnn.from_torch(
+        torch.ones(input_shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    index_tensor = ttnn.from_torch(torch.zeros(index_shape, dtype=torch.int32), dtype=ttnn.uint32, device=device)
+    source = ttnn.from_torch(
+        torch.full((N, W, C), 2.0, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=device
+    )
+
+    output = ttnn.tosa_scatter(input_tensor, index_tensor, source, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert output.memory_config() == input_tensor.memory_config()
+    assert torch.equal(ttnn.to_torch(output), ttnn.to_torch(input_tensor))
+
+
+@pytest.mark.parametrize("operand", ["input", "src"])
+def test_tosa_scatter_docstring_rejects_16x32_tiles(operand, device, expect_error):
+    """A TILE input or source with 16x32 tiles raises; the other tests run 32x32 tiles."""
+    _check_docstring_says("Input and source tensors in TILE layout must use 32x32 tiles.")
+    N, K, C, W = _SHAPES[0]
+    input_tensor = ttnn.from_torch(
+        torch.ones((N, K, C), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=ttnn.Tile((16, 32) if operand == "input" else (32, 32)),
+    )
+    source = ttnn.from_torch(
+        torch.ones((N, W, C), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=ttnn.Tile((16, 32) if operand == "src" else (32, 32)),
+    )
+    index_tensor = ttnn.from_torch(_index(N, K, W, seed=0).to(torch.int32), dtype=ttnn.uint32, device=device)
+
+    with expect_error(RuntimeError, "supports only 32x32 tiles"):
+        ttnn.tosa_scatter(input_tensor, index_tensor, source)
