@@ -1,4 +1,4 @@
-Current item: Pass short-prompt scores to selectors in L1 and check overlap | Started 2026-12-19T10:33:51Z | Next: Analyze 4096-row gate delivery and DSA result writeback | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Cross-check all 512 positions at 245248 against the new FP32 reference | Started 2026-12-19T10:37:51Z | Next: Choose precision transport in GDP from component measurements | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2425,3 +2425,13 @@ cbcde93e432 passed 396 + 8 checks. TP precision agent .29 h vs .6–1 estimate. 
 1797676167 (4ba2fc8dc60, .0653 h). T128 integrated per-layer expert trace replay on real inputs, 11 repetitions, 28 layers. All four ranks byte-identical in each case. The original first/last brackets summed to 42.6693/42.4771 ms. Previously selected full64_late2 35.8542. tail16-third/its repeat 33.4778/33.4149. split-faces 32.6281, route-five-both 32.5417, split-overlap 32.5404, gate-split 32.3768, dot-five 32.3714, dot-five-all 32.2771. Last won 28/28 over full64_late2 and 27/28 over tail16-third. 1.169 ms vs tail bracket prediction 1.086. Retain dot-five-all for now.
 
 Follow-on to local route delivery. Instead of pushing the score fragments to DRAM then gathering on a selector, put 16 × 128 B directly on the target selector and keep a full DRAM mirror. Release after 32 rather than 64 using a second credit test when the core has two rows. Estimated gain .14–.70 ms over local route delivery. Layout including profiling 739712 B, without 739456 for all eight variants. 1024 delayed gate schedules, 384 early previews, 12 deliberate faults, 147456 score rows and 8 projection cases verified on host. Agent hands-on .152 h first, .071 h second, ~.04 h final checks. Estimate .05 h board.
+
+#### 10:36–10:37 UTC • B16 writebacks and 245248 reference
+
+0d11289a57b, 396 + 8 host checks. Short expert agent total .262 h. 1797676403, .0347 h, 18 exact snapshots. L5/L27 tiler-mix baseline 7312.92/6836.72 µs. Best candidate among the variants on L5 lost 143 µs, L27 best gained 105 µs. The full mix lost 517/426 µs. Confirm over all 28 to test reversals. Estimate .075 h.
+
+1797676528, .0308 h. All 36 DSA comparisons succeeded including index and KV write checks, at 11 active of 16 and L5. With pipeline 7 and tall 4, return modes 0/7/15 measured 299.169/287.506/283.100 µs at P32768, 178.462/168.815/163.265 at P2048 and 162.567/152.451/148.081 at P0. Mode 15 won 12/12 across other settings. Project .12 ms per B16 step and check the unmarked integrated run.
+
+Disk-backed FP32 at 245248 completed 10:36:55, 16904.83 s (4.696 h in loop, ~4.70 h overall), 15c49205985. Verified 512 consecutive positions through 245759 inclusive, each with 262144 finite FP32 logits. Run extended-profile cold, restored and all physical batches. Expect similar KL to 32768 from both the 1M and 33811 checks. Estimate .08 h board.
+
+Independent W1 precision study from 10:36:39, estimate .05 h CPU. The 128-token tool-control simulator with input and output matmuls at ten fraction bits gave KL .001018/.005161. Reducing GDP W1 alone to seven gave .002791/.015943, Wo alone .003164/.013358 and restoring the V-protected BFP8 approximation alone .003206/.017182. Prioritize GDP. A GDP rank payload study projects .2525% → .2385% local RMS by increasing just the W2 partial precision, at .16–.19 ms B1 and .20–.24 ms B16 if exposed. Agent estimate .85 h.
