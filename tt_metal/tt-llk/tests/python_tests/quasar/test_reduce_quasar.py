@@ -37,6 +37,7 @@ from helpers.param_config import (
     input_output_formats,
     max_dest_tiles,
     parametrize,
+    quasar_bfp8_analog,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
     runtime,
@@ -96,6 +97,7 @@ REDUCE_FORMATS = (
         InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
     ]
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+    + quasar_bfp8_analog()
     + INT_REDUCE_FORMATS
 )
 

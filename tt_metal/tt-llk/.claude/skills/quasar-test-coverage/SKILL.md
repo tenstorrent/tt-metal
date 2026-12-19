@@ -63,6 +63,10 @@ Two cases are different:
 - `MxFp4_2x_A` / `MxFp4_2x_B` are genuine SrcA/SrcB register formats that change
   the math format and the per-tile MVMUL sequence, so they are swept wherever
   they apply (matmul, reduce GAPOOL).
+- `MxFp8P` is the Quasar porting analog of `Bfp8_b`, the operand format
+  production models run matmul, eltwise binary and reduce on. Those three
+  families add it through `quasar_bfp8_analog()` as a regular row next to the
+  smoke pair, so it pairs with the WH/BH `Bfp8_b` rows of the same op.
 
 The `quasar_mx_smoke` docstring in `helpers/param_config.py` has the full
 reasoning.

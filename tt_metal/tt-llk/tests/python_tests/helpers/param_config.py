@@ -532,6 +532,11 @@ def quasar_mx_smoke(
     register formats that change the math format and the per-tile MVMUL sequence, so
     they are swept wherever they apply (matmul, reduce GAPOOL).
 
+    MxFp8P is the other exception, in the matmul, eltwise binary and reduce families
+    only (@ref quasar_bfp8_analog). It is the Quasar porting analog of Bfp8_b, the
+    operand format production models run these ops on, so those sweeps carry it as a
+    regular row that pairs with the WH/BH Bfp8_b rows.
+
     Parameters:
     input_format (DataFormat): MX format to feed from L1, or the L1 input paired with
         an MX output when the test's MX coverage is on the pack side.
@@ -541,6 +546,20 @@ def quasar_mx_smoke(
         input_output_formats() product.
     """
     return [InputOutputFormat(input_format, output_format)]
+
+
+def quasar_bfp8_analog() -> List[InputOutputFormat]:
+    """
+    The MxFp8P -> Float16_b row of a Quasar matmul, eltwise binary or reduce sweep.
+
+    Quasar has no Bfp8_b. MxFp8P is its porting analog, so this row stands in for the
+    production Bfp8_b math rows and pairs with the WH/BH Bfp8_b rows of the same op.
+    It sits beside the @ref quasar_mx_smoke pair, not in place of it.
+
+    Returns:
+    List[InputOutputFormat]: a one-element list, ready to concatenate onto a format list.
+    """
+    return [InputOutputFormat(DataFormat.MxFp8P, DataFormat.Float16_b)]
 
 
 def generate_combination(formats: List[Tuple[DataFormat]]) -> List[FormatConfig]:
