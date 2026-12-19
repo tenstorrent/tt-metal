@@ -71,6 +71,12 @@ class TtLfm25VlModel(Transformer):
             if not layer.is_attention_layer:
                 layer.conv.reset_conv_state(batch_indices)
 
+    def set_prefill_valid_lens(self, valid_lens):
+        """Tell every ShortConv layer the real prompt length of each slot about to be prefilled."""
+        for layer in self.layers:
+            if not layer.is_attention_layer:
+                layer.conv.set_prefill_valid_len(valid_lens)
+
     def encode_vision_embeddings_from_pixels(
         self,
         pixel_values: torch.Tensor,
@@ -262,20 +268,39 @@ class Lfm25VlMultimodalGenerator(Generator):
         **kwargs,
     ):
         kwargs = self._prepare_multimodal_prefill_kwargs(**kwargs)
-        return super().prefill_forward_text(
-            tokens,
-            page_table=page_table,
-            kv_cache=kv_cache,
-            prompt_lens=prompt_lens,
-            empty_slots=empty_slots,
-            enable_trace=enable_trace,
-            model_id_warmup=model_id_warmup,
-            sampling_params=sampling_params,
-            start_pos=start_pos,
-            return_hidden_states=return_hidden_states,
-            warmup_prefill=warmup_prefill,
-            **kwargs,
-        )
+        lengths_by_slot = {}
+        if prompt_lens is not None:
+            slots = empty_slots if empty_slots is not None else range(len(prompt_lens))
+            lengths_by_slot = {slot: int(length) for slot, length in zip(slots, prompt_lens)}
+        previous_lengths = getattr(self, "_prefill_lengths_by_slot", {})
+        self._prefill_lengths_by_slot = lengths_by_slot
+        try:
+            self._set_short_conv_prefill_lengths(lengths_by_slot)
+            return super().prefill_forward_text(
+                tokens,
+                page_table=page_table,
+                kv_cache=kv_cache,
+                prompt_lens=prompt_lens,
+                empty_slots=empty_slots,
+                enable_trace=enable_trace,
+                model_id_warmup=model_id_warmup,
+                sampling_params=sampling_params,
+                start_pos=start_pos,
+                return_hidden_states=return_hidden_states,
+                warmup_prefill=warmup_prefill,
+                **kwargs,
+            )
+        finally:
+            # Warmup can re-enter this method with synthetic prompt lengths.
+            self._prefill_lengths_by_slot = previous_lengths
+            self._set_short_conv_prefill_lengths(previous_lengths)
+
+    def _set_short_conv_prefill_lengths(self, lengths_by_slot):
+        for model_id, model in enumerate(self.model):
+            per_model = model.args.max_batch_size
+            model.set_prefill_valid_lens(
+                {s % per_model: n for s, n in lengths_by_slot.items() if s // per_model == model_id}
+            )
 
     def prefill_forward(
         self,
