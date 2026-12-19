@@ -678,6 +678,13 @@ def router_pre(logits, zero, bias, beta=1.0, threshold=20.0):
     ``rank = add(score, bias)`` as ONE program (one core per tile; draft_kernels/rp_compute.cpp runs the stock programs' LLK calls).
     logits: fp32 TILE [1,1,T,E] (the gate matmul), zero / bias: fp32 TILE [1,1,1,E] -> (score, rank) fp32 TILE in the logits' memory config.
     """
+    io, prog, out = router_pre_desc(logits, zero, bias, beta, threshold)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def router_pre_desc(logits, zero, bias, beta=1.0, threshold=20.0, core_base=0):
+    """router_pre as (io tensors, ProgramDescriptor, (score, rank)) without running it; ``core_base``: index of its first core."""
     import struct
 
     assert router_pre_ok(logits, zero, bias)
@@ -689,7 +696,7 @@ def router_pre(logits, zero, bias, beta=1.0, threshold=20.0):
     score = ttnn.allocate_tensor_on_device(shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, mc)
     rank = ttnn.allocate_tensor_on_device(shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, mc)
     grid = mesh.compute_with_storage_grid_size()
-    cores = [(t % grid.x, t // grid.x) for t in range(Et)]
+    cores = [((core_base + t) % grid.x, (core_base + t) // grid.x) for t in range(Et)]
     core_set = _crs(cores)
     rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for t, (cx, cy) in enumerate(cores):
@@ -730,10 +737,17 @@ def router_pre(logits, zero, bias, beta=1.0, threshold=20.0):
     )
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
     prog.custom_program_hash = _hash(
-        0xD0A, E, beta, threshold, tuple(_acc(logits)), tuple(_acc(zero)), tuple(_acc(bias)), tuple(_acc(score))
+        0xD0A,
+        E,
+        beta,
+        threshold,
+        tuple(_acc(logits)),
+        tuple(_acc(zero)),
+        tuple(_acc(bias)),
+        tuple(_acc(score)),
+        *((("base", core_base),) if core_base else ()),
     )
-    ttnn.generic_op([logits, zero, bias, score, rank], prog)
-    return score, rank
+    return [logits, zero, bias, score, rank], prog, (score, rank)
 
 
 def conf_quant_ok(conf, R):
@@ -1800,6 +1814,36 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
     or fp32 ROW_MAJOR with ``out_rm``): the stock ``ttnn.matmul(x, w, program_config=<1D mcast, in0_block_w=bw>,
     compute_kernel_config=<fidelity, fp32_dest_acc_en=fp32, packer_l1_acc=l1acc>, dtype=out_dtype)`` bit for bit.
     """
+    io, prog, out = xmm_desc(x, w, bw, fidelity, fp32, l1acc, out_dtype, out_rm, memory_config, nt)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def xmm_rows(x, w, nt=None):
+    """grid rows one xmm program of x @ w occupies"""
+    p = _xmm_plan(x.device(), int(x.shape[3]), int(w.shape[3]), w.dtype, True, ttnn.float32, nt)
+    return p["rows"]
+
+
+def xmm_desc(
+    x,
+    w,
+    bw,
+    fidelity,
+    fp32=True,
+    l1acc=True,
+    out_dtype=ttnn.float32,
+    out_rm=False,
+    memory_config=None,
+    nt=None,
+    row0=0,
+    wait=None,
+    sig=None,
+):
+    """xmm as (io tensors, ProgramDescriptor, out) without running it; ``row0``: first grid row of its core rectangle.
+    Chains (tt/fzd.py): ``wait`` = (semaphore id, count): the sender cores read x only after that many counts (the semaphore is
+    added on this rectangle); ``sig`` = (semaphore id, [(noc x, noc y)]): every active core counts there once its output tiles
+    are written and read back."""
     mesh = x.device()
     T, K, N = int(x.shape[2]), int(x.shape[3]), int(w.shape[3])
     p = _xmm_plan(mesh, K, N, w.dtype, fp32, out_dtype, nt)
@@ -1819,7 +1863,7 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
     RING = D + 2
     S = max(1, min(_xmm_int("DSV41_XMM_SENDERS", 4), C, KT))
     S = -(-KT // -(-KT // S))  # every sender holds at least one page
-    cores = [(cx, cy) for cy in range(rows) for cx in range(gx)]
+    cores = [(cx, cy) for cy in range(row0, row0 + rows) for cx in range(gx)]
     NC = len(cores)
     core_set = _crs(cores)
     mem = memory_config or ttnn.DRAM_MEMORY_CONFIG
@@ -1827,8 +1871,8 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, N]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, mem)
     else:
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, N]), out_dtype, ttnn.TILE_LAYOUT, mesh, mem)
-    c0 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
-    c1 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(gx - 1, rows - 1))
+    c0 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, row0))
+    c1 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(gx - 1, row0 + rows - 1))
     per = -(-KT // S)
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, (cx, cy) in enumerate(cores):
@@ -1838,7 +1882,9 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
         p0 = i * per if s_on else 0
         npg = max(0, min(per, KT - p0)) if s_on else 0
         rt_r[cx][cy] = [n0, nv]
-        rt_w[cx][cy] = [i + 1 if s_on else 0, p0, npg, c0.x, c0.y, c1.x, c1.y, n0, nv]
+        rt_w[cx][cy] = [i + 1 if s_on else 0, p0, npg, c0.x, c0.y, c1.x, c1.y, n0, nv] + (
+            [len(sig[1])] + [v for xy in sig[1] for v in xy] if sig else []
+        )
         rt_c[cx][cy] = [nv]
     IN0, IN1, PART, OUT = 0, 1, 2, 3
     ptb = _xmm_tb(part_dt)
@@ -1857,6 +1903,11 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
         ttnn.ReaderConfigDescriptor(),
         [w.buffer_address()],
     )
+    defs = []
+    if wait:
+        defs += [("FZ_WAIT", "1"), ("FZ_WAIT_SEM", str(wait[0])), ("FZ_WAIT_N", str(wait[1]))]
+    if sig:
+        defs += [("FZ_SIG", "1"), ("FZ_SIG_SEM", str(sig[0]))]
     writer = _kernel(
         f"{KDIR}/xmm_writer.cpp",
         core_set,
@@ -1864,6 +1915,7 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
         rt_w,
         ttnn.WriterConfigDescriptor(),
         [x.buffer_address(), out.buffer_address()],
+        defines=defs,
     )
     cc = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=bool(fp32), math_approx_mode=False)
     if fp32 and part_dt == ttnn.float32:
@@ -1875,7 +1927,8 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
     )
     prog = ttnn.ProgramDescriptor(
         kernels=[reader, writer, compute],
-        semaphores=[ttnn.SemaphoreDescriptor(id=s, core_ranges=core_set, initial_value=0) for s in range(S)],
+        semaphores=[ttnn.SemaphoreDescriptor(id=s, core_ranges=core_set, initial_value=0) for s in range(S)]
+        + ([ttnn.SemaphoreDescriptor(id=wait[0], core_ranges=core_set, initial_value=0)] if wait else []),
         cbs=cbs,
     )
     prog.custom_program_hash = _hash(
@@ -1899,9 +1952,22 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
         tuple(_acc(x)),
         tuple(_acc(w)),
         tuple(_acc(out)),
+        *((("row0", row0),) if row0 else ()),
+        *((("chain", tuple(wait or ()), (sig[0], len(sig[1])) if sig else ()),) if (wait or sig) else ()),
     )
-    ttnn.generic_op([x, w, out], prog)
-    return out
+    return [x, w, out], prog, out
+
+
+def xmm_layout(x, w, nt=None, row0=0):
+    """(active cores C, sender count S, logical cores of the rectangle) of xmm_desc(x, w, .., nt, row0): what a chain needs to
+    count and to signal"""
+    mesh = x.device()
+    K, N = int(x.shape[3]), int(w.shape[3])
+    p = _xmm_plan(mesh, K, N, w.dtype, True, ttnn.float32, nt)
+    KT, C, gx, rows = p["KT"], p["C"], p["gx"], p["rows"]
+    S = max(1, min(_xmm_int("DSV41_XMM_SENDERS", 4), C, KT))
+    S = -(-KT // -(-KT // S))
+    return C, S, [(cx, cy) for cy in range(row0, row0 + rows) for cx in range(gx)]
 
 
 def xmm_try(tag, x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_rm=False, memory_config=None):

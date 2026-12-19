@@ -443,7 +443,10 @@ class DSV41Layer:
                     ttnn.deallocate(hcm)
                     _MC.LAST_COMPACT = None
             else:
-                part = tp.forward(h)
+                ffn = getattr(self, "fzd_ffn_front", None)  # (DraftLayer, DSV41_FZD_FFN)
+                part = ffn(h) if ffn is not None and forced_routing is None else None
+                if part is None:
+                    part = tp.forward(h)
             # this column's slice of the shared expert; summed with the routed partial by the MoE reduce_scatter
             mark("shared_expert_tp")
             _ft_moe = (

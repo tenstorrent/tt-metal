@@ -392,7 +392,8 @@ class DraftMoEBlock:
         return _DF.flag("DSV41_FUSE_TAIL_DRAFT_T")
 
     def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None, ft_defer=False):
-        w, idx = self.gate.forward(tt_x_gate)
+        pre = self.__dict__.pop("_fzd_wi", None)  # (DSV41_FZD_FFN: the router already ran beside the shared expert)
+        w, idx = pre if pre is not None else self.gate.forward(tt_x_gate)
         if idx.dtype != ttnn.uint16:
             idx = ttnn.typecast(idx, ttnn.uint16)
         if idx.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -432,6 +433,14 @@ class DraftLayer(DSV41Layer):
     def forward(self, *args, **kwargs):
         with _FZD.stage():
             return super().forward(*args, **kwargs)
+
+    def fzd_ffn_front(self, h):
+        """DSV41_FZD_FFN: the shared-expert partial, with the router's (w, idx) left for this stage's MoE forward; None = stock path"""
+        r = _FZD.ffn_front(self.shared_tp, self.moe, h)
+        if r is None:
+            return None
+        part, self.moe._fzd_wi = r
+        return part
 
     def view_users(self, attention_view, moe_view, T_d):
         """The same stage (weights, mHC, shared expert) for T_d = 5 Ub draft rows: its own attention view and MoE view (batch T_d)."""
@@ -603,7 +612,9 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         T = self.T
         c = _DF.post_concat_tiles(o, st["Ch"], st["nSh"], T, NH)
         ttnn.deallocate(o)
-        part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
+        part = _FZD.wo_pair(self, c)
+        if part is None:
+            part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
         if getattr(
             self, "_ft_defer", False
         ):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)

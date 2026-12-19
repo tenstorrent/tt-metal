@@ -20,6 +20,9 @@ class FakeMesh:
     def compute_with_storage_grid_size(self):
         return ttnn.CoreCoord(self.x, self.y)
 
+    def worker_core_from_logical_core(self, c):
+        return ttnn.CoreCoord(c.x + 1, c.y + 2)
+
 
 class FakeT:
     def __init__(self, md, shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, addr=0x1000):
@@ -146,9 +149,16 @@ def _jobs(prog):
         for r in k.core_ranges.ranges():
             for x in range(r.start.x, r.end.x + 1):
                 for y in range(r.start.y, r.end.y + 1):
-                    rts.append(tuple(k.runtime_args[x][y]))
+                    rts.append(_rt(k, x, y))
         out[(str(k.kernel_source), tuple(k.compile_time_args))] = sorted(rts)
     return out
+
+
+def _rt(k, x, y):
+    try:
+        return tuple(k.runtime_args[x][y])
+    except IndexError:  # a kernel without per-core runtime args
+        return ()
 
 
 @pytest.mark.parametrize("T", [4, 8, 10, 12, 16, 20])
@@ -236,3 +246,117 @@ def test_lane_gate(env, drafter):
     env.setenv("DSV41_FZD_LANE", "1")
     res.shape = [20, 1, 4, 5120]  # T > 16: the lane program does not apply
     assert call() is None
+
+
+def _shift_rt(prog, mesh, dy):
+    """runtime args of the xmm writer with the multicast rectangle moved back by dy rows (the only core-dependent values)"""
+    out = {}
+    for k in prog.kernels:
+        rts = []
+        for r in k.core_ranges.ranges():
+            for x in range(r.start.x, r.end.x + 1):
+                for y in range(r.start.y, r.end.y + 1):
+                    a = list(_rt(k, x, y))
+                    if "xmm_writer" in str(k.kernel_source):
+                        a[4] -= dy
+                        a[6] -= dy
+                    rts.append((x, y - dy, tuple(a)))
+        out[(str(k.kernel_source), tuple(k.compile_time_args))] = sorted(rts)
+    return out
+
+
+@pytest.mark.parametrize("N,wdt", [(576, ttnn.bfloat8_b), (128, ttnn.bfloat16), (5120, ttnn.bfloat8_b)])
+def test_xmm_desc_rows_same_jobs(env, N, wdt):
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+    K = 288 if N == 5120 else 5120
+    x = FakeT(md, [1, 1, 10, K])
+    w = FakeT(md, [1, 1, K, N], dtype=wdt)
+    io0, p0, _ = DF.xmm_desc(x, w, 1, ttnn.MathFidelity.HiFi4, True, False, ttnn.bfloat16)
+    rows = DF.xmm_rows(x, w)
+    io1, p1, _ = DF.xmm_desc(x, w, 1, ttnn.MathFidelity.HiFi4, True, False, ttnn.bfloat16, row0=10 - rows)
+    assert _shift_rt(p0, md, 0) == _shift_rt(p1, md, 10 - rows)
+    assert {c[1] for c in _cores(p0)} == set(range(rows)) and {c[1] for c in _cores(p1)} == set(range(10 - rows, 10))
+    assert [s.id for s in p0.semaphores] == [s.id for s in p1.semaphores]
+
+
+def test_glue_descs_offset_same_jobs(env):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fused_swiglu_glue as SG
+    from models.demos.blackhole.deepseek_v41_flash.tt import router_select as RS
+
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(RS, "_acc", lambda t: [7])
+    env.setattr(ttnn, "TensorAccessorArgs", lambda t: type("A", (), {"get_compile_time_args": lambda self: [7]})())
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+    gu = FakeT(md, [1, 1, 10, 576])
+    a = SG.swiglu_glue_desc(gu, 288, 10.0)[1]
+    b = SG.swiglu_glue_desc(gu, 288, 10.0, core_base=30)[1]
+    assert _jobs(a) == _jobs(b) and len(_cores(a)) == SG.swiglu_glue_ncores(10, 288) == 9
+    assert min(y * 13 + x for x, y in _cores(b)) == 30
+    rank = FakeT(md, [1, 1, 10, 128], dtype=ttnn.float32)
+    a = RS.router_select_desc(rank, rank, 3, 1e-20, 1.5)[1]
+    b = RS.router_select_desc(rank, rank, 3, 1e-20, 1.5, core_base=91)[1]
+    assert _jobs(a) == _jobs(b) and len(_cores(b)) == 10 and min(y * 13 + x for x, y in _cores(b)) == 91
+    env.setattr(DF, "router_pre_ok", lambda *a: True)
+
+    class L(FakeT):
+        def memory_config(self):
+            return ttnn.L1_MEMORY_CONFIG
+
+    lg = L(md, [1, 1, 10, 128], dtype=ttnn.float32)
+    z = FakeT(md, [1, 1, 1, 128], dtype=ttnn.float32)
+    a = DF.router_pre_desc(lg, z, z)[1]
+    b = DF.router_pre_desc(lg, z, z, core_base=9)[1]
+    assert _jobs(a) == _jobs(b) and len(_cores(b)) == 4 and min(y * 13 + x for x, y in _cores(b)) == 9
+
+
+def test_ffn_front_off_paths(env):
+    md = FakeMesh()
+    assert FZD.ffn_front(None, None, FakeT(md, [1, 1, 10, 5120])) is None  # DSV41_FZD off
+    env.setenv("DSV41_FZD", "1")
+    assert FZD.ffn_front(None, None, FakeT(md, [1, 1, 10, 5120])) is None  # DSV41_FZD_FFN defaults to off
+    env.setenv("DSV41_FZD_FFN", "1")
+
+    class TP:
+        pc1 = None
+
+    class G:
+        gate = None
+
+    assert FZD.ffn_front(TP(), G(), FakeT(md, [1, 1, 10, 5120])) is None  # no 1D config: stock path
+
+
+def test_xmm_pair_chain(env):
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+    env.setattr(ttnn, "deallocate", lambda t: None)
+    ran = []
+    env.setattr(ttnn, "generic_op", lambda io, prog: ran.append((list(io), prog)))
+    x = FakeT(md, [1, 1, 32, 4608])
+    wa, wb = FakeT(md, [1, 1, 4608, 1024], ttnn.bfloat8_b), FakeT(md, [1, 1, 1024, 5120], ttnn.bfloat8_b)
+    cfg = (2, ttnn.MathFidelity.HiFi4, True, False)
+    out = FZD.xmm_pair(x, wa, cfg, ttnn.bfloat16, wb, cfg, ttnn.bfloat16)
+    assert out is not None and out.shape == [1, 1, 32, 5120] and len(ran) == 1
+    prog = ran[0][1]
+    wr = [k for k in prog.kernels if "xmm_writer" in str(k.kernel_source)]
+    assert len(wr) == 2
+    d0, d1 = dict(wr[0].defines), dict(wr[1].defines)
+    assert d0["FZ_SIG"] == "1" and d0["FZ_SIG_SEM"] == str(FZD.CHAIN_SEM) and "FZ_WAIT" not in d0
+    C1, _, cores1 = DF.xmm_layout(x, wa)
+    assert d1["FZ_WAIT_SEM"] == str(FZD.CHAIN_SEM) and d1["FZ_WAIT_N"] == str(C1) and "FZ_SIG" not in d1
+    r1 = DF.xmm_rows(x, wa)
+    mid = FakeT(md, [1, 1, 32, 1024])
+    _, S2, cores2 = DF.xmm_layout(mid, wb, row0=r1)
+    want = [(cx + 1, cy + 2) for cx, cy in cores2[:S2]]  # FakeMesh: noc = logical + (1, 2)
+    for cx, cy in cores1:
+        a = list(_rt(wr[0], cx, cy))
+        assert a[9] == S2 and [(a[10 + 2 * i], a[11 + 2 * i]) for i in range(S2)] == want
+    assert sum(1 for s in prog.semaphores if s.id == FZD.CHAIN_SEM) == 1
+    assert not set(cores1) & set(cores2) and _cores(prog) == set(cores1) | set(cores2)
+    assert (
+        FZD.xmm_pair(x, wa, cfg, ttnn.bfloat16, FakeT(md, [1, 1, 1024, 5120 * 8], ttnn.bfloat8_b), cfg, ttnn.bfloat16)
+        is None
+    )

@@ -85,8 +85,14 @@ def applies(gu, ic, out_dtype):
         return False
 
 
-def _cores(grid_x, n):
-    """n cores in row-major order as at most two rectangles (few core ranges keep the launch cheap)."""
+def _cores(grid_x, n, base=0):
+    """n cores in row-major order as at most two rectangles (few core ranges keep the launch cheap); ``base``: first core index
+    (not 0: any core set, from tt/fzd.py)."""
+    if base:
+        from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import _merged_set
+
+        cores = [((base + i) % grid_x, (base + i) // grid_x) for i in range(n)]
+        return cores, _merged_set(cores)
     cores = [(i % grid_x, i // grid_x) for i in range(n)]
     full, rem = divmod(n, grid_x)
     ranges = []
@@ -111,6 +117,17 @@ def _kernel(name, core_set, ct, rt, cfg):
 
 def swiglu_glue(gu, ic, limit):
     """gu [1, 1, T, 2*ic] bf16 TILE DRAM (the gate | up linear output) -> act [1, 1, T, ic] bf16 TILE DRAM."""
+    io, prog, out = swiglu_glue_desc(gu, ic, limit)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def swiglu_glue_ncores(T, ic):
+    return len(plan(T, ic)[2])
+
+
+def swiglu_glue_desc(gu, ic, limit, core_base=0):
+    """swiglu_glue as (io tensors, ProgramDescriptor, out) without running it; ``core_base``: index of its first core in the row-major grid."""
     mesh = gu.device()
     T = int(gu.shape[2])
     half_w, n_out, per = plan(T, ic)
@@ -118,7 +135,7 @@ def swiglu_glue(gu, ic, limit):
         ttnn.Shape([1, 1, T, ic]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     grid = mesh.compute_with_storage_grid_size()
-    cores, core_set = _cores(grid.x, len(per))
+    cores, core_set = _cores(grid.x, len(per), core_base)
     # one RuntimeArgs object per kernel (a shared object writes out of bounds for kernels on other core groups)
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (x, y), (start, n) in zip(cores, per):
@@ -156,7 +173,7 @@ def swiglu_glue(gu, ic, limit):
     # every program input except runtime-arg VALUES (re-applied from this descriptor on a cache hit): compile-time args (tile
     # geometry, accessors, limit bits) and the core split
     prog.custom_program_hash = (_TAG << 40) | (
-        hash((tuple(ct_rd), tuple(ct_wr), tuple(ct_cp), n_out, len(per), grid.x)) & ((1 << 40) - 1)
+        hash((tuple(ct_rd), tuple(ct_wr), tuple(ct_cp), n_out, len(per), grid.x, *((core_base,) if core_base else ())))
+        & ((1 << 40) - 1)
     )
-    ttnn.generic_op([gu, out], prog)
-    return out
+    return [gu, out], prog, out
