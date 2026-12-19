@@ -33,6 +33,8 @@ WORKER_L1=${WORKER_L1:-1394752}                # 1460288 - 64 KB: kernel-config 
 # DEVICE_TOP_K=32 would set a default top_k for every request without one: an approximation, NOT shipped as default.
 DEVICE_TOP_K=${DEVICE_TOP_K:-}                 # e.g. 32
 GEN_CONFIG=${GEN_CONFIG:-}                     # e.g. '{"temperature":1.0,"top_p":1.0,"min_p":0.005}' (card recipe as server default)
+TT_EXTRA=${TT_EXTRA:-}                         # extra plugin tt keys, each with a trailing comma, e.g. '"decode_interleave_enabled":false,'
+
 
 export HF_HOME=${HF_HOME:-$ROOT/hf} HF_HUB_OFFLINE=1 MESH_DEVICE=P300x2
 export VLLM_SERVER_DEV_MODE=1                  # POST /reset_prefix_cache for cold-vs-warm checks
@@ -57,7 +59,7 @@ ARGS=(--served-model-name "$SERVED_NAME" --host "$HOST" --port "$PORT"
   --block-size "$BLOCK_SIZE" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_NUM_SEQS"
   --max-num-batched-tokens "$MAX_BATCHED_TOKENS" --enable-chunked-prefill
   --async-scheduling --enable-prompt-tokens-details
-  --additional-config "{\"tt\":{${TRACE_MODE}\"sample_on_device_mode\":\"all\",\"trace_region_size\":$TRACE_REGION,\"l1_small_size\":$L1_SMALL,\"worker_l1_size\":$WORKER_L1}}")
+  --additional-config "{\"tt\":{${TRACE_MODE}${TT_EXTRA}\"sample_on_device_mode\":\"all\",\"trace_region_size\":$TRACE_REGION,\"l1_small_size\":$L1_SMALL,\"worker_l1_size\":$WORKER_L1}}")
 # Parsers (card setting: both mistral + auto tool choice). With a grammar-capable tekken tokenizer vLLM 0.32.0's mistral
 # parser attaches a llguidance grammar to EVERY chat request, which the plugin routes to host sampling unless the model
 # declares supports_device_grammar (README, "Grammar problem"). Set REASONING_PARSER/TOOL_PARSER empty to compare.
