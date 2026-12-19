@@ -10,8 +10,8 @@
 //             SFPI passes per column from 5 compact coefficient tiles (h_res rows 0..3, h_post: element (t, c) =
 //             coefficient 2 (c / 16) + c % 2 of row t; bit-identical to mode 0; the bf16 rounding in the pass, as
 //             typecast_tile's integer steps), the sums of squares as SFPI passes over 7 tiles: the new stream tiles to
-//             CB_OUT2 (DRAM) and CB_SKEEP (the statistics, then kept for M); the partials to CB_PART (the writer sends
-//             them to the row's leader).
+//             CB_OUT2 (DRAM), CB_SN (the statistics) and CB_SKEEP (kept for M); the partials to CB_PART (the writer
+//             sends them to the row's leader).
 //   C(i - 1)  leader only: the NQ chunks' partials (gathered in CB_GP) summed in chunk order, the lanes folded, the
 //             coefficients (compute_mhc_fincoef.cpp, verbatim): h_pre | h_post (CB_HP) and the Sinkhorn logits
 //             (CB_HR); the writer sends h_pre to the group.
@@ -176,7 +176,8 @@ constexpr uint32_t CB_X = get_compile_time_arg_val(0);
 constexpr uint32_t CB_Y = get_compile_time_arg_val(1);
 constexpr uint32_t CB_COL = get_compile_time_arg_val(2);
 constexpr uint32_t CB_PHI = get_compile_time_arg_val(3);
-// compile-time args 4 and 11 unused
+constexpr uint32_t CB_SN = get_compile_time_arg_val(4);
+// compile-time arg 11 unused
 constexpr uint32_t CB_OUT2 = get_compile_time_arg_val(5);
 constexpr uint32_t CB_PART = get_compile_time_arg_val(6);
 constexpr uint32_t N = get_compile_time_arg_val(7);
@@ -286,29 +287,14 @@ FORCE_INLINE void sumsq_batches() {
     }
 }
 
-// the statistics read the unit's new tiles behind the `kept` earlier units still in CB_SKEEP
-template <uint32_t TOTAL, uint32_t BATCH, uint32_t K0>
-FORCE_INLINE void sumsq_kept(uint32_t off) {
-    if constexpr (K0 < TOTAL) {
-        constexpr uint32_t NT = (TOTAL - K0 < BATCH) ? TOTAL - K0 : BATCH;
-        copy_init(CB_SKEEP);
-        for (uint32_t t = 0; t < NT; ++t) {
-            copy_tile(CB_SKEEP, off + K0 + t, 1 + t);
-        }
-        constexpr int CODE = 2 * NT + (K0 == 0 ? 1 : 0);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_sumsq_sfpu<CODE>, 0,
-                                               VectorMode::RC_custom)));
-        sumsq_kept<TOTAL, BATCH, K0 + NT>(off);
-    }
-}
-
-FORCE_INLINE void stage_post(uint32_t kept) {
+FORCE_INLINE void stage_post() {
     DeviceZoneScopedN("MB-P");
-    CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbo(CB_OUT2), cbp(CB_PART), cbk(CB_SKEEP);
+    // (the statistics read their own copy CB_SN: a unit behind the kept ones in the CB_SKEEP ring may wrap)
+    CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbsn(CB_SN), cbo(CB_OUT2), cbp(CB_PART), cbk(CB_SKEEP);
     reconfig_data_format(CB_X, CB_X);
     pack_reconfig_data_format(CB_OUT2);
     cbcol.wait_front(N + 1);
+    cbsn.reserve_back(KC);
     cbk.reserve_back(KC);
     for (uint32_t cl = 0; cl < CC; ++cl) {
         cbx.wait_front(N);
@@ -320,6 +306,7 @@ FORCE_INLINE void stage_post(uint32_t kept) {
         tile_regs_wait();
         for (uint32_t o = 0; o < 2; ++o) {
             pack_tile(o, CB_OUT2);
+            pack_tile<true>(o, CB_SN, o * CC + cl);
             pack_tile<true>(o, CB_SKEEP, o * CC + cl);
         }
         tile_regs_release();
@@ -329,6 +316,7 @@ FORCE_INLINE void stage_post(uint32_t kept) {
         tile_regs_wait();
         for (uint32_t o = 2; o < N; ++o) {
             pack_tile(o, CB_OUT2);
+            pack_tile<true>(o, CB_SN, o * CC + cl);
             pack_tile<true>(o, CB_SKEEP, o * CC + cl);
         }
         tile_regs_release();
@@ -336,25 +324,25 @@ FORCE_INLINE void stage_post(uint32_t kept) {
         cbx.pop_front(N);
         cby.pop_front(1);
     }
+    cbsn.push_back(KC);
     cbk.push_back(KC);
     cbcol.pop_front(N + 1);
 
-    const uint32_t off = kept * KC;
-    cbk.wait_front(off + KC);
+    cbsn.wait_front(KC);
     cbp.reserve_back(U);
     pack_reconfig_data_format(CB_OUT2, CB_PART);
     tile_regs_acquire();
-    sumsq_kept<KC, 7, 0>(off);
+    sumsq_batches<CB_SN, KC, 7, 0>();
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(D_ACC, CB_PART, 0);
     tile_regs_release();
-    reconfig_data_format_srca(CB_SKEEP, CB_PHI);
+    reconfig_data_format_srca(CB_SN, CB_PHI);
     tile_regs_acquire();
-    matmul_init(CB_SKEEP, CB_PHI);
+    matmul_init(CB_SN, CB_PHI);
     for (uint32_t k = 0; k < KC; ++k) {
         for (uint32_t w = 0; w < WT; ++w) {
-            matmul_tiles(CB_SKEEP, CB_PHI, off + k, k * WT + w, w);
+            matmul_tiles(CB_SN, CB_PHI, k, k * WT + w, w);
         }
     }
     tile_regs_commit();
@@ -365,6 +353,7 @@ FORCE_INLINE void stage_post(uint32_t kept) {
     tile_regs_release();
     reconfig_data_format_srca(CB_PHI, CB_X);
     cbp.push_back(U);
+    cbsn.pop_front(KC);
 }
 
 // ---- C: compute_mhc_fincoef.cpp's row tile, verbatim (the NQ partials from one gathered block)
@@ -612,7 +601,7 @@ void kernel_main() {
     cbc.wait_front(NC);
     for (uint32_t i = 0; i < rows + 4; ++i) {
         if (i < rows) {
-            stage_post(i < 2 ? i : 2);  // rows i - 2, i - 1 still kept for M
+            stage_post();
         }
         if (i >= 1 && i - 1 < rows && (i - 1) % NQ == q) {
             stage_coef();
