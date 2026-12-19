@@ -1,4 +1,4 @@
-Current item: separate late expert precision from attention storage | started 2026-12-19 04:17:22 UTC | next: check first-exchange scores and full-context replay timings | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: compare scaled and unscaled QKV on identical long prefixes | started 2026-12-19 04:20:46 UTC | next: test exact four-column prefill and 108-worker placement | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2874,3 +2874,18 @@ Uninstrumented 1.793034 s, 2.465% useful FPU utilization. The second replay took
 | 42–47 | 652.410 | 276.550 | 93.137 | 75.076 | 61.164 | 586.319 | 77.732 | 178.291 | 2000.680 |
 
 </details>
+
+### Early ordering at 34ec99ec03c
+
+Six schedules and both complete prompts, .0770 device h. Mean KL / p95 KL / top-1 %. Changed sets are a count then the first visit and input index. The masked mixed12 schedule preserves expanded, compact and ordinary attention for 12, 24 and 12 visits respectively. Split24 has no compact stage. The scaled cases use power-of-two scaling and binary16 QKV. The final row uses ordinary signed BF16.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| mixed12_scaled_order6 | 0.00046033 / 0.00047508 / 100.00 | 0.00034039 / 0.00020776 / 100.00 | 84 at 36,8 | 0.0052848 / 0.0059383 / 99.34 | 1.1969e-06 / 5.1322e-06 / 100.00 | 343 at 25,712 |
+| mixed12_scaled_order12 | 0.00047102 / 0.00054575 / 100.00 | 0.00035337 / 0.00034979 / 100.00 | 117 at 26,293 | 0.0053202 / 0.0064589 / 99.25 | 1.0113e-06 / 3.1183e-06 / 100.00 | 351 at 25,712 |
+| split24_order6 | 0.0013333 / 0.0029888 / 99.64 | 0.00083478 / 0.0015325 / 99.77 | 359 at 24,346 | 0.040005 / 0.039695 / 96.81 | 7.5521e-06 / 8.9239e-06 / 100.00 | 1058 at 24,387 |
+| split24_order12 | 0.0010126 / 0.002235 / 100.00 | 0.00067772 / 0.0011389 / 100.00 | 324 at 24,346 | 0.041933 / 0.042886 / 97.00 | 7.3644e-06 / 9.9451e-06 / 100.00 | 1078 at 24,387 |
+| mixed12_scaled_router_order6 | 0.00054613 / 0.00093676 / 100.00 | 0.00044844 / 0.00077585 / 100.00 | 262 at 20,485 | 0.0051987 / 0.00535 / 99.16 | 1.2036e-06 / 4.3878e-06 / 100.00 | 331 at 25,712 |
+| mixed12_order6 | 0.00055938 / 0.00097651 / 100.00 | 0.00043109 / 0.00062726 / 100.00 | 217 at 20,485 | 0.0035357 / 0.00064343 / 99.53 | 1.3008e-07 / 6.3254e-07 / 100.00 | 118 at 36,8 |
+
+For mixed12 the six ordered visits with scaling improve short top-1 on the full SWE exchange by one position relative to twelve, with all scored reasoning predictions equal. The unscaled version reached 99.53% and moved the first changed set from visit 25 to 36 on SWE but from 36 to 20 on the 553-position input. Require the long continuation and independent histories to resolve this. Estimate .015 h setup and .065 h on device to time six and twelve ordered visits using the original projection representation. Compare to the corresponding scaled sweep and check exact suffix re-entry. Both use the same 48-plane capacity. At B1 the independent fix to SFPU replay in 065a1c2da10 passed nine comparisons and 72 exact rank snapshots (.0129 device h). The staged timing and hybrid adapter passed ten CPU tests and a mock sequence of a two-token prefill, one full reload and one resident step. An initial mock returned three-dimensional logits to the host interface, fixed by giving it the generator's required two-dimensional shape.
