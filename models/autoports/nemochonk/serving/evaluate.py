@@ -176,6 +176,8 @@ def harness(args, base):
         str(Path("server.json").resolve()),
     ]
     if args.task.startswith("gpqa"):
+        if getattr(args, "conversation_pool", False):
+            opts.extend(["--max-tokens", str(args.gpqa_cap)])
         if args.task == "gpqa198":
             # A preempted stream can wait for free pages and replay tens
             # of thousands of generated tokens before its next SSE event.
@@ -201,6 +203,8 @@ def harness(args, base):
 def task_defaults(args):
     """Apply task-specific settings only to omitted CLI options."""
     swe, science = args.task.startswith("swe"), args.task.startswith("gpqa")
+    if science:
+        args.gpqa_cap = gpqa.CONVERSATION_CAP if args.conversation_pool else gpqa.GENERATION_CAP
     if args.users is None:
         args.users = 8 if swe else 16 if science else 4
     if args.context is None:
@@ -251,8 +255,8 @@ def main():
         p.error("--swe-images applies only to SWE tasks")
     if args.task.startswith("swe") and not args.swe_python:
         p.error("Select the dedicated SWE interpreter with --swe-python")
-    if args.task.startswith("gpqa") and args.context <= gpqa.GENERATION_CAP:
-        p.error("GPQA needs input room plus the configured 65,536 output tokens")
+    if args.task.startswith("gpqa") and args.context <= args.gpqa_cap:
+        p.error(f"GPQA needs input room plus the configured {args.gpqa_cap:,} output tokens")
     notices = Path("steps.jsonl")
     if feature_flags(args) and not args.prefix_slots:
         p.error("Select --prefix-slots to enable model snapshots")
@@ -281,16 +285,16 @@ def main():
         # vLLM shortens max_tokens to fit the remaining context. Never
         # start a fixed workload unable to serve its requested output cap.
         lengths = gpqa_prompt_lengths(args.task)
-        required = max(lengths) + gpqa.GENERATION_CAP
+        required = max(lengths) + args.gpqa_cap
         if args.context < required:
             p.error(
-                f"{args.task} needs --context >= {required} for {max(lengths)} input and {gpqa.GENERATION_CAP} output tokens"
+                f"{args.task} needs --context >= {required} for {max(lengths)} input and {args.gpqa_cap} output tokens"
             )
         budget["gpqa_budget"] = dict(
             prompts=len(lengths),
             minimum_prompt=min(lengths),
             maximum_prompt=max(lengths),
-            max_tokens=gpqa.GENERATION_CAP,
+            max_tokens=args.gpqa_cap,
             minimum_context=required,
             option_seed=gpqa.OPTION_SEED,
         )

@@ -1,4 +1,4 @@
-Current item: Shrink T128 route lists and overlap W2 face reads | Started 2026-12-19T03:34:46Z | Next: Assess generation cap and pool on the GPQA cohort | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Pin and audit the extended GPQA cohort on the conversation server | Started 2026-12-19T03:36:59Z | Next: Recompute all token lengths and check profile equivalence | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2684,3 +2684,43 @@ at T128. Checked 506 synthetic and 28 recorded panels, 816
 delay schedules, 215 older bodies and all legal latent counts
 0–536 on 24 workers. Agent .35 h vs .50 estimated, integration
 .006 h, board budget .04 h. Prior direct B1 host tests 301+7.
+
+### GPQA generation headroom
+
+At 133/198 completions in 1797648519, 7 of 14 misses consumed
+65,536 tokens with no final answer. All seven had zero repeated
+24-grams. The pinned card specifies Max effort for its score
+tables but no GPQA cap. Do not replace answers or recompute the
+first score with retries. Freeze an additional full run at
+122,880 output on the conversation profile, which is BF16 with
+983,040 KV tokens and 131,072 context. The maximum of 198 input
+lengths in the native template is 2,831, so no clipping is
+required. Apply the same recipe to its paired GPQA-10. Keep
+the original fixed setup available with the standard profile.
+
+Sizing study .05 h estimated, .018 actual. First 135 completed
+jobs, including 18 ≥32K and 7 capped. Bootstrap 400 complete
+sets with replacement, seed 22171. Extend censored lengths
+using an exponential tail of mean 32768/ln(18/7) = 34,695
+tokens. This extrapolation excludes the unfinished requests
+and is for allocation only. Wall replay uses 1797647996 and
+1797648519's full-occupancy steps. With 16 users, median time
+1.12→1.29 h, p95 1.30→1.53 h. Peak live tokens p99 583,623
+→843,966. The extended load exceeds 589,312 in 154/400 and
+983,040 in 0/400. Estimated mean clipped count 10.4→2.0.
+The new comparison includes a server profile difference. Report
+both full sets independently with the actual cap counts and
+intervals. Allow .06 h engineering and 1.8 h for the full run.
+
+03:38 UTC. Extended GPQA wiring .017 h. Re-tokenized all
+10/198 prompts, maxima 263/2831. Existing manifests agree
+with both standard recipes. Two CPU tests initially failed
+because the helper sent an explicit cap with the standard
+task. Preserve that original command and only pass the new
+cap with the conversation pool. Tests now check both commands,
+including the cap and context guard. All 302 + 7 CPU tests
+pass. A synthetic manifest test rejected six individual
+corruptions to the recorded configuration. For the final
+extended runs use serving.release gpqa10 or gpqa198 with
+--profile conversation. Run all questions once at each cap
+on release settings and keep these runs distinct.

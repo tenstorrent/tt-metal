@@ -39,6 +39,7 @@ else:
     )
 
 GENERATION_CAP = 65536
+CONVERSATION_CAP = 122880
 OPTION_SEED = 20261202
 
 LEVELS = ("Easy undergraduate level", "Hard undergraduate level", "Hard graduate level", "Post-graduate level")

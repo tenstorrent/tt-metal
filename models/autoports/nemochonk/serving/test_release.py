@@ -39,6 +39,26 @@ class Release(unittest.TestCase):
         for action in (*release.GPQA, *release.SWE):
             self.assertEqual(release.options([action]).profile, "conversation" if action in release.SWE else "standard")
 
+    def test_gpqa_budget(self):
+        from .evaluate import task_defaults
+
+        for profile, cap in (("standard", 65536), ("conversation", 122880)):
+            for action in release.GPQA:
+                mod, command = release.command(release.options([action, "--profile", profile]))
+                obj = parsed(mod, command)
+                task_defaults(obj)
+                self.assertEqual(obj.gpqa_cap, cap)
+                self.assertLessEqual(2831 + obj.gpqa_cap, obj.context)
+                from . import evaluate
+
+                with patch.object(evaluate.subprocess, "run") as run:
+                    evaluate.harness(obj, "http://localhost:1")
+                cmd = run.call_args.args[0]
+                if profile == "conversation":
+                    self.assertEqual(cmd[cmd.index("--max-tokens") + 1], "122880")
+                else:
+                    self.assertNotIn("--max-tokens", cmd)
+
     def test_concurrent(self):
         opt = release.options(["accuracy", "--concurrent", "prior"])
         mod, cmd = release.command(opt)

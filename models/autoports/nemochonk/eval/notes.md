@@ -8,7 +8,7 @@ Both harnesses request Max reasoning, temperature 1.0, top-p 1.0, and min-p 0.00
 
 | Benchmark | Local setup | Card score |
 | --- | --- | --- |
-| GPQA-10 / GPQA-198 | One zero-shot chat request per problem, seeded option shuffle, strict final answer letter, 65,536 output-token cap, 120 s inactivity timeout on GPQA-10 and 1800 s on GPQA-198 | — |
+| GPQA-10 / GPQA-198 | One zero-shot chat request per problem, seeded option shuffle, strict final answer letter, 65,536 output tokens on standard or 122,880 on conversation, 120 s inactivity timeout on GPQA-10 and 1800 s on GPQA-198 | — |
 | SWE-easy / SWE-hard / SWE-10 / SWE-100 | mini-SWE-agent 2.4.6, native bash tool, SWE-bench verifier and image builder 4.1.0, Docker bridge network, 250 model turns, 16,384 tokens per reply, 1,800 s request timeout with at most two mini-SWE attempts, 60 s shell command timeout, two-hour container lifetime, 30-minute verifier timeout | — |
 
 Task manifests come from the run kit. GPQA Diamond uses [Idavidrein/gpqa](https://huggingface.co/datasets/Idavidrein/gpqa/tree/83022cefff930aea54f654c0b282e74b9eeda5c6) and SWE-bench uses the [pinned Verified dataset](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified/tree/c104f840cc67f8b6eec6f759ebc8b2693d585d4a). GPQA full has 52 easy undergraduate, 62 hard undergraduate, 82 hard graduate, 1 postgraduate, and 1 unrated question. Visible benchmark prompts can be recovered from GPQA task records, and verifier data and agent-visible problems are in separate SWE files. The scores include 95% Wilson intervals overall and by difficulty. The GPQA short set serves as a regression test for loops, corruption, and hangs.

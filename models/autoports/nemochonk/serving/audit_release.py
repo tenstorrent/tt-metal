@@ -67,6 +67,30 @@ def server_log(job):
     return dict(arg.split("=", 1) for arg in tokens[1:start]), tokens[start:]
 
 
+def check_gpqa(job, action):
+    from ..eval import gpqa
+    from ..eval.common import SAMPLING
+
+    manifest = json.loads((job / action.action / "manifest.json").read_text())
+    server = json.loads((job / "server.json").read_text())
+    compare(server, json.loads(manifest["server_config"]), "saved GPQA server")
+    budget = server["gpqa_budget"]
+    profile = release.PROFILES[action.profile]
+    cap = gpqa.CONVERSATION_CAP if action.profile == "conversation" else gpqa.GENERATION_CAP
+    compare(action.action, manifest["task_set"], "GPQA task set")
+    compare(profile.users, manifest["workers"], "GPQA concurrency")
+    compare(SAMPLING, manifest["sampling"], "GPQA sampling")
+    compare(gpqa.OPTION_SEED, manifest["option_seed"], "GPQA shuffle")
+    compare(gpqa.OPTION_SEED, budget["option_seed"], "GPQA recorded shuffle")
+    compare(cap, manifest["max_tokens"], "GPQA generation cap")
+    compare(cap, budget["max_tokens"], "GPQA server cap")
+    compare(int(action.action[4:]), budget["prompts"], "GPQA problem count")
+    compare(budget["prompts"], len(set(manifest["task_ids"])), "GPQA unique problems")
+    compare(budget["maximum_prompt"] + cap, budget["minimum_context"], "GPQA context budget")
+    if budget["minimum_context"] > profile.context:
+        raise ValueError("GPQA would be context limited")
+
+
 def check(job, plugin):
     job = job.resolve()
     rev, cmd = invocation(job)
@@ -98,6 +122,8 @@ def check(job, plugin):
         for field in ("MESH_DEVICE", "TT_MODEL_CLASS_OVERRIDES", "VLLM_PLUGINS", "VLLM_SERVER_DEV_MODE"):
             compare(env[field], actual[field], field)
     compare(worker(env), worker(actual), "model settings")
+    if action.action in release.GPQA:
+        check_gpqa(job, action)
     return (job.name, rev, action.profile, action.action, len(worker(actual)))
 
 

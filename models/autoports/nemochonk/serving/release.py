@@ -34,7 +34,7 @@ ACTIONS = {
     "stagger": ("conversation",),
     "turns": ("conversation",),
     **{key: ("conversation",) for key in SWE},
-    **{key: ("standard",) for key in GPQA},
+    **{key: ("standard", "conversation") for key in GPQA},
 }
 
 
