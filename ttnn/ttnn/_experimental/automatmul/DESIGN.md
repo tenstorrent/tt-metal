@@ -13782,8 +13782,14 @@ to a bf8_b / bf4_b output, `to_memory_config` to a sharded placement, `copy` int
 
 **C1 for the reduce-scatter.** A priced `matmul_reduce_scatter` whose x is not DRAM interleaved (L1 interleaved or
 sharded) takes the split path: its matmul reads x where it is (matmul_io), where the fused programs copied x to DRAM
-first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies. The all-gather's x copy (C1 for the AG) stays:
-the gather kernels read DRAM pages (GCL3's kernels).
+first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies.
+
+**C1 for the all-gather.** automatmul's gather kernels read DRAM-interleaved pages, so an x in L1 (interleaved) or
+width-sharded in L1 / DRAM (tt-metal's fused AG takes each: GCL4's probes) was copied to DRAM first. Now, with a weight
+read in place (natural K order), tt-metal's all_gather reads x where it is into G and automatmul's matmul follows (the
+split path; recorded in last_info io). A forced fused path, a prepared (K-permuted) weight and the debug hook
+CCL_XCONV=1 keep the copy. Its ABBA against tt-metal's fused AG on each placement decides whether the gather kernels
+must read x in place themselves (open until measured).
 
 **C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
 output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now
