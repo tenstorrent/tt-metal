@@ -56,8 +56,9 @@ class TtExpertInputs:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
-        # fp32, which holds every cache index exactly.
-        self.columns = upload(torch.arange(cache_len, dtype=torch.float32).expand(rows, -1))
+        # fp32, which holds every cache index exactly. Every query row sees the same columns, so one row is
+        # compared and broadcast over the rows.
+        self.columns = upload(torch.arange(cache_len, dtype=torch.float32)[None])
         self.gap_value = upload(gap_value)
 
     def __call__(self, positions: TtDecodePositions) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
@@ -68,8 +69,7 @@ class TtExpertInputs:
         )
         past_prefix = ttnn.ge(self.columns, prefix_len)
         ttnn.deallocate(prefix_len)
-        mask_fp32 = ttnn.multiply(past_prefix, self.gap_value)
+        # In L1: each of the flow's attention calls reads the whole mask once per KV head.
+        mask = ttnn.multiply(self.gap_value, past_prefix, dtype=ttnn.bfloat4_b, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(past_prefix)
-        mask = ttnn.typecast(mask_fp32, ttnn.bfloat4_b)
-        ttnn.deallocate(mask_fp32)
         return cos, sin, mask

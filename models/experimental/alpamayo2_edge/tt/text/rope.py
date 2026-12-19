@@ -49,21 +49,52 @@ def mrope_pair_tables(config, position_ids: torch.Tensor) -> tuple[torch.Tensor,
     return tuple(to_pair_order(t, config.head_dim) for t in mrope_cos_sin(config, position_ids))
 
 
-def host_prefill_tables(
-    config, position_ids: torch.Tensor, rows: int, chunk_rows: int
-) -> tuple[list[ttnn.Tensor], list[ttnn.Tensor]]:
-    """Each chunk's ``cos`` and each chunk's ``sin`` ``[1, 1, chunk rows, head_dim]`` of a ``rows``-row
-    prefill of prompt positions ``[3, prompt_len]``, on host; the padding rows rotate by angle zero."""
-    cos, sin = mrope_pair_tables(config, position_ids)
-    pad = rows - cos.shape[0]
-    cos = torch.nn.functional.pad(cos, (0, 0, 0, pad), value=1.0)
-    sin = torch.nn.functional.pad(sin, (0, 0, 0, pad))
+def prefill_table_cores(device) -> int:
+    """The cores a prefill chunk's rotary table is sharded over, a tile row each (``sharded_prefill_tables``)."""
+    grid = device.compute_with_storage_grid_size()
+    return grid.x * grid.y
 
-    def tiles(t, start, n):
-        return ttnn.from_torch(t[None, None, start : start + n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+def prefill_table_rows(chunk_rows: int, cores: int) -> int:
+    """A prefill chunk's rotary table rows: a tile row per core when the chunk has no more tile rows than
+    ``cores``, else the chunk's. The rotary op logs a coverage warning for a table longer than its input; it
+    reads only the input's rows."""
+    return cores * TILE if chunk_rows <= cores * TILE else chunk_rows
+
+
+def sharded_prefill_tables(device, cos: ttnn.Tensor, sin: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor] | None:
+    """Copies of a prefill chunk's ``cos`` and ``sin`` with a tile row on each core, in core order, when they
+    have a tile row per core (``prefill_table_rows``), else None. The rotary takes a table sharded so from each
+    core's own L1 instead of streaming it once per head."""
+    cores, table_rows, head_dim = prefill_table_cores(device), cos.shape[-2], cos.shape[-1]
+    if table_rows != cores * TILE:
+        return None
+    grid = device.compute_with_storage_grid_size()
+    shards = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shards, [TILE, head_dim], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    return ttnn.to_memory_config(cos, memory_config), ttnn.to_memory_config(sin, memory_config)
+
+
+def host_prefill_tables(
+    config, position_ids: torch.Tensor, rows: int, chunk_rows: int, device
+) -> tuple[list[ttnn.Tensor], list[ttnn.Tensor]]:
+    """Each chunk's ``cos`` and each chunk's ``sin`` ``[1, 1, prefill_table_rows, head_dim]`` of a ``rows``-row
+    prefill of prompt positions ``[3, prompt_len]`` for ``device``, on host; the rotary reads a chunk's rows from
+    row 0, and the padding rows rotate by angle zero."""
+    cos, sin = mrope_pair_tables(config, position_ids)
+    cores = prefill_table_cores(device)
+
+    def tiles(t, start, n, fill):
+        chunk = t[start : start + n]
+        chunk = torch.nn.functional.pad(chunk, (0, 0, 0, prefill_table_rows(n, cores) - chunk.shape[0]), value=fill)
+        return ttnn.from_torch(chunk[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
     spans = prefill_chunk_spans(rows, chunk_rows)
-    return [tiles(cos, *span) for span in spans], [tiles(sin, *span) for span in spans]
+    return [tiles(cos, *span, 1.0) for span in spans], [tiles(sin, *span, 0.0) for span in spans]
 
 
 class TtDecodeRope:

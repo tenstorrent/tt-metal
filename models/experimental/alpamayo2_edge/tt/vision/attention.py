@@ -7,8 +7,8 @@
 Each run of equally sized frames, up to that frame size's SDPA batch, is sliced out of
 the fused QKV rows and viewed as ``[frames, 1, frame_rows, qkv]``, a batch of frames that
 splits into heads and goes through dense SDPA, so each frame attends only within itself.
-A mask hides each frame's padded keys. SDPA writes the heads side by side, the layout the
-output projection reads.
+The keys and values carry the frame's patch count as their logical length, so SDPA masks the
+padded keys itself. SDPA writes the heads side by side, the layout the output projection reads.
 
 Heads are padded from ``head_dim`` to a whole number of tiles with zero weights and
 biases: the padded Q/K columns add nothing to the scores and the padded V columns
@@ -54,8 +54,7 @@ class TtVisionAttention(LightweightModule):
 
         def proj(name, part):
             t = state_dict[f"{prefix}{name}.{part}"]
-            # The softmax scale lives in Q, so SDPA runs unscaled: it would otherwise rescale its mask on every
-            # call, and its default scale would use the padded head_dim.
+            # The softmax scale lives in Q, so SDPA runs unscaled: its default scale would use the padded head_dim.
             return pad_heads(t * self.scale if name == "q_proj" else t)
 
         matmuls = vision_matmuls(precision)
@@ -106,12 +105,16 @@ class TtVisionAttention(LightweightModule):
                 memory_config=ACTIVATION_MEMORY_CONFIG,
             )
             ttnn.deallocate(rows)
+            n, heads, frame_rows, head_dim = k.shape
+            # Same buffers, logical length the frame's patches: SDPA masks the keys past it.
+            k, v = (
+                ttnn.reshape(t, (n, heads, segment.patches, head_dim), (n, heads, frame_rows, head_dim)) for t in (k, v)
+            )
             out = ttnn.transformer.scaled_dot_product_attention(
                 q,
                 k,
                 v,
                 is_causal=False,
-                attn_mask=segment.mask,
                 scale=1.0,
                 memory_config=ACTIVATION_MEMORY_CONFIG,
                 compute_kernel_config=self.compute_config,

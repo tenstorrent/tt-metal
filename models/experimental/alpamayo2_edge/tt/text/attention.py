@@ -19,10 +19,11 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     decode_heads_memory_config,
     sdpa_decode_program_config,
     prefill_grid,
+    prefill_output_dtype,
     sdpa_prefill_program_config,
 )
 from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache, deallocate_copies
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rope import to_pair_order, transformation_matrix
 
@@ -57,10 +58,19 @@ class TtTextAttention(LightweightModule):
         self.qkv_width = self.qkv.shape[-1]
         self.hidden = config.hidden
         self.prefill_compute_config = precision.prefill.compute_config(device)
-        self.rotary_compute_config = matmul_compute_config(device)
+        self.prefill_output_dtype = prefill_output_dtype(precision.prefill)
+        # Rotary and attention follow their phase's matmuls: at bf16 accumulation the rotary drops its fp32
+        # destination and the softmax takes the approximate exponential.
+        prefill_fp32, decode_fp32 = precision.prefill.fp32_accumulation, precision.decode.fp32_accumulation
+        self.prefill_rotary_compute_config = matmul_compute_config(device, fp32_accumulation=prefill_fp32)
+        self.decode_rotary_compute_config = matmul_compute_config(device, fp32_accumulation=decode_fp32)
         self.sdpa_compute_config = sdpa_compute_config(device)
+        self.sdpa_prefill_compute_config = sdpa_compute_config(device, precision.prefill.fidelity)
         self.trans_mat = transformation_matrix(device)
-        self.sdpa_decode_program_config = sdpa_decode_program_config(device, precision.kv_cache)
+        self.sdpa_decode_program_config = sdpa_decode_program_config(
+            device, precision.kv_cache, exp_approx=not decode_fp32
+        )
+        self.sdpa_prefill_program_config = sdpa_prefill_program_config(device, exp_approx=not prefill_fp32)
 
     def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
         """``x`` ``[1, 1, chunk.rows, hidden]`` at cache index ``chunk.start``: writes the chunk's keys and
@@ -84,30 +94,38 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(qkv)
         q_rot, k_rot = (
             ttnn.experimental.rotary_embedding_llama(
-                t, chunk.cos, chunk.sin, self.trans_mat, compute_kernel_config=self.rotary_compute_config
+                t, chunk.cos, chunk.sin, self.trans_mat, compute_kernel_config=self.prefill_rotary_compute_config
             )
             for t in (q, k)
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
-        cache.fill(k_rot, v, chunk.start)
-        ttnn.deallocate(k_rot)
-        ttnn.deallocate(v)
-        attn = cache.chunked_attention(
-            q_rot,
-            chunk.start,
+        keys, values = cache.as_cache_dtype(k_rot, v)
+        cache.fill(keys, values, chunk.start)
+        sdpa_kwargs = dict(
             scale=self.scale,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=sdpa_prefill_program_config(self.device),
-            compute_kernel_config=self.sdpa_compute_config,
+            program_config=self.sdpa_prefill_program_config,
+            compute_kernel_config=self.sdpa_prefill_compute_config,
         )
-        ttnn.deallocate(q_rot)
-        concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=PREFILL_MEMORY_CONFIG)
-        ttnn.deallocate(attn)
+        if chunk.start == 0:
+            # A first chunk attends over its own rows only, so it reads them as written, without the cache's
+            # paged view, and the SDPA writes the heads side by side itself.
+            concat = ttnn.transformer.scaled_dot_product_attention(
+                q_rot, keys, values, is_causal=True, output_concat_heads=True, **sdpa_kwargs
+            )
+        else:
+            attn = cache.chunked_attention(q_rot, chunk.start, **sdpa_kwargs)
+            concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=PREFILL_MEMORY_CONFIG)
+            ttnn.deallocate(attn)
+        deallocate_copies((keys, values), (k_rot, v))
+        for t in (q_rot, k_rot, v):
+            ttnn.deallocate(t)
         out = ttnn.linear(
             concat,
             self.o_proj,
             memory_config=PREFILL_MEMORY_CONFIG,
+            dtype=self.prefill_output_dtype,
             program_config=PREFILL_O_PROJ_MATMUL.program_config(rows, self.hidden, self.prefill_grid),
             compute_kernel_config=self.prefill_compute_config,
         )
@@ -130,7 +148,7 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(qkv)
         q_rot, k_rot = (
             ttnn.experimental.rotary_embedding_llama(
-                t, cos, sin, trans_mat, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
+                t, cos, sin, trans_mat, is_decode_mode=True, compute_kernel_config=self.decode_rotary_compute_config
             )
             for t in (q, k)
         )

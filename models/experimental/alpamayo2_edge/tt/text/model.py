@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
+
 import torch
 
 import ttnn
@@ -25,6 +27,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
+from models.experimental.alpamayo2_edge.tt.text.rope import sharded_prefill_tables
 from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 
@@ -165,8 +168,12 @@ class TtLanguageModel(LightweightModule):
             h = ttnn.slice(
                 x, (0, 0, chunk.start, 0), (1, 1, chunk.start + chunk.rows, hidden), memory_config=PREFILL_MEMORY_CONFIG
             )
+            sharded = sharded_prefill_tables(x.device(), chunk.cos, chunk.sin)
+            tables = chunk if sharded is None else replace(chunk, cos=sharded[0], sin=sharded[1])
             for layer, cache in zip(self.layers, self.caches):
-                h = layer.forward_prefill(h, chunk, cache)
+                h = layer.forward_prefill(h, tables, cache)
+            for table in sharded or ():
+                ttnn.deallocate(table)
             if chunk is not chunks[-1]:
                 ttnn.deallocate(h)
         ttnn.deallocate(x)

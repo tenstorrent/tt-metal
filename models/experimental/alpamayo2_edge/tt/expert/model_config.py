@@ -16,23 +16,26 @@ from models.experimental.alpamayo2_edge.tt.model_config import TILE, sharded_nor
 EXPERT_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 ACTION_DTYPE = ttnn.float32
 # Measured on a P100 for the 64 action tokens, the fastest of ttnn's default, 1D and 2D multicast and
-# DRAM-sharded programs that read the activations interleaved in L1. The wide outputs take six column tiles per
-# core: with a 512-wide input, fewer cores multicasting it beat more cores computing less. The narrow ones with a
+# DRAM-sharded programs that read the activations interleaved in L1. The wide outputs take two column tiles per
+# core: with 64 rows, more cores computing less beat fewer cores multicasting the input. The narrow ones with a
 # long input split the two tile rows over the grid's rows as well and write the residual's blocks
-# (``expert_residual_memory_config``).
-EXPERT_QKV_MATMUL = Matmul1DConfig(per_core_N=6, in0_block_w=16)
+# (``expert_residual_memory_config``); each block of their input costs a fixed sync, so they take few, large
+# ones.
+EXPERT_QKV_MATMUL = Matmul1DConfig(per_core_N=2, in0_block_w=8)
 EXPERT_O_PROJ_MATMUL = MatmulConfig(
-    in0_block_w=16, out_subblock_w=2, transpose_mcast=False, grid=(8, 2), sharded_output=True
+    in0_block_w=32, out_subblock_w=2, transpose_mcast=False, grid=(8, 2), sharded_output=True
 )
-EXPERT_FC1_MATMUL = Matmul1DConfig(per_core_N=6, in0_block_w=16)
+EXPERT_FC1_MATMUL = Matmul1DConfig(per_core_N=2, in0_block_w=8)
 EXPERT_FC2_MATMUL = MatmulConfig(
-    in0_block_w=12, out_subblock_w=2, transpose_mcast=False, grid=(8, 2), sharded_output=True
+    in0_block_w=40, out_subblock_w=2, transpose_mcast=False, grid=(8, 2), sharded_output=True
 )
+# The in-proj trunk's linears: one output tile column per core, the bias and SiLU fused into the matmul.
+ACTION_PROJ_MATMUL = Matmul1DConfig(per_core_N=1, in0_block_w=16)
 # The expert attention runs as decode attention with each KV head one user whose query rows are its query heads'
 # action tokens: decode attention splits a user's cache rows over cores and merges their partial softmaxes, where
-# plain SDPA walks the whole cache per (head, query chunk) on one core. Measured fastest on a P100: chunks of 256
-# rows over 7 cores per user, so a core holds two chunks at most.
-SDPA_EXPERT_K_CHUNK = 256
+# plain SDPA walks the whole cache per (head, query chunk) on one core. Measured fastest on a P100: chunks of 512
+# rows over 7 cores per user, so a core holds one chunk.
+SDPA_EXPERT_K_CHUNK = 512
 SDPA_EXPERT_CORES_PER_USER = 7
 
 
@@ -60,6 +63,8 @@ def expert_residual_memory_config(rows: int, hidden: int) -> ttnn.MemoryConfig:
 
 
 def expert_norm_program_config(rows: int, hidden: int) -> ttnn.LayerNormShardedMultiCoreProgramConfig:
-    """The RMSNorm over ``expert_residual_memory_config``'s blocks, writing the same blocks."""
+    """An expert norm on ``EXPERT_O_PROJ_MATMUL``'s grid: over ``expert_residual_memory_config``'s blocks,
+    writing the same blocks, or over interleaved rows, which it reads and writes block by block."""
     x, y = EXPERT_O_PROJ_MATMUL.grid
+    assert rows % (TILE * y) == 0 and hidden % (TILE * x) == 0, f"{rows} x {hidden} does not split into {x}x{y} blocks"
     return sharded_norm_program_config((x, y), rows // TILE // y, hidden // TILE // x)

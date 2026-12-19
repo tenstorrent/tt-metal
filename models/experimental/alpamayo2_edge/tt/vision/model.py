@@ -59,7 +59,7 @@ class TtVisionModel(LightweightModule):
         check_group_configs(device.compute_with_storage_grid_size(), self.residual, vision_matmuls(precision))
         self.embeddings = TtVisionEmbeddings(device, config, precision, state_dict, "embeddings.")
         self.encoder = TtVisionEncoder(device, config, precision, state_dict, "encoder.")
-        self.post_layernorm = TtVisionLayerNorm(device, config, state_dict, "post_layernorm.")
+        self.post_layernorm = TtVisionLayerNorm(device, config, precision, state_dict, "post_layernorm.")
 
     def forward(self, inputs: GroupInputs):
         """A group's ``[1, 1, S, hidden]`` features, interleaved in L1 for the patch merger."""

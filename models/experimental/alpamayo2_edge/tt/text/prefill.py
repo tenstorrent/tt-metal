@@ -11,7 +11,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import prefill_chun
 @dataclass
 class PrefillChunk:
     """Rows ``[start, start + rows)`` of a prefill, which are also their cache indices, and their
-    M-RoPE ``cos``, ``sin`` ``[1, 1, rows, head_dim]``: the rotary op reads its table from row 0."""
+    M-RoPE ``cos``, ``sin`` ``[1, 1, prefill_table_rows, head_dim]``: the rotary op reads its table from row 0."""
 
     start: int
     rows: int

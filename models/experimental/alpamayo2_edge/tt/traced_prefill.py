@@ -230,7 +230,9 @@ class TtTracedPrefill:
             expected[: len(draft)] = torch.tensor(draft, dtype=torch.int32)
             anchor = (torch.arange(logit_rows) == anchor_index).to(torch.int32)
             draft_expected, draft_anchor = host_row_tile(expected), host_row_tile(anchor)
-        cos, sin = host_prefill_tables(self.text_config, position_ids, rows, self.language_model.chunk_rows)
+        cos, sin = host_prefill_tables(
+            self.text_config, position_ids, rows, self.language_model.chunk_rows, self.device
+        )
         return PrefillInputs(
             patches=self.vision.host_patches(select_frames(inputs.patches, grid_thw, plan.encoded), encoded_grids),
             token_ids=host_indices(F.pad(token_ids, (0, rows - len(token_ids)))),

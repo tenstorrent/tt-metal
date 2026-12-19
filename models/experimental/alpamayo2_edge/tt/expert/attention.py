@@ -45,8 +45,8 @@ class TtExpertAttention(LightweightModule):
         grid = device.compute_with_storage_grid_size()
         self.grid = ttnn.CoreGrid(x=grid.x, y=grid.y)
         self.matmul_compute_config = precision.expert.compute_config(device)
-        self.rotary_compute_config = matmul_compute_config(device)
-        self.sdpa_compute_config = sdpa_compute_config(device)
+        self.rotary_compute_config = matmul_compute_config(device, fp32_accumulation=precision.expert.fp32_accumulation)
+        self.sdpa_compute_config = sdpa_compute_config(device, precision.expert.fidelity)
         self.trans_mat = transformation_matrix(device)
 
     def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):

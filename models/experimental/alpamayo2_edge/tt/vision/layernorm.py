@@ -5,7 +5,7 @@
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import VisionConfig
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import norm_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, norm_compute_config
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     residual_layernorm_program_config,
@@ -14,11 +14,14 @@ from models.experimental.alpamayo2_edge.tt.weights import as_norm_weight
 
 
 class TtVisionLayerNorm(LightweightModule):
-    def __init__(self, device, config: VisionConfig, state_dict, prefix, eps: float | None = None):
-        """``eps`` defaults to the encoder's; the patch merger's norm has its own."""
+    def __init__(
+        self, device, config: VisionConfig, precision: Precision, state_dict, prefix, eps: float | None = None
+    ):
+        """``eps`` defaults to the encoder's; the patch merger's norm has its own. Accumulates as the vision
+        matmuls do."""
         super().__init__()
         self.eps = config.eps if eps is None else eps
-        self.compute_config = norm_compute_config(device)
+        self.compute_config = norm_compute_config(device, precision.vision.fp32_accumulation)
         self.weight = as_norm_weight(state_dict[f"{prefix}weight"], device)
         self.bias = as_norm_weight(state_dict[f"{prefix}bias"], device)
 

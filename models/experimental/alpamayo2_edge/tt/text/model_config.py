@@ -72,9 +72,10 @@ def prefill_fc1_matmul(prefill: MatmulPrecision) -> MatmulConfig:
     ``max_rows``, leaving room for the decoder's residual stream and normed input."""
     if not prefill.fp32_accumulation:
         # bf16 accumulation halves the accumulation buffer, so whole per-core blocks fit. With a bf8 output
-        # (``prefill_mlp_intermediate_dtype``), two passes of a 3328-row chunk fit; each pass reads the weights
-        # from DRAM again, so fewer passes are faster. Measured at LoFi.
-        return MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=1664)
+        # (``prefill_output_dtype``), two passes of a 3328-row chunk fit; each pass reads the weights from DRAM
+        # again, so fewer passes are faster. bf16 accumulation holds twice ``DEST_TILES`` destination tiles,
+        # room for a 2x3 subblock. Measured at LoFi.
+        return MatmulConfig(in0_block_w=4, out_subblock_w=3, out_subblock_h=2, transpose_mcast=False, max_rows=1664)
     # The fp32 accumulation buffer covers ``out_block_h`` of a core's tile rows at a time.
     return MatmulConfig(in0_block_w=4, transpose_mcast=False, max_rows=1280, out_block_h=2)
 
@@ -86,9 +87,9 @@ def prefill_fc2_matmul(prefill: MatmulPrecision) -> MatmulConfig:
     return MatmulConfig(in0_block_w=8, transpose_mcast=False)
 
 
-def prefill_mlp_intermediate_dtype(prefill: MatmulPrecision) -> ttnn.DataType:
-    """fc1's output dtype: bf8 at bf16 accumulation, which halves the intermediate's L1 and the square's and fc2's
-    reads of it; bf16 otherwise."""
+def prefill_output_dtype(prefill: MatmulPrecision) -> ttnn.DataType:
+    """fc1's and the attention output projection's output dtype: bf8 at bf16 accumulation, which halves their
+    L1 and their readers' reads (the square and fc2; the residual add); bf16 otherwise."""
     return ttnn.bfloat16 if prefill.fp32_accumulation else ttnn.bfloat8_b
 
 
@@ -193,8 +194,8 @@ def logit_row_selector_matmul(chunk_rows: int) -> Matmul1DConfig:
     return Matmul1DConfig(per_core_N=1, in0_block_w=largest_divisor(chunk_rows // TILE, 13))
 
 
-def sdpa_prefill_program_config(device):
-    return sdpa_program_config(device, SDPA_PREFILL_Q_CHUNK, SDPA_PREFILL_K_CHUNK)
+def sdpa_prefill_program_config(device, exp_approx: bool):
+    return sdpa_program_config(device, SDPA_PREFILL_Q_CHUNK, SDPA_PREFILL_K_CHUNK, exp_approx=exp_approx)
 
 
 def decode_heads_memory_config(head_dim: int):
@@ -209,9 +210,9 @@ def decode_heads_memory_config(head_dim: int):
     )
 
 
-def sdpa_decode_program_config(device, cache_dtype: ttnn.DataType):
+def sdpa_decode_program_config(device, cache_dtype: ttnn.DataType, exp_approx: bool):
     if cache_dtype == ttnn.bfloat8_b:
         # Measured faster on a P100 than the op's own choice over a bf8 cache.
-        return sdpa_program_config(device, 0, 256)
+        return sdpa_program_config(device, 0, 256, exp_approx=exp_approx)
     # Zero chunk sizes let the op pick them for the cache length.
-    return sdpa_program_config(device, 0, 0)
+    return sdpa_program_config(device, 0, 0, exp_approx=exp_approx)

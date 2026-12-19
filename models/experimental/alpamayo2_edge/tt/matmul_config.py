@@ -16,21 +16,21 @@ from models.experimental.alpamayo2_edge.tt.model_config import DEST_TILES, TILE
 class MatmulConfig:
     """One matmul's 2D multicast program config.
 
-    With ``transpose_mcast`` the rows run along the grid's x axis and the output columns
-    along y; otherwise the other way round. Without a ``grid`` it runs on the grid passed
-    to ``program_config``: the vision tower's residual grid or the text prefill's whole
-    grid. Without an ``out_subblock_w`` the output subblock is the largest that divides a
-    core's output row block, so one config serves blocks of several heights. ``max_rows``
-    runs the rows in the equal passes of ``passes``, which the caller makes the batch
-    dimension of the reshaped input. ``out_block_h`` splits each core's output block into
-    row blocks of its greatest common divisor with the block's tile rows, so the fp32
-    accumulation buffer covers one row block. ``sharded_output`` writes the output
-    block-sharded on the residual grid.
+    With ``transpose_mcast`` the rows run along the grid's x axis and the output columns along y; otherwise the
+    other way round. Without a ``grid`` it runs on the grid passed to ``program_config``: the vision tower's
+    residual grid or the text prefill's whole grid. Without an ``out_subblock_w`` the output subblock is the largest
+    that divides a core's output row block, so one config serves blocks of several heights; with one, the subblock
+    is as tall as the greatest common divisor of ``out_subblock_h`` and the row block, so a block of any height
+    takes it. ``max_rows`` runs the rows in the equal passes of ``passes``, which the caller makes the batch
+    dimension of the reshaped input. ``out_block_h`` splits each core's output block into row blocks of its greatest
+    common divisor with the block's tile rows, so the fp32 accumulation buffer covers one row block.
+    ``sharded_output`` writes the output block-sharded on the residual grid.
     """
 
     in0_block_w: int
     transpose_mcast: bool
     out_subblock_w: int | None = None
+    out_subblock_h: int = 1
     grid: tuple[int, int] | None = None
     max_rows: int | None = None
     out_block_h: int | None = None
@@ -42,6 +42,8 @@ class MatmulConfig:
         # ttnn takes a sharded output's subblock taller than one tile only if it spans the core's whole
         # width, which the largest-subblock choice does not guarantee.
         assert self.out_subblock_w or not self.sharded_output, "a sharded output needs an explicit out_subblock_w"
+        assert self.out_subblock_h == 1 or self.out_subblock_w, "out_subblock_h takes effect only with out_subblock_w"
+        assert self.out_subblock_h == 1 or not self.sharded_output, "a sharded output takes one-tile-tall subblocks"
 
     def passes(self, rows: int) -> tuple[int, int]:
         """``(passes, rows per pass)``: the fewest equal passes of whole tiles, at most ``max_rows`` each."""
@@ -61,7 +63,7 @@ class MatmulConfig:
         per_core_N = math.ceil(nt / n_cores)
         out_block_h = math.gcd(per_core_M, self.out_block_h) if self.out_block_h else None
         if self.out_subblock_w:
-            subblock_h, subblock_w = 1, self.out_subblock_w
+            subblock_h, subblock_w = math.gcd(self.out_subblock_h, out_block_h or per_core_M), self.out_subblock_w
         else:
             subblock_h, subblock_w = largest_subblock(out_block_h or per_core_M, per_core_N)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -82,12 +84,13 @@ class MatmulConfig:
 @dataclass(frozen=True)
 class Matmul1DConfig:
     """One matmul's 1D multicast program config: the input goes to every core, and each core writes
-    ``per_core_N`` output tile columns of all the rows."""
+    ``per_core_N`` output tile columns of all the rows. ``program_config`` takes an activation the
+    matmul applies to its output after the bias, such as SiLU."""
 
     per_core_N: int
     in0_block_w: int
 
-    def program_config(self, rows: int, n: int, grid: ttnn.CoreGrid):
+    def program_config(self, rows: int, n: int, grid: ttnn.CoreGrid, fused_activation=None):
         """For ``rows`` rows and ``n`` output columns, on cores of ``grid``."""
         mt, nt = rows // TILE, n // TILE
         cores = math.ceil(nt / self.per_core_N)
@@ -101,7 +104,7 @@ class Matmul1DConfig:
             per_core_M=mt,
             per_core_N=self.per_core_N,
             fuse_batch=True,
-            fused_activation=None,
+            fused_activation=fused_activation,
             mcast_in0=True,
         )
 

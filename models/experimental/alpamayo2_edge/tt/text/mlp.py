@@ -14,7 +14,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     prefill_fc1_matmul,
     prefill_fc2_matmul,
     prefill_grid,
-    prefill_mlp_intermediate_dtype,
+    prefill_output_dtype,
 )
 from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
@@ -42,7 +42,7 @@ class TtTextMLP(LightweightModule):
         self.prefill_compute_config = precision.prefill.compute_config(device)
         self.prefill_fc1 = prefill_fc1_matmul(precision.prefill)
         self.prefill_fc2 = prefill_fc2_matmul(precision.prefill)
-        self.prefill_intermediate_dtype = prefill_mlp_intermediate_dtype(precision.prefill)
+        self.prefill_intermediate_dtype = prefill_output_dtype(precision.prefill)
         self.prefill_grid = prefill_grid(device)
         check_fc1_pass_fits(self.prefill_fc1, self.prefill_grid)
 
