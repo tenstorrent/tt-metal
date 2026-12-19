@@ -7,6 +7,9 @@
 #include "ring.hpp"
 #ifdef RELAY_RING
 #include "relay.hpp"
+#ifdef NEMO_CHAIN_RELAY
+#include "chain.hpp"
+#endif
 #endif
 #ifdef DUAL_RING
 #include "dual_ring.hpp"
@@ -37,7 +40,7 @@ void kernel_main() {
 #endif
     const auto offset = get_arg_val<uint32_t>(4);
     const auto packets = get_arg_val<uint32_t>(5);
-    auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal, uint32_t bytes = PAIR_BYTES) {
+    [[maybe_unused]] auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal, uint32_t bytes = PAIR_BYTES) {
         for (uint32_t j = 0; j < packets; ++j) {
             const auto first = get_arg_val<uint32_t>(6 + 3 * j);
             const auto last = get_arg_val<uint32_t>(7 + 3 * j);
@@ -147,7 +150,11 @@ void kernel_main() {
     }
 #endif
 #ifdef RELAY_RING
+#ifdef NEMO_CHAIN_RELAY
+    chain::publish(2 * count_pairs, 6 + 3 * packets);
+#else
     relay::publish(2 * count_pairs, 6 + 3 * packets, send);
+#endif
 #ifdef DSA_OUT_ARGS
     finish_projection();
 #endif

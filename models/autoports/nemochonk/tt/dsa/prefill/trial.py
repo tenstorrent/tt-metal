@@ -103,6 +103,7 @@ def main():
         "flow_ring",
         "dual_ring",
         "relay_ring",
+        "chain_relay",
         "peer_signals",
         "twin_score",
         "twin_pack",

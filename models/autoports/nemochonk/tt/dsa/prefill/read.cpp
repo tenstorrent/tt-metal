@@ -4,6 +4,9 @@
 #include "ring.hpp"
 #ifdef RELAY_RING
 #include "relay.hpp"
+#ifdef NEMO_CHAIN_RELAY
+#include "chain.hpp"
+#endif
 #ifdef NEMO_SPARSE_TABLE
 #include "sparse_table.hpp"
 #endif
@@ -863,6 +866,8 @@ void kernel_main() {
 #endif
 #if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
                     relay::issue(id, stream.width + k - begin_shared, stream.size() / 32, credit, stream.width / 32);
+#elif defined(NEMO_CHAIN_RELAY)
+                    chain::issue(id, k - begin_shared, stream.size() / 32, loader);
 #elif defined(RELAY_RING)
                     relay::issue(id, k - begin_shared, stream.size() / 32, credit);
 #else
@@ -1192,7 +1197,7 @@ void kernel_main() {
                 cb_reserve_back(MERGE_DONE, 1);
                 cb_push_back(MERGE_DONE, 1);
 #endif
-#ifdef RELAY_RING
+#if defined(RELAY_RING) && !defined(NEMO_CHAIN_RELAY)
                 // A peer can still be pulling the last tiles. Q cannot
                 // reuse SUMS until the loader has drained those reads.
                 if (ring_active) {

@@ -208,6 +208,7 @@ def bind(
     detach_at=0,
     screen_rows=False,
     overlay=None,
+    chain_relay=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -280,6 +281,13 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
+    if chain_relay:
+        assert relay_ring and peer_signals and dual_sender and aligned_loaders and not isolated_loaders
+        assert score_ahead == 24 and relay_depth == 1 and mask_pairs and not (quick_pull or pilot_burst)
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
+        assert not (relay_pilot or relay_prefetch or share_startup or paired)
+        assert (grid.x, grid.y) == (11, 10)
+        chain_slots = 8
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
@@ -445,6 +453,26 @@ def bind(
                 # One loader per shard, with each reader retaining a
                 # different page. Only the ready counter is multicast.
                 loaders = loaders[:shards]
+                if chain_relay:
+                    # Six disjoint unicast paths. The final two positions
+                    # remain the fabric senders. Each 18-core interval
+                    # contains one loader, 16 readers and a spare for W1.
+                    path = [ttnn.CoreCoord(x if y % 2 else 10 - x, y) for y in range(10) for x in range(11)]
+                    groups, loaders, destinations, directions = [], [], [], {}
+                    for shard, index in enumerate((1, 0, 3, 4, 2, 5)):
+                        strip = path[18 * index : 18 * (index + 1)]
+                        points = strip[:17]
+                        assert int(points[0].x > points[1].x) == shard % 2
+                        loaders.append(points[0])
+                        groups.append(points[1:])
+                        for a, b in zip(points[1:], points[2:]):
+                            assert abs(a.x - b.x) + abs(a.y - b.y) == 1
+                            directions[a.x, a.y] = int(b.x + b.y < a.x + a.y)
+                        # The terminal reader has no outgoing payload.
+                        directions[points[-1].x, points[-1].y] = 1
+                        destinations.append(_destinations([(c.x, c.y) for c in map(map_worker, points[1:])]))
+                    workers = [group[g] for g in range(lanes) for group in groups]
+                    assert len(directions) == n and len(set((c.x, c.y) for c in workers + loaders)) == n + shards
             else:
                 # Seven producers serve the final shard.
                 striped = loaders[5:]
@@ -537,7 +565,8 @@ def bind(
     if ring_pairs:
         # The page table is live up to the first multicast. Reuse TEMP
         # for whole groups, then restore the table before the merge.
-        ring_tiles = ring_pairs * 8 * (3 if ring_pairs == 3 else 5)
+        slots = chain_slots if chain_relay else (3 if ring_pairs == 3 else 5)
+        ring_tiles = ring_pairs * 8 * slots
         assert temp_tiles <= ring_tiles
         temp_tiles = ring_tiles
         aliases[1] = [43]
@@ -1159,6 +1188,8 @@ def bind(
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":
             defines.append(("NEMO_TWIN_PACK", "1"))
+        if chain_relay and name in ("read.cpp", "multicast.cpp"):
+            defines.append(("NEMO_CHAIN_RELAY", str(chain_slots)))
         if relay_depth != 1 and name in ("read.cpp", "multicast.cpp"):
             defines.append(("NEMO_RELAY_DEPTH", str(relay_depth)))
         if score_ahead and name == "read.cpp":
@@ -1237,13 +1268,18 @@ def bind(
             sems[12] = ttnn.SemaphoreDescriptor(12, ttnn.CoreType.WORKER, gate_grid, 0)
             gate_peers = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, overlay.spare)]
 
+    def network(core):
+        if chain_relay:
+            return directions[core.x, core.y]
+        return int((core.x + core.y) % 3 != 0)
+
     def build(rank):
         # Runtime args are indexed over each kernel's own bounding box.
         # A partial worker row can leave one NoC group narrower than the other.
         rt = [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
         cr = ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
-            rt[int((c.x + c.y) % 3 != 0)][c.x][c.y] = [
+            rt[network(c)][c.x][c.y] = [
                 i,
                 *(a.buffer_address() for a in tensors),
                 selected.buffer_address() if selected is not None else 0,
@@ -1261,7 +1297,7 @@ def bind(
             cr[c.x][c.y] = [i, rank]
         kernels = [kernel("compute.cpp", cr, cfg)]
         for group in (0, 1):
-            active = [c for c in workers if int((c.x + c.y) % 3 != 0) == group]
+            active = [c for c in workers if network(c) == group]
             if not active:
                 continue
             grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in active])

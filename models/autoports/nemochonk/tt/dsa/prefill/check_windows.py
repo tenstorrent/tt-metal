@@ -127,6 +127,7 @@ def check(mesh, ckpt, args):
             pair.stage.dual_ring = False
             pair.stage.relay_ring = False
             pair.stage.relay_depth = 1
+            pair.stage.chain_relay = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -255,6 +256,9 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False)]
+    if args.paired_chain:
+        with patch.multiple(DSA, chain_relay=False, relay_depth=3):
+            sibling.append(setup(rows, False))
     if args.paired_depth:
         with patch.object(DSA, "relay_depth", 1):
             sibling.append(setup(rows, False))
@@ -359,6 +363,7 @@ def check(mesh, ckpt, args):
                 or args.paired_pilot
                 or args.paired_kv_phase
                 or args.paired_depth
+                or args.paired_chain
                 or args.paired_fold
                 or args.paired_first
                 or args.paired_tiles
@@ -417,6 +422,7 @@ def check(mesh, ckpt, args):
                             or args.paired_pilot
                             or args.paired_kv_phase
                             or args.paired_depth
+                            or args.paired_chain
                             or args.paired_fold
                             or args.paired_first
                             or args.paired_tiles
@@ -470,6 +476,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_chain:
+                tests.append(("three-block relay", rows))
             elif args.paired_depth:
                 tests.append(("single-block credits", rows))
             elif args.paired_first:
@@ -595,7 +603,23 @@ def main():
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
+    p.add_argument("--paired-chain", action="store_true", help="Time the three-block relay beside the chain")
     args = p.parse_args()
+    if DSA.chain_relay and args.paired_ahead:
+        p.error("--chain-relay needs --score-ahead 24 on both sides")
+    if args.paired_chain and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.chain_relay
+        or DSA.long_shards != 6
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_chain")
+    ):
+        p.error("--paired-chain requires --chain-relay on six-shard BF16 T4096 without other probes")
     if args.paired_pilot and (
         any(v for k, v in vars(args).items() if k.startswith("paired_") and k != "paired_pilot")
         or args.compressed

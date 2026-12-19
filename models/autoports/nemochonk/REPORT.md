@@ -1,4 +1,4 @@
-Current item: Try six-shard sparse attention at the native 245760-token table width | Started 2026-12-19T09:38:54Z | Next: Test adjacent forwarding on the sparse score readers | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Benchmark neighboring index-page transfers over six disjoint paths | Started 2026-12-19T09:41:15Z | Next: Qualify fused attention ranking and high precision prompt storage | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2247,3 +2247,9 @@ Cold admission from the first chunk to last sampled token, including earlier asy
 #### 09:38 UTC • BF16 extended scan trial
 
 Use the same 7680 table entries and block size 32, with explicit refinement for all buckets and 8 × 512 windows at T4096. Require the 240K context, BF16 KV and six ordered shards. No table padding or capacity change. Compare with direct 512-row reference windows at P0, 28672, 32768, 81920, 196608, 241664. Then time the same cold and concurrent requests as 1797672700.
+
+#### 09:41 UTC • Neighbor-to-neighbor attention index relay
+
+051588d0275, 384 + 8 CPU checks. 1797673028 (.0642 h) sparse hit handling, all 35 partial and full output sets and seven caches identical. Relative to scalar hit processing, gains per layer at P32768/81920/196608/200704/262144/811008/1044480 were −5.72/−22.30/−21.45/−50.84/+15.43/+5.24/−37.17 µs. Leave it off.
+
+Six disjoint chains, 16 readers per loader. Send six pages per group along adjacent workers. Eight groups in flight, advancing credit after retirement. Compared with the previous three-block relay this adds 245760 bytes of temporary storage and releases 131072 bytes under the single-block sum allocation. One-port lower bound 1.54 µs/query at P811008. A congestion model projects 4.20–4.65 µs for the shared interval with PACK scoring, assuming 430–600 cycles per page to feed it, vs 5.52 for the earlier MATH control. Prior loader cost may limit it to 5.1. Projection vs uncongested PACK is a .16 µs loss, congested .65–.82 µs gain. CPU implementation and verification .293 agent h vs 1.5–3.5 estimated. 4280 randomized transport cases, 1824 six-shard simulations. Both networks built with controls byte-identical. Estimate .05 h integration plus .19 h device replays and paired windows.

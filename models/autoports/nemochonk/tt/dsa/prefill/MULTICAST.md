@@ -2513,3 +2513,49 @@ same option before the check name and `--paired-direct-rank rank`
 after it. Use `--paired-direct-rank order` to compare against fused
 ranking and source order. Keep all eight replay layers, seven window
 checks, cache checks and an independent `--roll-six 16` comparison.
+
+## Adjacent unicast chain experiment
+
+`--chain-relay` uses the existing long BF16 relay launch with six
+loaders, 96 query workers, six spare cores for W1 and two fabric
+senders. Select `--score-ahead 24`, `--aligned-loaders`, `--peer-signals`
+and `--mask-pairs` with the ordinary private pilot. Leave `--relay-depth`
+at one. Each loader feeds the first worker of one serpentine path.
+Each reader forwards the same six BF16 pages once along its path,
+except at the final worker. No change to score order, candidate
+selection, KV or the merge. The NoC choice follows the direction
+of each logical one-hop send. Physical placement may include gaps.
+
+A receiver's TEMP now holds eight groups of six pages, 393216 bytes
+shared with the original page table. All readers save their suffix and
+register before a loader may send. Each source fences the payload
+before signalling its arrival. A reader retires its preceding send
+at the next issue before waiting and retires the final send immediately.
+Upstream permission to send group g+5 comes only after the consumer
+can leave five slots free. This retires g−3, whose send was fenced when
+g−2 started. Arrival and credit counts are monotone with a single
+producer each. The final arrival proves there are no more incoming
+writes. All outbound transfers drain before the reader restores its
+table. W2 still waits for the 16 final registrations on each shard.
+W1 now rounds its remaining-page trigger to a six-page boundary.
+
+The port floor at P811008 is about 1.54 µs/query for 4160 pages at
+32 B/cycle and 1.35 GHz. An event model using the original candidate
+counts and a PACK score cost of 504 cycles/page projects a 4.20–4.65
+µs/query shared scan. This assumes 430–600 feeder cycles/page, a
+1660–1880 cycle send latency per six pages and 300–400 issue cycles.
+The model projects a .16 µs/query loss against uncongested PACK relay
+and a .65–.82 gain when the previous relay is congested. Loader stalls,
+relay depth and shared cutoffs need device measurement.
+
+CPU checks covered 4280 randomized transport cases and 1824 six-shard
+cutoff simulations. Synthetic Blackhole builds covered both networks,
+profiling, rolling projection and the plain, PACK and twin scorers.
+The disabled reader and multicast objects compared byte-for-byte.
+On hardware compare 1797671809 plus `--short-packet --pack-blend`
+with the same options replacing `--relay-depth 3` by `--chain-relay`.
+Retain all eight expansion replays and their exact heads and local IDs.
+Time seven T4096 prefixes through `check_windows --paired-chain`
+against three-block credits. Check rolling W1/W2 separately with
+`--roll-six 16`. The profiler's ring-group count now refers to six
+pages and broadcast time covers the first unicast only.
