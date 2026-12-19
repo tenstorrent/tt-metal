@@ -174,6 +174,9 @@ def main():
             r["tok_s_per_user"] = 1000.0 / r["decode_ms_per_tok"]
             r["warm"] = True
             r["repeats"] = len(reps)
+            r["ttft_max_s"] = max(x["ttft_max_s"] for x in reps)
+            r["reps_ttft_s"] = [x["ttft_mean_s"] for x in reps]
+            r["reps_decode_ms_per_tok"] = [x["decode_ms_per_tok"] for x in reps]
         else:
             r = run_case(a.url, a.model, P, O, C, rng)
         print(json.dumps(r), flush=True)
