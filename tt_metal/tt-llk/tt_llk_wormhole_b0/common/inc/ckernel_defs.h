@@ -379,6 +379,8 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // int_sum's add_int: Dest tile in0 += the tile after it, in place (out = in0, in1 = in0 + 1).
+    INT_SUM_ADD = 62,
 };
 
 enum class PackMode : std::uint8_t

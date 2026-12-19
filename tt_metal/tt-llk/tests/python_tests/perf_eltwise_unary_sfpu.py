@@ -4,7 +4,11 @@
 import os
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import (
+    skip_for_quasar,
+    skip_for_wormhole,
+    wormhole_only,
+)
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
@@ -335,6 +339,8 @@ _INT32_UNARY_OPS = [
     MathOperation.BitwiseNot,
     MathOperation.LogicalNot,
     MathOperation.Fill,
+    MathOperation.UnaryEq,
+    MathOperation.UnaryNe,
 ]
 
 # The comparison family over the integer formats, as Quasar's comp family runs it. Int32 takes
@@ -434,6 +440,34 @@ _INT32_SHIFT_OPS = [
     input_dimensions=_EXTRA_SLICE_DIMS,
 )
 def test_perf_eltwise_unary_sfpu_int_shift(
+    perf_report, formats, mathop, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc=DestAccumulation.Yes,
+        unpack_to_dest=True,
+        input_dimensions=input_dimensions,
+    )
+
+
+# int_sum's partial column / row reductions in their production configuration (32-bit Dest,
+# unpacked to Dest).
+_INT32_SUM_OPS = [
+    MathOperation.SumIntCol,
+    MathOperation.SumIntRow,
+]
+
+
+@pytest.mark.perf
+@wormhole_only
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32], same=True),
+    mathop=_INT32_SUM_OPS,
+    input_dimensions=_EXTRA_SLICE_DIMS,
+)
+def test_perf_eltwise_unary_sfpu_int_sum(
     perf_report, formats, mathop, input_dimensions
 ):
     _extra_slice_run(
