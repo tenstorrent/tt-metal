@@ -121,7 +121,11 @@ class Gemma4ForCausalLM:
         blocks = int(gb * 1e9 / BLOCK_BYTES_PER_DEVICE)
         tokens = blocks * SLIDING_BLOCK
         tokens -= SLIDING_BLOCK * max_num_seqs + 1024 * max_num_seqs * 8
-        return max(tokens, max_model_len)
+        # the budget, not max(budget, max_model_len): one request at max_model_len needs far fewer pool blocks than
+        # max_model_len / 64 (global layers keep 256-token blocks, sliding ones only the window), and the plugin
+        # raises the pool to upstream's admission floor for one such request by itself; inflating the count to
+        # max_model_len made 262144 ask for 6160 blocks (20.6 GB per chip) and fail to allocate
+        return tokens
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):

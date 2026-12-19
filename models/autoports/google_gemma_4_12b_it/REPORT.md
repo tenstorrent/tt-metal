@@ -98,7 +98,7 @@ timing` (4096-token chunks; `logs/pf_g23.log`, `logs/pf_concat.log`). Previous c
 | 4096 | | 0.477-0.483 s | 0.155 | - / 0.32 | 0.488 s (generator) |
 | 8192 | 1.061 s | 1.029 s | 0.317 | 0.299 / 0.308 | 1.080 s |
 | 32768 | 4.987 s | 4.72-4.88 s | 1.443 | 0.289 / 0.30 | 5.316 s |
-| 262144 | not run (served max_model_len 65536, see limits) | | 24.5 | | |
+| 262144 | (served check pending) | 91.6 s (AICLK 1.08-1.19 GHz, `logs/pf262k.log`, dc014c59e05) | 24.5 | - / 0.267 | |
 
 Per part at 4096, device profile of one eager chunk (`logs/prof_pf4k`, 31a8c0ad66d code; span 413 ms, kernels 382 ms):
 GeGLU 113 ms (2.35 ms per layer; FPU floor 1.59), down 45 (0.94; 0.79), qkv 36 (0.72 sliding; 0.42), o 17 (0.34; 0.21),
