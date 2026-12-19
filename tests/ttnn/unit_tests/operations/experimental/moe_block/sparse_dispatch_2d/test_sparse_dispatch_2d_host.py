@@ -9,11 +9,13 @@ group / pack defaults.
 
 import itertools
 
+import pytest
+
 import ttnn
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
-MESHES = [(1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (3, 5), (4, 4), (8, 4), (4, 8)]
+MESHES = [(1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (3, 5), (4, 4), (8, 4), (4, 8), (8, 1)]
 WRAPS = list(itertools.product((False, True), repeat=2))
 OPP = {"X+": "X-", "X-": "X+", "Y+": "Y-", "Y-": "Y+"}
 
@@ -21,6 +23,10 @@ OPP = {"X+": "X-", "X-": "X+", "Y+": "Y-", "Y-": "Y+"}
 def _cases():
     for (R, C), (tx, ty), L in itertools.product(MESHES, WRAPS, (1, 2)):
         yield R, C, tx, ty, L
+    # Long lines stress the straight stream. A 16-chip ring table would exceed device local memory.
+    for links in (1, 2):
+        yield 2, 16, False, False, links
+        yield 16, 2, False, False, links
 
 
 def test_streams_land_in_inputs():
@@ -34,16 +40,20 @@ def test_streams_land_in_inputs():
             assert set(ports) == set(plan[chip]), (R, C, chip)
             for d, (ring_mask, streams) in ports.items():
                 assert len(streams) == 3
-                assert any(on for on, _, _ in streams), (R, C, chip, d)
+                # A terminal link has a delivery fence but no synthetic END stream.
+                assert ring_mask & ~7 == 0
                 peer = tuple(plan[chip][d]["peer"])
+                # Each outgoing link must have a matching incoming delivery fence.
+                reverse = plan[peer][OPP[d]]
+                assert tuple(reverse["peer"]) == chip and len(reverse["links"]) == len(plan[chip][d]["links"]) == L
+                other = "Y" if d[0] == "X" else "X"
+                turn_ring = 1 if d[1] == "+" else 2
+                expected = [(d, 0), (other + "+", turn_ring), (other + "-", turn_ring)]
                 for s, (on, target, ring) in enumerate(streams):
+                    assert (target, ring) == expected[s]
+                    assert on == int(target in plan[peer])
                     if not on:
                         continue
-                    assert target in w[peer], (R, C, chip, d, s)
-                    peer_mask = w[peer][target][0]
-                    assert (peer_mask >> ring) & 1, (R, C, chip, d, s, target, ring)
-                    if on == 2:  # (terminal: END(GMAX) only, into ring 0 of the link's own port there)
-                        assert (s, target, ring) == (0, OPP[d], 0) and peer_mask & 8, (R, C, chip, d)
                     key = (peer, target, ring)
                     assert key not in fed, (R, C, key)
                     fed[key] = (chip, d)
@@ -51,6 +61,13 @@ def test_streams_land_in_inputs():
             for d, (ring_mask, _) in ports.items():
                 for k in range(3):
                     assert bool((ring_mask >> k) & 1) == ((chip, d, k) in fed), (R, C, tx, ty, chip, d, k)
+
+
+def test_ring_table_limit():
+    # A line uses no table. The same 12-chip axis as a ring would need 8 KiB.
+    for rows, cols in ((2, 12), (12, 2)):
+        with pytest.raises(RuntimeError, match="chips per ring"):
+            moe_block_utils.sparse_dispatch_2d_wiring(rows, cols, True, True, 1)
 
 
 def test_defaults():

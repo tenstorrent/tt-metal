@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The sparse 2D dispatch's packed words and argument layouts that the host writes and the kernels read: one definition
-// for the host (plan, factory, device operation), the port reader and the port sender. Plain constexpr only (no
+// for the host (plan, factory, device operation), the ports and the codec workers. Plain constexpr only (no
 // includes but <cstdint>): the kernels include it as is.
 //
 // The route word's layout (route_word) is also written by the MoE head's router (moe_head/device/kernels/
@@ -28,22 +28,129 @@ struct Field {
 // ---- A manifest entry: 16 bytes (the metadata page a reader hands its sender has the same shape) ----
 inline constexpr uint32_t kEntryWords = 4;
 inline constexpr uint32_t kEntryBytes = kEntryWords * 4;
-// Word 0 of a row's entry: its slot in xbuf, the hops it still has to go on the port's axis (the receiving port
-// forwards it with one less), the END generation count of the hops taken (a row's entry travels one generation a hop)
-// and the dimension order of its tree (0: X first). Word 1 is the destination mask.
-inline constexpr Field kSlot{0, 16}, kHops{kSlot.end(), 4}, kGeneration{kHops.end(), 4}, kOrder{kGeneration.end(), 1};
-// An END entry (no row) has word 0 = END | generation << kGeneration.shift; a metadata page of SKIP is filler.
+// Word 0 identifies a row and its remaining hops and axis order. Word 1 is the destination mask.
+inline constexpr Field kSlot{0, 16}, kHops{kSlot.end(), 4}, kOrder{kHops.end(), 1};
+// An END entry (no row) carries a phase in word 0; a metadata page of SKIP is filler.
 inline constexpr uint32_t kEndBit = 1u << 31, kSkipBit = 1u << 30;
 
-constexpr uint32_t entry_word0(uint32_t slot, uint32_t hops, uint32_t generation, uint32_t order) {
-    return kSlot.pack(slot) | kHops.pack(hops) | kGeneration.pack(generation) | kOrder.pack(order);
+namespace relay {
+// The logical 8x8 worker grid straddles a gap in the Blackhole virtual X coordinates.
+// The host validates this mapping before the ports use it for remote L1 addresses.
+constexpr uint32_t kOriginX = 2, kOriginY = 1;
+constexpr uint32_t kWidth = 8, kHeight = 8;
+constexpr uint32_t kWorkers = kWidth * kHeight;
+constexpr uint32_t virtual_x_offset(uint32_t x) { return x + 2 * (x >= 5); }
+
+// Group workers by DRAM bank. Alternate the NoC serving each group of
+// eight consecutive slots, reversing the X placement on the other NoC.
+constexpr uint32_t network(uint32_t slot) { return (slot >> 3) & 1; }
+constexpr uint32_t x(uint32_t slot) { return ((slot ^ 4 ^ (network(slot) << 2)) & 4) | ((slot >> 3) & 3); }
+constexpr uint32_t y(uint32_t slot) { return (3 - (slot & 3)) * 2 + ((slot >> 5) & 1); }
+
+constexpr bool valid_worker_map() {
+    bool seen[kWorkers]{};
+    for (uint32_t i = 0; i < kWorkers; ++i) {
+        if (x(i) >= kWidth || y(i) >= kHeight || seen[y(i) * kWidth + x(i)]) {
+            return false;
+        }
+        seen[y(i) * kWidth + x(i)] = true;
+    }
+    return true;
 }
-constexpr uint32_t end_word0(uint32_t generation) { return kEndBit | kGeneration.pack(generation); }
+static_assert(valid_worker_map());
+}  // namespace relay
+
+// The codec uses the same workers and page-to-core mapping. Each worker
+// encodes its own rows in waves of 64 across the chip, then decodes its
+// share of the arriving pages. The two port-facing regions are at the
+// beginning of each worker's arena (incoming first, local encoded second).
+namespace codec {
+constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
+constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
+constexpr uint32_t kCommandBytes = 16;
+constexpr uint32_t kCommandsPerLine = 64 / kCommandBytes;
+constexpr uint32_t kOutputPieces = 16;  // Whole rows for both one- and two-piece packets.
+// A piece contains whole or half tiles. Each BFP8_b tile starts with
+// 64 shared exponents, even when only the first two faces are sent.
+constexpr uint32_t kTileBytes = 32 * 32 * sizeof(uint16_t);
+constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
+// Production widths use 5 to 7 half-tiles per piece (2,560 to 3,584 values).
+constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
+constexpr uint32_t kBfpExponents = 32 * 32 / 16;
+constexpr uint32_t kBfpTile = kBfpExponents + 32 * 32;
+constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
+constexpr uint32_t wire_bytes(uint32_t half_tiles) {
+    return tiles(half_tiles) * kBfpExponents + half_tiles * (kHalfTileBytes / sizeof(uint16_t));
+}
+
+// A packet can scatter into two distinct tile-aligned pieces at the receiver.
+struct PacketPlan {
+    uint32_t pieces, half_tiles, packets;
+};
+
+constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
+    const uint32_t pieces = row_bytes <= kMaxHalfTiles * kHalfTileBytes ? 1 : 2;
+    const uint32_t half_tiles = row_bytes / (pieces * kHalfTileBytes);
+    const auto bytes = wire_bytes(half_tiles);
+    if (half_tiles < kMinHalfTiles || half_tiles > kMaxHalfTiles || half_tiles * pieces * kHalfTileBytes != row_bytes ||
+        bytes > payload) {
+        return {};
+    }
+    return {pieces, half_tiles, pieces * bytes <= payload ? 1u : pieces};
+}
+static_assert(packet_plan(12288, 6528).packets == 1 && packet_plan(12288, 6527).packets == 2);
+static_assert(packet_plan(12288, 3263).packets == 0);
+
+struct Plan {
+    uint32_t chips, pieces, piece_tiles, waves;
+    constexpr uint32_t pages() const { return chips * waves; }
+    // One command per landing page plus the end marker, aligned to 64 bytes.
+    constexpr uint32_t queue_bytes() const {
+        return (pages() / kCommandsPerLine + 1) * kCommandsPerLine * kCommandBytes;
+    }
+    constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
+    constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
+    // Only the packed pages must survive for forwarding. Double-buffer the input
+    // so the next DRAM read can overlap conversion of the current piece.
+    constexpr uint32_t input_bytes() const { return (waves * pieces == 1 ? 1 : 2) * piece_tiles * kTileBytes; }
+    constexpr uint32_t output_bytes() const { return kOutputPieces * piece_tiles * kTileBytes; }
+    constexpr uint32_t scratch_bytes() const {
+        return incoming_bytes() + encoded_bytes() + input_bytes() + output_bytes() + queue_bytes();
+    }
+};
+
+// Keep a direct prefix for overlap and bound worker stack and counter usage.
+constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, uint32_t space) {
+    if (!packet.pieces) {
+        return {};
+    }
+    Plan p{chips, packet.pieces, tiles(packet.half_tiles), 0};
+    while (p.waves < kMaxWaves && (p.waves + 1) * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
+        Plan next = p;
+        ++next.waves;
+        if (next.scratch_bytes() > space) {
+            break;
+        }
+        p = next;
+    }
+    return p;
+}
+}  // namespace codec
+
+constexpr uint32_t entry_word0(uint32_t slot, uint32_t hops, uint32_t order) {
+    return kSlot.pack(slot) | kHops.pack(hops) | kOrder.pack(order);
+}
+// END has no slot or order. Two legs of up to 15 hops need five bits for the phase.
+inline constexpr Field kPhase{0, 5};
+constexpr uint32_t end_word0(uint32_t phase) { return kEndBit | kPhase.pack(phase); }
+constexpr uint32_t turn_phase(uint32_t hops) { return hops - 1; }
+constexpr uint32_t final_phase(uint32_t hops) { return 2 * hops - 1; }
 
 // What the entry fields can hold: the host checks a mesh against these.
-inline constexpr uint32_t kMaxSlots = kSlot.limit();            // N * S slots
-inline constexpr uint32_t kMaxGeneration = kGeneration.mask();  // GMAX
-inline constexpr uint32_t kMaxAxisHops = kHops.mask();          // hops along one line (an axis of at most 16 chips)
+inline constexpr uint32_t kMaxSlots = kSlot.limit();    // N * S slots
+inline constexpr uint32_t kMaxAxisHops = kHops.mask();  // hops along one line (an axis of at most 16 chips)
+
+static_assert(final_phase(kMaxAxisHops) <= kPhase.mask());
 
 // ---- ring_offs: ring 1's first entry in a port core's manifest | ring 2's << 16 (ring 0 starts at 0) ----
 inline constexpr uint32_t kRingOffsetBits = 16;
@@ -75,7 +182,11 @@ inline constexpr Field kMaskInWord{0, 16}, kFlagsInWord{kMaskInWord.end(), 16};
 inline constexpr uint32_t kHashMultiplier = 2654435761u;
 inline constexpr uint32_t kRingTieBit = 30;
 
-// ---- Runtime args of the port cores (the kernels read them by these indices from the core's args block) ----
+// ---- Runtime args in each core's args block ----
+namespace land_arg {
+inline constexpr uint32_t kOut = 0, kWorker = 1, kHome = 2, kPorts = 3;
+}  // namespace land_arg
+
 // A port core of another chip only: the reader's kDir or the sender's kReadyX is this, and the kernel returns.
 inline constexpr uint32_t kIdlePort = 0xFFFFFFFFu;
 

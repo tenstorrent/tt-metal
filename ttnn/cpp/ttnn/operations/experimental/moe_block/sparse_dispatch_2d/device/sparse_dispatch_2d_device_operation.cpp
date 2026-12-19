@@ -4,8 +4,6 @@
 
 #include "sparse_dispatch_2d_device_operation.hpp"
 
-#include <algorithm>
-
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -35,8 +33,8 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
     return tt::tt_metal::operation::hash_operation<SparseDispatch2dDeviceOperation>(
         args.plan_key,
         args.group,
-        args.manifest_batch,
         args.pack,
+        args.expert_bfp8,
         t.xbuf.tensor_spec(),
         t.route.tensor_spec(),
         t.sems.tensor_spec(),
@@ -51,21 +49,7 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
     const auto& topo = args.ports->plan.topo;
     const uint32_t N = topo.num_chips();
     TT_FATAL(N > 1 && N <= 32, "sparse_dispatch_2d: {} chips (2..32 supported)", N);
-    TT_FATAL(
-        gmax(topo) <= lay::kMaxGeneration,
-        "sparse_dispatch_2d: END generations are {} bits; a {}x{} mesh needs {}",
-        lay::kGeneration.bits,
-        topo.R,
-        topo.C,
-        gmax(topo));
-    // (hops left is a field of its own: a line of n chips needs n - 1 hops along it, a ring's spans are shorter)
-    TT_FATAL(
-        (topo.wrap_x || topo.C - 1 <= lay::kMaxAxisHops) && (topo.wrap_y || topo.R - 1 <= lay::kMaxAxisHops),
-        "sparse_dispatch_2d: hops left are {} bits; a {}x{} line mesh needs {} hops along an axis",
-        lay::kHops.bits,
-        topo.R,
-        topo.C,
-        std::max(topo.R, topo.C) - 1);
+    validate_dispatch_axes(topo);
     auto* mesh = t.xbuf.device();
     TT_FATAL(
         t.route.device() == mesh && t.sems.device() == mesh, "sparse_dispatch_2d: every tensor must be on one mesh");
@@ -112,12 +96,8 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
         row_bytes,
         pieces,
         payload);
-    TT_FATAL(args.group >= 1 && args.manifest_batch >= 1, "sparse_dispatch_2d: group and manifest_batch must be >= 1");
-    TT_FATAL(
-        args.manifest_batch * lay::kEntryBytes <= payload,
-        "sparse_dispatch_2d: a manifest batch of {} entries exceeds the fabric payload {} B",
-        args.manifest_batch,
-        payload);
+    TT_FATAL(args.group >= 1, "sparse_dispatch_2d: group must be >= 1");
+    TT_FATAL(kManifestBatch * lay::kEntryBytes <= payload, "sparse_dispatch_2d: manifest exceeds fabric payload");
 
     const auto& sm = t.sems.memory_config();
     TT_FATAL(

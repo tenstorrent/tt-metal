@@ -376,12 +376,27 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
 @PARAMS
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
-def test_moe_block_determinism(case, mesh_device, device_params):
+def test_moe_block_determinism(case, mesh_device, device_params, monkeypatch):
     # (with the combine's snap: every routed term an int32 count of q, so its integer sums do not depend on the order
     # the rows land in - without it they do, and runs differ in the last bits)
     run = _setup(case, mesh_device, combine_snap=COMBINE_SNAP)
-    ttnn.deallocate(run())  # (weights, programs)
     det = DeterminismMarker(mesh_device)
+    if case.id == "glm53-8x4-5120":
+        # Reuse the warmup as an exact BF16 transport reference for the two-packet path.
+        # The production calls below must give identical bits after the expert injector and tail.
+        dispatch = ttnn.experimental.moe_block.sparse_dispatch_2d
+
+        def raw_dispatch(*args, expert_bfp8, **kwargs):
+            assert expert_bfp8
+            return dispatch(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ttnn.experimental.moe_block, "sparse_dispatch_2d", raw_dispatch)
+            y = run()
+            det.add({"y": y})
+            ttnn.deallocate(y)
+    else:
+        ttnn.deallocate(run())  # (weights, programs)
     for _ in range(case.calls):
         y = run()
         det.add({"y": y})
@@ -410,8 +425,9 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
-    "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
+    # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
+    # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
+    "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
@@ -420,22 +436,23 @@ BLOCK_US = {
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (414.4, 188.0, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
+    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
     # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2957.4, 399.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 278.0, 2957.4, 399.3),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
-    # (Mistral Large 4: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 145.7, 2432.6, 219.0),
+    "kimi_k3_1-xy4-2560": (373.1, 78.8, 2308.5, 126.4),
+    # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
+    # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4_stage-4x4-2560": (290.8, 141.6, 1400.4, 58.1),
+    "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 58.1),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
@@ -454,12 +471,9 @@ BLOCK_US = {
 # own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 # Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
 BAND_MARGINS = {
-    # (each op's range over the 14 runs of BLOCK_US on one 130 W Galaxy (14 kW class), 2026-12-11: moe_head
-    # 288.8-292.7, sparse_dispatch_2d 139.2-143.9, routed_experts_combine 1383.8-1417.1 us (tray half 1 ~1.6% slower),
-    # half-ranges ±0.7%, ±1.7%, ±1.2% -> ±5%; moe_tail 54.8-61.4 us, ±5.7% -> ±10%. Not pooled: 8 earlier runs of the
-    # same day on the same host (7 on tray half 0, 1 on half 1), before a main sync that
-    # changed runtime and fabric code: sparse_dispatch_2d read ~3% higher there (142.4-148.4), moe_tail up to 66.6 (2 of
-    # the 8 above this band). Another host can sit outside these bands on host offset alone.)
+    # Dispatch round medians were 92.8-95.9 us with BFP8 (seven rounds of five replays).
+    # On the original 130 W Galaxy, 14 runs across both tray halves gave head 288.8-292.7,
+    # combine 1383.8-1417.1 and tail 54.8-61.4 us. Host differences can exceed these bands.
     "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
