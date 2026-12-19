@@ -38,7 +38,11 @@ from pathlib import Path
 
 import pytest
 
-MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+MOCK = (
+    bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+    and "TT_METAL_SIMULATOR" not in os.environ
+    and "TT_METAL_EMULE_MODE" not in os.environ
+)
 _caught = collections.Counter()
 _gc = {"calls": 0, "seconds": 0.0}
 _body = {"seconds": 0.0, "tests": 0}
@@ -56,7 +60,7 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     if not MOCK:
-        _say("inert (no mock cluster: TT_METAL_MOCK_CLUSTER_DESC_PATH unset); tests run as usual")
+        _say("inert (not a mock-only process); tests run as usual")
 
 
 def _zero_random_inputs():
