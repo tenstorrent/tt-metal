@@ -6,6 +6,7 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 
 // Every data packet a malformed one the peer's inter-domain router drops: 1, a read unsupported by VC2; 2, a
 // scatter write whose first chunk is longer than its payload. 0: well formed.
@@ -20,9 +21,12 @@
 //   3: a unicast inside one domain, with the final destination as the target and no cable override
 // HALVE_SECOND_REQUEST_PACKETS keeps the second request's byte count and halves its packet size.
 // Fused: each packet's write with an increment of the destination's semaphore.
+// Then, where the marker group's count address is nonzero, one drain marker (get_inter_domain_drain_marker) on the
+// same connection: 16 bytes into the inter-domain router's marker payload and +1 on its marker count, delivered on
+// the marker's chip. Not in mode 0: there the connection is the cable's own and the marker would leave by it.
 // Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
-// a hold before each request but the first and before the close. With both hooks, progress[1] is the channel
-// capacity, progress[2] the free slots after publication, and each hold requires all credits back.
+// a hold before each request but the first and before the marker or close. With both hooks, progress[1] is the
+// channel capacity, progress[2] the free slots after publication, and each hold requires all data credits back.
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);
@@ -34,6 +38,12 @@ void kernel_main() {
     const uint32_t exit_chip = get_arg_val<uint32_t>(i++);
     const uint32_t exit_mesh = get_arg_val<uint32_t>(i++);
     const uint32_t out_cable = get_arg_val<uint32_t>(i++);  // the cable's direction bit on the exit chip
+    const uint32_t marker_chip = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_mesh = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_x = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_y = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_payload_addr = get_arg_val<uint32_t>(i++);
+    const uint32_t marker_count_addr = get_arg_val<uint32_t>(i++);
     auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
@@ -122,6 +132,19 @@ void kernel_main() {
     if (hold != nullptr) {
         hold[0] = ++holds;
         noc_semaphore_wait_min(&hold[1], holds);
+    }
+    if (marker_count_addr != 0) {
+        ASSERT(route != 0);
+        constexpr uint32_t kMarkerBytes = 16;
+        fabric_set_unicast_route(header, marker_chip, marker_mesh);
+        header->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(marker_x, marker_y, marker_payload_addr),
+                get_noc_addr(marker_x, marker_y, marker_count_addr),
+                1,
+                /*flush=*/true},
+            kMarkerBytes);
+        tt::tt_fabric::fabric_async_write<0>(sender, header, src_addr, kMarkerBytes);
     }
     sender.close();
 }

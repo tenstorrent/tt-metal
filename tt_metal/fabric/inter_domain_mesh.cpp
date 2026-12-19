@@ -124,6 +124,26 @@ std::optional<InterDomainMesh> embed(
 
 }  // namespace
 
+void InterDomainMesh::validate_drain_membership(ttsl::Span<const FabricNodeId> nodes, uint32_t peer) const {
+    const std::set<FabricNodeId> supplied(nodes.begin(), nodes.end());
+    std::string missing;
+    for (const auto& [node, _] : domain_chip) {
+        if (!supplied.contains(node)) {
+            missing += fmt::format(" {}", node);
+        }
+    }
+    TT_FATAL(
+        !domain_chip.empty() && nodes.size() == domain_chip.size() && supplied.size() == nodes.size() &&
+            missing.empty(),
+        "inter-domain: drain towards domain {} requires one owner per chip, supplied {} nodes ({} distinct), "
+        "required {}, missing nodes [{}]",
+        peer,
+        nodes.size(),
+        supplied.size(),
+        domain_chip.size(),
+        missing);
+}
+
 bool InterDomainMesh::translates() const {
     return std::any_of(domain_chip.begin(), domain_chip.end(), [&](const auto& c) {
         return c.first.mesh_id != domain_chip.begin()->first.mesh_id || c.first.chip_id != c.second;

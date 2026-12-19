@@ -1259,18 +1259,26 @@ inline bool inter_domain_connection_id_landed(Mailbox* mailbox, std::uint32_t co
     return connection_id != 0 && *mailbox == connection_id && committed() && *mailbox == connection_id;
 }
 
-static_assert(sizeof(InterDomainRouterControl) == 128);
-static_assert(offsetof(InterDomainRouterControl, refused_packets) == 112);
-static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 116);
-static_assert(offsetof(InterDomainRouterControl, connection_id) == 124);
+static_assert(sizeof(InterDomainRouterControl) == 160);
+static_assert(offsetof(InterDomainRouterControl, refused_packets) == 144);
+static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 148);
+static_assert(offsetof(InterDomainRouterControl, invalid_source_fault) == 152);
+static_assert(offsetof(InterDomainRouterControl, connection_id) == 156);
 static_assert(offsetof(InterDomainRouterControl, command) == 0);
 static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
-static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) == 80);
+static_assert(offsetof(InterDomainRouterControl, marker_count) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker_payload) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) % 16 == 0);
 static_assert(
     offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
-static_assert(offsetof(InterDomainRouterControl, split_enabled) == 96);
+static_assert(offsetof(InterDomainRouterControl, split_enabled) % 16 == 0);
+static_assert(
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) == offsetof(InterDomainRouterControl, split_enabled) + 4);
+static_assert(
+    offsetof(InterDomainRouterControl, wave_drops_recorded) ==
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) + 4);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use

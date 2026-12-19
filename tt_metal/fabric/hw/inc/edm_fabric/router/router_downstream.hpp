@@ -197,10 +197,35 @@ struct DownstreamSenderChannelProgress {
 template <uint8_t NOC, uint8_t DATA_CMD_BUF>
 FORCE_INLINE void forward_stateless(
     const DownstreamLink& link, uint32_t dst, uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
+    constexpr uint8_t vc = can_deliver_drain_marker ? tt::tt_fabric::forward_noc_vc : NOC_UNICAST_WRITE_VC;
     noc_async_write_one_packet_with_trid</*update_counter=*/is_blackhole_arch, /*posted=*/true>(
-        src_addr, link.noc_addr(dst), size_bytes, trid, DATA_CMD_BUF, NOC);
+        src_addr, link.noc_addr(dst), size_bytes, trid, DATA_CMD_BUF, NOC, vc);
     noc_inline_dw_write<InlineWriteDst::REG>(
-        link.credit_noc_addr, pack_value_for_inc_on_write_stream_reg_write(-1), INLINE_WRITE_ALL_BYTES, NOC);
+        link.credit_noc_addr, pack_value_for_inc_on_write_stream_reg_write(-1), INLINE_WRITE_ALL_BYTES, NOC, vc);
+}
+
+// On the receiving ERISC, read a word from the downstream's L1 on the same NoC and static VC as its forwards.
+// Both byte addresses are 16-byte aligned. The receiver owns the local scratch word and the read command buffer
+// until the response lands, including during termination.
+__attribute__((noinline, cold)) inline void fence_downstream(uint64_t src_noc_addr, uint32_t scratch_addr) {
+    constexpr uint8_t noc = tt::tt_fabric::edm_to_downstream_noc;
+    constexpr uint8_t vc = tt::tt_fabric::forward_noc_vc;
+    static_assert(
+        !can_deliver_drain_marker || !is_receiver_role || (noc_mode == DM_DEDICATED_NOC && noc == noc_index),
+        "a drain marker needs the receiver's dedicated forwarding NoC and read counters");
+
+    // The read buffer also carries the forwarding doorbell. Dedicated NoC reads take their VC from its preset.
+    while (!noc_cmd_buf_ready(noc, read_cmd_buf)) {
+    }
+    NocCmdBufState saved;
+    noc_cmd_buf_save_state(noc, read_cmd_buf, &saved);
+    noc_clear_packet_tag(noc, read_cmd_buf);
+    noc_cmd_buf_set_ret_addr(noc, read_cmd_buf, get_noc_addr(scratch_addr, noc));
+    noc_async_read_one_packet_set_state</*use_vc=*/true>(src_noc_addr, sizeof(uint32_t), vc, noc);
+    noc_async_read_one_packet_with_state</*inc_num_issued=*/true, /*use_vc=*/true>(
+        static_cast<uint32_t>(src_noc_addr), scratch_addr, vc, noc);
+    noc_async_read_barrier(noc);
+    noc_cmd_buf_restore_state(noc, read_cmd_buf, &saved);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

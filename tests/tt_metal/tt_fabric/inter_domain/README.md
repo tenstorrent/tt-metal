@@ -123,6 +123,27 @@ Before traffic starts, each rank reports whether its local connections succeeded
 results and fail the case if any rank reports a failure. The connection result deadline allows an additional
 35 seconds per selected cable for a peer’s connect and abort calls. The overall job timeout still applies.
 
+### Multi-mesh drain
+
+Run the two-mesh recovery case with one chip per mesh and two MPI ranks in each domain.
+
+```bash
+TEST=InterDomainRecovery.MultiMeshDrain \
+  tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0:1 2:3 \
+  tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+```
+
+The port owner counts the exit chip once. With the other mesh's marker withheld, the counter must stay
+at 1 of 2 across a retry and reconnect must fail. The test releases an old request before its marker,
+checks that the exit router drops it, then reconnects and verifies fresh payloads and exact semaphore counts.
+
+For a coordinated drain, all ranks in the recovering domain stop new submissions and keep their
+`InterDomainPeerDrain` objects through retries. `begin()` checks the full set of mesh and chip IDs and
+shares the initialized port waves. Each rank calls `claim_marker` once for each local non-exit chip and
+wave. Only a successful claim authorizes a marker on that producer's original connection and routing plane.
+Retry `confirm()` on the same objects. A claim alone cannot complete a wave. The exit router must receive
+the in-band markers. The peer domain does not participate in these collectives.
+
 ### InterDomainCleanup
 
 Run a case from [test_inter_domain_cleanup.cpp](test_inter_domain_cleanup.cpp) with its suite name, for example
@@ -148,10 +169,37 @@ done
 
 | Case | What it checks |
 | --- | --- |
-| `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
+| `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. In drain, every non-exit chip sends a batch immediately followed by its marker on the same connection. The test checks the marker readback, counts every drop and checks for stale traffic after reconnect. The healthy side needs at least two chips. |
 | `BlockedWorkerKeepsItsConnection` | A direct worker exhausts its credits while the peer is paused. On one open connection it recovers all credits in drain, delivers a second request exactly once after reconnect and closes. |
 | `BlockedWorkerWithFragmentedWrites` | With the peer paused, 1,024-byte fused writes split across two 512-byte slots each. Force must unblock the worker in drain. On the same open connection, 128 whole 512-byte writes must land after reconnect and return every credit. |
-| `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. After a forced reset the router drops its last request and the worker closes. |
+| `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. A worker blocked in `NOTIFY_HOST` closes after force. With a parked peer, blocked exit and forwarding workers also close. |
+| `CallsInDrainChangeNothing` | Cleanup ignores an unknown peer before and during service. Cleanup and disconnect leave never-connected and gracefully disconnected ports unchanged. |
+| `CleanupIdle` | Idle cleanup preserves drop counts. A coordinated drain checks the full target, rejects stale or foreign claims and preserves issued claims across a retry. |
+| `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
+| `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
+| `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. A marker sent with a zero payload returns the count read before its increment. The healthy side needs at least two chips. |
+| `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
+| `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
+| `DisconnectWaitsForTheNewSessionsPeer` | After reconnect, the host injects the previous nonzero disconnect marker. The router times out while the peer withholds its current marker. |
+
+`BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
+markers while the exit worker holds its connection open with all credits returned.
+
+Poll `get_inter_domain_control(port)` while traffic is active. An invalid peer source channel stops the
+link in `NOTIFY_HOST` without acknowledging or crediting the slot. The first offending ID is in
+`invalid_source_fault` (zero means none). A graceful disconnect reports that ID and the peer domain.
+Run `force_disconnect_inter_domain_peer` on both hosts to release outstanding sends and confirm each drain
+before reconnecting. The ID survives cleanup and clears at the receiver handoff of the next connect attempt.
+
+On the exit chip, the final intra-mesh or inter-mesh router recognizes a drain marker by the live port's
+reserved payload and count addresses, a 16-byte fused write and a flushed increment of one. It reads the
+count on the same NoC and static VC as earlier forwards to that port. Only after the read completes does
+it deliver the marker, with the sampled count in the first payload word. The read orders both posted data
+and stream doorbells before the increment. The exit router can still be consuming the committed slots.
+
+Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
+Wait for separate evidence of completion before reusing those buffers or completion counters.
 
 ### Environment
 
@@ -229,7 +277,8 @@ Each connection in `Sanity`, `AllPairs`, `AllAtOnce`, `PeerDrops*` and the lifec
 planned transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
 the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
 each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
-The launcher fails if any rank logs `no disconnect from the peer, forcing`, even if gtest passes.
+A disconnect that gets no marker from the peer does not force: `disconnect_inter_domain` throws with the router in
+`NOTIFY_HOST`, so the case fails.
 
 A run passes only if all of these hold:
 

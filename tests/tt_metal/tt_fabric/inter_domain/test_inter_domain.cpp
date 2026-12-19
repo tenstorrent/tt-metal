@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -52,6 +53,7 @@
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "tests/tt_metal/tt_fabric/common/fabric_command_interface.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
@@ -67,6 +69,7 @@ using namespace tt::tt_fabric::internal;
 constexpr uint32_t kNumPackets = 4;  // per pair, each its domain's largest (domains' may differ)
 constexpr uint32_t kSemBytes = 16;   // a semaphore per receive slot, after the slots
 constexpr uint32_t kHeaderOffset = 0;
+constexpr uint32_t kSenderHoldOffset = 1024;
 constexpr uint32_t kSrcOffset = 4096;  // a sender's data, a pair after another
 constexpr uint32_t kDstOffset = 4096;  // on kCore, a slot per sending chip
 const CoreCoord kCore{0, 0};           // receives; the senders are on the cores after it
@@ -133,6 +136,12 @@ struct SendSpec {
     const Cable* cable = nullptr;
     std::vector<uint64_t> to;
     PacketFault fault = PacketFault::None;
+};
+
+struct SenderOptions {
+    uint32_t packets = kNumPackets;
+    std::optional<InterDomainDrainMarker> marker;
+    bool hold_before_marker = false;
 };
 
 using ChannelTelemetryMap = std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t>;
@@ -756,6 +765,12 @@ protected:
                 dst.chip,
                 dst.mesh,
                 0,
+                0,  // no drain marker
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,  // test hooks off
                 0,
                 1,
@@ -891,6 +906,221 @@ protected:
         ASSERT_EQ(protocol_.epoch, 1u);
         serve_traffic(Mode::Sanity, 0);
         disconnect_peer_domain(0);
+    }
+
+    // Polls a local recovery condition on the calling test thread, failing the test at its configured deadline.
+    void wait_for_recovery_probe(std::string_view condition, const auto& ready) const {
+        const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
+        while (!ready()) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+                << "domain " << domain_ << " mesh " << my_mesh_ << " timed out waiting for " << condition;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    // Both domains park a final ingress router with an old request still upstream of the exit port,
+    // then recover the cable with one marker from each non-exit chip.
+    void run_multi_mesh_drain() {
+        protocol_.begin_attempt();
+        const bool two_ranks = *protocol_.local->size() == 2;
+        const bool peer_two_ranks = protocol_.step("two-rank-domain", two_ranks) != 0;
+        if (!two_ranks || !peer_two_ranks) {
+            GTEST_SKIP() << "needs two one-chip meshes per domain";
+        }
+        protocol_.announce(Lifecycle::Up);
+        exchange_with_peer();
+        const auto has_two_meshes = [](const RxMap& rx) {
+            return rx.size() == 2 && rx.begin()->second.mesh != rx.rbegin()->second.mesh;
+        };
+        if (!has_two_meshes(local_rx_) || !has_two_meshes(peer_rx_)) {
+            GTEST_SKIP() << "needs two one-chip meshes per domain";
+        }
+        ASSERT_EQ(chips_.size(), 1u);
+        fused_ = true;
+
+        // Both domains select the same physical cable. Other cable ports remain disconnected.
+        ASSERT_FALSE(cables_.empty());
+        cables_.erase(std::next(cables_.begin()), cables_.end());
+        const Cable& cable = cables_.begin()->second;
+        const FabricNodeId exit{MeshId{cable.exit.mesh}, cable.exit.chip};
+        const auto sender =
+            std::ranges::find_if(local_rx_, [&](const auto& rx) { return rx.first != cable.exit.asic; });
+        ASSERT_NE(sender, local_rx_.end()) << "missing producer outside exit ASIC " << cable.exit.asic;
+        const auto& [from, source] = *sender;
+        const FabricNodeId producer{MeshId{source.mesh}, source.chip};
+        const bool owns_exit = cable.port.has_value();
+        ASSERT_EQ(owns_exit, chips_.contains(cable.exit.asic));
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const FabricCommandInterface routers(control_plane);
+        std::vector<chan_id_t> ingress;
+        if (owns_exit) {
+            ingress = control_plane.get_forwarding_eth_chans_to_chip(exit, producer);
+            ASSERT_FALSE(ingress.empty()) << exit << " has no ingress channels from " << producer;
+            ASSERT_EQ(std::ranges::find(ingress, cable.port->eth_chan), ingress.end());
+        }
+        const auto set_ingress = [&](RouterCommand command, RouterState state) {
+            for (const chan_id_t chan : ingress) {
+                routers.issue_command_to_router(exit, chan, command);
+            }
+            for (const chan_id_t chan : ingress) {
+                wait_for_recovery_probe(
+                    "ingress router state", [&] { return routers.read_router_state(exit, chan) == state; });
+            }
+        };
+
+        // Marker addresses are fixed for the mesh lifetime, so the sender can open its connection before the wave.
+        std::array<uint32_t, 5> local_marker{};
+        if (owns_exit) {
+            const auto marker = get_inter_domain_drain_marker(*cable.port);
+            local_marker = {
+                1,
+                static_cast<uint32_t>(marker.router_core.x),
+                static_cast<uint32_t>(marker.router_core.y),
+                marker.payload_addr,
+                marker.count_addr};
+        }
+        std::array<uint32_t, 5> addresses{};
+        protocol_.local->all_reduce<uint32_t>(local_marker, addresses, distributed::multihost::ReduceOp::SUM);
+        const auto [owners, x, y, payload_addr, count_addr] = addresses;
+        ASSERT_EQ(owners, 1u) << exit;
+        const InterDomainDrainMarker marker{exit, CoreCoord{x, y}, payload_addr, count_addr};
+
+        connect_peer_domain(0);
+        clear_local_rx_buffers(false);
+        InterDomainRouterControl before{};
+        if (owns_exit) {
+            before = get_inter_domain_control(*cable.port);
+            ASSERT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
+        }
+        ASSERT_THROW(force_disconnect_inter_domain_peer(*mesh_, peer_domain_), std::runtime_error);
+        if (owns_exit) {
+            const auto after = get_inter_domain_control(*cable.port);
+            ASSERT_EQ(std::memcmp(&before, &after, sizeof(before)), 0) << exit;
+        }
+        set_ingress(RouterCommand::PAUSE, RouterState::PAUSED);
+        protocol_.step("ingress-parked");
+        const uint32_t hold_addr = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1) + kSenderHoldOffset;
+        if (!owns_exit) {
+            Program old = CreateProgram();
+            std::vector<SentRecord> sent;
+            const SendSpec send{from, &cable, {cable.peer.asic}};
+            ASSERT_EQ(
+                add_sender_worker(old, 0, 0, send, sent, {.packets = 1, .marker = marker, .hold_before_marker = true}),
+                2u);
+            distributed::MeshWorkload work;
+            work.add_program(distributed::MeshCoordinateRange(chips_.at(from).coord), std::move(old));
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), work, false);
+            wait_for_recovery_probe("old request publication", [&] {
+                return read_worker_l1(chips_.at(from).id, sender_core(0), hold_addr, sizeof(uint32_t)).at(0) == 1;
+            });
+        }
+        protocol_.step("old-request-published");
+
+        const auto recover = [&] {
+            InterDomainPeerDrain drain(*mesh_, peer_domain_);
+            const auto& waves = drain.begin(protocol_.timeout);
+            ASSERT_EQ(waves.size(), 1u);
+            const auto wave = waves.front();
+            ASSERT_EQ(wave.marker.exit_node, exit);
+            ASSERT_EQ(wave.marker.count_addr, marker.count_addr);
+            ASSERT_EQ(wave.marker.payload_addr, marker.payload_addr);
+            ASSERT_EQ(wave.marker.router_core, marker.router_core);
+            ASSERT_EQ(wave.eth_chan, cable.exit.chan);
+            ASSERT_EQ(wave.plane, cable.exit.plane);
+            ASSERT_EQ(wave.peer_domain_id, peer_domain_);
+            if (!owns_exit) {
+                ASSERT_TRUE(drain.claim_marker(wave, producer));
+            }
+            const auto expect_missing_marker = [&] {
+                if (owns_exit) {
+                    const auto control = get_inter_domain_control(*cable.port);
+                    ASSERT_EQ(control.state, InterDomainState::DRAIN);
+                    ASSERT_EQ(control.marker_count, 1u);
+                    ASSERT_EQ(control.marker_target, 2u);
+                    ASSERT_EQ(control.wave_drops_recorded, 0u);
+                    ASSERT_EQ(control.sender_drained_packets, before.sender_drained_packets);
+                }
+            };
+            expect_missing_marker();
+            ASSERT_THROW(drain.confirm(std::chrono::seconds(2)), std::runtime_error);
+            if (owns_exit) {
+                try {
+                    connect_inter_domain(
+                        *cable.port, domain_, cable.peer.md, protocol_.sequence, std::chrono::seconds(2));
+                    FAIL() << "reconnected while the non-exit mesh still owed its marker";
+                } catch (const std::runtime_error& e) {
+                    ASSERT_NE(std::string_view(e.what()).find("is not confirmed"), std::string_view::npos) << e.what();
+                }
+            }
+            const auto& retry = drain.begin(protocol_.timeout);
+            ASSERT_EQ(retry.size(), 1u);
+            ASSERT_EQ(retry.front().generation, wave.generation);
+            if (!owns_exit) {
+                ASSERT_FALSE(drain.claim_marker(wave, producer));
+            }
+            expect_missing_marker();
+
+            set_ingress(RouterCommand::RUN, RouterState::RUNNING);
+            if (owns_exit) {
+                wait_for_recovery_probe("old request drop", [&] {
+                    return get_inter_domain_control(*cable.port).sender_drained_packets !=
+                           before.sender_drained_packets;
+                });
+                const auto control = get_inter_domain_control(*cable.port);
+                ASSERT_EQ(control.sender_drained_packets, before.sender_drained_packets + 1);
+                ASSERT_EQ(control.marker_count, 1u);
+            }
+            protocol_.local->barrier();
+            if (!owns_exit) {
+                write_worker_l1(chips_.at(from).id, sender_core(0), hold_addr + sizeof(uint32_t), {1});
+            }
+            const auto confirmed = drain.confirm(protocol_.timeout);
+            ASSERT_EQ(confirmed.size(), static_cast<size_t>(owns_exit));
+            if (owns_exit) {
+                const auto control = get_inter_domain_control(*cable.port);
+                ASSERT_EQ(control.marker_count, 2u);
+                ASSERT_EQ(control.marker_payload[0], 1u);
+                ASSERT_EQ(control.confirmed_sender_drained_packets, before.sender_drained_packets + 1);
+            } else {
+                distributed::Finish(mesh_->mesh_command_queue(0));
+            }
+        };
+        // The peer domain stays parked while this domain completes recovery using its own ranks.
+        for (uint32_t recovering : {0u, 1u}) {
+            protocol_.begin_attempt();
+            if (domain_ == recovering) {
+                recover();
+            }
+            protocol_.step("drain-confirmed", recovering);
+        }
+        if (owns_exit) {
+            const auto control = get_inter_domain_control(*cable.port);
+            EXPECT_EQ(control.refused_packets, before.refused_packets);
+            EXPECT_EQ(control.drained_packets, before.drained_packets);
+        }
+
+        protocol_.begin_attempt();
+        connect_peer_domain(1);
+        std::vector<SendSpec> sends;
+        if (!owns_exit) {
+            SendSpec fresh{from, &cable, {}};
+            for (const auto& [to, _] : peer_rx_) {
+                fresh.to.push_back(to);
+            }
+            sends.push_back(std::move(fresh));
+        }
+        const auto sent = enqueue_sends(Mode::AllPairs, 1, sends);
+        const auto peer_sent = protocol_.all_gather_by_domain<SentRecord>(RecordKind::Sent, sent).second;
+        ASSERT_EQ(peer_sent.size(), local_rx_.size());
+        const std::set<SentRecord> expected(peer_sent.begin(), peer_sent.end());
+        ASSERT_EQ(expected.size(), peer_sent.size());
+        distributed::Finish(mesh_->mesh_command_queue(0));
+        protocol_.announce(Lifecycle::Finished);
+        wait_outstanding(1, idle_.value(), protocol_.timeout);
+        disconnect_peer_domain(1);
+        // Reuse the old request's slot and semaphore without clearing them. The new pattern and exact
+        // semaphore count catch both a stale write and a stale increment hidden by fresh payload.
+        verify_received_sends(Mode::AllPairs, 1, expected, protocol_.timeout);
     }
 
     // Routing plane mismatch (scenarios 1 to 4): every routed port, live or relaying, carries streams into the peer
@@ -1212,6 +1442,12 @@ protected:
                 0,
                 0,
                 0,
+                0,  // no drain marker
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,  // test hooks off
                 0,
                 1,
@@ -1388,6 +1624,12 @@ protected:
                         behind ? behind->chip_id : 0,
                         behind ? *behind->mesh_id : 0,
                         out_cable,
+                        0,  // no drain marker
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
                         0,  // test hooks off
                         0,
                         1,  // one destination
@@ -1442,7 +1684,7 @@ protected:
                         port.peer_asic,
                         slot_base[i] + 1,
                         exit,
-                        1u << control_plane.routing_direction_to_eth_direction(port.direction),
+                        Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction)),
                         [this, from, exit, plane = port.plane](
                             Program& program, const CoreCoord& core, std::vector<uint32_t>& args) {
                             append_fabric_connection_rt_args(*mesh_, from, exit, plane, program, core, args);
@@ -1618,7 +1860,8 @@ private:
                 .mesh = *port.node.mesh_id,
                 .chip = port.node.chip_id,
                 .plane = port.plane,
-                .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+                .action =
+                    Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction))});
             ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
 
@@ -1899,19 +2142,31 @@ private:
         return sends;
     }
 
-    // Append one worker's routes and payloads to the caller's program. Faults use the reserved receive
-    // region and a batch long enough to exercise credit return. Returns the sender's route mode.
-    uint32_t add_sender_worker(
-        Program& program, uint32_t slot, uint32_t round, const SendSpec& send, std::vector<SentRecord>& my_sent) const {
-        const auto& from_chip = chips_.at(send.from);
+    // The slot numbers workers in core order following the receive core.
+    CoreCoord sender_core(uint32_t slot) const {
         const uint32_t k = 1 + slot;
         const auto grid = mesh_->compute_with_storage_grid_size();
-        const CoreCoord core{k % grid.x, k / grid.x};
+        return {k % grid.x, k / grid.x};
+    }
+
+    // Appends one local worker's requests to the program. An optional marker uses the same connection
+    // after its final request. With one request and a held marker, the worker writes 1 to the L1 word at
+    // kSenderHoldOffset after publication and waits for the host to write 1 to the following word.
+    // Faults use the reserved receive region and enough packets to exercise credit return. Returns the route mode.
+    uint32_t add_sender_worker(
+        Program& program,
+        uint32_t slot,
+        uint32_t round,
+        const SendSpec& send,
+        std::vector<SentRecord>& my_sent,
+        const SenderOptions& options = {}) const {
+        const auto& from_chip = chips_.at(send.from);
+        const auto core = sender_core(slot);
         const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
 
         const auto fault = send.fault;
         const bool invalid = fault != PacketFault::None;
-        const uint32_t packets = invalid ? kRejectedPackets : kNumPackets;
+        const uint32_t packets = invalid ? kRejectedPackets : options.packets;
         const uint32_t packet_payload = invalid ? rejected_payload() : payload_;
         const uint32_t words = packets * packet_payload / sizeof(uint32_t);
         std::vector<uint32_t> data;
@@ -1921,7 +2176,15 @@ private:
                 data.push_back(pattern(protocol_, domain_, send.from, to, round, i));
             }
         }
+        if (data.empty() && options.marker) {
+            data.resize(sizeof(InterDomainRouterControl::marker_payload) / sizeof(uint32_t));
+        }
         write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
+        if (options.hold_before_marker) {
+            TT_FATAL(
+                options.marker && send.to.size() == 1, "A held drain marker needs one request on ASIC {}", send.from);
+            write_worker_l1(from_chip.id, core, base + kSenderHoldOffset, {0, 0});
+        }
 
         const char* malformed = "0";
         if (fault == PacketFault::SendType) {
@@ -1944,6 +2207,8 @@ private:
         if (send.from != exit.asic) {
             route = exit.mesh == my_mesh_ ? 1 : 2;
         }
+        TT_FATAL(!options.marker || route != 0, "The exit ASIC {} cannot send a drain marker to itself", exit.asic);
+        const auto marker = options.marker.value_or(InterDomainDrainMarker{});
         std::vector<uint32_t> args = {
             base + kSrcOffset,
             base + kHeaderOffset,
@@ -1954,8 +2219,14 @@ private:
             exit.chip,
             exit.mesh,
             exit.action,
-            0,  // test hooks off
+            marker.exit_node.chip_id,
+            *marker.exit_node.mesh_id,
+            static_cast<uint32_t>(marker.router_core.x),
+            static_cast<uint32_t>(marker.router_core.y),
+            marker.payload_addr,
+            marker.count_addr,
             0,
+            options.hold_before_marker ? base + kSenderHoldOffset : 0,
             static_cast<uint32_t>(send.to.size())};
         const uint32_t rx_slot = slot_of(local_rx_, send.from);
         for (uint64_t to : send.to) {
@@ -2181,6 +2452,15 @@ private:
                 << "round " << round << ": " << link.first << " -> " << link.second;
             ++links;
         }
+        for (const auto& route : predicted) {
+            const FabricNodeId& from = route.first.first;
+            const FabricNodeId& to = route.first.second;
+            const bool here =
+                std::any_of(chips_.begin(), chips_.end(), [&](const auto& kv) { return kv.second.node == from; });
+            EXPECT_TRUE(!here || measured.contains(route.first))
+                << "round " << round << ": no telemetry for " << from << " -> " << to << ", which VC2 routes "
+                << route.second << " packets over";
+        }
         if (dm.domain_chip.size() > 1) {
             ASSERT_GT(links, 0u) << "round " << round << ": no intra-domain router links measured";
         }
@@ -2286,6 +2566,9 @@ TEST_F(InterDomain, PeerDropsAMalformedPacket) {
 }
 
 TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }
+
+using InterDomainRecovery = InterDomain;
+TEST_F(InterDomainRecovery, MultiMeshDrain) { run_multi_mesh_drain(); }
 
 }  // namespace
 }  // namespace tt::tt_fabric::inter_domain_test

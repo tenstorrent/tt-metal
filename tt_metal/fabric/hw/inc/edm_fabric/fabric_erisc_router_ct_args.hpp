@@ -843,6 +843,17 @@ static_assert(
 constexpr bool is_inter_domain_router =
     has_named_ct_arg("INTER_DOMAIN_ROUTER") && NAMED_CT_ARG("INTER_DOMAIN_ROUTER") != 0;
 constexpr uint32_t inter_domain_ctrl_addr = is_inter_domain_router ? NAMED_CT_ARG("INTER_DOMAIN_CTRL_ADDR") : 0;
+constexpr uint32_t drain_marker_count_addr = NAMED_CT_ARG_OR("DRAIN_MARKER_COUNT_ADDR", 0);
+constexpr uint32_t drain_marker_router_count = NAMED_CT_ARG_OR("DRAIN_MARKER_ROUTER_COUNT", 0);
+constexpr bool can_deliver_drain_marker = drain_marker_router_count != 0;
+static_assert(
+    !can_deliver_drain_marker ||
+        (!is_inter_domain_router && drain_marker_count_addr != 0 && drain_marker_count_addr % 16 == 0),
+    "a drain marker needs a local ingress router and an aligned count address");
+constexpr auto drain_marker_router_x =
+    tt::tt_fabric::named_ct_arg_array<uint8_t, drain_marker_router_count>("DRAIN_MARKER_ROUTER_", "_X");
+constexpr auto drain_marker_router_y =
+    tt::tt_fabric::named_ct_arg_array<uint8_t, drain_marker_router_count>("DRAIN_MARKER_ROUTER_", "_Y");
 static_assert(!is_inter_domain_router || NUM_ACTIVE_ERISCS == 2, "inter-domain routers run on two ERISCs");
 // An inter-domain router whose link is down relays all it sends into the relay sender channel (VC0, at fabric position
 // INTER_DOMAIN_RELAY_SENDER_POSITION) of a same-side router on another plane (router_inter_domain_relay.hpp).

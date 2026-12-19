@@ -68,7 +68,8 @@ FORCE_INLINE bool disconnect_requested() {
     if constexpr (is_inter_domain_router) {
         const auto* c = inter_domain_control();
         const uint32_t request = c->command;
-        return inter_domain_request_pending(request, c->command_ack) && ends_service(request);
+        return c->invalid_source_fault != 0 ||
+               (inter_domain_request_pending(request, c->command_ack) && ends_service(request));
     } else {
         return false;
     }
