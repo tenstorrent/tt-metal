@@ -310,7 +310,8 @@ class NemoChonk:
         out = [next(hs) if wh else None for (*_, wh) in rows]
         for x in X.xs:
             ttnn.deallocate(x)
-        ttnn.deallocate(vt)
+        if vt is not None:  # valid_mask: None when no row is masked (bf12ffc)
+            ttnn.deallocate(vt)
         return out
 
     def logits_rows(self, rows: dict, nrows: int, out=None):
