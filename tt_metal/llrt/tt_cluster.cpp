@@ -39,7 +39,6 @@
 #include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
-#include <tt-umd/tt_device/simulation_tt_device.hpp>
 #include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
@@ -246,17 +245,15 @@ Cluster::Cluster(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
 
     this->initialize_device_drivers();
 
+#if defined(TT_UMD_BUILD_SIMULATION)
     if (this->target_type_ == tt::TargetDevice::Simulator) {
-        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the served
-        // devices do.
-        const auto chip_ids = this->driver_->get_target_device_ids();
-        auto* simulation_device =
-            chip_ids.empty()
-                ? nullptr
-                : dynamic_cast<umd::SimulationTTDevice*>(this->driver_->get_chip(*chip_ids.begin())->get_tt_device());
+        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the connection UMD
+        // opened does.
+        const auto connection = this->driver_->get_simulation_connection();
         rtoptions.set_simulation_backend_is_ttsim(
-            simulation_device != nullptr && simulation_device->backend_type() == umd::SimulationBackendType::TTSIM);
+            connection.has_value() && connection->backend == umd::SimulationBackendType::TTSIM);
     }
+#endif
 
     this->initialize_ethernet_cores_router_mode();
 
