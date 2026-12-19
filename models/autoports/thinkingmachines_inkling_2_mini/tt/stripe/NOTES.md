@@ -1674,3 +1674,75 @@ against the observed limit if reproduced exactly by the linked device
 program. Another 21 builds checked both options combined, each alone
 and B1. About 0.06 agent h to that point. Keep INK_MASK_FOLD_ROWS
 out of the subsequent pipeline comparison pending a fresh device test.
+
+## 128-token prefill decision
+
+The 16-row measurements in `651a644499-1797641763` imply 36.11 minus
+17.53 minus 4.07 or 14.51 µs saved per mix. At four serial mixes per
+controlled visit the corresponding 128-token controller estimates are
+0.348 ms for six visits with local masks and 1.045 ms for eighteen.
+At the paired 6.83 µs math floor and zero extra scatter, the bounds are
+0.703 ms and 2.108 ms. These estimates cover down projection only.
+The extra 128-token hardware check was skipped to preserve time for
+whole-graph validation. Its projected impact was about 0.5% of initial
+response time. The enhanced distributed probe remains available. The
+cost was about 0.04 agent h for the probe and estimate, zero additional
+device time.
+
+## Four-row projection results
+
+Log `21703e1081-1797659636`, 0.0332 device h. The signed compact
+decoder passed all 90 paired comparisons across 108 launches on
+visits 18, 23, 0, 5, 41 and 47. Traces matched their ordinary outputs,
+all four ranks agreed, and shared rows agreed across B1, B2 and B4.
+All timings below are median paired savings for complete visits in µs.
+
+| Width | Base median | Masks | Masks + pipe | Masks + run | Masks + pipe + run | All four |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 230.51 | 0.99 | 3.77 | -0.40 | 0.99 | 4.72 |
+| 2 | 359.90 | -23.85 | -20.11 | -23.25 | -19.27 | -13.56 |
+| 4 | 528.18 | 4.56 | 7.97 | 2.58 | 8.88 | 15.78 |
+
+The four options are INK_MASK_QKV_ROWS, INK_QKV_PIPE, INK_FOLD_RUN
+and INK_MASK_QKV_FACES. At B1 the schedule removes the row and face
+options, so the repeated combinations give a measure of timing spread.
+At B4 the complete option set saved 17.70, 15.60, 15.40, 15.96, 5.98
+and 17.57 µs in visit order. Neither B2 nor B4 used the optional down
+or output folds on this run. The B4 pipeline gain includes work outside
+the 4.55 µs ideal overlap of the 144 products. The face-major layout
+and dispatch changes account for much of the remaining gain. With a
+24-visit cutoff this projects to 0.665 ms saved per B4 step. Applying
+the same three phase means to a 36-visit cutoff gives 0.723 ms. These
+are projections from a short-context decoder probe. End-to-end serving
+and the six-bank schedule need separate measurements.
+
+## Width-specific decoder selection
+
+Estimate 0.10 agent h, no additional device use. INK_QKV_FOUR selects
+the complete four-option combination only for a four-row trace. It
+requires INK_BATCH_STRIPES, INK_BATCH_READ, INK_FOLD_BATCH and
+INK_FOLD_COMPACT. Leave the switch absent from serving by default.
+The regression in `tests/test_mixed_cache.py` checks all 48 visits and
+five widths, including ordered direct experts and both cache transitions.
+A wider host check compared 1,680 scheduled visits with either the
+explicit four options or the previous schedule. All passed, as did
+four missing-dependency and four duplicate-option cases.
+
+Offline builds used `49fd36dad82` with the candidate v334 flags and
+the new switch. Each number is the sum of native instruction bytes
+across the two data-movement and three compute RISCs. The last column
+subtracts 2,096 bytes of configuration at the previously measured
+171,104-byte limit. Final linking, relocation and live device metadata
+can change the available margin.
+
+| Four-row schedule | Baseline bytes | Switch bytes | Estimated margin |
+| --- | ---: | ---: | ---: |
+| Visit 0, ordered direct with eight KV planes | 163376 | 161820 | 7188 |
+| Visit 18, folded experts with six KV planes | 164788 | 163848 | 5160 |
+| Visit 41, resident four-plane suffix | 140500 | 139768 | 29240 |
+| Visit 5, ordered prefix disabled | — | 162224 | 6784 |
+
+All 35 offline builds passed without whole-register PACK spills.
+No additional device replay was run with v334. The directly measured
+decoder used the same four options with the earlier four-bank schedule.
+About 0.07 agent h for the selector, measurements and host checks.

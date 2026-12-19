@@ -95,6 +95,7 @@ VARIANTS = (
     "INK_MASK_QKV_ROWS",
     "INK_MASK_QKV_FACES",
     "INK_QKV_PIPE",
+    "INK_QKV_FOUR",
     "INK_FOLD_RUN",
     "INK_EXPAND_LOOP",
     "INK_EXPAND_MASK",
@@ -340,6 +341,16 @@ def schedule(variant, rows):
     if ORDERED_BANKS.keys() & set(variant) and rows == 1 and "INK_MOE_SINGLE" not in variant:
         raise ValueError("Ordered single-row experts require the single-row dataflow")
     variant = expert_schedule(variant)
+    if "INK_QKV_FOUR" in variant:
+        # The full vector expansion saved time at four rows but cost
+        # more than the scalar expansion at two. Choose by trace width.
+        required = {"INK_BATCH_STRIPES", "INK_BATCH_READ", "INK_FOLD_BATCH", "INK_FOLD_COMPACT"}
+        if not required.issubset(variant):
+            raise ValueError("Four-row QKV scheduling requires folded compact stripe reads")
+        variant = tuple(k for k in variant if k != "INK_QKV_FOUR")
+        if rows == 4:
+            options = ("INK_MASK_QKV_ROWS", "INK_QKV_PIPE", "INK_FOLD_RUN", "INK_MASK_QKV_FACES")
+            variant += tuple(k for k in options if k not in variant)
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
     if "INK_CTRL_UP_VECTOR" in variant and "INK_CTRL_UP_INPUT" not in variant:
         raise ValueError("Vectorized gate masks require masked controller inputs")

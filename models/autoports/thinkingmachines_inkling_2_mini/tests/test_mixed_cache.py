@@ -10,6 +10,7 @@ from ..tt.decoder.variants import (
     expanded_prefix,
     paired_cache,
     paired_visits,
+    schedule,
     small_l1_bytes,
     visit_schedule,
     wide_attention_options,
@@ -31,6 +32,49 @@ class MixedCache(unittest.TestCase):
         "INK_LOCAL_QKV",
         "INK_LOW_QKV",
     )
+
+    def test_four_row_qkv(self):
+        compact = ("INK_BATCH_STRIPES", "INK_BATCH_READ", "INK_FOLD_BATCH", "INK_FOLD_COMPACT")
+        options = ("INK_MASK_QKV_ROWS", "INK_QKV_PIPE", "INK_FOLD_RUN", "INK_MASK_QKV_FACES")
+        base = (
+            *self.base,
+            *compact,
+            "INK_PAIR_SIX",
+            "INK_STRIPE",
+            "INK_DIRECT",
+            "INK_RESIDENT",
+            "INK_HALF_QKV",
+            "INK_SIX_QKV",
+            "INK_ORDERED_EXPERTS_12",
+            "INK_ORDERED_DIRECT",
+            "INK_PROMPT_SLOTS",
+            "INK_MOE_SINGLE",
+            "INK_MOE_FOLD",
+            "INK_MOE_PLANES",
+            "INK_MOE_LOW_X",
+            "INK_MOE_LOW_A",
+            "INK_MOE_OUTER",
+            "INK_MOE_DUAL",
+            "INK_MOE_EARLY",
+            "INK_MOE_TRIM",
+            "INK_MOE_SITU",
+            "INK_MOE_NORM",
+        )
+        for rows in (1, 2, 4, 8, 16):
+            original = schedule(base, rows)
+            trial = schedule((*base, "INK_QKV_FOUR"), rows)
+            self.assertEqual(trial, (*original, *options) if rows == 4 else original)
+            for visit in range(48):
+                flags = visit_schedule(trial, visit)
+                self.assertEqual(tuple(k for k in flags if k not in options), visit_schedule(original, visit))
+                self.assertEqual(set(options).intersection(flags), set(options) if rows == 4 else set())
+                self.assertEqual(cache_planes(flags, visit), 8 if visit < 12 else 6 if visit < 36 else 4)
+                if rows == 4:
+                    self.assertEqual("INK_MOE_DIRECT_LOW" in flags, visit < 12)
+        for missing in compact:
+            partial = tuple(k for k in base if k != missing)
+            with self.assertRaisesRegex(ValueError, "Four-row QKV"):
+                schedule((*partial, "INK_QKV_FOUR"), 4)
 
     def test_early_experts(self):
         for mode in (("INK_PAIR_FIVE",), ("INK_PAIR_SIX",), ("INK_PAIR_FOUR", "INK_LIGHT_POST")):
