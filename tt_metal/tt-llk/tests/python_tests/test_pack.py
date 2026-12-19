@@ -220,6 +220,12 @@ def test_pack(
             format_dict[formats.output_format]
         )
 
+    if formats.output_format == DataFormat.Tf32:
+        # the packer rounds a 32-bit datum to the 10 bit Tf32 mantissa, ties to even, and the compare below is exact
+        bits = golden_tensor.to(torch.float32).view(torch.int32)
+        bits = (bits + 0xFFF + ((bits >> 13) & 1)) & ~0x1FFF
+        golden_tensor = bits.view(torch.float32)
+
     # To come as close as possible to actual hardware behavior, we infer data formats here
     # and use the inferred pack_src format for ReLU operations.
     data_formats = infer_data_formats(
@@ -429,6 +435,8 @@ def test_pack(
     test_passed = passed_test(
         golden_tensor, res_tensor, formats.output_format, print_errors=False
     )
+    if formats.output_format == DataFormat.Tf32:
+        test_passed = bool(torch.equal(golden_tensor, res_tensor.to(torch.float32)))
 
     if (
         not test_passed
@@ -526,4 +534,35 @@ def test_pack_block_smoke(
         dest_sync,
         dest_index,
         pack_block=PACK_BLOCK_PLAIN,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Tf32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Tf32),
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[32, 32], [64, 64]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+)
+def test_pack_tf32_output(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """A Tf32 output from a 16-bit and from a 32-bit input: the L1 tile size and the read count of Tf32 are 4096 bytes (DataFormat.Tf32.size is 4 on every architecture), and the result equals the golden rounded to the Tf32 mantissa bit for bit."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
     )
