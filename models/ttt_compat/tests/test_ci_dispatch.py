@@ -6,7 +6,7 @@ import os
 import pytest
 from loguru import logger
 
-from models.ttt_compat.tt.common import get_hf_tt_cache_path
+from models.ttt_compat.tt.common import get_hf_model_name, get_hf_tt_cache_path
 
 
 # This test will run all the nightly fast dispatch tests for all supported TTT models in CI [N150 / N300 only]
@@ -52,3 +52,16 @@ def test_ci_dispatch(model_weights):
             f"One or more CI dispatch tests failed for {model_weights}. Please check the log above for more info",
             pytrace=False,
         )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/cache/models--meta-llama--Llama-3.1-8B/snapshots/revision", "meta-llama/Llama-3.1-8B"],
+)
+def test_get_hf_model_name(path):
+    assert get_hf_model_name(path) == "meta-llama/Llama-3.1-8B"
+
+
+def test_get_hf_model_name_rejects_unknown_path(expect_error):
+    with expect_error(ValueError, "Unsupported"):
+        get_hf_model_name("/unsupported/cache/path")

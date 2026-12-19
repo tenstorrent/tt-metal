@@ -2,9 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
-from models.ttt_compat.tt.common import gather_cos_sin, precompute_freqs, rope_scaling_model_factory
+import ttnn
+from models.ttt_compat.tt.common import gather_cos_sin, get_single_rot_mat, precompute_freqs, rope_scaling_model_factory
 from models.ttt_compat.tt.rope import RotaryEmbedding, rotary_embedding_factory
 
 
@@ -148,3 +150,17 @@ if __name__ == "__main__":
     test_instance.test_rope_llama3_scaling_shape()
     test_instance.test_rope_yarn_scaling_shape()
     print("All tests passed!")
+
+
+@pytest.mark.parametrize("start_pos", [0, 7])
+def test_single_rot_mat_without_scaling(start_pos):
+    current, step = get_single_rot_mat(32, None, 1, start_pos, 10000.0, None, 512, on_host=True)
+    frequencies = 10000.0 ** (-torch.arange(0, 32, 2).float() / 32)
+    for result, position in [(current, start_pos), (step, 1)]:
+        angles = position * frequencies
+        blocks = [
+            torch.stack((torch.stack((angle.cos(), angle.sin())), torch.stack((-angle.sin(), angle.cos()))))
+            for angle in angles
+        ]
+        expected = torch.block_diag(*blocks).reshape(1, 1, 32, 32).to(torch.bfloat16)
+        torch.testing.assert_close(ttnn.to_torch(result), expected)
