@@ -16,8 +16,11 @@ import ttnn
 
 from ..reference.metrics import compare
 from ..serving.launch import CHECKPOINT
+from ..tt.decoder.variants import worker_l1_bytes
+from ..tt.generator import SERVING_VARIANT
 from ..tt.generator_vllm import VOCAB, Inkling2ForCausalLM
 from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
+from .alignment import population
 from .history import History
 
 
@@ -91,8 +94,12 @@ def run(mesh, args):
             if p % 128 == 0:
                 print(name, "decode", p, "elapsed", round(perf_counter() - t1, 3), flush=True)
         candidate = torch.stack(results)
-        metrics = compare(load("logits"), candidate, wanted, mask)
+        reference = load("logits")
+        metrics = compare(reference, candidate, wanted, mask)
         print(name, "scores", json.dumps(metrics))
+        label, take = population(directory, ids, wanted, mask)
+        selected = compare(reference[take], candidate[take], wanted[take], mask[take])
+        print(name, label, json.dumps(selected), flush=True)
         if args.save:
             target = root / "scores" / (Path.cwd().name[:10] + "_" + name + ".pt")
             target.parent.mkdir(exist_ok=True)
@@ -165,7 +172,7 @@ if __name__ == "__main__":
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
-        worker_l1_size=1368 * 1024,
+        worker_l1_size=worker_l1_bytes(SERVING_VARIANT),
         trace_region_size=args.trace_bytes,
     )
     try:
