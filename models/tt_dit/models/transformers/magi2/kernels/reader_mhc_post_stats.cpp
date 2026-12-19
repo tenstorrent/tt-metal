@@ -120,18 +120,21 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot + 1) * raw_page);
         cbcol.reserve_back(N_COL);
         const uint32_t col_base = get_write_ptr(cb_col);
-        DeviceZoneScopedN("PSR-BUILD");
-        for (uint32_t k = 0; k < N_COL; ++k) {
-            volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
-            const uint32_t off = (k < N) ? k * N : POST_OFF;
-            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
-            for (uint32_t t = 0; t < 32; ++t) {
-                for (uint32_t fc = 0; fc < 2; ++fc) {
-                    // columns off + 2 fc (even) and + 1: one aligned 32-bit word of the face row
-                    const uint32_t word = src[tile_word(t, off + 2 * fc) >> 1];
-                    const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
-                    for (uint32_t w = 0; w < 8; ++w) {
-                        dst[base + w] = word;
+        {
+            DeviceZoneScopedN("PSR-BUILD");
+            for (uint32_t k = 0; k < N_COL; ++k) {
+                volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
+                const uint32_t off = (k < N) ? k * N : POST_OFF;
+                volatile tt_l1_ptr uint32_t* dst =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
+                for (uint32_t t = 0; t < 32; ++t) {
+                    for (uint32_t fc = 0; fc < 2; ++fc) {
+                        // columns off + 2 fc (even) and + 1: one aligned 32-bit word of the face row
+                        const uint32_t word = src[tile_word(t, off + 2 * fc) >> 1];
+                        const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            dst[base + w] = word;
+                        }
                     }
                 }
             }

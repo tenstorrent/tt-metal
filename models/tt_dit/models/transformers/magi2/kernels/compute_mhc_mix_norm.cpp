@@ -181,47 +181,47 @@ void kernel_main() {
     for (uint32_t u = 0; u < count; ++u) {
         // 1. the pre mix of every column tile into CB_XN (device-profiler zones: no-ops without the profiler)
         {
-        DeviceZoneScopedN("MNC-MIX");
-        reconfig_data_format_srca(CB_X);
-        pack_reconfig_data_format(CB_XN);
-        cbcol.wait_front(1);
-        for (uint32_t c = 0; c < CT; ++c) {
-            cbx.wait_front(N);
-            tile_regs_acquire();
-            copy_init(CB_X);
-            for (uint32_t i = 0; i < N; ++i) {
-                copy_tile(CB_X, i, i);
+            DeviceZoneScopedN("MNC-MIX");
+            reconfig_data_format_srca(CB_X);
+            pack_reconfig_data_format(CB_XN);
+            cbcol.wait_front(1);
+            for (uint32_t c = 0; c < CT; ++c) {
+                cbx.wait_front(N);
+                tile_regs_acquire();
+                copy_init(CB_X);
+                for (uint32_t i = 0; i < N; ++i) {
+                    copy_tile(CB_X, i, i);
+                }
+                copy_tile(CB_COL, 0, N);
+                MATH((SFPU_UNARY_INIT(unused)));
+                MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_mn_pre_mix_sfpu, 0,
+                                                       VectorMode::RC_custom)));
+                round_to_bf16(D_ACC);
+                tile_regs_commit();
+                cbx.pop_front(N);
+                tile_regs_wait();
+                cbxn.reserve_back(1);
+                pack_tile(D_ACC, CB_XN);
+                cbxn.push_back(1);
+                tile_regs_release();
             }
-            copy_tile(CB_COL, 0, N);
-            MATH((SFPU_UNARY_INIT(unused)));
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_mn_pre_mix_sfpu, 0,
-                                                   VectorMode::RC_custom)));
-            round_to_bf16(D_ACC);
-            tile_regs_commit();
-            cbx.pop_front(N);
-            tile_regs_wait();
-            cbxn.reserve_back(1);
-            pack_tile(D_ACC, CB_XN);
-            cbxn.push_back(1);
-            tile_regs_release();
-        }
-        cbcol.pop_front(1);
+            cbcol.pop_front(1);
         }
 
         // 2. the row sums of squares
         {
-        DeviceZoneScopedN("MNC-SUMSQ");
-        cbxn.wait_front(CT);
-        tile_regs_acquire();
-        sumsq_batches<0>();
-        fold_lanes<D_ACC, D_OP>();
-        tile_regs_commit();
-        tile_regs_wait();
-        cbss.reserve_back(1);
-        pack_reconfig_data_format(CB_SS);
-        pack_tile(D_ACC, CB_SS);
-        cbss.push_back(1);
-        tile_regs_release();
+            DeviceZoneScopedN("MNC-SUMSQ");
+            cbxn.wait_front(CT);
+            tile_regs_acquire();
+            sumsq_batches<0>();
+            fold_lanes<D_ACC, D_OP>();
+            tile_regs_commit();
+            tile_regs_wait();
+            cbss.reserve_back(1);
+            pack_reconfig_data_format(CB_SS);
+            pack_tile(D_ACC, CB_SS);
+            cbss.push_back(1);
+            tile_regs_release();
         }
 
         // 3. rs, then the apply (compute_norm_apply.cpp)

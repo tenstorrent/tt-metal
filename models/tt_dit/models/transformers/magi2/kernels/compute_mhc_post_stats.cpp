@@ -174,33 +174,33 @@ void kernel_main() {
         cbcol.wait_front(N_COL);
         cbsn.reserve_back(KC);
         {
-        DeviceZoneScopedN("PSC-MIX");  // device-profiler zones (no-ops without the profiler)
-        for (uint32_t cl = 0; cl < CC; ++cl) {
-            cbx.wait_front(N);
-            cby.wait_front(1);
-            cbo.reserve_back(N);
-            tile_regs_acquire();
-            outputs_pair<0>();
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t o = 0; o < 2; ++o) {
-                pack_tile(o, CB_OUT);
-                pack_tile<true>(o, CB_SN, o * CC + cl);
+            DeviceZoneScopedN("PSC-MIX");  // device-profiler zones (no-ops without the profiler)
+            for (uint32_t cl = 0; cl < CC; ++cl) {
+                cbx.wait_front(N);
+                cby.wait_front(1);
+                cbo.reserve_back(N);
+                tile_regs_acquire();
+                outputs_pair<0>();
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t o = 0; o < 2; ++o) {
+                    pack_tile(o, CB_OUT);
+                    pack_tile<true>(o, CB_SN, o * CC + cl);
+                }
+                tile_regs_release();
+                tile_regs_acquire();
+                outputs_pair<2>();
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t o = 2; o < N; ++o) {
+                    pack_tile(o, CB_OUT);
+                    pack_tile<true>(o, CB_SN, o * CC + cl);
+                }
+                tile_regs_release();
+                cbo.push_back(N);
+                cbx.pop_front(N);
+                cby.pop_front(1);
             }
-            tile_regs_release();
-            tile_regs_acquire();
-            outputs_pair<2>();
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t o = 2; o < N; ++o) {
-                pack_tile(o, CB_OUT);
-                pack_tile<true>(o, CB_SN, o * CC + cl);
-            }
-            tile_regs_release();
-            cbo.push_back(N);
-            cbx.pop_front(N);
-            cby.pop_front(1);
-        }
         }
         cbsn.push_back(KC);
         cbcol.pop_front(N_COL);
