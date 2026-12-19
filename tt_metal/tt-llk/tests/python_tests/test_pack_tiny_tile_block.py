@@ -13,8 +13,9 @@ sparse-to-dense packing into a contiguous L1 block. PackBlockMethod.PerTile
 packs the same block with one _llk_pack_ call per tile, the baseline the
 block-contiguous MOP replaces.
 
-Float32 unpacks straight to DEST, so the block reaches the packer at full
-32-bit precision and the result must match the golden bit for bit.
+Float32 at dest_acc=Yes unpacks straight to DEST, so the block reaches the
+packer at full 32-bit precision and the result must match the golden bit for
+bit. At dest_acc=No Float32 goes through SrcA (Tf32), so it is not bit-exact.
 
 Beyond the shared sweep (which the perf test reuses): the block can start at a
 non-zero DEST tile, be packed as two calls of different tile counts without

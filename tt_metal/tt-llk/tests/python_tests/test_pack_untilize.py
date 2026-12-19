@@ -229,7 +229,12 @@ def test_pack_untilize(
     if (
         get_chip_architecture() == ChipArchitecture.WORMHOLE
         and formats.input_format
-        in (DataFormat.Float16_b, DataFormat.Float16, DataFormat.Bfp8_b)
+        in (
+            DataFormat.Float16_b,
+            DataFormat.Float16,
+            DataFormat.Bfp8_b,
+            DataFormat.Float32,
+        )
         and formats.output_format == DataFormat.Float32
         and dest_acc == DestAccumulation.No
         and multi_block_row
