@@ -13,7 +13,14 @@ constexpr unsigned products = 61;
 #else
 constexpr unsigned products = 53;
 #endif
-inline unsigned length(unsigned code) { return code >> 10 ? 3 : code >> 5 ? 2 : 1; }
+inline unsigned length(unsigned code) {
+#ifdef INK_MOE_QUADS
+    if (code >> 15) {
+        return 4;
+    }
+#endif
+    return code >> 10 ? 3 : code >> 5 ? 2 : 1;
+}
 inline unsigned row(unsigned code, unsigned i) { return ((code >> (5 * i)) & 31) - 1; }
 
 #ifdef TRISC_PACK
@@ -23,6 +30,7 @@ template <bool Compact>
 __attribute__((noinline)) void expand(
     const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, unsigned code, unsigned tiles) {
     constexpr unsigned vl = 8;
+#ifndef INK_MOE_FOLD_SPARSE
     const auto zeros = __riscv_vmv_v_x_u32m2(0, vl);
     const auto cols = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
     auto mask = [&](unsigned p) {
@@ -31,6 +39,7 @@ __attribute__((noinline)) void expand(
     };
     const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
     const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
+#endif
     for (unsigned t = 0; t < length(code); ++t) {
         const unsigned input = Compact ? t : row(code, t);
         const unsigned base = (t >> 1) * 256 + (t & 1) * 64;
@@ -38,8 +47,11 @@ __attribute__((noinline)) void expand(
             for (unsigned f = 0; f < 256; f += 128) {
                 const uint32_t* p = src + off + f + 8 * input;
                 uint32_t* q = dst + off + f;
+#ifndef INK_MOE_FOLD_SPARSE
                 const auto v = __riscv_vle32_v_u32m2(p, vl);
+#ifndef INK_MOE_QUADS
                 const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+#endif
                 auto put = [&](unsigned k, vuint32m2_t m) {
                     __riscv_vse32_v_u32m2(q + base + 8 * k, __riscv_vand_vv_u32m2(v, m, vl), vl);
                 };
@@ -51,6 +63,30 @@ __attribute__((noinline)) void expand(
                 put(5, m5);
                 put(6, m6);
                 put(7, m7);
+#else
+                // A nonzero moves one output row and one BF16 column
+                // for every input coefficient. The second group of
+                // eight goes to the same rows, eight columns later.
+                const auto* a = reinterpret_cast<const uint16_t*>(p);
+                auto* b = reinterpret_cast<uint16_t*>(q + base);
+#ifdef INK_MOE_QUADS
+                // The last octet can still hold three dense low rows.
+                if (t == 3) {
+                    __riscv_vse32_v_u32m8(q + base, __riscv_vmv_v_x_u32m8(0, 24), 24);
+                }
+#endif
+                __riscv_vsse16_v_u16m1(b, 34, __riscv_vle16_v_u16m1(a, 8), 8);
+                __riscv_vsse16_v_u16m1(b + 8, 34, __riscv_vle16_v_u16m1(a + 8, 8), 8);
+#ifndef INK_MOE_QUADS
+                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+#endif
+#endif
+#ifdef INK_MOE_QUADS
+                if (length(code) == 4) {
+                    continue;
+                }
+                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+#endif
                 __riscv_vse32_v_u32m2(q + 320 + 8 * t, lo, vl);
             }
         }
@@ -77,6 +113,11 @@ __attribute__((noinline)) void gate(
                 auto v = reduce(p + base);
                 auto lo = load(p + 640 + 16 * t);
                 __riscv_vse32_v_f32m4(q, v, 16);
+#ifdef INK_MOE_QUADS
+                if (length(code) == 4) {
+                    continue;
+                }
+#endif
                 __riscv_vse32_v_f32m4(q + 512, lo, 16);
             }
         }
@@ -93,6 +134,18 @@ __attribute__((noinline)) void accumulate(
         __riscv_vse32_v_f32m4(q, sum, 16);
     }
 }
+#ifdef INK_MOE_QUADS
+__attribute__((noinline)) void accumulate_dense(
+    const float* __restrict__ src, float* __restrict__ dest, unsigned offset, unsigned t, const float* low) {
+    const unsigned base = (t >> 1) * 512 + (t & 1) * 128;
+    for (unsigned f = 0; f < 512; f += 256) {
+        auto v = reduce(src + base + f);
+        auto lo = load(low + f + 16 * t);
+        float* q = dest + offset + f;
+        __riscv_vse32_v_f32m4(q, add(load(q), add(v, lo)), 16);
+    }
+}
+#endif
 inline void clear(float* out, unsigned words) {
     const auto zero = __riscv_vfmv_v_f_f32m4(0, 16);
     for (unsigned i = 0; i < words; i += 16) {

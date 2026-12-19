@@ -73,6 +73,8 @@ def program(
     wide_load=False,
     signed_w13=False,
     fold=False,
+    fold_width=3,
+    sparse_rows=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -96,6 +98,8 @@ def program(
     modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
     if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
+    if fold_width not in (3, 4) or ((fold_width == 4 or sparse_rows) and not fold):
+        raise ValueError("Three or four token rows require folded experts")
     if fold and (planes != 8 or experiment != "TMXACDO" or fine_a or expert_sum or mask_low or weight_mask):
         raise ValueError("Folded prefill needs ordinary high-only planes and TMXACDO")
     if wide_load and not weight_mask:
@@ -151,6 +155,10 @@ def program(
         flags.append(("INK_ROUTE_SUM", "1"))
     if fold:
         flags.append(("INK_MOE_FOLD", "1"))
+        if fold_width == 4:
+            flags.append(("INK_MOE_QUADS", "1"))
+        if sparse_rows:
+            flags.append(("INK_MOE_FOLD_SPARSE", "1"))
     if first_low:
         flags.append(("INK_MOE_FIRST_LOW", "1"))
     if separate_low:
@@ -407,6 +415,8 @@ def launch(
     wide_load=False,
     signed_w13=False,
     fold=False,
+    fold_width=3,
+    sparse_rows=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -472,6 +482,8 @@ def launch(
         wide_load=wide_load,
         signed_w13=signed_w13,
         fold=fold,
+        fold_width=fold_width,
+        sparse_rows=sparse_rows,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

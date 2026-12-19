@@ -246,6 +246,7 @@ def check(
     compare_decode=False,
     signs=False,
     group=False,
+    fold_schedules=("triples",),
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -341,9 +342,13 @@ def check(
             ]
         elif sweep and mode == "XA":
             variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
-        for (dual, reuse, share, spread), exchange, run_id, (mask_batch, wide_load) in itertools.product(
-            variants, exchanges, range(len(experiments)), mask_schedules
+        for (dual, reuse, share, spread), exchange, run_id, (mask_batch, wide_load), fold_schedule in itertools.product(
+            variants, exchanges, range(len(experiments)), mask_schedules, fold_schedules
         ):
+            if fold:
+                print("fold schedule", fold_schedule, flush=True)
+            fold_width = 4 if fold_schedule in ("quads", "sparse4") else 3
+            sparse_rows = fold_schedule in ("sparse", "sparse4")
             experiment = experiments[run_id]
             if weight_mask:
                 print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
@@ -403,6 +408,8 @@ def check(
                             wide_load=wide_load,
                             signed_w13=signed_w13,
                             fold=fold,
+                            fold_width=fold_width,
+                            sparse_rows=sparse_rows,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -448,6 +455,8 @@ def check(
                     wide_load=wide_load,
                     signed_w13=signed_w13,
                     fold=fold,
+                    fold_width=fold_width,
+                    sparse_rows=sparse_rows,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -529,6 +538,7 @@ def main():
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
     ap.add_argument("--wide-grid", action="store_true")
+    ap.add_argument("--tight", action="store_true", help="Use the FP32-history decoder's 1328 KiB worker region")
     ap.add_argument(
         "--experiments",
         nargs="+",
@@ -536,6 +546,7 @@ def main():
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument("--fold-schedules", nargs="+", choices=("triples", "quads", "sparse", "sparse4"))
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
     ap.add_argument("--both-signs", action="store_true", help="Compare both ordinary and signed TP weights")
     ap.add_argument(
@@ -549,6 +560,8 @@ def main():
         help="Compare high-only and fully masked schedules against their separate references",
     )
     args = ap.parse_args()
+    if args.fold_schedules and not args.fold:
+        ap.error("--fold-schedules requires --fold")
     if args.compare_decode and not (args.fold or (args.weight_mask and (args.mask_low != args.separate_low))):
         ap.error("--compare-decode needs either folded rows or sparse masked weights")
     if args.group and not (args.compare_decode and args.route_sum and args.route_planes == 8):
@@ -567,7 +580,10 @@ def main():
     root = Path(os.environ["TT_METAL_HOME"])
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        worker_l1_size=(1328 if args.tight else 1368) * 1024,
+        trace_region_size=33554432,
     )
     try:
         extended = args.wide_grid or args.fast5 or any("T" in code for code in args.experiments)
@@ -620,6 +636,7 @@ def main():
                 args.compare_decode,
                 signs,
                 args.group,
+                args.fold_schedules or ("triples",),
             )
     finally:
         ttnn.close_mesh_device(mesh)

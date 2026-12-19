@@ -125,6 +125,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:26 | c97e3aa884 folded decode and paired transfers | 0.025 | 0.0150 | All 100 executions passed. The best B1/B16 medians were 120.75/872.65 µs per visit. |
 | 01:29 | Preserve local WO and test folded projections with signed TP | 0.055 | 0.022 | Five native RISC builds passed in each shape, including a grouped narrow router. |
 | 01:36 | Expose FIRST_LOW for tight full-graph L1 | 0.025 | 0.010 | Parent reported insufficient L1 for 40-page prefill at 1328 KiB. 768 checks on host dispatch and visit 24 transition passed with 32 pages. |
+| 01:30 | Integrated folded decoder native replay | 0.075 | 0.049 | After fixing missing dual-read and precise-attention definitions in the replay, all five RISCs compiled at B1 and B16. The trial uses 132.6/132.1 kB of relocatable text vs 133.2 kB on separate low products. |
+| 01:34 | Four high rows per pass for 16-token tiles, optional sparse stores | 0.14 | 0.106 | 18,326 mixed row products matched the integer host reference. The first host check used an incorrect inverse tile permutation. All three new variants built offline, and all ten disabled instruction streams matched. |
 
 ### Device results on 8f3296e606b
 
@@ -753,3 +755,11 @@ The same five visits on four batch sizes agreed on every selected ID, scale and 
 At B16 the best time is 1.71 times the estimated read floor after grouping triples. The precision and additive bias improvements reflect independent K-lane sums and per-expert down reductions. They do not establish whole-model route or accuracy equivalence.
 
 The integrated decoder reserves CB61 for local WO operands. The folded narrow check now assigns its product scratch to CB53, sharing the two retired CB44 score pages, and keeps CB62 as the restoration pair. Wide checks still use CB61 for products and reserve CB53 for timing. With --both-signs repeat the comparisons after negating all W2 weights on odd ranks and subtract those ranks at TP summation. With --group, the optimized decode comparison uses the grouped router.
+
+### Full 16-token blocks
+
+Use --fold-schedules triples quads sparse sparse4 with --fold for the grouped prefill comparison. The three-row schedule remains the default. Quads keeps triples on partial slots. At 16 rows, issue one ordinary product for all low terms, retaining the bottom faces in CB62. Four subsequent products recover the independent high sums of four rows each. The previous six products shrink to five with the same tree and low addition. The --tight setting tests the 1328 KiB worker allocation used by the integrated FP32 history graph.
+
+At 2048 real prefix rows, 913 and 906 slots are full for visits 0 and 5. The slowest W13 team shrinks from 563/547 to 473/461 products and W2 from 2118/2120 to 1814/1821. The corresponding 2048 matrix floor falls from 5.65/5.54 to 4.78/4.70 ms. At 128 the same estimate is 0.502/0.543 ms vs 0.538/0.582 ms.
+
+Sparse stores are an independent experiment. Clear the 24-page mask ring once, then write only the 16 live BF16 words per 8 by 16 face strip. Before reusing rows 24–26 for a fourth high group, clear all three prior low rows. The dense case writes 512 bytes and the strided case 64 per high input row and tile. A full high tile costs another 192 bytes of clearing. These are byte counts only. Strided 16-bit store latency on this core is unmeasured.

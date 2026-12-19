@@ -18,18 +18,54 @@ inline unsigned triple(unsigned first, unsigned n) {
     return code;
 }
 
+#ifdef INK_MOE_QUADS
+// On a full 16-token block, compute all unmasked low terms in one
+// pass. Four more passes then cover every high K class of all rows.
+inline unsigned quad(unsigned first) { return triple(first, 16) | ((first + 4) << 15); }
+#endif
+
 inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
     const auto flags = factors.read_tile_value<uint32_t>(0, factors_flags + i);
     DataflowBuffer weights(1);
+#ifdef INK_MOE_QUADS
+    DataflowBuffer ready(62);
+#else
     DataflowBuffer(62).reserve_back(2);
+#endif
     const auto input = DataflowBuffer(0).get_tile_address(0);
     reconfig_data_format<SrcOrder::Reverse>(60, 1);
     matmul_block_init<true>(60, 1, 0, 2, 1, 8);
     const unsigned n = flags & 31;
+#ifdef INK_MOE_QUADS
+    const bool full = n == 16;
+    if (full) {
+        tile_regs_acquire();
+        for (unsigned k = 0; k < 72; k += 8) {
+            if (load) {
+                weights.wait_front(2 * k + 16);
+            }
+            matmul_block_k<true>(0, 1, k, k * 2, 0, 0, 2, 1, 8, 8, 2);
+        }
+        // CB62 is exactly two FP32 tiles. After this full rotation
+        // gate_ready writes only upper faces and retains every low row.
+        store_tiles<62, 2>();
+        ready.wait_front(2);
+        ready.pop_front(2);
+        load = false;
+    }
+    const unsigned step = full ? 4 : 3;
+    ready.reserve_back(2);
+#else
+    constexpr unsigned step = 3;
+#endif
     // Padding slots still consume the published weight burst.
     unsigned first = 0;
     do {
+#ifdef INK_MOE_QUADS
+        const unsigned code = full ? quad(first) : triple(first, n);
+#else
         const unsigned code = triple(first, n);
+#endif
         tile_regs_acquire();
         for (unsigned k = 0; k < 72; k += 8) {
             if (load && !first) {
@@ -38,7 +74,7 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
             fold::product<false, 8, 2, 1>(input + k * 2048, code, k * 2, 0);
         }
         fold::gate_ready(code, first);
-        first += 3;
+        first += step;
     } while (first < n);
     if (flags & 256) {
         weights.pop_front(144);
@@ -67,8 +103,29 @@ inline void folded_down(
             if (load) {
                 weights.wait_front(18);
             }
-            for (unsigned first = 0; first < n; first += 3) {
+#ifdef INK_MOE_QUADS
+            const bool full = n == 16;
+            const unsigned step = full ? 4 : 3;
+            DataflowBuffer ready(62);
+            [[maybe_unused]] unsigned dense = 0;
+            if (full) {
+                tile_regs_acquire();
+                for (unsigned k = 0; k < 9; k += 3) {
+                    matmul_block_k<true>(56, 48, j * 9 + k, k * 2, 0, 0, 2, 1, 3, 3, 2);
+                }
+                store_tiles<62, 2>();
+                ready.wait_front(2);
+                dense = ready.get_tile_address(0);
+            }
+#else
+            constexpr unsigned step = 3;
+#endif
+            for (unsigned first = 0; first < n; first += step) {
+#ifdef INK_MOE_QUADS
+                const unsigned code = full ? quad(first) : triple(first, n);
+#else
                 const unsigned code = triple(first, n);
+#endif
                 tile_regs_acquire();
                 for (unsigned k = 0; k < 9; k += 3) {
                     fold::product<false, 3, 2, 48>(input + (j * 9 + k) * 2048, code, 2 * k, 0);
@@ -81,12 +138,25 @@ inline void folded_down(
                     const unsigned token = plan->token[b][first + t];
                     const unsigned offset =
                         local_block(token, part, blocks) * 2048 + token % 32 / 16 * 512 + token % 16 * 16;
+#ifdef INK_MOE_QUADS
+                    if (full) {
+                        const auto* low = reinterpret_cast<const float*>(dense) + 512 + 16 * first;
+                        fold::accumulate_dense(values, dest, offset, t, low);
+                        fold::accumulate_dense(values + 1024, dest + 1024, offset, t, low + 1024);
+                        continue;
+                    }
+#endif
                     fold::accumulate(values, dest, offset, t);
                     fold::accumulate(values + 1024, dest + 1024, offset, t);
                 }
 #endif
                 DataflowBuffer(fold::products).pop_front(2);
             }
+#ifdef INK_MOE_QUADS
+            if (full) {
+                ready.pop_front(2);
+            }
+#endif
             load = (retire & (1u << j)) != 0;
             if (load) {
                 weights.pop_front(18);

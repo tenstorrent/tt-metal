@@ -41,7 +41,7 @@ ALWI void masked_block(unsigned input, unsigned dst, uint32_t call_line = __buil
 namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
 
-#ifdef INK_MOE_CACHE
+#if defined(INK_MOE_CACHE) || defined(INK_MOE_FOLD_SPARSE)
 template <uint32_t Pages>
 inline void clear_masks() {
     static_assert(Pages % 8 == 0);

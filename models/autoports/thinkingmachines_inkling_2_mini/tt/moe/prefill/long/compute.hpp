@@ -176,7 +176,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
 #ifdef INK_MOE_PHASES
     lap<0>();
 #endif
-#if defined(INK_MOE_SEPARATE_LOW) && !defined(INK_MOE_FIRST_LOW)
+#ifdef INK_MOE_FOLD_SPARSE
+    clear_masks<24>();
+#elif defined(INK_MOE_SEPARATE_LOW) && !defined(INK_MOE_FIRST_LOW)
     clear_masks<40>();
 #elif defined(INK_MOE_WEIGHT_MASK)
     clear_masks<32>();
