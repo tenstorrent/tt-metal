@@ -1,0 +1,154 @@
+"""Exact fp32 indexer selection for the dense MQA prefill (NEMOCHONK_MQA_SEL32=1, opt-in; needs NEMOCHONK_MQA_FP8IDX).
+
+indexer_score_dsa sums the 4 heads in bf16 and returns bf16 scores, so the dense path's top-2048 is decided on
+bf16-rounded scores (a known defect, README "bf16 selection"). Here:
+  * scores in fp32: per head one ttnn.matmul of the fp8-valued qI [R,128] and kI [L,128] (bf16 holding e4m3 values:
+    the products are exact; HiFi4, fp32 accumulation), relu, times the fp32 head weight, summed; -inf past each row's
+    position (the causal mask of indexer_score_dsa);
+  * tau_b = the 2048th largest of bf16(sc32) (topk_large_indices, the dense path's op; monotone rounding maps the fp32
+    2048th largest onto it);
+  * kernels/sel32.cpp: the fp32 2048th largest tau32 per row from the scores within one bf16 step of tau_b (radix
+    select on the 32-bit order keys; exact, with a rescan when the candidates overflow CAP);
+  * keep = finite & (sc32 >= tau32): ties at tau32 are kept (the bf16 path's rule; the golden's torch.topk keeps
+    exactly 2048), counted in STATS.
+STATS (tests): a dict -> per call counters read from the device (synchronizes): rows, tie rows (keep > 2048), tie
+extra keys, candidate overflows (rescans), max candidates, errors (need outside the candidates; must stay 0).
+"""
+from __future__ import annotations
+
+import os
+
+import torch
+
+import ttnn
+
+from ...fused.program import FusedProgram, Role, Variant
+
+KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+TOPK = 2048
+CAP = 4096  # candidate keys per row kept in L1 (more: two rescans of the row)
+HALF = 13312 + 4 * CAP  # scratch per RISC (kernels/sel32.cpp)
+STATS = None
+
+
+def enabled() -> bool:
+    return os.environ.get("NEMOCHONK_MQA_SEL32", "0") != "0"
+
+
+def _cfg():
+    return ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                            fp32_dest_acc_en=True, packer_l1_acc=False)
+
+
+_CONST = {}
+
+
+def _colidx(mesh, L):
+    """Replicated fp32 [1, 1, 1, L]: key positions 0 .. L-1."""
+    key = ("col", id(mesh), L)
+    if key not in _CONST:
+        _CONST[key] = ttnn.from_torch(torch.arange(L, dtype=torch.float32).reshape(1, 1, 1, L), dtype=ttnn.float32,
+                                      layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    return _CONST[key]
+
+
+def _rowoff(mesh, R):
+    """Per-chip fp32 [1, 1, R, 1]: chip c row i -> c R + i (its offset in the nd R-row sub-chunk)."""
+    nd = mesh.shape[1]
+    key = ("row", id(mesh), R)
+    if key not in _CONST:
+        t = torch.arange(nd * R, dtype=torch.float32).reshape(nd, 1, R, 1)
+        _CONST[key] = ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+    return _CONST[key]
+
+
+def scores32(qI, kI, wI32, first_pos: int):
+    """qI [1,4,R,128] bf16 (e4m3 values), kI [1,1,L,128] bf16 (e4m3 values), wI32 [1,1,R,>=4] fp32 (scaled head
+    weights) -> fp32 [1,1,R,L] scores, -inf on keys past the row (chip c row i is position first_pos + c R + i)."""
+    mesh = qI.device()
+    R, L = int(qI.shape[2]), int(kI.shape[2])
+    acc = None
+    for h in range(4):
+        qh = ttnn.slice(qI, [0, h, 0, 0], [1, h + 1, R, 128])
+        s = ttnn.matmul(qh, kI, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=_cfg())  # [1,1,R,L]
+        wh = ttnn.slice(wI32, [0, 0, 0, h], [1, 1, R, h + 1])
+        s = ttnn.multiply(ttnn.relu(s), wh)
+        if acc is None:
+            acc = s
+        else:
+            acc2 = ttnn.add(acc, s)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(s)
+            acc = acc2
+    thr = ttnn.add(_rowoff(mesh, R), float(first_pos))  # row positions [1,1,R,1]
+    future = ttnn.gt(_colidx(mesh, L), thr)  # [1,1,R,L]
+    sc = ttnn.where(future, float("-inf"), acc)
+    ttnn.deallocate(acc)
+    ttnn.deallocate(future)
+    return sc
+
+
+def _cores(mesh):
+    g = mesh.compute_with_storage_grid_size()
+    return [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+
+
+def tau32(sc32, tau_b):
+    """sc32 fp32 [1,1,R,L] TILE, tau_b bf16 [1,1,R,1] TILE -> out fp32 [1,1,R,32] TILE (sel32.cpp: col 0 tau32;
+    cols 1..5 uint32 bits: keep count, candidates, flags, above, need)."""
+    mesh = sc32.device()
+    R, L = int(sc32.shape[2]), int(sc32.shape[3])
+    assert R % 32 == 0 and L % 32 == 0 and sc32.dtype == ttnn.float32 and tau_b.dtype == ttnn.bfloat16
+    cores = _cores(mesh)
+    per = -(-R // len(cores))
+    rows = {(c.x, c.y): [min(R, i * per), max(0, min(R, (i + 1) * per) - min(R, i * per))]
+            for i, c in enumerate(cores)}
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh,
+                                         ttnn.DRAM_MEMORY_CONFIG)
+    P = FusedProgram(mesh, "sel32")
+    cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=2 * HALF))
+    named = dict(CAP=CAP, **cb)
+    common = [sc32.buffer_address(), tau_b.buffer_address(), out.buffer_address(), L]
+    pc = lambda chip, c: rows[(c.x, c.y)]  # noqa: E731
+    P.add_role(Role(name="sel32", source=f"{KDIR}/sel32.cpp", named=named, variants=[Variant(cores)],
+                    common={"brisc": common, "ncrisc": common}, per_core={"brisc": pc, "ncrisc": pc}))
+    P.run(extra_tensors=[sc32, tau_b, out])
+    return out
+
+
+def _stats(out, R):
+    w = torch.cat([ttnn.to_torch(t).reshape(R, 32) for t in ttnn.get_device_tensors(out)], 0).contiguous()
+    b = w.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    keepc, nc, fl = b[:, 1], b[:, 2], b[:, 3]
+    full = (fl & 1) == 0
+    d = dict(rows=int(full.sum()), tie_rows=int((full & (keepc > TOPK)).sum()),
+             tie_extra=int((keepc[full] - TOPK).clamp(min=0).sum()), overflow=int(((fl & 2) != 0).sum()),
+             errors=int(((fl & 4) != 0).sum()), max_cand=int(nc.max()))
+    for k, v in d.items():
+        STATS[k] = (max if k == "max_cand" else (lambda x, y: x + y))(STATS.get(k, 0), v)
+    if d["errors"]:
+        print(f"SEL32 ERROR: {d['errors']} rows with need outside the candidates (tau32 = tau_b used)", flush=True)
+
+
+def select(sc32, finite=None):
+    """sc32 fp32 [1,1,R,L] (L > 2048) -> keep (bool-like [1,1,R,L]): the exact fp32 top-2048 (ties kept)."""
+    R, L = int(sc32.shape[2]), int(sc32.shape[3])
+    assert L > TOPK
+    finite = finite if finite is not None else ttnn.gt(sc32, -1e30)
+    sc_b = ttnn.typecast(sc32, ttnn.bfloat16)
+    idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc_b, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
+    last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
+    last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
+    last = ttnn.typecast(ttnn.minimum(last, float(L - 1)), ttnn.uint32)  # sentinel -> a future key (-inf)
+    tau_b = ttnn.gather(sc_b, -1, last)
+    out = tau32(sc32, tau_b)
+    if STATS is not None:
+        _stats(out, R)
+    t32 = ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1])
+    keep = ttnn.logical_and(finite, ttnn.ge(sc32, t32))
+    for t in (sc_b, idx, tau_b, out, t32):
+        ttnn.deallocate(t)
+    return keep

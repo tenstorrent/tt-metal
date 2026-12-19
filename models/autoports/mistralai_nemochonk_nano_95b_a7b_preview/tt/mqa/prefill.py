@@ -72,7 +72,13 @@ def _prepare(mesh, block, deployed):
     ww = torch.zeros(32, 3072)
     ww[:I_H] = W["i_ww"] * G.W_SCALE
     ln = lambda v: v.reshape(1, 1, -1, 32)  # noqa: E731
+    extra = {}
+    if _sel32():  # sparse_prefill/sel32.py: the unscaled head weights (bf16 checkpoint values, exact); W_SCALE in fp32
+        wr = torch.zeros(32, 3072)
+        wr[:I_H] = W["i_ww"]
+        extra["i_ww_raw"] = _rep(mesh, wr.T, ttnn.bfloat16, cache_name=f"{tag}_iwwr")
     return dict(
+        **extra,
         block=block.idx,
         wq=_rep(mesh, W["wq"].T, ttnn.bfloat8_b, cache_name=f"{tag}_wq"),
         wkv=_rep(mesh, torch.cat([W["wk"], W["wv"]]).T, ttnn.bfloat16, cache_name=f"{tag}_wkv"),
@@ -147,6 +153,26 @@ def _debug_keep(keep, first_pos, R):
     """Append (positions, bool [rows, keys]) of a sub-chunk's selection: chip c holds rows first_pos + c R + i."""
     parts = [ttnn.to_torch(t).reshape(R, -1) != 0 for t in ttnn.get_device_tensors(keep)]
     DEBUG_KEEP.append((first_pos, torch.cat(parts, 0)))
+
+
+def _sel32() -> bool:
+    return os.environ.get("NEMOCHONK_MQA_SEL32", "0") != "0"
+
+
+def _sel32_keep(w, hq, qI, kI, first_pos):
+    """NEMOCHONK_MQA_SEL32=1 (opt-in): the exact fp32 top-2048 of the sub-chunk's rows (sparse_prefill/sel32.py)."""
+    from .sparse_prefill import sel32 as SEL
+
+    assert C.IDX_FP8, "NEMOCHONK_MQA_SEL32 needs NEMOCHONK_MQA_FP8IDX=1 (e4m3-valued qI / kI)"
+    wI32 = ttnn.linear(hq, w["i_ww_raw"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.float32)  # [1,1,R,32]
+    wI32 = ttnn.multiply(wI32, G.W_SCALE)
+    sc32 = SEL.scores32(qI, kI, wI32, first_pos)
+    finite = ttnn.gt(sc32, -1e30)
+    if int(kI.shape[2]) <= TOPK:
+        return finite
+    keep = SEL.select(sc32, finite)
+    ttnn.deallocate(sc32)
+    return keep
 
 
 def _sdpa_cfg(mesh, q_rows, L):
@@ -257,21 +283,24 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
         Lq = p0 + s0 + S4  # keys any row of this sub-chunk can see
         kIq = kI_all if Lq == L else ttnn.slice(kI_all, [0, 0, 0, 0], [1, 1, Lq, I_D])
-        sc = ttnn.experimental.indexer_score_dsa(qI, kIq, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
-                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1],
-                                                  compute_kernel_config=_idx_cfg())  # [1,1,R,Lq] RM
-        sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
-        finite = ttnn.gt(sc, -1e30)
-        if Lq > TOPK:
-            idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
-            last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
-            # sentinel 0xFFFFFFFF (row with < 2048 keys) -> key Lq-1, a future key of that row (score -inf)
-            last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
-            last = ttnn.typecast(ttnn.minimum(last, float(Lq - 1)), ttnn.uint32)
-            tau = ttnn.gather(sc, -1, last)
-            keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
+        if _sel32():
+            keep = _sel32_keep(w, hq, qI, kIq, p0 + s0)
         else:
-            keep = finite
+            sc = ttnn.experimental.indexer_score_dsa(qI, kIq, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
+                                                      chunk_start_idx=p0 + s0, seq_shard_axes=[1],
+                                                      compute_kernel_config=_idx_cfg())  # [1,1,R,Lq] RM
+            sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
+            finite = ttnn.gt(sc, -1e30)
+            if Lq > TOPK:
+                idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
+                last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
+                # sentinel 0xFFFFFFFF (row with < 2048 keys) -> key Lq-1, a future key of that row (score -inf)
+                last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
+                last = ttnn.typecast(ttnn.minimum(last, float(Lq - 1)), ttnn.uint32)
+                tau = ttnn.gather(sc, -1, last)
+                keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
+            else:
+                keep = finite
         if DEBUG_KEEP is not None:
             _debug_keep(keep, p0 + s0, R)
         mask = ttnn.where(keep, 0.0, NEG_INF)
@@ -551,20 +580,23 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
         qI = _idx_q(ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3]))  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
-        sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
-                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1],
-                                                  compute_kernel_config=_idx_cfg())  # [1,1,R,Lb] RM
-        sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
-        finite = ttnn.gt(sc, -1e30)
-        if Lb > TOPK:
-            idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
-            last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
-            last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
-            last = ttnn.typecast(ttnn.minimum(last, float(Lb - 1)), ttnn.uint32)
-            tau = ttnn.gather(sc, -1, last)
-            keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
+        if _sel32():
+            keep = _sel32_keep(w, hq, qI, kI_all, p0 + s0)
         else:
-            keep = finite
+            sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
+                                                      chunk_start_idx=p0 + s0, seq_shard_axes=[1],
+                                                      compute_kernel_config=_idx_cfg())  # [1,1,R,Lb] RM
+            sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
+            finite = ttnn.gt(sc, -1e30)
+            if Lb > TOPK:
+                idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
+                last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
+                last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
+                last = ttnn.typecast(ttnn.minimum(last, float(Lb - 1)), ttnn.uint32)
+                tau = ttnn.gather(sc, -1, last)
+                keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
+            else:
+                keep = finite
         if DEBUG_KEEP is not None:
             _debug_keep(keep, p0 + s0, R)
         mask = ttnn.typecast(ttnn.where(keep, 0.0, NEG_INF), ttnn.bfloat16)
