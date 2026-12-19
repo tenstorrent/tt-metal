@@ -112,6 +112,7 @@ class DSA:
     window_stream = False
     pilot_bins = False
     balance_tail = False
+    relay_skew = False
     handoff_tail = False
     local_pilot = False
     aligned_loaders = False
@@ -312,6 +313,7 @@ class DSA:
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,
                     balance_tail=self.balance_tail,
+                    relay_skew=self.relay_skew,
                     handoff_tail=self.handoff_tail,
                     local_pilot=self.local_pilot,
                     aligned_loaders=self.aligned_loaders,

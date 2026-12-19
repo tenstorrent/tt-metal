@@ -126,6 +126,7 @@ def check(mesh, ckpt, args):
             pair.stage.window_stream = False
             pair.stage.pilot_bins = False
             pair.stage.balance_tail = False
+            pair.stage.relay_skew = False
             pair.stage.handoff_tail = False
             pair.stage.local_pilot = False
             pair.stage.aligned_loaders = False

@@ -212,6 +212,7 @@ def run(
     pilot_bins,
     handoff_tail,
     balance_tail,
+    relay_skew,
     local_pilot,
     aligned_loaders,
     isolated_loaders,
@@ -447,6 +448,7 @@ def run(
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
         balance_tail=balance_tail,
+        relay_skew=relay_skew,
         local_pilot=local_pilot,
         aligned_loaders=aligned_loaders,
         isolated_loaders=isolated_loaders,
@@ -971,6 +973,7 @@ def check_case(mesh, args, ckpt, path):
                 a.pilot_bins,
                 a.handoff_tail,
                 a.balance_tail,
+                a.relay_skew,
                 a.local_pilot,
                 a.aligned_loaders,
                 a.isolated_loaders,
@@ -1075,6 +1078,7 @@ def main():
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
     parser.add_argument("--balance-tail", action="store_true")
+    parser.add_argument("--relay-skew", action="store_true")
     parser.add_argument("--local-pilot", action="store_true")
     parser.add_argument("--aligned-loaders", action="store_true")
     parser.add_argument("--isolated-loaders", action="store_true")

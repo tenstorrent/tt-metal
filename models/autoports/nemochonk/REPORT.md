@@ -1,4 +1,4 @@
-Current item: Track SWE-short, examine captured commands and verifier results | Started 2026-12-19T01:50:10Z | Next: Check conversation accuracy and million history | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Verify SWE-short submissions and review retrieval flags | Started 2026-12-19T01:54:00Z | Next: Conversation accuracy, million-token memory schedule | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1555,3 +1555,34 @@ detail pass. Keep the per-task output and verdict process.
 including interpreter startup. 37 turns (22 and 15), 12 retrieval
 flags, both patches and all capture IDs accounted for. CPU 279+7
 pass, including exact evidence equality with individual exports.
+
+01:50 UTC. In parallel with SWE-short, budget .5 agent h each
+for GDP and expert prefill feasibility and experiments under
+the wave64 schedule. At 32768 the measured stage gaps are
+.76 s GDP and 1.38 s experts. Recovering 10% of either gap
+would reduce single-user TTFT by .076 or .138 s and the
+last of sixteen cold TTFTs by 1.2 or 2.2 s before interleave.
+Require a schedule bound before implementation.
+
+01:52 UTC. On paired relay job 1797639473 the means of last
+scan across eight captures were 7.047/7.149/7.253/7.236/7.277/
+7.847 µs/query at 811008. Reassigning .6 µs from shard 5 to the
+first four equally would predict 7.536 instead of 7.847 for the
+average maximum, holding each other cost fixed. Allow .18 h to
+study bounded shifts preserving the pilot, checkpoints, relay
+credits and stable ordering, .04 h for board validation. Also
+budget .35 agent h for optimizing the 1.94 µs/query from final
+scan to index arrival. Aim to recover .35 µs of that.
+
+01:54 UTC. Relay study .025 h design through CPU checks.
+Start at 524288 keys. One extra page in 24 moves from the
+last shard to the first four, capped at 384 pages. At 811008
+this moves 373 pages with a score time of .375 µs/query at
+695 cycles per page. The boundary grows no faster than 7/8.
+Host UBSan verified 3148806 shard ranges including every total
+523776–1048576. Max skew 448 keys fits the existing 15-page
+relay allowance. Longest span 177856 keys. All four cutoff
+points fit. Local pilot disjointness at and above 811008 and
+all six sample ranges verified. No new L1, no change to the
+SOFTMAX order or per-query KV addresses. CPU 279+7 passed.
+Require the exact winner and attention checks on all layers.

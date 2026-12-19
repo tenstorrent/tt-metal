@@ -186,6 +186,19 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
         return direct_mid(count);
     }
 #endif
+#ifdef RELAY_SKEW
+    // From 512K move one page per 24 new pages from shard five to
+    // shards 0..3. Round once so the fastest boundary grows at most
+    // 14 pages per 512 rows. Cap at 384 pages to preserve the full
+    // local pilot for contexts >= 811008.
+    static_assert(SHARDS == 6 && TOKENS == 512 && SAMPLE_THRESHOLD == 4 && PILOT_TAIL == 81920);
+    if (count > 524288 && index < SHARDS) {
+        const auto pages = (count + 31) / 32;
+        const auto extra = pages - 16384;
+        const auto slope = index < 4 ? index : 4u;
+        return (16 * pages * index + (extra < 9216 ? extra : 9216) * slope) / 96 * 32;
+    }
+#endif
 #ifdef BALANCE_TAIL
     // At a long prefix, scoring the most recent keys produces more
     // candidates. Move the two slowest streams' earlier pages to peers

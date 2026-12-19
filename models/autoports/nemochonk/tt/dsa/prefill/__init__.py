@@ -169,6 +169,7 @@ def bind(
     pilot_bins=False,
     handoff_tail=False,
     balance_tail=False,
+    relay_skew=False,
     local_pilot=False,
     aligned_loaders=False,
     isolated_loaders=False,
@@ -762,6 +763,11 @@ def bind(
         assert sample_threshold == 4 and fast_cutoff and blend_and_screen and not pilot_histogram
         assert not (paired or four_slots or cache.TILED_INDEX)
         cache_options.append(("PILOT_BINS", "1"))
+    if relay_skew:
+        assert mask_pairs and handoff_tail and local_pilot and pilot_bins and pilot_carry
+        assert sample_threshold == 4 and pilot_tail == 81920 and not balance_tail
+        assert not (retained_pairs or relay_pilot or pilot_histogram or share_startup)
+        cache_options.append(("RELAY_SKEW", "1"))
     if balance_tail:
         assert striped_tail and early_stream and pilot_carry and pilot_tail == 81920 and sample_threshold == 4
         assert not (pilot_histogram or share_startup or key_masks or handoff_tail)
