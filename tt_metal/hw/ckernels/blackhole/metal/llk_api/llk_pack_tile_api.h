@@ -124,10 +124,31 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false>
-inline void llk_pack_init(const std::uint32_t pack_output, const std::uint32_t num_tiles = 1) {
+inline void llk_pack_init(const std::uint32_t pack_output, const std::uint32_t num_tiles) {
     static_assert(pack_mode != PackMode::Tilize, "PackMode::Tilize requires an explicit input_operand");
-    llk_pack_init<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
-        pack_output, num_tiles, 0 /* input_operand unused outside PackMode::Tilize */);
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_init<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
+            pack_output, num_tiles, 0 /* input_operand unused outside PackMode::Tilize */);
+    } else {
+        llk_pack_init_body<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, true /*counted*/>(
+            pack_output, num_tiles, 0 /* input_operand unused outside PackMode::Tilize */);
+    }
+}
+
+// One tile: never marks the MOP dirty (that is what lets pack_mop_dirty fold); the counted form with num_tiles != 1 marks it.
+template <
+    PackMode pack_mode = PackMode::Default,
+    bool zero_output = false,
+    bool skip_addrmod_config = false,
+    bool skip_packer_strides = false>
+__attribute__((always_inline)) inline void llk_pack_init(const std::uint32_t pack_output) {
+    static_assert(pack_mode != PackMode::Tilize, "PackMode::Tilize requires an explicit input_operand");
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_init<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(pack_output, 1 /*num_tiles*/);
+    } else {
+        llk_pack_init_body<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, false /*counted*/>(
+            pack_output, 1 /*num_tiles*/, 0 /* input_operand unused outside PackMode::Tilize */);
+    }
 }
 
 template <bool is_fp32_dest_acc_en, bool out_of_order_output = false, PackMode pack_mode = PackMode::Default>
