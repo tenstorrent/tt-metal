@@ -11,6 +11,7 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include <array>
 #include <cmath>
@@ -310,8 +311,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = PIN != 0;
     for (uint32_t d = 0; d < ND && dn_reg; ++d) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], It);
-        const uint32_t k_blocks = It / kd;  // (kd divides It)
+        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], p.down_k_tiles);
+        const uint32_t k_blocks = p.down_k_tiles / kd;  // (kd divides p.down_k_tiles)
         dn_reg = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * k_blocks)) == nreg_gu * k_blocks;
     }
     // gate/up row passes: DST holds fewer row tiles of gate/up tiles than a sub-block has (4 fp32 tiles, half sync)
@@ -390,9 +391,33 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["h_gather_sem_0"] = GATH;
     options["h_gather_sem_1"] = GATH1;
     options["h_gather_sem_2"] = GATH2;
+    options["h_gather_sem_3"] = 0;  // (LAB: free on the down cores)
+    options["h_gather_sem_4"] = 1;
+    options["h_gather_sem_5"] = 2;
     options["go_sem"] = GO;
     options["half_width_gate_up"] = p.half_width_gate_up ? 1 : 0;
     options["nongated"] = p.nongated ? 1 : 0;
+    const uint32_t KS = p.down_ksplit, Ks = p.down_k_tiles;  // (LAB K-split)
+    options["down_ksplit"] = KS;
+    options["down_out_columns"] = 0;
+    options["down_team_columns"] = 0;
+    options["h_gather_slices"] = ngu / KS;
+    options["reduce_arrived_sem"] = XARR;
+    options["reduce_free_sem"] = SFREE;
+    options["reduce_arrived_sem1"] = 13;  // (free on the down cores)
+    options["reduce_arrived_sem2"] = 3;
+    options["reduce_free_sem1"] = 6;  // (per landing buffer: free on the down cores)
+    options["reduce_free_sem2"] = 2;
+    options["reduce_arrived_sem3"] = 4;
+    options["reduce_depth"] = p.down_rs_depth;
+    options["lab_flags"] = [] {
+        const char* e = std::getenv("FLAT_LAB_FLAGS");
+        return e != nullptr && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    options["lab_prof"] = [] {
+        const char* e = std::getenv("FLAT_LAB_PROF");
+        return e != nullptr && e[0] == '1' ? 1u : 0u;
+    }();
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
     options["row_tiles_per_pass"] = RP;
@@ -642,7 +667,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                 const uint32_t cg_ = r * p.column_groups_per_weight_slot + j;  // (the core's column group)
                 Args a;
                 // the grant counter's semaphore id, column group, chain heads, GATH, h_all, head xy
-                a.lit(GRANT).lit(cg_).lit(head_xy.size()).lit(GATH).a(FlatAddr::Arena, p.down_h_offset).cat(dyn);
+                const uint32_t cg_per_slice = p.column_groups / KS, slice = cg_ / cg_per_slice;
+                const uint32_t nh_s = static_cast<uint32_t>(head_xy.size()) / KS;
+                a.lit(GRANT)
+                    .lit(cg_ % cg_per_slice)
+                    .lit(nh_s | ((slice * nh_s) << 16))
+                    .lit(GATH)
+                    .a(FlatAddr::Arena, p.down_h_offset)
+                    .cat(dyn);
                 // the gate/up weight reads (gate_up_weight_read.hpp, on this core's NCRISC): weights, bank, this core's
                 // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes, landing ring
                 // (the arena's start)
@@ -678,8 +710,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         dgroups[p.down_columns_per_core[d]].push_back(d);
     }
     for (const auto& [pw, ds] : dgroups) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, It), nblk = It / kd, slot = kd * pw;
-        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * pw;
+        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, Ks), nblk = Ks / kd, slot = kd * pw;
+        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;  // (the columns this core writes)
+        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * ow;
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
             cores.push_back(p.down_cores[d]);
@@ -702,14 +735,17 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
              {"down_block_tiles", slot},
-             {"stream_h_halves", short_h && nblk % 2 == 0}});
+             {"stream_h_halves", short_h && nblk % 2 == 0},
+             {"intermediate_tiles", Ks},
+             {"down_out_columns", ow},
+             {"down_team_columns", pw}});
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
                with_added(
-                   down_options,
+                   with(down_options, {{"down_columns", ow}}),
                    {{"h_all_cb", 2},
                     {"h_all_tiles", p.down_h_buffer_tiles},
                     {"h_pieces", H_PIECES},
@@ -741,10 +777,17 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .lit(d == 0 ? 1 : 0)
                 .lit(ngu)
                 .a(FlatAddr::Y)
-                .lit(p.down_first_columns[d])
+                .lit(KS > 1 ? p.down_out_first[d] : p.down_first_columns[d])
                 .a(FlatAddr::Done)
                 .lit(d)
                 .cat(dyn);
+            if (KS > 1) {  // (LAB K-split: member index, the team's cores' xy by member, the reduce landing)
+                a.lit(p.down_member[d]);
+                for (uint32_t m : p.down_teams[p.down_team[d]]) {
+                    a.lit(pk(p.down_cores[m]));
+                }
+                a.a(FlatAddr::Arena, p.down_reduce_offset);
+            }
             add_rt(kr, dc, a);
             Args w;
             w.a(FlatAddr::Down)
@@ -753,6 +796,13 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .cat(dyn);
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
+            }
+            if (KS > 1) {  // (LAB K-split: the reduce-scatter runs on the NCRISC: member, team xy, landing)
+                w.lit(p.down_member[d]);
+                for (uint32_t m : p.down_teams[p.down_team[d]]) {
+                    w.lit(pk(p.down_cores[m]));
+                }
+                w.a(FlatAddr::Arena, p.down_reduce_offset);
             }
             add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
             set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
@@ -833,15 +883,22 @@ FlatProgramHandles add_flat_routed_expert_program(
     arena_cb(16, p.pack_cb_offset, kBf16TileBytes, p.gate_up_cores, tt::DataFormat::Float16_b, kBf16TileBytes);
     arena_cb(2, p.down_h_offset, p.down_h_buffers * p.down_h_buffer_tiles * h_tile, p.down_cores, hf, h_tile);
     for (const auto& [pw, ds] : dgroups) {
-        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, It);
-        const uint32_t k_blocks = It / kd;  // (kd divides It)
+        const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, Ks);
+        const uint32_t k_blocks = Ks / kd;  // (kd divides Ks)
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * k_blocks));
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, pw, 2 * MT * pw * kBfp8TileBytes);
+        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;
+        out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes);
+        if (KS > 1) {  // (LAB K-split: partials of the team's columns, the reduce landing of k slots)
+            const auto bf16 = tt::DataFormat::Float16_b;
+            const uint32_t rsd = p.down_rs_depth;
+            arena_cb(17, p.down_partial_offset, rsd * MT * pw * kBf16TileBytes, cores, bf16, kBf16TileBytes);
+            arena_cb(18, p.down_reduce_offset, rsd * KS * MT * ow * kBf16TileBytes, cores, bf16, kBf16TileBytes);
+        }
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)
     TT_FATAL(

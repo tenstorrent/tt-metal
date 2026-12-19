@@ -101,14 +101,18 @@ def flat_weight_regions(W_l, lay):
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
+    kt = lay.get("down_k_tiles") or it  # (LAB K-split: a down core's K slice)
+    k0s = lay.get("down_k_first") or [0] * lay["down_core_count"]
+
     def dreg(d):
         p_ = pcds[d]
-        k_ = down_k_block_tiles(p_, it)
+        k_ = down_k_block_tiles(p_, kt)
+        k0 = k0s[d]
         return torch.cat(
             [
-                Wd_t[c * k_ : (c + 1) * k_, col0s[d] : col0s[d] + p_].reshape(-1, 32, 32)
+                Wd_t[k0 + c * k_ : k0 + (c + 1) * k_, col0s[d] : col0s[d] + p_].reshape(-1, 32, 32)
                 for _, _, Wd_t in T_l
-                for c in range(it // k_)
+                for c in range(kt // k_)
             ]
         )
 
@@ -122,7 +126,7 @@ def flat_weight_regions(W_l, lay):
         # (a malformed pattern would raise an IndexError below or write into another bank's regions)
         pat = pats[d]
         assert len(pat) == banks and all(0 <= b < banks for b in pat), f"down core {d}: bad bank pattern {pat}"
-        k_ = down_k_block_tiles(pcds[d], it)
+        k_ = down_k_block_tiles(pcds[d], kt)
         blocks = dreg(d).reshape(-1, k_ * pcds[d], 32, 32)
         for b in sorted(set(pats[d])):
             c = pats[d].count(b)

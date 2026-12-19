@@ -129,6 +129,15 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // LAB down K-split (FLAT_DN_KSPLIT=k, FLAT_DN_KCOLS=c): teams of k down cores share c output columns; member s of a
+    // team holds h K-tiles [s Ks, (s + 1) Ks) (Ks = down_k_tiles = It / k) and computes partials of the team's c
+    // columns, then the team reduce-scatters: member s owns columns down_out_first[d] .. + down_out_columns. k = 1:
+    // off.
+    uint32_t down_ksplit = 1, down_k_tiles = 0, down_out_columns = 0, down_slice_chains = 1;
+    std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first;
+    std::vector<std::vector<uint32_t>> down_teams;             // team t: its down core indices by member
+    uint32_t down_rs_depth = 2;                                // (LAB: sub-blocks of partials in flight, FLAT_RS_DEPTH)
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;  // (k > 1: the partial CB 17, the reduce CB 18)
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,

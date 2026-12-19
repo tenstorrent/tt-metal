@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// LAB down K-split: the team's reduce-scatter, polled from the down core's NCRISC (down_weight_reader.cpp, NoC 0) so
+// its writes do not queue behind the h chain on the BRISC's NoC 1. Member s of a k-member team sends the partials of
+// member t's owned columns (CB 17: row tiles x team columns, bf16) into slot s of landing buffer v % depth of member t
+// (CB 18), then bumps t's arrival count of that buffer; a buffer is reused once every member freed it (free count of
+// that buffer). Arrivals and frees are counted per buffer: a fast member's count for one sub-block must not stand in
+// for a slow member's of another.
+#pragma once
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "flat_options.hpp"
+
+template <uint32_t ks, uint32_t rows>
+struct TeamReduceScatter {
+    static constexpr uint32_t ow = flat_options::down_out_columns, tcols = flat_options::down_team_columns;
+    static constexpr uint32_t rsd = flat_options::reduce_depth, part_cb = 17, red_cb = 18, trid = 7;
+    static constexpr uint32_t part_tiles = rows * tcols, slot_tiles = rows * ow, slot_bytes = slot_tiles * 2048;
+    static_assert(rsd >= 2 && rsd <= 3);
+    uint32_t member = 0, red_addr = 0, mates[ks] = {}, num_v = 0;
+    uint32_t arr_ids[3] = {}, free_ids[3] = {};
+    uint32_t sent = 0, pub = 0, cons = 0;
+    bool pending = false;
+
+    static volatile tt_l1_ptr uint32_t* sem_ptr(uint32_t id) {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
+    }
+    uint64_t mate(uint32_t t, uint32_t addr) const { return get_noc_addr(mates[t] >> 16, mates[t] & 0xFFFF, addr); }
+    void init(uint32_t arg0, uint32_t n) {
+        num_v = n;
+        member = moe_block_args::arg(arg0);
+        for (uint32_t t = 0; t < ks; ++t) {
+            mates[t] = moe_block_args::arg(arg0 + 1 + t);
+        }
+        red_addr = moe_block_args::arg(arg0 + 1 + ks);
+        arr_ids[0] = flat_options::reduce_arrived_sem;
+        arr_ids[1] = flat_options::reduce_arrived_sem1;
+        arr_ids[2] = flat_options::reduce_arrived_sem2;
+        free_ids[0] = flat_options::reduce_free_sem;
+        free_ids[1] = flat_options::reduce_free_sem1;
+        free_ids[2] = flat_options::reduce_free_sem2;
+    }
+    bool done() const { return sent >= num_v && cons >= num_v; }
+    void poll() {
+        invalidate_l1_cache();
+        if (!pending && sent < num_v && cb_pages_available_at_front(part_cb, part_tiles) &&
+            (sent < rsd || *sem_ptr(free_ids[sent % rsd]) >= ks * (sent / rsd))) {
+            const uint32_t src = get_read_ptr(part_cb);
+            const uint32_t slot = red_addr + ((sent % rsd) * ks + member) * slot_bytes;
+            for (uint32_t t = 0; t < ks; ++t) {
+                const uint64_t dst = mate(t, slot);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    noc_async_write_one_packet_with_trid(
+                        src + (r * tcols + t * ow) * 2048,
+                        dst + r * ow * 2048,
+                        ow * 2048,
+                        trid,
+                        write_cmd_buf,
+                        noc_index,
+                        NOC_UNICAST_WRITE_VC);
+                }
+            }
+            pending = true;
+        }
+        if (pending && noc_cmd_buf_ready(noc_index, write_cmd_buf) &&
+            ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid)) {
+            for (uint32_t t = 0; t < ks; ++t) {
+                noc_semaphore_inc(mate(t, get_semaphore(arr_ids[sent % rsd])), 1);
+            }
+            cb_pop_front(part_cb, part_tiles);
+            ++sent;
+            pending = false;
+        }
+        while (pub < num_v && pub - cons < rsd && *sem_ptr(arr_ids[pub % rsd]) >= ks * (pub / rsd + 1)) {
+            cb_push_back(red_cb, ks * slot_tiles);
+            ++pub;
+        }
+        if (cons < pub && cb_pages_reservable_at_back(red_cb, (rsd - (pub - cons) + 1) * ks * slot_tiles)) {
+            for (uint32_t t = 0; t < ks; ++t) {
+                noc_semaphore_inc(mate(t, get_semaphore(free_ids[cons % rsd])), 1);
+            }
+            ++cons;
+        }
+    }
+};

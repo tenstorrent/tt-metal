@@ -22,16 +22,24 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
+#include "lab_prof.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 namespace {
+uint32_t lab_ww = 0, lab_wh = 0, lab_wo = 0, lab_wr = 0;  // (LAB: cycles waiting for weights / h / out space)
 
 constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
 constexpr uint32_t schedule_cb = tt::CBIndex::c_6;
 constexpr uint32_t out_cb = tt::CBIndex::c_16;
+// LAB K-split: the matmul packs the team columns' partials to CB 17; the reduce sums the k slots of CB 18 into out_cb
+constexpr uint32_t ksplit = flat_options::down_ksplit;
+constexpr uint32_t part_cb = tt::CBIndex::c_17, red_cb = tt::CBIndex::c_18;
+constexpr uint32_t mm_out_cb = ksplit > 1 ? part_cb : out_cb;
 
 constexpr uint32_t row_tiles = flat_options::row_tiles_per_sub_block;
 constexpr uint32_t k_tiles = flat_options::intermediate_tiles;
@@ -64,7 +72,7 @@ uint32_t blocks_landed = 0;
 
 FORCE_INLINE void wait_weight_block(uint32_t block) {
     if (block + 1 > blocks_landed) {
-        cb_wait_front(weight_cb, (block + 1 - blocks_freed) * block_tiles);
+        LAB_WAIT(lab_ww, cb_wait_front(weight_cb, (block + 1 - blocks_freed) * block_tiles));
         blocks_landed = block + 1;
     }
 }
@@ -72,6 +80,40 @@ FORCE_INLINE void wait_weight_block(uint32_t block) {
 FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
     return static_cast<uint32_t>(static_cast<int32_t>(slot) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
            block_tiles;
+}
+
+// LAB K-split: the owned columns of one sub-block = the sum of the k members' partials (CB 18: k slots of
+// row_tiles x down_out_columns bf16 tiles), packed to out_cb.
+FORCE_INLINE void reduce_sub_block() {
+    constexpr uint32_t n = row_tiles * flat_options::down_out_columns, chunk = 8;
+    LAB_WAIT(lab_wr, cb_wait_front(red_cb, ksplit * n));
+    LAB_WAIT(lab_wo, cb_reserve_back(out_cb, n));
+    reconfig_data_format(red_cb, red_cb);
+    pack_reconfig_data_format(out_cb);
+    for (uint32_t t0 = 0; t0 < n; t0 += chunk) {
+        const uint32_t m = n - t0 < chunk ? n - t0 : chunk;
+        tile_regs_acquire();
+        add_init(red_cb, red_cb);
+        for (uint32_t i = 0; i < m; ++i) {
+            add_tiles(red_cb, red_cb, t0 + i, n + t0 + i, i);
+        }
+        if constexpr (ksplit > 2) {
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
+            for (uint32_t q = 2; q < ksplit; ++q) {
+                for (uint32_t i = 0; i < m; ++i) {
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb, q * n + t0 + i, i);
+                }
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < m; ++i) {
+            pack_tile<true>(i, out_cb, t0 + i);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(red_cb, ksplit * n);
+    cb_push_back(out_cb, n);
 }
 
 template <bool row_major_y>
@@ -97,6 +139,20 @@ void compute_schedule() {
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
+    if constexpr (ksplit > 1) {
+        pack_reconfig_data_format(part_cb);
+    }
+    auto restore_matmul = [&]() {
+        reconfig_data_format<SrcOrder::Reverse>(h_cb, weight_cb);
+        pack_reconfig_data_format(part_cb);
+        matmul_block_init<use_row_mop>(
+            h_cb,
+            weight_cb,
+            false,
+            pass_columns,
+            configured_row_batch,
+            configured_row_batch > 1 ? 1u : in0_block_k_tiles);
+    };
     cb_wait_front(schedule_cb, 1);
     auto page_word = [](uint32_t word) { return read_tile_value(schedule_cb, 0, word); };
     const uint32_t entries = page_word(schedule_page::kEntries);
@@ -120,16 +176,16 @@ void compute_schedule() {
         const uint32_t first_slot = reads_per_load ? region_first_slot : (base_block % ring_blocks);
         constexpr bool stream_h = get_named_compile_time_arg_val("stream_h_halves");
         if constexpr (!stream_h) {
-            cb_wait_front(h_cb, h_tiles);
+            LAB_WAIT(lab_wh, cb_wait_front(h_cb, h_tiles));
         }
         if constexpr (!row_major_y) {
-            cb_reserve_back(out_cb, row_tiles * columns);
+            LAB_WAIT(lab_wo, cb_reserve_back(mm_out_cb, row_tiles * columns));
         }
         for (uint32_t row = 0; row < rows;) {
             const uint32_t row_batch = (batch_two_rows && row + 2 <= rows) ? 2u : 1u;
             const bool last_row_batch = (row + row_batch == rows);
             if constexpr (row_major_y && !batch_two_rows) {
-                cb_reserve_back(out_cb, columns);
+                LAB_WAIT(lab_wo, cb_reserve_back(out_cb, columns));
             }
             for (uint32_t first_column = 0; first_column < columns; first_column += pass_columns) {
                 const uint32_t width = columns - first_column < pass_columns ? columns - first_column : pass_columns;
@@ -192,7 +248,8 @@ void compute_schedule() {
                             constexpr uint32_t half = stream_h ? blocks_per_expert / 2 : 1;
                             if (row == 0 && first_column == 0) {
                                 if (block % half == 0) {
-                                    cb_wait_front(h_cb, (block + half) * k_tiles_per_block * row_tiles);
+                                    LAB_WAIT(
+                                        lab_wh, cb_wait_front(h_cb, (block + half) * k_tiles_per_block * row_tiles));
                                 }
                                 const uint32_t left = half - block % half;
                                 run = run > left ? left : run;
@@ -212,7 +269,7 @@ void compute_schedule() {
                 if constexpr (row_major_y) {
                     if constexpr (batch_two_rows) {
                         for (uint32_t r = 0; r < row_batch; ++r) {
-                            cb_reserve_back(out_cb, columns);
+                            LAB_WAIT(lab_wo, cb_reserve_back(out_cb, columns));
                             pack_untilize_dest<pass_columns, columns>(out_cb, 1, 0, r * pass_columns);
                             cb_push_back(out_cb, columns);
                         }
@@ -222,7 +279,7 @@ void compute_schedule() {
                 } else {
                     for (uint32_t r = 0; r < row_batch; ++r) {
                         for (uint32_t column = 0; column < width; ++column) {
-                            pack_tile<true>(r * width + column, out_cb, (row + r) * columns + first_column + column);
+                            pack_tile<true>(r * width + column, mm_out_cb, (row + r) * columns + first_column + column);
                         }
                     }
                 }
@@ -235,7 +292,13 @@ void compute_schedule() {
         }
         cb_pop_front(h_cb, h_tiles);
         if constexpr (!row_major_y) {
-            cb_push_back(out_cb, row_tiles * columns);
+            cb_push_back(mm_out_cb, row_tiles * columns);
+        }
+        if constexpr (ksplit > 1) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
+            if (done + 1 >= flat_options::reduce_depth) {  // (reduce lags the matmul by depth - 1 sub-blocks)
+                reduce_sub_block();
+                restore_matmul();
+            }
         }
         if (++sub_block == entry_sub_blocks) {
             sub_block = 0;
@@ -243,9 +306,21 @@ void compute_schedule() {
             read_entry();
         }
     }
+    if constexpr (ksplit > 1) {
+        constexpr uint32_t lag = flat_options::reduce_depth - 1;
+        for (uint32_t i = 0; i < (total_sub_blocks < lag ? total_sub_blocks : lag); ++i) {
+            reduce_sub_block();
+        }
+    }
     cb_pop_front(schedule_cb, 1);
 }
 
 }  // namespace
 
-void kernel_main() { compute_schedule<flat_options::y_row_major>(); }
+void kernel_main() {
+    compute_schedule<flat_options::y_row_major>();
+    LAB_REPORT("DN_WAIT_W", lab_ww);
+    LAB_REPORT("DN_WAIT_H", lab_wh);
+    LAB_REPORT("DN_WAIT_O", lab_wo);
+    LAB_REPORT("DN_WAIT_R", lab_wr);
+}
