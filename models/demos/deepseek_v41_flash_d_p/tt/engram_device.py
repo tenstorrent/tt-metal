@@ -58,6 +58,7 @@ PAGE = ROW * ROWS_PER_PAGE  # 17408 B
 PAGE_WORDS = PAGE // 4
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
+SPLIT_SLOTS = 4  # Reader publishes groups in pairs, so the depth must be even.
 HASH_CORES = 32
 CONVERT_CORES = 24
 TMAP_PAGE = 16  # token map entries a 64 B page
@@ -1681,6 +1682,9 @@ class EngramLookup:
     def _io(self, ids_in, hist, tail):
         return [ids_in, hist, tail] + [self.out[i] for i in self.layers] + [self.emb_ids, self.status]
 
+    def _sender_cores(self):
+        return [ttnn.CoreCoord(1 + i, 0) for i in range(1 + 4 * self.links)]
+
     def _sender_groups(self, ch):
         """Map each destination to a first hop, a worker and its ordered request list."""
         from ttnn.bringup.combine_rf.sparse_combine_l1 import route
@@ -1725,7 +1729,7 @@ class EngramLookup:
             )
 
         hub = ttnn.CoreCoord(0, 0)
-        send_cores = [ttnn.CoreCoord(1 + i, 0) for i in range(1 + 4 * self.links)]
+        send_cores = self._sender_cores()
         hash_cores = [ttnn.CoreCoord(i % 8, 1 + i // 8) for i in range(HASH_CORES)]
         # One converter per (layer, slot). Fit all 48 on the 10x10 common grid.
         conv_cores = (
@@ -1821,9 +1825,9 @@ class EngramLookup:
                         )
                     )
                 if self.split_sender:
-                    # Two pairs of group slots, each aligned with room for count, payload and alignment.
+                    # Pairs of group slots, each aligned with room for count, payload and alignment.
                     sender_set = _crs(send_cores[: len(dirs)])
-                    for index, size, depth in ((2, 96 * STAGE + 128, 4), (3, max_peers * 4 * 704 + 64, 1)):
+                    for index, size, depth in ((2, 96 * STAGE + 128, SPLIT_SLOTS), (3, max_peers * 4 * 704 + 64, 1)):
                         cbs.append(
                             ttnn.CBDescriptor(
                                 total_size=size * depth,

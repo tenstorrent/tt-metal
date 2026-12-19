@@ -54,6 +54,17 @@ def layout(groups, ch, name):
 def install(patch, name, emit):
     from .probe import ed
 
+    if name == "side":
+        # Hash cores occupy columns 0..7, rows 1..4. These eight workers
+        # use the remaining two columns, on the same 10 x 10 grid.
+        def side(self):
+            return [ed.ttnn.CoreCoord(8 + k % 2, 1 + k // 2) for k in range(8)]
+
+        patch.setattr(ed.EngramLookup, "_sender_cores", side)
+        name = "base"
+    elif name in ("depth2", "depth8", "depth16"):
+        patch.setattr(ed, "SPLIT_SLOTS", int(name[5:]))
+        name = "base"
     original = ed.EngramLookup._sender_groups
 
     def select(self, ch):
