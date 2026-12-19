@@ -606,7 +606,7 @@ def test_softmax_backward_rejects_bfloat8_b(shape, dim, strategy, bfloat8_b_oper
     ttnn_y = to_device("output")
     ttnn_dy = to_device("output_grad")
     ttnn_dx = to_device("input_grad")
-    with expect_error(RuntimeError, message):
+    with pytest.warns(FutureWarning, match="moreh_softmax_backward"), expect_error(RuntimeError, message):
         ttnn.operations.moreh.softmax_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=ttnn_dx, strategy=strategy)
 
 
@@ -642,7 +642,7 @@ def test_softmax_backward_c_rejects_mixed_dtypes(
     ttnn_y = to_device("output")
     ttnn_dy = to_device("output_grad")
     ttnn_dx = to_device("input_grad")
-    with expect_error(RuntimeError, message):
+    with pytest.warns(FutureWarning, match="moreh_softmax_backward"), expect_error(RuntimeError, message):
         ttnn.operations.moreh.softmax_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=ttnn_dx, strategy=strategy)
 
 
@@ -662,7 +662,8 @@ def test_softmax_backward_c_bfloat8_b(shape, dim, strategy, device):
     ttnn_y = ttnn.from_torch(torch_y, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     ttnn_dy = ttnn.from_torch(torch_dy, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     ttnn_dx = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
-    ttnn.operations.moreh.softmax_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=ttnn_dx, strategy=strategy)
+    with pytest.warns(FutureWarning, match="moreh_softmax_backward"):
+        ttnn.operations.moreh.softmax_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=ttnn_dx, strategy=strategy)
 
     rounded_y = ttnn.to_torch(ttnn_y).float()
     rounded_dy = ttnn.to_torch(ttnn_dy).float()
