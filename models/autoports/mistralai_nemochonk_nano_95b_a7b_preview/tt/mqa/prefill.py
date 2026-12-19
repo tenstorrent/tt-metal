@@ -133,6 +133,16 @@ def _idx_keys(kI):
     return ttnn.typecast(kI, ttnn.bfloat8_b)
 
 
+def prefill_index_keys(w: dict, h_rows):
+    """Read-only (no cache writes): the indexer-key rows the prefill writes to the cache for these rows, by the same
+    ops as mqa_prefill / _st_keys: bf16 linear (hifi4) -> ttnn.layer_norm (hifi4) -> _idx_keys (C.IDX_FP8: fp8idx
+    qdq_rows_tt, bf16 holding e4m3 values; else bfp8_b). h_rows: replicated bf16 TILE [1, 1, T, 3072] (T % 32 == 0),
+    every row real. Returns TILE [1, 1, T, 128] in C.IDX_DTYPE (for decode-vs-prefill bit-identity tests)."""
+    kI = ttnn.linear(h_rows, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
+    kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    return _idx_keys(kI)
+
+
 def _idx_to_bf16(t):
     return t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
 
