@@ -198,7 +198,7 @@
         "ttnn/cpp/ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward_nanobind.cpp",
         "ttnn/ttnn/operations/moreh.py"
       ],
-      "introduced_by_pr": 0,
+      "introduced_by_pr": 70511,
       "deprecated_in": "0.86",
       "grace": "4w",
       "owners": [
