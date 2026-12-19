@@ -38,6 +38,10 @@
 #if NEMO_ROW_GATHER == 4
 #include "local_column.hpp"
 #endif
+#ifdef NEMO_SUM_READER
+#include "sum_panels.hpp"
+#include "weighted_io.hpp"
+#endif
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
     static_assert(96 % MOE_PACKET_TILES == 0 && packet <= 16384);
@@ -62,6 +66,14 @@ void kernel_main() {
         route_rows();
     }
     if (lane == 3) {
+#ifdef NEMO_SUM_READER
+        static_assert(get_compile_time_arg_val(0) == 24 && get_compile_time_arg_val(2) == 4096);
+        static_assert(NEMO_GATE_READERS == 2 && MOE_LANES == 3 && sum_panels::rows == 128);
+        constexpr auto a = TensorAccessorArgs<5>();
+        static_assert(a.is_dram && !a.is_sharded && NUM_DRAM_BANKS == 8);
+        const auto products = TensorAccessor(a, get_arg_val<uint32_t>(17), 2048);
+        weighted::read_products(bank, products);
+#endif
         return;
     }
 #endif

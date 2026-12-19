@@ -307,6 +307,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tiler_schedules
 
             p.expert_schedules = tiler_schedules()
+        elif hidden == "sum":
+            from .read_channels import sum_schedules
+
+            p.expert_schedules = sum_schedules()
         elif hidden == "product":
             from .read_channels import product_schedules
 

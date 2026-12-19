@@ -16,6 +16,33 @@ inline void zero_pad(uint32_t count = 10) {
     }
 }
 
+#ifdef NEMO_SUM_READER
+// Lane three has no expert list. Once its gate selection has finished,
+// NCRISC becomes the sole producer of the two 10-page rows of CB18.
+template <typename T>
+inline void read_products(uint32_t bank, const T& products) {
+    static_assert(NEMO_SUM_READER == 1 || NEMO_SUM_READER == 2);
+    // BRISC resets CB24 before acknowledging the planner. Both
+    // processors observe the same one-shot release and W2 counters.
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+    zero_pad(20);
+    for (uint32_t p = 0; p < 32; ++p) {
+        const uint32_t shift = 8 * (3 - p % 4);
+        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * (p / 4));
+        noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
+        for (uint32_t row = 128 * p + bank; row < 128 * (p + 1); row += 8) {
+            cb_reserve_back(18, 10);
+            const auto dst = get_write_ptr(18);
+            for (uint32_t e = 0; e < 10; ++e) {
+                noc_async_read_one_packet(products.get_noc_addr(10 * row + e), dst + 2048 * e, 1536);
+            }
+            noc_async_read_barrier();
+            cb_push_back(18, 10);
+        }
+    }
+}
+#endif
+
 #ifdef NEMO_HOLD_PRODUCTS
 // CB1 has one allocation over all projection workers. Its read
 // cursor on this data mover never advances. On sum workers the
@@ -63,6 +90,23 @@ inline void retire() {
     noc_async_write_barrier();
     cb_pop_front(19, 1);
 }
+
+#ifdef NEMO_SUM_READER
+template <typename T>
+inline void finish_row(uint32_t row, const T& partial, uint32_t scratch) {
+    send_weights(scratch + 128 * ((row % 128) / 8));
+    // In the two-slot case overlap write n with math n+1. Retire
+    // the previous slot before publish() inspects the new CB head.
+    constexpr bool defer = NEMO_SUM_READER == 2;
+    if (defer && row % 64 >= 8) {
+        retire();
+    }
+    publish(row, partial);
+    if (!defer || row % 64 >= 56) {
+        retire();
+    }
+}
+#endif
 
 template <typename T>
 void row(uint32_t row, const T& selected, const T& products, const T& partial, uint32_t scratch) {

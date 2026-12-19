@@ -1,4 +1,4 @@
-Current item: Recover ascending attention IDs after the last shard ranks its tail | Started 2026-12-19T16:25:44Z | Next: Split expert output reads and weighted sums | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Separate expert summation reads and output writes on idle movers | Started 2026-12-19T16:27:56Z | Next: Evaluate long window resident and rank timing | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2137,3 +2137,11 @@ d0acb661cb1 accepted. Both held and whole-prompt probe patches applied with reco
 Dry-run of the original patch found three conflicting host hunks after adding the held workspace. Apply the regenerated patch against this tree. Two read-only tool calls (sum header inspection and patch comparison) aborted before dispatch as agent updates arrived. No command ran in either case.
 
 Estimate .4–.9 agent h (.13 h to first patch) plus .05 h integration and .12–.17 device h. At P811008 the modeled instruction count on 1024 rows falls 107038→49624, including mapping, compaction and local copy. Conditional gain .082–.189 µs/query or .52–1.19 s after 262144 over eight layers. Preserve the original tail positions in the unused end of ID memory only when ≤5120 total candidates. Check order and cardinality before committing. The radix fallback still handles inversion, repeated ranks and insufficient space. P811008 proxy reproduced 8388608 IDs on 4096 rows, including the two inversions, and 57176 rescores. 311 negative configs, 26 CLI cases and 432×3 descriptors. Disabled ordinary and resident builds identical for all 14 objects.
+
+e204d06d271 passed 462+8 host tests. 1797697436 at d0acb661cb1 (.0525 h), T4096 28-layer partial-row sums. Paired front_peer control and repeat 193.973/192.034 ms, half_both 189.974 (3.030 ± 1.054 ms saved). partial_half_dots 189.800, only .173 ± 1.320 ms ahead of half_both with 13 wins. Keep half_both. The long attention agent reports a supplemental comparison of the older fused source-order pair aborted before dispatch, unrerun. The later held layout checks cover 316 negative CLI cases, enabled binaries identical to the previous patch.
+
+### T4096 weighted sums
+
+Estimate .3–.6 h, first handoff .13 agent h, integration ~.05 h, isolated .02–.04 board h and full .03–.06 h. On eight sum workers move product pulls to NCRISC. Read 16 gate pages in one contiguous request and allow two buffered writes while draining both halves at the original watermarks. Replay with 20–40 µs/panel saving projects .56–1.12 ms with full exposure or .10–.56 ms accounting for the TP half-panel dependency. Test on top of the unchanged peer and product paths. 44 offline Blackhole signatures, 22 controls unchanged, 1213 unmodified launches and 72 paired bindings, 14 schedule tests, 3-thread sanitized replay and 11 mutations. No precision change.
+
+463+8 CPU tests passed. Also bound the next resident trial using the 1024-row feeder simulation. Three relay credits rather than one with resident bins forecast .52 s additional saving (.19–.81 s) above 524288 for a 1M prompt. Estimate .04 board h. Changing R2/W2 lead with six slots would yield only .02 s and R3/W2 with seven slots .22 s at most in this model, so avoid additional allocations.

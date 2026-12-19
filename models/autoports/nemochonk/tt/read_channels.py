@@ -610,6 +610,26 @@ def tiler_schedules():
     }
 
 
+def sum_schedules():
+    """Overlap the ten product reads with weighted accumulation on the fourth worker."""
+    base = product_schedules()
+    half = base["half_both"]
+    return {
+        "half_both": half,
+        "sum_split": dict(half, sum_reader=1),
+        "sum_overlap": dict(half, sum_reader=2),
+        "product_both": base["product_both"],
+        "sum_product": dict(base["product_both"], sum_reader=2),
+        "gather_mixed": base["gather_mixed"],
+        "sum_gather": dict(base["gather_mixed"], sum_reader=2),
+        "low_balanced": base["low_balanced"],
+        "sum_low": dict(base["low_balanced"], sum_reader=2),
+        "team_three": base["team_three"],
+        "sum_team": dict(base["team_three"], sum_reader=2),
+        "sum_repeat": half.copy(),
+    }
+
+
 def product_schedules():
     """Reuse DRAM bank addresses across 192-byte W2 inputs and outputs."""
     base = gather_schedules()
@@ -729,6 +749,7 @@ def available():
         **stream_schedules(),
         **gather_schedules(),
         **product_schedules(),
+        **sum_schedules(),
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),

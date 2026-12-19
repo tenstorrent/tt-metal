@@ -161,6 +161,7 @@ class Prompt:
     paired_shared = None
     overlap_sum = True
     sum_ahead = 0
+    sum_reader = 0  # 1 fetch products on NCRISC. 2 also overlap successive partial writes.
     sum_triplets = False
     subpanels = False
     half_transport = 0  # Bit 0 releases 64 sums early. Bit 1 normalizes the first 64 arrivals.
@@ -242,6 +243,7 @@ class Prompt:
             "lane_tilers",
             "gather_ahead",
             "product_dma",
+            "sum_reader",
             "cast_layout",
             "cast_lag",
             "residual_stream",
@@ -748,6 +750,16 @@ class Prompt:
             assert not (self.stream_groups or self.group_batch or self.push_w1 or self.lane_drain)
             assert not (self.reader_store or self.overlap_scatter or self.short_dma or self.pair_columns)
             assert not (Pipeline.async_notify or Pipeline.read_mode)
+        if self.sum_reader:
+            assert self.sum_reader in (1, 2) and rows == 4096 and self.local_plans
+            assert self.half_transport == 3 and self.tilize_latent and self.dram_reorder == 3
+            assert self.front_gate and self.front_half and self.lane_reuse == 96 and self.prefer_lane == 4
+            assert self.peer_reads == (3, 3, 2) and self.expert_channel == "late2"
+            assert self.gate_readers == 2 and self.overlap_sum and self.stream_tail
+            assert not (self.sum_ahead or self.sum_triplets or self.fourth_start or self.reader_store)
+            assert not (self.partial_rows or self.lane_tilers or self.group_batch or self.row_gather)
+            assert not (self.stream_groups or self.triple_queue or self.push_w1 or self.overlap_scatter)
+            assert not (self.peer_paths or self.peer_schedule or self.peer_guard or self.cast_layout)
         if self.product_dma:
             assert self.product_dma in (1, 2, 3) and rows == 4096 and self.local_plans
             assert self.half_transport == 3 and self.tilize_latent and self.dram_reorder == 3
@@ -1624,8 +1636,8 @@ class Prompt:
             assert Pipeline.partition and self.l1 and tail
             tilers = ranges(self.tilers[1::2])
             assert self.sum_ahead in range(4)
-            products = 20 if self.sum_ahead & 1 else 10
-            partials = 2 if self.sum_ahead & 2 else 1
+            products = 20 if self.sum_ahead & 1 or self.sum_reader else 10
+            partials = 2 if self.sum_ahead & 2 or self.sum_reader == 2 else 1
             cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, products), (19, partials), (21, 1))])
             for k in ks:
                 if self.sum_triplets and role(k) == "experts.cpp":

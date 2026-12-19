@@ -279,7 +279,10 @@ void kernel_main() {
 #ifdef NEMO_OVERLAP_SUM
         auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
         auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);
-#ifdef NEMO_SUM_AHEAD
+#ifdef NEMO_SUM_READER
+        static_assert(k == 24 && rows == 4096 && NEMO_MOE_HALF_PULL && sum_panels::rows == 128);
+        static_assert(a.is_dram && !a.is_sharded && NUM_DRAM_BANKS == 8);
+#elif defined(NEMO_SUM_AHEAD)
         weighted::zero_pad(weighted::ahead ? 20 : 10);
 #else
         weighted::zero_pad();
@@ -288,6 +291,12 @@ void kernel_main() {
         constexpr uint32_t width = sum_panels::rows;
         for (uint32_t base = 0; base < rows; base += width) {
             const uint32_t p = base / width, shift = 8 * (3 - p % 4);
+#ifdef NEMO_SUM_READER
+            // Selection is immutable at planner release. Rows bank,
+            // bank+8, ... occupy 16 consecutive 128-byte pages on this
+            // DRAM bank. The previous panel has drained its mailbox.
+            noc_async_read_one_packet(selected.get_noc_addr(base + bank), get_write_ptr(21), 2048);
+#endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // CB24 is shared at identical offsets. These lane-3
             // counters are idle after the shortcut projection.
@@ -301,12 +310,19 @@ void kernel_main() {
             constexpr uint32_t contributors = 24;
 #endif
             noc_semaphore_wait_min(flag, contributors * (0x01010101u & (~0u << shift)));
+#ifdef NEMO_SUM_READER
+            noc_async_read_barrier();
+#endif
 #ifdef NEMO_SUM_AHEAD
             weighted::panel(
                 base + bank, base + width < rows ? base + width : rows, selected, out, partial, get_write_ptr(21));
 #else
             for (uint32_t row = base + bank; row < base + width && row < rows; row += 8) {
+#ifdef NEMO_SUM_READER
+                weighted::finish_row(row, partial, get_write_ptr(21));
+#else
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
+#endif
 #ifdef NEMO_MOE_HALF_PULL
                 // The usual 128-row scatter watermark still guards the whole
                 // panel. Signal the first 64 rows after all eight local writes

@@ -474,6 +474,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if configure_vc:
                 channel = expert_channel(vc_mode, previous, c, bank, lane, k)
                 rd[c.x][c.y] = [*rd[c.x][c.y], channel]
+            if full and full.sum_reader and k == 24 and lane == 3:
+                assert configure_vc and len(rd[c.x][c.y]) == 17
+                rd[c.x][c.y] = [*rd[c.x][c.y], out.buffer_address()]
             if full and full.reader_store and k == 32:
                 assert full.reader_store in (1, 2, 3) and large and layer.dual
                 assert full.stream_tail and full.row_gather != 4 and not full.feed
@@ -645,6 +648,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     if k == 32 and scatter:
                         writer = kernels[-1]
                         writer.defines = [*writer.defines, ("NEMO_SCATTER_AHEAD", str(scatter))]
+                if k == 24 and full.sum_reader:
+                    assert rows == 4096 and split and len(movers) == 1 and configure_vc
+                    for op in kernels[-2:]:
+                        op.defines = [*op.defines, ("NEMO_SUM_READER", str(full.sum_reader))]
                 if k == 32 and full.product_dma:
                     assert rows == 4096 and split and len(movers) == 1 and Pipeline.packed(m)
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PRODUCT_DMA", str(full.product_dma))]

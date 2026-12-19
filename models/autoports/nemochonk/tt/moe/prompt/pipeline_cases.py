@@ -350,6 +350,25 @@ def schedules():
             )
         },
         **{
+            f"sum-{name}": (
+                dict(replica, early_odd=16, half_transport=3, norm_prefix=64, sum_reader=mode, **opts),
+                2,
+                128,
+            )
+            for name, mode, opts in (
+                ("split", 1, {}),
+                ("overlap", 2, {}),
+                ("product", 2, dict(product_dma=3)),
+                ("gather", 2, dict(gather_ahead=(1, 5))),
+                ("low", 2, dict(low_plane="balanced")),
+            )
+        },
+        "sum-team": (
+            dict(columns, half_transport=3, norm_prefix=64, route_team=216, sum_reader=2),
+            2,
+            128,
+        ),
+        **{
             f"product-{name}": (
                 dict(replica, early_odd=16, half_transport=3, norm_prefix=64, product_dma=mode, **opts),
                 2,

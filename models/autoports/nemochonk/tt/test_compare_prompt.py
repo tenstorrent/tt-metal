@@ -416,6 +416,23 @@ class ComparePrompt(unittest.TestCase):
                 self.assertEqual(value.get("group_batch", (1, 1))[1], 1)
                 self.assertFalse(value.get("overlap_scatter"))
 
+    def test_sum_schedules(self):
+        from .read_channels import available, sum_schedules
+
+        cases = sum_schedules()
+        self.assertEqual(cases["half_both"], cases["sum_repeat"])
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+        for name, control in (
+            ("overlap", "half_both"),
+            ("product", "product_both"),
+            ("low", "low_balanced"),
+            ("gather", "gather_mixed"),
+            ("team", "team_three"),
+        ):
+            self.assertEqual(cases["sum_" + name], dict(cases[control], sum_reader=2))
+        self.assertEqual(cases["sum_split"], dict(cases["half_both"], sum_reader=1))
+
     def test_product_schedules(self):
         from .read_channels import available, product_schedules
 
