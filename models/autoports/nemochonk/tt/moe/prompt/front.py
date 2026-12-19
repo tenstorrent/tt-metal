@@ -1251,12 +1251,10 @@ class Prompt:
             for k in ks:
                 if self.profile_stalls and self.front_probe:
                     op = role(k)
-                    if (
-                        op == "exchange.cpp"
-                        or (op == "weights.cpp" and k.compile_time_args[0] == 24)
-                        or (op == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "2")
-                    ):
+                    if op == "exchange.cpp" or (op == "weights.cpp" and k.compile_time_args[0] == 24):
                         k.defines = [*k.defines, ("NEMO_FRONT_CLOCK", "1")]
+                    if op == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "2":
+                        k.defines = [*k.defines, ("NEMO_SHORTCUT_CLOCK", "1")]
                 if self.profile_stalls and Path(k.kernel_source).name == "partition_weights.cpp":
                     assert not Pipeline.pairs and timeline.shape[-1] >= 112 * 64
                     k.defines = [

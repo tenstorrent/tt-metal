@@ -253,10 +253,10 @@ class Model:
                         attention = self.layers[i + 1]
                         projection = NextProjection(self.early_weights, attention, attention.stage.projection_ahead)
                 if projection is not None:
-                    if ahead is not None:
-                        raise ValueError("DSA input staging and expert lookahead share the same L1 shards")
-                    assert kind in "M*" and (kind == "M" or staged is None)
-                    run, _, _ = layer.bind(self.exchange, i % 2, src, dst, projection=projection, staged=staged)
+                    assert (kind == "M" and ahead is None) or (kind == "*" and staged is None)
+                    run, _, _ = layer.bind(
+                        self.exchange, i % 2, src, dst, projection=projection, staged=staged, ahead=ahead
+                    )
                     staged = None
                     if kind == "*":
                         projection = None

@@ -28,6 +28,7 @@ MODES = (
     "tail_early",
     "sparse_ahead",
     "projection_ahead",
+    "paired_leads",
     "sparse_unmarked",
     "late",
     "networks",
@@ -191,6 +192,20 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"early{t}", {"E.sparse_ahead": (t * 1000, 80, 2)}) for t in (48, 44, 40, 36, 32, 28, 24, 20, 16, 52)),
+            ("repeat", {}),
+        ]
+    if mode == "paired_leads":
+        if batch != 1 or max(contexts) > 1048576:
+            raise ValueError("Paired attention leads require a single sequence")
+        expert = {"E.sparse_ahead": (48000, 80, 2)}
+        projection = {"*.projection_ahead": (52000, "tail")}
+        return [
+            ("control", {}),
+            ("expert", expert),
+            ("projection", projection),
+            ("paired", {**projection, **expert}),
+            ("late", {**projection, "E.sparse_ahead": (72000, 80, 2)}),
+            ("raw", {"*.projection_ahead": (48000, "raw"), **expert}),
             ("repeat", {}),
         ]
     if mode == "projection_ahead":

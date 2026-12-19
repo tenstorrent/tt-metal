@@ -79,7 +79,14 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
     defines = [("NEMO_SHARED_WEIGHT_CB", "1"), ("NEMO_EARLY_GATE", "1"), ("NEMO_REBALANCE", "1")]
     if defer:
         defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
-        sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layer.cores, 0))
+        peers = layer.cores
+        if projection is not None and projection.relays is not None:
+            # Bank peers and expert relays are disjoint. Register the
+            # same semaphore address on both sets, initialized per launch.
+            assert not (stage.scan_trial & 2)
+            peers = peers.merge(projection.relays)
+            defines.append(("NEMO_DSA_HANDOFF", "6"))
+        sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, peers, 0))
     if projection is not None:
         defines.append(("NEMO_DSA_STAGED", "1"))
     if stage.scan_trial & 2:

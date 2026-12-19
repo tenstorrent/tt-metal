@@ -59,7 +59,7 @@ class Ahead:
             config=ttnn.ReaderConfigDescriptor(),
         )
 
-    def from_attention(self, spare):
+    def from_attention(self, spare, projection=None):
         from .batch_ahead import relays
 
         grid = self.mesh.compute_with_storage_grid_size()
@@ -67,7 +67,9 @@ class Ahead:
         reserved = {(x, y) for x in range(grid.x) for y in range(grid.y)} - set(spare)
         targets = [c for c, *_ in self.lanes]
         records = [[bank, slot, wt, xy] for _, xy, (bank, slot), wt in self.lanes]
-        return relays(size, reserved, targets, records, self.buf, self.delay, self.pages)
+        if projection is not None:
+            assert projection.buf is self.buf
+        return relays(size, reserved, targets, records, self.buf, self.delay, self.pages, projection)
 
     def consumer(self, worker, cbs):
         # Pin the prefix in CB8. CB1 carries only the DRAM tail.

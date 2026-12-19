@@ -121,6 +121,16 @@ void stream() {
                     const uint32_t xy = get_arg_val<uint32_t>(9 + i);
                     noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, sem), 1);
                 }
+#ifdef NEMO_DSA_HANDOFF
+                // All local W1 tags retired above. Release each relay that
+                // will overwrite these sources before waiting on the bank.
+                static_assert(NEMO_DSA_HANDOFF == NEMO_BANK_SEM && peers == 2);
+                const auto relays = get_arg_val<uint32_t>(17);
+                for (uint32_t i = 0; i < relays; ++i) {
+                    const auto xy = get_arg_val<uint32_t>(18 + i);
+                    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, sem), 1);
+                }
+#endif
                 noc_async_atomic_barrier();
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), peers);
 #endif

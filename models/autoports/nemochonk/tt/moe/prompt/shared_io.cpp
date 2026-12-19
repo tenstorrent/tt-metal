@@ -68,7 +68,7 @@ static void shortcut() {
         cb_pop_front(10, 3);
         if (row % panel_rows + stride >= panel_rows || row + stride >= batch) {
             const auto panel = row / panel_rows;
-#ifdef NEMO_FRONT_CLOCK
+#ifdef NEMO_SHORTCUT_CLOCK
             if (panel == 0 || row + stride - first == batch / 2) {
                 events::stamp(panel == 0 ? 2 : 3);
             }
@@ -88,7 +88,7 @@ static void shortcut() {
 void kernel_main() {
 #ifdef NEMO_SIDE_SHORTCUT
     shortcut();
-#if defined(NEMO_SHARED_PREFIX) || defined(NEMO_FRONT_CLOCK)
+#if defined(NEMO_SHARED_PREFIX) || defined(NEMO_SHORTCUT_CLOCK)
     events::stamp(0);
 #endif
 #ifdef NEMO_STREAM_SHARED

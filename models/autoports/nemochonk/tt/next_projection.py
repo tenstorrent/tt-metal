@@ -18,6 +18,8 @@ class NextProjection:
         self.buf = buf
         self.address = layer.weights.buffer_address()
         self.sources = {}
+        self.relays = None
+        self.releases = None
 
     def blocks(self, index):
         assert 0 <= index < 24
@@ -77,10 +79,36 @@ class NextProjection:
             config=ttnn.ReaderConfigDescriptor(),
         )
 
+    def handoff(self, streams, peers, targets, region):
+        """Map reused L1 shards to their final reader and the relay about to write them."""
+        owners = {xy: i for i, shards in self.sources.items() for xy in shards}
+        assert owners and len(owners) == sum(map(len, self.sources.values()))
+        assert len(peers) == len(set(peers)) == len(streams)
+        assert len(targets) == len(set(targets)) == 40
+        assert sorted(i for _, left, right in streams for i in left + right) == list(range(40))
+        releases = [[] for _ in range(24)]
+        waits = {}
+        for (core, left, right), peer in zip(streams, peers, strict=True):
+            users = [{owners[targets[i]] for i in seq if targets[i] in owners} for seq in (left, right)]
+            # Each relay core has one counter for both movers. Send once
+            # per distinct reader, even when both ports overwrite its data.
+            readers = users[0] | users[1]
+            for index in readers:
+                releases[index].append(peer)
+            waits[core] = tuple(len(readers) if port else 0 for port in users)
+        assert all(len(destinations) <= 3 for destinations in releases)
+        assert self.releases is None or self.releases == releases
+        self.releases, self.relays = releases, region
+        return waits
+
     def read(self, layer, index, columns):
         assert layer is self.layer and layer.weights.buffer_address() == self.address
         first, count = self.blocks(index)
         end = first + count * self.pages
         sources = self.sources.get(index, [])
         assert len(sources) == count and end <= columns * 96
-        return [self.buf.buffer_address(), first, end, *sources, *([0] * (3 - count))]
+        data = [self.buf.buffer_address(), first, end, *sources, *([0] * (3 - count))]
+        if self.releases is not None:
+            peers = self.releases[index]
+            data.extend([len(peers), *peers, *([0] * (3 - len(peers)))])
+        return data

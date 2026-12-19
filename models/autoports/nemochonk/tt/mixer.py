@@ -458,28 +458,30 @@ class Mixer(stream._BankStreamOp):
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0) for i in (1, 2)]
             if early is not None:
                 sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
+            if indexer and ahead is not None:
+                assert staged is None and not getattr(ahead, "precomputed", False)
+                # Determine which input shards the expert relays reuse before
+                # assigning notification addresses to the projection readers.
+                relays, buffers = ahead.from_attention(spare, projection)
+                kernels.extend(relays)
+                cbs.extend(buffers)
             if indexer and (self.stage.projection_schedule or self.stage.index_timing is not None):
                 from .dsa.projection import configure
 
                 configure(self, reader, writer, compute, cbs, sems, fragment, projection)
             if projection is not None:
-                assert ahead is None
                 if indexer:
                     assert self.stage.projection_schedule == 2 and staged is None
+                    assert (projection.relays is None) == (ahead is None)
                 else:
+                    assert ahead is None
                     # Protect every shared-worker shard still being read by GDP.
                     excluded = self.stage.excluded
                     if staged is not None:
                         assert staged.buf is projection.buf
                         excluded = (*excluded, *staged.reserved)
                     kernels.append(projection.producer(layout, excluded))
-            if indexer and ahead is not None:
-                assert staged is None and not getattr(ahead, "precomputed", False)
-                relays, buffers = ahead.from_attention(spare)
-                kernels.extend(relays)
-                cbs.extend(buffers)
-            elif ahead is not None and not getattr(ahead, "precomputed", False):
-                assert not indexer
+            if not indexer and ahead is not None and not getattr(ahead, "precomputed", False):
                 excluded = self.stage.excluded
                 if staged is not None:
                     assert ahead.buf is staged.buf and staged.reserved.isdisjoint(c for c, *_ in ahead.lanes)
@@ -498,7 +500,7 @@ class Mixer(stream._BankStreamOp):
         tensors = [
             res,
             *self.projection_weights,
-            *([projection.buf] if projection is not None and staged is None else []),
+            *([projection.buf] if projection is not None and staged is None and ahead is None else []),
             *([projection.layer.weights] if projection is not None and not indexer else []),
             *([staged.buf] if staged is not None and ahead is None else []),
             *(

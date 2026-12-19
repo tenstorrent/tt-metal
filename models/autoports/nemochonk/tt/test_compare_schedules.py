@@ -48,6 +48,7 @@ class Compare(unittest.TestCase):
             ("tail_early", 1, 32768),
             ("sparse_ahead", 1, 32768),
             ("projection_ahead", 1, 32768),
+            ("paired_leads", 1, 32768),
             ("sparse_unmarked", 1, 32768),
         ]:
             stages = [

@@ -44,6 +44,21 @@ class ProjectionTest(unittest.TestCase):
                     self.assertEqual(slots[peers[j]] + t * 2048, expected)
                 self.assertTrue(all(p == 0 for p in peers[(end - first) // 64 :]))
 
+    def test_handoff(self):
+        lead = NextProjection(self.buf, self.layer, (48000, "raw"))
+        lead.sources = {0: [200, 201, 202], 1: [203, 204, 205], 2: [206, 241, 242]}
+        streams = [((i, 0), list(range(4 * i, 4 * i + 2)), list(range(4 * i + 2, 4 * i + 4))) for i in range(10)]
+        peers = list(range(100, 110))
+        region = object()
+        waits = lead.handoff(streams, peers, list(range(200, 240)), region)
+        self.assertIs(lead.relays, region)
+        self.assertEqual(waits[(0, 0)], (2, 2))
+        self.assertEqual(waits[(1, 0)], (2, 2))
+        self.assertEqual(waits[(2, 0)], (0, 0))
+        self.assertEqual(lead.read(self.layer, 0, 3)[-4:], [1, 100, 0, 0])
+        self.assertEqual(lead.read(self.layer, 1, 3)[-4:], [2, 100, 101, 0])
+        self.assertEqual(lead.read(self.layer, 2, 3)[-4:], [1, 101, 0, 0])
+
     def test_invalid(self):
         lead = NextProjection(self.buf, self.layer, (48000, "raw"))
         with self.assertRaises(ValueError):

@@ -48,11 +48,14 @@ class BatchAhead:
         return ttnn.cb_descriptor_from_sharded_tensor(31, self.buf, 0, 2048 * self.pages, group.cores)
 
 
-def relays(size, reserved, targets, records, buf, delay, pages):
+def relays(size, reserved, targets, records, buf, delay, pages, projection=None):
     assert len(records) == len(targets) == 40
     assignments = batch_streams(size, reserved, targets)
     readers = [ttnn.CoreCoord(x, y) for (x, y), *_ in assignments]
     region = ranges(readers)
+    if projection is not None:
+        peers = coords(projection.layer.mesh_device, readers)
+        waits = projection.handoff(assignments, peers, [r[3] for r in records], region)
     kernels = []
     storage = []
     for port, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
@@ -62,12 +65,16 @@ def relays(size, reserved, targets, records, buf, delay, pages):
             seq = streams[port]
             assert 1 <= len(seq) <= 2
             slots = max(slots, len(seq))
-            args[x][y] = [delay, buf.buffer_address(), len(seq), *(v for j in seq for v in records[j])]
+            data = [delay, buf.buffer_address(), len(seq), *(v for j in seq for v in records[j])]
+            if projection is not None:
+                data.append(waits[x, y][port])
+            args[x][y] = data
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=str(Path(__file__).with_name("batch_ahead.cpp")),
                 core_ranges=region,
                 compile_time_args=[pages, 54 + port],
+                defines=[("NEMO_DSA_HANDOFF", "6")] if projection is not None else [],
                 runtime_args=args,
                 config=config,
             )

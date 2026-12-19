@@ -25,6 +25,15 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+#ifdef NEMO_DSA_HANDOFF
+    // Until the last input reader has retired its tags, the destination
+    // may still hold W1. Both movers use private scratch for the reads.
+    const auto goal = get_arg_val<uint32_t>(3 + 4 * n);
+    if (goal) {
+        const auto sem = get_semaphore(NEMO_DSA_HANDOFF);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), goal);
+    }
+#endif
     for (uint32_t j = 0; j < n; ++j) {
         const auto xy = get_arg_val<uint32_t>(6 + 4 * j);
         noc_async_write(scratch + j * size, get_noc_addr(xy >> 16, xy & 65535, dst), size);

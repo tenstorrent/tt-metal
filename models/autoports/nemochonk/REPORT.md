@@ -1,4 +1,4 @@
-Current item: Stage shortcut replicas across latent and gate workers at T4096 | Started 2026-12-19T03:09:34Z | Next: Bound lossless compression of expert scale metadata | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check shared profile clocks and alias handoff in paired DSA preloads | Started 2026-12-19T03:11:41Z | Next: Prototype exact expert scale reconstruction for B16 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2450,3 +2450,40 @@ vs .5 h expected to integration, .006 h integration vs .02 h,
 151 placements, nine ASan/UBSan host C++ replays with
 15 schedules each. Maximum 747648 B with profiling,
 747520 without. 296+7 tests pass.
+
+### Reconstruct expert scale headers, 03:10 UTC
+
+Each 896-byte pair includes two sets of 64 shared exponent
+bytes. The low exponent is exactly three less than the high,
+and in each operand two 16-byte scale groups are repeated
+across the left and right faces. The CPU cache traversal
+(.work/exps/verify.cpp) compared each byte and both packed
+arithmetic directions on all 88080384 tiles in 448 original
+bank files, completed at 03:11:51. All matched. 832 bytes
+would save 7.14% on the routed planes, 0.670 ms of peak
+time at 124.67 active experts on each of 28 layers. The
+price is issuing one 256 or 512 byte packet per tile on the
+abbreviated plane and restoring 16 header words from eight
+loads plus eight packed adds per tile. At 32 instructions
+per tile, 24–32 tiles cost at least .57–.76 µs per miss
+per reader vs 2.688 µs per full expert at peak. Compare
+pipelining and which header to omit. No change to packing,
+B1 or prompts. .05 h study estimated, .021 h actual.
+
+### Paired B1 lookahead, 03:11 UTC
+
+Control, sparse alone, projection alone and three combinations.
+To avoid overwriting live W1 source shards, each input reader
+sends one release per distinct aliased relay after draining
+all tags. Relay writers wait only on ports that actually
+overwrite an input, using private scratch for preceding reads.
+No reader waits on a relay. At most three extra increments
+per reader (about .05 µs at 20 cycles each). Hope to retain
+the prior 66 µs gain plus 48–96 µs from earlier projection.
+Agent .09 h vs .22 h, integration .008 vs .03 h, device
+estimate .04 h. Host replay covered 96 descriptors, 9888
+subsets, 384 C++ launches with sanitizers and 9216 handoffs.
+Also split the new front-only profiling flag on shared_io.cpp
+from the expert flag because the same translation includes
+both bodies. Corrected before any board execution. 297+7
+host tests pass.
