@@ -1115,6 +1115,68 @@ Coupled coupled_pace(
     return o;
 }
 
+// coupled_drain (DOOR1, DESIGN.md 2.84): finite work. Reader i has work[i] pages left; phases end at reader completions
+// (<= N phases); in each phase the active readers run at coupled_pace among themselves. Exact for the fluid model.
+// A burst (every reader's block issued at once into an empty tree: block 0) is the same drain with win = +inf and
+// work = the block's pages. -> per reader its finish time (cycles from 0).
+std::vector<double> coupled_drain(
+    int noc,
+    const std::vector<XY>& readers,
+    const std::vector<std::vector<double>>& frac,
+    const std::vector<double>& own,
+    const std::vector<double>& door_cap,
+    const std::vector<double>& work,
+    const std::vector<double>& win,
+    const std::vector<double>& rt) {
+    const size_t n = readers.size();
+    std::vector<double> left = work, fin(n, 0.0);
+    std::vector<size_t> act;
+    for (size_t i = 0; i < n; ++i) {
+        if (left[i] > 0.0) {
+            act.push_back(i);
+        }
+    }
+    double t = 0.0;
+    while (!act.empty()) {
+        std::vector<XY> r;
+        std::vector<std::vector<double>> f;
+        std::vector<double> o, w, q;
+        for (size_t i : act) {
+            r.push_back(readers[i]);
+            f.push_back(frac[i]);
+            o.push_back(own[i]);
+            w.push_back(win.empty() ? std::numeric_limits<double>::infinity() : win[i]);
+            q.push_back(rt.empty() ? 0.0 : rt[i]);
+        }
+        const auto c = coupled_pace(noc, r, f, o, door_cap, w, q);
+        double dt = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < act.size(); ++j) {
+            if (c.pace[j] > 0.0) {
+                dt = std::min(dt, left[act[j]] / c.pace[j]);
+            }
+        }
+        if (std::isinf(dt)) {  // nobody progresses (zero paces): leave the rest unfinished
+            for (size_t i : act) {
+                fin[i] = std::numeric_limits<double>::infinity();
+            }
+            break;
+        }
+        std::vector<size_t> nxt;
+        for (size_t j = 0; j < act.size(); ++j) {
+            const size_t i = act[j];
+            left[i] -= c.pace[j] * dt;
+            if (left[i] <= 1e-9 * work[i]) {
+                fin[i] = t + dt;
+            } else {
+                nxt.push_back(i);
+            }
+        }
+        t += dt;
+        act.swap(nxt);
+    }
+    return fin;
+}
+
 XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
 
 // Each stream's cap is its RISC loop's rate in wire B/clk (pkt_bytes per loop_us, ETH_PKT_FLITS x FLIT on the wire);

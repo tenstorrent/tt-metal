@@ -383,6 +383,18 @@ Coupled coupled_pace(
     const std::vector<double>& win = {},
     const std::vector<double>& rt = {});
 
+// DOOR1: finite work[i] pages per reader, drained in phases at reader completions with coupled_pace among the active
+// readers (<= N phases). A block-0 burst = win +inf, work = the block. -> finish times (cycles).
+std::vector<double> coupled_drain(
+    int noc,
+    const std::vector<XY>& readers,
+    const std::vector<std::vector<double>>& frac,
+    const std::vector<double>& own,
+    const std::vector<double>& door_cap,
+    const std::vector<double>& work,
+    const std::vector<double>& win = {},
+    const std::vector<double>& rt = {});
+
 // Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
 // Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared
 // links deliver only 0.66-0.68 of their max-min share at 1.35 GHz (missing mechanism, not priced).
