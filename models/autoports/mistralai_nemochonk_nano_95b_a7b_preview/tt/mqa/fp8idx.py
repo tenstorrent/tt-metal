@@ -103,8 +103,10 @@ def qdq_rows_tt(x, out_dtype=ttnn.bfloat16, cast=None):
 
 
 def fused_enabled() -> bool:
-    """NEMOCHONK_MQA_FP8QDQ_FUSED=1 (opt-in): qdq_rows_tt as one data-movement program (qdq_rows_fused)."""
-    return os.environ.get("NEMOCHONK_MQA_FP8QDQ_FUSED", "0") != "0"
+    """qdq_rows_tt as one data-movement program (qdq_rows_fused): default since fp8qdq_t1 (bit-exact on every check of
+    test_fp8idx; kI [1,1,8192,128] 1.70 -> 0.66 ms, qI fp32 [1,4,8192,128] 2.70 -> 1.35 ms, [1,4,1024,128] 1.59 ->
+    0.48 ms); NEMOCHONK_MQA_FP8QDQ_FUSED=0: the ttnn-op path."""
+    return os.environ.get("NEMOCHONK_MQA_FP8QDQ_FUSED", "1") != "0"
 
 
 def qdq_rows_fused(x):
