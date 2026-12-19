@@ -1,4 +1,4 @@
-Current item: validate the updated serving defaults against all six FP32 datasets | started 2026-12-19 08:50:10 UTC | next: run all 22 API cases, serving sweeps, exact session checks and short evaluations | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: compare HTTP speed on 70c002d4a37 after 22 of 22 API passes | started 2026-12-19 09:14:03 UTC | next: check staggered decoding and retention across the generated page | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -73,61 +73,62 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](DEVELOPMENT.md#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](DEVELOPMENT.md#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
 | 3d05333c791 | **22/22** | Calibrated TP4, 437.94 s. Host 6,048 of 8,676 parameter-test steps (69.71%), full-device 2,620, filtered 8. No failures. |
+| 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.54 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 491 completed jobs through 2026-12-19 08:39:53 UTC. Total 16.0645 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 494 completed jobs through 2026-12-19 09:01:26 UTC. Total 16.4112 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 08:42:23 UTC
+## Run cost at 2026-12-19 09:14:04 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,322.9057 API-equivalent · 2,498,139,550 tokens
+$1,326.3269 API-equivalent · 2,505,415,515 tokens
 
-17.3313 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+17.8591 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2485902618 | 2466994750 | 0 | 4589067 | 2490491685 | 1321.6235 | 81.5762 |
+| gpt-6.3-astra | 2493170483 | 2474237611 | 0 | 4597167 | 2497767650 | 1325.0447 | 82.1041 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
 | gpt-6-luna | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
-| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
+| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1048536358 | 1040808728 | 0 | 1777863 | 1050314221 | 549.2591 | 17.3313 |
+| main | 1055804223 | 1048051589 | 0 | 1785963 | 1057590186 | 552.6802 | 17.8591 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 522434842 | 518270191 | 0 | 1004976 | 523439818 | 280.8243 | 16.9796 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -136,7 +137,7 @@ $1,322.9057 API-equivalent · 2,498,139,550 tokens
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.2047 |
-| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
+| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -574,8 +575,11 @@ $1,322.9057 API-equivalent · 2,498,139,550 tokens
 | measure paired W13 at 2048 and integrate key helpers for comparison | 525745 | 523697 | 0 | 918 | 526663 | 0.2626 | 0.0085 |
 | profile the opt-in decoder and paired prompt schedules | 1217192 | 1209344 | 0 | 1286 | 1218478 | 0.5980 | 0.0209 |
 | extend the ordered W13 comparison to 64-token prompt traces | 711505 | 707386 | 0 | 1335 | 712840 | 0.3693 | 0.0131 |
-| measure 778fb43be3b on real history with adapter tensor equality | 1781125 | 1772828 | 0 | 2422 | 1783547 | 0.8724 | 0.0348 |
-| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
+| measure 778fb43be3b on real history with adapter tensor equality | 2857598 | 2845187 | 0 | 3294 | 2860892 | 1.3691 | 0.0821 |
+| validate all twelve prompt widths with W13 starting at 64 | 2092748 | 2083340 | 0 | 2877 | 2095625 | 1.0237 | 0.0825 |
+| validate the updated serving defaults against all six FP32 datasets | 2360788 | 2354210 | 0 | 2192 | 2362980 | 1.0820 | 0.1891 |
+| measure the 22-case TTI suite, HTTP rates and session reuse at 70c002d4a37 | 1737856 | 1732952 | 0 | 2159 | 1740015 | 0.8188 | 0.2090 |
+| Total (elapsed) | 2500773997 | 2481669367 | 0 | 4641518 | 2505415515 | 1326.3269 | 17.8591 |
 
 <!-- /measured-costs -->
 
@@ -2391,3 +2395,15 @@ Profile took .0873 h on device. Analysis .012 h. 128-context decode costs .114�
 287.24 s (.0798 h). All 12 prompt widths, 5 decoder widths and both feedback modes fit at full capacity, with 153,899,008 bytes of free DRAM per rank and 58,777,600 bytes free in the 192 MiB trace region. Same allocation after replay and scoring. The independent 128-row calls took 2.46973 s for sixteen prompts (154.36 ms each) and their packed 2,048-row trace took 1.09644 s. Both logits and the subsequent decode were exact. All 9 partial prefix checks (96, 160, 192, 224, 736 and combinations 480, 960, 1472, 1984) matched final and next logits and saved .069–.202 s each. All 553 short predictions and all 67 generated first SWE predictions kept top-1, with the same KL summary and exact cold and resumed control logits.
 
 **Selection.** Use the compact global K helpers and W13 at 64 rows and above. The standalone savings, integrated profile and all selected task lengths favor this over the 2048-only choice. Preserve the model's arithmetic and 1M capacity. Enable the 128-token prefix retention interval on the actual checkpoint to reduce repeated prefill work at tool turns. Require the continuation test to use the first page completed by generation. Also mark an address used only in the vector PACK specialization as maybe unused in other processors, removing repeated compiler diagnostics. No change to the operations. The previous deployment is the exact reference for all six adapter tensors and served controls. Estimate .025 h promotion, .19 h accuracy, .56 h server warmup/API/sweep and stress, .60 h short SWE, 1.1 h Terminal subset. The next API suite on these settings must run before broader evaluations.
+
+**70c002d4a37 adapter.** The production settings passed 127 host tests before commit and a full tensor comparison against 3d05333c791 on all six populations, including masked rows. The same numeric scores apply. Next require the same exact server controls, a repeat of every API case and extra prefix hits under the stronger check.
+
+### Six-fixture adapter comparison at 70c002d4a37
+
+646.7 s total (.1796 h) on device after .009 h promotion through hooks. The compiled kernels no longer emit the unused-variable warning on the other processors. On the served configuration, all six cold-prefill and continued-session comparisons passed, including the intermediate boundary plus 17 check. Saved tensors for 579, 462, 1066, 512, 512 and 462 rows in short, long, agent_first, agent10k, agent32k and long131k matched 3d05333c791 as signed 32-bit words including unscored rows, 718,808,394 values total. The full [per-position-bucket table](#adapter-accuracy-at-3d05333c791) for these six fixtures applies identically, including masks. Both generated 54-line score reports compared byte for byte. The 32K reasoning discrepancy remains, including its nine misses in the first 128 rows after the prefill prediction. First-pass prefill was 6.228 s at 10,371 agent tokens, 20.282 s at 32,768 reasoning, 21.462 s at 33,611 agent and 104.082 s at 131,072 reasoning. Previous 6.460/21.026/22.211/107.376 s. Analysis .009 h.
+
+### Serving comparison at 70c002d4a37
+
+Engine startup 224.65 s including 223.23 s compilation. The server reported the requested retention interval of 128. All 22 unique API identifiers passed in 439.54 s with the original pinned harness. The parameter suite deliberately exercises options that sample on the host. The parameter table and per-case matrix include this run.
+
+First cold 128-input trials 217.31, 219.47 and 228.44 ms TTFT, engine mean 169.98 ms vs client 221.74 ms. 72.41 tokens/s per user, 63.83 including prefill. At B16 the corresponding TTFTs averaged 1.389 and 1.429 s, 17.55 tokens/s per user, 280.73 total. No preemptions or host decode samples at these two points. Vs earlier 73.19 tokens/s and .21182 s for B1 this is a small short-prefix regression. Measure the gain across long sessions before the final decision.
