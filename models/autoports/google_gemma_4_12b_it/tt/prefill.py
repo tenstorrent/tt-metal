@@ -74,7 +74,7 @@ DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "8"))
 PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 # minimal_matmul block sizes per per-chip weight shape (K, N): (M_block, K_block, N_block, subblock_h, subblock_w),
 # from tests/probe_mm_cfg.py (4096 rows, interleaved rounds, median ms default -> table): qkv sliding 0.774 -> 0.628,
-# qkv global 0.925 -> 0.793, o 0.365 -> 0.320 / 0.608 -> 0.564, GeGLU 2.710 -> 2.467, down 1.049 -> 1.034. The op's
+# qkv global 0.925 -> 0.793, o 0.365 -> 0.320 / 0.608 -> 0.564, GeGLU 2.710 -> 2.455, down 1.049 -> 1.034. The op's
 # default is 8 x 8 x 8 with 2 x 2 subblocks for every shape. Independent of M, so a row's sums keep their order in any
 # chunk length.
 PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "1") == "1"
@@ -84,8 +84,19 @@ MM_BLOCKS = {
     (2048, 3840): (4, 8, 4, 1, 4),
     (4096, 3840): (4, 8, 4, 1, 4),
     (7680, 3840): (4, 8, 4, 4, 1),
-    (3840, 15360): (4, 20, 16, 2, 2),  # fused GeGLU (gate/up pairs)
+    (3840, 15360): (2, 20, 16, 2, 2),  # fused GeGLU (gate/up pairs); 2.455 ms median (4:20:16: 1.42 MB of CBs)
 }
+# circular-buffer bytes a config may take: the static CB region starts at ~145 KB and must end below the lowest L1
+# buffer, 1322688 in the vLLM server (decode's persistent L1): ~1.18 MB; configs above this budget use the default
+MM_CB_BUDGET = int(os.environ.get("GEMMA4_PREFILL_MMCFG_CB", str(1100 << 10)))
+
+
+def mm_cb_bytes(b, glu):
+    mb, kb, nb = b[0], b[1], b[2]
+    out = 2 * mb * nb * 2048 // (2 if glu else 1)
+    return 2 * mb * kb * 2048 + 2 * kb * nb * 1088 + out + mb * nb * 4096
+
+
 RS_O_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_O_MIN", "512"))
 RS_D_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_D_MIN", "1024"))
 
@@ -383,7 +394,7 @@ class PrefillModel:
 
     def _mmcfg(self, K, N):
         b = MM_BLOCKS.get((K, N)) if PREFILL_MMCFG else None
-        if b is None:
+        if b is None or mm_cb_bytes(b, N == 15360) > MM_CB_BUDGET:
             return {}
         g = self.mesh.compute_with_storage_grid_size()
         return {
