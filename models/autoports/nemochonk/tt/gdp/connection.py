@@ -6,7 +6,7 @@ import ttnn
 from ..dense import BF16, coords
 from ..dense import ring as fabric
 from .mixer import Sync, allocate, row_offset_bytes
-from .op import FP32, HERE
+from .op import FP32, HERE, tp_prompt
 from .prefill_op import cadence, cb, compute_config, core_set
 
 
@@ -352,6 +352,7 @@ class Boundary:
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
                 + ([("NEMO_GDP_WIDE_GATE", "1")] if self.wide_gate else [])
+                + ([("NEMO_GDP_PROMPT_TP", "1")] if self.helper_down and tp_prompt() else [])
                 + precision
                 + ([("NEMO_SHORT_W2", str(self.short_lag))] if self.short_lag else [])
                 + first_flags

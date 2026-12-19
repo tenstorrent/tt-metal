@@ -42,7 +42,12 @@ ALWI void combine() {
         for (uint32_t j = 0; j < 4; ++j) {
             copy_tile(received, stride * j + t, j);
         }
+#ifdef NEMO_GDP_PROMPT_TP
+        static_assert(!routed);
+        ffn_tp::reduce();
+#else
         four_sum();
+#endif
         if constexpr (routed) {
             copy_init(14);
             copy_tile(14, t, 1);

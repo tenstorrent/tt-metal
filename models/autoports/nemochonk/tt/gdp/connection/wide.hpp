@@ -2,6 +2,12 @@
 // Row-parallel variant of tt/kernels/wide_compute.cpp.
 #pragma once
 #include "../prefill/common.hpp"
+#ifdef NEMO_GDP_PROMPT_TP
+#if !defined(NEMO_HELPER_DOWN) || !defined(NEMO_PACK_STRIPES)
+#error "GDP rank encoding needs paired helper producers and consumers"
+#endif
+#include "../../kernels/ffn_tp.hpp"
+#endif
 #if defined(NEMO_DIRECT_UPDATE) || defined(NEMO_PROMPT_GAINS)
 #include "../../kernels/four_sum.hpp"
 #include "../../kernels/residual_gains.hpp"
@@ -153,7 +159,10 @@ ALWI void combine() {
         for (uint32_t j = 0; j < 4; ++j) {
             copy_tile(received, stride * j + t, j);
         }
-#ifdef NEMO_PROMPT_GAINS
+#ifdef NEMO_GDP_PROMPT_TP
+        static_assert(!routed);
+        ffn_tp::reduce();
+#elif defined(NEMO_PROMPT_GAINS)
         four_sum();
 #else
         add_binary_tile_init();

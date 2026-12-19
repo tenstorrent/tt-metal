@@ -162,6 +162,12 @@ def interleave_options(parser):
         help="Transfer shared expert W2 partials as binary16 in decode",
     )
     parser.add_argument(
+        "--gdp-prompt-tp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Transfer GDP helper Wo partials as binary16 in prompt windows",
+    )
+    parser.add_argument(
         "--gdp-tp",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -816,6 +822,7 @@ def weight_environment(args):
         NEMO_WIDE_DENSE=str(int(bool(getattr(args, "wide_dense", False)))),
         NEMO_WIDE_SHARED=str(int(bool(getattr(args, "wide_shared", False)))),
         NEMO_GDP_TP=str(int(bool(getattr(args, "gdp_tp", False)))),
+        NEMO_GDP_PROMPT_TP=str(int(bool(getattr(args, "gdp_prompt_tp", False)))),
         NEMO_SHARED_TP=str(int(bool(getattr(args, "shared_tp", False)))),
         NEMO_DENSE_TP=str(int(bool(getattr(args, "dense_tp", False)))),
         NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),

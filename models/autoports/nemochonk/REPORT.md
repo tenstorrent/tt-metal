@@ -1,4 +1,4 @@
-Current item: Reuse bank addresses for T4096 expert products | Started 2026-12-19T16:16:58Z | Next: Check B16 idle timing and T128 packet combinations | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Preserve GDP rank products in long and short prompt windows | Started 2026-12-19T16:19:36Z | Next: Isolate and replay tool and horizon accuracy | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2113,3 +2113,9 @@ Verified SHA256 and changed only the scheduled DSA sources and report checks. 45
 C6 1797696745-fca2076f12, .0556 h. Applied batch-idle 2, GDP gains 2, fold, wave64_lag_compact_x24, sample region 64, split-rows32, sparse waves 32 and split vocabulary to 1797683832. All 11904 HTTP token IDs identical. B1 T128/4096/32768 now 173.405/169.629/165.714 t/s with .045115/.389830/3.413430 s TTFT. T128 meets COMPLETE (92.19% BF16 speed ceiling and .531× TTFT limit). B16 56.008/37.243/164.262 per user, 895.790/198.081/31.948 total decode, .270231/4.511828/34.927340 s TTFT. At T32768 requests largely complete in series. Host sampling 0/4346 timed steps, 0/93 first tokens. All six speed and TTFT pairs improved.
 
 Product addresses. Estimate .4–.9 agent h (.20 h to first patch), .04 h integration, .06 board h. Interleaved eight-bank table plus unicast state reuse saves 19 instructions per W2 output, 9 per latent read. At 26.7 rows and 1.35 GHz this prices at .55 µs/group, 3.3–5.2 ms per full prompt chunk conditional on W1 overlap. Keep the CB17 drain, acknowledgments and watermark. CPU checks covered lane lists for all 28 layers, counts and nine mutations with sanitizer and offline Blackhole compilation.
+
+609eccfa832. Product table host 460+8 tests passed. 1797696946 B16 C32768 active mask df76 (.0454 h) unmarked controls 17.3844/17.4064 ms feedback, short 17.3673, bypass 17.2348. Gain .1606 ms feedback and .1326 forward with bypass. Six matching sets of 179200 routes, 32 IDs and 4194304 logits. Favor bypass for staggered decodes.
+
+### GDP prompt rank products
+
+Estimate .25–.50 h integration, .02 h isolated and .14 h paired accuracy. The four-rank CPU replay with binary16 W1 and W2 rank outputs and ten-bit normalized inputs projected .001846/.008930 on tool control and .001163/.005653 on tool reply. Existing --gdp-tp alters only decode. Cover the helper projections in the fused prompt as well. Same bytes and synchronization. SFPU costs at T4096, 32 workers, 1.35 GHz and about 20 instructions per 32 values for encoding are ~182 µs per layer, plus a four-input decode estimated at 40 instructions or 364 µs, ~17.5 ms across the 32 layers if fully exposed. Compare against unchanged prompt and decode separately. Leave disabled pending accuracy, cohort parity and throughput tests.

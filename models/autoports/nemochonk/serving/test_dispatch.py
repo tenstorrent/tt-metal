@@ -303,6 +303,25 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.wide_shared, wide)
             self.assertEqual(weight_environment(cfg)["NEMO_WIDE_SHARED"], str(int(wide)))
 
+    def test_gdp_prompt_tp(self):
+        from .launch import weight_environment
+
+        with patch.dict(os.environ, NEMO_GDP_PROMPT_TP="1"):
+            self.assertEqual(weight_environment(options([]))["NEMO_GDP_PROMPT_TP"], "0")
+        for active in (
+            [],
+            ["--gdp-tp"],
+            ["--gdp-tp", "--gdp-prompt-tp"],
+            ["--gdp-prompt-tp"],
+            ["--gdp-prompt-tp", "--no-gdp-prompt-tp"],
+        ):
+            cfg = options(flags(options(active)))
+            env = weight_environment(cfg)
+            self.assertEqual(
+                env["NEMO_GDP_PROMPT_TP"], str(int("--gdp-prompt-tp" in active and "--no-gdp-prompt-tp" not in active))
+            )
+            self.assertEqual(env["NEMO_GDP_TP"], str(int("--gdp-tp" in active)))
+
     def test_gdp_tp(self):
         from .launch import weight_environment
 

@@ -28,6 +28,15 @@ ALWI void project_down(uint32_t rows, bool last = true) {
             for (uint32_t c = 0; c < down; ++c) {
                 matmul_block_k<true>(input, 19, i * chunk, c * chunk, c, 0, 1, 1, chunk, chunk, 1);
             }
+#ifdef NEMO_GDP_PROMPT_TP
+            // Unscaled binary16 via the decode wire format. Here all
+            // four faces are live, including the lower halves of tiles.
+            static_assert(input == 15 && down == 3 && chunk == 12);
+            binop_with_scalar_tile_init();
+            for (uint32_t c = 0; c < down; ++c) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ffn_tp::encode_face<8>, c, VectorMode::RC)));
+            }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_untilize_dest<down>(17);

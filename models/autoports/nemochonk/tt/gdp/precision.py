@@ -32,6 +32,12 @@ def main():
         help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
     )
     parser.add_argument(
+        "--gdp-prompt-tp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Transfer GDP helper Wo partials as binary16 in prompt windows",
+    )
+    parser.add_argument(
         "--gdp-tp",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -86,6 +92,9 @@ def main():
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.environ["NEMO_GDP_TP"] = str(int(args.gdp_tp))
+    os.environ["NEMO_GDP_PROMPT_TP"] = str(int(args.gdp_prompt_tp))
+    if args.gdp_prompt_tp:
+        print("GDP binary16 prompt partials", flush=True)
     os.environ["NEMO_GDP_INPUT"] = args.gdp_input or "off"
     if args.gdp_input not in (None, "off"):
         print("GDP wide input", args.gdp_input, flush=True)

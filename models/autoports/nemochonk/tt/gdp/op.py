@@ -65,6 +65,14 @@ def tp_decode():
     return mode == "1"
 
 
+def tp_prompt():
+    """Encode all four GDP helper Wo contributions before the prompt exchange."""
+    mode = os.environ.get("NEMO_GDP_PROMPT_TP", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("NEMO_GDP_PROMPT_TP must be 0 or 1")
+    return mode == "1"
+
+
 def wide_gate(path):
     """Extra precision only between the gated readout and the fused output projection."""
     mode = os.environ.get("NEMO_GDP_WIDE_GATE", "off")
