@@ -1324,11 +1324,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "blaze_compat",
             "chunk_base",
             "chunk_base_mode",
+            "copy_only",
             "core_id",
             "dest_acc",
             "dest_sync",
@@ -1361,6 +1362,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
+        # Before the copy-only mode every row ran the full topk program.
+        "column_defaults": {"copy_only": False},
     },
     "perf_topk_xl_split": {
         "version": 2,
@@ -3749,7 +3752,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_unpack_reduce_col_tilizeA_strided_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3778,6 +3781,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_r_dim_A",
             "num_faces_r_dim_B",
             "pool_type",
+            "reduce_reinit_per_block",
             "tile_cnt",
             "unpack_to_dest",
         ],
@@ -3785,6 +3789,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_unpack_reduce_col_tilizeA_strided_quasar": "perf_unpack_reduce_col_tilizeA_strided_quasar"
         },
+        # A baseline without the column ran both reduce inits once, in the INIT zone.
+        "column_defaults": {"reduce_reinit_per_block": False},
     },
     "perf_unpack_tilize_quasar": {
         "version": 5,
