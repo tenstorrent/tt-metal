@@ -102,7 +102,32 @@ def fill_idx(mesh, cache, k_tiles, pt, start_pos: int, n_rows: int):
          count=(n_rows + 31) // 32 * 4, x0=start_pos // 32 * 4)
 
 
-def _gather(mesh, cache, pt, nb: int, valid: int, kv: bool, boff: int = 0):
+PIECE_KEYS = 8192  # largest all_gather piece of _gather (keys)
+
+
+def gather_pieces() -> bool:
+    """NEMOCHONK_MQA_GATHER_PIECES: _gather all-gathers in pieces of fixed sizes (PIECE_KEYS / B blocks, then the binary
+    decomposition of the rest), so the set of all_gather programs is bounded (<= 7 sizes per cache kind). Every
+    all_gather program in the program cache keeps its global semaphores in L1_SMALL (all_gather_*_factory.cpp:
+    create_global_semaphore, parked on the WorkloadDescriptor); one program per key bucket Lb grew L1_SMALL with every
+    new prefix length until rc_served4 (fad8742fa3f) died: 'Out of Memory ... L1_SMALL' in this all_gather."""
+    return os.environ.get("NEMOCHONK_MQA_GATHER_PIECES", "0") != "0"
+
+
+def _pieces(nb: int, B: int) -> list:
+    """nb blocks -> piece sizes in blocks: PIECE_KEYS / B as often as it fits, then powers of two (descending)."""
+    big = max(1, PIECE_KEYS // B)
+    out = [big] * (nb // big)
+    r, p = nb % big, big // 2
+    while r:
+        if r >= p:
+            out.append(p)
+            r -= p
+        p //= 2
+    return out
+
+
+def _gather_local(mesh, cache, pt, nb, valid, kv, boff):
     if kv:
         local = ttnn.allocate_tensor_on_device(ttnn.Shape([1, nb, C.SUB, C.KV_ROW]), ttnn.bfloat16,
                                                ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
@@ -113,10 +138,24 @@ def _gather(mesh, cache, pt, nb: int, valid: int, kv: bool, boff: int = 0):
                                                mesh, ttnn.DRAM_MEMORY_CONFIG)
         _run(mesh, 1, cache.idx, local, pt, page_bytes=C.IDX_TILE_BYTES, S=4, nd=cache.nd, ppos=0, count=nb * 4,
              x0=valid, x1=boff)
+    return local
+
+
+def _gather(mesh, cache, pt, nb: int, valid: int, kv: bool, boff: int = 0):
     if cache.nd == 1:
-        return local
-    full = ttnn.all_gather(local, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear)
-    ttnn.deallocate(local)
+        return _gather_local(mesh, cache, pt, nb, valid, kv, boff)
+    pieces = _pieces(nb, cache.block_size) if gather_pieces() else [nb]
+    outs, b = [], boff
+    for n in pieces:  # each piece: the chip-local pages of blocks [b, b + n), then their all_gather (dim 2: per block)
+        local = _gather_local(mesh, cache, pt, n, valid, kv, b)
+        outs.append(ttnn.all_gather(local, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear))
+        ttnn.deallocate(local)
+        b += n
+    if len(outs) == 1:
+        return outs[0]
+    full = ttnn.concat(outs, dim=1)
+    for t in outs:
+        ttnn.deallocate(t)
     return full
 
 
