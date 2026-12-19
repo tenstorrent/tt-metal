@@ -84,6 +84,9 @@ def main():
     ap.add_argument("--mask", action="store_true", help="also run with a per-token valid mask (NEMO_MOE_VALID_MASK "
                     "path): inner pad rows [T/3, T/3+37), [2T/3+5, 2T/3+70) and the last 3 rows (n_valid = T-3 too) "
                     "masked; valid rows must equal the all-rows run's bit for bit, masked routed rows 0")
+    ap.add_argument("--mask-frac", type=float, default=0.0, help="with --mask: the first inner pad block is "
+                    "[T/3, T/3 + frac*T) instead of 37 rows (time a large pad share)")
+    ap.add_argument("--time-rounds", type=int, default=1, help="with --mask --time: interleaved A/B rounds")
     a = ap.parse_args()
     torch.manual_seed(0)
     blk = ckpt.blocks()[a.block]
@@ -212,7 +215,8 @@ def main():
                 ttnn.deallocate(z2)
             if a.mask and a.impl == "v2":
                 v = torch.ones(T, dtype=torch.bool)
-                for s0, s1 in ((T // 3, T // 3 + 37), (2 * T // 3 + 5, 2 * T // 3 + 70)):
+                n1 = int(a.mask_frac * T) if a.mask_frac > 0 else 37
+                for s0, s1 in ((T // 3, T // 3 + n1), (2 * T // 3 + 5, 2 * T // 3 + 70)):
                     v[s0: min(s1, T)] = False
                 nvm = T - 3
                 v[nvm:] = False
@@ -228,12 +232,13 @@ def main():
                 pad_r = r3[~v].abs().max().item()
                 fin = bool(torch.isfinite(zs3).all())
                 ok = dv == 0.0 and dz == 0.0 and pad_r == 0.0 and fin and ids_eq
-                print(f"RES T={T} valid mask ({int(v.sum())}/{T} valid; inner pads {T // 3}+37, {2 * T // 3 + 5}+65, "
+                print(f"RES T={T} valid mask ({int(v.sum())}/{T} valid; inner pads {T // 3}+{n1}, {2 * T // 3 + 5}+65, "
                       f"n_valid {nvm}): valid rows max|routed - all rows| {dv:.3e}, max|z - all rows| {dz:.3e}, "
                       f"ids/wts equal {ids_eq}; masked rows max|routed| {pad_r:.3e}; z finite {fin} "
                       f"{'PASS' if ok else 'FAIL'}", flush=True)
                 if a.time:
-                    for name, kw, flag in (("all rows", {}, False), ("valid mask", {"n_valid": nvm, "valid": vt}, True)):
+                    for name, kw, flag in [(nm, k, f) for _ in range(a.time_rounds) for nm, k, f in
+                                           (("all rows", {}, False), ("valid mask", {"n_valid": nvm, "valid": vt}, True))]:
                         P.VALID_MASK = P.PAD_SKIP = flag
                         ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
                         ttnn.synchronize_device(mesh)
