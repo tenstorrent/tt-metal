@@ -234,8 +234,8 @@ def build_program(
                 left -= n
                 skip = 0
             delay = int(float(os.environ.get("GEMMA4_PRE2_DELAY_US", "14")) * 1350)
-            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, start * blk, start]
-            rd_rt[c[0]][c[1]] += [len(segs) // 2] + segs
+            rd = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, start * blk, start]
+            rd_rt[c[0]][c[1]] = rd + [len(segs) // 2] + segs
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [
             w,

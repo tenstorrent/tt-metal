@@ -406,11 +406,12 @@ def build_program(
         ntiles = 2 * KTX * len(us)
         assert ntiles % bt == 0
         addr, nb = W.stream(i, tb, bt)
-        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, addr, nb, pre_want, 0]
+        rd = [banks[i], (banks[i] + i) & 3, 1, addr, nb, pre_want, 0]
         if pre is not None:
             W4, ptag, pk, _ = pre
             a4, nb4 = weight_segments(W4, i, tb, bt)[0]
-            rd_rt[c[0]][c[1]] += [a4, min(pk, nb4), ptag]
+            rd += [a4, min(pk, nb4), ptag]
+        rd_rt[c[0]][c[1]] = rd
         nsl, heads = W.peers[i]
         wr = [len(us), gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
         wr += [q.buffer_address(), k.buffer_address(), v.buffer_address()]
