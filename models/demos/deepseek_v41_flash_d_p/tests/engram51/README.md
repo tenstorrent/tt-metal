@@ -1,5 +1,7 @@
 # Flash 1017 prefill | 51kj
 
+
+[Fast split lookup and measured utilization](ISSUE.md)
 Base revision `0f3f1830a2e` contains P.87. Compare its optional on-device lookup with other implementations using the same table placement, input format and two downstream projections. A chip receives 640 input IDs shared by the four columns of a mesh row. After lookup each chip owns a disjoint 160-token output and applies the complete 6,144 × 25,600 weight at each of layers 1 and 14. This measures an operator slice. The intervening decoder layers, attention and KV history transfer are outside its boundary.
 
 ## Reproduce on a single Blackhole Galaxy

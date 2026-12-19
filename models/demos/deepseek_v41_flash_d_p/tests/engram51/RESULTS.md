@@ -1,6 +1,8 @@
+[Fast split lookup, both native profile orders and full-table measurements](ISSUE.md)
+
 [Controlled bottleneck experiments](STALLS.md)
 
-[Latest split reader results and utilization](FLOW.md)
+[Earlier split reader results and utilization](FLOW.md)
 
 See [trace replay and prioritized speedup experiments](TRACE.md) for the follow-up.
 
