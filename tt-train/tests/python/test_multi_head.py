@@ -10,7 +10,9 @@ heads: (B, 1, S, num_heads * head_dim) -> (B, num_heads, S, head_dim). It is the
 heads_fusion, and unlike heads_creation / grouped_heads_creation it needs no fused QKV tensor,
 so Q and K/V may have different sequence lengths.
 
-Both directions are pure data movement, so every numeric check here is exact.
+Both directions are pure data movement, so every numeric check here is exact. The shape matrix, the backward and the
+round trip through heads_fusion are tested in tests/ops/multi_head_test.cpp, which runs in the merge gate; this file
+keeps one call through the binding and the rejections the C++ test does not check.
 """
 
 import numpy as np
@@ -20,17 +22,6 @@ import ttnn
 import ttml
 
 pytestmark = pytest.mark.requires_device
-
-# (batch, seq_len, num_heads, head_dim). head_dim is a multiple of 32 and seq_len a multiple
-# of 32, which is the whole domain the op accepts.
-SHAPES = [
-    (1, 128, 8, 64),
-    (2, 64, 4, 32),
-    (1, 96, 8, 32),  # seq_len tile-aligned but not a power of two
-    (1, 32, 1, 64),
-    (2, 32, 16, 32),
-    (1, 32, 8, 128),
-]
 
 
 @pytest.fixture(autouse=True)
@@ -64,48 +55,6 @@ def reference_split(x, num_heads):
     """(B, 1, S, H*D) -> (B, S, H, D) -> (B, H, S, D)."""
     batch, _, seq_len, embedding_dim = x.shape
     return x.reshape(batch, seq_len, num_heads, embedding_dim // num_heads).transpose(0, 2, 1, 3)
-
-
-def reference_fuse(grad):
-    """(B, H, S, D) -> (B, S, H, D) -> (B, 1, S, H*D). The split run backwards."""
-    batch, num_heads, seq_len, head_dim = grad.shape
-    return grad.transpose(0, 2, 1, 3).reshape(batch, 1, seq_len, num_heads * head_dim)
-
-
-@pytest.mark.parametrize("batch, seq_len, num_heads, head_dim", SHAPES)
-def test_forward_matches_reference(batch, seq_len, num_heads, head_dim):
-    x = make_tensor(batch, 1, seq_len, num_heads * head_dim, seed=1001)
-
-    out = ttml.ops.multi_head_utils.split_heads(x, num_heads)
-
-    assert out.shape() == [batch, num_heads, seq_len, head_dim]
-    np.testing.assert_array_equal(as_numpy(out), reference_split(as_numpy(x), num_heads))
-
-
-@pytest.mark.parametrize("batch, seq_len, num_heads, head_dim", SHAPES)
-def test_backward_matches_reference(batch, seq_len, num_heads, head_dim):
-    x = make_tensor(batch, 1, seq_len, num_heads * head_dim, seed=2002)
-    out = ttml.ops.multi_head_utils.split_heads(x, num_heads)
-
-    # An arbitrary (not uniform) gradient: a mean-reduction loss would give every element the
-    # same gradient and so could not tell a correct un-split from a transposed one.
-    grad = make_tensor(batch, num_heads, seq_len, head_dim, seed=3003)
-    out.set_grad_from_tensor(grad)
-    out.backward(False)
-
-    x_grad = as_numpy(x.get_grad_tensor())
-    assert list(x_grad.shape) == [batch, 1, seq_len, num_heads * head_dim]
-    np.testing.assert_array_equal(x_grad, reference_fuse(as_numpy(grad)))
-
-
-@pytest.mark.parametrize("batch, seq_len, num_heads, head_dim", SHAPES)
-def test_round_trips_through_heads_fusion(batch, seq_len, num_heads, head_dim):
-    x = make_tensor(batch, 1, seq_len, num_heads * head_dim, seed=4004)
-
-    fused = ttml.ops.multi_head_utils.heads_fusion(ttml.ops.multi_head_utils.split_heads(x, num_heads))
-
-    assert fused.shape() == x.shape()
-    np.testing.assert_array_equal(as_numpy(fused), as_numpy(x))
 
 
 def test_splits_query_and_key_value_of_different_sequence_lengths():
