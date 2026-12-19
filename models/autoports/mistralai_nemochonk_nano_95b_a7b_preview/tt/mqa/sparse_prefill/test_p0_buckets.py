@@ -253,7 +253,14 @@ def main():
             e1 = entries(mesh)
             if p0 + n > G.I_TOPK and os.environ.get("P0B_OVERLAP", "1") != "0":
                 P.DEBUG_KEEP = []  # the stable path's selection, rerun (same caches, same result) for the overlap
+                if P._sel32():  # NEMOCHONK_MQA_SEL32: tie rows (keep > 2048), candidate overflows, errors
+                    from . import sel32 as SEL
+
+                    SEL.STATS = {}
                 run(p0, n, "1")
+                if P._sel32():
+                    print(f"SEL32 {tag}: {SEL.STATS}", flush=True)
+                    SEL.STATS = None
                 sel = {}
                 for first, m in P.DEBUG_KEEP:
                     for i in range(m.shape[0]):
