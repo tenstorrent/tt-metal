@@ -29,6 +29,10 @@ MODES = (
     "tp_balance",
     "tp_unmarked",
     "scan",
+    "index_lead",
+    "index_lead_unmarked",
+    "index_lead_waves",
+    "index_lead_waves_unmarked",
     "dsa_return",
     "dsa_tall",
     "dsa_unmarked",
@@ -139,6 +143,19 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Tall DSA projections require B16")
         return [("control", {}), *((f"tall{depth}", {"*.tall_projection": depth}) for depth in (4, 6, 8))]
+    if mode in ("index_lead", "index_lead_unmarked", "index_lead_waves", "index_lead_waves_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Index overlap needs the standard B1 context")
+        # Preserve the caller's sparse-expert setting in the basic trial.
+        base = {"*.index_lead": None}
+        if "waves" in mode:
+            base.update({"E.sparse_ahead": (48000, 80, 2), "E.sparse_waves": (32, True)})
+        return [
+            ("control", base),
+            ("late16", {**base, "*.index_lead": (0, 16384)}),
+            *((f"early{n}", {**base, "*.index_lead": (n, 4096)}) for n in (0, 32, 64)),
+            ("repeat", base),
+        ]
     if mode == "scan":
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")
@@ -790,6 +807,8 @@ def run(model, args, replay, *, sampler=None):
                 "tail_early",
                 "sparse_unmarked",
                 "sparse_waves_unmarked",
+                "index_lead_unmarked",
+                "index_lead_waves_unmarked",
                 "paired_late_unmarked",
                 "dsa_output_unmarked",
                 "dsa_unmarked",

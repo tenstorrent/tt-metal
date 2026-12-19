@@ -40,6 +40,11 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         ]
         cbs.append(layer._cb(51, ttnn.bfloat16, 2048, 1))
     schedule = stage.projection_schedule
+    lead = stage.index_lead
+    if lead is not None:
+        assert schedule == 2 and stage.active_index_mode == "all_digits" and stage.weight_queue == (6, 4)
+        assert projection is None and not stage.scan_trial and len(stage.ready) == 1
+        assert lead[0] in (0, 32, 64) and lead[1] in (4096, 16384)
     if stage.scan_trial:
         assert schedule == 2 and stage.active_index_mode == "all_digits"
     if not schedule:
@@ -59,7 +64,7 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         writer.defines = [*writer.defines, local]
         if projection.mode == "later":
             writer.defines = [*writer.defines, ("NEMO_DSA_LATE_W2", "1")]
-    if (
+    if lead is not None or (
         schedule == 3
         and stage.active_index_mode in ("dual_group", "group_tags", "group_digits", "all_digits")
         and stage.cache[2].shape[-1] == 512
@@ -70,6 +75,8 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         writer.defines = [*writer.defines, flag]
         for kernel in fragment:
             kernel.defines = [*kernel.defines, flag]
+            if lead is not None:
+                kernel.defines = [*kernel.defines, ("NEMO_INDEX_LEAD", "1")]
     depth = reader.compile_time_args[5]
     for core, bank, slot, vc in layer.assignments:
         vc = channel(stage.projection_vc, bank, slot, vc)
@@ -108,6 +115,9 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, peers, 0))
     if projection is not None:
         defines.append(("NEMO_DSA_STAGED", "1"))
+    if lead is not None:
+        assert layer.peers == coords(layer.mesh_device, [c for c, *_ in layer.assignments])
+        defines.extend([("NEMO_INDEX_PREFIX", str(lead[0])), ("NEMO_INDEX_PACKET", str(lead[1]))])
     if stage.scan_trial & 2:
         assert set(layer.peers) == set(coords(layer.mesh_device, [c for c, *_ in layer.assignments]))
         defines.append(("NEMO_DSA_W2_GATE", "1"))

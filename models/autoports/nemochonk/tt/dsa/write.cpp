@@ -7,6 +7,51 @@
 #include "duplex.hpp"
 #endif
 
+#ifdef NEMO_INDEX_LEAD
+namespace dsa {
+// Query fanout uses the opposite NoC from the local key reads. The tagged
+// histogram needs 8 and 9 for setup, then 12-14 for prefix and delivery.
+// Semaphore 10 is free. IQ_RM and INFO have a single use at B1.
+inline void index_query(uint32_t id, uint32_t bx, uint32_t info) {
+    static_assert(N == 64 && QUERY_GROUP == 8 && get_compile_time_arg_val(0) == 1);
+    static_assert(COUNT_MASK == (1u << 18) - 1);
+    cb_reserve_back(IQ_RM, 4);
+    const auto iq = get_write_ptr(IQ_RM);
+    zero(iq, 8192);
+    noc_async_read_barrier();
+
+    constexpr uint32_t ready = 10;
+    const auto leader = id / QUERY_GROUP * QUERY_GROUP;
+    if (!id) {
+        // Six IQ stripes and the normalized IK (including head weights).
+        // The W1 join can only contribute one, so 28 requires all seven.
+        wait_for(3, 28);
+        for (uint32_t i = QUERY_GROUP; i < N; i += QUERY_GROUP) {
+            signal(peer(i), ready);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        wait_for(ready, 1);
+    }
+    const auto source = id == leader ? bx : peer(leader);
+    noc_async_read(at(source, id == leader ? words(info)[5] : info + 64), info + 64, 32);
+    for (uint32_t h = 0; h < 4; ++h) {
+        const auto src = id == leader ? words(info)[4] + h * 256 : iq + h * 1024;
+        noc_async_read(at(source, src), iq + h * 1024, 256);
+    }
+    noc_async_read_barrier();
+    if (id == leader) {
+        for (uint32_t j = 1; j < QUERY_GROUP; ++j) {
+            signal(peer(id + j), ready);
+        }
+        noc_async_atomic_barrier();
+    }
+    cb_push_back(IQ_RM, 4);
+    invalidate_l1_cache();
+}
+}  // namespace dsa
+#endif
+
 void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
@@ -69,6 +114,11 @@ void kernel_main() {
             // A single notification closes the idle link at short positions.
             noc_semaphore_inc(at(sender, get_semaphore(TP_READY)), N + 1);
             noc_async_atomic_barrier();
+        }
+#endif
+#ifdef NEMO_INDEX_LEAD
+        if (score) {
+            index_query(id, bx, get_read_ptr(INFO));
         }
 #endif
         const auto tiles = score ? stripe_tiles(span, id) : 0;

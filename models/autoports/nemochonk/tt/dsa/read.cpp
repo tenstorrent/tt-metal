@@ -204,7 +204,11 @@ void kernel_main() {
         const uint32_t count = active ? absolute + 1 : 0;
 #ifdef NEMO_DSA_WAVES
         static_assert(batch == 1 && N == 64 && GROUPS == 1);
+#ifdef NEMO_INDEX_LEAD
+        const auto relay = get_arg_val<uint32_t>(80);
+#else
         const auto relay = get_arg_val<uint32_t>(79);
+#endif
         if (count <= TOPK) {
             // No sparse scan. All readers use the same count. Mark the
             // timed path before the relay would start its 48k transfer.
@@ -244,10 +248,28 @@ void kernel_main() {
         const auto leader = (id / QUERY_GROUP) * QUERY_GROUP;
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
+#ifdef NEMO_INDEX_LEAD
+        // Hand immutable addresses to BRISC before waiting for the key.
+        // It alone produces IQ_RM on this schedule.
+#ifdef NEMO_LOG_KEY_VC
+        // This schedule inherits the channel. Record it before INFO is
+        // published since BRISC no longer waits on the key reader.
+        static_assert(noc_mode == DM_DEDICATED_NOC);
+        const auto vc = (NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL) >> 13) & 3;
+        words(info)[7] = 0x5a000000 | (noc_index << 8) | (vc << 4) | vc;
+#endif
+        if (overlap) {
+            words(info)[0] = count;
+            words(info)[4] = get_arg_val<uint32_t>(70);
+            words(info)[5] = get_arg_val<uint32_t>(72);
+            cb_push_back(INFO, 1);
+        }
+#else
         if (count > TOPK) {
             cb_reserve_back(IQ_RM, 4);
             zero(get_write_ptr(IQ_RM), 8192);
         }
+#endif
 #endif
         noc_async_read_barrier();
 #ifdef NEMO_TABLE_RELAY
@@ -333,10 +355,16 @@ void kernel_main() {
                 noc_async_atomic_barrier();
             }
 #elif defined(NEMO_EARLY_INDEX)
+#ifdef NEMO_INDEX_LEAD
+            // IK contributes 16, the six IQ stripes two each, and W1
+            // contributes one. Both movers only read the counter.
+            wait_for(3, overlap ? 16 : 29);
+#else
             // The six index-query stripes and the index LayerNorm
             // each contribute two units. The original release adds
             // the low bit and is still required before reading QKV.
             wait_for(3, overlap ? 14 : 15);
+#endif
             if (overlap) {
                 const auto tmp = scratch + 256;
                 noc_async_read(at(bx, get_arg_val<uint32_t>(71)), tmp, 256);
@@ -396,6 +424,7 @@ void kernel_main() {
                 zero(query, 2048);
             }
         }
+#ifndef NEMO_INDEX_LEAD
         if (count > TOPK) {
             const auto iq = get_write_ptr(IQ_RM);
             noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(72) : info + 64), info + 64, 32);
@@ -404,6 +433,7 @@ void kernel_main() {
                 noc_async_read(at(source, src), iq + h * 1024, 256);
             }
         }
+#endif
         noc_async_read_barrier();
         if (id == leader && QUERY_GROUP > 1) {
             for (uint32_t i = 1; i < QUERY_GROUP; ++i) {
@@ -422,7 +452,13 @@ void kernel_main() {
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
 #endif
+#ifdef NEMO_INDEX_LEAD
+        if (!overlap) {
+            words(info)[0] = count;
+        }
+#else
         words(info)[0] = count;
+#endif
 #ifdef OWNER_INDEX
         words(info)[3] = b;
 #endif
@@ -437,7 +473,7 @@ void kernel_main() {
         words(info)[2] = span;
 #endif
         uint32_t selected = 0;
-#if defined(NEMO_KEY_VC) || defined(NEMO_LOG_KEY_VC)
+#if defined(NEMO_KEY_VC) || (defined(NEMO_LOG_KEY_VC) && !defined(NEMO_INDEX_LEAD))
         static_assert(noc_mode == DM_DEDICATED_NOC && batch == 1 && N == 64);
         auto read_control = []() { return NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL); };
         const auto before_keys = read_control();
@@ -455,6 +491,7 @@ void kernel_main() {
 #endif
 #endif
         if (local && count > TOPK) {
+#ifndef NEMO_INDEX_LEAD
 #ifdef QUERY_GROUP
             cb_push_back(INFO, 1);
 #else
@@ -472,6 +509,7 @@ void kernel_main() {
             noc_async_read_barrier();
 #endif
             cb_push_back(IQ_RM, 4);
+#endif
             const auto begin = origin + stripe_start(span, id) + early_pages * 32;
             const auto end = origin + stripe_start(span, id + 1);
 #ifdef TAGGED_INDEX
@@ -557,7 +595,11 @@ void kernel_main() {
             // Selection runs on BRISC. While it handles the last
             // score tiles, fetch Q and publish the current cache row.
             if (!id) {
+#ifdef NEMO_INDEX_LEAD
+                wait_for(3, 29);
+#else
                 wait_for(3, 15);
+#endif
                 const auto tmp = scratch + 256;
                 noc_async_read(at(bx, get_arg_val<uint32_t>(68)), tmp, 512);
                 noc_async_read(at(bx, get_arg_val<uint32_t>(69)), tmp + 512, 512);

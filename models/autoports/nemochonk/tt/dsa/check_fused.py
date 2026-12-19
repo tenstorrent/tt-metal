@@ -128,6 +128,7 @@ def run(mesh, args, order=None):
 
         reference = None
         cache_reference = None
+        id_reference = None
         if args.check_cache or args.check_packed_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
@@ -152,6 +153,7 @@ def run(mesh, args, order=None):
             pipeline,
             batch_digits,
             scan_trial,
+            index_lead,
             tall_projection,
             batch_return,
             phase,
@@ -171,6 +173,7 @@ def run(mesh, args, order=None):
             args.kv_pipeline,
             args.batch_digits,
             args.scan_trial,
+            (None, (0, 16384), (0, 4096), (32, 4096), (64, 4096)) if args.index_lead else (None,),
             args.tall_projection,
             args.batch_return,
             args.kv_phase,
@@ -183,6 +186,10 @@ def run(mesh, args, order=None):
             layer.stage.tall_projection = tall_projection
             if any(args.tall_projection):
                 print("tall projection depth", tall_projection, flush=True)
+            layer.stage.index_lead = index_lead
+            if args.index_lead:
+                print("Index overlap (early W2 tiles, late packet bytes)", index_lead, flush=True)
+                layer.stage.index_selected = upload(mesh, torch.full((1, 2048), -1, dtype=torch.int32))
             layer.stage.scan_trial = scan_trial
             if any(args.scan_trial):
                 print("scan trial", scan_trial, flush=True)
@@ -293,6 +300,20 @@ def run(mesh, args, order=None):
                     print("projection W1 us rank and reader", totals[:, :, 0].round().int().tolist())
                     print("projection W2 us rank and reader", totals[:, :, 1].round().int().tolist())
             assert check("normalized", x, gold["attention_input"][row])
+            if args.index_lead:
+                ids = torch.stack(
+                    [ttnn.to_torch(t).flatten() for t in ttnn.get_device_tensors(layer.stage.index_selected)]
+                )
+                assert ids.shape == (4, 2048) and torch.equal(ids, ids[:1].expand_as(ids))
+                if p >= 2048:
+                    assert ids[0].unique().numel() == 2048 and 0 <= ids.min() and ids.max() <= p
+                else:
+                    assert (ids == -1).all()
+                if id_reference is None:
+                    id_reference = ids
+                else:
+                    assert torch.equal(ids, id_reference)
+                print("verified ordered B1 index IDs", p, index_lead, flush=True)
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row[:active]])
             if args.check_cache or args.check_packed_cache:
@@ -325,11 +346,22 @@ def run(mesh, args, order=None):
             current = ring.tile_rows_to_flat(
                 ttnn.to_torch(ttnn.get_device_tensors(update)[0]), args.batch * 3072
             ).float()
+            if args.index_lead:
+                update_bits = current.contiguous().view(torch.int32)
+                assert current.isfinite().all()
+                for t in ttnn.get_device_tensors(update)[1:]:
+                    other_update = ring.tile_rows_to_flat(ttnn.to_torch(t), 3072).float()
+                    assert torch.equal(other_update.contiguous().view(torch.int32), update_bits)
             if reference is None:
                 reference = values, current
                 results[p] = reference
             else:
                 torch.testing.assert_close((values, current), reference, atol=0, rtol=0)
+                if args.index_lead:
+                    for actual, expected in zip((values, current), reference):
+                        assert torch.equal(
+                            actual.contiguous().view(torch.int32), expected.contiguous().view(torch.int32)
+                        )
     return results
 
 
@@ -402,6 +434,7 @@ def main():
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(5), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--batch-digits", type=int, nargs="+", choices=range(3), default=[0])
+    parser.add_argument("--index-lead", action="store_true", help="Compare concurrent B1 index key and query reads")
     parser.add_argument(
         "--scan-trial",
         type=int,
@@ -456,6 +489,21 @@ def main():
     ):
         parser.error(
             "Use --tall-projection 0 N with --batch 16 --modes heads_bins --schedules 2 --check-cache --profile"
+        )
+    if args.index_lead and (
+        args.batch != 1
+        or args.modes != ["all_digits"]
+        or args.dsa_projection != [2]
+        or args.weight_queues != ["6,4"]
+        or any(args.scan_trial + args.ahead_pages + args.key_networks)
+        or args.key_bursts != [1]
+        or not args.profile
+        or not args.check_cache
+        or max(args.positions) >= 131072
+    ):
+        parser.error(
+            "Use --index-lead with B1 --modes all_digits --dsa-projection 2 "
+            "--weight-queues 6,4 --profile --check-cache at positions below 131072"
         )
     if any(args.scan_trial):
         if args.scan_trial[0] or not args.check_cache or not args.profile or max(args.positions) >= 131072:

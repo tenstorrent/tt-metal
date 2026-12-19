@@ -14,6 +14,19 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_index_lead(self):
+        for mode in ("index_lead", "index_lead_unmarked", "index_lead_waves", "index_lead_waves_unmarked"):
+            for batch, context in ((16, 32768), (1, 1048576)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [context])
+            cases = schedules.plan(mode, 1, [4096, 32768])
+            self.assertEqual(cases[0][1], cases[-1][1])
+            self.assertEqual(
+                [v["*.index_lead"] for _, v in cases], [None, (0, 16384), (0, 4096), (32, 4096), (64, 4096), None]
+            )
+            for _, v in cases:
+                self.assertEqual(v.get("E.sparse_waves"), (32, True) if "waves" in mode else None)
+
     def test_em_signals(self):
         pattern = "M-" * 4 + "*EM" * 28
         layers = [
@@ -212,6 +225,10 @@ class Compare(unittest.TestCase):
             ("sparse_ahead", 1, 32768),
             ("sparse_waves", 1, 32768),
             ("sparse_waves_unmarked", 1, 4096),
+            ("index_lead", 1, 32768),
+            ("index_lead_unmarked", 1, 4096),
+            ("index_lead_waves", 1, 32768),
+            ("index_lead_waves_unmarked", 1, 4096),
             ("projection_ahead", 1, 32768),
             ("paired_leads", 1, 32768),
             ("dsa_output", 1, 32768),
@@ -237,6 +254,7 @@ class Compare(unittest.TestCase):
                     histogram=0,
                     batch_digits=0,
                     scan_trial=0,
+                    index_lead=None,
                     tall_projection=0,
                     batch_return=0,
                 )
@@ -296,6 +314,8 @@ class Compare(unittest.TestCase):
                     "dsa_output_unmarked",
                     "sparse_unmarked",
                     "sparse_waves_unmarked",
+                    "index_lead_unmarked",
+                    "index_lead_waves_unmarked",
                     "dsa_unmarked",
                     "shared_unmarked",
                     "batch_idle_unmarked",

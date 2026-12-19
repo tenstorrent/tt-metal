@@ -66,6 +66,7 @@ def bind(
     projection_peers=(),
     direct=None,
     wave_relay=None,
+    index_lead=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -200,6 +201,13 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if index_lead:
+        assert batch == groups == 1 and norm is None and requested_index_mode == "all_digits"
+        assert index_mode == "dual" and digits and tags and prefix and query_group == 8
+        assert block_size == 32 and table.shape[-1] * block_size <= 131072 and kv.shape[-1] == 512
+        assert direct is None and key_vc is None and not (prefetch_keys or scan_trial or cache.TILED_INDEX)
+        assert len(projection_peers) == len(set(projection_peers)) == 24
+        cache_options.extend([("NEMO_TABLE_RELAY", "1"), ("NEMO_DSA_W2_GATE", "1")])
     if scan_trial:
         assert block_size == 32 and kv.shape[-1] == 512 and not cache.TILED_INDEX
         assert table.shape[-1] * block_size <= 131072
@@ -445,6 +453,8 @@ def bind(
             exchange.xy if exchange else 0,
             *norm_args[i],
             *([projection_peers[i]] if scan_trial & 2 and i < 24 else []),
+            # Reserve word 79 even on workers without a W2 peer. Relay XY follows it.
+            *([projection_peers[i] if i < 24 else 0] if index_lead else []),
             *(stripes.get((core.x, core.y), [0] * 5) if direct is not None else []),
             *([wave_xy[i % len(wave_xy)]] if wave_relay is not None else []),
         ]

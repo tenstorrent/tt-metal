@@ -1,4 +1,4 @@
-Current item: Parallelize three stream updates at the end of single-user GDP | Started 2026-12-19T10:15:14Z | Next: Test independent query release and staged attention reads | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Release attention queries independently and interleave late projection reads | Started 2026-12-19T10:17:13Z | Next: Validate long attention PACK scheduling across windows | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2344,3 +2344,11 @@ Decode --wide-shared, .04 h implementation vs .18 h including device check. Roun
 17903c9cc81 passed 392 + 8 CPU checks after adding the negative argument form. 1797674990 (.0603 h, 76f6d64faf1). All nine schedules matched external routes on both legs. Feedback bracket 6.3108/6.3149 ms. Tail52, output52, both52, both48, both56, later52 and table52 changes in µs saved −62.05/−14.25/−11.05/−126.65/−46.35/−18.15/+.35. Table52 does not separate from the bracket noise. Drop all seven.
 
 Two idle cores can update separate residual pages after each GDP rank sum. 1797674242 measured 4.325 µs from receipt to completion. Perfect three-way scaling saves .092 ms over 32 GDP blocks. At .60 µs transfers, .44 µs control and 1.35 µs arithmetic, expect .051–.062 ms including staggering. Same arithmetic and DRAM, opt-in on the measured B1 setting. CPU 360 controls, 720 variants, eight negative cases, 1024 sanitizer schedules comparing 44040192 result bytes. 38 synthetic builds including eight byte-identical control pairs. Estimate .04 h integration plus .15 h device against 1797666547 stagger50 and isolated controls.
+
+#### 10:17 UTC • Overlap single-user index scans with projections
+
+52255bda4b2 393 + 8 CPU checks. Parallel gains .247 agent h through offline verification vs .6–1.4 estimated at implementation. 1797675208 retained attention output weights on workers (.0331 h, 76f6d64faf1). All 11 tensors exact vs 1797646190. T128/4096/32768 .050123/.416879/3.646269 s vs .046849/.419607/3.665403. T128 path unaffected by this setting. Attention time 3.24/72.32/890.36 ms vs 3.20/76.19/922.21. T4096 stage −3.87 ms vs ~5 ms predicted. T32768 −31.85 ms stage, −19.13 ms uninterrupted. Keep in candidate stack.
+
+1797662349 last W1 37.5 vs 37.3 µs while start of score moved from 41.42 to 61.43 under overlap. Permit query/key fanout ahead of nonessential W1 and split W2 into early and delayed packets. At 405.35 GB/s, 27 µs key stream and 5.07 µs histogram overhead, estimated 64/46 µs gain across eight layers for early 0/32 tiles. At 375 GB/s +3/−15 µs. CPU verified 1.57M ordered ID comparisons, 144 paired descriptors plus 39 invalid, 34 corruptions rejected, 256 semaphore and 17 bank states. Integrated the independent schedule lists by including both new experiments. Estimate .04 h integration and .19 h first device comparisons.
+
+A separate trial aims to improve transmitted shared and dense partial sums without increasing wire size. Estimate 1–3 agent h. The local precision data suggest that after widening the shared activation, ten-bit partials could lower relative residual RMS from .06885% to .04034%.

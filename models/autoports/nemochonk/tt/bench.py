@@ -583,6 +583,8 @@ def main():
             "tail_early",
             "sparse_unmarked",
             "sparse_waves_unmarked",
+            "index_lead_unmarked",
+            "index_lead_waves_unmarked",
             "dsa_unmarked",
             "gdp_spare_unmarked",
             "parallel_gains_unmarked",

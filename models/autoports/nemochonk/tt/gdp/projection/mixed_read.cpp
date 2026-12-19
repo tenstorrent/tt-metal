@@ -153,9 +153,26 @@ void stream() {
                 }
 #endif
                 noc_async_atomic_barrier();
+#ifdef NEMO_INDEX_PREFIX
+                // The third increment can race either bank peer. It
+                // follows the complete W1 join, so either order is safe.
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), peers);
+#else
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), peers);
 #endif
+#endif
             }
+#ifdef NEMO_INDEX_PREFIX
+            static_assert(NEMO_BANK_PEERS == 2 && NEMO_GDP_INFLIGHT == 4 && panels == 1);
+            static_assert(up_tiles == 288 && down_tiles == 128 && chunk == 32 && depth == 6);
+            static_assert(NEMO_INDEX_PREFIX % chunk == 0 && NEMO_INDEX_PREFIX < down_tiles);
+            static_assert(NEMO_INDEX_PACKET == 4096 || NEMO_INDEX_PACKET == packet);
+            if (tile == active_up + NEMO_INDEX_PREFIX) {
+                const auto sem = get_semaphore(NEMO_BANK_SEM);
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 3);
+                noc_async_read_one_packet_set_state<true>(up, NEMO_INDEX_PACKET, vc);
+            }
+#endif
 #endif
 #ifdef NEMO_GDP_INFLIGHT
             cb_reserve_back(cb, (held + 1) * chunk);
@@ -244,7 +261,12 @@ void stream() {
 #else
             const uint32_t dst = base + (next - 1) * bytes;
 #endif
-            for (uint32_t off = 0; off < bytes; off += packet) {
+#ifdef NEMO_INDEX_PREFIX
+            const auto step = tile < active_up + NEMO_INDEX_PREFIX ? packet : NEMO_INDEX_PACKET;
+#else
+            constexpr auto step = packet;
+#endif
+            for (uint32_t off = 0; off < bytes; off += step) {
                 noc_async_read_one_packet_with_state_with_trid(addr, src + off, dst + off, next);
             }
 #ifdef NEMO_GDP_INFLIGHT
