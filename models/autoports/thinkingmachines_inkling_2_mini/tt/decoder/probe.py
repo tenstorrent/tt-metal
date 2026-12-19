@@ -226,8 +226,52 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False, q
     return samples
 
 
-def probe_variant(args, visit, batch, candidate=()):
-    trial = (*args.variant, *candidate)
+def comparisons(args):
+    trials = [(candidate, ()) for candidate in args.compare]
+    if args.controller_replay:
+        # A different inlining decision in attention can change the
+        # compiler's choice of SFPU replay slots before the second gate.
+        # Exercise both the silent drift and stuck matmul configurations.
+        required = {
+            "INK_CTRL_SFPU",
+            "INK_CTRL_SHORT",
+            "INK_LOCAL_CTRL",
+            "INK_FOLD_QKV",
+            "INK_HEAD_CACHE",
+            "INK_TINY_HEADS",
+        }
+        if (
+            not required.issubset(args.variant)
+            or args.batches != [1]
+            or 18 not in args.visits
+            or "INK_CTRL_UP_INPUT" in args.variant
+            or not args.qkv_words
+        ):
+            raise ValueError(
+                "Controller replay needs B1 visit 18, word capture, folded QKV, SFPU gates, cached tiny heads and local weight masks"
+            )
+        trials.extend(
+            [
+                (("INK_CTRL_UP_INPUT",), ()),
+                ((), ("INK_HEAD_CACHE", "INK_PREFETCH_HEAD_PLANES")),
+                (
+                    (),
+                    (
+                        "INK_FOLD_QKV",
+                        "INK_QKV_LOAD",
+                        "INK_QKV_PAIR",
+                        "INK_EXPAND_UNROLL",
+                        "INK_EXPAND_MASK",
+                        "INK_EXPAND_LOOP",
+                    ),
+                ),
+            ]
+        )
+    return trials
+
+
+def probe_variant(args, visit, batch, candidate=(), omit=()):
+    trial = (*(k for k in args.variant if k not in omit), *candidate)
     if args.scheduled or args.half_qkv:
         from .variants import schedule, visit_schedule
 
@@ -262,6 +306,11 @@ if __name__ == "__main__":
     ap.add_argument("--half-wo", action="store_true", help="Upload the scaled binary16 WO bank")
     ap.add_argument("--half-qkv", action="store_true", help="Upload scaled QKV and apply the graph schedule")
     ap.add_argument("--scheduled", action="store_true", help="Apply the graph schedule to each batch and visit")
+    ap.add_argument(
+        "--controller-replay",
+        action="store_true",
+        help="Regress SFPU gate replay with and without cached tiny heads at B1",
+    )
     ap.add_argument("--qkv-words", action="store_true", help="Compare B1 stripes, QKV terms, context and pre-TP WO")
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
@@ -288,6 +337,7 @@ if __name__ == "__main__":
         or float_history(args.variant)
     ):
         ap.error("Extra profile space requires fixed resident stripes and the unpaired history layout")
+    trials = comparisons(args)
     torch.set_num_threads(8)
     ckpt = Checkpoint(
         next(
@@ -368,15 +418,17 @@ if __name__ == "__main__":
                 for left, right in zip(sample, samples[-1]):
                     common = min(len(left), len(right))
                     torch.testing.assert_close(left[:common], right[:common], atol=0, rtol=0)
-            for candidate in args.compare:
+            for candidate, omit in trials:
                 for fabric, original in zip(fabrics, samples):
-                    print("comparing", candidate)
+                    if omit:
+                        print("omitting", omit, flush=True)
+                    print("comparing", candidate, flush=True)
                     result = check(
                         fabric,
                         weights,
                         golden,
                         visit,
-                        probe_variant(args, visit, fabric.valid_rows, candidate),
+                        probe_variant(args, visit, fabric.valid_rows, candidate, omit),
                         stripe_profile=args.stripe_profile,
                         qkv_words=qkv_words,
                     )

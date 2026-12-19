@@ -825,27 +825,29 @@ inline void compute(
         reconfig_data_format<SrcOrder::Reverse>(14, 15);
         pack_reconfig_data_format(11);
 #endif
-#ifdef INK_INPUT_UP
-        // CB15 stays live for both sets of gate weights. Initialize
-        // each multiplication after the preceding SFPU work.
-#elif defined(INK_LOCAL_CTRL)
+#if defined(INK_LOCAL_CTRL) && !defined(INK_INPUT_UP)
         reconfig_data_format<SrcOrder::Reverse>(14, 60);
-#ifdef INK_CTRL_UP_BLOCK
-        matmul_block_init<true>(14, 60, 0, 1, 1, 8);
+        constexpr unsigned gate_weights = 60;
 #else
-        matmul_block_init(14, 60);
+        constexpr unsigned gate_weights = 15;
 #endif
+        const auto init_gate = [] {
+#if defined(INK_LOCAL_CTRL) && defined(INK_CTRL_UP_BLOCK)
+            matmul_block_init<true>(14, gate_weights, 0, 1, 1, 8);
 #else
-        matmul_block_init(14, 15);
+            matmul_block_init(14, gate_weights);
+#endif
+        };
+#if !defined(INK_CTRL_SFPU) && !defined(INK_INPUT_UP)
+        init_gate();
 #endif
         for (unsigned half = 0; half < 2; ++half) {
             up.reserve_back(3);
-#ifdef INK_INPUT_UP
-#ifdef INK_CTRL_UP_BLOCK
-            matmul_block_init<true>(14, 15, 0, 1, 1, 8);
-#else
-            matmul_block_init(14, 15);
-#endif
+#if defined(INK_CTRL_SFPU) || defined(INK_INPUT_UP)
+            // The compiler can use any of the 32 replay slots for
+            // controller_tanh. Matmul depends on slots 16 through 31.
+            // Restore that program before projecting the gain columns.
+            init_gate();
 #endif
             tile_regs_acquire();
 #ifdef INK_INPUT_UP
@@ -899,19 +901,7 @@ inline void compute(
             up.push_back(3);
 #ifdef INK_APPLY_SFPU
             if (staged && !half) {
-#ifdef INK_INPUT_UP
-                reconfig_data_format<SrcOrder::Reverse>(14, 15);
-#elif defined(INK_LOCAL_CTRL)
-                reconfig_data_format<SrcOrder::Reverse>(14, 60);
-#ifdef INK_CTRL_UP_BLOCK
-                matmul_block_init<true>(14, 60, 0, 1, 1, 8);
-#else
-                matmul_block_init(14, 60);
-#endif
-#else
-                reconfig_data_format<SrcOrder::Reverse>(14, 15);
-                matmul_block_init(14, 15);
-#endif
+                reconfig_data_format<SrcOrder::Reverse>(14, gate_weights);
             }
 #endif
             pack_mark(9 + half);

@@ -1418,3 +1418,41 @@ removes two vector configuration changes per face. Estimate up to
 The multirow trial includes this change. Thirty offline builds and
 ten more after the barrier passed, plus eight PACK assembly variants.
 About 0.10 agent h for integration, inspection and checks.
+
+## Restore matmul replay after SFPU activation
+
+Logs `e1d2907e9e-1797646173` and `fefab0992b-1797650567` stalled in
+the second half of the up projection. All 288 workers showed MATH
+reading the next tile address while UNPACK still had matrix operations
+pending and PACK could no longer reserve eight mask tiles. Log
+`b06a1e07e7-1797649171` completed with its first residual mismatch at
+visit 18, affecting every channel, when small attention heads and
+folded QKV were both enabled.
+
+In the cached fefab MATH binary 2118003375917440814, instruction
+0xc8b8 loads the matmul replay at slots 16–31. The forget gate invokes
+controller_tanh at 0xc284 and overwrites slots 0–31. The second gate
+branches from 0xd810 directly to 0xc9a8, past initialization. In the
+b06a binary 1449587590198924548, the compiler inlines the same
+activation and overwrites only slots 27–31 of the matmul range.
+The choice depends on inlining elsewhere in the kernel.
+
+With INK_CTRL_SFPU, initialize matmul for each gate after any preceding
+SFPU work. INK_CTRL_UP_INPUT already initialized each gate. Keep the
+single initialization for ordinary serving kernels. The decoder probe's
+--controller-replay regression compares cached, uncached, input-mask
+and streamed variants on the original signed weight banks. Include
+--qkv-words to check every active producer, projection and context
+against the primary kernel. The full visit must still match at every
+rank and on trace replay. Estimate 0.15 agent h and 0.04 device h
+for the correction and its two precision regressions.
+
+Thirty offline RISC builds covered the original options, the no-cache
+variant, the scaled bank, grouped gate calls, ordinary and wide
+projections. The serving schedules at B1 and B16 were compiled before
+and after the change. Of 35,799 instructions in the PACK, MATH and
+UNPACK disassemblies, 35,798 matched byte for byte. One B16 UNPACK
+integer ADD at 0xb5c commuted its inputs (t0 and s1) with the same
+destination. No serving option was changed. The regression host test
+checked 36 schedules, 15 invalid option sets and both sign/format
+branches. About 0.11 agent h through these checks.
