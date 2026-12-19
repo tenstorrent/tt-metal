@@ -10,6 +10,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -42,6 +43,7 @@ const DFBSpecName UC_UNTILIZED_INPUT{"untilized_input"};
 const DFBSpecName UC_OUT_TILES{"out_tiles"};
 
 const SemaphoreSpecName UC_IN0_SEQUENTIAL{"in0_sequential_mode"};
+const ScratchpadSpecName UC_INDEX_SCRATCH{"index_scratch"};
 
 const TensorParamName UC_CACHE{"cache"};
 const TensorParamName UC_INPUT{"input"};
@@ -54,6 +56,20 @@ bool enable_fp32_dest(
         get_compute_kernel_config_args(device.arch(), compute_kernel_config);
 
     return fp32_dest_acc_en;
+}
+
+// Quasar row patch: one DM kernel copies the new rows from the tiled input shard straight into the cache tiles
+// in DRAM (writer_update_cache_row_patch.cpp). Needs byte-identical rows: same 16/32-bit float format and
+// 32x32 tiles on both sides; share_cache keeps the sequenced read-modify-write program.
+bool use_row_patch(const PagedUpdateCacheParams& operation_attributes, const PagedUpdateCacheInputs& tensor_args) {
+    const auto& cache = tensor_args.cache_tensor;
+    const auto& input = tensor_args.input_tensor;
+    const uint32_t num_heads = operation_attributes.num_kv_heads_override.value_or(cache.padded_shape()[1]);
+    return input.device()->arch() == tt::ARCH::QUASAR && !operation_attributes.share_cache &&
+           cache.dtype() == input.dtype() &&
+           (cache.dtype() == DataType::BFLOAT16 || cache.dtype() == DataType::FLOAT32) &&
+           cache.tensor_spec().tile() == tt::tt_metal::Tile() && input.tensor_spec().tile() == tt::tt_metal::Tile() &&
+           num_heads <= TILE_HEIGHT;
 }
 
 // Worker cores in the exact order the artifacts build emplaces per-core runtime args (core i handles
@@ -113,8 +129,8 @@ std::vector<UpdateCachePerCoreOffsets> compute_update_cache_offsets(
 
 // The tensor arguments every dispatch must (re)bind. Shared by the cache-miss artifacts build and the
 // cache-hit override so the two cannot disagree about which optional tensors are present. `input` is
-// here even though no kernel binds it: it backs the borrowed input-shard DFB, whose SRAM address
-// resolves from this argument.
+// bound by the row-patch writer and backs the borrowed input-shard DFB in the read-modify-write program,
+// whose SRAM address resolves from this argument.
 Table<TensorParamName, TensorArgument> paged_update_cache_tensor_args(const PagedUpdateCacheInputs& tensor_args) {
     Table<TensorParamName, TensorArgument> args;
     args.emplace(UC_CACHE, tensor_args.cache_tensor.mesh_tensor());
@@ -199,6 +215,105 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
                                                    // so batch offset would be 0 in future calculations
     uint32_t B = input_tensor.padded_shape()[1];
     uint32_t num_heads = operation_attributes.num_kv_heads_override.value_or(cache_tensor.padded_shape()[1]);
+
+    const auto cores = update_cache_cores(tensor_args);
+    // cache_start_id / tile_update_offset_B are derived from update_idxs (excluded from the program
+    // hash) — computed via the shared helper so override_runtime_arguments re-patches identical values on
+    // cache hits. Empty in index-tensor mode (offsets read on-device from the re-patched index tensor).
+    const auto offsets = compute_update_cache_offsets(operation_attributes, tensor_args, cores);
+
+    if (use_row_patch(operation_attributes, tensor_args)) {
+        // Two face-row writes per (head, tile) pair; from 8 pairs on, spread them over up to the 6 user DM cores.
+        const uint32_t row_patch_pairs = num_heads * Wt;
+        const uint32_t row_patch_threads = row_patch_pairs >= 8 ? std::min(row_patch_pairs, 6u) : 1u;
+        // Per-thread index + page-table slice, 4-byte aligned for the kernel's uint32 index load (a UINT16
+        // page-table row can be 2 bytes long).
+        const uint32_t index_slice_B = tt::round_up(index_stick_size + page_table_stick_size, sizeof(uint32_t));
+        KernelSpec::CompilerOptions::Defines defines;
+        Group<TensorBinding> tensor_bindings = {
+            TensorBinding{.tensor_parameter_name = UC_CACHE, .accessor_name = "cache"},
+            TensorBinding{.tensor_parameter_name = UC_INPUT, .accessor_name = "input"},
+        };
+        Group<TensorParameter> tensor_parameters = {
+            TensorParameter{.unique_id = UC_CACHE, .spec = cache_tensor.tensor_spec()},
+            TensorParameter{.unique_id = UC_INPUT, .spec = input_tensor.tensor_spec()},
+        };
+        Group<ScratchpadSpec> scratchpads;
+        Group<ScratchpadBinding> scratchpad_bindings;
+        if (use_index_tensor) {
+            defines.emplace("USE_INDEX_TENSOR", "1");
+            tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = UC_INDEX_T, .accessor_name = "index"});
+            tensor_parameters.push_back(
+                TensorParameter{.unique_id = UC_INDEX_T, .spec = update_idxs_tensor->tensor_spec()});
+            scratchpads.push_back(ScratchpadSpec{
+                .unique_id = UC_INDEX_SCRATCH,
+                .size_per_node = row_patch_threads * index_slice_B});
+            scratchpad_bindings.push_back(
+                ScratchpadBinding{.scratchpad_spec_name = UC_INDEX_SCRATCH, .accessor_name = "index"});
+        }
+        if (is_paged_cache) {
+            defines.emplace("IS_PAGED_CACHE", "1");
+            tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = UC_PAGE_TABLE_T, .accessor_name = "page_table"});
+            tensor_parameters.push_back(
+                TensorParameter{.unique_id = UC_PAGE_TABLE_T, .spec = page_table->tensor_spec()});
+            if (page_table->element_size() == sizeof(uint16_t)) {
+                defines.emplace("PAGE_TABLE_ENTRY_UINT16", "1");
+            }
+        }
+        KernelSpec writer{
+            .unique_id = UC_WRITER,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/paged_cache/device/kernels/dataflow/"
+                "writer_update_cache_row_patch.cpp",
+            .num_threads = row_patch_threads,
+            .compiler_options = {.defines = std::move(defines)},
+            .scratchpad_bindings = std::move(scratchpad_bindings),
+            .tensor_bindings = std::move(tensor_bindings),
+            .compile_time_args =
+                {
+                    {"cache_batch_num_tiles", cache_batch_num_tiles},
+                    {"Wt", Wt},
+                    {"Wbytes", Wbytes},
+                    {"tile_bytes", cache_single_tile_size},
+                    {"num_heads", num_heads},
+                    {"block_size", block_size},
+                    {"block_size_t", block_size_t},
+                    {"St", St},
+                    {"cache_position_modulo", operation_attributes.cache_position_modulo.value_or(0u)},
+                    {"index_stick_size_B", index_stick_size},
+                    {"page_table_stick_size", page_table_stick_size},
+                    {"index_slice_B", index_slice_B},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"cache_start_id", "cache_tile_offset_B", "my_batch_idx"}},
+            .hw_config = create_writer_datamovement_config(),
+        };
+        KernelRunArgs writer_run_args{.kernel = UC_WRITER};
+        for (uint32_t i = 0; i < cores.size(); ++i) {
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                cores.at(i),
+                {
+                    {"cache_start_id", offsets.empty() ? 0u : offsets.at(i).cache_start_id},
+                    {"cache_tile_offset_B", offsets.empty() ? 0u : offsets.at(i).tile_update_offset_B},
+                    {"my_batch_idx", i},
+                });
+        }
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {std::move(writer_run_args)};
+        run_args.tensor_args = paged_update_cache_tensor_args(tensor_args);
+        return ttnn::device_operation::ProgramArtifacts{
+            .spec =
+                ProgramSpec{
+                    .name = "paged_update_cache",
+                    .kernels = {std::move(writer)},
+                    .scratchpads = std::move(scratchpads),
+                    .tensor_parameters = std::move(tensor_parameters),
+                    .work_units = {WorkUnitSpec{
+                        .name = "main", .kernels = {UC_WRITER}, .target_nodes = input_tensor.shard_spec()->grid}},
+                },
+            .run_params = std::move(run_args)};
+    }
 
     log_debug(tt::LogOp, "cache_dfb_data_format: {}", cache_dfb_data_format);
     log_debug(tt::LogOp, "input_dfb_data_format: {}", input_dfb_data_format);
@@ -580,12 +695,6 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
 
     // ---------------- Run args ----------------
 
-    const auto cores = update_cache_cores(tensor_args);
-    // cache_start_id / tile_update_offset_B are derived from update_idxs (excluded from the program
-    // hash) — computed via the shared helper so override_runtime_arguments re-patches identical values on
-    // cache hits. Empty in index-tensor mode (offsets read on-device from the re-patched index tensor).
-    const auto offsets = compute_update_cache_offsets(operation_attributes, tensor_args, cores);
-
     KernelRunArgs reader_run_args{.kernel = UC_READER};
     KernelRunArgs writer_run_args{.kernel = UC_WRITER};
 
@@ -657,12 +766,15 @@ ProgramRunArgs paged_update_cache_run_args(
         return params;
     }
 
+    const bool row_patch = use_row_patch(operation_attributes, tensor_args);
     KernelRunArgs reader_run_args{.kernel = UC_READER};
     KernelRunArgs writer_run_args{.kernel = UC_WRITER};
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const CoreCoord& core = cores.at(i);
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values, core, {{"cache_start_id", offsets.at(i).cache_start_id}});
+        if (!row_patch) {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, core, {{"cache_start_id", offsets.at(i).cache_start_id}});
+        }
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,
             core,
@@ -671,7 +783,10 @@ ProgramRunArgs paged_update_cache_run_args(
                 {"cache_tile_offset_B", offsets.at(i).tile_update_offset_B},
             });
     }
-    params.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    params.kernel_run_args = {std::move(writer_run_args)};
+    if (!row_patch) {
+        params.kernel_run_args.push_back(std::move(reader_run_args));
+    }
     return params;
 }
 
