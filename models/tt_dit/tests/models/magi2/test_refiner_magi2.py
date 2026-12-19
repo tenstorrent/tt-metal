@@ -28,7 +28,6 @@ from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_m
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
     MAX_K_PIECES,
-    RefinerWindowLayout,
     refiner_window_attention,
     window_k_chunk,
 )
@@ -77,7 +76,7 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
     scale = HEAD_DIM**-0.5
     name = f"{latent}+{n_text},{inputs}"
     geometry = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
-    layout = RefinerWindowLayout(geometry, sp, parts=4)
+    layout = tr.window_layout(geometry, sp, 4)
     k_chunk = window_k_chunk(layout.rows_per_shard, tr.K_CHUNK)
     logger.info(f"{geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows {geometry.grid}, "
                 f"{layout.rows_per_shard} rows per device (K chunk {k_chunk}), text blocks {layout.side_local} on "
@@ -122,7 +121,7 @@ def test_window_k_chunk():
     """Full size: 256-row K chunks at every prompt length (past 2,048 text tokens a shard takes 260 pieces)."""
     for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 256), (2525, 256), (7000, 256)):
         g = ref.RefinerWindowGeometry((63, 68, 120), tr.BLOCK_SIZES, tr.RADIUS, n_text)
-        lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
+        lay = tr.window_layout(g, 8, 4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
         got = window_k_chunk(lay.rows_per_shard, tr.K_CHUNK)
         assert got == k_chunk and lay.rows_per_shard // got <= MAX_K_PIECES, (n_text, lay.rows_per_shard, got)
 
@@ -131,7 +130,7 @@ def test_window_layout():
     sp, parts = 8, 4
     for latent, n_text in ((LATENT, N_TEXT), (LATENT, 429), ((8, 16, 24), 18)):
         g = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
-        lay = RefinerWindowLayout(g, sp, parts=parts)
+        lay = tr.window_layout(g, sp, parts)
         tor = lay.token_of_row
         assert torch.equal(tor[tor >= 0].sort().values, torch.arange(g.n_tokens))
         m = lay.bps // parts
