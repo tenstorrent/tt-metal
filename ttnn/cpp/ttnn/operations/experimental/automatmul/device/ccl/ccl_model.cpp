@@ -380,7 +380,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
-    kw.bias = epi.bias && !hw::is_pair(epi.act);
+    kw.bias = epi.bias && (!hw::is_pair(epi.act) || debug::get_or("SWIGLU_BIAS", "") != "0");  // GCL4 F22b
     kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
     if (epi.tern) {  // GCL5 (C9): the fused addcmul in the 2D program (FusedAG)
         kw.tern = epi.tern;
@@ -413,7 +413,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
         std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
         try {
             r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false}, a.grid, ccl_cb_budget(), w.tb,
-                             std::nullopt, hw::act_cycles(epi.act, 0), a.m_mult, kw);
+                             std::nullopt, hw::act_cyc_arg(epi.act), a.m_mult, kw);
         } catch (const std::exception&) {
             r.reset();
         }
@@ -691,7 +691,7 @@ ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::
     cfg.Nt_full = 0;
     cfg.nt0 = c.nt0;
     const auto [T, tm] = cost2d::estimate(c.Mt, w.Kt, c.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), cfg,
-                                          cost2d::Io{true, true, 0, 0, 0, false}, w.tb, 0.0, hw::act_cycles(epi.act, 0), f);
+                                          cost2d::Io{true, true, 0, 0, 0, false}, w.tb, 0.0, hw::act_cyc_arg(epi.act), f);
     return ChunkAt{T, tm.fill, tm.out_tail, tm.busy};
 }
 

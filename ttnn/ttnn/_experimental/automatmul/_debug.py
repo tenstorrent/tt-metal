@@ -24,6 +24,9 @@ ones this package applies (the ops' arguments):
   CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
                       291947, diagnosis only); chunked calls slice the one output otherwise
   CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)
+  SWIGLU_BIAS=0       C++ (GCL4 F22): a bias with SwiGLU refused (default: the 2D program adds it before the pair fold
+                      on tt-metal's fuse_swiglu weight read in place; A / B only)
+  2D_TR=0             C++ (GCL4): no transposed 2D grid (A / B only)
   CCL_MM_PLAN=ROWS|2D|BANDS|1D  C++ (GCL4): the collectives' split-path matmul forced to that plan (through matmul_io,
                       as amm.matmul's plan=; the bias / activation check of every plan kind; A / B only)
   FABRIC_BIT=1        C++: plan and build every call under the fabric bit (DESIGN.md 2.41 item 4: NoC1 DRAM reads
@@ -161,6 +164,9 @@ ones this package applies (the ops' arguments):
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  UNARY_BOUND=1       C++ (NAT12): a UNARY activation (any ttnn unary op, math-thread epilogue) whose op the measured
+                      table (amm_hw.cpp unary_table) does not hold is priced at an upper bound (2830.98 cycles per tile,
+                      200 per application) instead of being refused: for the probe job that measures the table.
   BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
                       into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
@@ -185,6 +191,8 @@ ones this package applies (the ops' arguments):
                       every block) at any size, as it does when M x K does not fit L1 (the test of that path)
   PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.74): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
                       IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
+  PIPE_B0FIRST=1      C++ (GCB5): mcast_in0 DIRECT reads block 0 alone before the others go in flight (the A/B of
+                      block 0's bank contention)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -200,14 +208,15 @@ and call reset_caches() after changing one in a running process (a newly prepare
 import os
 
 KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK", "CCL_ROW4"})
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "CCL_ROW4", "UNARY_BOUND"})
 
 
 def _check(names, where):
