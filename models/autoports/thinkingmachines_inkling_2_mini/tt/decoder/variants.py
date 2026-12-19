@@ -30,6 +30,8 @@ VARIANTS = (
     "INK_WIDE_BYTES",
     "INK_CARRY_BYTES",
     "INK_WIDE_FLOAT_TILED",
+    "INK_WIDE_FLOAT_ROW",
+    "INK_WIDE_FLOAT_WORD8",
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
     "INK_WIDE_FLOAT_PIPE",
@@ -415,6 +417,10 @@ def wide_attention_options(variant, paired):
         stages = ("cache", "store", "aligned", "exp8", "cast", "mop", "double", "rel", "ahead")
         if "INK_WIDE_FLOAT_TILED" in variant:
             stages += ("tile", "bias", "fold", "cross")
+        if "INK_WIDE_FLOAT_ROW" in variant:
+            stages += ("row", "defer", "ahead_pv")
+        if "INK_WIDE_FLOAT_WORD8" in variant:
+            stages += ("word8",)
         options["float_options"] = stages
     if "INK_BYTE_KV" in variant:
         options["byte_kv"] = True
@@ -451,6 +457,10 @@ def paired_visits(variant):
         raise ValueError("Compact expansion options require the six-plane layout")
     if "INK_BYTE_KV" in variant and {"INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"}.intersection(variant):
         raise ValueError("Alternate transfer layouts do not accept compact corrections")
+    if "INK_WIDE_FLOAT_WORD8" in variant and "INK_WIDE_FLOAT_ROW" not in variant:
+        raise ValueError("Word loads require pipelined probability products")
+    if "INK_WIDE_FLOAT_ROW" in variant and "INK_WIDE_FLOAT_TILED" not in variant:
+        raise ValueError("Row conversion requires tiled QK and two banks of probability planes")
     if "INK_WIDE_FLOAT_TILED" in variant and not {"INK_WIDE_FLOAT_PIPE", "INK_PRECISE_TAU"}.issubset(variant):
         raise ValueError("Tiled scores require the full pipeline and Q28 tau")
     # The native 13/14-bit shifts round even ties upwards on Blackhole.
@@ -578,6 +588,8 @@ def visit_schedule(variant, visit):
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",
         "INK_WIDE_FLOAT_TILED",
+        "INK_WIDE_FLOAT_ROW",
+        "INK_WIDE_FLOAT_WORD8",
     }
     if "INK_POST_EXPERT" not in variant:
         drop.update(EXPERT_MASKS)

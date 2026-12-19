@@ -1,4 +1,4 @@
-Current item: audit all 48 prefill and decode visits on both short inputs | started 2026-12-19 03:10:27 UTC | next: compare controller treatments and schedule the captured 1M sweep | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: integrate measured wide attention schedules for paired visits | started 2026-12-19 03:15:58 UTC | next: verify folded scaled inputs at 512 and 1024 then compare the 32K trajectory | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 420 completed jobs through 2026-12-19 02:47:52 UTC. Total 10.3764 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 432 completed jobs through 2026-12-19 03:14:57 UTC. Total 10.7688 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 02:48:00 UTC
+## Run cost at 2026-12-19 03:16:01 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,011.3921 API-equivalent · 1,900,416,262 tokens
+$1,052.3726 API-equivalent · 1,977,440,908 tokens
 
-11.4249 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.8917 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1890551575 | 1875797818 | 0 | 3544514 | 1894096089 | 1010.1297 | 55.5946 |
+| gpt-6.3-astra | 1967444944 | 1952036966 | 0 | 3675791 | 1971120735 | 1051.1103 | 58.0251 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
+| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 769551505 | 763441103 | 0 | 1357349 | 770908854 | 408.5536 | 11.4249 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 408826271 | 405480050 | 0 | 791215 | 409617486 | 220.6104 | 11.4150 |
+| main | 798757698 | 792484872 | 0 | 1400650 | 800158348 | 423.2026 | 11.8917 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 426686774 | 423184536 | 0 | 816945 | 427503719 | 229.9695 | 11.8843 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 411854658 | 408848323 | 0 | 784951 | 412639609 | 218.9880 | 11.2254 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 429802239 | 426609935 | 0 | 828753 | 430630992 | 229.3325 | 11.6924 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 186475276 | 185031133 | 0 | 419543 | 186894819 | 102.3473 | 7.2405 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.3199 |
-| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 198354368 | 196760414 | 0 | 437987 | 198792355 | 108.9753 | 7.7195 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.8683 |
+| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -352,7 +352,20 @@ $1,011.3921 API-equivalent · 1,900,416,262 tokens
 | model asynchronous SWE requests and measured tool waits | 4420272 | 4404433 | 0 | 6514 | 4426786 | 2.1490 | 0.0170 |
 | qualify folded expert projections against all routes and independent branches | 8559176 | 8510324 | 0 | 10107 | 8569283 | 4.1992 | 0.0261 |
 | trace the first B1 divergence at position 512 | 16589798 | 16501340 | 0 | 17306 | 16607104 | 8.0004 | 0.1129 |
-| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
+| verify the corrected router and time mixed cache with 1M allocated | 3709258 | 3689601 | 0 | 4257 | 3713515 | 1.8034 | 0.0662 |
+| repair prefill cache accounting across mixed visits | 3561723 | 3539364 | 0 | 4810 | 3566533 | 1.7870 | 0.0330 |
+| integrate exact carry on offset-nine compact visits | 4666760 | 4646737 | 0 | 5030 | 4671790 | 2.2201 | 0.0261 |
+| fit additional prompt traces by measuring live state storage | 3218217 | 3196077 | 0 | 8686 | 3226903 | 1.8030 | 0.0349 |
+| reserve L1 for prompt and decode semaphores on all traces | 2796102 | 2756458 | 0 | 3176 | 2799278 | 1.5468 | 0.0231 |
+| validate the 1472-token scheduling boundary and cost the additional prompt traces | 10469314 | 10396432 | 0 | 14662 | 10483976 | 5.3281 | 0.0442 |
+| isolate the folded QKV and tiny head interaction | 1262741 | 1248683 | 0 | 2876 | 1265617 | 0.7270 | 0.0095 |
+| time mixed cache with unfolded QKV and folded experts | 3142856 | 3080237 | 0 | 8200 | 3151056 | 2.0610 | 0.0261 |
+| compare cache writes across folded input and controller variants | 8980706 | 8903212 | 0 | 14279 | 8994985 | 4.7524 | 0.0372 |
+| enforce one producer for folded two- and four-row input | 12197799 | 12106245 | 0 | 20809 | 12218608 | 6.4073 | 0.0528 |
+| reuse captured candidate traces for teacher forcing | 3974467 | 3913980 | 0 | 9547 | 3984014 | 2.4314 | 0.0217 |
+| audit all 48 prefill and decode visits on both short inputs | 12824580 | 12728863 | 0 | 25843 | 12850423 | 6.8910 | 0.0641 |
+| check the full 1M pool with shared expert down weights and live residual slots | 6088846 | 6033259 | 0 | 9102 | 6097948 | 3.2221 | 0.0280 |
+| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
 
 <!-- /measured-costs -->
 
@@ -3669,3 +3682,9 @@ All 42 comparisons on visits 0 and 5 passed in .0166 device h. Visits used real 
 Use the same teacher, page-permutation and cold versus resumed checks as the adapter on the captured 1M-pool candidates. This avoids about 3–5 minutes of rebuilding every trace for a separate test. Retain the production adapter and HTTP checks when the selected flags are installed. Estimate .025 h agent and .04 h additional device time for five data sets with resume. At 20483a46a98, baseline timing against the two calibration trajectories gives a .406 h reduction at concurrency one per 100 tasks for all five additional trace widths, .371 h without width 224. Only a forecast.
 
 **Layer audit.** The adapter test refactor preserved the syntax trees of warmup, prefill, decode and evaluation. Combine the two prompt checks into a table of every logical layer including recurrent visits. Confirm the count of per-position routing differences, all 48 ordered visits, all 16-row chunks and both fork checks against the prefill. The per-visit values come from the FP32-reference prefill comparison. The strict decode assertions separately cover every logit and every routed set on the chunk path, with all independent-branch logits compared between widths. Estimate .025 agent h. Run on the previous high-precision control first and keep release results separately.
+
+At 015336fc3ac the full 8b02e48168f baseline passed all layer-report validations. Four truncated controls failed as intended. At 2c22ddcfa71 the optimized resident expert check completed in .0524 h. All 320 traces on both signs and visits 0,5 agreed with grouped decode on the expert sets and the raw partials. The shared W2 schedule lowered median 128 and 2048 timings from 2.818 and 27.959 ms to 2.226 and 21.608. A gain of .0213 and .2286 s respectively over 36 paired visits is material even with the unaffected stages. Validate 19837285b33 with both router optimizations, unfolded input QKV and all 12 prompt widths using the captured 1M pool. Record the first separate active-allocation checks before warmup, then all sampler feedback and resumed teacher checks. Estimate .16 device h including compilation and two independent cold branches for all five datasets.
+
+#### Row-level softmax and staged probability products
+
+The initial a1a38dfb1d5 test (.0126 h) passed corner positions but handed the timing code a non-tensor while reading its first profile. With the raw history tensor preserved, 85d66a09af4 (.0585 h) passed all 26 point comparisons, 9 global and 9 local continuations and the B1/B16 controls. At 32768+512 the options row, defer and ahead_pv cut the observed global 13.701 ms to 12.076 ms. Word8 reduced it to 11.633 ms. Local times were 1.075/1.035/1.016 ms. Versus the prior throughput, the projected saving for a 32K cold prompt with 24 expanded paired layers is .265 s across 4 × 64 global waves at half history plus .076 s across 20 × 64 local waves. At 1M the same slope suggests ~4.1 minutes off the global part alone. Use only on the paired portion, leave the timing instrumentation out and validate compact positions and packed cold requests separately. Estimate .022 agent h and .09 device h combined with a path check.

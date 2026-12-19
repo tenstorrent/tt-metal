@@ -229,6 +229,23 @@ class TestPairedCache(unittest.TestCase):
         self.assertEqual(len(selected["float_options"]), 13)
         self.assertEqual(selected["float_options"][-4:], ("tile", "bias", "fold", "cross"))
 
+    def test_delayed_scores(self):
+        flags = self.base + ("INK_PAIR_ALL", "INK_FLOAT_ATTN", "INK_WIDE_FLOAT_PIPE", "INK_PRECISE_TAU")
+        with self.assertRaises(ValueError):
+            paired_visits((*flags, "INK_WIDE_FLOAT_ROW"))
+        for extra in ((), ("INK_BYTE_KV", "INK_BYTE_WINDOW")):
+            tiled = flags + extra + ("INK_WIDE_FLOAT_TILED",)
+            with self.assertRaises(ValueError):
+                paired_visits((*tiled, "INK_WIDE_FLOAT_WORD8"))
+            row = tiled + ("INK_WIDE_FLOAT_ROW",)
+            word = row + ("INK_WIDE_FLOAT_WORD8",)
+            self.assertEqual(paired_visits(word), 48)
+            base = wide_attention_options(tiled, True)["float_options"]
+            expected = base + ("row", "defer", "ahead_pv")
+            self.assertEqual(wide_attention_options(row, True)["float_options"], expected)
+            self.assertEqual(wide_attention_options(word, True)["float_options"], expected + ("word8",))
+            self.assertEqual(wide_attention_options(word, False), {})
+
     def test_byte_cache(self):
         raw = SimpleNamespace(shape=(12 * 9232, 128))
         flags = self.base + ("INK_BYTE_KV", "INK_FLOAT_ATTN", "INK_PAIR_FOUR")
