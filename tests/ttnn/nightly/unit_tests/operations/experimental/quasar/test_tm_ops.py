@@ -661,6 +661,20 @@ def test_quasar_fold_rejects_unsupported_row_major_dtype(device, dtype, expect_e
         _qsr_prim_fold(t, 2, 2)
 
 
+@pytest.mark.parametrize(
+    "layout, c",
+    [(ttnn.ROW_MAJOR_LAYOUT, 8), (ttnn.ROW_MAJOR_LAYOUT, 24), (ttnn.ROW_MAJOR_LAYOUT, 32), (ttnn.TILE_LAYOUT, 32)],
+    ids=["RM_C8", "RM_C24", "RM_C32", "TILE_C32"],
+)
+def test_quasar_fold_dram_matches_torch(device, layout, c):
+    # A TILE input, and a row-major row that is not DRAM-aligned (C = 8, 24), each use a writer-only L1 scratch.
+    x = torch.randn(1, 8, 64, c).bfloat16()
+    expected = x.reshape(1, 4, 2, 32, 2, c).permute(0, 1, 3, 2, 4, 5).reshape(1, 4, 32, 4 * c)
+    t = ttnn.from_torch(x, layout=layout, device=device)
+    out = ttnn.to_torch(ttnn.experimental.quasar.fold(t, 2, 2))
+    assert torch.equal(out, expected)
+
+
 def test_quasar_to_layout_host_tensor_same_layout_with_memory_config():
     # Host tensors have no memory config; a requested one must not be compared against it.
     x = torch.rand(1, 1, 4, 8, dtype=torch.bfloat16)
