@@ -117,6 +117,7 @@ def configure_weights():
             Prompt.short_reads = short_schedules()[short]
         MoE.route_input = int(os.getenv("NEMO_ROUTE_INPUT", "0"))
         MoE.early_tp = int(os.getenv("NEMO_EARLY_TP", "0"))
+        MoE.split_expansion = int(os.getenv("NEMO_SPLIT_EXPANSION", "0"))
         Prompt.short_fourth = 3 if os.getenv("NEMO_SHORT_FOURTH") == "1" else 0
         Prompt.local_reads = {}
         if read := os.getenv("NEMO_EXPERT_READ"):

@@ -133,6 +133,12 @@ def interleave_options(parser):
         help="Release expert results after rows 8, 12, 14 (mask bits 0, 1, 2) during batch 16 decode",
     )
     parser.add_argument(
+        "--split-expansion",
+        type=int,
+        choices=(10, 12, 14, 16),
+        help="Begin the first eight output transfers after this many B16 expert activation rows",
+    )
+    parser.add_argument(
         "--short-fourth",
         action=argparse.BooleanOptionalAction,
         help="Use four expert streams after the first three groups on the T128 trace",
@@ -326,6 +332,8 @@ def options(argv=None):
         parser.error("--short-read requires split weights with three streams at T128")
     if (args.route_input or args.early_tp) and not args.batch_route:
         parser.error("--route-input and --early-tp need --batch-route")
+    if args.split_expansion and not (args.users == 16 and args.batch_route and args.early_tp and args.early_tp & 1):
+        parser.error("--split-expansion requires --users 16, --batch-route, and the 8-row bit of --early-tp")
     if args.short_fourth and not args.dual:
         parser.error("--short-fourth requires split expert storage")
     if args.four_scatter and not (
@@ -441,6 +449,7 @@ def weight_environment(args):
         NEMO_SHORT_READ=getattr(args, "short_read", None) or "",
         NEMO_ROUTE_INPUT=str(getattr(args, "route_input", None) or 0),
         NEMO_EARLY_TP=str(getattr(args, "early_tp", None) or 0),
+        **({"NEMO_SPLIT_EXPANSION": str(args.split_expansion)} if getattr(args, "split_expansion", None) else {}),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
@@ -599,6 +608,7 @@ def command(args, directory):
 def worker_environment(environment):
     os.environ.pop("NEMO_PREFILL_CHUNK", None)
     os.environ.pop("NEMO_TP_HISTORY", None)
+    os.environ.pop("NEMO_SPLIT_EXPANSION", None)
     os.environ.update(environment)
     # The CLI defaults to spawn, but a fork inherits the launcher's
     # imports. Refresh the CPU-only constants before vLLM imports MoE.

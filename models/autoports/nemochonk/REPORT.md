@@ -1,4 +1,4 @@
-Current item: Integrate distributed attention score refinement and queue replay | Started 2026-12-19T02:05:18Z | Next: Compare B16 expansion and verify GDP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Check T16 GDP schedule and run release suite with split expansion | Started 2026-12-19T02:07:03Z | Next: Audit per-layer residuals, accuracy, cold prompt and HTTP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1777,3 +1777,20 @@ Host 7168 schedules matched including 1825 fallbacks.
 See [long attention](tt/dsa/prefill/MULTICAST.md). Allow .04 h
 for eight-layer replay. CPU binding and launch tests 282+7
 plus five strict summary tests. Image manifest digest unchanged.
+
+02:06 UTC. Integration estimate .04 h. With TP mask 5 and
+the first send after 16 or 10 rows, B16 C32768 sampled
+20.4780 or 20.4840 ms vs 20.6516 in 1797645835. Mean expert
+486.41 to 480.51/480.38 µs. Add a guarded switch only for
+16-row programs on the measured batched route. No behavior
+change for smaller decode buckets. Await remaining comparisons.
+
+02:07 UTC. 1797645835 at 0cb6df5c11 179 s. 36 exact comparisons
+(tokens, 4194304 logits and 107520 routes for each of forward
+and sampled at six settings). Mask 5 after 16/10/12/14 rows
+20.4780/20.4840/20.5014/20.5009 ms, masks 1/7 at 10 rows
+20.5880/20.5099. Control 20.6516. Select mask 5 at 16, also
+best forward at 17.4036 vs 17.5737 ms. Hardware gain .174 ms.
+For prefill use prefix32 (.034 ms ahead of prefix64 over 28
+layers) on the next accuracy and HTTP checks. Reconsider if the
+new expansion trial wins. CPU 283+7 pass, integration .020 h.

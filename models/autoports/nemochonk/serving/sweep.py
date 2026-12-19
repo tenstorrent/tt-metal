@@ -77,7 +77,7 @@ def flags(args):
         result.extend(["--protect-gdp", args.protect_gdp])
     if getattr(args, "expert_read", None):
         result.extend(["--expert-read", args.expert_read])
-    for name in ("route_input", "early_tp"):
+    for name in ("route_input", "early_tp", "split_expansion"):
         if getattr(args, name, None):
             result.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
     for name in ("rms_scale", "batch_projection", "short_read", "gdp_transport"):
@@ -351,6 +351,7 @@ def run(base, args, stats, ids):
                 "batch_unpack",
                 "route_input",
                 "early_tp",
+                "split_expansion",
                 "short_read",
                 "short_fourth",
                 "short_projection",

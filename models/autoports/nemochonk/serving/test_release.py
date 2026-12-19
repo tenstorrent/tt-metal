@@ -55,10 +55,11 @@ class Release(unittest.TestCase):
             self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
-            self.assertEqual(opt.expert_read, "hidden4_reader_both_pack")
+            self.assertEqual(opt.expert_read, "prefix32")
             self.assertEqual(opt.short_read, "full64_late2")
             self.assertEqual(opt.route_input, 2 if profile.users == 16 else None)
-            self.assertEqual(opt.early_tp, 4 if profile.users == 16 else None)
+            self.assertEqual(opt.early_tp, 5 if profile.users == 16 else None)
+            self.assertEqual(opt.split_expansion, 16 if profile.users == 16 else None)
             self.assertEqual(opt.gdp_transport, "wave64")
             self.assertEqual(opt.gate_fraction, 3)
             self.assertEqual(opt.rms_scale, "both")
@@ -92,6 +93,19 @@ class Release(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--workers") + 1], str(expected))
                 self.assertEqual(args.users, 16)
                 self.assertTrue(prepare.kwargs["check"] and agent.kwargs["check"])
+
+    def test_expansion_trigger(self):
+        argv = release.STANDARD.server()
+        for mask in (1, 4, 5, 6, 7):
+            with self.subTest(mask=mask):
+                args = [*argv, "--early-tp", str(mask), "--split-expansion", "14"]
+                if mask & 1:
+                    result = launch.options(args)
+                    self.assertEqual(launch.weight_environment(result)["NEMO_SPLIT_EXPANSION"], "14")
+                    self.assertEqual(launch.options(flags(result)).split_expansion, 14)
+                else:
+                    with self.assertRaises(SystemExit):
+                        launch.options(args)
 
     def test_commands(self):
         for action, profiles in release.ACTIONS.items():
