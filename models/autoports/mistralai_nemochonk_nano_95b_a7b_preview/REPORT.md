@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served5 (API, bench, swe100 at B=16, WORKERS=16) at ab3f596efeb (fused B=16 + qlnx, gather pieces, prefix pin, KCHUNK, EPB16=2) | queued 2026-12-19T16:10Z | next: SEL32 default (tau32 fix); batched prefill; gpqa198 at the final config | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: rc_served5 swe100 (ab3f596efeb), then card-scored evals: tb_poc (Terminal-Bench 4.1 + TB-Science PoC, mini-swe-agent) queued | started 2026-12-19T17:06Z | next: full tb41; gpqa198 at the final config; SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -465,6 +465,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   Index runs them, with mini-swe-agent (bash tool, step caps, repeats). The agent runs on the host and executes
   commands in the task container, like our SWE eval, so no firewall change is needed. Being prepared by the
   agentic-evals agent.
+- 18:3xZ Agentic evals ready (127e3cd04fa, 2307ea4a41c, 293ff7f208b; evals/AGENTIC_EVALS_PLAN.md).
+  - Harness: mini-swe-agent 2.4.6, unchanged (default mini.yaml, bash tool, 500 / 1000 step caps), driven from the
+    host through Harbor's exec.
+  - Dry runs against the stub server passed end to end: reference solutions 2/3 on TB 4.1 (the third needs a background
+    job beyond mini's 30 s limit, as expected) and 3/3 on TB-Science.
+  - Setup differences from AA are listed in each run's config.json: agent on the host; 63 of 66 TB 4.1 tasks (no GPU);
+    1 repeat by default vs 3; 10 model-call retries vs 30.
+  - Other card benchmarks: SWE-Atlas-QnA-AA, HLE-Diamond and AA-Omniscience need an LLM judge (no key here), and
+    CritPt's answers are hidden. Not runnable comparably.
+  - Queued tb_poc at 293ff7f208b: tb41-poc + tbsci-poc, 3 tasks each, ~2.5-3 h. The full tb41 (63 tasks, N=8, ~8 h)
+    follows if the PoC's timing allows.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
