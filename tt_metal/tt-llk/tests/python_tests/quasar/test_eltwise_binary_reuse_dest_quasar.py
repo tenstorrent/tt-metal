@@ -172,7 +172,8 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
+    # Two passes run both SyncHalf sections; one pass is kept.
+    loop_factor=[1, 2],
 )
 def test_eltwise_binary_reuse_dest_quasar(
     formats,
@@ -436,18 +437,21 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    test_eltwise_binary_reuse_dest_quasar(
-        formats,
-        mathop,
-        reuse_dest_type,
-        math_fidelity,
-        dest_sync,
-        tile_dimensions,
-        input_dimensions,
-        output_dimensions,
-        [PerfRunType.L1_TO_L1],
-        1,
-    )
+    # The ids carry no loop_factor, so one id runs the one-pass form and the two-pass form that
+    # runs both SyncHalf sections.
+    for loop_factor in (1, 2):
+        test_eltwise_binary_reuse_dest_quasar(
+            formats,
+            mathop,
+            reuse_dest_type,
+            math_fidelity,
+            dest_sync,
+            tile_dimensions,
+            input_dimensions,
+            output_dimensions,
+            [PerfRunType.L1_TO_L1],
+            loop_factor,
+        )
 
 
 # 32-bit Dest. A Float16_b Dest operand then reaches its source register as Tf32 while the L1 operand stays
