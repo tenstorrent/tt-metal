@@ -90,6 +90,7 @@ void kernel_main() {
         noc_semaphore_set(ks, 0);
     }
 #endif
+#ifndef FZT_TAR2_N
     {
         DeviceZoneScopedN("C_READ");
         for (uint32_t di = 0; di < ND; ++di) {
@@ -111,10 +112,22 @@ void kernel_main() {
         }
         noc_async_read_barrier();
     }
+#endif
     {
         DeviceZoneScopedN("C_OPEN");
         mgr.open_finish();
     }
+#ifdef FZT_TAR2_N
+    {
+        // DSV41_FZTAIL_TAR2: the MoE tail cores of this program write the packets' tiles straight into CB_PKT and add
+        // their tile counts to local semaphore FZT_TAR2_SEM once written
+        DeviceZoneScopedN("C_T2W");
+        volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FZT_TAR2_SEM));
+        noc_semaphore_wait_min(ts, FZT_TAR2_N);
+        noc_semaphore_set(ts, 0);
+    }
+    (void)src_addr;
+#endif
 
     uint32_t k = 0;
     {

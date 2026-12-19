@@ -139,3 +139,75 @@ def test_router_takes_buffer_and_outputs(env, monkeypatch):
     assert seen["rpf"] is buf and seen["outs"] == ("w", "i") and seen["out_l1"] is True
     assert [(c.x, c.y) for c in seen["cores"]] == [(c.x, c.y) for c in RS.router_cores(seen["S"], "wide")]
     assert "_fzt_outs" not in g.__dict__
+
+
+# ---- DSV41_FZTAIL_TAR2: the tail tiles land where the all-reduce reads them
+
+
+def _links(NP, links=2):
+    per = [NP // links + (1 if l < NP % links else 0) for l in range(links)]
+    link_p = [list(range(sum(per[:l]), sum(per[: l + 1]))) for l in range(links)]
+    return link_p, {p: l for l, ps in enumerate(link_p) for p in ps}
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16])
+@pytest.mark.parametrize("c", range(8))
+def test_tar2_dest_matches_allreduce_reads(T, c):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT
+
+    V = FT.variant(T)
+    NP, Q, TB = V["NP"], V["Q"], V["TILEB"]
+    link_p, link_of = _links(NP)
+    # what ar_comm.cpp's C_READ copies into CB_PKT and ar_red_reader.cpp into CB_OWN: (core, cb, offset) -> column tile
+    want = {}
+    for name, ND, dr in (("fwd", 4, 0), ("bwd", 3, 1)):
+        for l, ps in enumerate(link_p):
+            for di in range(ND):
+                d = ND - di
+                j = (c + d) % 8 if dr == 0 else (c + 8 - d) % 8
+                for pi, p in enumerate(ps):
+                    for i in range(Q):
+                        want[((name, l), 0, (di * len(ps) + pi) * Q * TB + i * TB)] = j * FT.NT + p * Q + i
+    for p in range(NP):
+        for i in range(Q):
+            want[(p, 1, i * TB)] = c * FT.NT + p * Q + i
+    got = {FT.tar2_dest(g, c, Q, link_p, link_of, TB): g for g in range(8 * FT.NT)}
+    assert got == want  # a bijection onto exactly the read places
+    # per consumer the tile count its semaphore waits for: comm ND * PN * Q (FZT_TAR2_N), reducer Q
+    cnt = {}
+    for who, cb, _ in got:
+        cnt[who] = cnt.get(who, 0) + 1
+    for (name, l), n in ((k, v) for k, v in cnt.items() if isinstance(k, tuple)):
+        assert n == (4 if name == "fwd" else 3) * len(link_p[l]) * Q
+    assert all(cnt[p] == Q for p in range(NP))
+
+
+class _G:
+    x, y = 12, 10
+
+
+class _MD:
+    shape = (4, 8)
+
+    def compute_with_storage_grid_size(self):
+        return _G()
+
+
+@pytest.mark.parametrize("T,nm", [(4, 40), (8, 80), (12, 80), (16, 80)])
+def test_tar2_plan_free_cores(T, nm):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT
+
+    ar = object.__new__(FT.FuseTailAR)
+    ar.md = _MD()
+    ar.comm = {(d, l): (2 * (0 if d == "fwd" else 1) + l, 8) for d in ("fwd", "bwd") for l in range(2)}
+    NP = FT.variant(T)["NP"]
+    red = [(p, 7) for p in range(NP)]
+    mcores = [(k % 12, k // 12) for k in range(nm)]
+    pf = [dict(bases={(x, y): 0 for y in range(5) for x in range(4, 12)})]  # the next front's projection cores
+    plan = ar._tar2_plan(red, mcores, pf, T)
+    used = set(red) | set(mcores) | set(ar.comm.values()) | set(pf[0]["bases"])
+    assert not set(plan["cores"]) & used and len(plan["cores"]) <= 40
+    tiles = [j for _, j0, n in plan["plan"] for j in range(j0, j0 + n)]
+    assert tiles == list(range(160))
+    sizes = {n for _, _, n in plan["plan"]}
+    assert max(sizes) - min(sizes) <= 1

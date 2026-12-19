@@ -134,6 +134,24 @@ class _TailDecode(TTMoEDecode):
             from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
 
             T = int(combine.shape[-2])
+            if _FT.tar2_applies(self._mesh, T):
+                # DSV41_FZTAIL_TAR2: the tail runs inside the MoE call_post program (tt/fuse_tail_ar.py) and hands its tiles to the
+                # all-reduce in L1: no partial tensor
+                self.ft_defer = False
+                if d_i:
+                    ttnn.deallocate(i_t)
+                return _FT.FusedTail(
+                    None,
+                    dict(
+                        combine=combine,
+                        scores=tt_scores,
+                        indices=tt_indices,
+                        mapping=self.expert_state.tt_expert_mapping,
+                        col=self._col,
+                        fold=self.fold,
+                        tar2=True,
+                    ),
+                )
             if _FT.tar_applies(self._mesh, T):
                 # DSV41_KF_TAIL_TAILAR: the tail runs inside the MoE call_post program (tt/fuse_tail_ar.py FusedTail); its partial goes to
                 # this unwritten buffer there

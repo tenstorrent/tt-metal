@@ -531,7 +531,8 @@ class DSV41Layer:
                 tail=m.tail,
                 pf=[_kft_front_job(getattr(self, "_kft_next_mhc", None) if fuse_pre else None, x2)],
             )
-            ttnn.deallocate(m.part)
+            if m.part is not None:  # (DSV41_FZTAIL_TAR2: no partial tensor)
+                ttnn.deallocate(m.part)
             if m.tail is not None:
                 ttnn.deallocate(m.tail["fold"])
         else:
