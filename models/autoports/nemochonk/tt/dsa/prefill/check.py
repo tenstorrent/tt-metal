@@ -76,6 +76,8 @@ def report_scan(events, full, relay_ring=False):
         costs = last[[21, 7, 8, 9, 10, 11]].float() / (512 * 1350)
         by_shard.append([round(float(v), 3) for v in costs])
     print("last worker on shards 0–5, scan, issue, barrier, wait, consume, cutoff us/token", by_shard)
+    if relay_ring:
+        show("page table, cache setup through barrier", values[:, 30:32])
     ring = values[:, 24:30]
     if (ring[:, 0] > 0).any():
         per_shard = []
@@ -207,6 +209,7 @@ def run(
     relay_prefetch,
     relay_pilot,
     mask_pairs,
+    sparse_table,
     team_refine,
     rank_window,
     retained_pairs,
@@ -445,6 +448,7 @@ def run(
         relay_prefetch=relay_prefetch,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
+        sparse_table=sparse_table,
         team_refine=team_refine,
         rank_window=rank_window,
         retained_pairs=retained_pairs,
@@ -694,6 +698,7 @@ def run(
                     "max_scores": False,
                     "probe": None,
                     "four_head_refine": False,
+                    "sparse_table": False,
                     "team_refine": False,
                     "rank_window": False,
                 },
@@ -979,6 +984,7 @@ def check_case(mesh, args, ckpt, path):
                 a.relay_prefetch,
                 a.relay_pilot,
                 a.mask_pairs,
+                a.sparse_table,
                 a.team_refine,
                 a.rank_window,
                 a.retained_pairs,
@@ -1086,6 +1092,7 @@ def main():
     parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
+    parser.add_argument("--sparse-table", action="store_true")
     parser.add_argument("--team-refine", action="store_true")
     parser.add_argument("--rank-window", action="store_true")
     parser.add_argument("--retained-pairs", action="store_true")

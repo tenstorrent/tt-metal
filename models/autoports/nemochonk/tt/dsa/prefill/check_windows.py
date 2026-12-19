@@ -122,6 +122,7 @@ def check(mesh, ckpt, args):
             pair.stage.relay_prefetch = False
             pair.stage.relay_pilot = False
             pair.stage.mask_pairs = False
+            pair.stage.sparse_table = False
             pair.stage.team_refine = False
             pair.stage.rank_window = False
             pair.stage.retained_pairs = False

@@ -1570,3 +1570,49 @@ python "$M/job.py" --stall 185 tt.dsa.prefill.check "$M/reference/_local/gold_32
   --ring-pairs 3 --flow-ring --pair-stream --window-stream --relay-ring \
   --peer-signals --handoff-tail --mask-pairs --team-refine --rank-window
 ```
+
+### Sparse initial page-table reads
+
+In 1797639473 the eight P811008 layers averaged 13.777 µs/query
+on the host versus 9.788 through the index, 1.123 for KV and 0.255
+for return. The remaining 2.611 includes host and startup overhead.
+It is an upper bound on startup, not a measured saving.
+
+On full shared windows, `--sparse-table` loads only mappings for
+the 512 new rows, private pilot, leading direct keys and trailing
+partial scan. Each worker sorts and coalesces these four intervals
+after rounding to 64-byte DRAM lines. Destination offsets, barriers,
+the loader's full mapping and the post-scan restore are unchanged.
+Partial windows, empty streams and any unsupported planner input
+use the original read. Compacted early KV staging only runs through
+32768, before this optimization can activate.
+
+At block size 32 the scanner traffic per rank at 811008 falls from
+9738240 to 145472 bytes (149824 with relay skew). At 1044480 the
+corresponding values are 12539904 and 145472. All scanners access
+the same bank. Removing 9.59 MB at 64 GB/s is 0.29 µs/query or at a
+single 43.2 GB/s NoC port 0.43 µs/query. Measured costs may differ
+with multiple ports, backpressure and overlap. Relay scan-epoch
+records now time the initial table read and the following cache setup
+through the cache barrier in the last two reserved loader words,
+after the loader stats have been copied. Both arms report those times.
+
+Repeat 1797639473 with `--sparse-table` and then without it.
+`--check-transport` clears the option on the control and keeps the
+original output and ID checks. For a traced test add `--sparse-table`
+to trial 1797640911 before the check name. Compare late prefixes,
+partial windows and the inactive suffix.
+
+The standalone host check below covers 23083024 worker plans.
+An additional host simulation used the source read, suffix and
+restore paths with poisoned memory. It checked 522400784 physical
+slots using contiguous, XOR and shuffled tables under sanitizers.
+1024 mocked rank descriptors kept their CB and semaphore layouts.
+Estimated CPU time 0.12 h, actual 0.11 h including the first analysis.
+
+```sh
+for flag in BASE RELAY_SKEW; do
+    g++ -std=c++17 -O2 -Wall -Werror -D"$flag" verify_sparse_table.cpp -o ../../../.work/next-scan/verify_sparse_table
+    ../../../.work/next-scan/verify_sparse_table
+done
+```

@@ -164,6 +164,7 @@ def bind(
     relay_prefetch=False,
     relay_pilot=False,
     mask_pairs=False,
+    sparse_table=False,
     team_refine=False,
     rank_window=False,
     retained_pairs=False,
@@ -243,6 +244,10 @@ def bind(
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
     if retained_pairs:
         assert mask_pairs
+    if sparse_table:
+        assert relay_ring and window_stream and sample_threshold == 4
+        assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
+        assert not (local_index or local_kv or relay_pilot or share_startup)
     if mask_pairs:
         assert relay_ring and pair_stream and window_stream and key_masks
         assert screen_rows and probe is None and not (relay_prefetch or preload_scores or split_suffix)
@@ -997,6 +1002,8 @@ def bind(
                 compile_args = [*ct, *overlay.wide_args]
         if retained_pairs and name == "compute.cpp":
             defines.append(("RETAINED_PAIRS", "1"))
+        if sparse_table and name == "read.cpp":
+            defines.append(("NEMO_SPARSE_TABLE", "1"))
         if mask_pairs and name in ("read.cpp", "write.cpp"):
             defines.append(("MASK_PAIRS", "1"))
         if relay_prefetch and name == "read.cpp":

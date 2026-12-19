@@ -1,14 +1,14 @@
-Current item: Use idle attention workers to fetch the next expert layer in B1 | Started 2026-12-19T02:21:07Z | Next: Compare 1M replay variants and expansion scheduling | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Reduce repeated DSA page table transfers and verify GDP changes | Started 2026-12-19T02:24:30Z | Next: Compare eight scan and 32 GDP layers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 01:38 UTC, 19 December
+## Checkpoint at 02:23 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 6.2974/6.4627 ms at 72.34/72.26% (1797643792). B16 20.3532/21.1445 ms at 66.11/66.21% (1797643848). | Earlier B1 1048576 8.4510 ms at 67.24% (1797642153). Remeasure at 149 KiB. |
+| Sampled decode on seeded KV | B1 4096/32768 6.2974/6.4627 ms at 72.34/72.26% (1797643792). B16 20.3532/21.1445 ms at 66.11/66.21% (1797643848). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Standard retest queued. |
 | Cold prompt through adapter | 1797643955 B16 capacity T128/4096/32768 0.04685/0.42377/3.70675 s, 5.22/18.79/17.44% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797644100, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 161.46/158.17/153.77 t/s and TTFT .05132/.42613/3.70290 s. All three targets met. B16 51.30/30.39/32.91 t/s/user and TTFT .26747/5.22329/37.89718 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
 | FP32 comparison | 1797643626 passed 504/504 layers. Standard 1797643714, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
@@ -428,39 +428,47 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Unassigned difference | 0.000000 | 0.185605 | +0.185605 | — |
 | Uninterrupted | 13.455909 | 20.353200 | +6.897291 | 66.11% |
 
-### Earlier million-token decoder at 117 KiB
+### Million-token decoder at 149 KiB
 
-## 1797642153-bd2a4b969d
+The forward replay holds the logical position fixed. Sampling
+starts with exactly 1048576 seeded tokens and advances 112 steps.
+The benchmark allocates a guard of 128 positions to do this.
+The server limits prompt plus completion to 1048576, so the
+full-length prompt is an offline measurement. Its HTTP companion
+reserves 128 positions for replies. The [previous run](CHECKPOINTS_02.md)
+used 117 KiB. Job 1797646932 passed the audit of all 60 settings.
+
+## 1797646932-fe22798253
 
 Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
 DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
 
-### forward B1 C1048576, 10.00 experts per layer, marker effect +0.0001 ms
+### forward B1 C1048576, 10.00 experts per layer, marker effect +0.0018 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
-| GDP | 1.450577 | 2.382301 | +0.931724 | 60.89% |
-| DSA | 1.389208 | 2.654342 | +1.265134 | 52.34% |
-| Dense | 0.294960 | 0.362996 | +0.068036 | 81.26% |
-| MoE | 2.129764 | 2.484503 | +0.354739 | 85.72% |
-| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
-| Unassigned difference | 0.000000 | 0.010252 | +0.010252 | — |
-| Uninterrupted | 5.682325 | 8.420600 | +2.738275 | 67.48% |
+| Embedding | 0.000012 | 0.006865 | +0.006853 | 0.17% |
+| GDP | 1.450577 | 2.132655 | +0.682078 | 68.02% |
+| DSA | 1.389208 | 2.647370 | +1.258162 | 52.48% |
+| Dense | 0.294960 | 0.363784 | +0.068824 | 81.08% |
+| MoE | 2.129764 | 2.551401 | +0.421637 | 83.47% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Unassigned difference | 0.000000 | 0.010009 | +0.010009 | — |
+| Uninterrupted | 5.682325 | 8.231800 | +2.549475 | 69.03% |
 
-### feedback B1 C1048576, 10.00 experts per layer, marker effect +0.0057 ms
+### feedback B1 C1048576, 10.00 experts per layer, marker effect -0.0068 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
-| GDP | 1.450577 | 2.381482 | +0.930905 | 60.91% |
-| DSA | 1.389208 | 2.669334 | +1.280126 | 52.04% |
-| Dense | 0.294960 | 0.362950 | +0.067990 | 81.27% |
-| MoE | 2.129764 | 2.484064 | +0.354300 | 85.74% |
-| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
-| Isolated sampling | 0.000000 | 0.040224 | +0.040224 | — |
-| Unassigned difference | 0.000000 | -0.013262 | -0.013262 | — |
-| Uninterrupted | 5.682325 | 8.451000 | +2.768675 | 67.24% |
+| Embedding | 0.000012 | 0.006865 | +0.006853 | 0.17% |
+| GDP | 1.450577 | 2.131773 | +0.681196 | 68.05% |
+| DSA | 1.389208 | 2.657368 | +1.268160 | 52.28% |
+| Dense | 0.294960 | 0.363460 | +0.068500 | 81.15% |
+| MoE | 2.129764 | 2.552737 | +0.422973 | 83.43% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Isolated sampling | 0.000000 | 0.039996 | +0.039996 | — |
+| Unassigned difference | 0.000000 | 0.001085 | +0.001085 | — |
+| Uninterrupted | 5.682325 | 8.273000 | +2.590675 | 68.69% |
 
 ## 1797643955-1413d4534e
 
@@ -578,31 +586,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 02:04:06 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1389 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1389 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 02:23:57 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1403 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1403 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,239.0823 API-equivalent · 4,140,337,786 tokens
+$2,268.5151 API-equivalent · 4,195,722,663 tokens
 
-24.8722 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+25.2029 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4130011437 | 4093000714 | 0 | 7630010 | 4137641447 | 2238.4865 | 125.0041 |
+| gpt-6.3-astra | 4185299041 | 4147837422 | 0 | 7727283 | 4193026324 | 2267.9192 | 126.3893 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
+| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1730025562 | 1715726083 | 0 | 2610221 | 1732635783 | 905.0951 | 24.8722 |
+| main | 1756806704 | 1742296848 | 0 | 2645779 | 1759452483 | 918.8287 | 25.2029 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 922800879 | 914245507 | 0 | 1978622 | 924779501 | 513.2861 | 24.7221 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 934080556 | 925459832 | 0 | 1997013 | 936077569 | 519.0302 | 25.0524 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 100064992 | 98955525 | 0 | 233100 | 100298092 | 57.7819 | 2.7562 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 70200703 | 69233231 | 0 | 187940 | 70388643 | 42.9507 | 2.4064 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 24.8464 |
-| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 114247251 | 113033438 | 0 | 261817 | 114509068 | 65.3966 | 3.0212 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 73245229 | 72206936 | 0 | 202547 | 73447776 | 45.2910 | 2.5303 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 25.1816 |
+| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1330,8 +1338,25 @@ $2,239.0823 API-equivalent · 4,140,337,786 tokens
 | Compare expert prefix transfers on 28 layers | 5114076 | 5089508 | 0 | 7638 | 5121714 | 2.5379 | 0.0197 |
 | Test rolling W1 and early normalization on GDP, inspect B16 DSA | 3066191 | 3047935 | 0 | 4459 | 3070650 | 1.5436 | 0.0110 |
 | Verify concurrent teacher logits at 16 users | 4953060 | 4923661 | 0 | 6324 | 4959384 | 2.4576 | 0.0157 |
-| Compare expansion timing at B16 and prepare first long evals | 196229 | 195667 | 0 | 247 | 196476 | 0.0926 | -0.0000 |
-| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
+| Compare expansion timing at B16 and prepare first long evals | 2065398 | 2056373 | 0 | 1931 | 2067329 | 0.9720 | 0.0071 |
+| B16 expansion timing, short prefill expert study and eval launch checks | 4152893 | 4121559 | 0 | 5261 | 4158154 | 2.1097 | 0.0130 |
+| Integrate distributed attention score refinement and queue replay | 2109853 | 2091318 | 0 | 2577 | 2112430 | 1.0879 | 0.0094 |
+| Integrate split expert expansion for B16 decode and guard the launch settings | 4684884 | 4630129 | 0 | 5689 | 4690573 | 2.5177 | 0.0197 |
+| Check T16 GDP schedule and run release suite with split expansion | 2341987 | 2325862 | 0 | 4036 | 2346023 | 1.2208 | 0.0094 |
+| Run paired 16-row projection test and audit the release checks | 3279278 | 3255229 | 0 | 6073 | 3285351 | 1.7374 | 0.0146 |
+| Measure host gap and prefill share in evals with every physical batch | 3609054 | 3583117 | 0 | 10393 | 3619447 | 2.0565 | 0.0235 |
+| Validate current release layers, add batch-specific device timings | 4425162 | 4377816 | 0 | 11376 | 4436538 | 2.5849 | 0.0359 |
+| Compare prefix32 cold runs and model larger projection tiles in DSA | 3757351 | 3705387 | 0 | 7921 | 3765272 | 2.2147 | 0.0314 |
+| Integrate paired GDP read timing as an opt-in B1 adapter schedule | 3180925 | 3158327 | 0 | 6650 | 3187575 | 1.7101 | 0.0251 |
+| Verify T128 quarter panels on the weighted expert output and TP links | 2487087 | 2470982 | 0 | 4303 | 2491390 | 1.2894 | 0.0176 |
+| Check all 28 expert outputs with quarter panels | 1445244 | 1432015 | 0 | 2340 | 1447584 | 0.7722 | 0.0142 |
+| Find when staged expert reads start to impede GDP | 1538753 | 1523873 | 0 | 2863 | 1541616 | 0.8431 | 0.0117 |
+| Test six-block GDP staging across all release profiles | 1794325 | 1781442 | 0 | 3389 | 1797714 | 0.9512 | 0.0123 |
+| Separate activation, weight and arithmetic stalls in adjacent DSA projections | 3872504 | 3839681 | 0 | 5053 | 3877557 | 2.0006 | 0.0210 |
+| Measure later release of six DSA workers and monitor long scan replays | 2513029 | 2489874 | 0 | 3892 | 2516921 | 1.3369 | 0.0179 |
+| Use idle attention workers to fetch the next expert layer in B1 | 7200150 | 7165924 | 0 | 12960 | 7213110 | 3.6586 | 0.0429 |
+| Update million-token timing and bound the remaining search gap | 1025956 | 1023467 | 0 | 813 | 1026769 | 0.4618 | 0.0042 |
+| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -1976,3 +2001,29 @@ and 7542.074 µs vs prefix64 7785.024 and 7552.650 on L5
 and L27. Marginal gains 68.9/10.6 µs, below idealized
 contention model. Project 1.11 ms at 4096 across all
 experts. Compare all layers before selecting, .04 h device.
+
+02:24 UTC. 1797646932 fe22798253 at 1M, 74 s, 8.2730 ms
+sampled vs 8.4510 earlier. Stages updated above with guard
+size and exact-position timing. Refresh .011 h of .02 h.
+Largest gap 1.26816 ms in DSA. 1797647006 a2a3fa7cea, 35 s,
+exact across all 20 comparisons. T4096 GDP layer 2 wave64
+3759.152 µs, rolling 3722.602, mixing 3723.959, joint
+3752.734. Expect ~1.1 ms over 31 layers for either change
+alone. Measure both against wave64, .04 h device together.
+
+The [sparse table trial](tt/dsa/prefill/MULTICAST.md) reduces
+initial scanner mapping traffic 9.74→.15 MB per chip at
+811008 with an estimated .29–.43 µs/query saving. .11 h
+agent time vs .12 h estimate, .08 h device budget.
+287+7 CPU checks passed. Compare against skewed full reads.
+
+02:25 UTC. The full-file formatter twice deindented an
+unrelated pilot call while the repository hook restored
+the original indentation. Keep the hook's result. Split the
+sparse-read fallback out of an if crossing a preprocessor
+boundary. No device execution between these edits.
+1797647042 a2a3fa7cea, 87 s. Eight 811008 replays with
+parallel refinement and shortlisting show 13.364 vs
+13.777 µs/query, index 9.339 vs 9.788, scan 7.845 vs 7.847.
+Expect an additional .35 µs/query from relay skew if
+independent. Budget .03 h replay plus .03 h window tests.

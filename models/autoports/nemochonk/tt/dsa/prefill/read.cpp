@@ -4,6 +4,9 @@
 #include "ring.hpp"
 #ifdef RELAY_RING
 #include "relay.hpp"
+#ifdef NEMO_SPARSE_TABLE
+#include "sparse_table.hpp"
+#endif
 #endif
 #endif
 #ifdef STRIPED_TAIL
@@ -98,8 +101,28 @@ void kernel_main() {
     const auto live = valid_rows(get_write_ptr(INFO));
     cb_push_back(INFO, 1);
     const uint32_t needed = live ? (((start + live - 1) / block + 1) * 4 + 63) & ~63u : 0;
+#if defined(SCAN_EVENTS) && defined(RELAY_RING)
+    const auto table_start = stamp();
+#endif
     if (needed) {
-        noc_async_read(table.get_noc_addr(0), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
+        bool full_table = true;
+#ifdef NEMO_SPARSE_TABLE
+        // Shared IK tiles overwrite the initial page table.
+        // The loader still holds a complete table for the original
+        // ring::restore before ranking, refinement and KV gathering.
+        const auto ranges = sparse_table::initial(id, get_arg_val<uint32_t>(RANK_ARG), start, live, block, TABLE_BYTES);
+        if (ranges.count) {
+            const auto base = table.get_noc_addr(0);
+            for (uint32_t j = 0; j < ranges.count; ++j) {
+                const auto span = ranges.spans[j];
+                noc_async_read(base + span.first, pt + span.first, span.last - span.first);
+            }
+            full_table = false;
+        }
+#endif
+        if (full_table) {
+            noc_async_read(table.get_noc_addr(0), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
+        }
     }
     for (uint32_t f = 0; f < 4; ++f) {
         for (uint32_t c = 0; c < 8; ++c) {
@@ -109,6 +132,9 @@ void kernel_main() {
     cb_push_back(ONES, 1);
     noc_async_read_barrier();
     invalidate_l1_cache();
+#if defined(SCAN_EVENTS) && defined(RELAY_RING)
+    const auto table_done = stamp();
+#endif
 #ifdef RING_PAIRS
     uint32_t suffix_begin = ~0u;
 #endif
@@ -212,6 +238,9 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
     cache_barrier(id);
+#if defined(SCAN_EVENTS) && defined(RELAY_RING)
+    const auto setup_done = stamp();
+#endif
 #ifdef EXPAND_COMPACT
     // An ordinary unpack of each pair preserves the hardware's BFP8_B
     // conversion. All workers publish an equal number of eight-tile groups.
@@ -1015,6 +1044,12 @@ void kernel_main() {
                 const auto finished = stamp();
                 snapshot(6);
                 events[15] = finished - entered;
+#ifdef RELAY_RING
+                // The restore has finished copying eight loader profile
+                // words. Its final two words are reserved for this reader.
+                events[30] = table_done - table_start;
+                events[31] = setup_done - table_done;
+#endif
                 events[16] = counters.selection;
                 events[17] = (end_shared - begin_shared) / 64;
                 events[18] = (hi - lo + 31) / 32;

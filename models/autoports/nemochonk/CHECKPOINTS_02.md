@@ -275,3 +275,37 @@ The 128/128 point meets **COMPLETE**, with 81.54% of the BF16 decode ceiling (18
 T2048 expert unions across layers were 11469, 11479, 11558.
 Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797640670-90b49c0180.
 Preemptions 0, recomputed prompt tokens 0.
+
+### Earlier million-token decoder at 117 KiB
+
+## 1797642153-bd2a4b969d
+
+Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
+DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
+
+### forward B1 C1048576, 10.00 experts per layer, marker effect +0.0001 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
+| GDP | 1.450577 | 2.382301 | +0.931724 | 60.89% |
+| DSA | 1.389208 | 2.654342 | +1.265134 | 52.34% |
+| Dense | 0.294960 | 0.362996 | +0.068036 | 81.26% |
+| MoE | 2.129764 | 2.484503 | +0.354739 | 85.72% |
+| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
+| Unassigned difference | 0.000000 | 0.010252 | +0.010252 | — |
+| Uninterrupted | 5.682325 | 8.420600 | +2.738275 | 67.48% |
+
+### feedback B1 C1048576, 10.00 experts per layer, marker effect +0.0057 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
+| GDP | 1.450577 | 2.381482 | +0.930905 | 60.91% |
+| DSA | 1.389208 | 2.669334 | +1.280126 | 52.04% |
+| Dense | 0.294960 | 0.362950 | +0.067990 | 81.27% |
+| MoE | 2.129764 | 2.484064 | +0.354300 | 85.74% |
+| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
+| Isolated sampling | 0.000000 | 0.040224 | +0.040224 | — |
+| Unassigned difference | 0.000000 | -0.013262 | -0.013262 | — |
+| Uninterrupted | 5.682325 | 8.451000 | +2.768675 | 67.24% |
