@@ -83,11 +83,8 @@ B1TAB = os.environ.get("DFLASH_B1TAB", "1") == "1"
 SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
 PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-request seed = hash of the prompt
 TABSTAT = B1TAB
-# (lv) DFLASH_SHIFT: a row whose commit differs from the round queued for it takes the rest of the latest round that
-# wrote its positions (drafts past the commit, already verified there) instead of a synchronous round of its own.
-# DFLASH_FOLD: a row that still has no round offers no drafts this step and joins the queued round (its verify answer
+# (lv) DFLASH_FOLD: a row that still has no round offers no drafts this step and joins the queued round (its verify answer
 # is read from that round in the next decode step).
-SHIFT = os.environ.get("DFLASH_SHIFT", "0") == "1"
 FOLD = os.environ.get("DFLASH_FOLD", "0") == "1"
 # (lv EARLY) batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run

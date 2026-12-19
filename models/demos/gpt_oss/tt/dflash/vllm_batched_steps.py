@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Per-step bookkeeping around the rounds: slot_remap and page tables of a decode step, the plain decode for rows no
-round answers, the round queued ahead (_queue_next, _drop_ahead, DFLASH_SHIFT) and the KV-allocated draft count."""
+round answers, the round queued ahead (_queue_next, _drop_ahead) and the KV-allocated draft count."""
 
 import os
 import time
@@ -11,7 +11,6 @@ import torch
 
 import ttnn
 
-from .vllm import RetainedProposal
 from .vllm_batched_config import KQ, LOOKUP, SAMPLE, USERS
 
 
@@ -159,36 +158,6 @@ class _StepMixin:
         self._bstats["plain_steps"] = self._bstats.get("plain_steps", 0) + 1
         self._t_last = time.perf_counter()
         self._bstats["t_decode"] += self._t_last - t0
-        return out
-
-    def _shift_rows(self, rows, ahead, got):
-        """(lv SHIFT) {row: RetainedProposal} for the rows whose (anchor, position) lies inside the accepted run of the
-        latest round that wrote their positions: that round's drafts after it are verified (its posterior), and the
-        round after it starts where that round's own next round would (no position it wrote is rewritten before)."""
-        out = {}
-        stale = self._stale and ahead is not None
-        for u, (anchor, pos) in rows.items():
-            srcs = []
-            if u in self._fresh:
-                if u in self._bootp:  # (this step's bootstrap round: after the prefill, the latest round for the row)
-                    srcs.append(self._bootp[u])
-            elif not stale:
-                ar = ahead["rows"].get(u) if ahead is not None else None
-                if ar is not None and got is not None and u in got:
-                    srcs.append(got[u])  # (the queued round: the latest writer of the row's positions)
-                p0 = self._props[u]
-                if p0 is not None and (ar is None or int(ar[1]) >= int(p0.device_next()[1])):
-                    srcs.append(p0)  # (the queued round, if any, wrote only past this one's next start)
-            for src in srcs:
-                c = int(pos) - int(src.anchor_position)
-                if c < 1 or c > len(src.drafts):
-                    continue
-                if any(src.drafts[i] != src.posterior[i] for i in range(c)) or int(src.posterior[c - 1]) != int(anchor):
-                    continue
-                out[u] = RetainedProposal(int(anchor), int(pos), list(src.drafts[c:]), list(src.posterior[c:]))
-                break
-        if out:
-            self._bstats["shift_rows"] = self._bstats.get("shift_rows", 0) + len(out)
         return out
 
     def _gap(self, t):

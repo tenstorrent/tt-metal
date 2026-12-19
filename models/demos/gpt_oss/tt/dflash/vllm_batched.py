@@ -57,7 +57,6 @@ from .vllm_batched_config import (
     SAMPLE,
     SEL,
     SEL_WARM,
-    SHIFT,
     SWR,
     SWR_POOL,
     SWR_R,
@@ -177,7 +176,6 @@ class GptOssBatchedDFlashForCausalLM(
         self._ahead = None
         self._stale = False
         self._fresh = set()  # slots prefilled since the round queued ahead was launched
-        self._bootp = {}  # (lv SHIFT) slot -> this step's bootstrap / folded round result (the latest round for it)
         self._b1 = None  # the batch-1 runner (B1)
         self._b2 = None  # the two-user runner on the batch-1 runner (B2)
         self._b2_tables = None  # (target rows, drafter rings) last uploaded to it
@@ -596,10 +594,6 @@ class GptOssBatchedDFlashForCausalLM(
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
-            if SHIFT:
-                for u in need:
-                    self._props[u] = answers[u]
-                    self._bootp[u] = answers[u]
             if (
                 os.environ.get("DFLASH_BOOT_AHEAD", "1") == "1"
                 and self._ahead is None
@@ -692,7 +686,7 @@ class GptOssBatchedDFlashForCausalLM(
         learly = None
         if keep:
             got = ahead.get("got")
-            if LANE_EARLY and got is None and keep == set(round_rows) and not SHIFT and not FOLD:
+            if LANE_EARLY and got is None and keep == set(round_rows) and not FOLD:
                 learly = self._lane_early(ahead, keep)
             if (
                 EARLY
@@ -741,10 +735,6 @@ class GptOssBatchedDFlashForCausalLM(
             for u in keep:
                 offer[u] = min(offer[u], ahead["alloc"][u])
             rest = {u: rp for u, rp in round_rows.items() if u not in keep}
-            if rest and SHIFT:
-                sh_ = self._shift_rows(rest, ahead, got)
-                props.update(sh_)
-                rest = {u: rp for u, rp in rest.items() if u not in sh_}
             if rest and FOLD:
                 # (lv FOLD) no synchronous round: these rows offer no drafts this step and join the queued round
                 fold = dict(rest)
@@ -755,22 +745,13 @@ class GptOssBatchedDFlashForCausalLM(
                 self._bstats["ahead_partial"] = self._bstats.get("ahead_partial", 0) + 1
             self._bstats["ahead_used"] += 1
         else:
-            got = None
-            if SHIFT and ahead is not None and not self._stale:
-                got = ahead.get("got")
-                if got is None:
-                    got = self._collect(ahead)
             self._ahead = ahead
             self._drop_ahead(
                 "stale" if self._stale else ("fresh" if any(u in self._fresh for u in round_rows) else "miss")
             )
-            props = self._shift_rows(round_rows, ahead, got) if SHIFT else {}
-            rest = {u: rp for u, rp in round_rows.items() if u not in props}
-            if rest:
-                props.update(self._round(rest))
+            props = self._round(dict(round_rows))
         self._stale = False
         self._fresh.clear()
-        self._bootp = {}
         for u in fold:
             self._props[u] = None
         for u, p in props.items():
