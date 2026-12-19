@@ -17,10 +17,9 @@
 #include "experimental/kernel_args.h"
 #include "compute_common.hpp"
 #ifndef ARCH_QUASAR
-// The streaming compute path uses LLK primitives not available on Quasar (matmul_block_no_mop,
-// exp_packthread_tile, *_custom, mm_no_mop_*), so it is neither compiled nor selected there — Quasar
-// forces the non-streaming path (factory: use_streaming_compute=false on Quasar). See the guarded
-// streaming branch in kernel_main() below.
+// The streaming path is not built on Quasar (factory: use_streaming_compute=false). Missing there so far:
+// pack-thread exp (exp_packthread_tile), exp_tile_first_column and the T6 semaphore handshake, among others.
+// See the guarded streaming branch in kernel_main() below.
 #include "compute_streaming.hpp"
 #endif
 
