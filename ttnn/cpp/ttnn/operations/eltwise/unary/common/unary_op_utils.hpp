@@ -85,10 +85,17 @@ std::map<std::string, std::string> get_block_defines(
 // Name of the unary compute kernel's common arg that holds runtime scalar `index` of its op chain.
 std::string unary_runtime_scalar_name(uint32_t index);
 
+// The Quasar SFPU op tag (ckernel::op) that computes `op` on tiles of `dtype`, or none.
+std::optional<std::string> get_quasar_sfpu_op_tag(const EltwiseUnaryWithParam& op, DataType dtype);
+
 // The unary program's SFPU_OP_CHAIN_0 defines, with the chain's scalars read from the compute kernel's common args
 // named by unary_runtime_scalar_name. `scalars` receives their values, in index order.
+// `quasar_sfpu_op_types`: an op with a tag (get_quasar_sfpu_op_tag) runs as an SfpuOp on Dest, not as its *_tile call.
 std::map<std::string, std::string> get_unary_chain_defines(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars);
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    DataType input_dtype,
+    std::vector<uint32_t>& scalars,
+    bool quasar_sfpu_op_types = false);
 
 // The packer ReLU configuration that computes a lone op as its tile is packed, as a
 // ckernel::ReluConfig expression, or none when the op runs on the SFPU. `sharded`: the input and

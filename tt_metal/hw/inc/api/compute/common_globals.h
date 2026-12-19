@@ -33,3 +33,10 @@
 #else
 #define UNPACK(...)
 #endif
+
+// Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
+#if defined(ARCH_QUASAR) && defined(TRISC_ISOLATE_SFPU)
+#define SFPU(...) __VA_ARGS__
+#else
+#define SFPU(...)
+#endif

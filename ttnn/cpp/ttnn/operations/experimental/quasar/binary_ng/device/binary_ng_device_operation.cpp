@@ -848,7 +848,12 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         bcast != SubtileBroadcastType::COL_B && bcast != SubtileBroadcastType::SCALAR_B) {
         return false;
     }
-    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype)) ||
+    // Plain int32 add runs the SFPU op type on SrcS (L1 to L1). No other int32 path is validated on Quasar.
+    const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
+                                 !attributes.post_activations.empty();
+    const bool int32_add = dtype == DataType::INT32 && op_type == BinaryOpType::ADD && !is_scalar &&
+                           bcast == SubtileBroadcastType::NONE && !user_activation;
+    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype) && !int32_add) ||
         (!is_scalar && b_dtype != dtype && !mixed_bf16_mx && !mixed_fp32_bf16)) {
         return false;
     }
@@ -864,7 +869,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if ((fp32 || compare) && !attributes.is_sfpu) {
         return false;
     }
-    if (!fp32 && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
+    if (!fp32 && !int32_add && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
         op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM && op_type != BinaryOpType::POWER &&
         op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && !compare) {
         return false;
@@ -903,8 +908,6 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
                              op_type == BinaryOpType::REMAINDER || op_type == BinaryOpType::LOGICAL_AND ||
                              op_type == BinaryOpType::LOGICAL_OR || op_type == BinaryOpType::LOGICAL_XOR ||
                              op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::SQUARED_DIFFERENCE || compare;
-    const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
-                                 !attributes.post_activations.empty();
     const bool widening =
         (dtype == DataType::BFLOAT16 || mx_in) && out_dtype == DataType::FLOAT32 && widening_op && !user_activation;
     if (out_dtype != dtype && !narrowing && !widening && !mx_conversion && !mixed_fp32_bf16) {
@@ -992,8 +995,8 @@ BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_progr
         "factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which "
         "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes (except "
         "bf16 with MX, and float32 with bf16 in add, subtract, multiply, divide, maximum and minimum, where only the "
-        "float32 operand may take a subtile broadcast), int32, row-major layout, where with a scalar unless its "
-        "condition and value are bf16 of one shape and interleaved, "
+        "float32 operand may take a subtile broadcast), int32 other than a plain add, row-major layout, where with a "
+        "scalar unless its condition and value are bf16 of one shape and interleaved, "
         "quantization, zero volume, an op or format that the native gate does not admit, and "
         "TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a "
         "COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",

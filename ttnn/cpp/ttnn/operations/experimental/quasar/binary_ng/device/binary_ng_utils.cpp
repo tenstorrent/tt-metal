@@ -472,6 +472,13 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype);
     defines["BINARY_SFPU_INIT"] = std::move(tile_init);
     defines["BINARY_SFPU_OP"] = std::move(tile_fn);
+    // Plain float32 and int32 add is the SFPU op type op::Add<>. An add inside the op's own chain (LOGADDEXP) names
+    // none.
+    const bool own_chain = process_lhs.has_value() || process_rhs.has_value() || postprocess.has_value();
+    if (std::get<SfpuBinaryOp>(binary_op) == SfpuBinaryOp::ADD &&
+        (dtype == DataType::FLOAT32 || dtype == DataType::INT32) && !own_chain) {
+        defines["BINARY_SFPU_OP_TAG"] = "op::Add<>";
+    }
     return defines;
 }
 
@@ -926,10 +933,11 @@ NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves
     config.dm_batch = tuning.dm_batch.env.value_or(max_batch);
     // A compute thread beside more reader or writer threads owns several tile counters of that ring, and a
     // batch reads or fills one counter, not the thread's own tile sequence. So the rule batches only where
-    // each compute thread owns one counter of each ring.
+    // each compute thread owns one counter of each ring. On SrcS the batch is 1, whatever is set.
     const bool one_counter_per_compute_thread =
         config.reader_threads <= config.compute_threads && config.writer_threads <= config.compute_threads;
-    config.tiles_per_cycle = tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
+    config.tiles_per_cycle =
+        moves.srcs ? 1u : tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
     // Two batches of either kind per thread, so a batch is double-buffered, and a multiple of each, so no batch
     // straddles the ring end: twice the rule's batch size, so 16, 8 or 4 entries.
     const uint32_t batch_lcm = std::lcm(config.dm_batch, config.tiles_per_cycle);
