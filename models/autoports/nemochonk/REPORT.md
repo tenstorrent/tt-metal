@@ -1,4 +1,4 @@
-Current item: Check three-phase attention dispatch and all previous source controls | Started 2026-12-19T16:01:48Z | Next: Collect B16 lane routing and ordered attention replays | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Check five and twelve protected GDP inputs at fixed accuracy spans | Started 2026-12-19T16:06:09Z | Next: Compare all lane placements and per-plane panel speed | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2078,3 +2078,9 @@ The three-phase case applies to full windows starting at 262144–491008. The fi
 1797695940 (began 15:59:00 before the fix), unprotected GDP. Reproduces the same failure. Mean KL 2.1520 short, 2.8514 long, 3.5787 agent, 2.0223 tool-control, 2.4065 tool-reply and 2.5999 clipped. Six strict failures. These two faulty precision runs will never serve as speed or quality candidates.
 
 Three-phase implementation review and checks .025 h, .025 estimated. 458+8 checks passed and the formatter condensed one constexpr function. Verified the P262144 capture files exist before launch. Paired and rolling probes use 258048, 262144, 327680, 393216, 487424, 491520, 524288, 811008, 1044480. The separate synthetic trials include 491008 and partially filled windows at transition points.
+
+### Limit the weight cost of more precise recurrent projections
+
+26a098225c1 queued real, tied and short-window transfers and paired six-shard traces. Also started the xhigh output scheduling study at 16:04:47 UTC. Allow 2.4 agent h for exact T4096 MoE output and TP improvements. Baseline half_both takes about 190 ms versus FPU floor 42.7 ms.
+
+1797680600 with all 31 later GDP layers promoted reduced mean and p95 KL on the 128-token continuation of the complete tool prompt to .002789/.013100. Mean passes. P95 remains above .010. Evaluate partial protection on the same six teachers against the tuned baseline, distinct from trials changing the history format. Reuse the existing 4096-row FP32 sensitivity ordering. Preserve the five or twelve most sensitive layers, leaving other weights unchanged. With 3364 more BF16 columns instead of 1.0625-byte weights, each promotion adds 3364 × 3072 × .9375 / 512000 = 18.9225 µs to the per-chip read floor. Five, twelve and all cost 94.6125/227.070/586.5975 µs respectively. The first two move the floor by about 2.03% and 4.86% at B1 C32768. In all cases disable stagger only when the launcher requires it for the alternate weights. Dry run verified identical measurements and 67 identical weight flags, only protection and stagger differ. .02 h estimate host, .016 actual. .05 h board per setting.
