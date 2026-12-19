@@ -1,4 +1,4 @@
-Current item: audit long trials and stage the next exact single-user probes | started 2026-12-19 11:59:25 UTC | next: review first-ten failures and throughput before tuning follow-up probes | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: reconcile SWE-10 timing and verifier outcomes | started 2026-12-19 13:39:22 UTC | next: review the remaining SWE trajectories in batches | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,33 +111,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 12:00:35 UTC
+## Run cost at 2026-12-19 13:39:22 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,352.6690 API-equivalent · 2,553,272,507 tokens
+$1,353.2478 API-equivalent · 2,554,246,219 tokens
 
-20.6345 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+22.2811 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2539453683 | 2519991328 | 0 | 4691762 | 2544145445 | 1351.3659 | 95.0458 |
+| gpt-6.3-astra | 2540094557 | 2520606207 | 0 | 4694770 | 2544789327 | 1351.9401 | 97.1864 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 2793349 | 2725738 | 0 | 13540 | 2806889 | 0.0408 | 4.6104 |
-| Total (elapsed) | 2548530898 | 2528858359 | 0 | 4741609 | 2553272507 | 1352.6690 | 20.6345 |
+| gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
+| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1080101060 | 1072263842 | 0 | 1816290 | 1081917350 | 564.2549 | 20.6345 |
+| main | 1080741934 | 1072878721 | 0 | 1819298 | 1082561232 | 564.8291 | 22.2811 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 530993430 | 526714424 | 0 | 1036201 | 532029631 | 286.3659 | 20.2552 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 558155422 | 553626598 | 0 | 1104040 | 559259462 | 301.8428 | 20.1231 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 2793349 | 2725738 | 0 | 13540 | 2806889 | 0.0408 | 4.6104 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 20.5895 |
-| Total (elapsed) | 2548530898 | 2528858359 | 0 | 4741609 | 2553272507 | 1352.6690 | 20.6345 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.0836 |
+| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -592,8 +592,8 @@ $1,352.6690 API-equivalent · 2,553,272,507 tokens
 | finish Terminal-Bench and queue the selected SWE-100 setup | 1494018 | 1488866 | 0 | 1355 | 1495373 | 0.5976 | 0.0882 |
 | verify API cases before SWE-100 on 70c002d4a37 | 2841097 | 2678305 | 0 | 4631 | 2845728 | 2.5589 | 0.1916 |
 | audit SWE-100 first ten and bound the next B1 decode improvements | 26642924 | 26332960 | 0 | 70849 | 26713773 | 15.5685 | 0.5708 |
-| audit long trials and stage the next exact single-user probes | 262056 | 252486 | 0 | 894 | 262950 | 0.2133 | 0.0194 |
-| Total (elapsed) | 2548530898 | 2528858359 | 0 | 4741609 | 2553272507 | 1352.6690 | 20.6345 |
+| audit long trials and stage the next exact single-user probes | 1230950 | 1190838 | 0 | 5712 | 1236662 | 0.7921 | 1.6659 |
+| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
 
 <!-- /measured-costs -->
 
@@ -2536,3 +2536,5 @@ The fresh SWE worker passed all 22 TTI cases on the same 70c002d4a37, 439.54 s. 
 - **Sliding attention.** SAT at 88.94 µs vs expanded at 59.92 across 20 compact sliding visits leaves .580 ms. The 128-token global result rules out waiting for publication to start fetching one page. Instead, 36 spare workers can expand both operands for the maximum 18 stripes during the front end. Omit the current row from all reads until publication. Then patch only the new row from the prologue and deliver both terms after credits. At most 45 MiB extra local NoC per chip per step, no new physical pages. If exposed overhead is 8–14 µs per visit, expect .30–.42 ms lower B1. Offline 19 kernels linked, 824 unaffected descriptors and 40 affected cases, 16,908,288 operand words matched the emulated transfer. Owner estimate leaves 7,936 bytes in the profiled image, hardware fit remains unverified. Actual .22 agent h in private scratch.
 - **Experts.** At 1,350 MHz the eight ordered projection passes take ≥81.92 µs on their worker, vs 62.208 µs of useful weight DRAM per visit. Each wait for the router takes about 19.04 µs. Honoring that dependency and the measured projection schedule raises the conditional bound from 3.041 to 4.099 ms vs 5.064 ms observed. Average end-to-end costs were 121.51, 103.48 and 93.53 µs across 12 ordered, 24 folded and 12 ordinary visits. Receivers issue 288 reads for just 9,216 bytes. Test sending contiguous faces and expanding the folded low term at source. Expect .33–.45 ms total step savings, .14 ms under heavy contention. 95 offline builds, 15 unchanged processor images and a host check of 169,869,312 operands and 2,097,152 reductions. Actual .27 agent h.
 - Both proposals are isolated offline pending a free device slot. Enable neither in the worker running the long evaluation. Verify the predicted gain and exactness after release measurements. Estimate .07 h code review and .15 h first device probes.
+
+**Eight complete.** Six raw and six audited passes so far. Verifiers accepted two after agent timeouts. One of these (django-15563) includes HTTP 200 with an incomplete stream, TimeoutError after 968.88 s, no final usage. Keep proxy totals incomplete. django-13346 repaired both target tests but broke an existing ordering and grouping test after reading upstream code. django-14034 failed its required-attributes test. For the passing cases, a second pass through all site-packages and /opt hits found environment listings and use of the testbed interpreter. Local git show retrieved earlier changes. No solution retrieved.
