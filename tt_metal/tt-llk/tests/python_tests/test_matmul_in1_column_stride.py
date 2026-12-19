@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -9,6 +10,7 @@ from helpers.llk_params import DestAccumulation, DestSync, MathFidelity
 from helpers.param_config import flat_axes, max_dest_tiles, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     MATH_FIDELITY,
@@ -72,16 +74,29 @@ def test_matmul_in1_column_stride_and_restore(
     section) exercise address stepping in both destination modes.
     The second result uses different data so stale/repeated output cannot pass.
     """
+    # The kernel still configures unpacker A from unpack_A_* / TILE_SIZE_UNPACK_A in the
+    # in0-on-SrcA order (matmul_test.cpp has the in1-on-SrcA swap), which is only right when
+    # in0 and in1 share a format. Give it the same swap before adding a mixed-B row.
+    assert (
+        formats.input_format == formats.input_format_B
+    ), "matmul_in1_column_stride_test.cpp needs the unpacker A swap for a mixed-B row"
     a_shape, b_shape = (32, kt_dim * 32), (kt_dim * 32, ct_dim * 32)
     # Small binary fractions keep products and running sums exactly representable
     # in LoFi / 16-bit destination mode and in Bfp8_b, isolating address errors from rounding.
+    # Above LoFi, in1 (SrcA) gets 67/64 = 1.000011b: LoFi drops the two low mantissa bits
+    # (the result 3/67 lower), HiFi2 keeps them, so the result tells the fidelities apart.
+    b_scale = 1 if math_fidelity == MathFidelity.LoFi else 67 / 64
     generator = torch.Generator().manual_seed(42)
     a = torch.randint(-1, 2, a_shape, generator=generator).to(torch.bfloat16) / 8
     b_strided = (
-        torch.randint(-1, 2, b_shape, generator=generator).to(torch.bfloat16) / 8
+        torch.randint(-1, 2, b_shape, generator=generator).to(torch.bfloat16)
+        * b_scale
+        / 8
     )
     b_contiguous = (
-        torch.randint(-1, 2, b_shape, generator=generator).to(torch.bfloat16) / 8
+        torch.randint(-1, 2, b_shape, generator=generator).to(torch.bfloat16)
+        * b_scale
+        / 8
     )
 
     def tiled(tensor, shape):
@@ -103,6 +118,24 @@ def test_matmul_in1_column_stride_and_restore(
     in1 = torch.cat(
         [strided_tiles, contiguous_tiles, torch.zeros_like(contiguous_tiles)]
     )
+    stimuli = StimuliConfig(
+        tiled(a, a_shape),
+        formats.input_format,
+        in1,
+        formats.input_format_B,
+        formats.output_format,
+        tile_count_A=kt_dim,
+        tile_count_B=3 * kt_dim * ct_dim,
+        tile_count_res=2 * ct_dim,
+    )
+    # Under --coverage the stimuli start higher (STIMULI_L1_ADDRESS_DEBUG), and the largest
+    # ids (kt=20, a full Dest section of Float16_b) would put the result past the perf counters.
+    res_end = stimuli.buf_res_addr + stimuli.buf_res_tile_size * 2 * ct_dim
+    if res_end > TestConfig.PERF_COUNTERS_BASE_ADDR:
+        pytest.skip(
+            f"A, B and the result end at {res_end:#x}, past the perf counters at "
+            f"{TestConfig.PERF_COUNTERS_BASE_ADDR:#x}"
+        )
     outcome = execute_llk(
         is_perf=is_perf,
         perf_report=perf_report,
@@ -117,16 +150,7 @@ def test_matmul_in1_column_stride_and_restore(
                 TILE_COUNT(2 * ct_dim),
                 CRK_TILE_DIMM(ct_dim, 1, kt_dim),
             ],
-            variant_stimuli=StimuliConfig(
-                tiled(a, a_shape),
-                formats.input_format,
-                in1,
-                formats.input_format_B,
-                formats.output_format,
-                tile_count_A=kt_dim,
-                tile_count_B=3 * kt_dim * ct_dim,
-                tile_count_res=2 * ct_dim,
-            ),
+            variant_stimuli=stimuli,
             dest_acc=dest_acc,
         ),
     )
@@ -143,21 +167,35 @@ def test_matmul_in1_column_stride_and_restore(
         # MatmulGolden reads a block-float operand as its L1 tile image.
         return tiled(tensor, shape) if stimuli_format.is_block_float() else tensor
 
-    for phase, b in enumerate((b_strided, b_contiguous)):
-        expected = golden(
+    def expected_at(b, fidelity):
+        return golden(
             golden_operand(a, a_shape, formats.input_format),
             golden_operand(b, b_shape, formats.input_format_B),
             formats.output_format,
-            math_fidelity,
+            fidelity,
             input_A_dimensions=a_shape,
             input_B_dimensions=b_shape,
             tilize=True,
             input_A_format=formats.input_format,
             input_B_format=formats.input_format_B,
         )
+
+    for phase, b in enumerate((b_strided, b_contiguous)):
+        expected = expected_at(b, math_fidelity)
         actual = result[phase * ct_dim * 1024 : (phase + 1) * ct_dim * 1024]
         assert passed_test(expected, actual, formats.output_format), (
             "Strided matmul mismatch"
             if phase == 0
             else "Contiguous matmul after stride restore mismatch"
         )
+        if math_fidelity != MathFidelity.LoFi:
+            # The 3/67 LoFi drop is inside the Float16_b rtol, so check the fidelity directly:
+            # the result must sit nearer the golden of its own fidelity than the LoFi one.
+            lofi = expected_at(b, MathFidelity.LoFi)
+            assert not torch.equal(lofi, expected), "operands do not tell LoFi apart"
+            own_err = (actual.float() - expected.float()).abs().sum()
+            lofi_err = (actual.float() - lofi.float()).abs().sum()
+            assert own_err < lofi_err, (
+                f"{math_fidelity.name} result is nearer the LoFi golden "
+                f"(error {own_err:.4f} vs {lofi_err:.4f})"
+            )

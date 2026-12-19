@@ -426,7 +426,8 @@ def _all_fidelities(throttles):
 ALL_TEST_PARAMS = list(
     chain(
         # Regular matmul with every throttle level, 0 included: the per-tile MOP at throttle 0
-        # is the configuration test_perf_math_matmul measures and Quasar always runs.
+        # is the configuration test_perf_math_matmul measures and Quasar always runs. Blackhole
+        # skips the ids its row_mop twin checks (_BH_ROW_MOP_TWIN_KEYS).
         _rows(_all_fidelities([0, 1, 2, 3, 4, 5]), MATH_MATMUL_COMBINATIONS),
         # Tiny tiles at throttle 0: the full sweep, unchanged.
         _rows(_all_fidelities([0]), TINY_TILES_MATMUL_COMBINATIONS),
@@ -446,6 +447,13 @@ ALL_TEST_PARAMS = list(
         # Blackhole row MOP at throttle 0 over the full sweep, bit-exact vs the per-tile MOP.
         _rows(_all_fidelities([0]), MATH_MATMUL_COMBINATIONS, row_mop=True),
     )
+)
+
+# On Blackhole the row_mop twin of every throttle-0 per-tile row of MATH_MATMUL_COMBINATIONS
+# already runs this per-tile config and checks it bit for bit, so only Wormhole runs these ids.
+# InputOutputFormat is unhashable, so the config columns are keyed by repr.
+_BH_ROW_MOP_TWIN_KEYS = frozenset(
+    repr(matmul_config_columns(config)) for config in MATH_MATMUL_COMBINATIONS
 )
 
 
@@ -473,7 +481,7 @@ def test_math_matmul(
 ):
     if row_mop and get_chip_architecture() == ChipArchitecture.WORMHOLE:
         pytest.skip("The row MOP is Blackhole only")
-    matmul_config = matmul_config_from_axes(
+    columns = (
         formats,
         dest_acc,
         dest_sync,
@@ -485,7 +493,14 @@ def test_math_matmul(
         kt_dim,
         unpack_transpose_faces,
     )
-    run_math_matmul(math_fidelity, matmul_config, throttle, row_mop)
+    if (
+        throttle == 0
+        and not row_mop
+        and get_chip_architecture() == ChipArchitecture.BLACKHOLE
+        and repr(columns) in _BH_ROW_MOP_TWIN_KEYS
+    ):
+        pytest.skip("Blackhole runs this per-tile config inside its row_mop twin")
+    run_math_matmul(math_fidelity, matmul_config_from_axes(*columns), throttle, row_mop)
 
 
 @pytest.mark.parametrize(
