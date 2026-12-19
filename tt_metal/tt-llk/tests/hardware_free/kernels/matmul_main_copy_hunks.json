@@ -22,12 +22,20 @@
      "reason": "header comment of the copy: main's matmul unpack LLK at 89f5366c33a8, verbatim in its own namespace, meant for the compute API's run-time-block calls that take main's code; the comment also states the condition under which the copy is deleted"
     },
     {
+     "original_first_line": "#include \"llk_matmul_forms.h\"",
+     "copy_first_line": "",
+     "original_lines": 1,
+     "copy_lines": 0,
+     "sha256": "a9b1d4c7a950f1fd",
+     "reason": "the original includes llk_matmul_forms.h for the form key functions; the copy does not (the hunk may also hold the changes of the nodes below it)"
+    },
+    {
      "original_first_line": "using namespace ckernel;",
      "copy_first_line": "namespace mm_main",
-     "original_lines": 6,
+     "original_lines": 11,
      "copy_lines": 2,
-     "sha256": "f6f4c2356f5c9bdf",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "766c58386ebb3df0",
+     "reason": "the original includes llk_matmul_forms.h for the form key functions; the copy does not (the hunk may also hold the changes of the nodes below it)"
     },
     {
      "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read yet.",
