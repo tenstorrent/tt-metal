@@ -353,6 +353,9 @@ public:
     void apply_overrides(std::vector<ParsedTestConfig>& test_configs);
     std::optional<uint32_t> get_master_seed();
     bool dump_built_tests();
+    // Fail any selected test group that builds no traffic (no senders after pattern expansion and
+    // filtering), instead of skipping it.
+    bool require_traffic();
     std::string get_built_tests_dump_file_name(const std::string& default_file_name);
     bool has_help_option();
     void print_help();

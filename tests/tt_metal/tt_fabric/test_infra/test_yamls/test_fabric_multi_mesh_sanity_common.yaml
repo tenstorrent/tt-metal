@@ -230,3 +230,55 @@ Tests:
     patterns:
       - type: neighbor_exchange
         mesh_scope: inter_mesh
+
+# Flow-controlled stress traffic between meshes. The groups above check that every inter-mesh
+# link works, with short bursts; these two keep each inter-mesh link under sustained load so a
+# marginal link fails during bring-up instead of later.
+#
+# Packet counts are sized per link, not per sender, so each inter-mesh link gets about the load of
+# a 32-axis link in the 4x32 stability run (test_fabric_2d_torus_stability.yaml): ~512 pairs per
+# link x 20,000 packets = ~10.2M packets per link per direction for each ntype/size.
+#   - Neighbour exchange: one pair per direction per link, so the full ~10.2M goes in one flow.
+#   - All-to-all on <N>x32x4 (128 chips per mesh, 2 links between each pair of meshes):
+#     128 x 128 = 16,384 pairs per mesh pair per direction, ~8,192 per link.
+#     10.2M / 8,192 = 1,250 packets per pair.
+# Run only these two with --filter 'name.FlowControl*Inter'.
+
+  - name: "FlowControl2DTorusXYNeighborExchangeInter"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Torus
+      torus_config: XY
+      num_links: max
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 10000000
+
+    patterns:
+      - type: neighbor_exchange
+        mesh_scope: inter_mesh
+
+  - name: "FlowControlMultiMeshAllToAllInter"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Mesh
+      num_links: max
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 1250
+
+    patterns:
+      - type: all_to_all
+        mesh_scope: inter_mesh
