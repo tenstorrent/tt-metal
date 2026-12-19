@@ -23,23 +23,12 @@ from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
 from .alignment import population
 from .history import History
 
+DATASETS = ("short", "long", "long131k", "long512k", "agent_first", "agent10k", "agent32k")
 
-def run(mesh, args):
+
+def measure(model, kv, args, pages):
+    """Use the live adapter traces, including private pages and cold/resumed controls."""
     root = Path(os.environ["INKLING_LOCAL"])
-    config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)
-    model = (Hybrid if args.hybrid else Inkling2ForCausalLM).initialize_vllm_model(config, mesh, 16, args.context)
-    pages = (args.pool + 127) // 128
-    if args.hybrid:
-        kv = model.allocate_kv_cache_per_layer([((pages, 2, 128, 128), torch.bfloat16, i // 6) for i in range(48)])
-    else:
-        kv = model.allocate_kv_cache((pages, 2, 128, 128), ttnn.bfloat16, 48)
-
-    def warmup():
-        model.warmup_model_prefill(kv_cache=kv, can_sample_on_device=False, enable_trace=False)
-        for trace in (False, True):
-            model.warmup_model_decode(
-                kv_cache=kv, can_sample_on_device=True, max_batch_size=16, num_blocks=pages, enable_trace=trace
-            )
 
     def prefill(x, lo, hi, history, user):
         for begin in range(lo, hi, 2048):
@@ -127,10 +116,29 @@ def run(mesh, args):
             torch.testing.assert_close(cold, final, rtol=0, atol=0)
             torch.testing.assert_close(cold, candidate[-1], rtol=0, atol=0)
 
+    for name in args.datasets:
+        evaluate(name)
+
+
+def run(mesh, args):
+    config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)
+    model = (Hybrid if args.hybrid else Inkling2ForCausalLM).initialize_vllm_model(config, mesh, 16, args.context)
+    pages = (args.pool + 127) // 128
+    if args.hybrid:
+        kv = model.allocate_kv_cache_per_layer([((pages, 2, 128, 128), torch.bfloat16, i // 6) for i in range(48)])
+    else:
+        kv = model.allocate_kv_cache((pages, 2, 128, 128), ttnn.bfloat16, 48)
+
+    def warmup():
+        model.warmup_model_prefill(kv_cache=kv, can_sample_on_device=False, enable_trace=False)
+        for trace in (False, True):
+            model.warmup_model_decode(
+                kv_cache=kv, can_sample_on_device=True, max_batch_size=16, num_blocks=pages, enable_trace=trace
+            )
+
     try:
         warmup()
-        for name in args.datasets:
-            evaluate(name)
+        measure(model, kv, args, pages)
         if args.controls:
             from .replay import run as replay
 
@@ -154,7 +162,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--datasets",
         nargs="+",
-        choices=("short", "long", "long131k", "long512k", "agent_first", "agent10k", "agent32k"),
+        choices=DATASETS,
         default=["short"],
     )
     parser.add_argument("--context", type=int, default=65536)

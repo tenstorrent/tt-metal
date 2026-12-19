@@ -5,6 +5,7 @@
 import argparse
 import logging
 from copy import copy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -20,6 +21,7 @@ from ..tt.decoder.variants import VARIANTS, cache_planes, float_history, small_l
 from ..tt.hybrid import Inkling2ForCausalLM
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, VISIT_COUNT
 from ..tt.moe.planes import configure
+from .accuracy import DATASETS, measure
 from .hybrid_size import BATCH, BLOCKS, CONTEXT, PAYLOAD
 from .hybrid_wide import BUCKETS, WIDTHS, feedback, memory
 
@@ -86,7 +88,7 @@ def check_extra_widths(model, widths):
         print("width suffix exact", width, "base_s", results[0][2], "combined_s", results[1][2], flush=True)
 
 
-def run(mesh, flags, extra=()):
+def run(mesh, flags, extra=(), datasets=()):
     widths = tuple(sorted((*WIDTHS, *extra)))
     assert len(set(widths)) == len(widths) and set(WIDTHS).issubset(widths)
     ckpt = Checkpoint(CHECKPOINT)
@@ -156,6 +158,10 @@ def run(mesh, flags, extra=()):
             check_extra_widths(model, extra)
         assert memory(mesh, "replayed") == baseline
         print("Full 1M pool feedback passed", flush=True)
+        if datasets:
+            args = SimpleNamespace(context=CONTEXT, hybrid=True, datasets=datasets, save=False, resume=True)
+            measure(model, cache, args, BLOCKS)
+            assert memory(mesh, "scored") == baseline
     finally:
         model.release_persistent_capture()
 
@@ -166,6 +172,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--extra-widths", type=int, choices=(96, 160, 192, 224, 384, 736, 768, 1536), nargs="+", default=()
     )
+    parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=())
     args = parser.parse_args()
     flags = tuple(args.variant)
     logging.basicConfig(level=logging.INFO)
@@ -178,7 +185,7 @@ if __name__ == "__main__":
         trace_region_size=TRACE_BYTES,
     )
     try:
-        run(mesh, flags, tuple(args.extra_widths))
+        run(mesh, flags, tuple(args.extra_widths), args.datasets)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
