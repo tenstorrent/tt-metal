@@ -114,7 +114,12 @@ void kernel_main() {
 #endif
     for (uint32_t pass = first; pass < stop; ++pass) {
 #ifdef NEMO_GDP_K_BLOCK
+#ifdef NEMO_SHORT_W2
+        static_assert(first == 1 && stop == 2 && k_down == 12 && down == 3);
+        constexpr uint32_t m = 1;
+#else
         const uint32_t m = pass ? 2 : NEMO_GDP_K_BLOCK;
+#endif
 #else
         constexpr uint32_t m = nominal;
 #endif
@@ -160,7 +165,11 @@ void kernel_main() {
             static_assert(first == 1 && stop == 2);
             stamps.wave(0, 0);
 #endif
+#ifdef NEMO_SHORT_W2
+            await_panel(sync, 1);
+#else
             await_panel(sync, m / 2);
+#endif
         } else
 #endif
         {
@@ -179,8 +188,12 @@ void kernel_main() {
 #if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
                 stamps.wave(0, start);
 #endif
+#ifdef NEMO_SHORT_W2
+                stamps.accumulate(13, [&]() { await_panel(sync, 1 + start / 32); });
+#else
                 const uint32_t last = start / 64 + m / 2;
                 stamps.accumulate(13, [&]() { await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64); });
+#endif
             }
 #endif
 #ifdef NEMO_PANEL_DETAIL
@@ -774,6 +787,9 @@ void kernel_main() {
 #elif defined(NEMO_ROTATE_HELPER)
                 // W2 uses semaphore 7 on the helper cores.
                 publish_rotating<7>(sync, index, start / 64, 1, start + 64 < rows);
+#elif defined(NEMO_SHORT_W2)
+                    // All 32 writes were fenced before the stripe was popped.
+                    publish_panel(sync, 1 + start / 32);
 #else
                 publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #endif

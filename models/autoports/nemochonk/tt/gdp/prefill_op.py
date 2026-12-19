@@ -337,8 +337,15 @@ def stage(
             flags.append(("NEMO_HALF_DECAY", "1"))
         if conv_sum and name == "prepare":
             flags.append(("NEMO_CONV_SUM", "1"))
+        if sync is not None and sync.short_w2 and name == "scan_write":
+            assert rows == 128 and batch_gate and panels and local_gate is not None
+            assert not remote_gate and not packed_gdp and sync.counters == 1 and len(down_workers) == 32
+            flags.append(("NEMO_SHORT_W2", "1"))
         if active_prep and name == "prepare":
-            assert rows == 4096 and direct and conv_sum and half_decay and reuse_tail and not round_sources
+            if sync is not None and sync.short_w2:
+                assert rows == 128 and direct and conv_sum and half_decay and reuse_tail and not round_sources
+            else:
+                assert rows == 4096 and direct and conv_sum and half_decay and reuse_tail and not round_sources
             flags.append(("NEMO_ACTIVE_PREP", "1"))
         if batch_masks and name == "prepare":
             flags.append(("NEMO_BATCH_MASKS", "1"))

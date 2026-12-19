@@ -65,6 +65,7 @@ class Sync:
         self.head_ready = False
         self.wave_heads = False
         self.x_stripes = 0
+        self.short_w2 = False
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -152,6 +153,8 @@ class ProjectionPair:
 
     dsa_mode = 3
     short_w1_depth = 0
+    short_pipeline = "control"
+    short_pipelines = ("control", "split", "pair", "prep", "compact", "fold", "lag")
     # Codes 32..34 keep all 32 low-precision slices through both
     # panels and prefetch 0..2 next-panel activation slices.
     short_w1_choices = (0, 4, 8, 12, 32, 33, 34)
@@ -612,6 +615,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
+                + ([("NEMO_SHORT_W2", "1")] if helper_outputs and sync.short_w2 else [])
                 + ([("NEMO_LOCAL_W2", "1")] if local_w2 else [])
                 + (
                     [("NEMO_ROTATE_HELPER", "1")] + ([("NEMO_ROLLING_DOWN", "1")] if rows > 2048 else [])
@@ -885,6 +889,13 @@ class ProjectionPair:
             helpers = None
             helper_outputs = None
             up_layout, short_depth = self.up_plan(rows) if wide is not None else (None, 0)
+            trial = self.short_pipeline if rows == 128 and short_depth else "control"
+            if trial != "control":
+                if trial not in self.short_pipelines or short_depth != 8 or self.mode != 5658840892669947:
+                    raise ValueError("Short GDP pipeline needs the ordered 128-row depth-eight projection")
+                assert not streaming and counter_words == 1 and up_layout and not packed_gdp
+                sync.short_w2 = True
+            short_prep = trial in ("prep", "compact", "fold", "lag")
             up_workers = self.workers
             if up_layout:
                 grid = up_layout.cores
@@ -944,6 +955,12 @@ class ProjectionPair:
                             edge.pull_rows = pull or edge.pull_rows
                             edge.tp_profile = self.tp_profile
                     edge.lagged_output = bool(self.mode & 8192)
+                    if sync.short_w2:
+                        edge.short_lag = 2 if trial == "lag" else 1
+                        edge.pull_rows = edge.publish_rows = 8
+                        edge.local_w2 = True
+                        edge.pair_entry = edge.stateful_x = trial != "split"
+                        edge.short_fold = edge.fused_gains = trial in ("fold", "lag")
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset
                 edge.profile = self.profile
@@ -995,11 +1012,10 @@ class ProjectionPair:
                 overlap_prepare=bool(self.mode & (1 << 32)),
                 reuse_tail=bool(self.mode & (1 << 33)),
                 batch_masks=direct and bool(self.mode & (1 << 57)),
-                conv_sum=(direct or bool(short_depth)) and bool(self.mode & (1 << 58)),
-                half_decay=(direct or bool(short_depth)) and bool(self.mode & (1 << 62)),
-                active_prep=bool(
-                    rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64) and self.mode & (1 << 72)
-                ),
+                conv_sum=short_prep or (direct or bool(short_depth)) and bool(self.mode & (1 << 58)),
+                half_decay=short_prep or (direct or bool(short_depth)) and bool(self.mode & (1 << 62)),
+                active_prep=trial in ("compact", "fold", "lag")
+                or bool(rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64) and self.mode & (1 << 72)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=(streaming or bool(short_depth)) and bool(self.mode & (1 << 44)),

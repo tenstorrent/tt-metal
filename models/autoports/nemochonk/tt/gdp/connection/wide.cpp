@@ -58,7 +58,10 @@ void kernel_main() {
 #else
         constexpr uint32_t rows = 64;
 #endif
-#ifdef NEMO_WAVE128
+#ifdef NEMO_SHORT_W2
+        static_assert(get_compile_time_arg_val(0) && get_compile_time_arg_val(2) == 32);
+        constexpr uint32_t wave = 32;
+#elif defined(NEMO_WAVE128)
         constexpr uint32_t wave = 128;
 #elif defined(NEMO_LAGGED_OUTPUT)
         constexpr uint32_t wave = 64;
@@ -87,7 +90,14 @@ void kernel_main() {
 #endif
             // Consume the previous panels while fabric sends this one.
             // The last iteration also drains the partial final panel.
-#ifdef NEMO_GDP_EXTRA_LAG
+#ifdef NEMO_SHORT_W2
+            // MATH works on one 32-row page while TP transmits another.
+            // Leave up to two receives pending between pages. At the end
+            // drain all four in order, matching the reader's CB3/4 order.
+            static_assert(NEMO_SHORT_W2 == 1 || NEMO_SHORT_W2 == 2);
+            const uint32_t done = 1 + start / 32;
+            const uint32_t end = last ? combines : (done > NEMO_SHORT_W2 ? done - NEMO_SHORT_W2 : 0);
+#elif defined(NEMO_GDP_EXTRA_LAG)
             const uint32_t published = start > NEMO_GDP_EXTRA_LAG ? start - NEMO_GDP_EXTRA_LAG : 0;
             const uint32_t end = last ? combines : published / 32;
 #else

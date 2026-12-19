@@ -4,7 +4,13 @@
 // Both placements consume the same 64-row BF16 panels from the six scans.
 template <uint32_t input, uint32_t down, uint32_t chunk>
 ALWI void project_down(uint32_t rows, bool last = true) {
+#ifdef NEMO_SHORT_W2
+    // The packed loop already computes each tile row independently.
+    static_assert(input == 15 && down == 3 && chunk == 12);
+    constexpr uint32_t n = 1;
+#else
     constexpr uint32_t n = 2;
+#endif
     reconfig_data_format<SrcOrder::Reverse>(input, 19);
 #ifdef NEMO_PACK_STRIPES
     matmul_block_init<true>(input, 19, 0, 1, 1, chunk);

@@ -47,6 +47,12 @@ void kernel_main() {
         }
 #endif
 #ifdef NEMO_GDP_PANELS
+#ifdef NEMO_SHORT_W2
+        static_assert(burst == 8 && payload_pages == 3);
+        if (i % 32 < links) {
+            stamps.accumulate(2, [&]() { await_panel(4, 1 + i / 32); });
+        }
+#else
         if (i % 64 < links) {
 #ifdef NEMO_GDP_CADENCE
             stamps.wave(0, i);
@@ -56,6 +62,7 @@ void kernel_main() {
             stamps.wave(1, i);
 #endif
         }
+#endif
 #endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
         constexpr uint32_t panel = sum_panels::rows;

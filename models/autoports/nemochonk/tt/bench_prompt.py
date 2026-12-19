@@ -355,6 +355,9 @@ def main():
         choices=(4, 8, 12, 32, 33, 34),
         help="Check paired T128 GDP projections before capture",
     )
+    from .gdp.mixer import ProjectionPair
+
+    p.add_argument("--short-pipeline", choices=ProjectionPair.short_pipelines, default="control")
     p.add_argument("--compare-fourth", action="store_true", help="Pair the T128 projection with fourth-stream experts")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
@@ -411,6 +414,8 @@ def main():
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.short_pipeline != "control" and (a.short_depth != 8 or a.compare_fourth):
+        p.error("--short-pipeline requires --short-depth 8 without --compare-fourth")
     if a.compare_fourth and (a.short_depth is None or os.getenv("NEMO_SHORT_FOURTH") == "1"):
         p.error("--compare-fourth requires --short-depth with three expert streams in the control")
     if a.short_depth is not None and not (
@@ -537,7 +542,15 @@ def main():
             if a.short_depth is not None:
                 from .short_projection import compare
 
-                compare(adapter, tokens[:128], a.short_depth, a.trials, recurrent_snapshot, fourth=a.compare_fourth)
+                compare(
+                    adapter,
+                    tokens[:128],
+                    a.short_depth,
+                    a.trials,
+                    recurrent_snapshot,
+                    fourth=a.compare_fourth,
+                    pipeline=a.short_pipeline,
+                )
             if a.compare_experts or a.compare_short:
                 from .compare_prompt import prepare_experts
 

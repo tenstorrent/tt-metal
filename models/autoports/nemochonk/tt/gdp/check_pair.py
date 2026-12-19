@@ -66,7 +66,21 @@ def report(tape, n, rows, helper_down):
             )
 
 
-def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile, short_depth=0):
+def check(
+    layer,
+    gold,
+    w,
+    start,
+    rows,
+    timing,
+    exchange,
+    lane,
+    mode,
+    profile,
+    short_depth=0,
+    pipeline="control",
+    reference=None,
+):
     mesh = layer.mesh_device
     print("GDP prefill start", start, "rows", rows, flush=True)
     inputs = gold["attention_input"]
@@ -94,6 +108,7 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile, sh
         )
     pair = ProjectionPair(layer, mode=mode, profile=tape)
     pair.short_w1_depth = short_depth
+    pair.short_pipeline = pipeline
     if exchange is None:
         x = upload(mesh, inputs[start : start + rows])
         op, projected, mixed, partial = pair.bind(x, rows, start=start, lane=lane)
@@ -129,6 +144,24 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile, sh
         rel = (actual - expected).norm() / expected.norm().clamp_min(1.0e-12)
         print(f"{name} lane {lane} relative error {rel:.6f}")
         good &= bool(rel <= limit)
+    if reference is not None:
+        for name, buf, active in (
+            ("normalized", x, rows),
+            ("update", update, rows),
+            ("out", out, 3 * rows),
+            ("history", layer.stage.history, None),
+            ("state", layer.stage.state, None),
+        ):
+            shards = ttnn.get_device_tensors(buf)
+            assert len(shards) == 4
+            for rank, shard in enumerate(shards):
+                b = ttnn.to_torch(shard)[:active].contiguous().view(torch.uint8).clone()
+                key = (name, rank)
+                if key not in reference:
+                    assert pipeline == "control" and short_depth == 8
+                    reference[key] = b
+                assert torch.equal(reference[key], b), (pipeline, key)
+        print("T128 normalized, update, out, history and state match depth 8", pipeline, flush=True)
     if good and timing:
         us = traced_us(mesh, op, group=2)
         print(f"prefill pair {rows} rows {us:.3f} us, {us/rows:.3f} us/token")
@@ -158,7 +191,19 @@ def main():
         choices=ProjectionPair.short_w1_choices,
         default=[ProjectionPair.short_w1_depth],
     )
+    parser.add_argument("--short-pipelines", nargs="+", choices=ProjectionPair.short_pipelines)
+    parser.add_argument("--precise", action="store_true")
     args = parser.parse_args()
+    if args.short_pipelines and (
+        args.short_w1_depths != [8]
+        or args.links != 2
+        or args.short_pipelines[0] != "control"
+        or args.short_pipelines[-1] != "control"
+        or args.mode != [5658840892669947]
+    ):
+        parser.error("Short pipelines need release mode and depth 8 on two links with control on both sides")
+    if args.precise:
+        Exchange.precise = True
     if any(args.short_w1_depths) and (not args.wide or args.rows != [128]):
         parser.error("Short W1 sweeps require --wide --rows 128")
     torch.set_num_threads(2)
@@ -181,7 +226,11 @@ def main():
                     case = layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode, args.profile
                     for depth in args.short_w1_depths:
                         print("projection mode", mode, "short W1 depth", depth, flush=True)
-                        assert check(*case, short_depth=depth)
+                        reference = {} if args.short_pipelines else None
+                        for pipeline in args.short_pipelines or ("control",):
+                            if reference is not None:
+                                print("T128 pipeline", pipeline, flush=True)
+                            assert check(*case, short_depth=depth, pipeline=pipeline, reference=reference)
     finally:
         ttnn.close_mesh_device(mesh)
 

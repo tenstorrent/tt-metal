@@ -94,6 +94,8 @@ class Boundary:
         self.blocks = False
         self.rowwise = False
         self.helper_down = False
+        self.short_lag = 0
+        self.short_fold = False
         self.lagged_output = False
         self.pair_entry = False
         self.rotate_entry = False
@@ -256,7 +258,19 @@ class Boundary:
             assert self.helper_down and self.pair_entry and self.lagged_output and self.rowwise and n == 32
             assert not self.wave128 and not self.combine_pipeline and not self.extra_lag and not self.entry_ahead
             stream_flags.append(("NEMO_MIX_BETWEEN", "1"))
-        if self.heartbeat_lead or self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
+        if self.short_lag:
+            # Four 32-row pages. Every CB4 receive slot is used once.
+            # Both TP links retain the two original 64-row heartbeats.
+            assert self.short_lag in (1, 2) and self.sync.short_w2 and self.sync.counters == 1
+            assert rows == 128 and not self.streaming and n == 32 and len(self.senders) == 2 and self.depth == 4
+            assert self.entry and self.exit and self.panels and self.blocks and self.rowwise and self.local_w2
+            assert self.helper_down and self.lagged_output and self.pull_rows == self.publish_rows == 8
+            assert not self.wave128 and not self.extra_lag and not self.entry_ahead and not self.tp_profile
+            assert not self.heartbeat_lead and not self.combine_pipeline and not self.skip_diagnostics
+            if self.short_fold:
+                assert self.fused_gains and self.pair_entry
+                precision.append(("NEMO_FUSED_MIX", "2") if b.precise else ("NEMO_SHORT_FOLD", "1"))
+        elif self.heartbeat_lead or self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
             assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
             assert n == 32 and len(self.senders) == 2 and self.depth == 16 and rows % 128 == 0
             assert self.lagged_output and not self.wave128 and not self.extra_lag and not self.entry_ahead
@@ -302,6 +316,7 @@ class Boundary:
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
                 + precision
+                + ([("NEMO_SHORT_W2", str(self.short_lag))] if self.short_lag else [])
                 + first_flags
                 + ([("NEMO_PROMPT_GAINS", "1")] if self.fused_gains else [])
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
@@ -313,6 +328,9 @@ class Boundary:
             assert self.exit and self.depth <= 32
             cbs.append(cb(self.reserved, [53], 1, BF16))
         sizes = {3: 9, 5: 3, 6: 1, 7: 3, 8: 1, 9: 1, 10: 3, 11: 3, 12: 9, 13: 3}
+        if self.short_lag and self.pair_entry:
+            # Allow both 32-row halves to arrive while MATH starts the first.
+            sizes[3] = 18
         if self.combine_pipeline:
             assert self.streaming and self.rowwise and self.helper_down
             # The reciprocal in CB9 is packed only after reducing all
@@ -340,6 +358,7 @@ class Boundary:
                     compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
                     runtime_args=ts,
                     defines=panel_flags
+                    + ([("NEMO_SHORT_W2", "1")] if self.short_lag else [])
                     + ([("NEMO_PULL_ROWS", str(self.pull_rows))] if self.pull_rows > 1 else [])
                     + ([("NEMO_LOCAL_W2", "1")] if self.local_w2 else [])
                     + (
@@ -355,7 +374,10 @@ class Boundary:
             # 64-row panel boundary, including when two links split a panel.
             assert self.pull_rows in (1, 4, 8, 16)
             if self.publish_rows != 1:
-                assert (self.streaming or not self.entry) and self.rowwise and self.panels
+                if self.short_lag:
+                    assert rows == 128 and self.local_w2 and self.panels and self.rowwise and self.helper_down
+                else:
+                    assert (self.streaming or not self.entry) and self.rowwise and self.panels
                 assert self.publish_rows in (2, 4, 8) and rows % 64 == 0 and len(self.senders) == 2
                 assert self.pull_rows % self.publish_rows == 0
             cbs.append(cb(self.sender_grid, [15], max(12, 6 * self.pull_rows), BF16))

@@ -23,13 +23,14 @@ def compare(name, actual, expected, limit):
     assert error < limit, (name, error)
 
 
-def check(mesh, ckpt, gold, index, capacity, links, mode, *, depth=0, record=False):
+def check(mesh, ckpt, gold, index, capacity, links, mode, *, depth=0, record=False, pipeline="control"):
     assert 32 <= capacity <= 256
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh, links=links).reserve(capacity)
     layer = Mixer(mesh, ckpt, index)
     pair = ProjectionPair(layer, mode=mode)
     pair.short_w1_depth = depth
+    pair.short_pipeline = pipeline
     snapshots = []
     ports = 4
     layer.stage.reset(torch.full((ports, 24, 3, 704), 0.25), torch.full((ports, 24, 128, 64), -0.125))
@@ -116,8 +117,14 @@ def main():
     parser.add_argument("--capacity", type=int, default=128)
     parser.add_argument("--links", type=int, default=1)
     parser.add_argument("--mode", type=int, default=0)
+    parser.add_argument("--short-pipeline", choices=ProjectionPair.short_pipelines, default="control")
+    parser.add_argument("--precise", action="store_true")
     args = parser.parse_args()
+    if args.precise:
+        Exchange.precise = True
     depth = ProjectionPair.short_w1_depth
+    if args.short_pipeline != "control" and (args.links != 2 or depth != 8 or args.mode != 5658840892669947):
+        parser.error("Short pipelines require both links, depth 8 and release mode")
     if depth and args.capacity != 128:
         parser.error("Short W1 comparison requires --capacity 128")
     torch.set_num_threads(2)
@@ -137,6 +144,12 @@ def main():
                 for step, (a, b) in enumerate(zip(reference, trial)):
                     assert torch.equal(a, b), ("short W1 byte mismatch", i, depth, step)
                 print("T128 history, state and live update/output bytes match depth 0", i, depth, flush=True)
+                if args.short_pipeline != "control":
+                    other = check(*run, depth=depth, record=True, pipeline=args.short_pipeline)
+                    assert len(other) == len(trial)
+                    for step, (a, b) in enumerate(zip(trial, other, strict=True)):
+                        assert torch.equal(a, b), ("short pipeline byte mismatch", i, args.short_pipeline, step)
+                    print("T128 dynamic history, state and live update/output match depth 8", args.short_pipeline)
     finally:
         ttnn.close_mesh_device(mesh)
 

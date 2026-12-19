@@ -13,6 +13,25 @@
 namespace {
 constexpr uint32_t res = 3, received = 4, gamma_w = 5, scaler = 6, weighted = 7, squares = 8, inv = 9, x = 10,
                    scaled = 11, out = 12, update = 13;
+#if defined(NEMO_SHORT_FOLD) && defined(TRISC_MATH)
+// Same rounded products and left-associated sum as mix(). The BF16
+// boundary after the weighted sum and both FPU multiplies stay in place.
+inline void short_mix_face(uint32_t a, uint32_t b, uint32_t c) {
+    using namespace sfpi;
+    const auto x = vFloat(__builtin_bit_cast(float, a));
+    const auto y = vFloat(__builtin_bit_cast(float, b));
+    const auto z = vFloat(__builtin_bit_cast(float, c));
+#pragma GCC unroll 2
+    for (uint32_t i = 0; i < 8; ++i) {
+        const auto l = vFloat(dst_reg[0]) * x;
+        const auto m = vFloat(dst_reg[32]) * y;
+        const auto r = vFloat(dst_reg[64]) * z;
+        dst_reg[0] = (sfpi::copysgn(l, l) + sfpi::copysgn(m, m)) + sfpi::copysgn(r, r);
+        dst_reg++;
+    }
+}
+#endif
+
 template <uint32_t base = 0>
 ALWI void mix() {
 #ifdef EXACT_MIX
@@ -28,12 +47,22 @@ ALWI void mix() {
             copy_tile(res, 3 * j + t, j);
         }
         binop_with_scalar_tile_init();
+#ifdef NEMO_SHORT_FOLD
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            short_mix_face,
+            0,
+            VectorMode::RC,
+            get_arg_val<uint32_t>(base),
+            get_arg_val<uint32_t>(base + 1),
+            get_arg_val<uint32_t>(base + 2))));
+#else
         for (uint32_t j = 0; j < 3; ++j) {
             mul_unary_tile(j, get_arg_val<uint32_t>(base + j));
         }
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         add_binary_tile(0, 2, 0);
+#endif
         emit(weighted, 1);
     }
     cb_push_back(weighted, 3);

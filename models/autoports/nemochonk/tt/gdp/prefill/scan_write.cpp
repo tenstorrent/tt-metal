@@ -178,6 +178,13 @@ void kernel_main() {
         cb_pop_front(32, 2);
 #endif
 #ifdef NEMO_GDP_PANELS
+#ifdef NEMO_SHORT_W2
+        // CB52 is immutable after a full 32-row gate page. Four
+        // independent semaphore bytes carry one credit per head.
+        if (start % 32 == 24) {
+            publish_panel(9, 1 + start / 32);
+        }
+#else
         if ((start + 8) % 64 == 0 || start + 8 >= rows) {
 #ifdef NEMO_PROFILE
             const uint32_t interval = rows == 4096 ? 1024 : 512;
@@ -194,6 +201,7 @@ void kernel_main() {
             publish_panel(9, 1 + start / 64);
 #endif
         }
+#endif
 #endif
 #ifdef NEMO_PAGE_CARRY
         if (start + 8 == checkpoint) {

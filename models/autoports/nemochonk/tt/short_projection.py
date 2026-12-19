@@ -14,18 +14,25 @@ from .moe.prompt.front import Prompt
 from .page_order import cold_table
 
 
-def compare(adapter, tokens, depth, trials, snapshot, *, fourth=False):
+def compare(adapter, tokens, depth, trials, snapshot, *, fourth=False, pipeline="control"):
     g = adapter.generator
     model = g.model
     p = model.prompt
     rt = p.rt
-    assert not ProjectionPair.short_w1_depth and len(tokens) == 128
+    assert len(tokens) == 128 and ProjectionPair.short_pipeline == "control"
+    if pipeline == "control":
+        assert not ProjectionPair.short_w1_depth
+    else:
+        assert ProjectionPair.short_w1_depth == depth == 8 and not fourth and pipeline in ProjectionPair.short_pipelines
+        print("Comparing T128 release depth 8 against", pipeline, flush=True)
     control = p.bindings[128].programs
     assert not (fourth and Prompt.short_fourth)
     tested = "ME" if fourth else "M"
     count = 60 if fourth else 32
-    with patch.object(ProjectionPair, "short_w1_depth", depth), patch.object(
-        Prompt, "short_fourth", 3 if fourth else Prompt.short_fourth
+    with (
+        patch.object(ProjectionPair, "short_w1_depth", depth),
+        patch.object(ProjectionPair, "short_pipeline", pipeline),
+        patch.object(Prompt, "short_fourth", 3 if fourth else Prompt.short_fourth),
     ):
         test = p.bind(model, adapter.cache, 128).programs
     kinds = "I" + model.pattern
@@ -52,6 +59,10 @@ def compare(adapter, tokens, depth, trials, snapshot, *, fourth=False):
                         assert ops is control
                         residuals[idx] = y
                     assert torch.equal(y, residuals[idx]), (idx, rank)
+                    if pipeline != "control":
+                        assert torch.equal(
+                            y.contiguous().view(torch.uint8), residuals[idx].contiguous().view(torch.uint8)
+                        ), (idx, rank, "residual bytes")
         p.head()
         rt.sync()
         h, _ = rt.read(p.logits, tokens=False, asynchronous=False)
@@ -68,7 +79,10 @@ def compare(adapter, tokens, depth, trials, snapshot, *, fourth=False):
     ref = eager(control)
     assert torch.isfinite(ref).all()
     check()
-    assert torch.equal(eager(candidate), ref)
+    candidate_logits = eager(candidate)
+    assert torch.equal(candidate_logits, ref)
+    if pipeline != "control":
+        assert torch.equal(candidate_logits.view(torch.uint8), ref.view(torch.uint8))
     check()
     assert len(residuals) == count
     print(
