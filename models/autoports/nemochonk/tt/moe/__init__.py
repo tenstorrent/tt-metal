@@ -391,6 +391,7 @@ class MoE:
     steady_up = 0
     publish_activation = 0
     plane_reads = 0
+    share_scale = 0
     batch_networks = 0
     shared_depth = 1
     tagged_reads = 0

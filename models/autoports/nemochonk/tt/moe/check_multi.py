@@ -247,8 +247,16 @@ def main():
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
+    p.add_argument("--scale-sweep", action="store_true", help="Compare either exponent source on release B16")
     a = p.parse_args()
     plans = tuple(schedules(p, a))
+    if a.scale_sweep:
+        if not a.release_shared or a.shared_depth != [1] or a.plane_reads != [0] or a.tagged_reads != [0]:
+            p.error("--scale-sweep requires --release-shared with baseline plane reads, tags and shared depth")
+        initial, release = plans
+        plans = [(initial, 0, 0), *((release, mode, tags) for tags in (0, 3) for mode in range(3)), (release, 0, 0)]
+    else:
+        plans = [(plan, 0, None) for plan in plans]
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
@@ -342,7 +350,7 @@ def main():
                         fast_dual,
                         phases,
                         plane_reads,
-                        (networks, early_tp, route_input, split, shared_depth),
+                        ((networks, early_tp, route_input, split, shared_depth), share_scale, trial_tags),
                         steady_up,
                         publish,
                         native_w1,
@@ -390,6 +398,10 @@ def main():
                             print("shared depth", shared_depth, flush=True)
                         if any(a.batch_networks):
                             print("B16 networks", networks, flush=True)
+                        if a.scale_sweep:
+                            tagged = trial_tags
+                            print("rebuild exponent", share_scale, "tags", tagged, flush=True)
+                        model.share_scale = share_scale
                         model.plane_reads = plane_reads
                         print("plane reads", plane_reads, flush=True)
                         model.publish_activation = publish

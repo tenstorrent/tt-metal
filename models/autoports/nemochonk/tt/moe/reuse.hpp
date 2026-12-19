@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifdef NEMO_SHARE_SCALE
+#include "scale_read.hpp"
+#endif
 // One worker owns a single output stripe. Store the current stripe directly
 // in an unused slot, and let UNPACK use an index from a small credit FIFO.
 // The DMA and matmul orders are identical to the no-reuse stream.
@@ -77,6 +80,9 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     auto retire = [&]() {
         if (previous) {
             noc_async_read_barrier_with_trid(previous);
+#ifdef NEMO_SHARE_SCALE
+            scale_read::restore<kt>(base + slot * kt * 576, low + slot * kt * 320);
+#endif
         }
         publish(slot);
     };
@@ -164,14 +170,16 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                     transfer = 1 + (i & 1);
                     noc_async_read_set_trid(transfer);
 #endif
-#ifdef NEMO_SPLIT_EXPERT
-                    for (uint32_t j = 0; j < kt; j += step) {
-                        noc_async_read_one_packet(src + (r * kt + j) * 576, base + (index * kt + j) * 576, step * 576);
-                    }
-                    for (uint32_t j = 0; j < kt; j += residual) {
-                        noc_async_read_one_packet(
-                            src + 96 * 576 + (r * kt + j) * 320, low + (index * kt + j) * 320, residual * 320);
-                    }
+#ifdef NEMO_SHARE_SCALE
+                    scale_read::issue<kt>(src, r, base + index * kt * 576, low + index * kt * 320);
+#elif defined(NEMO_SPLIT_EXPERT)
+                for (uint32_t j = 0; j < kt; j += step) {
+                    noc_async_read_one_packet(src + (r * kt + j) * 576, base + (index * kt + j) * 576, step * 576);
+                }
+                for (uint32_t j = 0; j < kt; j += residual) {
+                    noc_async_read_one_packet(
+                        src + 96 * 576 + (r * kt + j) * 320, low + (index * kt + j) * 320, residual * 320);
+                }
 #else
                 uint32_t dst = base + index * bytes;
                 for (uint32_t j = 0; j < bytes; j += packet) {
@@ -184,6 +192,9 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
 #endif
 #ifndef NEMO_TAGGED_EXPERT
                     noc_async_read_barrier();
+#ifdef NEMO_SHARE_SCALE
+                    scale_read::restore<kt>(base + index * kt * 576, low + index * kt * 320);
+#endif
 #endif
 #ifdef NEMO_HOT_STRIPE_PROBE
                 }

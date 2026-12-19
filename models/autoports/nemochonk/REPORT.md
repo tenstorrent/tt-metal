@@ -1,4 +1,4 @@
-Current item: Check shared profile clocks and alias handoff in paired DSA preloads | Started 2026-12-19T03:11:41Z | Next: Prototype exact expert scale reconstruction for B16 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Prototype lossless 832-byte expert tile reads at B16 | Started 2026-12-19T03:12:47Z | Next: Verify tagged issue and retirement against CPU cache traces | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2487,3 +2487,34 @@ Also split the new front-only profiling flag on shared_io.cpp
 from the expert flag because the same translation includes
 both bodies. Corrected before any board execution. 297+7
 host tests pass.
+
+03:12 UTC. First GPQA length stop rec5rjeLsEq5Fg7Oj, 65536
+generated tokens with no final answer. 38091 words and no
+24-word sequence occurring three times. A visible output cap
+miss, scored wrong. Retain the predeclared limit.
+
+03:12 UTC. Estimate .18 h to build paired isolated schedules
+and .15 h host verification. Target .2–.5 ms across the 28
+B16 experts if sufficient reader slack, .04 h board.
+
+03:14 UTC. Expert scale trial, .014 h implementation plus
+.021 h host validation against .18 and .15 h estimated.
+At each cache miss, transfer one stream in full and issue
+fixed-stride packet reads skipping the other stream's header.
+Fill that header after the barrier before credit. With
+tags, issue the next request first. CPU ASan and UBSan
+replayed the reader with out-of-order return within each
+tag, 224 batch routing matrices from 1797647486 plus four
+high-reuse cases. Both planes were byte-identical at every
+publication (145920 W1 and 109440 W2 per setting). W1
+payload 1689612288→1568925696 B, packets 471432→1964300.
+W2 1718857728→1596082176 B, 479592→1978317 or 2038266.
+297+7 tests, checking all eight isolated B16 plans including
+release and repeat via the host parser separately.
+
+Final correction to preceding estimates. Paired handoff
+investigation .135 h including 4096 randomized layouts,
+61314 relays and 407600 signal subsets. Shortcut replica
+agent .39 h total, serialized destination floor 619 µs vs
+874 original source, revised target .10–.20 ms through
+planner. Timing notes in .work/moe-front4096/STUDY.md.

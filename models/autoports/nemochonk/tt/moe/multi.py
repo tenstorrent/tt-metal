@@ -160,6 +160,9 @@ class Group:
             assert layer.steady_up in (1, 2)
         if dual:
             assert reuse and not layer.half_row and layer.bank_mode in (None, 0, 1)
+        if layer.share_scale:
+            assert rows == 16 and layer.dual and reuse and not layer.plane_reads
+            assert layer.share_scale in (1, 2) and credits >= 3
         if reuse and role != SHARED:
             assert 2 <= credits <= 12
             depth = 17 if up else 13
@@ -209,6 +212,11 @@ class Group:
                 + ([("NEMO_PUBLISH", str(publish))] if publish and name in ("compute", "traffic") else [])
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
+                + (
+                    [("NEMO_SHARE_SCALE", str(layer.share_scale))]
+                    if dual and name == "weight" and layer.share_scale
+                    else []
+                )
                 + (
                     [("NEMO_PLANE_READS", str(layer.plane_reads))]
                     if dual and name == "weight" and layer.plane_reads
