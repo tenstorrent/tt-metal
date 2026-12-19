@@ -26,13 +26,54 @@ inline void split_row(uint16_t* first, uint16_t* second, vuint16m2_t src, vuint1
     masked_row<7>(second, src, col);
 }
 
-#if defined(INK_EXPAND_LOOP)
+#if defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL)
+static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
+    // One pair of live words per mask. Reuse each register over 288 faces.
+    const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+    const auto zero = __riscv_vmv_v_x_u16m2(0, 16);
+    auto mask = [&](unsigned n) {
+        return __riscv_vmerge_vxm_u16m2(zero, 65535, __riscv_vmseq_vx_u16m2_b8(col, n, 16), 16);
+    };
+    const auto m0 = mask(0);
+    const auto m1 = mask(1);
+    const auto m2 = mask(2);
+    const auto m3 = mask(3);
+    const auto m4 = mask(4);
+    const auto m5 = mask(5);
+    const auto m6 = mask(6);
+    const auto m7 = mask(7);
+
+    // Process faces in descending order. At k=0, writing face zero
+    // in landing overwrites the source of face one.
+    for (unsigned k = 72; k != 0;) {
+        --k;
+        auto src = landing + (k / 3) * 192 + (k % 3) * 32;
+#ifdef INK_EXPAND_UNROLL
+#pragma GCC unroll 4
+#else
+#pragma GCC unroll 1
+#endif
+        for (int j = 3; j >= 0; --j) {
+            auto v = __riscv_vle16_v_u16m2(src + (j / 2) * 96 + (j % 2) * 16, 16);
+            auto x = first + k * 1024 + j * 256;
+            auto y = landing + k * 1024 + j * 256;
+            __riscv_vse16_v_u16m2(x + 0, __riscv_vand_vv_u16m2(v, m0, 16), 16);
+            __riscv_vse16_v_u16m2(x + 16, __riscv_vand_vv_u16m2(v, m1, 16), 16);
+            __riscv_vse16_v_u16m2(x + 32, __riscv_vand_vv_u16m2(v, m2, 16), 16);
+            __riscv_vse16_v_u16m2(x + 48, __riscv_vand_vv_u16m2(v, m3, 16), 16);
+            __riscv_vse16_v_u16m2(y + 0, __riscv_vand_vv_u16m2(v, m4, 16), 16);
+            __riscv_vse16_v_u16m2(y + 16, __riscv_vand_vv_u16m2(v, m5, 16), 16);
+            __riscv_vse16_v_u16m2(y + 32, __riscv_vand_vv_u16m2(v, m6, 16), 16);
+            __riscv_vse16_v_u16m2(y + 48, __riscv_vand_vv_u16m2(v, m7, 16), 16);
+        }
+    }
+}
+#elif defined(INK_EXPAND_LOOP)
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
     // The 24 [96 high, 96 low] stripes occupy only the first
     // 9216 bytes of CB2. Expand backwards so that the new second
-    // bank never overwrites unread inputs. Load all four faces
-    // before writing any of them, including on the last iteration.
+    // bank never overwrites unread inputs.
     for (unsigned k = 72; k != 0;) {
         --k;
         auto src = landing + (k / 3) * 192 + (k % 3) * 32;

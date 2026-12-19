@@ -20,7 +20,7 @@ def measure(mesh):
     file = "../../tests/fold_expand.cpp"
     compute = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_approx_mode=False)
     compute.enable_trisc2_rvv = True
-    for mode in ("ORIGINAL", "LOOP", "GATHER"):
+    for mode in ("ORIGINAL", "LOOP", "GATHER", "MASK", "UNROLL"):
         spec = ttnn.ProgramDescriptor(
             kernels=[
                 kernel(

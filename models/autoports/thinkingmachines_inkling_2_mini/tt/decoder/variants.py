@@ -45,6 +45,9 @@ VARIANTS = (
     "INK_HALF_WO",
     "INK_LANE_QKV",
     "INK_FOLD_QKV",
+    "INK_EXPAND_LOOP",
+    "INK_EXPAND_MASK",
+    "INK_EXPAND_UNROLL",
     "INK_LOCAL_CTRL",
     "INK_CTRL_BLOCK",
     "INK_CTRL_SPLIT_DOWN",
@@ -204,6 +207,9 @@ VARIANTS = (
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
+    if expansion and ("INK_FOLD_QKV" not in variant or len(expansion) > 1):
+        raise ValueError("Select a single expansion for folded QKV")
     if "INK_QKV_SIGNS" in variant:
         required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
         if not required.issubset(variant) or "INK_LIGHT_LATE" in variant:
@@ -237,7 +243,7 @@ def schedule(variant, rows):
         needed = {"INK_MOE_MASK_LOW", "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A"}
         if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
-    skip = set()
+    skip = set() if rows == 1 else expansion
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
@@ -364,6 +370,9 @@ def visit_schedule(variant, visit):
         "INK_LOCAL_QKV",
         "INK_LANE_QKV",
         "INK_FOLD_QKV",
+        "INK_EXPAND_LOOP",
+        "INK_EXPAND_MASK",
+        "INK_EXPAND_UNROLL",
         "INK_QKV_PAIR",
         "INK_QKV_LOAD",
         "INK_FLOAT_ATTN",

@@ -1,4 +1,4 @@
-Current item: prefetch half of the grouped router while preparing its input | started 2026-12-19 01:00:21 UTC | next: measure compact KV with signed QKV and full-pool replay | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: precompute sparse QKV masks for one token | started 2026-12-19 01:02:02 UTC | next: check compact storage speed and late-visit arithmetic | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3018,3 +3018,11 @@ The 326955009f8 diagnostic (.0084 device h) rejected signed reductions with unsi
 8b02e48168f completed all routing and logit identity checks (.0303 device h). B1/B16 512 20.0079/132.1076 ms, 1024 20.0637/140.8514. Against 326955009f8 the B1 1024 difference was .0151 ms, within timing variation.
 
 **Earlier grouped router transfer.** 16 workers consume two 72-tile K classes each. CB48 is free after QKV and holds exactly the first half. It can hide up to 2,359,296 B / 512 GB/s = 4.61 µs per visit at peak bandwidth, .221 ms over the stack. The two 3.41 µs matrix passes set a 6.83 µs floor against a previous 16.85 µs scheduled stage. Target .2 ms by starting the reader before MLP input release. After 72 pages it will block until the independent UNPACK consumer obtains that input. A separate RVV reduction would need to reproduce the matrix processor's biased rounding in order to match prefill. First assess overlap with the same reductions. Estimate .05 h coding and .025 h device for B1/16 at five visits.
+
+#### Folded expansion
+
+At 29687ed86f0 (9.3 s board), the original, reverse face loop and gather expansions matched every word across four chips and nine overlapping expansions per mode. Median cycles 37088 / 28155 / 94313 at 16-byte VLEN. The loop avoided 8933 cycles (6.62 µs), up to .318 ms across all visits. Reject the indexed gather.
+
+Estimate .045 h to precompute all eight 16-bit masks per invocation. Replace each compare/merge with a single bitwise AND. Each worker writes 73,728 bytes and reads 9,216, at least 5184 cycles at one 16-byte transfer per cycle. Eliminating two cycles for each of the 2304 destination rows would save 3.41 µs per visit, .164 ms per step. Try both one face at a time and four unrolled faces. Keep the complete overlap test and compare the fastest valid loop in the fused decoder.
+
+40ccc1a3e16 passed the first 8-bit compact global decode, batch, cold and resume comparisons. Its 4 timing repeats for wide failed the multiple-of-eight trace requirement after .0133 h board. B1 at 32K on this global visit rose from 351 to 1838 µs. The alternate 9-bit and pipelined formats need separate measurements.
