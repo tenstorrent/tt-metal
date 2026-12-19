@@ -1085,9 +1085,9 @@ TEST_F(CommandListMultiDeviceTest, Metal2TraceKeepsPerDeviceValuesAfterSetProgra
     set_per_device_values(workload, all_devices);
     auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, workload, /*blocking=*/true);  // compiles and loads
-    const auto trace_id = mesh_device_->begin_mesh_trace(cq.id());
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
     EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    mesh_device_->end_mesh_trace(cq.id(), trace_id);
+    mesh_device_->end_mesh_trace(cq, trace_id);
 
     m2::ProgramRunArgs args = l1_write_address(kAddressA);
     args.kernel_run_args[0].common_runtime_arg_values = {{"value", kValueB}};
@@ -1103,7 +1103,7 @@ TEST_F(CommandListMultiDeviceTest, Metal2TraceKeepsPerDeviceValuesAfterSetProgra
     for (const auto& coord : all_devices) {
         write_l1(mesh_device_, coord, kAddressA, 0);
     }
-    mesh_device_->replay_mesh_trace(cq.id(), trace_id, /*blocking=*/true);
+    mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true);
     uint32_t index = 0;
     for (const auto& coord : all_devices) {
         EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA), expected_value(index++)) << "Device coordinate: " << coord;

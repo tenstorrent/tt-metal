@@ -407,13 +407,13 @@ void PerDeviceRuntimeArgsChecks::trace_replays_capture_time_values() {
     check(10000);
 
     set_fields(20000);
-    const auto trace_id = mesh_device_->begin_mesh_trace(cq.id());
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
     EnqueueMeshWorkload(cq, workload, false);
-    mesh_device_->end_mesh_trace(cq.id(), trace_id);
+    mesh_device_->end_mesh_trace(cq, trace_id);
 
     set_fields(30000);  // after capture: the trace keeps the capture-time values
     for (int replay = 0; replay < 3; replay++) {
-        mesh_device_->replay_mesh_trace(cq.id(), trace_id, false);
+        mesh_device_->replay_mesh_trace(cq, trace_id, false);
         Finish(cq);
         check(20000);
     }
@@ -689,11 +689,11 @@ void PerDeviceRuntimeArgsChecks::trace_node_in_several_partitions() {
     EnqueueMeshWorkload(cq, workload, false);
     EnqueueMeshWorkload(cq, other_workload, false);
     Finish(cq);
-    const auto trace_id = mesh_device_->begin_mesh_trace(cq.id());
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
     EnqueueMeshWorkload(cq, other_workload, false);
     EnqueueMeshWorkload(cq, workload, false);
-    mesh_device_->end_mesh_trace(cq.id(), trace_id);
-    mesh_device_->replay_mesh_trace(cq.id(), trace_id, false);
+    mesh_device_->end_mesh_trace(cq, trace_id);
+    mesh_device_->replay_mesh_trace(cq, trace_id, false);
     Finish(cq);
     mesh_device_->release_mesh_trace(trace_id);
 
@@ -824,11 +824,11 @@ void PerDeviceRuntimeArgsChecks::command_sequence_beyond_one_fetch() {
     ASSERT_NO_FATAL_FAILURE(check(2));
 
     set_fields(3);
-    const auto trace_id = mesh_device_->begin_mesh_trace(cq.id());
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
     EnqueueMeshWorkload(cq, workload, false);
-    mesh_device_->end_mesh_trace(cq.id(), trace_id);
+    mesh_device_->end_mesh_trace(cq, trace_id);
     set_fields(4);
-    mesh_device_->replay_mesh_trace(cq.id(), trace_id, false);
+    mesh_device_->replay_mesh_trace(cq, trace_id, false);
     Finish(cq);
     ASSERT_NO_FATAL_FAILURE(check(3));
     mesh_device_->release_mesh_trace(trace_id);

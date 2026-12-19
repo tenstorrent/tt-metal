@@ -29,6 +29,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -178,7 +179,7 @@ TEST_F(CustomKernelConfigBufferTest, RunsFromBufferAtPerCoreAddresses) {
     constexpr uint32_t kWordsPerPage = kPageSize / sizeof(uint32_t);
     ASSERT_EQ(readback.size(), 2 * kWordsPerPage);
 
-    IDevice* chip = device.get_devices().at(0);
+    auto* chip = device.impl().get_devices().at(0);
     uint32_t core_index = 0;
     for (const CoreCoord& core : kBothCores) {
         const uint32_t* page = readback.data() + (core_index * kWordsPerPage);

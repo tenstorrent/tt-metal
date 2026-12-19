@@ -842,7 +842,8 @@ static int pgm_dispatch(T& state, TestInfo info) {
         }
 
         // Set benchmark counters before timing (all values are known at this point)
-        set_benchmark_counters(state, info, mesh_device->impl().get_device(0, 0), executor.total_program_iterations);
+        set_benchmark_counters(
+            state, info, mesh_device->impl().get_device(MeshCoordinate{0, 0}), executor.total_program_iterations);
 
         // Run warmup
         executor.warmup_programs();
