@@ -296,7 +296,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
     print(
         f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB, "
         f"HC+PROJ core 0 {la.top[0]/1024:.1f} KB, HC core 60 {la.top[60]/1024:.1f} KB, "
-        f"core 64 {la.top[64]/1024:.1f} KB)"
+        f"core 64 {la.top[64]/1024:.1f} KB, max core {max(range(len(la.top)), key=lambda i: la.top[i])} "
+        f"{max(la.top)/1024:.1f} KB; B {B} G {G})"
     )
     la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "qsa_layer")
     sems = dict(
