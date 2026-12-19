@@ -279,7 +279,10 @@ class Gemma4Prefill:
         # q/k/v epilogue as one row-local op (tt/pf_qkv.py, kernels/pf_qkv_*): heads, per-head RMSNorm, RoPE in fp32,
         # one rounding to bf16; replaces nlp_create_qkv_heads, 3 rms_norms, 2 rotary_embedding_hf and the casts. Off by
         # default (GEMMA4_PREFILL_PF_QKV=1); needs bf16 q/k/v and a bf16 KV cache (falls back otherwise)
+        # Used for passes of at least GEMMA4_PREFILL_PF_QKV_MIN_ROWS rows (its per-unit latency loses at 128 rows); the
+        # pass's rope tables are fp32 exactly when it is used (self.pf_qkv_rows), which is what layer() keys on.
         self.pf_qkv = None
+        self.pf_qkv_min_rows = int(os.environ.get("GEMMA4_PREFILL_PF_QKV_MIN_ROWS", "1024"))
         if os.environ.get("GEMMA4_PREFILL_PF_QKV", "0") == "1" and self.qkv_dtype == ttnn.bfloat16:
             from .pf_qkv import PrefillQKV
 
@@ -580,9 +583,13 @@ class Gemma4Prefill:
             out[full] = (torch.cat([cos, cos], 1)[None, None], torch.cat([sin, sin], 1)[None, None])
         return out
 
+    def pf_qkv_rows(self, rows):
+        """Whether a pass of `rows` rows runs the fused q/k/v epilogue (fp32 rope tables)."""
+        return self.pf_qkv is not None and rows >= self.pf_qkv_min_rows
+
     def _rope(self, positions):
         # the fused q/k/v epilogue reads fp32 tables (exact HF cos/sin)
-        dt = ttnn.float32 if self.pf_qkv is not None else self.qkv_dtype
+        dt = ttnn.float32 if self.pf_qkv_rows(len(positions)) else self.qkv_dtype
         kw = dict(dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
         return {full: tuple(ttnn.from_torch(t, **kw) for t in cs) for full, cs in self._rope_host(positions).items()}
 
@@ -615,7 +622,8 @@ class Gemma4Prefill:
         q = self._mm(xn, L["wq"], dtype=self.qkv_dtype)
         k = self._mm(xn, L["wk"], dtype=self.qkv_dtype)
         kv_dtype = kv_i[0].dtype  # the cache's dtype (bf16 or bfloat8_b)
-        if self.pf_qkv is not None and kv_dtype == ttnn.bfloat16:
+        # fused epilogue: fp32 rope tables mark a pass that uses it (pf_qkv_rows; the pf_qkv path keeps bf16 q/k/v)
+        if self.pf_qkv is not None and rope[full][0].dtype == ttnn.float32 and kv_dtype == ttnn.bfloat16:
             v = k if full else self._mm(xn, L["wv"], dtype=self.qkv_dtype)
             self._t("qkv_mm")
             ttnn.deallocate(xn)
