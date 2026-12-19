@@ -15562,7 +15562,7 @@ a / b) / old route / tt's best (which):
   tt_split 751.4 / 751.0). The same cells were the tightest under FABRIC_1D (GCL7 295845: 0.965 / 0.988), and our fused
   2D gather there is ~5 % slower than our 1D one on the same node (1208.5 / 743.1 under 1D). The old route (tt's 2D
   all_gather + automatmul's matmul, 1203.7 / 706.3) beats both: the gather-bound shape's fused program loses to a
-  sequential gather + matmul where tt's standalone 2D gather runs near the link rate. Mechanism open (GCL9-1, §4).
+  sequential gather + matmul where tt's standalone 2D gather runs near the link rate. Mechanism and fix: §2.90 (GCL11).
 
 **Device results: correctness under FABRIC_2D (Galaxy 296583, a09u20, tree 9115aa3525d).**
 - test_automatmul_ccl_io.py test_fabric_2d (both axes x fused / split / priced x bf16 / bf8 / fp32 x in place and bf8 /
@@ -15574,6 +15574,68 @@ a / b) / old route / tt's best (which):
   prepared weight's absolute G, a fused bias, fp32 x 1-tile fused and split, the bf16 and bf8 standalone gathers), the
   store-and-forward gather forced (CCL_MC=0: bf8, bf16, go16_1c, fp32) and the workers' RISCs swapped (CCL_SWAP=1): 32
   records, 3.2 M producer calls, 0 bad words on either consumer NoC, PCC >= 0.99997, comparator checks 1.
+
+### 2.90 The paced line multicast: a worker's own packet waits for its farthest upstream source (GCL11, 2026-12-19)
+
+Branch `tcheda/automatmul-gcl11` (from GCL9's aa205ad03e0). Open item GCL9-1 (§2.89): under FABRIC_2D q_gdn_out S 4096
+ran over tt (bf16 1.012, bf8 1.041) and S 2048 / 4096 over the head's route (ttnn.all_gather + automatmul's matmul,
+CCL_F2D=0). [D] = from source, [K] = counted, [M] = measured.
+
+**Diagnosis offline [K, M].** The 1D and 2D programs of these cells are the same but for XAG_F2D, the slot's payload
+offset (128 vs 64 B) and the route: the same packets (bf16 2-tile 4096 B, bf8 4-tile 4352 B), 2 links, 2 workers per
+direction per die, 12 slots, line ranges n - 1 - r / r; the 80 B header adds ~1.7 link cycles per packet. Against the
+planner's prices, every q_gdn_out cell of 296582 measured fused = the priced gather + the fused grid's matmul within
+1-6 % (bf16 S 4096: 931.8 + 329.4 = 1261 vs 1268.9 us; bf8: 532.5 + 199.7 = 732 vs 782), i.e. no overlap, while the
+fused price (fair-share gates: every source's packets land at 1 / (n - 1) of the busiest link) is 15-20 % lower; the
+1D runs (295845) show the same within ~4 %.
+**Mechanism [D].** The router's sender visits its worker channel first in each pass, then its forwarding channels
+(router_sender.hpp), and all of a VC's sender channels share the remote receiver's free slots: under load the local
+worker takes each freed slot, so on a line each link serves its own die's worker before the traffic from upstream, the
+far slices are starved until the near workers finish, and a die's first K block (the in0 gates are K-block-major and
+need every slice: K 6144 / kbw 12 = 2 K blocks per slice) waits for the far slices' first half until about the end of
+the gather. The matmul then runs after the gather.
+
+**Fix (XAG_PACE, xag_wr.cpp).** A multicast worker on a line sends its own packet j only once its farthest upstream
+source (MC_SRC[NSR - 1]; its counter is on this worker's own core) has landed j - PACE packets here, polling its gates
+while it waits. Every slice then crosses the busiest link at about its fair share, which is what the fused price
+already assumes. PACE = GAG_PACE = 32 packets (at least 2 CH, so the counter's increment stride never stalls it; small
+against a K block's 96-384 packets per link). No deadlock: the farthest source is unpaced and its packets travel on
+forwarding channels, which a waiting worker does not hold. Default on under a 2D fabric's lines; 1D lines and every
+ring are unchanged (token-identical); debug hook CCL_PACE=0 / <lag> (A / B: off, or on under either fabric).
+Prices unchanged.
+
+**Offline checks (b3e7c94d498).** 1D collective audit (174 / 2159 programs) and krn 830 off / on: identical to
+aa205ad03e0. 2D audit (143 / 2000 programs): the 55 line-multicast cases differ only by -DXAG_PACE=32 on xag_wr, doors
+clean under both tables, 0 lock exposures, fence clean, prices and picks unchanged. The paced sender compiles with the
+JIT's flags (riscv-tt-elf-g++, 2D and 1D routing, 7 classes, 0 warnings). lint_rm ok.
+
+**Device results (Galaxy 296948, a09u02, tree b3e7c94d498).**
+- 100 k consumer race, FABRIC_2D, both axes, consumers on NoC0 and NoC1, comparator check first, the paced path:
+  bf8x_fused, nat_fused, go16_1c (bf16 S 4096 gdn_out), bf8x_go: 8 records, 800 k producer calls, 0 bad words, PCC
+  >= 0.999994, comparator checks 1. test_fabric_2d: 30 pass / 0 fail.
+- ABBA (a / old a / tt a / tt b / old b / b), us; pick (paced) / the head's route (CCL_F2D=0) / tt's best; GCL9's
+  unpaced pick on a09u20 (296582) for reference (the CCL_PACE=0 arms of this job were refused by the Python layer's
+  known-hook check, fixed in 91925de1c27; the head's route agrees across the two nodes within 0.1-2 %):
+
+  | cell | paced pick | head's route | tt best | pick / tt | pick / route | unpaced (296582) |
+  |---|---|---|---|---|---|---|
+  | q_gdn_out bf16 S 2048, axis 0 | 572.3 | 616.8 | 667.7 split | 0.857 | 0.928 | 632.9 |
+  | q_gdn_out bf16 S 4096, axis 0 | 1146.4 | 1204.3 | 1253.4 split_mm | 0.915 | 0.952 | 1268.9 |
+  | q_gdn_out bf8 S 2048, axis 0 | 362.2 | 368.7 | 400.3 split_mm | 0.905 | 0.982 | 389.1 |
+  | q_gdn_out bf8 S 4096, axis 0 | 733.8 | **700.6** | 751.0 split | 0.977 | **1.047** | 782.0 |
+  | q_gdn_out bf16 S 2048, axis 1 | 460.2 | 537.9 | 575.6 split_mm | 0.800 | 0.855 | - |
+  | q_gdn_out bf16 S 4096, axis 1 | 916.1 | 1049.0 | 1103.6 split_mm | 0.830 | 0.873 | - |
+  | q_gdn_out bf8 S 2048, axis 1 | 281.6 | 386.0 | 396.4 2x5 | 0.710 | 0.730 | - |
+  | q_gdn_out bf8 S 4096, axis 1 | 564.2 | 750.9 | 745.5 2x5 | 0.757 | 0.751 | - |
+  | q_gdn_in bf8 S 4096, axis 0 | 1001.4 | 1002.2 | (1335.6, 296582) | - | 0.999 | 1035.9 |
+  | q_attn_qkv bf8 S 4096, axis 0 | 1001.4 | 1003.0 | (1118.5, 296582) | - | 0.998 | 1036.3 |
+
+  a / b spread <= 0.6 %. Pacing takes 6-10 % off the gather-bound cells (bf16 S 4096 1268.9 -> 1146.4, now under the
+  unpaced FABRIC_1D pick of the same node, 1208.6) and 3 % off the gdn_in / qkv bf8 S 4096 cells. Every cell is under
+  tt. One cell stays over the head's route: q_gdn_out bf8 S 4096 on axis 0 (733.8 vs 700.6; priced 619.9, so the 2D
+  4-tile path still misses ~18 %: GCL11-1, §4).
+- FABRIC_1D lines, the 1D default (unpaced), same node: q_gdn_out bf16 2048 / 4096 598.5 / 1208.6, bf8 360.5 / 737.5
+  (the 1D CCL_PACE=32 arms were refused by the same check; pacing 1D lines is not measured: stays off).
 
 ## 3. Rejected or removed: do not retry
 
@@ -17266,12 +17328,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   multicasts), so a mesh opened under FABRIC_2D / 2D_TORUS_* (main's Qwen3-32B Galaxy tests, ttt_compat) cannot run
   them; such a model uses tt-metal's collectives around automatmul.matmul. Porting needs the 2D header
   (HybridMeshPacketHeader, routes by (mesh, chip)).
-- **GCL9-1: q_gdn_out S 4096 under FABRIC_2D is over tt (bf16 1.012, bf8 1.041; §2.89, 296582).** tt's best there is
-  its split (all_gather + minimal_matmul / linear); its fused 2D op is slower than ours. Our fused gather on the 2D header
-  is ~5 % slower than on FABRIC_1D at this gather-bound shape (the 2D router's forwarding floor, 187 vs 150 cycles, does
-  not bind 4 KiB packets in isolation; a merged-stream line test under topology Mesh is not measured). Next: zone stamps
-  of the longest multicast worker 1D vs 2D, a 2D line all-to-all with explicit senders, and our split (own standalone
-  gather) under 2D at this cell.
+- **GCL9-1 (closed by GCL11, §2.90): q_gdn_out S 4096 under FABRIC_2D over tt.** The fused 2D gather ran as a serial
+  gather + matmul (the routers serve their worker channel first, starving the far slices that every die's first K block
+  needs). The paced line multicast (XAG_PACE, default under FABRIC_2D lines) brings every q_gdn_out cell under tt (296948:
+  0.71-0.98) and all but one under the head's route.
+- **GCL11-1: q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D is over the head's route (paced 733.8 vs ttnn.all_gather +
+  automatmul's matmul 700.6 us, 1.047; under tt 751.0; 296948).** Priced 619.9: the paced 2D 4-tile path still misses
+  ~18 % (bf16 S 4096: 6.5 %). Open: the 2D router under merged streams (a 2D line all-to-all with explicit senders under
+  topology Mesh, not measured), zone stamps of the paced gates; pacing 1D lines (CCL_PACE=32 under FABRIC_1D) is not
+  measured.
 - **GCL-7: the tt-metal side of the Galaxy comparison is the models' configs, not a tuner sweep.** Per point: the Qwen
   port's AGMM (default and its tuned table), all_gather + linear / minimal_matmul (default configs), linear /
   minimal_matmul + reduce_scatter_minimal_async, the fused MMRS with the H3 FF2 Galaxy config. A §0.1-item-3 sweep of
