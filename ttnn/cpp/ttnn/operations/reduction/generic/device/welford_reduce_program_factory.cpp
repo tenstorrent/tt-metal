@@ -523,8 +523,15 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
             {"two_pass_mean_reciprocal", two_pass_mean_reciprocal},
             {"two_pass_variance_reciprocal", two_pass_variance_reciprocal},
         };
+        // For W-reduce parallel path: add args needed by parallel kernel
+        if (reduce_w && num_cores > 1) {
+            compute_ct_args["num_cores_in_group"] = num_cores;
+            compute_ct_args["total_Wt"] = Wt;
+        }
         compute_kernel = reduce_w
-                             ? "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w.cpp"
+                             ? (num_cores > 1
+                                  ? "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w_parallel.cpp"
+                                  : "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w.cpp")
                              : "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_h.cpp";
         compute_rta_name = reduce_w ? "NCHt" : "NCWt";
     }
@@ -658,6 +665,9 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
         // W-reduce: each work unit is one row of Wt tiles
         uint32_t input_tiles_offset = 0;
         uint32_t output_tiles_offset = 0;
+        // For parallel path: NC slices per core (same for all cores in single-group case)
+        const uint32_t nc_slices_per_core = NC / num_cores;
+        uint32_t my_Wt_per_core = num_cores == 1 ? Wt : (Wt + num_cores - 1) / num_cores;
         for (uint32_t i = 0; i < num_cores; ++i) {
             const CoreCoord& core = cores[i];
             uint32_t num_work_units_per_core = 0;
@@ -676,6 +686,16 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
                 core,
                 {{"num_tiles", num_input_tiles_per_core}, {"start_id", input_tiles_offset}});
             add_compute_rta(in_g1, core, num_work_units_per_core);
+            // For parallel W-reduce: add additional RTAs
+            if (num_cores > 1) {
+                AddRuntimeArgsForNode(
+                    (in_g1 ? compute_g1_run_args : compute_g2_run_args).runtime_arg_values,
+                    core,
+                    {{"NC_per_core", nc_slices_per_core},
+                     {"my_Wt", my_Wt_per_core},
+                     {"total_Wt", Wt},
+                     {"num_cores_in_group", num_cores}});
+            }
             AddRuntimeArgsForNode(
                 writer_run_args.runtime_arg_values,
                 core,
