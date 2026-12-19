@@ -252,6 +252,25 @@ Measured (decode_b16land3, 03a7b34, interim MQA, B=16): residents 188.0 KB of 32
 526 KB (below the residents, inside the CB region). With NEMO_STEP_TRACE and the resident MoE of the routes dump:
 221 KB (B=1 fused MQA, decode_mqaf32k2).
 
+Static CB regions (since 8bf7bf0): every program's static CBs end at or below top - 320 KB = 1220608 on every core,
+checked at build (`FusedProgram.static_cb_end` emulates tt-metal's `allocate_dfb`; tt-metal itself checks only at
+the first enqueue against the L1 buffers alive then, so bucket 16, built before bucket 1's residents, passed its own
+check and the served decode warm-up threw at 1M). Job l1ctx (4e502db), highest end per bucket, margin to 1220608:
+
+| build | bucket 1 (fused MQA) | bucket 16 |
+|---|---|---|
+| B=16 64K, buckets 1,16 | 1013248 (+202.5 KB) | 970624 interim stage (8,0) (+244.1 KB) |
+| 256K | 1021440 (+194.5) | 1025920 (+190.1) |
+| 512K | 1033728 (+182.5) | 1099648 (+118.1) |
+| 1M | 1058304 (+158.5) | 1247104 (-25.9: fails) |
+| 1M, NEMO_MQA_EXP=kring | 1026560 (+189.5) | 1001344 (+214.1); build + traced step PASS |
+| 1M fused B=16 | | 1470336 mqa_mixer.p1 (0,0) (-243.9) |
+| 256K fused B=16 | | 1249152 (-27.9) |
+| 1M fused B=16, kring | | 1224576 (-3.9) |
+
+Cross-check: the served throw (smoke_sampling2, 05676b6, interim, program-wide MQA staging) reported 1431424 = the
+emulated 1247104 + 184320 B (the 180 KB staging, one-core since b1ea1f0).
+
 ## Entry handshake (cross-chip writes into a program landing)
 
 A chip can be one program ahead of a peer (it leaves program N as soon as its own inputs are complete). A remote
