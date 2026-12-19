@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "activation.hpp"
+#ifdef DSA_SPARE_ENTRY
+#include "prepare.hpp"
+#endif
 
 void kernel_main() {
+#ifdef DSA_SPARE_ENTRY
+    side::prepare(TensorAccessorArgs<0>());
+#endif
 #ifdef DSA_GATE_SIX
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DSA_GATE_SIX)), 1);
 #endif

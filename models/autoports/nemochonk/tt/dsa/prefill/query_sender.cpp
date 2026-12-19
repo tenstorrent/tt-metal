@@ -4,6 +4,9 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "common.hpp"
+#ifdef DSA_DRAIN
+#include "overlay/publish.hpp"
+#endif
 
 // A worker owns LOCAL_ROWS full queries. During selection, push the other
 // ranks' four heads directly into its L1 inbox. Once the complete layer of
@@ -15,15 +18,21 @@ void kernel_main() {
     // Worker zero makes the same dynamic decision on every rank.
     auto mode = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     noc_semaphore_wait_min(mode, 1);
+#ifndef DSA_DRAIN
     if (*mode == 2) {
         return;
     }
+#endif
 #endif
     const auto rank = get_arg_val<uint32_t>(0);
     const auto entry = get_arg_val<uint32_t>(1);
     const auto sender = get_arg_val<uint32_t>(2);
     const auto x = TensorAccessor(TensorAccessorArgs<11>(), get_arg_val<uint32_t>(3 + WORKERS), 4608);
     size_t arg = 4 + WORKERS;
+#ifdef DSA_DRAIN
+    const auto partial = TensorAccessor(TensorAccessorArgs<DSA_DRAIN>(), get_arg_val<uint32_t>(4 + WORKERS), 6144);
+    ++arg;
+#endif
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
     PacketHeaderPool::reset();
@@ -57,6 +66,21 @@ void kernel_main() {
     constexpr uint32_t links = 1, lane = 0;
 #endif
     constexpr uint32_t owned = OWNERS / links;
+#ifdef DSA_DRAIN
+    static_assert(links == 2 && TOKENS == 512);
+    auto drain = [&]() { side::publish<lane>(rank, sender, partial, fabric, fwd, bwd, barrier); };
+#ifdef DENSE_GROUPS
+    if (*mode == 2) {
+        // Dense attention skips both Q and heads. Still fence program
+        // entry on all ranks before a heartbeat can reach local sem 1.
+        barrier(entry, 3);
+        noc_semaphore_set(sem(entry), 0);
+        drain();
+        fabric.close();
+        return;
+    }
+#endif
+#endif
     uint32_t seen = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         if (pass) {
@@ -99,6 +123,11 @@ void kernel_main() {
                 barrier(get_semaphore(4), seen);
             }
         }
+#ifdef DSA_DRAIN
+        if (!pass) {
+            drain();
+        }
+#endif
     }
     fabric.close();
 }

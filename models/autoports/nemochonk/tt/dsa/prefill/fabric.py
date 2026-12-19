@@ -24,6 +24,8 @@ class Port:
 
 
 class Exchange:
+    drain = None
+
     def __init__(self, mesh, core, peers, second=None):
         self.ports = [Port(mesh, core)]
         self.cores = self.ports[0].cores
@@ -51,14 +53,20 @@ class Exchange:
                     port.xy,
                     *self.peers,
                     *([projected.buffer_address()] if projected is not None else []),
+                    *([self.drain[0]] if self.drain else []),
                 ]
                 sender = ttnn.KernelDescriptor(
                     kernel_source=str(KERNELS / ("query_sender.cpp" if projected is not None else "sender.cpp")),
                     defines=([("OWN_QUERIES", "1")] if projected is not None else [])
                     + ([("DENSE_GROUPS", "1")] if dense_groups else [])
-                    + ([("NEMO_DSA_LINK", str(link))] if len(self.ports) == 2 else []),
+                    + ([("NEMO_DSA_LINK", str(link))] if len(self.ports) == 2 else [])
+                    + ([("DSA_DRAIN", str(len(ct)))] if self.drain else []),
                     core_ranges=port.cores,
-                    compile_time_args=ct if projected is not None else [*ct[:11], self.chunk],
+                    compile_time_args=(
+                        [*ct, *self.drain[1]]
+                        if self.drain
+                        else (ct if projected is not None else [*ct[:11], self.chunk])
+                    ),
                     runtime_args=rt,
                     config=ttnn.WriterConfigDescriptor(),
                 )

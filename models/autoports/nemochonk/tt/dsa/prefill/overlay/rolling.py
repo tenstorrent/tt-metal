@@ -59,7 +59,7 @@ def boundary(pair, exchange, res, x, partial, update, out, entry_index, exit_ind
     return exit_op.bind(parts, [])
 
 
-def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail):
+def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail, edges=None):
     """Return one ordered program sequence and full diagnostic tensors."""
     stage = pair.stage
     assert rows in (1024, 2048, 4096) and WINDOW == 512
@@ -71,6 +71,11 @@ def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail):
     assert cache[0].shape[-1] == 512 and table.shape[-1] * 32 >= 262144
     assert metadata is not None and cache[-1] == 32 and cache[0].dtype == ttnn.bfloat16
     assert 0 < tail <= 96
+    assert edges in (None, "exit", "both")
+    if edges:
+        assert rows == 4096 and res.dtype == out.dtype == ttnn.bfloat16
+        assert not exchange.precise and not exchange.direct_update
+        assert exchange.chunk >= 4096 and len(pair.decode.wide.scalars) == 9
     count = rows // WINDOW
     x = exchange.scratch("mixer_input", rows, 3072)
     update = exchange.scratch("mixer_update", rows, 3072)
@@ -92,6 +97,10 @@ def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail):
     mixed = [mixed0, exchange.scratch("previous_mixed", WINDOW, 1024, limit=WINDOW)]
     nx = stage.normalized_x
     work = [*projected, *mixed, nx, partial, x, update]
+    partials = [partial]
+    if edges:
+        partials.append(exchange.scratch("odd_partial", WINDOW, 3072, limit=WINDOW))
+        work.append(partials[1])
     assert len({t.buffer_address() for t in (*work, res, out)}) == len(work) + 2
 
     # W1(0) and W2(last) keep their ordinary entry and TP exit. Each
@@ -99,14 +108,12 @@ def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail):
     ops = [first.parts[0]]
     for i in range(count):
         has_up = i + 1 < count
-        # Prepare X for W1(i+1), while reducing W2(i-2) if available.
-        # These two actions must precede the reuse of nx and partial.
-        if has_up or i >= 2:
-            ops.append(
-                boundary(
-                    pair, exchange, res, x, partial, update, out, i + 1 if has_up else None, i - 2 if i >= 2 else None
-                )
-            )
+        # In the trial, scan i drains partial i-2 and writes partial i-1
+        # into the opposite slot. Only the current scan needs normalized X.
+        entry = i + 1 if has_up and edges != "both" else None
+        exit_index = i - 2 if i >= 2 and not edges else None
+        if entry is not None or exit_index is not None:
+            ops.append(boundary(pair, exchange, res, x, partial, update, out, entry, exit_index))
         # W1(0) and W2(count-1) are both bound to slot zero. Subsequent
         # W1 writes opposite the active scan input, and W2 reads opposite
         # the active scan output. No intra-scan dependency crosses slots.
@@ -115,14 +122,18 @@ def bind(pair, exchange, res, out, rows, *, metadata, cache, table, tail):
         side = copy(stage)
         side.overlay = Overlay(
             pair,
-            [x, nx, projected[1 - wi], mixed[1 - wo], partial],
+            [x, nx, projected[1 - wi], mixed[1 - wo], partials[(i - 1) % len(partials)]],
             gate=True,
             tail=tail,
             rolling=(i, count),
         )
+        if edges == "both" and has_up:
+            side.overlay.entry = res, pair.decode.wide.gamma, stage.params
+        if edges and i >= 2:
+            side.overlay.exit = i - 2, partials[(i - 2) % 2], res, update, out
         ops.append(side.bind(projected[wi], mixed[wo], WINDOW, metadata=metadata, row_offset=i * WINDOW))
     # The last scan has written mixed[0] and W2(count-2). Flush its TP
-    # exit before the ordinary W2(count-1) overwrites the sole partial.
+    # exit before the ordinary W2(count-1) overwrites slot zero.
     ops.append(boundary(pair, exchange, res, x, partial, update, out, None, count - 2))
     ops.append(last.parts[2])
 

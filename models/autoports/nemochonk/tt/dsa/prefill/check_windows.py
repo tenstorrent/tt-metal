@@ -54,7 +54,7 @@ def check(mesh, ckpt, args):
 
     probe = None
 
-    def setup(n, control, *, six=False, rolling=False):
+    def setup(n, control, *, six=False, rolling=False, edges=None):
         nonlocal probe
         stage = DSA.from_decode(layer.stage)
         if control:
@@ -214,7 +214,16 @@ def check(mesh, ckpt, args):
                 from .overlay.rolling import bind
 
                 run, normalized, update = bind(
-                    pair, exchange, src, dst, n, metadata=meta, cache=cache, table=table, tail=args.roll_six
+                    pair,
+                    exchange,
+                    src,
+                    dst,
+                    n,
+                    metadata=meta,
+                    cache=cache,
+                    table=table,
+                    tail=args.roll_six,
+                    edges=edges,
                 )
             else:
                 run, normalized, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
@@ -257,7 +266,7 @@ def check(mesh, ckpt, args):
         with patch.object(adjacent, "bind", pair_probe.observe):
             variants = [setup(piece, True), setup(rows, False)]
     else:
-        variants = [setup(piece, True), setup(rows, False)]
+        variants = [setup(piece, True), setup(rows, False, rolling=bool(args.roll_edges))]
     if args.paired_chain:
         depth = 1 if DSA.short_chain else 3
         with patch.multiple(DSA, chain_relay=False, short_chain=False, relay_depth=depth):
@@ -273,7 +282,7 @@ def check(mesh, ckpt, args):
         with patch.object(kv_format, "KV_PHASE", True):
             sibling.append(setup(rows, False))
     if args.roll_six:
-        sibling.append(setup(rows, False, rolling=True))
+        sibling.append(setup(rows, False, rolling=True, edges=args.roll_edges))
     if args.paired_pack or args.paired_fold or args.paired_digits:
         attr = "pair_digits" if args.paired_digits else "fold_mask" if args.paired_fold else "pack_blend"
         with patch.object(DSA, attr, False):
@@ -525,7 +534,7 @@ def check(mesh, ckpt, args):
             elif args.paired_consume:
                 tests.append(("two consumers", rows))
             elif args.roll_six:
-                tests.append(("rolling", rows))
+                tests.append((f"rolling {args.roll_edges}" if args.roll_edges else "rolling", rows))
             elif sibling:
                 tests.append(("streamed" if args.paired_down else "two movers", rows))
             if args.parts:
@@ -573,6 +582,7 @@ def main():
         choices=(0, 16, 24, 32, 40, 48, 56, 64, 80, 96),
         help="Compare rolling W1 and W2 with the baseline, starting W1 this many relay blocks from the end",
     )
+    p.add_argument("--roll-edges", choices=("exit", "both"), help="Compare fused boundaries against --roll-six")
     p.add_argument("--gate-six", action="store_true", help="Wait for the index pilot before starting projections")
     p.add_argument("--six-core", action="store_true", help="Probe two projections on idle attention workers")
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
@@ -888,6 +898,12 @@ def main():
         or DSA.long_shards
     ):
         p.error("--paired-consume needs --four-consume on the standard BF16 T4096 layout without other probes")
+    if args.roll_edges and (
+        not args.roll_six
+        or args.rows != 4096
+        or any(value for key, value in vars(args).items() if key.startswith("paired_"))
+    ):
+        p.error("--roll-edges requires --roll-six on T4096 with no paired probes")
     if args.roll_six and (
         args.paired_down
         or args.paired_scatter

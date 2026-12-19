@@ -1273,6 +1273,16 @@ def bind(
         assert tokens == 512 and queries == 8 and shards == 6 and n == 96
         extra_kernels, extra_cbs, extra_tensors = overlay.fragment(shared)
         cbs.extend(extra_cbs)
+        if overlay.entry:
+            assert overlay.gate
+            joined = staging.merge(ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in overlay.spare]))
+            sems[11] = ttnn.SemaphoreDescriptor(11, ttnn.CoreType.WORKER, joined, 0)
+        if overlay.exit:
+            assert own_queries and exchange and overlay.gate
+            receive, buffers, work = overlay.receiver(exchange, cfg)
+            extra_kernels.extend(receive)
+            cbs.extend(buffers)
+            extra_tensors.extend(work)
         if overlay.gate:
             assert not (relay_pilot or dual_ring) and len(loaders) == len(overlay.spare) == shards
             assert len(sems) == 13 and multicast_index and shared_tiles

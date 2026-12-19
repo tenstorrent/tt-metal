@@ -44,13 +44,14 @@ def read(lines):
     (other,) = labels - {"candidate"}
     if other == "control":
         raise ValueError("A separate control cannot substitute for the paired variant")
-    # In the KV phase and rolling comparisons only, the new layout is
+    # In the KV phase and rolling comparisons, the new layout is
     # instantiated second. All other pairs disable an option in the sibling.
-    old, new = ("candidate", other) if other in {"KV phase", "rolling"} else (other, "candidate")
+    rolling = other in {"rolling", "rolling exit", "rolling both"}
+    old, new = ("candidate", other) if other == "KV phase" or rolling else (other, "candidate")
     required = VALID
     if other in {"ordinary W1", "serial first"}:
         required = VALID | {255, 256, 640, 641, 3712, 3713}
-    if other == "rolling":
+    if rolling:
         required = VALID | {3584, 3968}
     for p, row in times.items():
         if (

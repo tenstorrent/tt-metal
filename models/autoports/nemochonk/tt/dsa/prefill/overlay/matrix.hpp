@@ -22,7 +22,11 @@ template <
 static inline void project() {
     constexpr uint32_t m = 2;
     constexpr uint32_t input_tiles = Input == 48 ? 32 : 96;
+#ifdef DSA_SPARE_ENTRY
+    constexpr uint32_t output_tiles = 6;
+#else
     constexpr uint32_t output_tiles = Output == 51 ? 16 : 24;
+#endif
     static_assert(input_tiles % K == 0 && 192 % (m * K) == 0 && output_tiles % (m * Cols) == 0);
     for (uint32_t panel = 0; panel < 4 * 8; ++panel) {
         fast_tilize_init<true>(Input, K, Tiled);

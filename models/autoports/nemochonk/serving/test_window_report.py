@@ -32,6 +32,13 @@ class WindowReport(unittest.TestCase):
         for rows in (lines("KV phase"), lines("rolling", (3584, 3968))):
             self.assertEqual(read(rows)[1], {4096: -1.0, 12288: -3.0})
 
+    def test_rolling_boundary_work(self):
+        for name in ("rolling exit", "rolling both"):
+            self.assertEqual(read(lines(name, (3584, 3968))), (name, {4096: -1.0, 12288: -3.0}))
+            for missing in ((), (3584,), (3968,)):
+                with self.assertRaises(ValueError):
+                    read(lines(name, missing))
+
     def test_reject_unverified_comparisons(self):
         data = lines()
         for i in range(len(data)):
