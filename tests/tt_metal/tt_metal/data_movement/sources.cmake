@@ -42,5 +42,6 @@ set(UNIT_TESTS_DATA_MOVEMENT_SRC
     quasar_examples/quasar_addrgen/test_quasar_rocc_separator.cpp
     quasar_examples/quasar_im2col/test_im2col_example.cpp
     quasar_examples/quasar_idma/test_idma_example.cpp
+    quasar_idma_perf/test_quasar_idma_perf.cpp
     quasar_narrow_row/test_pack_untilize_narrow_row.cpp
 )
