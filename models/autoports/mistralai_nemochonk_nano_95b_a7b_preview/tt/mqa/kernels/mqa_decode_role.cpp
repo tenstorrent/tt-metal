@@ -506,20 +506,34 @@ void kernel_main() {
             l1copy(cbase + K_SELR * 2048, cbase + K_ONES * 2048, 2048);
         }
         noc_async_read_barrier();
-        if constexpr (KRING) {  // this core's page-table entries (j = g + i G), the row read 4 KB at a time
-            const uint32_t tmp = stage + 4096;
+        if constexpr (KRING) {
+            // this core's page-table entries (j = g + i G) up to the user's block (pos in stage): the row read in halves
+            // of the key ring (free until pass 1), the next half in flight while this one is picked
+            constexpr uint32_t PCH = KR * KBY / 8;  // entries per half ring
+            static_assert(PCH % G == 0, "page-table chunk: a multiple of G entries");
+            const uint32_t ring = dm(o_keys);
             volatile tt_l1_ptr pt_t* ptl = reinterpret_cast<volatile tt_l1_ptr pt_t*>(dm(o_pt));
-            const uint32_t nent = ptb / 4;
-            for (uint32_t e0 = 0; e0 < nent; e0 += 1024) {
-                const uint32_t ne = (nent - e0) < 1024 ? (nent - e0) : 1024;
-                noc_async_read(ptg.get_noc_addr(u, e0 * 4), tmp, ne * 4);
+            invalidate_l1_cache();
+            const int32_t tp = static_cast<int32_t>(L1W(stage)[u]);
+            const uint32_t need = tp >= 0 ? (static_cast<uint32_t>(tp) / BLK + G) / G * G : G;
+            const uint32_t nent = (ptb / 4) < need ? (ptb / 4) : need;
+            const uint32_t nch = (nent + PCH - 1) / PCH;
+            auto issue = [&](uint32_t c) {
+                const uint32_t ne = (nent - c * PCH) < PCH ? (nent - c * PCH) : PCH;
+                noc_async_read(ptg.get_noc_addr(u, c * PCH * 4), ring + (c & 1) * PCH * 4, ne * 4);
+            };
+            issue(0);
+            for (uint32_t c = 0; c < nch; ++c) {
                 noc_async_read_barrier();
+                if (c + 1 < nch) issue(c + 1);
                 invalidate_l1_cache();
-                volatile tt_l1_ptr uint32_t* src = L1W(tmp);
-                for (uint32_t e = g; e < ne; e += G) {  // e0 is a multiple of 1024, so of G
-                    ptl[(e0 + e) / G] = (pt_t)src[e];
+                volatile tt_l1_ptr uint32_t* src = L1W(ring + (c & 1) * PCH * 4);
+                const uint32_t ne = (nent - c * PCH) < PCH ? (nent - c * PCH) : PCH;
+                for (uint32_t e = g; e < ne; e += G) {  // c * PCH is a multiple of G
+                    ptl[(c * PCH + e) / G] = (pt_t)src[e];
                 }
             }
+            noc_async_read_barrier();
         }
         constexpr uint16_t ONE = 0x3F80;  // bf16 1.0
         auto set1 = [&](uint32_t tile, uint32_t r, uint32_t c) { L1H(cbase + tile * 2048 + tofs(r, c, 2))[0] = ONE; };

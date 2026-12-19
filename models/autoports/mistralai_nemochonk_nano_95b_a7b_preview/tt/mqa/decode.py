@@ -40,6 +40,7 @@ COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_comm
 TOPK = 2048
 SELCAP = 2048
 KRING_KEYS = 8192  # kring: ring bytes / 2 (16 KB: 8192 16-bit / 4096 sel24 keys, B=16 G=2 32K without a spill)
+KRING_KEYS_B1 = 16384  # batch 1 (fused 1M margin ~190 KB): 32 KB, G=32 at 1M (8192 keys per core) without a spill
 MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
 N_CONST = 26
 N_IN = 11
@@ -274,7 +275,7 @@ class MQADecode:
             raise ValueError("NEMO_MQA_EXP=sel24 is not built with spec / nsplit")
         self.kby = 4 if self.sel24 else 2  # bytes per key
         # ring: NEMO_MQA_KL1 16-bit keys' bytes (32 KB) -> KL1 keys of kby bytes (tests: spill at short ctx)
-        self.kl1 = int(os.environ.get("NEMO_MQA_KL1", KRING_KEYS)) * 2 // self.kby
+        self.kl1 = int(os.environ.get("NEMO_MQA_KL1", KRING_KEYS_B1 if batch == 1 else KRING_KEYS)) * 2 // self.kby
         assert self.kl1 >= 1024 and self.kl1 & (self.kl1 - 1) == 0, f"ring {self.kl1} keys: a power of two >= 1024"
         self.kspill = self.kring and self.keycap > self.kl1
         if debug or self.kspill:
