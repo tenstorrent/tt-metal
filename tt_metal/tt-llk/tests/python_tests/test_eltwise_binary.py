@@ -22,6 +22,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    MathFidelity,
     MathOperation,
     PerfRunType,
     Transpose,
@@ -50,6 +51,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     PER_OPERAND_SRC_FORMATS,
+    PER_TILE_RECONFIG,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -105,6 +107,9 @@ MIXED_FP32_ADD_ATOL = 2**-9
 MIXED_INPUT_FORMATS_B = list(
     dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
 )
+# Pairs that also reconfigure both sources before every tile, as groupnorm/layernorm/sdpa call
+# reconfig_data_format(srca, srcb) between ops on Float16_b/Bfp8_b operands.
+PER_TILE_RECONFIG_FORMATS = MIXED_INPUT_FORMATS[:2]
 
 
 def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
@@ -150,6 +155,13 @@ def get_mixed_math_fidelities(formats, mathop):
         get_valid_math_fidelities(formats_B, mathop)
     )
     return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
+
+
+def get_per_tile_reconfig(formats, math_fidelity):
+    """The reconfig writes formats only, so one fidelity covers it; LoFi leaves it least hidden."""
+    if formats in PER_TILE_RECONFIG_FORMATS and math_fidelity == MathFidelity.LoFi:
+        return [False, True]
+    return [False]
 
 
 def get_eltwise_binary_math_ops(formats, *, is_perf=False):
@@ -378,6 +390,7 @@ def _run_eltwise_binary_test(
     *,
     tile_dimensions_B=None,
     srcb_bf16_round_bits=False,
+    per_tile_reconfig=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -555,7 +568,8 @@ def _run_eltwise_binary_test(
             # the same column as the Quasar side.
             ENABLE_DIRECT_INDEXING(False),
         ]
-        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else []),
+        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else [])
+        + [PER_TILE_RECONFIG(per_tile_reconfig)],
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -698,6 +712,7 @@ def test_eltwise_binary(
         existing_dimensions=[[256, 32]],
     ),
     acc_to_dest=get_eltwise_binary_acc_to_dest,
+    per_tile_reconfig=get_per_tile_reconfig,
 )
 def test_eltwise_binary_mixed_formats(
     dest_acc,
@@ -709,6 +724,7 @@ def test_eltwise_binary_mixed_formats(
     input_dimensions,
     tile_dimensions,
     acc_to_dest,
+    per_tile_reconfig,
 ):
     _run_eltwise_binary_test(
         dest_acc,
@@ -722,6 +738,7 @@ def test_eltwise_binary_mixed_formats(
         input_dimensions,
         tile_dimensions,
         acc_to_dest,
+        per_tile_reconfig=per_tile_reconfig,
     )
 
 
