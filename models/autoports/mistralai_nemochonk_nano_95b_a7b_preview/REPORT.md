@@ -392,6 +392,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   instead of waiting 25 min for the stall killer, and removed the 64 mini-swe-agent containers my two swe100 runs had
   left. Assigned to the MQA prefill agent: confirm, bound the shapes (bucketed gather lengths), and add a test over
   many prefix lengths that L1_SMALL stays bounded.
+- ~15:3xZ Fused B=16 MQA + qlnx is the default again (4b8462ea28b), after mqaf16_e4 (rc=0):
+  - teacher-forced vs interim: KL mean 0.00114, max 0.0184, top-1 317/320;
+  - bit-identical to the forced-qlnx run of mqaf16_e3; the inactive-row checks pass;
+  - host-sampled, async-readback soaks of both hung served logs: rc_served's 1649 decodes, 9 end-state sweeps, +3000
+    and +1500 mixed-sampling steps; rc_served2's 9175 decodes, +1000, +500. No hang.
+  B=16 decode at 2800-7000 tokens: 16.66 vs interim 19.60 ms/step (rc_decode3). To opt out: NEMO_MQA_EXP=noqlnx
+  (fused without qlnx) or NEMO_DECODE_MQA=interim. The next served run (API + swe100 at the L1_SMALL fix) is its first
+  served run.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
