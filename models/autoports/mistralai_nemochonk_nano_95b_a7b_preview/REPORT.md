@@ -528,6 +528,19 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     - B (prefetch the next mixer's weights during the tail): <= -0.27 ms, ~-0.18 realistic, 12-14 h, blocked by L1
       (bucket-1 residents 318.2 of 320 KB).
   - The b1/32K DRAM-util figure in the status line (5.584 ms) predates these and is remeasured at the final config.
+- 22:2xZ rc_served6 (245c657479b, interim B=16) results so far:
+  - API: 12/22, the same waived class.
+  - swe100 complete (96 trajectories from rc_served5 + 4 here; graded 100):
+    - raw 79.0% (79/100), 95% CI [70.0, 85.8];
+    - strict audited 54.0% (54/100), [44.3, 63.4]. The strict score fails all 25 flagged solves, nearly all for
+      "git other-ref lookup" (`git log --all`).
+    - A triage of what those lookups actually showed (future fix commits or not) is running.
+    - By level, raw: <15 min 31/39; 15 min-1 h 44/52; 1-4 h 4/8; >4 h 0/1.
+    - Median 18 model calls and 14.0K output tokens per task; agent wall 0.72 h for the last part; grading 11 min.
+  - Host sampling: 15,687 host-sampled decode steps, all in the API phase (penalties and logprobs tests take the
+    host path by design). 0 in swe100 (104K device steps) and so far in Terminal-Bench.
+  - L1_SMALL in serving: 20224 B allocated, largest free 4352, unchanged across the run (the generator's logging).
+  - Now running: tb41-poc, then tbsci-poc.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
