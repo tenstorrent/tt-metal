@@ -52,3 +52,4 @@
 | RED2 default flip (lead approved; =0 restores); A.6 closed as not done at its -0.006 ms/step bound | 0.1 | 0.1 | - |
 | moe_final3 readout (FINAL2 fixed: experts start -1.5 us, but reads done +0.5, whole step +0.005 ms: no gain, not flipped) | 0.2 | 0.2 | experts phase paced by ring + compute, not its start |
 | moe_upush readout (A.1: -0.65 us stage, -0.010 ms/step, bit-identical); moe_w2up16 readout (B=16 +0.057 ms one pair, 1M build PASS, repeat queued) | 0.2 | 0.2 | UPUSH default flip proposed |
+| moe_w2up16b readout (B=16 W2UP_STAGE 17.655 vs 17.770 ms mean of 2 pairs, sha equal); default flips NCF_W2UP_STAGE + NEMO_MOE_UPUSH (lead approved) | 0.1 | 0.1 | all-flips re-measure next |

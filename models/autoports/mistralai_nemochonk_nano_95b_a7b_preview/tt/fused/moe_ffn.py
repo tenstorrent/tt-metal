@@ -222,10 +222,11 @@ class MoEFFN:
         # one link: the MoE red role holds the other (moe_link) for the program
         self.ccl = cc = all_gather(prog, ccl, hub)
 
-        # ---- options (default off until their device checks pass): NCF_W2UP_STAGE=1 w2up accumulates the W2s K part
-        # before rn lands (kmajor + stage); NCF_GATE_KSPLIT=1 J_gate split over K on 2 x ng cores (partial planes
-        # summed by the routers, MoEDecode gate_parts=2)
-        w2up_stage = os.environ.get("NCF_W2UP_STAGE", "0") == "1"
+        # ---- options: NCF_W2UP_STAGE (default on, =0 restores) w2up accumulates the W2s K part before rn lands
+        # (kmajor + stage; logits sha equal at B=1 and B=16; B=1 -0.053 ms/step (moe_final2), B=16 three alternating
+        # pairs +0.057 / -0.173 / -0.058 ms (moe_w2up16, moe_w2up16b)); NCF_GATE_KSPLIT=1 (opt-in) J_gate split over K
+        # on 2 x ng cores (partial planes summed by the routers, MoEDecode gate_parts=2)
+        w2up_stage = os.environ.get("NCF_W2UP_STAGE", "1") == "1"
         GP = 2 if os.environ.get("NCF_GATE_KSPLIT", "0") == "1" else 1
         self.options = dict(w2up_stage=w2up_stage, gate_parts=GP)
 

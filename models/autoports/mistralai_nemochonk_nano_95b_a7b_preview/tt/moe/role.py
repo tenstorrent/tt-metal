@@ -85,10 +85,11 @@ FINAL2 = os.environ.get("NEMO_MOE_FINAL2", "0") == "1"
 # computed in each norm pass's DEST slot (no rs pack / unpack pass). In-step B=1 (moe_b1head): acc landed -> rn 4.3 us.
 # moe_tail1: bit-identical (z and whole-step logits sha), -0.96 us/program, -0.019 ms/step.
 RED2 = os.environ.get("NEMO_MOE_RED2", "1") == "1"
-# Expert weights pushed per unit (opt-in, NEMO_MOE_UPUSH=1): the reader reads each expert's units on their own
-# transaction ids and pushes each unit as it lands; the TRISCs start an expert's W1 on its first unit. In-step B=1
+# Expert weights pushed per unit (default on, NEMO_MOE_UPUSH=0 restores): the reader reads each expert's units on
+# their own transaction ids and pushes each unit as it lands; the TRISCs start an expert's W1 on its first unit. In-step B=1
 # (moe_b1head): the last expert's compute starts only after its whole 104 KB block (drain 1.7 us after reads done).
-UPUSH = os.environ.get("NEMO_MOE_UPUSH", "0") == "1"
+# moe_upush: bit-identical (B=1 and B=16 z sha, logits sha), B=1 -0.010 ms/step; U = 1 at B=16 (same pushes).
+UPUSH = os.environ.get("NEMO_MOE_UPUSH", "1") == "1"
 UPUSH_DEFINES = [("MOE_UPUSH", "1")] if UPUSH else []
 
 
