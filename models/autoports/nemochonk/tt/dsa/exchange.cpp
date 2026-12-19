@@ -36,7 +36,7 @@ void kernel_main() {
         constexpr uint32_t bytes = 1024;
         const auto dst = buf + 1024;
 #endif
-        const auto src = buf + 2048;
+        auto src = buf + 2048;
         auto broadcast = [&](uint32_t xy, bool data) {
             const auto packet = safe_get_noc_addr(xy >> 16, xy & 65535, dst, 0);
             const auto ack = safe_get_noc_addr(xy >> 16, xy & 65535, data ? get_semaphore(TP_ARRIVED) : entry, 0);
@@ -71,16 +71,35 @@ void kernel_main() {
             broadcast(target, true);
         }
 #else
+#if NEMO_TP_PACKETS == 2
+        // Each packet occupies a distinct, immutable sender slot.
+        // Issue all local writes, then release their targets together.
+        for (uint32_t i = 0; i < 16; ++i) {
+            noc_async_write(src + i * bytes, at(peer(16 * rank + i), dst), bytes);
+        }
+        noc_async_write_barrier();
+        for (uint32_t i = 0; i < 16; ++i) {
+            signal(peer(16 * rank + i), TP_ARRIVED);
+        }
+#endif
         for (uint32_t i = 0; i < 16; ++i) {
             const auto target = peer(16 * rank + i);
+#ifdef NEMO_TP_PACKETS
+            src = buf + 2048 + i * bytes;
+#else
             for (uint32_t j = 0; j < 4; ++j) {
                 noc_async_read(at(peer(4 * i + j), buf), src + 256 * j, 256);
             }
             noc_async_read_barrier();
+#endif
+#if NEMO_TP_PACKETS != 2
             noc_async_write(src, at(target, dst), 1024);
+#endif
             broadcast(target, true);
+#if NEMO_TP_PACKETS != 2
             noc_async_write_barrier();
             signal(target, TP_ARRIVED);
+#endif
         }
         noc_async_atomic_barrier();
 #endif

@@ -54,6 +54,7 @@ def bind(
     key_network=0,
     prefetch_keys=0,
     tp_history=0,
+    tp_packets=0,
     key_burst=1,
     key_wave=1,
     log_key_vc=False,
@@ -220,6 +221,10 @@ def bind(
         assert not (cache.TILED_INDEX or prefetch_keys or key_vc is not None)
         assert ik_cache.shape[-2] % block_size == 0
         cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
+    if tp_packets:
+        assert requested_index_mode == "tp_bitmap_pad" and padded_bitmap and bitmap and tp_digits and prefix
+        assert batch == groups == 1 and tp_packets in (1, 2)
+        cache_options.append(("NEMO_TP_PACKETS", str(tp_packets)))
     if tp_history:
         assert requested_index_mode == "tp_bitmap_pad" and padded_bitmap and bitmap and tp_digits
         assert index_mode == "tp_shared" and dual and digits and query_group == 8
@@ -321,7 +326,7 @@ def bind(
         else:
             assert batch == 1 and groups == 1
         returns = [packed(boundary), q, y] if heads else []
-        exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns, batch=batch)
+        exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns, batch=batch, packets=tp_packets)
         combined = cores.merge(exchange.cores)
         cbs.append(cb(49, 8 if heads else 2 if owners else 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))

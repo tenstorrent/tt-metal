@@ -40,6 +40,7 @@ class Attention:
     key_network = 0
     prefetch_keys = 0
     tp_history = 0
+    tp_packets = 0
     key_burst = 1
     key_wave = 1
     scan_trial = 0
@@ -174,6 +175,7 @@ class Attention:
             key_network=self.key_network,
             prefetch_keys=8 if overlap else self.prefetch_keys,
             tp_history=self.tp_history,
+            tp_packets=self.tp_packets,
             key_burst=self.key_burst,
             key_wave=self.key_wave,
             scan_trial=self.scan_trial,

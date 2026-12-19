@@ -18,6 +18,7 @@ class Compare(unittest.TestCase):
         for mode, n, c in [
             ("keys", 1, 1048576),
             ("tp_history", 1, 1048576),
+            ("tp_packets", 1, 1048576),
             ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
             ("dsa_tall", 16, 32768),
@@ -42,6 +43,7 @@ class Compare(unittest.TestCase):
                 SimpleNamespace(
                     key_network=0,
                     tp_history=0,
+                    tp_packets=0,
                     pull_exchange=None,
                     projection_vc=0,
                     histogram=0,

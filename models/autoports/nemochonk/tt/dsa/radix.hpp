@@ -250,7 +250,14 @@ inline void distribute(
     constexpr uint32_t prefix = 10, sent = 8;
     auto& row = epoch.row;
     auto& column = epoch.column;
+#ifdef NEMO_TP_PACKETS
+    // Only the final pass delivers 32 gather IDs per worker.
+    if (!share) {
+        epoch.next_column += ROWS;
+    }
+#else
     epoch.next_column += ROWS;
+#endif
     const auto goal = SIDE + epoch.next_column;
 #else
     constexpr uint32_t prefix = 12, sent = 14, goal = ROWS;
@@ -376,12 +383,28 @@ inline void distribute(
                 chronological<2>(staging, n);
             }
         }
+#ifdef NEMO_TP_PACKETS
+        // The gather destination is now one contiguous range on the
+        // fabric worker. Offsets are in ordered (key, position) pairs.
+        // The staging address already matches the low six address bits.
+        static_assert(N == 64 && ROWS == 32 && TOPK == 2048);
+        static_assert(2048 + 8 * TOPK <= 16 * 2048);
+        if (n) {
+            const auto sender = get_arg_val<uint32_t>(68);
+            noc_async_write(staging, at(sender, block + 2048 + offset * 8), n * 8);
+            noc_async_write_barrier();
+        }
+        // Each writer signals TP_READY after returning. All 64 of
+        // those increments precede the first local or remote packet.
+        return;
+#else
         for (uint32_t i = 0; i < n;) {
             const auto j = offset + i;
             const uint32_t chunk = n - i < 32 - j % 32 ? n - i : 32 - j % 32;
             noc_async_write(staging + 8 * i, at(peer(j / 32), block + (j % 32) * 8), chunk * 8);
             i += chunk;
         }
+#endif
     } else
 #endif
     {

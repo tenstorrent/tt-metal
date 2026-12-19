@@ -15,8 +15,9 @@ class Exchange:
     fwd_hops = 2
     bwd_hops = 1
 
-    def __init__(self, mesh, core, peers, *, owners=False, returns=(), batch=1):
+    def __init__(self, mesh, core, peers, *, owners=False, returns=(), batch=1, packets=0):
         self.owners = owners
+        self.packets = packets
         self.returns = returns
         self.batch = batch
         self.mesh_device = mesh
@@ -37,6 +38,9 @@ class Exchange:
             *self.returns,
         ]
         defines = [("OWNER_INDEX", "1")] if self.owners else []
+        if self.packets:
+            assert self.packets in (1, 2) and not self.owners and not self.returns and self.batch == 1
+            defines.append(("NEMO_TP_PACKETS", str(self.packets)))
         if self.returns:
             defines = [("PARALLEL_USERS", "1")] if self.batch == 16 else []
         sender = ttnn.KernelDescriptor(

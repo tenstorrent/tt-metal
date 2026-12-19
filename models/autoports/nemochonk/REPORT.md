@@ -1,4 +1,4 @@
-Current item: Correct worker capacity in auxiliary B2, B4 and B8 timing | Started 2026-12-19T02:30:21Z | Next: Measure the directly assembled 1M attention packets | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Validate the TP shortlist packet layout and semaphore counts | Started 2026-12-19T02:30:44Z | Next: Analyze release B1 and B16 and profile host gaps | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2073,3 +2073,20 @@ measured rows. Keep the arena check unchanged. Estimate .02 h
 to fix, .08 h to rerun. 1797647231 same revision, 92 s, all
 504 layer checks passed, minimum PCC .9998723, maximum relative
 residual error 1.41345%, outputs equal across four chips.
+
+02:31 UTC. 1797647389 and 1797647409 47a3c855e2 (20+21 s)
+had the same worker-capacity error before the corrected
+commit 665d4ae4c6. All three requeued, initial fix .009 h.
+Direct shortlist transfer implemented in .031 h through
+mocked sender verification. All 4096 partitions per mode,
+including each possible single worker owning 2048, passed
+ASan/UBSan on address arithmetic, complete single ownership,
+32-bit slot alignment, source bounds, rank routing, both
+broadcast and local release. The local wave writes into
+16 distinct CB slots. Even the one-worker extreme is
+exactly 16384 B, within a single burst. Each writer drains
+before signaling TP_READY. The final gather still waits for
+32 positions. The TP path omits one local prefix credit
+epoch since it has no initial gather. Check via paired full
+replay before retaining. SWE-100 queue follows conversation
+checks and the intermediate profile reruns.
