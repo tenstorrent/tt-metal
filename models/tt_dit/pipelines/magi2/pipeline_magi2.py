@@ -23,6 +23,7 @@ Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `refiner/`, `tex
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -41,6 +42,7 @@ from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransform
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
+from ...utils.dbcache import DBCacheConfig
 from .conditioning_magi2 import (
     Wan22ImageEncoder,
     ensure_figure_tokens,
@@ -50,6 +52,7 @@ from .conditioning_magi2 import (
     preprocess_image,
     special_tokens,
 )
+from .step_cache_magi2 import PreviewCacheConfig, PreviewStepCache
 
 # inference_engine.DEFAULT_NEGATIVE_PROMPT (use_negative_prompt is on in configs/magi2_preview.json).
 NEGATIVE_PROMPT = (
@@ -116,6 +119,20 @@ class Magi2Config:
     # 112,640 rows per sequence with a 4,096-row prompt) and not 18; 14 leaves room for the 8,192-row prompt bucket.
     # That is 26 original-size 16:9 images (30 x 56).
     ref_max_tokens: int = 14 * (1 + 56 * 56)
+    # Step caching of the preview DiT (DBCache: skip the middle layers on steps whose first layer barely changed its
+    # output); None: every step computes every layer. Lossy.
+    preview_cache: PreviewCacheConfig | None = None
+    # A guidance interval: the unconditional (negative prompt) sequence runs on the first `uncond_warmup` steps and then
+    # on every `uncond_interval`-th step; the other steps run the conditional sequence alone and reuse the last
+    # unconditional output. 1: every step (the reference). Lossy; with a step cache each sequence has its own, whose
+    # warmup and caps count that sequence's forwards. Keeps both sequences' device state (more DRAM).
+    uncond_interval: int = 1
+    uncond_warmup: int = 0
+
+    def runs_uncond(self, step: int) -> bool:
+        """Whether preview step `step` (from 0) runs the unconditional sequence."""
+        i, w = self.uncond_interval, self.uncond_warmup
+        return i <= 1 or step < w or (step - w) % i == 0
 
 
 @dataclass
@@ -152,6 +169,44 @@ class Magi2RefinerConfig:
     # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
     # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
     equal_layouts: bool = False
+    # the unconditional forward on the first `uncond_steps` steps only, the later ones reusing its last output; 0: none
+    # (no guidance, one forward a step); None: every step (the reference). Lossy.
+    uncond_steps: int | None = None
+
+
+def _cached(threshold: float, warmup: int, run: int) -> PreviewCacheConfig:
+    """Preview step caching: layer 0 always computed, the last residual reused (no TaylorSeer: it extrapolates
+    badly on MAGI-2), at most `run` cached steps in a row after `warmup` computed ones."""
+    return PreviewCacheConfig(DBCacheConfig(Fn_compute_blocks=1, Bn_compute_blocks=0, residual_diff_threshold=threshold,
+                                            max_warmup_steps=warmup, max_continuous_cached_steps=run,
+                                            taylorseer_order=0))  # fmt: skip
+
+
+# Lossy speed presets (Magi2Pipeline `speed_preset`): per preset and mode ("t2v": no reference images, "i2v": with
+# them) the Magi2Config fields and, under "refiner", the Magi2RefinerConfig fields they set. The refiner's
+# unconditional forward changes its output little (guidance 2.0: PSNR 39 dB against the reference refiner); preview
+# caching computes 45 (fast) or 39 (fastest) of the 100 steps. Measured in models/tt_dit/models/Magi2.md.
+SPEED_PRESETS: dict[str, dict[str, dict]] = {
+    "fast": {
+        mode: {"preview_cache": _cached(0.05, 10, 2), "refiner": {"uncond_steps": 0}} for mode in ("t2v", "i2v")
+    },
+    "fastest": {
+        mode: {"preview_cache": _cached(0.05, 10, 3), "refiner": {"uncond_steps": 0, "num_inference_steps": 3}}
+        for mode in ("t2v", "i2v")
+    },
+}
+
+
+def preset_configs(config: Magi2Config, refiner_config: Magi2RefinerConfig, preset: str | None, mode: str
+                   ) -> tuple[Magi2Config, Magi2RefinerConfig]:  # fmt: skip
+    """`config` and `refiner_config` with speed preset `preset` (None: unchanged) for `mode` ("t2v" or "i2v")."""
+    if preset is None:
+        return config, refiner_config
+    if preset not in SPEED_PRESETS:
+        raise ValueError(f"unknown speed preset {preset!r}: {sorted(SPEED_PRESETS)}")
+    fields = dict(SPEED_PRESETS[preset][mode])
+    refiner = fields.pop("refiner", {})
+    return dataclasses.replace(config, **fields), dataclasses.replace(refiner_config, **refiner)
 
 
 def zero_snr_sigmas(
@@ -219,13 +274,17 @@ class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
                  preview_cache_dir: str | None = None, refiner_cache_dir: str | None = None,
-                 low_precision: bool = False, trace: bool = False):  # fmt: skip
+                 low_precision: bool = False, trace: bool = False, speed_preset: str | None = None):  # fmt: skip
         """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on it too (tensor-parallel along
         axis 1, the rows replicas). `text_encoder_dir` overrides `<checkpoint_dir>/text_encoder` (qwen36 derives the
         model name from the directory name).
         `preview_cache_dir` / `refiner_cache_dir`: the DiTs' tensor caches (see load_transformer / load_refiner).
         `low_precision`: the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`:
-        the preview DiT's layers run as a captured trace."""
+        the preview DiT's layers run as a captured trace. `speed_preset`: a lossy speed preset of SPEED_PRESETS
+        ("fast", "fastest"; None: off), applied per call for its mode (with or without reference images)."""
+        if speed_preset is not None and speed_preset not in SPEED_PRESETS:
+            raise ValueError(f"unknown speed preset {speed_preset!r}: {sorted(SPEED_PRESETS)}")
+        self.speed_preset = speed_preset
         self.mesh_device = mesh_device
         self.checkpoint_dir = checkpoint_dir
         self.config = config or Magi2Config()
@@ -407,37 +466,74 @@ class Magi2Pipeline:
             # one layout for both (the uncond reserves the cond's text rows): one set of the ring attention's buffers
             seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw,
                                        equal_layouts=True)  # fmt: skip
-            pair = PreviewSequencePair(*seqs, release_parts=True)
+            # steps without the unconditional sequence run the conditional one alone (its own device state and rows)
+            cond_alone = any(not c.runs_uncond(i) for i in range(steps))
+            pair = PreviewSequencePair(*seqs, release_parts=not cond_alone)
             text_rows = model.prepare_run_text(pair, (text, null_text), special)
+            cond_rows = model.prepare_run_text(seqs[0], [text], special) if cond_alone else None
             self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
                                  text_tokens=[x.shape[0] for x in (text, null_text)])  # fmt: skip
             logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
                         f"{seqs[0].n_ref} of them for {len(ref_hw)} reference images")  # fmt: skip
 
+            caches = {}  # step caches by the sequence run: "pair" (CFG pair) and "cond" (the conditional one alone)
+            if c.preview_cache is not None:  # their buffers before the run's transient ones
+                for key, seq in (("pair", pair), ("cond", seqs[0] if cond_alone else None)):
+                    if seq is not None:
+                        caches[key] = PreviewStepCache(c.preview_cache, len(model.block.layers))
+                        caches[key].begin(model, seq)
+            forwards, uncond = {"pair": 0, "cond": 0}, None
             v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
             set_flow_timesteps(v_sched, steps, c.shift)
             set_flow_timesteps(a_sched, steps, c.shift)
             t0 = time.time()
             self.timings["preview_setup_s"] = t0 - t_setup  # host work and queued uploads (no sync)
-            for i, t in enumerate(v_sched.timesteps):
-                tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens)
-                v = vu + c.video_guidance * (vc - vu)
-                a = au + c.audio_guidance * (ac - au)
-                v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
-                latent = v_sched.step(v, t, latent, return_dict=False)[0]
-                audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
-                if self.step_callback is not None:  # tests: the step's velocity and latent
-                    self.step_callback(i, v, latent)
-                if i == 0:
-                    self.timings["preview_first_step_s"] = time.time() - t0
-                logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            try:
+                for i, t in enumerate(v_sched.timesteps):
+                    tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+                    key = "pair" if c.runs_uncond(i) else "cond"
+                    forwards[key] += 1
+                    cache = caches.get(key)
+                    if key == "pair":
+                        (vc, ac), uncond = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
+                                                             step_cache=cache)  # fmt: skip
+                    else:
+                        vc, ac = model.forward(seqs[0], cond_rows, tv, audio[0], float(t), ref_tokens,
+                                               step_cache=cache)  # fmt: skip
+                    vu, au = uncond
+                    v = vu + c.video_guidance * (vc - vu)
+                    a = au + c.audio_guidance * (ac - au)
+                    v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
+                    latent = v_sched.step(v, t, latent, return_dict=False)[0]
+                    audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+                    if self.step_callback is not None:  # tests: the step's velocity and latent
+                        self.step_callback(i, v, latent)
+                    if i == 0:
+                        self.timings["preview_first_step_s"] = time.time() - t0
+                    tag = "" if key == "pair" else " (conditional only)"
+                    tag += " (cached)" if cache is not None and cache.cached[-1] else ""
+                    logger.info(f"step {i + 1}/{steps} t={int(t)}{tag}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            except BaseException:  # the step caches' buffers do not outlive the run (the models stay loaded)
+                ttnn.synchronize_device(self.mesh_device)
+                for cache in caches.values():
+                    cache.release()
+                raise
             model.release_trace()
             ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
-            if hasattr(text_rows, "release"):
-                text_rows.release()
-            else:
-                ttnn.deallocate(text_rows)
+            self.run_info["preview_forwards"] = forwards
+            for key, cache in caches.items():
+                summary = self.run_info.setdefault("preview_cache", {})[key] = cache.summary()
+                cache.release()
+                logger.info(f"preview step cache ({key}): {summary['computed']} of {summary['steps']} forwards "
+                            f"computed, cached {summary['cached_steps']}")  # fmt: skip
+            for rows in (text_rows, cond_rows):
+                if hasattr(rows, "release"):
+                    rows.release()
+                elif rows is not None:
+                    ttnn.deallocate(rows)
+            if cond_alone:  # the sequences' own device state (the pair's goes with it)
+                for seq in seqs:
+                    seq.release_device_state()
         model.release_run_buffers()
         release_pool(self.layout.ccl_manager)
         self.timings["preview_denoise_s"] = time.time() - t0
@@ -491,7 +587,12 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             # equal_layouts: the uncond reserves the cond's text rows where they are more (built once)
             null_rows = max(text_slots(text.shape[0]), text_slots(null_text.shape[0])) if rc.equal_layouts else None
-            seqs = [model.sequence(thw, text.shape[0]), model.sequence(thw, null_text.shape[0], null_rows)]
+            if rc.uncond_steps is not None and rc.uncond_steps < 0:
+                raise ValueError(f"refiner uncond_steps must be >= 0 or None, got {rc.uncond_steps}")
+            uncond_steps = steps if rc.uncond_steps is None else min(rc.uncond_steps, steps)
+            seqs = [model.sequence(thw, text.shape[0])]
+            if uncond_steps:
+                seqs.append(model.sequence(thw, null_text.shape[0], null_rows))
             t_seqs = time.time()
             text_rows = [model.prepare_text(s, t, blocks_only=True) for s, t in zip(seqs, (text, null_text))]
             ttnn.synchronize_device(self.mesh_device)  # the setup's device work in its own time, not the first step's
@@ -501,7 +602,8 @@ class Magi2Pipeline:
                         f"{t_seqs - t_noise:.2f}, text rows {t_end - t_seqs:.2f}")  # fmt: skip
             self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
                                  refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip
-            logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+            logger.info(f"refiner: latent {tuple(x.shape)}, {' / '.join(str(q.n) for q in seqs)} tokens (cond / "
+                        f"uncond), the uncond forward on {uncond_steps} of {steps} steps")  # fmt: skip
             sched = flow_unipc_scheduler(rc.shift)
             set_flow_timesteps(sched, steps, rc.shift)
             z = self.config.z_dim
@@ -510,13 +612,14 @@ class Magi2Pipeline:
             # buffers kept per shape (the attention's gathered K / V, about 1 GiB per chip a set; the collectives'
             # ping-pong buffers) then come in two sets, which do not fit beside the resident models. Then each
             # forward's set is freed after it (a device sync between the two forwards).
-            one_set = seqs[0].rows.rows_per_shard == seqs[1].rows.rows_per_shard
+            one_set = len({q.rows.rows_per_shard for q in seqs}) == 1
+            vu = None
             ccl = self.layout.ccl_manager
             for i, t in enumerate(sched.timesteps):
                 tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
                 # both forwards queued before the first download: no host round trip between them on the device
                 outs = []
-                for s, r in zip(seqs, text_rows):
+                for s, r in list(zip(seqs, text_rows))[: 2 if i < uncond_steps else 1]:
                     if one_set:
                         outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         continue
@@ -524,10 +627,11 @@ class Magi2Pipeline:
                         outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers freed here
                     release_pool(ccl)
-                vc, vu = (s.download_video(o, z) for s, o in zip(seqs, outs))
+                vc, *rest = (s.download_video(o, z) for s, o in zip(seqs, outs))
+                vu = rest[0] if rest else vu
                 for o in outs:
                     ttnn.deallocate(o)
-                v = vu + rc.video_guidance * (vc - vu)
+                v = vc if vu is None else vu + rc.video_guidance * (vc - vu)
                 v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
                 x = sched.step(v, t, x, return_dict=False)[0]
                 if i == 0:
@@ -655,6 +759,17 @@ class Magi2Pipeline:
         `images`: reference images (a path or image = <Figure 1>, or {"<Figure N>": path} or its JSON string); the
         prompt names them as <Figure N> and gets the reference hint. `timings["call_s"]` is the call's wall time
         (loads included)."""
+        if self.speed_preset is None:
+            return self._call(prompt, images=images, seed=seed, refine=refine, decode_audio=decode_audio)
+        mode = "i2v" if parse_images(images) else "t2v"
+        saved = self.config, self.refiner_config
+        self.config, self.refiner_config = preset_configs(*saved, self.speed_preset, mode)
+        try:
+            return self._call(prompt, images=images, seed=seed, refine=refine, decode_audio=decode_audio)
+        finally:
+            self.config, self.refiner_config = saved
+
+    def _call(self, prompt: str, *, images, seed: int, refine: bool, decode_audio: bool) -> dict:
         t_call = time.time()
         self.run_info = {}
         self.check_request(prompt, images)

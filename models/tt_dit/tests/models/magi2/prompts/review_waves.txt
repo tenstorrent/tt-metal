@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:Ocean waves crash against dark rocks at sunset, spray flying into the air.
+format_and_structure:A single continuous wide shot from a low angle, static camera, no cuts.
+narrative_and_emotional_design:Powerful and calm at once.
+visual_design:Photorealistic nature footage. Turquoise waves break on black volcanic rocks; white foam and spray catch orange sunset light; the horizon is level.
+audio_design:Deep rumbling waves and the hiss of spray and foam, gentle wind. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:Ocean waves crash against dark rocks at sunset, spray flying into the air.
+camera_lighting_and_composition:A single continuous wide shot from a low angle, static camera, no cuts.
+motion_and_physical_logic:Each wave rolls in, hits the rocks and throws up spray, then drains back.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:ambience
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Waves crashing on rocks.
+synchronization_note:Each crash sound matches a wave hitting the rocks.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

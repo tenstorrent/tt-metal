@@ -601,11 +601,18 @@ class PreviewBlock(Module):
                 self._chunks[3].release()
             self._chunks = None
 
+    def drop_pending_stats(self, index: int) -> None:
+        """Drops the statistics layer `index - 1` left for layer `index` (a cached step skips layer `index`; they
+        would hold its input)."""
+        if 0 <= index < len(self.layers):
+            list(self.layers)[index]._stats = None
+
     def forward(self, s, rope, masks, logical_n, *, free_input: bool = False, local: bool = False,
-                keep_local: bool = False):  # fmt: skip
+                keep_local: bool = False, start: int = 0, end: int | None = None):  # fmt: skip
         """`free_input`: s is the caller's to drop (freed once the row-split copy is made). `local`: s is already
-        row-split ([1, 1, R / tp, C], the split embedding's); `keep_local`: return the row-split output."""
-        layers = list(self.layers)
+        row-split ([1, 1, R / tp, C], the split embedding's); `keep_local`: return the row-split output. `start` /
+        `end`: run only the layers [start, end) (step caching runs the stack in pieces)."""
+        layers = list(self.layers)[start:end]
         if not layers:
             return s
         lay = layers[0].layout
@@ -1171,20 +1178,23 @@ class Magi2PreviewTransformer(Module):
         return full
 
     def forward(self, seq: PreviewSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
-                audio_tokens: torch.Tensor, t: float, ref_tokens=()) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+                audio_tokens: torch.Tensor, t: float, ref_tokens=(), step_cache=None
+                ) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000), ref_tokens
         each reference image's latent tokens [h*w, 48] (raster order) -> velocity (video [T*H*W, 48], audio [A, 64])
-        fp32 on host."""
+        fp32 on host. `step_cache`: runs the layers instead of the plain stack (step caching,
+        `pipelines.magi2.step_cache_magi2.PreviewStepCache`)."""
         x = seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens, ref_tokens))
-        return self._split(seq, self._run(seq, x, text_rows, t, seq.logical_n))
+        return self._split(seq, self._run(seq, x, text_rows, t, seq.logical_n, step_cache))
 
     def forward_cfg(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
-                    audio_tokens: torch.Tensor, t: float, ref_tokens=()) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
+                    audio_tokens: torch.Tensor, t: float, ref_tokens=(), step_cache=None
+                    ) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
         """Both CFG sequences of `pair` in one pass (same noisy tokens and reference images, text_rows = both
         sequences' prepare_text rows concatenated per device: `pair_text_rows`) -> [(video, audio) of the first,
-        (video, audio) of the second]."""
+        (video, audio) of the second]. `step_cache` as in `forward`."""
         x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens, ref_tokens) for s in pair.seqs])
-        outs = self._run(pair, x, text_rows, t, pair.segments)
+        outs = self._run(pair, x, text_rows, t, pair.segments, step_cache)
         return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
 
     def _noisy_rows(self, seq: PreviewSequence, video_tokens: torch.Tensor, audio_tokens: torch.Tensor,
@@ -1224,22 +1234,29 @@ class Magi2PreviewTransformer(Module):
         # bf16((v * m0 + a * m1 + text) * keep + (noisy * e_t + clean * e_0)) as one op (clean = m2 without images)
         return embed_rows(v, a, text_rows, m[0], m[1], seq.clean_mask, seq.noisy_mask, self.keep_cols, e_t, e_0)
 
-    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
+    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n, step_cache=None):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
-        or PreviewSequencePair (its masks, RoPE and to_host)."""
+        or PreviewSequencePair (its masks, RoPE and to_host). `step_cache`: runs the layers (untraced; it frees h)."""
         if isinstance(text_rows, SplitText):  # the row-split residual from the embedding to the PostAdapter
             h = self._embed_split(seq, x, text_rows, t)
             ttnn.deallocate(x)
-            s = self._block_traced(h, seq, logical_n, local=True) if self.trace else None
+            if step_cache is not None:
+                s = step_cache.run(self, h, seq, logical_n, local=True)
+            else:
+                s = self._block_traced(h, seq, logical_n, local=True) if self.trace else None
             if s is None:
                 s = self.block(h, seq.rope, seq.masks, logical_n, local=True, keep_local=True)
             del h
             out = self._post_split(seq, s)
-            if not self.trace:
+            if not self.trace or step_cache is not None:
                 ttnn.deallocate(s)
             return seq.to_host(out)
         h = self.embed(seq, x, text_rows, t)
         ttnn.deallocate(x)
+        if step_cache is not None:
+            s = step_cache.run(self, h, seq, logical_n, local=False)
+            del h
+            return seq.to_host(self.post_adapter(s, seq.masks))
         s = self._block_traced(h, seq, logical_n) if self.trace else None
         if s is None:  # untraced: h is freed inside, once its row-split copy is made (a trace keeps its input)
             s = self.block(h, seq.rope, seq.masks, logical_n, free_input=True)

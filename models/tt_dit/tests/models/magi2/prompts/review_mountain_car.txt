@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A red vintage car drives along a winding mountain road above the clouds.
+format_and_structure:A single continuous aerial tracking shot, no cuts.
+narrative_and_emotional_design:Adventurous and free.
+visual_design:Photorealistic. A red 1960s convertible drives on a narrow asphalt road with hairpin bends; green alpine slopes, rocky peaks and a sea of clouds below; clear blue sky.
+audio_design:The car's engine humming and changing pitch through the bends, wind. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A red vintage car drives along a winding mountain road above the clouds.
+camera_lighting_and_composition:A single continuous aerial tracking shot, no cuts.
+motion_and_physical_logic:The car follows the road through a curve, its speed steady.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:sound effect
+
+time_range_seconds:0.0 | 10.0
+audio_caption:A vintage car engine humming through bends.
+synchronization_note:The engine pitch follows the car's speed.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

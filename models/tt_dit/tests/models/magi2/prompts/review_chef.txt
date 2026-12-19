@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A chef chops carrots quickly on a wooden board in a professional kitchen.
+format_and_structure:A single continuous close-up shot, static camera, no cuts.
+narrative_and_emotional_design:Precise and skilful.
+visual_design:Photorealistic. A chef's hands in a white jacket slice orange carrots with a large knife on a wooden cutting board; stainless steel kitchen in the background; bright overhead light.
+audio_design:Crisp rhythmic knife chops on the board, kitchen background hum. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A chef chops carrots quickly on a wooden board in a professional kitchen.
+camera_lighting_and_composition:A single continuous close-up shot, static camera, no cuts.
+motion_and_physical_logic:The knife rises and falls rapidly, each cut producing a thin carrot slice.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:sound effect
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Rhythmic knife chops on a wooden board.
+synchronization_note:Each chop sound matches the knife hitting the board.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

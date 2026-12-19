@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A woman speaks to the camera in a sunlit kitchen, saying 'Good morning, today we are baking bread.'
+format_and_structure:A single continuous medium close-up shot, static camera, no cuts.
+narrative_and_emotional_design:Warm and friendly; a home-cooking presenter greets her audience.
+visual_design:Photorealistic. A woman in her thirties with dark curly hair tied back, cream sweater, standing behind a wooden counter with flour and a bowl. Soft window light from the left, natural skin tones, shallow depth of field.
+audio_design:Her clear speaking voice, close and intimate, with faint kitchen room tone. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A woman speaks to the camera in a sunlit kitchen, saying 'Good morning, today we are baking bread.'
+camera_lighting_and_composition:A single continuous medium close-up shot, static camera, no cuts.
+motion_and_physical_logic:She smiles and speaks the line with natural lip movement and small hand gestures toward the bowl.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:dialogue
+
+time_range_seconds:0.0 | 10.0
+audio_caption:The woman says: 'Good morning, today we are baking bread.'
+synchronization_note:Lip movement matches each syllable.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

@@ -347,13 +347,15 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     appended to $MAGI2_OUTPUT/results.jsonl. Reference images: the reference repo's samples (ref2vid_inputs)."""
     n_images = FULL_MODES[mode]
     low_precision = precision == "low_precision"
+    speed_preset = os.environ.get("MAGI2_SPEED_PRESET") or None  # a lossy speed preset (SPEED_PRESETS)
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(ref_image_type=ref_image_type),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
-                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision,
+                         speed_preset=speed_preset)  # fmt: skip
     counts = count_stage_programs(pipe, mesh_device, dram=True)
     peak = DramPeak(mesh_device, monkeypatch)
-    tag = _config_id(mode, ref_image_type, precision, refine)
+    tag = _config_id(mode, ref_image_type, precision, refine) + (f"-{speed_preset}" if speed_preset else "")
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
     failures, clip_timings = [], {}
     if n_images:
@@ -401,6 +403,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             "dram_gib": {"preview_first_step_peak": round(peak.peak, 3), "preview_points": peak.summary(),
                          "after_call": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
                          "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)},
+            "speed_preset": speed_preset, "preview_cache": pipe.run_info.get("preview_cache"),
             "programs": dict(counts), "new_programs": new_programs, "first_step_new_programs": peak.new_programs,
             "clip_score": round(mean, 2), "frames": list(frames.shape),
             "first_frame_pcc": round(f0, 3) if f0 is not None else None,

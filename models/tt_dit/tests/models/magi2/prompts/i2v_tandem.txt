@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A yellow tandem bicycle on display at an indoor bike show.
+format_and_structure:A single continuous live-action shot, no cuts, starting exactly from <Figure 1>.
+narrative_and_emotional_design:Natural and calm.
+visual_design:Photorealistic live-action footage matching <Figure 1>: the same subject, setting, lighting and colours.
+audio_design:Murmur of visitors and footsteps in a large hall. No music.
+
+continuity_requirements:Keep the subject, lighting and setting of <Figure 1>. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A yellow tandem bicycle on display at an indoor bike show.
+camera_lighting_and_composition:Natural light as in <Figure 1>.
+motion_and_physical_logic:The camera slowly orbits the yellow tandem bicycle; visitors walk past in the background and a front wheel turns slightly.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:ambience
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Murmur of visitors and footsteps in a large hall. No music.
+synchronization_note:Sounds match the visible motion.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.
