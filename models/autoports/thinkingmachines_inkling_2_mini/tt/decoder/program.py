@@ -295,6 +295,11 @@ def descriptor(
     # fold_tiled requires PACK ownership of a previously unused CB2.
     if {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant) and "INK_FOLD_COMPACT" not in variant:
         raise ValueError("Fold contiguous stripes directly to avoid dual CB2 producers")
+    if "INK_QKV_PIPE" in variant and not (
+        (batch == 1 and "INK_FOLD_QKV" in variant)
+        or (batch in (2, 4) and {"INK_FOLD_COMPACT", "INK_BATCH_READ"}.issubset(variant))
+    ):
+        raise ValueError("Pipelined QKV needs folded stripes pulled into disjoint regions")
     if "INK_MASK_QKV_ROWS" in variant and "INK_FOLD_COMPACT" not in variant:
         raise ValueError("Vector QKV masks require direct folding of compact stripes")
     if "INK_FOLD_COMPACT" in variant and not {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant):

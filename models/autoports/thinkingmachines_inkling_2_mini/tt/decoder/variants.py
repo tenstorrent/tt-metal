@@ -73,6 +73,7 @@ VARIANTS = (
     "INK_FOLD_BATCH",
     "INK_FOLD_COMPACT",
     "INK_MASK_QKV_ROWS",
+    "INK_QKV_PIPE",
     "INK_EXPAND_LOOP",
     "INK_EXPAND_MASK",
     "INK_EXPAND_UNROLL",
@@ -390,6 +391,13 @@ def schedule(variant, rows):
             if f"INK_{projection}_FOLD" in variant and f"INK_LOCAL_{projection}" not in variant:
                 raise ValueError(f"Folded {projection} needs local masks")
     skip = set() if rows == 1 else expansion
+    if "INK_QKV_PIPE" in variant:
+        single = "INK_FOLD_QKV" in variant
+        compact = "INK_FOLD_COMPACT" in variant
+        if not (single or compact) or (compact and "INK_BATCH_READ" not in variant):
+            raise ValueError("Pipelined QKV needs folded stripes pulled into disjoint regions")
+        if not ((rows == 1 and single) or (rows in (2, 4) and compact)):
+            skip.add("INK_QKV_PIPE")
     if rows not in (2, 4):
         skip.update(
             (
@@ -728,6 +736,7 @@ def visit_schedule(variant, visit):
                 "INK_FOLD_BATCH",
                 "INK_FOLD_COMPACT",
                 "INK_MASK_QKV_ROWS",
+                "INK_QKV_PIPE",
                 "INK_EXPAND_LOOP",
                 "INK_EXPAND_MASK",
                 "INK_EXPAND_UNROLL",

@@ -258,6 +258,7 @@ def comparisons(args):
                     (),
                     (
                         "INK_FOLD_QKV",
+                        "INK_QKV_PIPE",
                         "INK_QKV_LOAD",
                         "INK_QKV_PAIR",
                         "INK_EXPAND_UNROLL",

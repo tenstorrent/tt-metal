@@ -1532,3 +1532,26 @@ expansion with and without the companion projection folds, including
 unsigned BF16. None of the PACK disassemblies retained a predicate
 spill, full-register spill or full m8 move. About 0.15 agent h through
 these checks.
+
+## Overlap compact activation expansion with QKV
+
+Estimate 0.12 agent h and 0.035 device h. In the folded product,
+PACK currently publishes all 72 activations before UNPACK begins
+the first 24 matrix columns. INK_QKV_PIPE places each eight-stripe
+input group at the start of its own 24-tile region in CB2. Each
+region expands in descending order as before. Publish 24 tiles of
+CB0 at a time, keep CB2 until all 72 products have read both banks
+and leave MLP input contiguous. The controller replay's streamed
+reference drops the pipeline along with folding.
+
+This layout needs no new storage or transfers. The 144 products take
+6.83 µs at peak. The serial B4 minimum of 15.36 µs for expansion plus
+6.83 µs for math drops to 17.64 µs if all but the last 48 products
+overlap. UNPACK and CB handoffs could expose more time, so target
+5–12 µs per visit or 0.24–0.58 ms over a 48-visit step. The schedule
+allows contiguous B1 pulls and compact B2 or B4 reads only. The host
+test checked 4,792,320 masked words including every alias boundary
+and both multirow layouts. There were 2,880 valid schedules and two
+missing dependency cases. Thirty final offline RISC builds passed
+without whole-vector PACK spills. Both row-mask binaries avoided
+predicate spills and full m8 copies. About 0.10 agent h to this point.

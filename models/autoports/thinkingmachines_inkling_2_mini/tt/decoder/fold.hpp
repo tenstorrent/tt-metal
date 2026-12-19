@@ -6,6 +6,14 @@
 #include "../kernels/residual.hpp"
 
 namespace ink::local {
+#ifdef INK_QKV_PIPE
+// Each 24-tile interval of CB2 receives its own eight compact
+// stripes. Expanding one interval never touches an earlier product.
+constexpr unsigned fold_wave = 24;
+#else
+constexpr unsigned fold_wave = 72;
+#endif
+
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 // Mask two of sixteen elements. The position repeats every eight K
 // lanes in both faces. Each value is moved once, with no casts.
@@ -45,7 +53,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
         }
     }
     auto v = __riscv_vundefined_u16m8();
-    for (unsigned face = 72 * 4; face != 0;) {
+    for (unsigned face = fold_wave * 4; face != 0;) {
         --face;
         const unsigned k = face / 4;
         const unsigned f = face % 4;
@@ -82,7 +90,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
 }
 #elif defined(INK_EXPAND_MASK) || defined(INK_EXPAND_UNROLL) || defined(INK_FOLD_BATCH)
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
-    // One pair of live words per mask. Reuse each register over 288 faces.
+    // One pair of live words per mask. Reuse each register across the wave.
     const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
     const auto zero = __riscv_vmv_v_x_u16m2(0, 16);
     auto mask = [&](unsigned n) {
@@ -108,7 +116,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
             __riscv_vse16_v_u16m2(first + j * 256 + r * 16, __riscv_vle16_v_u16m2(src, 16), 16);
         }
     }
-    for (unsigned face = 72 * 4; face != 0;) {
+    for (unsigned face = fold_wave * 4; face != 0;) {
         --face;
         const unsigned k = face / 4;
         const unsigned j = face % 4;
@@ -131,7 +139,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
 #else
     // Process faces in descending order. At k=0, writing face zero
     // in landing overwrites the source of face one.
-    for (unsigned k = 72; k != 0;) {
+    for (unsigned k = fold_wave; k != 0;) {
         --k;
         auto src = landing + (k / 3) * 192 + (k % 3) * 32;
 #ifdef INK_EXPAND_UNROLL
@@ -158,10 +166,10 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
 #elif defined(INK_EXPAND_LOOP)
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
-    // The 24 [96 high, 96 low] stripes occupy only the first
-    // 9216 bytes of CB2. Expand backwards so that the new second
+    // The compact stripes start at the bottom of the CB2
+    // interval. Expand backwards so that the new second
     // bank never overwrites unread inputs.
-    for (unsigned k = 72; k != 0;) {
+    for (unsigned k = fold_wave; k != 0;) {
         --k;
         auto src = landing + (k / 3) * 192 + (k % 3) * 32;
         auto x = first + k * 1024;
@@ -195,7 +203,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
     const auto s3 = slots<6>();
     // Descending face order preserves every source on the last step,
     // where the second result bank and the four inputs overlap.
-    for (unsigned k = 72; k != 0;) {
+    for (unsigned k = fold_wave; k != 0;) {
         --k;
         auto src = landing + (k / 3) * 192 + (k % 3) * 32;
         auto x = first + k * 1024;
@@ -214,11 +222,11 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
 #else
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
-    // The 24 [96 high, 96 low] stripes occupy only the first
-    // 9216 bytes of CB2. Expand backwards so that the new second
+    // The compact stripes start at the bottom of the CB2
+    // interval. Expand backwards so that the new second
     // bank never overwrites unread inputs. Load all four faces
     // before writing any of them, including on the last iteration.
-    for (unsigned k = 72; k != 0;) {
+    for (unsigned k = fold_wave; k != 0;) {
         --k;
         auto src = landing + (k / 3) * 192 + (k % 3) * 32;
         auto a = __riscv_vle16_v_u16m2(src, 16);
@@ -257,14 +265,19 @@ inline rv::Vec reduce_qkv(const float* bank) {
 inline void folded_input() {
     DataflowBuffer landing(2), x(0);
     landing.wait_front(72);
-    x.reserve_back(72);
+    x.reserve_back(fold_wave);
     [[maybe_unused]] const auto input = landing.get_tile_address(0);
+    for (unsigned k = 0; k < 72; k += fold_wave) {
+        if (k != 0) {
+            x.reserve_back(fold_wave);
+        }
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    expand(reinterpret_cast<uint16_t*>(x.get_write_ptr() << 4), reinterpret_cast<uint16_t*>(input));
+        expand(reinterpret_cast<uint16_t*>(x.get_write_ptr() << 4), reinterpret_cast<uint16_t*>(input + k * 2048));
 #endif
-    // Both banks are ready when CB0 becomes visible. Retain the
-    // input reservation until UNPACK consumes both sets of rows.
-    x.push_back(72);
+        // CB0 publishes both banks for this wave. CB2 stays reserved
+        // until UNPACK consumes all 72 tiles of the second bank.
+        x.push_back(fold_wave);
+    }
 }
 
 #ifdef INK_FOLD_BATCH
@@ -285,7 +298,9 @@ inline void fold_tiled() {
 
 inline void folded_product() {
     DataflowBuffer x(0), w(48);
+#ifndef INK_QKV_PIPE
     x.wait_front(72);
+#endif
     reconfig_data_format<SrcOrder::Reverse>(0, 48);
     matmul_block_init(0, 48);
 #ifdef INK_HALF_QKV
@@ -293,6 +308,9 @@ inline void folded_product() {
 #endif
     tile_regs_acquire();
     for (unsigned k = 0; k < 72; k += 24) {
+#ifdef INK_QKV_PIPE
+        x.wait_front(k + 24);
+#endif
         w.wait_front(24);
         for (unsigned j = 0; j < 24; ++j) {
             matmul_block(0, 48, k + j, j, 0, 0, 1, 1, 1);

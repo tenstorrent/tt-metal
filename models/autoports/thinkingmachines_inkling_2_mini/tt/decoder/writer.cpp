@@ -446,12 +446,23 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         for (unsigned j = 0; j < 24; ++j) {
             const unsigned xy = senders.coord(block);
             const auto base = get_noc_addr(xy & 255, xy >> 8, src);
+#if defined(INK_BATCH_READ) || defined(INK_STRIPE_LINEAR)
 #ifdef INK_BATCH_READ
             constexpr unsigned bytes = INK_COMPACT_ROWS * 384;
-            noc_async_read<bytes>(base, dst + block * bytes, bytes);
-#elif defined(INK_STRIPE_LINEAR)
+            constexpr unsigned max_bytes = bytes;
+#else
             const auto bytes = split_input(mlp) ? 384u : 192u;
-            noc_async_read<384>(base, dst + block * bytes, bytes);
+            constexpr unsigned max_bytes = 384;
+#endif
+            unsigned offset = block * bytes;
+#ifdef INK_QKV_PIPE
+            // Independent CB2 regions for the three 24-tile products.
+            // MLP input still consumes one contiguous list of stripes.
+            if (!mlp) {
+                offset = (block / 8) * (24 * 2048) + (block % 8) * bytes;
+            }
+#endif
+            noc_async_read<max_bytes>(base, dst + offset, bytes);
 #else
             noc_async_read<192>(base, dst + block * 192, 192);
             if (split_input(mlp)) {
