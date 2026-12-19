@@ -682,3 +682,10 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   ROUTES=text, two runs each). Each flag alone gains ~0: reading conv inputs early speeds the HC mix ~6 µs, but the
   out-proj weight reads then crowd the NoC during the hub's mixed-x multicast; holding them until x lands removes
   that. The earlier "both below the 5 µs bar" note covered each flag alone. Both on by default (eval root).
+- 02:20Z QSA L1 at 262144 explained: only a B=2 QSA bucket clashes. At B=2 one group leader is also an HC-mix reducer
+  core, and the fold CB then sits above the reducer stack on every leader: 1314 KB vs 1286 KB. Fixed with QSA_AOFF
+  (groups start after the spare cores so no leader is a reducer): bit-identical (B=2/3/4 units, B=2 whole model, walk),
+  B=2 peak back to 1286 KB, and **B=2 32K 320.9 → 278.9 µs per QSA program**; default off until the served path is
+  validated with a B=2 bucket (after the evals). Buckets 1,8,32 at 262144: static CB end 0x1727c0 (GDN), lowest
+  buffer ≥ 0x176680 → margin ≥ 15.7 KB, so the long evals use buckets 1,8,32 (the earlier 1.7 KB estimate used the
+  B=2 CB end).
