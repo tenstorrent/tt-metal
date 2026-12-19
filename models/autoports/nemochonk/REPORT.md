@@ -1,4 +1,4 @@
-Current item: Compare prefix32 cold runs and model larger projection tiles in DSA | Started 2026-12-19T02:12:03Z | Next: Profile B16 DSA and inspect HTTP times | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Integrate paired GDP read timing as an opt-in B1 adapter schedule | Started 2026-12-19T02:13:56Z | Next: Compare the two uncluttered timing controls with all delays | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1842,3 +1842,36 @@ pair of T8 slices expect 3.21/9.84/10.16 µs saved per
 layer, before contention. ASan/UBSan confirmed product,
 packet and row order. 286+7 CPU checks. Budget .10 h
 to check on device including paired replay if it gains.
+
+02:14 UTC. 1797646248 route replay and 1797646281 served
+sweep, d051d0b671, 33+163 s. Relative to 1797644100, B1
+TTFT changed by −.603/−3.332/−36.640 ms at 128/4096/32768
+and B16 by +2.171/−34.536/−321.270 ms. B16 short decode
+51.303→51.763 t/s/user. B1 short 161.462→161.523. Keep the
+new schedules. The four most recent standard checks match
+all 61 worker parameters. No host sampling.
+
+### HTTP job 1797646281-d051d0b671
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 3 | 50.720 | 25.990 | 51.24% | 6.1911 | 4.5084 | 72.82% | 161.523 | 161.523 | 152.916 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 259.717 | 44.088 | 16.98% | 6.3152 | 4.5473 | 72.01% | 158.349 | 158.349 | 120.543 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 422.801 | 84.171 | 19.91% | 6.3227 | 4.5555 | 72.05% | 158.159 | 158.159 | 104.415 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 861.515 | 164.506 | 19.09% | 6.3505 | 4.5719 | 71.99% | 157.468 | 157.468 | 76.734 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 3666.256 | 651.260 | 17.76% | 6.5109 | 4.6702 | 71.73% | 153.590 | 153.590 | 28.487 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 269.638 | 20.388 | 7.56% | 19.3189 | 12.3560 | 63.96% | 51.763 | 827.947 | 751.815 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 5188.754 | 676.228 | 13.03% | 32.7435 | 7.9577 | 24.30% | 30.540 | 177.509 | 172.414 | 0/367 | 0/16 |
+| 16 | 32768 | 128 | 1 | 37575.912 | 5494.796 | 14.62% | 30.1344 | 4.6705 | 15.50% | 33.185 | 29.616 | 28.321 | 0/2032 | 0/16 |
+
+T128 expert unions across layers were 6689, 6475, 6496.
+The 128/128 point meets **COMPLETE**, with 85.87% of the BF16 decode ceiling (188.095 tokens/s) and 0.597× its TTFT ceiling (84.993 ms).
+T2048 expert unions across layers were 11469, 11479, 11558.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797646281-d051d0b671.
+Preemptions 0, recomputed prompt tokens 0.
+
+02:14 UTC. Budget .04 h to expose the 100k/59k overlap
+(1797644313, 55.9 µs gain at depth 4). Candidate is opt-in
+pending the unmarked sweep and HTTP checks. Launch,
+recording, round-trip and negative tests .009 h. 287+7
+CPU tests passed.

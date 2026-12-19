@@ -152,6 +152,14 @@ def configure_weights():
             from ..tt.moe import LATENT
 
             MoE.ahead = (64000, 80, LATENT) if os.getenv("NEMO_ROW_DECODE") == "1" else (72000, 64, LATENT)
+            MoE.next_input = None
+            if depth := os.getenv("NEMO_STAGE_INPUT"):
+                # The B1 GDP binder reserves disjoint shards of the
+                # early expert workspace for input and gate projections.
+                if depth not in ("4", "6") or os.getenv("NEMO_ROW_DECODE") != "1":
+                    raise ValueError("Staging requires B1 row decode and 4 or 6 blocks")
+                MoE.next_input = (100000, int(depth), "tail")
+                MoE.ahead = (59000, 80, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 

@@ -86,6 +86,12 @@ def interleave_options(parser):
         help="Reuse more expert weight stripes at B16 with split weights",
     )
     parser.add_argument(
+        "--stage-input",
+        type=int,
+        choices=(4, 6),
+        help="B1 trailing GDP input blocks to load on each preceding expert worker",
+    )
+    parser.add_argument(
         "--early-experts",
         action=argparse.BooleanOptionalAction,
         help="Prefetch the B1 expert gate and latent projection into spare GDP worker pages",
@@ -316,6 +322,8 @@ def options(argv=None):
         parser.error("--gate-fraction needs --dual")
     if args.deep_experts and not (args.users == 16 and args.batch_unpack):
         parser.error("--deep-experts requires --batch-unpack and 16 users")
+    if args.stage_input and not (args.early_experts and args.row_decode):
+        parser.error("--stage-input requires --early-experts and --row-decode")
     if args.early_experts and not (args.stripe_decode and args.overlap_decode):
         parser.error("--early-experts requires --stripe-decode and --overlap-decode")
     if args.stripe_decode and not args.dual:
@@ -462,6 +470,7 @@ def weight_environment(args):
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_DEEP_EXPERTS=str(int(bool(getattr(args, "deep_experts", False)))),
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),
+        **({"NEMO_STAGE_INPUT": str(args.stage_input)} if getattr(args, "stage_input", None) else {}),
         NEMO_EARLY_EXPERTS=str(int(bool(getattr(args, "early_experts", False)))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),

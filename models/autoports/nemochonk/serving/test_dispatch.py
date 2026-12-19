@@ -109,6 +109,19 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, extra])
 
+    def test_stage_input(self):
+        base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode".split()
+        for depth in (4, 6):
+            for users in (1, 16):
+                config = options([*base, "--users", str(users), "--stage-input", str(depth)])
+                self.assertEqual(options(flags(config)).stage_input, depth)
+                with TemporaryDirectory() as tmp:
+                    env, _ = command(config, tmp)
+                self.assertEqual(env["NEMO_STAGE_INPUT"], str(depth))
+        for extra in ("--no-row-decode", "--no-early-experts", "--stage-input 5"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--stage-input", "4", *extra.split()])
+
     def test_batched_launch(self):
         from . import sweep
 
