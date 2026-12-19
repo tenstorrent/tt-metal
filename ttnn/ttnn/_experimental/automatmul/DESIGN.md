@@ -15993,6 +15993,44 @@ int-v only by XAG_PACE on the 55 line-multicast cases).
   priced 145.9 vs 158.4: GCL11-2, §4); q_attn_qkv S 1024 bf16 / bf8 1.002 vs CCL_TR=0, a tie (the paired rounds differ
   in sign: a 308.45 / 308.58, b 314.73 / 313.20; bf8 a 275.43 / 278.68, b 275.82 / 271.31).
 
+**GCL11-1, the bf8 S >= 2048 line regime (gcl11v2; Galaxy 297041, a09u02, tree 5377181d5a9 on head 641c2ba304a).**
+- **Where the time goes [M].** Zone stamps of the fused call (q_gdn_out axis 0 S 4096, eager, the device profiler; the
+  first gather send to the last arrival on any die): bf8 paced 681 us, unpaced 758, paced at CH 32 649; bf16 paced
+  1059, unpaced 1144. tt's ttnn.all_gather alone (tt_ag, the head's route's gather, 2 links): bf8 551.4, bf16 1022.1.
+  Per packet on the busiest link (7 slices x 384 / 768 packets per link): ours bf8 0.241 us (CH 8) / 0.227 (CH 32), bf16
+  0.197; tt's 0.205 / 0.190; the link law 0.185 / 0.175 (1.33 GHz). The matmul after the last gate (bench total - span)
+  is ~60 us (paced), so the fused call is now gather-bound, and the bf8 gather is the loss: 4-tile multicast packets
+  cost 18-24 % over tt's 1-hop store-and-forward gather (bf16: 4 %).
+- **Mechanism, part known [D, H].** A 4-tile packet's arrival increment is its own flushed multicast atomic, forwarded
+  by every router of the range at the 2D forwarding floor (FAB_FWD_CYC_2D 187.2 cycles, §2.89): every CH = 8 packets
+  that adds 187.2 / 8 = 23 cycles per data packet on the busiest link; CH 32 cuts it to 6. Measured CH 8 -> 32: -17
+  cycles per packet (0.241 -> 0.227 us), the prediction. The rest (~65 cycles per 4352 B packet over the link law, ~30
+  per 4096 B) is the 2D routers' merged-stream forwarding (a router's sender alternating its worker and forwarding
+  channels under FABRIC_2D; tt's 1-hop gather never forwards): not isolated (GCL11-1).
+- **Fix: CH = GAG_CH_2D = 32 on 2D lines** (the pace lag max(32, 2 CH) = 64). Default under FABRIC_2D lines; 1D and
+  rings keep 8; hook CCL_CH=n. 100 k race on it (CCL_CH=32: bf8x_fused, nat_fused, go16_1c, bf8x_go, both axes, both
+  consumer NoCs): 8 records, 0 bad words, PCC >= 0.999994, comparator 1.
+- **ABBA (a / route a / CH 32 a / unpaced a / tt a / tt b / unpaced b / CH 32 b / route b / b), us**; the shipped
+  pick is the CH 32 arm (the a / b arms ran CH 8):
+
+  | cell (x bf8) | pick (CH 32) | CH 8 | unpaced | head's route | tt_ag | tt best | pick / route | pick / tt |
+  |---|---|---|---|---|---|---|---|---|
+  | g3l8 2048 / 4096 | 327.8 / 667.7 | 333.9 / 668.3 | 355.6 / 717.6 | 389.7 / 725.7 | 235.2 / 460.4 | 416.3 / 772.9 | 0.84 / 0.92 | 0.79 / 0.86 |
+  | q_attn_qkv 2048 / 4096 | 500.9 / 1000.7 | 501.2 / 1001.5 | 509.9 / 1013.6 | 537.9 / 1004.3 | 235.4 / 460.8 | 600.5 / 1117.9 | 0.93 / 0.996 | 0.83 / 0.90 |
+  | q_gdn_in 2048 / 4096 | 500.3 / 1000.2 | 501.9 / 1001.1 | 518.0 / 1024.7 | 549.8 / 1003.2 | 235.8 / 464.0 | 711.4 / 1335.5 | 0.91 / 0.997 | 0.70 / 0.75 |
+  | q_gdn_out 2048 / 4096 | 354.9 / 715.1 | 363.0 / 739.3 | 389.4 / 782.4 | 372.5 / 748.8 | 281.0 / 551.3 | 400.4 / 751.1 | 0.95 / 0.955 | 0.89 / 0.95 |
+  | l70_ff2 (axis 1) 2048 / 4096 | 250.3 / 420.2 | 250.3 / 442.7 | 253.2 / 450.5 | 289.9 / 521.4 | 182.1 / 355.2 | 296.2 / 542.0 | 0.86 / 0.81 | 0.85 / 0.78 |
+  | q_gdn_out (axis 1) 2048 / 4096 | 272.0 / 537.0 | 282.8 / 568.1 | 303.9 / 603.2 | 387.3 / 750.9 | 307.5 / 606.6 | 400.3 / 749.9 | 0.70 / 0.72 | 0.68 / 0.72 |
+  | q_gdn_out x bf16 4096 | 1062.7 | 1081.8 | 1201.7 | 1204.5 | 1022.1 | 1254.2 | 0.88 | 0.85 |
+
+  Every measured pick is at or under the head's route and tt. **Caveat:** the route at q_gdn_out bf8 S 4096 is
+  bimodal: 296948 / 296991 measured 700.6 / 701.9 (every window), 297041 707.9 and 713.3 in its first windows, then
+  747-751 (median 748.8); its matmul program is the same on int-v and the head (offline), so the spread is the device's
+  (the route's matmul = route - tt_ag: 150 or 197 us; priced 195.4). Against the route's fast mode the pick is 1.02.
+  Pricing does not separate them: with the measured per-packet gather constants, fused (649 + the fair-gate tail 87) =
+  736 vs route (551 + 195) = 746 us, a tie within the model's error, so no route pick is priced (a cell list is not a
+  mechanism). Pacing 1D lines and CH 32 under 1D are not measured.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -17721,7 +17759,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   gather + matmul (the routers serve their worker channel first, starving the far slices that every die's first K block
   needs). The paced line multicast (XAG_PACE, default under FABRIC_2D lines) brings every q_gdn_out cell under tt (296948:
   0.71-0.98) and all but one under the head's route.
-- **GCL11-1: q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D is over the head's route (paced 733.8 vs ttnn.all_gather +
+- **GCL11-1 (gcl11v2, §2.90): q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D vs the head's route.** CH 32 on 2D
+  lines: 715.1 vs 748.8 (297041; every bf8 S >= 2048 line cell <= the route and tt). Open: the route's fast mode
+  (700.6-701.9 in 296948 / 296991) is 2 % under the pick; the remaining 2D merged-stream forwarding cost (~65 cycles
+  per 4352 B multicast packet over the link law) is not isolated.
+- (history) GCL11-1 as first logged: q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D is over the head's route (paced 733.8 vs ttnn.all_gather +
   automatmul's matmul 700.6 us, 1.047; under tt 751.0; 296948).** Priced 619.9: the paced 2D 4-tile path still misses
   ~18 % (bf16 S 4096: 6.5 %). Open: the 2D router under merged streams (a 2D line all-to-all with explicit senders under
   topology Mesh, not measured), zone stamps of the paced gates; pacing 1D lines (CCL_PACE=32 under FABRIC_1D) is not

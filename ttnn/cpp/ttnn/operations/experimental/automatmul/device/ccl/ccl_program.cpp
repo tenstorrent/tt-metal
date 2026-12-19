@@ -834,6 +834,12 @@ std::vector<CclLaunch> build_fused_ag(
             // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC)
             spec.mc = plan.mc;
             spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
+            // GCL11 (DESIGN.md 2.90): on a 2D fabric's line the multicast gather increments every GAG_CH_2D packets
+            // (each increment is a flushed atomic forwarded by every router of the range; a 4-tile packet's is its own
+            // packet at the 2D forwarding floor); debug hook CCL_CH overrides
+            if (spec.mc && env.ring.f2d && !env.ring.ring && !debug::get("CCL_CH")) {
+                spec.ch = GAG_CH_2D;
+            }
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
