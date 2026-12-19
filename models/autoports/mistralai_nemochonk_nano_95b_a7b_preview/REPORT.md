@@ -283,10 +283,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   61fb9a03bc9 candidate_stage hook; 863a9f2563b local_topk hook; ad17c3d884f draw hook (opt-in).
 - vllm-tt-plugin (local commits on its checkout): 8b578be device min_p capability and deferred structured prefill
   sampling (supports_device_grammar_prefill); dde6333 supports_device_min_p_unset_top_k.
-- tt-metal `tools/triage/inspector_data.py` (fb9e822291a, debugging only, no runtime effect): a client-side
+- tt-metal `tools/triage/inspector_data.py` (fb9e822291a, 25266735913; debugging only, no runtime effect): an
   Inspector RPC error was swallowed, so `getPrograms()` returned None and dispatcher_data failed with no callstacks
-  (hang_e5, rc_served5); it now prints the error, raises the RPC reader's traversal limit (suspected: 10K+ programs in a
-  served process), probes getPrograms at connect and falls back to the job's inspector logs.
+  (hang_e5, rc_served5). Cause (pbatch_rt2's triage): the metal RPC server refuses to send the 8.69M-word reply
+  (every kernel's runtime args), over capnp's 8M-word message limit. Triage now prints RPC errors and, keeping the
+  live RPC for every other call, serves getPrograms from the job's inspector logs.
 - Python packages: the plugin and vLLM installed as the stack names them (no other versions).
 
 ## Hours and API-equivalent cost (bringup/run_cost.py, 21:3xZ)
