@@ -1147,9 +1147,8 @@ class TtQwenModelArgs(TtModelArgs):
             # Match main: logical per-device K = dim // 4 (=1280), ring N = 12288 // 8 (=1536).
             self.qkv_k_ring = self.dim // 4
             qkv_shape_ring = (self.qkv_k_ring, self.qkv_n_ring)
-            self.model_config["SHARDED_QKV_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=qkv_shape_ring[0],
-                n=qkv_shape_ring[1],
+            self.model_config["SHARDED_QKV_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (qkv_shape_ring[0], qkv_shape_ring[1])
             )
 
             qkv_out_shard_shape_ring = (32, self.qkv_n_ring // RING_SIZE)
@@ -1194,8 +1193,8 @@ class TtQwenModelArgs(TtModelArgs):
                 fused_activation=None,
             )
             # Per-device QKV uses SHARDED_ATTN_INPUT_MEMCFG for activations (set below); no DRAM x convert.
-            self.model_config["SHARDED_QKV_OUT_PER_DEVICE_MEMCFG"] = self.create_dram_sharded_mem_config(
-                self.tile_padded_batch_rows, self.qkv_n_local
+            self.model_config["SHARDED_QKV_OUT_PER_DEVICE_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (self.tile_padded_batch_rows, self.qkv_n_local)
             )
             RS_CREATE_HEADS_PACKET_WORKER_CRS = ttnn.CoreRangeSet(
                 [
@@ -1225,9 +1224,8 @@ class TtQwenModelArgs(TtModelArgs):
 
             wo_shape_ring = (8192 // 8, 6144 // 4)  # Use padded K and N
             # wo_shape_ring = (8192 // 8, 6144 // 4)  # Use padded K and N
-            self.model_config["SHARDED_WO_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=wo_shape_ring[0],
-                n=wo_shape_ring[1],
+            self.model_config["SHARDED_WO_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (wo_shape_ring[0], wo_shape_ring[1])
             )
 
             wo_out_shard_height = decode_shard_height
@@ -1250,16 +1248,11 @@ class TtQwenModelArgs(TtModelArgs):
             )
 
             # Use padded K and N
-            self.model_config["W1W3_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=1280,
-                n=3840,
-            )
+            self.model_config["W1W3_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(self.mesh_device, (1280, 3840))
 
             # Use padded K and N
-            self.model_config["W2_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                # k=3584,
-                k=3200,
-                n=6144 // 4,
+            self.model_config["W2_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (3200, 6144 // 4)  # k was 3584
             )
 
             self.model_config["FF1_3_TG_RING_PROGCFG"] = self.matmul_1d_ring_config(
@@ -1992,15 +1985,6 @@ class TtQwenModelArgs(TtModelArgs):
                 state_dict.pop(k)
 
         return state_dict
-
-    def create_dram_sharded_mem_config(self, k, n):
-        """Create DRAM-sharded memory config for width-sharded tensors"""
-        dram_cores = 8 if self.is_blackhole else 12
-        padded_size = math.ceil(n / (self.tile_size * dram_cores)) * (self.tile_size * dram_cores)
-        shard_spec = ttnn.ShardSpec(
-            self.dram_weight_grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR
-        )
-        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
     def create_dram_sharded_mem_config_lm_head(self, k, n):
         """Create DRAM-sharded memory config for width-sharded tensors for LM_HEAD"""

@@ -1451,9 +1451,8 @@ class TtModelArgs:
                 )
             )
             qkv_shape_ring = (8192 // 4, 12288 // 8)  # Use padded K and N
-            self.model_config["SHARDED_QKV_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=qkv_shape_ring[0],
-                n=qkv_shape_ring[1],
+            self.model_config["SHARDED_QKV_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (qkv_shape_ring[0], qkv_shape_ring[1])
             )
 
             qkv_out_shard_shape_ring = (32, 12288 // 8 // RING_SIZE)  # Use padded N
@@ -1508,9 +1507,8 @@ class TtModelArgs:
             )
 
             wo_shape_ring = (8192 // 8, 9216 // 4)  # Use padded K and N
-            self.model_config["SHARDED_WO_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=wo_shape_ring[0],
-                n=wo_shape_ring[1],
+            self.model_config["SHARDED_WO_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(
+                self.mesh_device, (wo_shape_ring[0], wo_shape_ring[1])
             )
 
             wo_out_shard_shape_ring = (32, 9216 // 4 // RING_SIZE)  # Use padded N
@@ -1531,16 +1529,10 @@ class TtModelArgs:
             )
 
             # Use padded K and N
-            self.model_config["W1W3_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=8192 // 4,
-                n=3840,
-            )
+            self.model_config["W1W3_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(self.mesh_device, (8192 // 4, 3840))
 
             # Use padded K and N
-            self.model_config["W2_RING_MEMCFG"] = self.create_dram_sharded_mem_config(
-                k=3584,
-                n=9216 // 4,
-            )
+            self.model_config["W2_RING_MEMCFG"] = ttnn.dram_sharded_memory_config(self.mesh_device, (3584, 9216 // 4))
 
             self.model_config["FF1_3_TG_RING_PROGCFG"] = self.matmul_1d_ring_config(
                 1,
@@ -2534,17 +2526,6 @@ class TtModelArgs:
                 state_dict.pop(k)
 
         return state_dict
-
-    def create_dram_sharded_mem_config(self, k, n):
-        """Create DRAM-sharded memory config for width-sharded tensors"""
-        # Blackhole exposes 8 DRAM banks vs Wormhole's 12; the shard-width division must match the
-        # actual dram_weight_grid or the shard count exceeds the available banks (TT_FATAL).
-        dram_cores = 8 if self.is_blackhole else 12
-        padded_size = math.ceil(n / (self.tile_size * dram_cores)) * (self.tile_size * dram_cores)
-        shard_spec = ttnn.ShardSpec(
-            self.dram_weight_grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR
-        )
-        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
     def create_dram_sharded_mem_config_lm_head(self, k, n):
         """Create DRAM-sharded memory config for width-sharded tensors for LM_HEAD"""

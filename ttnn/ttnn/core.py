@@ -362,6 +362,33 @@ def create_sharded_memory_config_(
     return memory_config
 
 
+def dram_sharded_memory_config(device, shape: Union[ttnn.Shape, Tuple[int, ...], List[int]]) -> MemoryConfig:
+    """
+    Creates a MemoryConfig that width-shards a tiled tensor across every DRAM bank of ``device``, one shard per bank:
+    the layout in which DRAM-sharded matmuls read their weights.
+
+    The tensor is seen as [product of all dimensions but the last, last dimension]. The height of each batch is padded
+    to whole tiles, and the width is split across the banks in whole tiles, so the last shards may be partly empty.
+
+    Args:
+        device (ttnn.Device): the device whose DRAM banks to shard across.
+        shape (ttnn.Shape | Tuple[int, ...] | List[int]): the logical shape of the tensor.
+
+    Returns:
+        ttnn.MemoryConfig: the MemoryConfig object.
+
+    Example:
+        >>> weight_config = ttnn.dram_sharded_memory_config(device, (k, n))
+    """
+    size = device.dram_grid_size()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(size.x - 1, size.y - 1))})
+    *batch_sizes, height, width = shape
+    shard_height = math.prod(batch_sizes) * roundup(height, ttnn.TILE_SIZE)
+    shard_width = divup(width, ttnn.TILE_SIZE * grid.num_cores()) * ttnn.TILE_SIZE
+    shard_spec = ttnn.ShardSpec(grid, (shard_height, shard_width), ShardOrientation.ROW_MAJOR)
+    return MemoryConfig(TensorMemoryLayout.WIDTH_SHARDED, BufferType.DRAM, shard_spec)
+
+
 def ttnn_dtype_to_torch_dtype(dtype):
     import torch
 
