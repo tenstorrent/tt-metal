@@ -70,8 +70,8 @@ holds them.
 
 ### Test cases
 
-Set `TEST` to a pattern under `InterDomain.` (default `Sanity`). `RelayingPlanes` skips unless one of its
-knobs below is set.
+Set `TEST` to a pattern under `InterDomain.` (default `Sanity`). `RelayingPlanes` and `SplitCreditOrder` skip unless
+one of their knobs below is set.
 
 | Case | What it checks |
 | --- | --- |
@@ -86,6 +86,7 @@ knobs below is set.
 | `AllPairs` | The same sends, launched together in waves. |
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
+| `SplitCreditOrder` | A router splitting onto its aux link (`TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` below the links per chip pair, or `TT_INTER_DOMAIN_AS_FOUND=1` where the topology builds aux routers): with the far end of its link paused, a worker's packet over the link stays in flight while a later one is relayed onto the aux link, and the worker gets no credit until the first lands. Then a stream alternating between an even and an odd chip wraps the worker's ring several times; every payload lands and the worker is credited every slot once. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
 The lifecycle cases use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
@@ -114,12 +115,12 @@ results and fail the case if any rank reports a failure. The connection result d
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
 | `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
-| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
+| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it, `SplitCreditOrder` scenario 3. |
 | `PAYLOAD_A`, `PAYLOAD_B` | unset | Set `TT_INTER_DOMAIN_PAYLOAD_BYTES_0` and `_1`. |
 | `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | Every case: domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
 | `FUSED` | `0` | Value of `TT_INTER_DOMAIN_FUSED`. |
 | `TT_INTER_DOMAIN_FUSED` | `0` | Traffic cases and `RelayingPlanes` with `1`: each packet's write is fused with a semaphore increment, and the semaphore must equal the packets sent (with `0`, it must stay 0). |
-| `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
+| `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` and `SplitCreditOrder` with `1`: the topology's own mismatches, no knob. |
 | `TT_INTER_DOMAIN_EXPECT_Z_AUX` | unset | `RelayingPlanes` with `1`: a Z aux link must relay a stream. |
 | `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH` | unset | Set (any value): VC1 pass-through on any graph. |
 | `TT_METAL_FABRIC_TELEMETRY` | `chips=all;eth=all;erisc=all;stats=BANDWIDTH` when `TEST` can select `AllAtOnce`, else unset | `AllAtOnce` and the `RelayingPlanes` probes read router bandwidth telemetry; the full set overflows the router binary. |
