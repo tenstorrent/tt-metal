@@ -7,7 +7,8 @@
 // Legacy XY NoC address backend: addresses carry raw (x, y) coordinates in the
 // bits above NOC_ADDR_COORD_SHIFT. Each function expands to exactly the
 // expression it replaced at its call sites (verified by object-code
-// comparison). Include through the arch-selected "noc_address_backend.h"
+// comparison), except packed_worker_address, which combines the coordinates
+// and the local address with + (see there). Include through the arch-selected "noc_address_backend.h"
 // wrapper (internal/tt-1xx/ or internal/tt-2xx/quasar/), which sets the
 // backend-neutral noc_address_backend alias call sites use; never include or
 // name this namespace directly.
@@ -29,7 +30,10 @@ FORCE_INLINE uint64_t self_address(uint32_t local_address, uint8_t noc) {
 }
 
 FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_address) {
-    return ((uint64_t)(packed_xy) << NOC_ADDR_COORD_SHIFT) | local_address;
+    // + not |: the same value, since the shifted coordinates have no bits in the 32-bit local address, but on rv64
+    // the add absorbs the local address's zero-extension (one add.uw instead of zext.w + or). On rv32 both compile
+    // to the same two-word move.
+    return ((uint64_t)(packed_xy) << NOC_ADDR_COORD_SHIFT) + local_address;
 }
 
 FORCE_INLINE uint64_t multicast_descriptor(

@@ -59,6 +59,16 @@ struct TensorAccessorArgs {
         }
     }();
 
+    // The page size an interleaved accessor built from a binding token (which takes no page size from the kernel)
+    // knows at compile time: DistributionSpec's PageSizeCT. 0 if it is a runtime value. Not used for sharded tensors.
+    // Quasar only: a constant page size per accessor stops kernels with many accessors from sharing the page-address
+    // code, which overflows the 16 KB NCRISC kernel region on WH/BH (64-input concat: 15.5 -> 19.5 KB).
+#if defined(ARCH_QUASAR)
+    static constexpr uint32_t PageSizeCT = (is_sharded || page_size_is_crta) ? 0 : AlignedPageSize;
+#else
+    static constexpr uint32_t PageSizeCT = 0;
+#endif
+
     // Calculate offsets for compile-time arguments.
     // When the page size is a runtime field, its CTA slot is omitted, so the words after the config
     // word shift down by one.
