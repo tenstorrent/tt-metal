@@ -167,18 +167,22 @@ class PreviewAttention(Module):
             extra = max(g.x - ccl_cores, 0)
             q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, hl, g.x, g.y - 1, extra)
             k_chunk = SDPA_K_CHUNK
-            if use_extra and self.single_k_chunk:  # one Q chunk per core where it does not add busiest-core work
+            fixed = self.prepare_score_bound() is not None
+            # One Q chunk per core where it does not add busiest-core work: K / V reach each core once. With the
+            # score bound the streamed score buffer leaves L1 for it at bf16 K / V too; LP (bf8) also without.
+            single_k_chunk = self.single_k_chunk or (SDPA_K_CHUNK if fixed else 0)
+            if use_extra and single_k_chunk:
                 cores = g.x * (g.y - 1) + extra
                 per_core = math.ceil(hl * math.ceil(rows / TILE / (q_chunk // TILE)) / cores)
                 qt = sdpa_single_chunk(rows, hl, cores, per_core * (q_chunk // TILE))
                 if qt:
-                    q_chunk, k_chunk = qt * TILE, self.single_k_chunk
+                    q_chunk, k_chunk = qt * TILE, single_k_chunk
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
                                        worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores)  # fmt: skip
-            self.prepare_score_bound()
             pc.score_bound = self.score_bound
-            pc.interleave_pv = self.score_bound is not None  # byte-identical; the exp overlaps P@V
+            pc.interleave_pv = fixed  # byte-identical; the exp overlaps P@V
+            pc.stream_scores = fixed  # byte-identical; a few score row groups in L1 instead of the Q chunk
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
