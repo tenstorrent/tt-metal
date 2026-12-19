@@ -104,6 +104,15 @@ void kernel_main() {
             noc_async_write(get_read_ptr(10), x.get_noc_addr(row), 6144);
             noc_async_write_barrier();
             cb_pop_front(10, 3);
+#ifdef NEMO_SHARED_PREFIX
+            // The regular 256-row ready words on W1 occupy 8..11.
+            // The first sixteen 128-row panels have private words 12..15.
+            static_assert(rows == 4096 && helpers == 16 && shared_workers == 16);
+            if (pass == 1 && row < shared_prefix && row % 128 + helpers >= 128) {
+                const auto p = row / 128;
+                notify(shared, shared_workers, 12 + p / 4, 1u << (8 * (3 - p % 4)));
+            }
+#endif
 #ifdef NEMO_SHARED_PANELS
             if (pass == 1 && (row % 128 + input_workers >= 128 || row + input_workers >= rows)) {
                 const uint32_t p = row / 128;
@@ -212,7 +221,16 @@ void kernel_main() {
     auto products = TensorAccessor(a, get_arg_val<uint32_t>(10), 2048);
     auto partial = TensorAccessor(a, get_arg_val<uint32_t>(11), 8192);
 #endif
+#ifdef NEMO_NORM_L1
+    // Every helper has the same eight-page CB15 base. Send it once,
+    // before any expansion worker receives the first normalized panel.
+    static_assert(helpers == 16 && shared_workers == 16 && NEMO_MOE_WINDOW == 128 && rows == 4096);
+    if (!first) {
+        notify(shared, shared_workers, 2, get_read_ptr(15));
+    }
+#else
     auto normed = TensorAccessor(a, get_arg_val<uint32_t>(12), 2048);
+#endif
     auto routed = TensorAccessor(a, get_arg_val<uint32_t>(13), 6144);
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);
     auto out = TensorAccessor(a, get_arg_val<uint32_t>(15), 6144);
@@ -298,8 +316,12 @@ void kernel_main() {
         }
         for (uint32_t row = base + first; row < end; row += helpers) {
             cb_wait_front(15, 1);
+#ifndef NEMO_NORM_L1
             noc_async_write(get_read_ptr(15), normed.get_noc_addr(row), 2048);
             noc_async_write_barrier();
+#endif
+            // In L1 mode the next panel cannot start until every
+            // expansion worker has consumed all eight current pages.
             cb_pop_front(15, 1);
 #ifdef NEMO_NORMALIZE_HALF
             // No helper can return to this semaphore until all 16

@@ -171,6 +171,12 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             times[0, 1] = times[56, 1]
         if prompt.split_shared or prompt.packed_split:
             times[4, 3:5] = times[57, 3:5]
+        if prompt.shared_prefix:
+            print(
+                "shared us shortcut, prefix complete, suffix ready",
+                [round(float(t), 2) for t in (times[56, 0], times[4, 7], times[4, 24])],
+                flush=True,
+            )
         if Prompt.profile_stalls:
             if prompt.lane_reuse:
                 hits = pipeline_cases.reuse_hits(ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias)

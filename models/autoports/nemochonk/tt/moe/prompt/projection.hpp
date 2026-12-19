@@ -61,6 +61,21 @@ void run() {
                 static_assert(kind == 0 && blocks == 1 && shared_pairs == 2);
                 constexpr uint32_t piece = 96 / NEMO_W1_PIECES;
                 static_assert(piece % 8 == 0);
+#ifdef NEMO_SHARED_PREFIX
+                static_assert(!steady && NEMO_SPLIT_SHARED == 1 && batch == 4096);
+                if (row < shared_prefix && row % 128 == 0) {
+                    pack_reconfig_data_format(31);
+                    fast_tilize_init_with_dt<true>(input, 6, 31);
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        cb_wait_front(input, 8);
+                        cb_reserve_back(31, 6);
+                        fast_tilize_block<true>(input, 6, 31);
+                        cb_push_back(31, 6);
+                        cb_pop_front(input, 8);
+                    }
+                    fast_tilize_uninit<true>(input, 31, 6);
+                }
+#endif
                 if (!steady || row == 0) {
                     matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
 #ifndef NEMO_TILED_HIDDEN
@@ -132,7 +147,15 @@ void run() {
 #endif
                 pack_reconfig_data_format(tilized);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-                fast_tilize_init_with_dt<true>(input, 32, tilized);
+#ifdef NEMO_NORM_L1
+                // The expansion consumes the first 768 values of a
+                // padded row. Preserve the normal 32-page CB stride.
+                static_assert(NEMO_SPLIT_SHARED == 1 && kind == 0 && shared_pairs == 2);
+                constexpr uint32_t width = NEMO_NORM_L1;
+#else
+                constexpr uint32_t width = 32;
+#endif
+                fast_tilize_init_with_dt<true>(input, width, tilized);
 #else
             tilize_init<true>(input, 32, tilized);
 #endif
@@ -140,7 +163,7 @@ void run() {
                     cb_wait_front(input, 32);
                     cb_reserve_back(tilized, 32);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-                    fast_tilize_block<true>(input, 32, tilized);
+                    fast_tilize_block<true>(input, width, tilized);
 #else
                 tilize_block<true>(input, 32, tilized);
 #endif
@@ -148,7 +171,7 @@ void run() {
                     cb_pop_front(input, 32);
                 }
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-                fast_tilize_uninit<true>(input, tilized, 32);
+                fast_tilize_uninit<true>(input, tilized, width);
 #ifdef NEMO_STAGE_SHARED
             }
 #endif

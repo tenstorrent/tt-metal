@@ -214,7 +214,7 @@ void run() {
         auto y = TensorAccessor(accessor, arg(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
 #if !defined(NEMO_SHORTCUT_PANELS) && NEMO_SPLIT_SHARED != 2
-#if defined(NEMO_SHARED_PANELS) || defined(NEMO_EARLY_SHARED)
+#if defined(NEMO_SHARED_PANELS) || defined(NEMO_EARLY_SHARED) || defined(NEMO_SHARED_PREFIX)
         if (pass == 1) {
 #else
         if (pass != 2) {
@@ -307,16 +307,49 @@ void run() {
             if (!pass) {
                 static_assert(role == 0 && shared_workers == 16 && blocks == 1);
                 constexpr uint32_t panel = batch > 2048 ? 256 : 128;
-                constexpr uint32_t sources = shared + shared_workers;
-                const uint32_t p = start / panel;
-                if (start % panel == 0) {
-                    const auto mask = 0x10101010u & (~0u << (8 * (3 - p % 4)));
-                    noc_semaphore_wait_min(
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4)), mask);
+                uint32_t sources = shared + shared_workers, from;
+                const uint32_t p = start < shared_prefix ? 0 : (start - shared_prefix) / panel;
+#if defined(NEMO_SHARED_PREFIX) && NEMO_SPLIT_SHARED == 1
+                if (start < shared_prefix) {
+                    // Each W1 worker tilizes its own six columns for four
+                    // groups at once. All 16 CB31 bases are identical.
+                    const auto window = start / 128;
+                    if (start % 128 == 0) {
+                        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(12 + window / 4));
+                        noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - window % 4))));
+                        for (uint32_t row = start; row < start + 128; row += 32) {
+                            cb_reserve_back(25, 8);
+                            const auto tile = get_write_ptr(25);
+                            for (uint32_t j = 0; j < 32; ++j) {
+                                noc_async_read_one_packet(x.get_noc_addr(row + j) + index * 384, tile + j * 384, 384);
+                            }
+                            noc_async_read_barrier();
+                            cb_push_back(25, 8);
+                        }
+                        cb_wait_front(31, 24);
+                        signal(shared, 16, 1);
+                        noc_semaphore_wait_min(
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 16 * (window + 1));
+                    }
+                    sources = shared;
+                    from = get_read_ptr(31) + start / 32 % 4 * 12288;
+                } else
+#endif
+                {
+                    if (start % panel == 0) {
+                        const auto mask = 0x10101010u & (~0u << (8 * (3 - p % 4)));
+                        noc_semaphore_wait_min(
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4)), mask);
+                    }
+                    auto* address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+                    noc_semaphore_wait_min(address, 1);
+                    from = *address + start / 32 % 16 * 12288;
+#ifdef NEMO_SHARED_PREFIX
+                    if (start == shared_prefix) {
+                        events::stamp(24);
+                    }
+#endif
                 }
-                auto* address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
-                noc_semaphore_wait_min(address, 1);
-                const uint32_t from = *address + start / 32 % 16 * 12288;
 #ifdef NEMO_W1_PIECES
                 constexpr uint32_t stripes_per_chunk = 16 / NEMO_W1_PIECES;
 #else
@@ -333,6 +366,16 @@ void run() {
                     noc_async_read_barrier();
                     cb_push_back(27, 6 * stripes_per_chunk);
                 }
+#if defined(NEMO_SHARED_PREFIX) && NEMO_SPLIT_SHARED == 1
+                if (start < shared_prefix && (start + 32) % 128 == 0) {
+                    // No new panel can reach either counter until every
+                    // peer has finished all reads of this CB31 generation.
+                    signal(shared, 16, 4);
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 16 * (1 + start / 128));
+                    cb_pop_front(31, 24);
+                }
+#endif
 #ifndef NEMO_STREAM_SHARED
                 if ((start + 32) % panel == 0 || start + 32 >= batch) {
                     signal(sources, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
@@ -393,6 +436,26 @@ void run() {
 #endif
 #else
                 auto load_stripe = [&](uint32_t source) {
+#ifdef NEMO_NORM_L1
+                    if (pass == 2) {
+                        static_assert(NEMO_SPLIT_SHARED == 1 && helpers == 16 && norm_rows == 128);
+                        static_assert(NEMO_NORM_L1 == 32 || NEMO_NORM_L1 == 24);
+                        constexpr uint32_t bytes = NEMO_NORM_L1 * 64;
+                        auto address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+                        const auto from = *address + source % norm_rows / 16 * 2048;
+                        cb_reserve_back(25, 32);
+                        const auto dst = get_write_ptr(25);
+                        for (uint32_t j = 0; j < 32; ++j) {
+                            const auto lane = (j + index) % 32;
+                            const auto xy = arg(workers + lane % 16);
+                            const auto src = get_noc_addr(xy >> 16, xy & 65535, from + lane / 16 * 2048);
+                            noc_async_read_one_packet(src, dst + lane * bytes, bytes);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(25, 32);
+                        return;
+                    }
+#endif
 #ifdef NEMO_TILED_HIDDEN
                     if (pass == 1) {
                         // The W1 completion fence covers all 16 producers.
@@ -493,11 +556,16 @@ void run() {
             }
 #endif
 #if NEMO_SPLIT_SHARED == 1
+#ifdef NEMO_SHARED_PREFIX
+            if (!pass && start + 32 == shared_prefix) {
+                events::stamp(7);
+            }
+#endif
             // The 16 down workers can consume a panel once every W1
             // stripe has reached DRAM, independent of other panels.
             constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
-            if (!pass && ((start + 32) % panel_rows == 0 || start + 32 >= batch)) {
-                const uint32_t p = start / panel_rows;
+            if (!pass && start >= shared_prefix && ((start + 32) % panel_rows == 0 || start + 32 >= batch)) {
+                const uint32_t p = (start - shared_prefix) / panel_rows;
                 signal(shared + shared_workers, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
             }
 #endif

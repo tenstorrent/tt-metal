@@ -78,6 +78,9 @@ static void shortcut() {
 void kernel_main() {
 #ifdef NEMO_SIDE_SHORTCUT
     shortcut();
+#ifdef NEMO_SHARED_PREFIX
+    events::stamp(0);
+#endif
 #ifdef NEMO_STREAM_SHARED
     // Stage W1 on the spare projection workers and retire all remote
     // readers before W2 tilization reuses the same memory.
@@ -94,9 +97,9 @@ void kernel_main() {
         auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
         noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - p % 4))));
     };
-    for (uint32_t base = 0; base < batch; base += step) {
-        const uint32_t p = base / step;
-        if (base >= 512) {
+    for (uint32_t base = shared_prefix; base < batch; base += step) {
+        const uint32_t p = (base - shared_prefix) / step;
+        if (base >= shared_prefix + 512) {
             retire(p - 512 / step);
         }
         for (uint32_t row = base; row < base + step; row += 32) {
@@ -114,7 +117,7 @@ void kernel_main() {
         cb_pop_front(24, tiles);
     }
     // W1 acknowledges each panel after all of its outputs have landed.
-    for (uint32_t p = (batch - 512) / step; p < batch / step; ++p) {
+    for (uint32_t p = (batch - shared_prefix - 512) / step; p < (batch - shared_prefix) / step; ++p) {
         retire(p);
     }
 #endif

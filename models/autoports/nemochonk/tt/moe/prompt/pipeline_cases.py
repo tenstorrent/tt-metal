@@ -20,6 +20,18 @@ def schedules():
         "all-three-half": (all_three, 0, 64),
         "compact": (compact, 0, 128),
         "compact-pack": (compact, 2, 128),
+        "norm32": (dict(compact, norm_l1=32), 0, 128),
+        "norm24": (dict(compact, norm_l1=24), 0, 128),
+        **{
+            f"p{rows}{suffix}": (dict(compact, shared_prefix=rows, norm_l1=width), pack, first)
+            for rows in (512, 1024, 1536, 2048)
+            for suffix, width, pack, first in (
+                ("", 0, 0, 128),
+                ("-local", 24, 0, 128),
+                ("-pack", 24, 2, 128),
+                ("-half", 24, 2, 64),
+            )
+        },
     }
 
 

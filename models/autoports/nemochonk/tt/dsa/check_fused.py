@@ -382,7 +382,7 @@ def main():
         nargs="+",
         choices=range(8),
         default=[0],
-        help="Bit mask for page table relays (1), W2 after scan (2), and stripe unpack (4). B16 supports 1.",
+        help="Bit mask for page table relays (1), W2 after scan (2, B1 only), and stripe unpack (4).",
     )
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
@@ -406,8 +406,8 @@ def main():
         if args.batch == 1:
             if args.modes != ["all_digits"] or args.dsa_projection != [2]:
                 parser.error("B1 scan trials require --modes all_digits --dsa-projection 2")
-        elif args.batch != 16 or args.modes != ["heads_bins"] or max(args.scan_trial) != 1:
-            parser.error("Use --scan-trial 0 1 for --batch 16 --modes heads_bins")
+        elif args.batch != 16 or args.modes != ["heads_bins"] or set(args.scan_trial) - {0, 1, 4, 5}:
+            parser.error("Use --scan-trial 0 1 4 5 for --batch 16 --modes heads_bins")
     if any(args.kv_pipeline) and (
         args.kv_pipeline[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache
     ):

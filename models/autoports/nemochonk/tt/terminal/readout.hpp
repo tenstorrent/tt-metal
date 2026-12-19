@@ -259,17 +259,23 @@ ALWI void normalize_residual() {
         cb_wait_front(cb_rs, 1);
         cb_wait_front(cb_y, tiles);
 #ifdef NEMO_GATE_FRACTION
+        // The scalar broadcast path truncates the reciprocal to ten
+        // fraction bits. Preserve the packed FP32 word through MATH.
+        uint32_t scale = 0;
+        UNPACK(({
+            const auto ptr = get_local_cb_interface(cb_rs).fifo_rd_ptr << 4;
+            scale = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ptr);
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, scale);
+        }));
+        MATH(scale = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId));
         cb_reserve_back(cb_x, 3 * tiles);
         compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
         for (uint32_t t = 0; t < tiles; ++t) {
             tile_regs_acquire();
-            unary_bcast_init<BroadcastType::SCALAR>(cb_rs);
-            unary_bcast<BroadcastType::SCALAR>(cb_rs, 0, 3);
             copy_init(cb_y);
             copy_tile(cb_y, t, 0);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 3, 0);
             binop_with_scalar_tile_init();
+            mul_unary_tile(0, scale);
             MATH((_llk_math_eltwise_unary_sfpu_params_(split_gate_face, 0, VectorMode::RC)));
             tile_regs_commit();
             tile_regs_wait();

@@ -35,7 +35,7 @@ release in 1797602518 and tagged reads in 1797606674 all lost at 32K.
    and inactive cases send after projection release. The 6 MiB of W2
    weights have a 12.29 µs floor against about 30 µs of selection plus
    attention. Target 4–10 µs at 32K. Short contexts may expose W2.
-3. Unpack B1 projection stripes. Keep 32 contiguous K pairs per CB
+3. Unpack projection stripes. Keep 32 contiguous K pairs per CB
    credit, HiFi4 math, independent FP32 accumulation per output column
    and the original pack order. The 128 W2 pairs per reader cost 4.70
    µs observed versus 1.52 µs at 16 cycles per 8-row matmul and 1350 MHz.
@@ -43,7 +43,13 @@ release in 1797602518 and tagged reads in 1797606674 all lost at 32K.
 
 These estimates can overlap. The bits have values 1, 2 and 4. Use B1
 `all_digits`, BF16 KV, block 32, up to 131072 slots and projection 2.
-Only bit 1 applies to B16 `heads_bins`. The prefill path is unchanged.
+Bits 1 and 4 apply to B16 `heads_bins`. The prefill path is unchanged.
+
+2026-12-19 00:04 UTC. At B16 in 1797629462 the normalized W1 matmul
+cost 20.62 µs and W2 cost 9.25 µs. Two eight-row groups per projection
+worker have respective floors of 6.83 and 3.03 µs. Target 8–14 µs
+combined with the same 32-pair unpack per group. The extension took
+0.024 agent-hours against 0.04 h estimated, including host checks.
 
 ## Checks
 
@@ -56,7 +62,9 @@ weight reader and compute kernel checked 1212 packets, tags and CB slots
 and compared the sequence of 9696 tile pairs and pack events to the
 ordinary path. Host descriptor tests covered 120 valid and six rejected
 configurations, peer mappings, flags and unchanged CB and semaphore
-layouts. These mocks do not model device timing or numerical results.
+layouts. Extending B16 bit 4 added 24 valid configurations, 12 batch
+projection descriptors and 19968 tile pairs. These mocks do not model
+device timing or numerical results.
 
 Use the ordinary device job wrapper with `tt.dsa.check_fused` and the
 short goldens. Keep the leading controls and require exact cache, update
@@ -64,5 +72,5 @@ and residual comparisons before considering any change in defaults.
 
 ```text
 --batch 1 --positions 2047 2048 4096 32768 --modes all_digits --profile --check-cache --dsa-projection 2 --probability 3 --weight-queues 6,4 --projection-vc 0 11 --scan-trial 0 1 2 3 4 5 7
---batch 16 --positions 32768 --modes heads_bins --schedules 2 --profile --check-cache --histogram 0 1 --batch-digits 0 1 --kv-pipeline 0 7 --prefetch-keys 0 8 --scan-trial 0 1
+--batch 16 --positions 32768 --modes heads_bins --schedules 2 --profile --check-cache --histogram 0 1 --batch-digits 0 1 --kv-pipeline 0 7 --prefetch-keys 0 8 --scan-trial 0 1 4 5
 ```

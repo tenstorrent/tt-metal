@@ -332,6 +332,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
             ),
             config=ttnn.WriterConfigDescriptor(),
         )
+        stripe_unpack = bool(stage.scan_trial & 4) if sparse else trial and trial.unpack
         project = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "project.cpp"),
             core_ranges=workers.cores,
@@ -342,7 +343,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
             + divide
             + grouped
             + prefix
-            + ([("NEMO_STRIPE_UNPACK", "1")] if trial and trial.unpack else []),
+            + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack else []),
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

@@ -51,6 +51,8 @@ class Prompt:
     tilize_latent = False
     packed_split = False
     compact_split = False
+    shared_prefix = 0
+    norm_l1 = 0
     feed = 0
     packed_shared = None
     shared_ahead = 0
@@ -118,7 +120,7 @@ class Prompt:
         self.old, self.res, self.out = old, res, out
         # These schedules use the 4096-row activation and plan aliases.
         # Leave every smaller bucket and the wide plan on its own path.
-        for name in ("lane_reuse", "tilize_latent", "packed_split", "compact_split"):
+        for name in ("lane_reuse", "tilize_latent", "packed_split", "compact_split", "shared_prefix", "norm_l1"):
             value = (self.local_reads or {}).get(name, getattr(self, name))
             setattr(self, name, value if rows == 4096 else 0)
         self.up, self.down, self.shared, other = placement(self.mesh)
@@ -237,6 +239,10 @@ class Prompt:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.compact_split:
             assert self.packed_split
+        if self.shared_prefix or self.norm_l1:
+            assert self.compact_split and self.window == 128 and self.stage_mix == 4
+            assert self.shared_prefix in (0, 512, 1024, 1536, 2048) and self.norm_l1 in (0, 24, 32)
+            assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_reuse or self.tilize_latent or self.packed_split:
             assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0
@@ -443,10 +449,12 @@ class Prompt:
             # W1 and the expansion own CB27. A distinct W2 cursor on the same
             # bytes avoids realigning the 96-tile ring after one tile per row.
             panels = [27, 31] if self.tiled_hidden else [27]
-            return (
-                ks,
-                [cb(grid, ids, n, BF16) for ids, n in (([25], 32), ([26], 192), (panels, 96), ([28], 4))] + triplets,
-            )
+            data = [cb(grid, ids, n, BF16) for ids, n in (([25], 32), ([26], 192), (panels, 96), ([28], 4))]
+            if self.shared_prefix:
+                # Each W1 worker prepares one 384-byte stripe of a 128-row
+                # panel, while the usual tilers produce the shortcut.
+                data.append(cb(grid, [31], 24, BF16))
+            return ks, data + triplets
         return ks, buffers(grid, 0)
 
     def wide_kernels(self, shortcut=False):
@@ -528,7 +536,7 @@ class Prompt:
             (12, 18 if self.stage_mix & 4 else 9),
             (13, 6 if self.stage_mix & 4 else 3),
             (14, 6 if self.stage_mix & 4 else 3),
-            (15, 1),
+            (15, 8 if self.norm_l1 else 1),
             (16, 1),
             (17, 1),
             (18, 10),
@@ -680,6 +688,11 @@ class Prompt:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
+                if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp"}:
+                    if self.shared_prefix:
+                        k.defines = [*k.defines, ("NEMO_SHARED_PREFIX", str(self.shared_prefix))]
+                    if self.norm_l1 and dict(k.defines).get("NEMO_SPLIT_SHARED") != "2":
+                        k.defines = [*k.defines, ("NEMO_NORM_L1", str(self.norm_l1))]
         if self.w2_quarters:
             assert self.rows in (2048, 4096, 8192) and self.stream_tail and self.panels
             assert self.stage_shared and self.packed_shared and not self.split_shared

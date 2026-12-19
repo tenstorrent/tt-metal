@@ -199,7 +199,7 @@ def bind(
         if batch == 1:
             assert scan_trial in range(1, 8) and requested_index_mode == "all_digits" and groups == 1
         else:
-            assert scan_trial == 1 and requested_index_mode == "heads_bins" and batch == 16 and groups == 4
+            assert scan_trial in (1, 4, 5) and requested_index_mode == "heads_bins" and batch == 16 and groups == 4
         if scan_trial & 1:
             cache_options.append(("NEMO_TABLE_RELAY", "1"))
         if scan_trial & 2:

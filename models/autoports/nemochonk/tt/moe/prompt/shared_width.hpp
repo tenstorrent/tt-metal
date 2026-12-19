@@ -9,6 +9,12 @@ constexpr uint32_t shared_pairs = 2;
 constexpr uint32_t shared_pairs = 1;
 #endif
 constexpr uint32_t shared_workers = 32 / shared_pairs;
+#ifdef NEMO_SHARED_PREFIX
+constexpr uint32_t shared_prefix = NEMO_SHARED_PREFIX;
+static_assert(shared_prefix > 0 && shared_prefix <= 2048 && shared_prefix % 512 == 0 && shared_workers == 16);
+#else
+constexpr uint32_t shared_prefix = 0;
+#endif
 
 // The first shared matrix and latent expansion stay on the original
 // workers. After their shortcut, partners apply the middle projection.

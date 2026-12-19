@@ -49,7 +49,7 @@ void kernel_main() {
 #else
         constexpr uint32_t weight = 1;
 #ifdef NEMO_STRIPE_UNPACK
-        static_assert(groups == 1 && chunk == 32 && dk == 32);
+        static_assert((groups == 1 || groups == 2) && chunk == 32 && dk == 32);
         UNPACK((llk_unpack_AB_custom_mm_init<false>(x, weight)));
 #endif
 #endif
