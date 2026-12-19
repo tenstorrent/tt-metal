@@ -29,6 +29,22 @@ void kernel_main() {
     const uint32_t offset = trip ? TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_REG_FILE_SIZE
                                  : TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_MISC_REG_OFFSET;
     (void)overlay::read_reg_addrgen<overlay::ADDRGEN_0>(offset);
+#elif defined(ERRATA_AIHWE_8610_INLINE_MULTICAST)
+    // A compile-time check: ERRATA_TRIP builds the multicast form, which must not compile for Quasar.
+#if defined(ERRATA_TRIP)
+    const uint32_t x = my_x[noc_index];
+    const uint32_t y = my_y[noc_index];
+    noc_inline_mcast_dw_write(
+        get_noc_multicast_addr(x, y, x + 1, y, scratch), 0x8610 + trip, 0xF, noc_index, NOC_MULTICAST_WRITE_VC, 0, 2);
+#else
+    noc_inline_dw_write(get_noc_addr(scratch), 0x8610 + trip);
+#endif
+    noc_async_write_barrier();
+#elif defined(ERRATA_AIHWE_6651_2605_IDMA_ACCUM)
+    // Compile-only: the test builds this kernel and never runs it.
+    if (trip) {
+        overlay::idma_l1_atomic_accum_cmdbuf<overlay::CMDBUF_0>(scratch, scratch + 256, 64);
+    }
 #else
 #error "watcher_quasar_errata.cpp: no ERRATA_* define selected"
 #endif

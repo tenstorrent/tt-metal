@@ -285,6 +285,58 @@ class ACC_TO_DEST(TemplateParameter):
 
 
 @dataclass
+class RUN_TWICE(TemplateParameter):
+    """``#define RUN_TWICE``: the plain eltwise binary kernel unpacks and runs every multiply twice onto the same Dest tile.
+
+    Without acc_to_dest the second run starts from the product of the first, so only a non-accumulating phase 0 gives
+    the plain product again; a phase 0 that is skipped accumulates onto it.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define RUN_TWICE"
+
+
+@dataclass
+class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
+    """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
+
+    The LoFi init has to clear the HiFi state the first init stored on this Neo and the second HiFi init has to store it again. The tile ends as the HiFi
+    product, so the host golden is the plain one, and with asserts on an execute whose fidelity differs from the last init's fails the run.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REINIT_LOFI_BETWEEN_RUNS"
+
+
+@dataclass
+class REINIT_DECOY_FORMAT(TemplateParameter):
+    """``#define REINIT_DECOY_FORMAT <format>``: the plain eltwise binary kernel runs one more init, with the ALU declared the same way, before its own.
+
+    Both inits have the ALU declared and the init formats equal, no data flows through the first, and the execute must follow the
+    second: the state the first init stored has to be rewritten.
+    """
+
+    decoy_format: DataFormat
+
+    def convert_to_cpp(self) -> str:
+        return f"#define REINIT_DECOY_FORMAT {self.decoy_format.cpp_enum_value}"
+
+
+@dataclass
+class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
+    """``#define ELTWISE_BCAST_HIFI_INIT <broadcast type>``: the binary SFPU kernel runs a Float32 HiFi3 Elwmul broadcast init after its SFPU init.
+
+    The multiply is never issued; the init records its replay body and programs the MOP, which must leave the SFPU body recorded by the
+    SFPU init alone for the SFPU calculate that follows.
+    """
+
+    bcast_hifi_init_type: BroadcastType
+
+    def convert_to_cpp(self) -> str:
+        return f"#define ELTWISE_BCAST_HIFI_INIT ckernel::BroadcastType::{self.bcast_hifi_init_type.value}"
+
+
+@dataclass
 class REUSE_DEST_TYPE(TemplateParameter):
     reuse_dest_type: EltwiseBinaryReuseDestType
 
@@ -304,6 +356,16 @@ class PER_OPERAND_SRC_FORMATS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define PER_OPERAND_SRC_FORMATS"
+
+
+@dataclass
+class PER_TILE_RECONFIG(TemplateParameter):
+    """Reconfigure the SrcA/SrcB unpack and math formats before every tile, as op-to-op reconfig_data_format does."""
+
+    per_tile_reconfig: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_TILE_RECONFIG" if self.per_tile_reconfig else ""
 
 
 @dataclass
@@ -925,6 +987,17 @@ class SFPU_IMPL(TemplateParameter):
     def convert_to_cpp(self) -> str:
         load_macro = str(self.sfpu_impl == SfpuImpl.LoadMacro).lower()
         return f"constexpr bool SFPU_IMPL_LOADMACRO = {load_macro};"
+
+
+@dataclass
+class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
+    """Emit a #define: SFPNOPs the SrcS SFPU thread issues before each load phase, so the unpack of the
+    slice ahead reaches its SrcS write while the read bank is still held."""
+
+    nops: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SRCS_FORCED_AHEAD_NOPS {self.nops}"
 
 
 @dataclass
@@ -1804,6 +1877,19 @@ class TOPK_XL(TemplateParameter):
         if self.blaze_compat:
             lines.append("#define TOPK_XL_BLAZE_COMPAT 1")
         return "\n".join(lines)
+
+
+@dataclass
+class TOPK_XL_COPY(TemplateParameter):
+    """``topk_xl_test.cpp`` mode knob: ``copy_only`` runs only the topk_xl copy pair
+    (``_llk_unpack_topk_xl_copy_`` + ``_llk_math_topk_xl_copy_``) and packs every copied
+    chunk, so the copy is measured apart from the sort it feeds. Emitted as a define, so the
+    other configs that build that kernel need not carry the knob."""
+
+    copy_only: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
 
 
 @dataclass
@@ -3196,3 +3282,13 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reduce_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"
