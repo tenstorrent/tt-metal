@@ -13,6 +13,7 @@
 #include <cmath>
 #include <numeric>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <thread>
 
@@ -312,7 +313,8 @@ Placement choose_workers(
     std::vector<const PlaceRow*> ok;
     for (const auto& e : out.table) {
         if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn)) &&
-            (fp || fn || std::find(exclude.begin(), exclude.end(), std::make_pair(e.place, e.noc)) == exclude.end())) {
+            (fp || fn || std::find(exclude.begin(), exclude.end(), std::make_pair(e.place, e.noc)) == exclude.end()) &&
+            (fp || fn || !(lc.no_shared_noc1 && e.noc == 1 && e.shared))) {
             ok.push_back(&e);
         }
     }
@@ -468,7 +470,13 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
             solve(jobs[k]);  // (solve catches every std::exception: a failed search is no plan, as before)
         }
     };
-    const unsigned nth = std::max(1U, std::min<unsigned>(16U, std::thread::hardware_concurrency()));
+    // planning runs in the user's process during op dispatch: at most half the cores (and 16); env AMM_PLAN_THREADS=<n>
+    // overrides (1: the calling thread only). The plans do not depend on the count (each search is independent and the
+    // choice runs in a fixed order; checked at 1 / 2 / 4 / 8 / 14 threads)
+    unsigned nth = std::max(1U, std::min<unsigned>(16U, std::thread::hardware_concurrency() / 2));
+    if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
+        nth = unsigned(std::clamp(std::atoi(e), 1, 16));
+    }
     std::vector<std::thread> th;
     for (size_t k = 1; k < std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0)); ++k) {
         th.emplace_back(work);
@@ -580,6 +588,11 @@ LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
     // on / off (A / B)
     const std::string h = debug::get_or("CCL_PLRD", "");
     const bool on = h.empty() ? (ring != nullptr && !ring->galaxy) : h == "1";  // (QB2's ring; any Galaxy group: off)
+    // GCL8 (DESIGN.md 2.80): on a Galaxy group, no NoC1 senders on shared routes (M1: GCL5 295752 flux_o_n8_full 12 x 8
+    // row + NoC1 432-433 vs 6 x 8 rows + NoC0 380-381 us, every dtype / scalar; GCL3 292054 q_gdn_out 860 vs 743): a
+    // structural avoidance rule, not a price; §4 GCL8-1 (a closed-form M1 price or distinct sender VCs) would lift it.
+    // Debug hook CCL_M1R=0 drops the rule (A / B: the GCL6 picks)
+    c.no_shared_noc1 = ring != nullptr && ring->galaxy && debug::get_or("CCL_M1R", "1") != "0";
     if (on) {
         if (tpp == 2) {
             c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};

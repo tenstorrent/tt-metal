@@ -115,6 +115,8 @@ ones this package applies (the ops' arguments):
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
   CCL_PLRD=1          C++: the fused gather's placement ranked by the packet time it is priced at: the 2-tile reader
                       with its NoC1 split, NoC1 senders with the incoming payload writes (DESIGN.md 2.80; A / B only)
+  CCL_M1R=0           C++: drop the Galaxy rule that keeps the fused gather off NoC1 senders on shared routes (M1;
+                      DESIGN.md 2.80 GCL8; A / B only: the GCL6 picks)
   CCL_TR=0            C++: the fused all_gather_matmul's 2D plan untransposed only (GCL6's transposed plans off;
                       priced as such; DESIGN.md 2.80; A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
@@ -219,7 +221,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "CCL_TR", "CCL_PLRD"})
+                   "CCL_ROW4", "UNARY_BOUND", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
 
 
 def _check(names, where):

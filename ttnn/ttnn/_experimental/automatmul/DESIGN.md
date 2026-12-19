@@ -14533,11 +14533,23 @@ PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts:
 
 Branch `tcheda/automatmul-gcl8` (GCL6 823d5e8f0c5 + head 4407d8f6235). Tools: `scratchpad/gcl8/` (krn: krn_audit with
 PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Galaxy and QB2 geometries).
-- **The sender-NoC ranking stays scoped by topology, and the scope is M1.** QB2's 4-die ring ranks the gather's
-  placement by the packet time fused_of charges (GCL6: the 2-tile reader's NoC1 split, NoC1 senders against the incoming
-  payload writes). Any Galaxy group keeps GCL3's ranking (NoC0 senders in a free column where the plan leaves one).
-  The coordinator accepted this split on 2026-12-19 because no structural rule separates the two platforms; the evidence
-  follows.
+- **Rule (coordinator, 2026-12-19): on a Galaxy group the gather never places NoC1 senders whose routes are shared.**
+  `LoopCosts::no_shared_noc1` (set by fused_ag_loops on a Galaxy group) keeps choose_workers off every placement row
+  with `noc == 1 && shared` (a NoC1 sender route sharing a link with another sender or with the router's writes into
+  the NoC1 doors, `rx_door_links`). A plan whose only cheap placement was such a row is priced on the placement it can
+  take (NoC0 senders, with the NoC1 reader's split), so it loses to the plans that leave a NoC0 placement. It is a
+  structural avoidance rule like the DRAM door rule, with no constant; its scope is the platform where M1 was measured,
+  not a derivation (QB2 shows the same census without the slowdown, below). Debug hooks XRD_NOC / XRD_PLACE still force
+  any placement (A / B), and CCL_M1R=0 drops the rule (the GCL6 picks, checked offline on every moved case). Besides it, the placement ranking stays scoped by topology: QB2's 4-die ring ranks by the
+  packet time fused_of charges (GCL6: the 2-tile reader's NoC1 split, NoC1 senders against the incoming payload
+  writes); any Galaxy group keeps GCL3's ranking (NoC0 senders in a free column where the plan leaves one).
+  - Picks it moves (krn_audit, the Galaxy grid fx 12 and axis-0 channels 2-5, fabric bit; 12 of the 77 Galaxy AG
+    cases, every other line of the CCL sweep identical): flux_o_n8 bf8 S 4096 (rg4 / rg8 n8, fluxn8b8) 12 x 8 row +
+    NoC1 (priced 330.5) -> transposed 12 x 4 rows + NoC0 (388.2); rg4 / rg8 flux (DiT flux_o, 2 chunks 12 x 6 NoC1
+    351.0 / 388.1) -> one chunk transposed 12 x 6 NoC0 (371.1 / 415.5); gi_bf16_4096 transposed 12 x 9 NoC1 (926.4) ->
+    untransposed 11 x 9 NoC0 (1045.1); cov_gcl_ag_r8_m1k (and the multicast variant) 12 x 8 row + NoC1 -> row + NoC0
+    (377.9 -> 381.8). The new prices are higher because the old ones charged the NoC1 senders 0.227 us per packet
+    against ~0.315 measured. Device check: every moved case forced old vs new vs tt in the GCL8 Galaxy job (below).
   - Galaxy NoC1 senders run at about 0.315 us per 2-tile packet in two unrelated programs. GCL3 292054 q_gdn_out bf16
     4096: NoC0 743 -> NoC1 860 us. GCL5 295321 / 295535 flux_o_n8_full S 4096 (axis 0):
     - plan A 6 x 8, rows + NoC0: priced 396.9 fused, measured 380.5. It is gather-bound at the NoC1 reader's KRN split,
@@ -14575,14 +14587,21 @@ PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Gala
     faster (transposed 11 x 8 with NoC1 senders 597.6 against tt_dit 613.0; CCL_PLRD 1-2.5 % faster on q4), or it would
     need a threshold below 1, which would be a fitted constant. Max-min cannot produce M1 at any cap: port-fair rule_r
     with a 0.8 flit/cycle VC cap gives 0.26 where the simulator gives 0.37.
-  - So the placement's sender NoC is ranked per topology, a property of the call's fabric group (ring), not of a die.
-    QB2's ring uses the consistent ranking (GCL6, QB2 device-checked). Galaxy groups keep GCL3's, which both Galaxy
-    device points support. The closed-form M1 price that would remove the scope is §4 GCL8-1. Release condition
-    (coordinator): every Galaxy AG pick under the kept ranking must be <= tt (Galaxy 295298, GCL5 diag4 295752).
+  - GCL5's diag4 (Galaxy 295752, flux_o_n8_full S 4096, plans forced with AMM_2D_FORCE, 2 runs each): B (12 x 8 row +
+    NoC1) costs a constant +48-52 us over A (6 x 8 rows + NoC0) in every arm: plain bf16 381.1 / 433.0, bf8 380.7 /
+    432.4; the fused addcmul s 0.5 392.7 / 441.5 (bf16), 393.1 / 441.0 (bf8). tt_dit 428.4 / 418.4 (plain 419.5 /
+    409.3). Unforced, the GCL3 ranking picked B for bf8 and every s != 1 (priced 330.5 against A's 396.9): GCL3's
+    ranking decides the placement within a plan, but A against B is decided by the plan's fused price, which charged
+    B's NoC1 senders 0.227. Hence the rule above rather than the ranking alone.
+  - So the placement's sender NoC is ranked per topology, a property of the call's fabric group (ring), not of a die,
+    and the Galaxy avoids shared NoC1 sender routes. The closed-form M1 price (or X9's distinct sender VCs) that would
+    lift both is §4 GCL8-1. Release condition (coordinator): every Galaxy AG pick <= tt and <= its old pick on the
+    device (GCL8 Galaxy job).
 - **Planning time: the 2D searches in parallel, lock-free debug hooks.** price_ag spent its time in plan_2d's
   cost2d::plan calls, one per (orientation, ibw): flux_o bf16 S 8192 untransposed 90 ms, transposed 65 ms, the split
   path's plan (amm) 13 ms, the rest about 2 ms.
-  - `plan_2d_multi` runs every (args, ibw) search on up to min(16, cores) threads. The caller's thread-local inputs
+  - `plan_2d_multi` runs every (args, ibw) search on up to min(16, cores / 2) threads (planning runs in the user's
+    process during op dispatch; env `AMM_PLAN_THREADS=<n>` overrides, 1 = the calling thread only). The caller's thread-local inputs
     (clock model, CCL room, fabric bit) are carried to each worker; the memos are thread-local caches. Each args' plan
     is then chosen over its ibws in their order, as the sequential loop did, so the result is the same bit for bit.
     price_ag runs both orientations through it and prices the split path's plan on the calling thread meanwhile.
@@ -14594,6 +14613,8 @@ PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Gala
     threads.
   - Result: flux_o bf16 S 8192 at 1 / 2 / 4 / 8 / 14 threads: 170 / 95 / 74 / 55 / 45 ms (M-series Mac, krn_audit
     PLANMS, one price_ag, cold process).
+  - The plans do not depend on the thread count: the CCL sweep at AMM_PLAN_THREADS=1 and at the default (half the
+    cores) gives identical PRICES / PLAN2D / PLACE lines (slowest call 174.0 ms on 1 thread, 69.5 ms on 7).
   - Over the CCL sweep (cases_cclall, gcl2, gcl3, q4, dit, tr, race and the Galaxy cells; 293 price_ag calls, fabric
     bit on), the slowest call drops from 119.1 to 56.1 ms at S <= 4096 and from 180.9 to 73.4 ms at S 8192. Every
     PRICES / PLAN2D / PLACE line is identical to the sequential build.
@@ -16379,8 +16400,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   overlap, merge points) separates QB2 dies 1 / 3 from Galaxy plan B, and max-min cannot produce M1. Next step: a
   closed-loop VC-held server model or a max-plus cycle mean of the per-link VC hold chains, validated against the flit
   simulator (X3 ethcap, X8 dies, the Galaxy placements) and the two Galaxy device points (GCL3 292054, GCL5 295535).
-  Not needed for release while every Galaxy AG pick under GCL3's ranking is <= tt (coordinator, 2026-12-19); if one is
-  not after Galaxy 295298 / 295752, this item blocks release again.
+  Meanwhile the Galaxy avoids shared NoC1 sender routes (the §2.80 GCL8 rule, coordinator 2026-12-19); this item, or
+  X9's fix (the gather senders on distinct static VCs: our own fabric send path, tt-metal's adapter pins VC 1), would
+  lift that rule and the topology scope of the ranking.
 - **GCL6-1 (§2.80; superseded by GCL8-1: the term is M1, not the 2D program's flows): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
   without their NoC1 split (debug hook CCL_PLRD=1 ranks with it).** QB2 294874: CCL_PLRD 1-2.5 % faster on q4_gdn_out /
   q4_mlp_gu bf16 (priced 5-13 %); Galaxy 292054 the opposite at q_gdn_out bf16 4096. Pricing the shared NoC1 links
