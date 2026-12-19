@@ -41,17 +41,18 @@ DUMP_DTYPES = {"bfloat8_b": "bfp8", "bfloat16": "bf16"}  # kv_dump_compare.py de
 TILE_BYTES = {"bfp8": 1088, "bf16": 2048}  # one 32x32 tile
 
 # The decode P/D table (agentic-models #514, 312fa9ba): 19 configs in this order. K and V are 8 configs each: config
-# bj holds tile column j (cols 32j..32j+31) of a 32-token [32, 256] row-block, one bfloat8_b 32x32 tile of 1088 B.
+# bj's record at position 32c is one bfloat8_b (32, 32) page of 1088 B holding FOUR token rows (tokens 32c+4j ..
+# 32c+4j+3), one 16x16 face per token with its full 256-wide row (decode's layout, decode_ref.py).
 TILE_COLS = 8
 GDP_S_TOKENS, GDP_S_BYTES = 352, 16384  # one value head's S [64, 128] bf16 per segment
-GDP_CONV_TOKENS, GDP_CONV_BYTES = 32, 384  # one 64-channel x 3 x bf16 page per segment
-CONV_CHANNELS, CONV_PAGE_CHANNELS = 28160, 64
+GDP_CONV_TOKENS, GDP_CONV_BYTES = 32, 384  # [3, 64] bf16 per record: conv core (g, x)'s 64 channels, decode_ref.conv_record_channels
+CONV_CHANNELS, CONV_PAGE_CHANNELS = 28160, 64  # 440 records = 40 heads x 11 conv core columns (not channel groups of 64)
 GDP_COPIES = 2  # the decode side double-buffers the GDP state: the snapshot covers both copies
 INDEX_BYTES = 8192  # 32 tokens x 128 bf16
 
 
 def table_configs(kv_extent: int, gdp_heads: int) -> list[dict]:
-    """The 19 table configs as the decode side publishes them: name, kind (adapter.cache_kind), tile column (K/V),
+    """The 19 table configs as the decode side publishes them: name, kind (adapter.cache_kind), page index j (K/V),
     tensor type, chunk_n_tokens, chunk_size_bytes, max_sequence_length, snapshot."""
     kv = dict(snapshot=False, tokens=RECORD, extent=kv_extent)
     cfgs = [

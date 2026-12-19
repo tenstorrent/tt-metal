@@ -20,16 +20,17 @@ tt-d-gen's own code.
             one to where that chunk started (same history, no pull-back)
   checks    every request reaches PREFILL_DONE at its length, admitted at the resident the server's rules give (the
             acks retire every chunk, one per served layer); decode's 19-config table (agentic-models #514): 16 Kv
-            configs of 1088 B (00_k_b0..07_k_b7, 08_v_b0..15_v_b7: tile column j of a 32-token K / V row-block, at
-            config b0's address + 1088 * j), 16_index_k (8192 B), all on the DSA layers with the kv_extent positions;
+            configs of 1088 B (00_k_b0..07_k_b7, 08_v_b0..15_v_b7: config bj's record at position 32 c is the bfloat8_b page of the
+            4 tokens 32 c + 4 j .. + 3, one 16x16 face per token, decode's layout; at config b0's address + 1088 * j), 16_index_k (8192 B), all on the DSA layers with the kv_extent positions;
             17_gdp_s (352 tokens, 16384 B, 80 segments) and 18_gdp_conv (32 tokens, 384 B, 880 segments) Snapshot
             configs on the GDP layers (both decode copies, every slot the same segments), every record
             present, 64-byte aligned, inside its bank, none overlapping (kv_table.layout_failures and the same rule
             over every record), the bytes per layer tt-d-gen's tables.py lays out for that profile; every record read
             over UMD (replicas equal), the DSA records dumped as kv_dram_poke does and loaded with tt-d-gen's
-            kv_dump_compare.py (coverage, decode; the 8 K / V tile configs reassembled column-wise into [n, 256]): vs the golden PCC >= max(0.93, the spec's state threshold), the
+            kv_dump_compare.py (coverage, decode; the 8 K / V page configs decoded with decode_ref.kv_page_tokens and assembled token by token into [n, 256]): vs the golden PCC >= max(0.93, the spec's state threshold) and every token's own PCC >= 0.9, the
             pad rows of the last record zero; the two GDP copies byte-identical, the first decoded by adapter.snapshot_state vs the golden's
-            snapshot at the request's length; the two final requests byte-identical over the range both computed
+            snapshot at the request's length, and S / conv independently decoded with decode_ref (S as 8 face-ordered tiles,
+            conv record g * 11 + x over conv_record_channels) vs the golden; the two final requests byte-identical over the range both computed
             from the same history (reuse on: the reused prefix and the pulled-back overlap; off: the shorter one)
 
 Metrics: runner_feeder_engine, runner_layout_failures, runner_records_missing, runner_kv_pcc_min, runner_state_pcc_min,
@@ -51,6 +52,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from bringup_fw.core import metrics
 from bringup_fw.testing import dgen_engine as DE
 from bringup_fw.testing import kv_table
@@ -59,6 +61,7 @@ from bringup_fw.testing.contract import contract_rung
 from bringup_fw.testing.harness import device_timeout, impl_mode, seq_major, spec
 
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.bringup.contract import _common as C
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.bringup.contract import decode_ref as DR
 
 s = spec()
 G = C.Geometry(s)
@@ -382,7 +385,7 @@ def overlap_failures(records: dict) -> list[str]:
 
 def check_table(table, adapter, tables, fails: list) -> dict:
     """The 19 configs (decode's P/D table, agentic-models #514), their coverage and layout, and the bytes tt-d-gen's
-    tables.py derives; {kind: [config ids]} (key / value: the 8 tile-column configs in column order)."""
+    tables.py derives; {kind: [config ids]} (key / value: the 8 page configs in order)."""
     import ttnn
     from collections import Counter
 
@@ -402,7 +405,7 @@ def check_table(table, adapter, tables, fails: list) -> dict:
     snap_ids = [c for c, w in enumerate(want_cfgs) if w["snapshot"]]
     for name, w in G.width.items():
         if w % 32 or (name != "index_key" and w // 32 != C.TILE_COLS):
-            fails.append(f"{name}: width {w}; the 8-tile-column K/V configs need [n, {32 * C.TILE_COLS}] rows")
+            fails.append(f"{name}: width {w}; the 8 four-token-page K/V configs need [n, {32 * C.TILE_COLS}] rows")
     records, all_records = {}, {}
     for c, w in enumerate(want_cfgs):
         cfg = table.config(c)
@@ -456,7 +459,7 @@ def check_table(table, adapter, tables, fails: list) -> dict:
                 )
     layout = kv_table.layout_failures(records, G.dsa, SLOTS, G.max_seq, len(kv_ids))
     layout += overlap_failures(all_records)
-    # K / V bank striping: config bj's record is the 1088-byte tile at column j of the 8704-byte run, so its address
+    # K / V bank striping: config bj's record is the 1088-byte page j of the 8704-byte run (8 pages = 32 tokens), so its address
     # is config b0's + 1088 * j in the same bank (the intended mapping; serving_contract.md)
     stripe = []
     for first in (0, C.TILE_COLS):
@@ -509,15 +512,31 @@ def check_table(table, adapter, tables, fails: list) -> dict:
 
 
 # ---------------------------------------------------------------- the KV and the state through the table
+def token_pccs(dev: np.ndarray, gold: np.ndarray) -> np.ndarray:
+    """Per-token (row) Pearson correlation of dev [n, w] against gold [n, w]; 0 where a row is constant / NaN."""
+    d = dev.astype(np.float64) - dev.astype(np.float64).mean(axis=1, keepdims=True)
+    g = gold.astype(np.float64) - gold.astype(np.float64).mean(axis=1, keepdims=True)
+    den = np.sqrt((d * d).sum(axis=1) * (g * g).sum(axis=1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = (d * g).sum(axis=1) / den
+    return np.where(np.isfinite(out), out, 0.0)
+
+
+TOKEN_PCC_MIN = 0.9  # every token's own row (a token-order or page-slot mistake leaves it near 0 or negative)
+
+
 def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fails: list) -> dict:
     """Dump slot's DSA records over [0, n) per config, load them with kv_dump_compare, PCC vs the golden; the dumps
-    ({config id: dump}). key / value are 8 configs of one tile each: each config reassembled as [n, 32] (bfloat8_b
-    tile storage), the 8 concatenated column-wise into [n, 256] before the comparison with the golden."""
+    ({config id: dump}). key / value: 8 configs of one four-token bfloat8_b page each (decode's layout, decode_ref):
+    config j's record at position 32 c holds tokens 32 c + 4 j .. 32 c + 4 j + 3 as faces 0..3, so the rows are
+    assembled token by token from the 8 configs' records and compared with the golden: PCC >= the threshold over the
+    whole [n, 256] and every token's own PCC >= TOKEN_PCC_MIN. index_key: one 32-token bf16 tile record per config."""
     dumps, pccs = {}, []
     for kind in ("key", "value", "index"):
         name = C.KV_NAMES[("key", "value", "index").index(kind)]
         ids = kinds[kind]
-        w = 32 if kind != "index" else G.width[name]  # tile-column configs: one 32-wide tile per record
+        paged = kind != "index"  # key / value: the four-token page configs
+        w = G.width[name]
         rb = G.configs[ids[0]]["bytes"]
         ok_ids = []
         for c in ids:
@@ -535,11 +554,33 @@ def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fa
         if ok_ids != ids:
             continue
         for layer in G.dsa:
-            cols = [
-                kdc.reassemble(dumps[c], layer, 0, n, dtype=G.dump_dtypes[name], width=w, storage="tile") for c in ids
-            ]
-            dev = np.concatenate(cols, axis=1)
             gold = seq_major(g.state(layer)[name])[:n].numpy()
+            if paged:
+                n_rec = -(-n // C.RECORD)
+                full = DR.rows_from_kv_records(lambda j, r: dumps[ids[j]][(layer, r * C.RECORD)], n_rec)
+                dev = full[:n]
+                tp = token_pccs(dev, gold)
+                worst = int(np.argmin(tp))
+                tok_ok = float(tp.min()) >= TOKEN_PCC_MIN
+                metrics.record(f"runner_tokpcc_{case}_{name}_L{layer:02d}", float(tp.min()))
+                if not tok_ok:
+                    fails.append(
+                        f"{case}: layer {layer} {name}: token {worst} (page config {worst // 4 % 8} of record "
+                        f"{worst // C.RECORD}, face {worst % 4}) own pcc {tp[worst]:.4f} < {TOKEN_PCC_MIN}; "
+                        f"{int((tp < TOKEN_PCC_MIN).sum())} of {n} tokens below (token order / page layout, "
+                        "serving_contract.md: K/V pages)"
+                    )
+                if n % C.RECORD and np.any(full[n:] != 0):
+                    metrics.record("runner_pad_nonzero", 1)
+                    fails.append(
+                        f"{case}: layer {layer} {name}: pad rows [{n}, {n_rec * C.RECORD}) of the last record not zero"
+                    )
+            else:
+                cols = [
+                    kdc.reassemble(dumps[c], layer, 0, n, dtype=G.dump_dtypes[name], width=w, storage="tile")
+                    for c in ids
+                ]
+                dev = np.concatenate(cols, axis=1)
             p = kdc.pcc(dev, gold)
             p = 0.0 if p != p else p
             pccs.append(p)
@@ -547,12 +588,12 @@ def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fa
             ok = p >= G.kv_thr
             print(
                 f"{'ok  ' if ok else 'FAIL'} {case} slot {slot} layer {layer} {name} [0, {n}): pcc {p:.6f} "
-                f"(>= {G.kv_thr})",
+                f"(>= {G.kv_thr})" + (f", min token pcc {tp.min():.4f} (>= {TOKEN_PCC_MIN})" if paged else ""),
                 flush=True,
             )
             if not ok:
                 fails.append(f"{case}: layer {layer} {name} (configs {ids[0]}..{ids[-1]}) pcc {p:.5f} < {G.kv_thr}")
-            if n % C.RECORD:
+            if not paged and n % C.RECORD:
                 pos = R.align_down(n, C.RECORD)
                 for c in ids:
                     pad = kdc.decode_chunk(
@@ -605,8 +646,20 @@ def check_state(reader, adapter, table, golden_at, slot: int, n: int, case: str,
                     f"{case} slot {slot} layer {layer} {w['name']}: {len(diff)} of {half} segments differ between "
                     f"the two decode copies (segment i and {half} + i must be byte-identical), e.g. {diff[:3]}"
                 )
-        got = decode(table, read, slot, layer)
         want = g.state(layer, at=at)
+        # independent of the adapter: decode's own layout (decode_ref): S via the tilize_head inverse, conv via
+        # conv_record_channels, version 0 records (the two copies are byte-identical, checked above)
+        s_id, conv_id = (c for c, w in enumerate(G.configs) if w["snapshot"])
+        s_ref, conv_ref = DR.state_from_records(
+            lambda h: read(s_id, h * DR.S_STRIDE), lambda r: read(conv_id, r * DR.CONV_STRIDE)
+        )
+        for name, ref in (("gdp_state", s_ref), ("conv_state", conv_ref)):
+            sub = []
+            p = C.check_pcc(sub, f"runner_state_ref_{case}_{name}_L{layer:02d}", torch.from_numpy(ref), want[name],
+                            G.state_thr)
+            pccs.append(p)
+            fails += [f"{case} slot {slot}: decode_ref {name}: {f}" for f in sub]
+        got = decode(table, read, slot, layer)
         for name in C.FIXED_NAMES:
             if name not in got:
                 fails.append(f"{case}: adapter.snapshot_state(..., layer {layer}) has no {name}")
