@@ -418,14 +418,17 @@ def main_time():
         nd = int(mesh.shape[1])
         BS = C.block_size_for(nd)
         cases = ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (16, 131072), (1, 1048576))
-        if os.environ.get("MQA_TIME_CASES"):  # explicit (batch, ctx) list literal
+        if os.environ.get("MQA_TIME_CASES"):  # explicit (batch, ctx) or (batch, ctx, [pos per user]) list literal
             import ast
 
             cases = ast.literal_eval(os.environ["MQA_TIME_CASES"])
         elif len(sys.argv) > 2:
             cases = [cases[int(i)] for i in sys.argv[2].split(",")]
         share = bool(os.environ.get("MQA_SHARE_PT"))  # every user reads the same blocks (long B=16 contexts in DRAM)
-        for batch, ctx in cases:
+        for case in cases:
+            batch, ctx = case[0], case[1]
+            pos = list(case[2]) if len(case) > 2 else [ctx] * batch  # a mix: the program built for ctx = max(pos)
+            assert len(pos) == batch and max(pos) <= ctx
             per = (ctx + 1 + BS - 1) // BS
             nb = per * (1 if share else batch) + 4
             g = torch.Generator().manual_seed(0)
@@ -455,12 +458,12 @@ def main_time():
                                   **placement(batch, ncores))
                 dec.write_land(h=torch.randn(batch, 3072), qi_raw=torch.randn(batch, 512) * 10,
                                ki_raw=torch.randn(batch, 128), wi=torch.randn(batch, 4) * 0.01,
-                               q=torch.randn(batch, 4096) * 0.5, kv=torch.randn(batch, 512), pos=[ctx] * batch, pt=ptm)
+                               q=torch.randn(batch, 4096) * 0.5, kv=torch.randn(batch, 512), pos=pos, pt=ptm)
             else:
                 dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, **placement(batch, ncores))
                 dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512),
                                  wi=torch.randn(batch, 4) * 0.01, kvnew=torch.randn(batch, 512),
-                                 kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
+                                 kinew=torch.randn(batch, 128), pos=pos, pt=ptm)
             filler = l1_top_up(mesh)
             dec.run()
             ttnn.synchronize_device(mesh)
@@ -514,9 +517,10 @@ def main_time():
                             k = f"{risc[0]}{risc[-1]}:{e}"
                             stages[k] = max(stages.get(k, 0), (tt - t_start) & 0xFFFFFFFF)
                 span = max(stages.values())
-            floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136) / nd  # per chip (even split)
+            floor_b = sum(min(t + 1, 2048) * 1024 + (t + 1) * 136 for t in pos if t >= 0) / nd  # per chip (even split)
             floor_us = floor_b / 512e3
-            print(f"TIME b{batch} ctx={ctx} G={dec.G}{' land' if land else ''}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
+            mix = f" pos={pos}" if len(case) > 2 else ""
+            print(f"TIME b{batch} ctx={ctx}{mix} G={dec.G}{' land' if land else ''}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)
             print(f"  stages (max over cores, ticks since first event; span {span} ticks for one untraced run):",
                   " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)
