@@ -2,7 +2,7 @@
 SWE fetched fixes. Reads the harness outputs, not the server log (the server log is the backstop: `--server-log` adds
 replies that the harness dropped, matched by response id).
 
-usage: python scan.py gpqa <replies.jsonl>
+usage: python scan.py gpqa|mmlupro|aime26|mrcr <replies.jsonl>
        python scan.py tau2 <simulation dir with results.json>
        python scan.py swe <results dir with <instance>/<instance>.traj.json>
        [--server-log <server log>] [--show N]
@@ -68,6 +68,10 @@ def scan_gpqa(path):
             f.append(f"cap({d.get('completion_tokens')})")
         if d.get("pred") in (None, "", "None"):
             f.append("no-answer")
+        if d.get("hash_ok") is False and d.get("pred"):  # MRCR: reply without the required hash prefix (scores 0)
+            f.append("no-hash")
+        if "error" in d:
+            f.append("error")
         out.append((d.get("id"), d.get("resp_id"), f, txt, d.get("correct")))
     return out
 
@@ -138,12 +142,13 @@ def server_replies(log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("kind", choices=["gpqa", "tau2", "swe"])
+    ap.add_argument("kind", choices=["gpqa", "mmlupro", "aime26", "mrcr", "tau2", "swe"])
     ap.add_argument("path")
     ap.add_argument("--server-log")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    rows = {"gpqa": scan_gpqa, "tau2": scan_tau2, "swe": scan_swe}[a.kind](a.path)
+    # MMLU-Pro, AIME and MRCR replies use the GPQA reply layout (content, reasoning, finish, completion_tokens, pred)
+    rows = {"tau2": scan_tau2, "swe": scan_swe}.get(a.kind, scan_gpqa)(a.path)
     flagged = [r for r in rows if r[2]]
     counts = {}
     for _, _, f, _, _ in flagged:

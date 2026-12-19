@@ -1,13 +1,19 @@
 #!/usr/bin/env python
 """Tiny OpenAI-compatible mock (chat completions) for dry runs. python mock_server.py [port] [mode]
-mode=gpqa: replies 'Answer: A'. mode=agent: scripted bash tool-style replies for mini-swe-agent (echo then submit)."""
+mode=gpqa: replies 'Answer: A'. mode=agent: scripted bash tool-style replies for mini-swe-agent (echo then submit).
+mode=mmlupro: 'Answer: B'. mode=aime: '\\boxed{277}' (problem 1's answer). mode=mrcr: the hash the last user turn asks to
+prepend + a short text. In mmlupro/aime/mrcr every 5th request instead returns a truncated reply with finish_reason
+'length' (exercises the cap / no-answer paths)."""
+import itertools
 import json
+import re
 import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODE = sys.argv[2] if len(sys.argv) > 2 else "gpqa"
+COUNT = itertools.count(1)
 
 
 class H(BaseHTTPRequestHandler):
@@ -29,14 +35,31 @@ class H(BaseHTTPRequestHandler):
                 "git diff -- . > patch.txt" if n <= 2 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt"
             )
             text = "THOUGHT: mock step\n\n```mswea_bash_command\n" + cmd + "\n```"
+        finish = "stop"
+        if MODE == "mmlupro":
+            text = "Let me think.\nAnswer: B"
+        elif MODE == "aime":
+            text = "So the result is \\boxed{277}."
+        elif MODE == "mrcr":
+            m = re.findall(r"[Pp]repend (\S+) to", body["messages"][-1]["content"])
+            text = (m[-1] if m else "") + "A mock reply about the requested topic."
+        if MODE in ("mmlupro", "aime", "mrcr"):
+            keys = ("temperature", "top_p", "top_k", "max_tokens", "chat_template_kwargs")
+            print(json.dumps({k: body.get(k) for k in keys}), flush=True)  # the setup the runner really sends
+        if MODE in ("mmlupro", "aime", "mrcr") and next(COUNT) % 5 == 0:
+            text, finish = "I am still thinking", "length"
         msg = {"role": "assistant", "content": text, "reasoning_content": "thinking..."}
         r = {
             "id": "chatcmpl-" + uuid.uuid4().hex,
             "object": "chat.completion",
             "created": int(time.time()),
             "model": body.get("model"),
-            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": len(json.dumps(body["messages"])) // 4,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+            },
         }
         out = json.dumps(r).encode()
         self.send_response(200)
