@@ -12,6 +12,36 @@ from .project_eval import Agents, RetainedPages, delays, gpqa, interruptions, pr
 
 
 class TestReplay(unittest.TestCase):
+    def test_calibration(self):
+        from .project_eval import STEP_MS, calibrated_steps
+
+        def group(active, n, delay):
+            return [
+                dict(
+                    step="decode",
+                    bucket=4,
+                    active=active,
+                    host=False,
+                    reload=False,
+                    context_max=128,
+                    start_ns=i * delay * 1000000,
+                )
+                for i in range(n)
+            ]
+
+        full = group(4, 80, 10)
+        base, evidence = calibrated_steps(full, group(3, 95, 8))
+        self.assertAlmostEqual(base[4], 10)
+        self.assertEqual(evidence[4]["intervals"], 77)
+        self.assertEqual(base[2], STEP_MS[2])
+        for bad in (list(reversed(full)), group(8, 5, 4)):
+            with self.assertRaises(ValueError):
+                calibrated_steps(bad)
+        base, evidence = calibrated_steps(group(3, 45, 8) + [dict(step="prefill")] + group(3, 35, 8))
+        self.assertAlmostEqual(base[4], 8)
+        self.assertEqual(evidence[4]["intervals"], 74)
+        self.assertLess(gpqa([(8, 1024)] * 4, 4, base)["hours"], gpqa([(8, 1024)] * 4, 4)["hours"])
+
     def test_turns(self):
         turns = [dict(prompt=list(range(n))) for n in (62, 119, 200)]
         waves = plan(turns, 8, 256, 24)

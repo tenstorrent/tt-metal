@@ -1,4 +1,4 @@
-Current item: Test attention projection handoff from the six retiring index relays | Started 2026-12-19T01:45:44Z | Next: Check GPQA response flags and estimate GPQA-198 run time | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: SWE-short response review, verifier and audit | Started 2026-12-19T01:49:18Z | Next: Check conversation accuracy and million history | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1524,3 +1524,23 @@ integration overhead. Require >1.6 for both and full exactness.
 See tt/dsa/prefill/MULTICAST.md. The earlier diagnostic added
 arguments to the same parser, so the new argument and
 guards were merged with the existing checks by hand.
+
+01:46 UTC. Long eval planning allowance .05 h CPU. Calibrate the
+GPQA timing projection with server step intervals. Use the measured
+B1 and B16 HTTP sweep plus the intermediate batches occupied as
+the short evaluation drains. Compare to the earlier estimate using
+the older service times. Resample 198 requests for KV pressure.
+
+01:49 UTC. GPQA-10 1797644400 (183e0deff3) 10/10 Wilson
+72.25–100%, all ten stopped, no scan flags, 61 worker parameters
+checked. 137647 outputs in 482.24 s (285.43 total, 71.69/user,
+1.011 s TTFT), host 0/47792. No recompute or preemptions.
+At 16 users with HTTP 1797644100 and this run, context-normalized
+service intervals B1/2/4/8/16 are 6.0781/9.6150/11.4003/15.9593/19.4678
+ms. For 512 resamples of 198 calls the projected p10/median/p90
+wall is .97/1.07/1.17 h vs 1.16/1.28/1.40 with the old costs.
+Median final drain 594 s. Peak live tokens 338356/377227/433697.
+None exceeded 589312. This small sample cannot bound unseen
+long replies. Retain full concurrency, watch preemptions.
+Calibration .043 h actual including response check, CPU 278+7 pass.
+SWE-short 1797644933 in flight. Allow .20 h including verifier.

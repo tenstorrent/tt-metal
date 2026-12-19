@@ -32,9 +32,9 @@ STEP_MS = {1: 8.2, 2: 10.4198, 4: 12.9752, 8: 16.6361, 16: 23.4491}
 SUFFIX_MS = {128: (65.76, 78.89), 512: (124.65, 165.14), 2048: (330.48, 492.74)}
 
 
-def step(count, context):
+def step(count, context, baseline=STEP_MS):
     bucket = 1 << (count - 1).bit_length()
-    return STEP_MS[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
+    return baseline[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
 
 
 def profile(root, chunk, *, include_256=False, include_1024=False):
@@ -64,7 +64,49 @@ def prefill(size, position=0, costs=SUFFIX_MS):
     return 0.001 * (small + (large - small) * min(1, max(0, (position - 4096) / (32768 - 4096))))
 
 
-def gpqa(jobs, users):
+def calibrated_steps(*sources):
+    """Use consecutive decode dispatches, excluding transitions and prompt interruptions.
+
+    The HTTP trace supplies full B1 and B16 calls. GPQA supplies
+    intermediate batches. Use occupied subsets when a full bucket
+    contributes fewer than 64 steady intervals. Keep the original
+    cost estimate for any bucket never occupied.
+    """
+    by_bucket = {b: [[0.0, 0], [0.0, 0]] for b in STEP_MS}
+    for rows in sources:
+        last = None
+        run = 0
+        for row in rows:
+            if row["step"] != "decode" or row["reload"] or row["host"]:
+                last = None
+                run = 0
+                continue
+            b = row["bucket"]
+            key = b, row["active"]
+            if not (0 < key[1] <= b and b in by_bucket):
+                raise ValueError("Invalid measured occupancy")
+            if last and (last["bucket"], last["active"]) == key:
+                run += 1
+                elapsed = (row["start_ns"] - last["start_ns"]) * 1e-6
+                if elapsed < 0:
+                    raise ValueError("Non-monotonic step log")
+                if run >= 3:
+                    weight = step(b, last["context_max"]) * 1000 / STEP_MS[b]
+                    for item in by_bucket[b][: 2 if key[1] == b else 1]:
+                        item[0] += elapsed / weight
+                        item[1] += 1
+            else:
+                run = 0
+            last = row
+    baseline, evidence = {}, {}
+    for b, (all_rows, full) in by_bucket.items():
+        total, n = full if full[1] >= 64 else all_rows
+        baseline[b] = total / n if n else STEP_MS[b]
+        evidence[b] = {"ms": round(baseline[b], 4), "intervals": n, "full": full[1]}
+    return baseline, evidence
+
+
+def gpqa(jobs, users, baseline=STEP_MS):
     """Admit another answer immediately on each completion."""
     queue = iter(jobs)
     total = tail = peak = prompts = 0
@@ -80,7 +122,7 @@ def gpqa(jobs, users):
         if not live:
             break
         n = min(o for p, o in live)
-        duration = n * step(len(live), max(p for p, o in live) + n / 2)
+        duration = n * step(len(live), max(p for p, o in live) + n / 2, baseline)
         total += duration
         if len(live) < users:
             tail += duration
@@ -89,12 +131,15 @@ def gpqa(jobs, users):
     return dict(hours=(total + prompts) / 3600, peak_tokens=peak, underfilled_tail_s=tail, prefill_s=prompts)
 
 
-def sample_gpqa(root, users, seed, repeats):
+def sample_gpqa(root, users, seed, repeats, sweep=None):
     data = [(r["usage"]["prompt_tokens"], r["usage"]["completion_tokens"]) for r in lines(root / "gpqa10/tasks.jsonl")]
     if len(data) != 10 or any(o <= 0 for _, o in data):
         raise ValueError("Need 10 complete GPQA requests")
     rng = random.Random(seed)
-    results = [gpqa(rng.choices(data, k=198), users) for _ in range(repeats)]
+    baseline, evidence = STEP_MS, None
+    if sweep:
+        baseline, evidence = calibrated_steps(lines(sweep / "steps.jsonl"), lines(root / "steps.jsonl"))
+    results = [gpqa(rng.choices(data, k=198), users, baseline) for _ in range(repeats)]
     metrics = {}
     for key in results[0]:
         values = sorted(row[key] for row in results)
@@ -104,6 +149,7 @@ def sample_gpqa(root, users, seed, repeats):
         users=users,
         samples=repeats,
         p10_median_p90=metrics,
+        measurement=evidence,
         samples_over_589312=sum(r["peak_tokens"] > 589312 for r in results),
     )
 
@@ -464,6 +510,7 @@ class Agents:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gpqa", type=Path, nargs="+")
+    p.add_argument("--gpqa-sweep", type=Path, help="Use decode intervals from this HTTP sweep and each GPQA-10 log")
     p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
@@ -513,7 +560,7 @@ def main():
         p.error("Supply job directories and a positive sample count")
     for root in args.gpqa or []:
         for users in args.users or [8, 16]:
-            print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
+            print(json.dumps(sample_gpqa(root, users, args.seed, args.samples, args.gpqa_sweep)))
     if args.swe:
         costs = (
             profile(args.swe_profile, args.swe_chunk, include_256=args.swe_256, include_1024=args.swe_1024)
