@@ -228,10 +228,10 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
 
 /**
  * @brief MOP configuration for unpack when reuse_dest is active for eltwise binary operations.
- * @details Uses UNPACR_FACE_INC with per-face NOP dvalid for the MOVD-filled source register.
+ * @details A four-face tile takes one dummy dvalid NOP for the MOVD-filled source register and one UNPACR_TILE_INC of the whole tile with one dvalid.
+ * Smaller tiles take one NOP and one UNPACR_TILE_INC per face, each face being a tile in hardware.
  * For DEST_TO_SRCA: SrcA is filled by MOVD2A (gets dummy dvalid NOP), SrcB is unpacked from CB.
  * For DEST_TO_SRCB: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
- * MOP inner loop iterates over NUM_FACES, END_OP advances the tile counter.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
  * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB)
  * @param buf_desc_id: The buffer descriptor ID for the CB source
@@ -252,30 +252,14 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     const std::uint32_t nop_op =
         TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
-    // Unpack one face from CB with auto-increment of src face index.
-    // Dst_Face_Idx_Inc=0: always write to face 0 position (FPU reads from 0 after CLR_AB).
-    // Src_Face_Idx_Inc=1: advance through L1 tile faces 0→1→2→3 (wraps back to 0).
+    // A four-face tile is one whole-tile unpack with one dvalid, paired with one batch of MOVD2A/B on the math thread.
     if (tensor_shape.total_num_faces() == NUM_FACES) // Using regular tile dimensions
     {
-        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A) ? TT_OP_UNPACR0_FACE_INC(
-                                                                            0 /*Dst_Face_Idx_Inc*/,
-                                                                            1 /*Src_Face_Idx_Inc*/,
-                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
-                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
-                                                                            buf_desc_id,
-                                                                            1 /*SetDatValid*/)
-                                                                      : TT_OP_UNPACR1_FACE_INC(
-                                                                            0 /*Dst_Face_Idx_Inc*/,
-                                                                            1 /*Src_Face_Idx_Inc*/,
-                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
-                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
-                                                                            buf_desc_id,
-                                                                            1 /*SetDatValid*/);
-        // MOP: outer=num_tiles, inner=num_faces
-        // Each inner iteration: NOP (dvalid for dummy src) + FACE_INC (unpack face + inc src face)
-        // END_OP: increment CB tile counter after all faces of a tile are processed
-        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), nop_op, face_inc_op);
-        temp.set_end_op(TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, CB_UNP, 1 /*Value*/));
+        const std::uint32_t tile_inc_op = (CB_UNP == p_unpacr::UNP_A)
+                                              ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
+                                              : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+        // MOP: outer=num_tiles, inner=1: the dummy dvalid, then the whole tile; TILE_INC advances the source tile
+        ckernel_template temp(num_tiles, 1, nop_op, tile_inc_op);
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
     else // Using tiny-tiles
@@ -298,7 +282,8 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam TRANSPOSE_EN: Enables transpose of a tile, supported for SrcA and SrcB, values = <true/false>
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
- * @tparam reuse_dest: When not NONE, configures per-face unpack with dummy dvalid, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam reuse_dest: When not NONE, configures the unpack with a dummy dvalid for the source register math fills, one per tile for four-face tiles and one
+ *         per face otherwise, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc

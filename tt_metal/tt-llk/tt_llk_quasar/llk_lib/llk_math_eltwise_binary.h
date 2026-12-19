@@ -101,6 +101,14 @@ static bool eltwise_binary_issue_phase0 = false;
 inline thread_local bool eltwise_binary_issue_phase0 = false;
 #endif
 
+/// Whether the last @ref _llk_math_eltwise_binary_init_ with dest reuse on this Neo took the whole-tile schedule (a four-face tile: one move batch and one MOP run
+/// per tile). Only a reuse init writes it and only a reuse execute reads it, so plain binary ELFs do not carry it. Declared like @ref eltwise_binary_issue_phase0.
+#ifdef ENV_LLK_INFRA
+static bool eltwise_binary_reuse_tile = false;
+#else
+inline thread_local bool eltwise_binary_reuse_tile = false;
+#endif
+
 /// Whether the last non-direct-indexing @ref _llk_math_eltwise_binary_init_ on this Neo was a HiFi ELWMUL (its MATH_FIDELITY_TYPE is not LoFi). Every such init
 /// writes it, so an init at LoFi, ELWADD or ELWSUB clears what an earlier HiFi init left. Execute asserts that its own fidelity template agrees with it (an
 /// init at HiFi and an execute at LoFi skips phase 0, an init at LoFi and an execute at HiFi issues phase 0 for a MOP that does not expect it), and reads it
@@ -676,8 +684,10 @@ inline void _llk_math_eltwise_di_binary_addrmod_(const MathFidelitySchedule fide
  * @note Pass the source register formats: for ELWMUL, init lowers the fidelity to the highest one they can use and skips phases they
  *       cannot use. Run init again whenever either format changes: init stores the schedule it programmed (@ref eltwise_binary_issue_phase0) and
  *       @ref _llk_math_eltwise_binary_ follows it, so an execute after a format change without a re-init runs the schedule of the old formats.
- * @note Use full-height faces for four-face tiles, and for single-face tiles with destination reuse; destination reuse derives its
- *       per-face dest-to-source moves from the tile shape.
+ * @note Use full-height faces for four-face tiles, and for single-face tiles with destination reuse. A four-face tile with destination reuse takes one drain, one
+ *       batch of dest-to-source moves and the schedule of the plain op per tile, and the unpack thread then gives one dvalid per tile
+ *       (@ref eltwise_binary_reuse_dest_dvalids_per_tile); other tile shapes derive per-face dest-to-source moves from the tile shape. Direct indexing is not
+ *       supported with destination reuse on a four-face tile.
  */
 template <
     EltwiseBinaryType ELTWISE_BINARY_TYPE,
@@ -698,26 +708,54 @@ inline void _llk_math_eltwise_binary_init_(
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_binary_init_", tensor_shape);
     _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
+    [[maybe_unused]] const bool reuse_tile = reuse_dest != EltwiseBinaryReuseDestType::NONE && tensor_shape.total_num_faces() == NUM_FACES;
+    LLK_ASSERT(
+        !(ENABLE_DIRECT_INDEXING && reuse_tile), "Eltwise binary destination reuse on a four-face tile does not support direct indexing: the unpack gives one dvalid per tile");
+
     if constexpr (ENABLE_DIRECT_INDEXING)
     {
         _llk_math_eltwise_di_binary_addrmod_(fidelity);
         _llk_math_eltwise_di_binary_mop_config_<ELTWISE_BINARY_TYPE>(fidelity, tensor_shape, acc_to_dest);
+        if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
+        {
+            eltwise_binary_reuse_tile = false;
+        }
     }
     else
     {
         _llk_math_eltwise_binary_addrmod_(fidelity);
-        const bool phase_major = _llk_math_eltwise_binary_phase_major_selected_<
-            ELTWISE_BINARY_TYPE,
-            BroadcastType::NONE,
-            reuse_dest,
-            MATH_FIDELITY_TYPE,
-            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, acc_to_dest);
+        // A four-face reuse tile runs the schedule of the plain op after one batched move, so its schedule is the plain one.
+        const bool phase_major = reuse_tile
+                                     ? _llk_math_eltwise_binary_phase_major_selected_<
+                                           ELTWISE_BINARY_TYPE,
+                                           BroadcastType::NONE,
+                                           EltwiseBinaryReuseDestType::NONE,
+                                           MATH_FIDELITY_TYPE,
+                                           false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, acc_to_dest)
+                                     : _llk_math_eltwise_binary_phase_major_selected_<
+                                           ELTWISE_BINARY_TYPE,
+                                           BroadcastType::NONE,
+                                           reuse_dest,
+                                           MATH_FIDELITY_TYPE,
+                                           false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, acc_to_dest);
         if (phase_major)
         {
             // Programs ADDR_MOD_0 and ADDR_MOD_2/3 over what the plain addrmod set, and the MOP of the phase-major schedule.
             constexpr PhaseMajorPath PATH = phase_major_path<BroadcastType::NONE, reuse_dest>();
-            _llk_math_eltwise_binary_phase_major_addrmod_<PATH>(fidelity);
-            _llk_math_eltwise_binary_phase_major_mop_<PATH>(fidelity, tensor_shape, acc_to_dest);
+            if (reuse_tile)
+            {
+                _llk_math_eltwise_binary_phase_major_addrmod_<PhaseMajorPath::PLAIN>(fidelity);
+                _llk_math_eltwise_binary_phase_major_mop_<PhaseMajorPath::PLAIN>(fidelity, tensor_shape, acc_to_dest);
+            }
+            else
+            {
+                _llk_math_eltwise_binary_phase_major_addrmod_<PATH>(fidelity);
+                _llk_math_eltwise_binary_phase_major_mop_<PATH>(fidelity, tensor_shape, acc_to_dest);
+            }
+        }
+        else if (reuse_tile)
+        {
+            _llk_math_eltwise_binary_mop_config_<ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType::NONE>(fidelity, tensor_shape, acc_to_dest);
         }
         else
         {
@@ -739,7 +777,12 @@ inline void _llk_math_eltwise_binary_init_(
 
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
-        addr_mod_t {}.set(ADDR_MOD_3);
+        // The whole-tile schedule rewinds through ADDR_MOD_3, so its moves use the free ADDR_MOD_2.
+        addr_mod_t {}.set(reuse_tile ? ADDR_MOD_2 : ADDR_MOD_3);
+        if constexpr (!ENABLE_DIRECT_INDEXING)
+        {
+            eltwise_binary_reuse_tile = reuse_tile;
+        }
     }
 
     // Each dest tile uses its total face rows, but takes at least one full face.
@@ -756,8 +799,9 @@ inline void _llk_math_eltwise_binary_init_(
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, must match @ref _llk_math_eltwise_binary_init_, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB. The MOVD2A/B instruction copies a face from dest to the source register
- * before each MOP run. For HiFi ELWMUL on 16-row faces without acc_to_dest, the loop also issues the non-accumulating phase 0 of both row groups after that
+ * @tparam reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB. A four-face tile is copied from dest to the source register by one batch
+ * of MOVD2A/B and then runs the schedule of the plain op (one MOP run per tile, phase 0 of HiFi ELWMUL issued as in the plain op). Other tile shapes copy one
+ * face before each MOP run; for HiFi ELWMUL on 16-row faces without acc_to_dest, the loop also issues the non-accumulating phase 0 of both row groups after that
  * copy, through the ADDR_MOD_0 and ADDR_MOD_2 that init programs, and the MOP runs the remaining phases. Plain HiFi ELWMUL on a four-face tile of 16-row
  * faces without acc_to_dest does the same for phase 0 of every row group, through ADDR_MOD_0 and ADDR_MOD_3, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam ENABLE_DIRECT_INDEXING: Must match @ref _llk_math_eltwise_binary_init_
@@ -784,6 +828,25 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
         LLK_ASSERT(
             eltwise_binary_hifi_init == (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi),
             "Eltwise binary execute fidelity must match the fidelity of the init that ran last on this Neo");
+    }
+
+    if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE && !ENABLE_DIRECT_INDEXING)
+    {
+        if (eltwise_binary_reuse_tile)
+        {
+            LLK_ASSERT(tensor_shape.total_num_faces() == NUM_FACES, "Eltwise binary whole-tile destination reuse needs the four-face tile shape init was given");
+            eltwise_binary_reuse_dest_tile_as_src<reuse_dest, ADDR_MOD_2>();
+            if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+            {
+                if (eltwise_binary_issue_phase0)
+                {
+                    _llk_math_eltwise_binary_phase_major_issue_phase0_<PhaseMajorPath::PLAIN>();
+                }
+            }
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            _reset_counters_<p_setrwc::SET_ABD_F>();
+            return;
+        }
     }
 
     if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi && !ENABLE_DIRECT_INDEXING)

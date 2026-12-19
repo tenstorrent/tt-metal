@@ -73,8 +73,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Phase 1 datacopy consumes SrcA once per output tile.
                 _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(OUTPUT_TILE_CNT);
-                // Phase 2 reuse-dest binary consumes both sources per face.
-                _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT * num_faces);
+                // Phase 2 reuse-dest binary consumes both sources per dvalid.
+                _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT * eltwise_binary_reuse_dest_dvalids_per_tile(tensor_shape));
             }
         }
         else
@@ -172,7 +172,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(OUTPUT_TILE_CNT);
-                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT * num_faces);
+                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT * eltwise_binary_reuse_dest_dvalids_per_tile(tensor_shape));
             }
         }
         else

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "tensor_shape.h"
 
 namespace ckernel::math
 {
@@ -411,4 +412,52 @@ inline void eltwise_binary_reuse_dest_as_src(const std::uint32_t face_dest_rows)
     }
 }
 
+/**
+ * @brief Copy a whole four-face tile of 16-row faces of the reused dest register into the source register the binary op reads next, after one drain.
+ *
+ * @tparam binary_reuse_dest: Which source register dest reuses, values = <DEST_TO_SRCA/DEST_TO_SRCB>.
+ * @tparam ADDRMOD: Address-mod slot the moves issue; it must step no counter, so the dest counter stays at the tile start.
+ * @note Call @ref _llk_math_eltwise_binary_init_ with the same reuse type and a four-face tile shape before this function.
+ */
+template <EltwiseBinaryReuseDestType binary_reuse_dest, std::uint8_t ADDRMOD>
+inline void eltwise_binary_reuse_dest_tile_as_src()
+{
+    static_assert(ELTWISE_MATH_ROWS == 8 || ELTWISE_MATH_ROWS == 4, "eltwise_binary_reuse_dest_tile_as_src supports MATH_ROWS of 8 (Quasar) or 4 (4row_arch)");
+    constexpr std::uint32_t TILE_ROWS = ckernel::trisc::NUM_FACES * MAX_FACE_R_DIM;
+    if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCA_VLD);
+#pragma GCC unroll 16
+        for (const auto row : fpu_row_offsets<TILE_ROWS>())
+        {
+            TTI_MOVD2A(p_mov::DEST_NORM, row, ADDRMOD, FPU_MOV_ROWS, row);
+        }
+    }
+    else if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCB_VLD);
+#pragma GCC unroll 16
+        for (const auto row : fpu_row_offsets<TILE_ROWS>())
+        {
+            TTI_MOVD2B(p_mov::DEST_NORM, row, ADDRMOD, FPU_MOV_ROWS, p_movd2b::TRANSPOSE_OFF, row);
+        }
+    }
+}
+
 } // namespace ckernel::math
+
+namespace ckernel
+{
+
+/**
+ * @brief Dvalids the unpack side of a reuse-Dest binary op gives per tile, which the math side consumes through its Dest to source moves.
+ *
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @return 1 for a four-face tile, the number of faces otherwise.
+ */
+inline std::uint32_t eltwise_binary_reuse_dest_dvalids_per_tile(const TensorShape& tensor_shape)
+{
+    return tensor_shape.total_num_faces() == trisc::NUM_FACES ? 1u : tensor_shape.total_num_faces();
+}
+
+} // namespace ckernel

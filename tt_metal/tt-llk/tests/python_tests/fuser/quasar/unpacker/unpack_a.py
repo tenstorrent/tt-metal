@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import List, Tuple
+from typing import List, Tuple, Union
 
 from fuser.base_unpacker import Unpacker
 from fuser.block_data import BlockData
@@ -49,10 +49,11 @@ class UnpackerA(Unpacker):
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,
-    ) -> Tuple[str, str, int]:
+    ) -> Tuple[str, str, Union[int, str]]:
         if compute_unit.reuse_dest != EltwiseBinaryReuseDestType.NONE:
-            num_faces = compute_unit.src_a.tile_shape.total_num_faces()
-            return "true", "true", num_faces
+            tile_shape = compute_unit.src_a.tile_shape.cpp_value
+            dvalids = f"eltwise_binary_reuse_dest_dvalids_per_tile({tile_shape})"
+            return "true", "true", dvalids
         if config.dest_acc == DestAccumulation.Yes:
             return "true", "true", block.block_cols
         return "true", "false", block.block_cols
