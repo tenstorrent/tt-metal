@@ -346,3 +346,9 @@ DRAM reads queue behind the weight stream, the BRISC's do not. The early state b
 reads the conv history and head constants and sets a local semaphore (0x60A); the NCRISC keeps the states tagged trid 1
 (out of the weights' way, ending near 46), barriers its landing reads on trid 2 and pushes the states after wave 1's x
 (0x609). Expected landing ~38-40, r1 ~47 instead of 54.6: ~-7 us at B=16. Job gdp_prebr.
+gdp_prebr (0dedf46; B=16 upc2, hub v2, ring 24; updates bit-identical in every config, PASS): PRE_BR 0 102.78, PRE_BR 1
+96.81 (-5.97 us; expected ~-7), PRE_BR 1 + relays 6 93.93 (-8.85), PRE_BR 1 + STATE_BR 1 99.73; B=1 49.11 -> 49.04.
+PRE_BR 1, relays 1: the BRISC's conv history / head constants in at 15.7 (0x60A med), landing 0x603 med 46.2 -> 40.2,
+states pushed at 43.7 (0x609), sel done 53.9 -> 48.1, item 1's p 69.0 -> 63.1, CCL end 90.3 -> 82.5. With relays 6
+the landing moves to 34.0 (max 36.5 vs 44.8): the parallel relays pay once the landing is not held by the reads;
+item 1's p 56.9, CCL end 77.3. Opt-in until the whole-step runs (B=1 32K, B=16) and after the RC freeze.
