@@ -28,6 +28,17 @@ def short_schedules():
         "gate32": dict(packed, gate=True, panel=32),
         "gate64": dict(packed, gate=True, panel=64),
         "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
+        **{
+            f"{name}-{channel}": dict(options, channel=channel)
+            for channel in ("one", "late2")
+            for name, options in (
+                ("lag", dict(lag=True)),
+                ("lag-gate32", dict(planner=True, lag=True, panel=32, gate=True)),
+                ("lag-gate64", dict(planner=True, lag=True, panel=64, gate=True)),
+                ("gate64", dict(packed, gate=True, panel=64)),
+                ("full64", dict(both, plane_issue=2, pack=True, panel=64, gate=True)),
+            )
+        },
     }
 
 

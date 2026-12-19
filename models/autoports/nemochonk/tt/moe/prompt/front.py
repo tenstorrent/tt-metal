@@ -202,7 +202,19 @@ class Prompt:
             assert not (Pipeline.assemble_up or Pipeline.stages or Pipeline.latent_push or Pipeline.w1_lag)
             assert not (Pipeline.pack_activation or Pipeline.defer_scatter or Pipeline.dual_rows)
             assert Pipeline.prompt_activation == 1 and Pipeline.packed(32) and Pipeline.ahead == 8
-            assert set(self.short_reads) <= {"plane_issue", "lag", "pack", "planner", "parallel_input", "panel", "gate"}
+            assert set(self.short_reads) <= {
+                "plane_issue",
+                "lag",
+                "pack",
+                "planner",
+                "parallel_input",
+                "panel",
+                "gate",
+                "channel",
+            }
+            if "channel" in self.short_reads:
+                assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
+                self.expert_channel = self.short_reads["channel"]
             self.plane_issue = self.short_reads.get("plane_issue", 0)
             self.short_lag = self.short_reads.get("lag", False)
             self.short_pack = self.short_reads.get("pack", False)

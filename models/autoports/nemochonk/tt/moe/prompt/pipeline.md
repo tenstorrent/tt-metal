@@ -264,3 +264,25 @@ Use the paired jobs above with the following schedule arguments.
 --expert-pipeline all_late2 hidden4-pack hidden4-direct hidden4-gains hidden4-both
 --short-pipeline lag-pack panel32 panel64 gate gate32 gate64 full-pack full64
 ```
+
+### T128 response channels
+
+The 28-layer replay in job 1797641621 took 39.085 ms with `lag`,
+41.484 ms with `pack` and 45.556 ms with `full`. Fitting layer
+duration to the longest lane in the FP32 routing records gives
+10.27, 12.03 and 13.55 µs per group, respectively. The isolated
+`full-pack` trial took about 9.8 µs per group with all incoming
+channels set to one. T128 normally inherits the channels left by
+preceding programs. Closing this entire difference on 76 groups
+would save about 285 µs over `full` or 36 µs over `lag` per layer.
+
+`Prompt.short_reads` accepts `channel="one"` or `channel="late2"`.
+The 48 active weight readers save their incoming control words,
+install the selected channels and restore those words after the
+final read barrier. Gate-only readers leave the channel alone.
+The T128 trial names `lag`, `lag-gate32`, `lag-gate64`, `gate64`
+and `full64` accept the suffix `-one` or `-late2`. The two
+`lag-gate` variants include planner 4 and omit PACK activation.
+Use `--profile --stalls` to check the programmed channels and
+restoration on each rank. Compare full-model traces to determine
+the effect of inherited state.

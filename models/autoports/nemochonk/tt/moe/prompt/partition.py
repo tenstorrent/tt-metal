@@ -81,14 +81,21 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
     vc_mode = Pipeline.channel_mode(rows, m, full is not None)
-    if full is not None and full.expert_channel is not None:
+    short_vc = rows == 128 and full is not None and "channel" in (full.short_reads or {})
+    if short_vc:
+        # Use the same read-buffer save and restore as the long prompt.
+        # Other short programs retain the incoming response channel.
+        assert layer.dual and m == 32 and Pipeline.fast_dual and Pipeline.phases == 2
+        assert full.expert_channel in ("one", "late2") and vc_mode in ("inherit", "one")
+        vc_mode = full.expert_channel
+    elif full is not None and full.expert_channel is not None:
         assert full.local_plans and rows == 4096 and vc_mode == "one"
         assert full.expert_channel in read_channels.CHANNELS
         vc_mode = full.expert_channel
     readback = getattr(full.b, "vc_readback", None) if full is not None else None
     if readback is not None:
         assert rows >= 512 and m == 32 and not (full.profile_stalls or Pipeline.pairs)
-    configure_vc = vc_mode != "inherit" and full is not None and rows >= 512
+    configure_vc = short_vc or (vc_mode != "inherit" and full is not None and rows >= 512)
     previous = None
     if configure_vc:
         assert m == 32 and vc_mode in Pipeline.vc_modes

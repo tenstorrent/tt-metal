@@ -1,4 +1,4 @@
-Current item: Verify B1 dispatch recovery and T128 lag release | Started 2026-12-19T00:55:39Z | Next: Measure margin at packed capacity and B16 exchange | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Verify packed 149 KiB capacity and update T128 schedules | Started 2026-12-19T00:56:42Z | Next: Check B16 split inputs and six-core interference | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2088,3 +2088,14 @@ Take lag into HTTP timing.
 GDP 68.03 µs with last event 61.09. Recover .1324 ms of .15 ms
 predicted, primarily dispatch. Select the exact lag schedule on
 128-row prompts as a candidate, 270+7 CPU checks pass.
+
+00:57 UTC. 1797641747 09df147d55, 117 KiB standard B16, tracked
+unreserved bank 1,386,560 B. Peak static layout 749568 B, lowest
+free extent with that layout 788864, margin 39296. Raising the ring
+to 149 KiB leaves 6528 B before sharing and should leave 33152 B
+with sharing. Check B16 exactness and margin at 149 KiB with the
+new T128 lag option (.02 h). Short channel probe, estimate .05 h
+prototype + .03 h device. At 1797641621 lag cost 10.27 µs per
+group plus 610 µs, queue 13.65 plus 575 vs the isolated 9.8. Try
+setting and restoring channel 1 and the late2 placement to recover
+50–120 µs/layer. The short trial previously inherited channels.

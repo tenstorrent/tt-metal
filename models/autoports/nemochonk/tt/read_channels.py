@@ -66,7 +66,20 @@ def pipeline_schedules():
 def short_schedules():
     pack = dict(lag=True, planner=True, pack=True)
     queue = dict(pack, plane_issue=2)
-    return {"lag": dict(lag=True), "pack": pack, "queue": queue, "full": dict(queue, parallel_input=True)}
+    gate = dict(lag=True, planner=True, panel=64, gate=True)
+    return {
+        "lag": dict(lag=True),
+        "pack": pack,
+        "queue": queue,
+        "full": dict(queue, parallel_input=True),
+        "lag_one": dict(lag=True, channel="one"),
+        "lag_late2": dict(lag=True, channel="late2"),
+        "lag_gate64": gate,
+        "lag_gate64_one": dict(gate, channel="one"),
+        "lag_gate64_late2": dict(gate, channel="late2"),
+        "gate64_one": dict(gate, channel="one", pack=True),
+        "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
+    }
 
 
 def hidden_schedules():
