@@ -127,19 +127,19 @@ def test_expand(device):
 
 
 def test_scatter(device):
-    # Create input, index, and source tensors
-    input_torch = torch.randn([10, 20, 30, 20, 10], dtype=torch.float32)
-    index_torch = torch.randint(0, 10, [10, 20, 30, 20, 5], dtype=torch.int64)
-    source_torch = torch.randn([10, 20, 30, 20, 10], dtype=input_torch.dtype)
+    # A 2x4 input of zeros, and two values per row to write into it along the last dimension
+    input_tensor = ttnn.from_torch(torch.zeros(2, 4, dtype=torch.bfloat16), device=device)
+    index = ttnn.from_torch(torch.tensor([[3, 0], [1, 2]], dtype=torch.int32), dtype=ttnn.uint32, device=device)
+    src = ttnn.from_torch(torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16), device=device)
 
-    input_ttnn = ttnn.from_torch(input_torch, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT)
-    index_ttnn = ttnn.from_torch(index_torch, dtype=ttnn.int32, device=device, layout=ttnn.ROW_MAJOR_LAYOUT)
-    source_ttnn = ttnn.from_torch(source_torch, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT)
-    dim = -1
+    # Each value of src goes to its row of the output, at the column index gives
+    output = ttnn.scatter(input_tensor, -1, index, src)
+    logger.debug(f"Scattered tensor: {ttnn.to_torch(output).tolist()}")  # [[2.0, 0.0, 0.0, 1.0], [0.0, 3.0, 4.0, 0.0]]
 
-    # Perform scatter operation
-    output = ttnn.scatter(input_ttnn, dim, index_ttnn, source_ttnn)
-    logger.debug(f"Scatter operation result: {output}")
+    # With reduce="add", values that go to the same position are added to it
+    index = ttnn.from_torch(torch.tensor([[1, 1], [0, 0]], dtype=torch.int32), dtype=ttnn.uint32, device=device)
+    output = ttnn.scatter(input_tensor, -1, index, src, reduce="add")
+    logger.debug(f"Scattered tensor: {ttnn.to_torch(output).tolist()}")  # [[0.0, 3.0, 0.0, 0.0], [7.0, 0.0, 0.0, 0.0]]
 
 
 def test_fill_implicit_tile_padding(device):
