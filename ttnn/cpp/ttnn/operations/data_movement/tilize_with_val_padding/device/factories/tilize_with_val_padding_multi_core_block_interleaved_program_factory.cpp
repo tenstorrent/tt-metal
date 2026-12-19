@@ -102,6 +102,12 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
     constexpr const char* READER_SRC =
         "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/"
         "reader_unary_pad_multicore_both_dims.cpp";
+    // Quasar runs its own reader for every pad value: it clears zero padding with the iDMA zero device
+    // (noc.async_write_zeros) instead of storing it word by word, stores any other pad value as WH/BH do, and
+    // lets rows that are read straight into the block share one read barrier per sub-block.
+    constexpr const char* READER_ZERO_PAD_SRC =
+        "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/"
+        "reader_unary_pad_multicore_both_dims_zero_pad.cpp";
     constexpr const char* WRITER_SRC =
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
         "writer_unary_interleaved_start_id_wh.cpp";
@@ -117,6 +123,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
                         output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B;
 
     MeshDevice* device = a.device();
+    const bool quasar_reader = device->arch() == tt::ARCH::QUASAR;
     CoreCoord grid_size = device->compute_with_storage_grid_size();
     CoreRange default_cores({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     CoreRangeSet default_grid(default_cores);
@@ -222,7 +229,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
     auto make_reader_spec = [&](const KernelSpecName& id, const BlockBufferSet& set) {
         return KernelSpec{
             .unique_id = id,
-            .source = std::filesystem::path{READER_SRC},
+            .source = std::filesystem::path{quasar_reader ? READER_ZERO_PAD_SRC : READER_SRC},
             .dfb_bindings = {DFBBinding{
                 .dfb_spec_name = in_dfb_of(set),
                 .accessor_name = "in",
