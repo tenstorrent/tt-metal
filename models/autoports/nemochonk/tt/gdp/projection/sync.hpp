@@ -3,6 +3,16 @@
 #include "api/dataflow/dataflow_api.h"
 
 #ifdef NEMO_DIRECT_W1
+#ifdef NEMO_W1_EDGES
+// The wave64 W1 readers never touch the 144-page remote weight cache.
+// Use its first 28 pages for the two boundary stripes in each ring slot.
+static_assert(NEMO_DIRECT_W1 == 5);
+#if !defined(NEMO_DIRECT_CACHE) || defined(NEMO_W1_PACKETS)
+#error Boundary packets require the ordinary fourteen-slot cached layout
+#endif
+inline uint32_t edge_offset(uint32_t chunk) { return chunk / 5 % 14 * 4096; }
+#endif
+
 // Consecutive chunks of eight rows rotate through preparation groups.
 // The last three rows of the preceding chunk are still live as a halo.
 inline uint32_t w1_offset(uint32_t chunk) {

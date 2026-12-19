@@ -63,6 +63,7 @@ class Sync:
         self.weight_cache = []
         self.direct_groups = 0
         self.w1_packets = False
+        self.edge_packets = False
         self.head_ready = False
         self.wave_heads = False
         self.x_stripes = 0
@@ -296,6 +297,8 @@ class ProjectionPair:
             if wave_heads:
                 assert not self.mode & ((1 << 38) | (1 << 49) | (1 << 67))
             assert not sync.w1_packets and self.mode & 8192
+            if sync.edge_packets:
+                assert wave_w1 == 3 and not wave_pull and not wave_heads and x_stripes == 3
             assert self.profile is None or self.profile.shape[0] == prefill_op.CADENCE_ROWS
         preload_k2 = bool(wave_w1 and self.mode & (1 << 77))
         if preload_k2:
@@ -641,6 +644,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_W1_PACKETS", "1")] if name == "io" and cached and sync.w1_packets else [])
+                + ([("NEMO_W1_EDGES", "1")] if name == "io" and wave_w1 and sync.edge_packets else [])
                 + (
                     [("NEMO_W1_PREFETCH", "1")]
                     if cached and not shadow and self.mode & 8388608 and name == "block_read"
@@ -801,6 +805,20 @@ class ProjectionPair:
             or self.tp_plan != "direct8lead8"
         ):
             raise ValueError("GDP sender and fold trials require T4096 streaming shadow wave64 and direct8lead8")
+        # Three independently selectable data paths specific to the
+        # ordered shadow-V, lag-two, 24-source streaming schedule.
+        feed = self.mode >> 83 & 7
+        if feed and (
+            rows != 4096
+            or self.dsa
+            or wide is None
+            or packed_gdp
+            or not self.decode.shadow_v
+            or not self.decode.bfp8
+            or self.tp_plan != "direct8lead8"
+            or self.mode & ~((7 << 83) | (1 << 66)) != 80636200382240944783355
+        ):
+            raise ValueError("GDP feed trials require wave64_lag_compact_x24 shadow W1 at T4096")
         wide_x = not self.dsa and projection_history.wide_input("prompt")
         if wide_x:
             # Packed callers pass a generic BF16 placeholder. Use the
@@ -1076,6 +1094,7 @@ class ProjectionPair:
             )
             sync.head_ready = direct and (bool(self.mode & (1 << 56)) or sync.wave_heads)
             sync.w1_packets = direct and bool(self.mode & (1 << 63))
+            sync.edge_packets = bool(feed & 1)
             if sync.w1_packets:
                 assert helper_outputs and self.mode & 8192 and self.mode & 2147483648
             if direct:
@@ -1101,6 +1120,8 @@ class ProjectionPair:
                 workers=up_workers,
                 down_workers=helper_outputs,
                 remote_gate=remote_gate,
+                local_query_gate=bool(feed & 2),
+                fast_scatter=bool(feed & 4),
                 batch_gate=batch_gate,
                 wide_gate=use_wide_gate,
                 round_sources=bool(self.mode & 67108864),

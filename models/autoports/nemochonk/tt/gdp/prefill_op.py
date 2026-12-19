@@ -102,6 +102,8 @@ def stage(
     half_decay=False,
     active_prep=False,
     wide_gate=False,
+    local_query_gate=False,
+    fast_scatter=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -131,6 +133,13 @@ def stage(
         # Expose the distributed output owners to the downstream GEMM.
         local_gate.extend(scans)
     preparers = slots[6 : 6 + 6 * groups]
+    edge_packets = sync is not None and sync.edge_packets
+    if edge_packets or local_query_gate or fast_scatter:
+        assert sync and sync.streaming and not sync.counters and not sync.w1_packets and not sync.head_ready
+        assert rows == 4096 and groups == 5 and len(workers) == 38 and len(down_workers) == 32
+        assert direct and cache_weights and pipeline_scan and overlap_prepare and active_prep
+        assert batch_gate and local_gate is not None and diagnostic is None
+        assert not packed_gdp and not remote_gate and not grouped_state
     if remote_gate:
         assert remote_gate in (1, 2) and rows == 4096 and groups == 5 and len(workers) == 38
         assert sync and sync.streaming and not sync.counters and len(down_workers) == 32
@@ -159,7 +168,7 @@ def stage(
         # Mode 2 exposes the gate operands to a concurrent writer.
         cb(
             sg if direct and cache_weights else combined,
-            [20, 21, 44] if remote_gate == 2 else [20, 21],
+            [20, 21, 44] if remote_gate == 2 or local_query_gate else [20, 21],
             39 if pipeline_scan else 26,
         ),
         cb(pg, [22], 13),
@@ -189,12 +198,12 @@ def stage(
         cb(sg, [24, 25], 16),
         cb(sg, [26], 8),
         cb(sg, [27], 2, BF16),
-        cb(sg, [28, 45], 4) if remote_gate == 2 else cb(sg, [28], 2),
+        cb(sg, [28, 45], 4) if remote_gate == 2 else cb(sg, [28, 45] if local_query_gate else [28], 2),
         cb(sg, [29], 1),
         cb(sg, [30], 1, BF16),
         cb(sg, [31], 1),
         cb(sg, [32], 4, BF16),
-        cb(sg, [33], 4 if batch_gate else 2),
+        cb(sg, [33], 4 if batch_gate and not local_query_gate else 2),
         cb(sg, [34], 3, BF16),
         cb(sg, [35], 7),
     ]
@@ -266,7 +275,9 @@ def stage(
     if batch_gate:
         assert diagnostic is None and local_gate is not None and panels
         if not remote_gate:
-            cbs.append(cb(sg, [43], 2))
+            # The BRISC can compact both query operands into four tiles,
+            # leaving one pair instead of two for their gated product.
+            cbs.append(cb(sg, [43], 4 if local_query_gate else 2))
     if metadata is not None:
         assert tuple(metadata.shape) == (1, 32) and metadata.dtype == ttnn.int32
         if profile is not None:
@@ -320,6 +331,12 @@ def stage(
             flags.extend(half_flags)
         if remote_gate and not is_prep:
             flags.append(("NEMO_REMOTE_GATE", str(remote_gate)))
+        if edge_packets and name == "prepare_read":
+            flags.append(("NEMO_W1_EDGES", "1"))
+        if fast_scatter and name == "prepare_read":
+            flags.append(("NEMO_QKV_SCATTER", "1"))
+        if local_query_gate and not is_prep:
+            flags.append(("NEMO_LOCAL_QUERY_GATE", "1"))
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
         if snapshot_lane is not None and name in ("prepare_read", "scan_write", "scan"):

@@ -1,4 +1,4 @@
-Current item: Compare distributed expert selection at B16 C32768 | Started 2026-12-19T15:33:35Z | Next: Check T128 gate scheduling and sampling diagnostics | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Measure gate delivery on short expert panels | Started 2026-12-19T15:36:35Z | Next: Check both sampler regions before wider dense teachers | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1954,3 +1954,15 @@ Estimated .08 host h to centralize the C9 and million C8r schedules behind one r
 The --tuned launcher resolves each worker using one profile across all measurements. 454+8 CPU checks. Compared the worker environment with the previously composed C9 standard command, C8r million and C9 conversation/extended settings. The first comparison attempted to create two views with the same temporary name and stopped at an existing tekken link. Created independent views, verified all 100/96/98/98 model fields respectively including each view's burst marker. The C8r session commands lack the new transfer mask by design, the two C9 sessions include mask 10. Host integration .035 h. Approval of defaults still depends on served and precision comparisons.
 
 In a separate GDP study, an agent's git apply --check under a scratch path returned invalid path with parent directory components. Another inspection was aborted before dispatch around context rollover. Neither was retried. No recorded automatic approval rejection on these two operations.
+
+1797694383 (.0506 h), 179200 identical routes per replay, 8 paired checks each 4194304 exact logits, 32 token entries and 179200 route IDs. Control B16 C32768 feedback midpoint 19.66865, split 19.6585, fast 19.6698, split-fast 19.6565. The .01215 ms best gain (.062%) comes with a .0145 ms loss in forward time. Prefer the transfer experiment at .3333 ms benefit. No rank override.
+
+### Reduce W1 edge packet count and redundant gate products
+
+5d3ef637a36 launcher committed. GDP handoff .28 agent h vs 1.6–2.5 estimated. Owner review and integration .025 h estimated, .022 actual. Under X24, measured 454 of 576 last writes on stripes 24 and 30. Late split cost 6.84–7.11 µs vs regular 3.59–3.73. Phase medians corrected across ranks, W1/scan/TP 49.95/51.24/51.90 µs. Combining the three changes projects .76–8.45 ms, center 5.56 ms over 31 layers at T4096 if the links do not set the pace. Device estimate .02–.05 h for individual modes and .04 h full pairs.
+
+- Bit 83 combines W1 edge stripes into 2048 B packets. 2688→2016 packet writes/wave, +86016 B.
+- Bit 84 compacts four query rows from sixteen into a gate product buffer in parallel with scan. Only two products instead of eight.
+- Bit 85 reuses scatter destination offsets across the four rows per token. Same packet order.
+
+Reviewed the generated kernels and integrated the nine synthetic source files with exact before and after manifest hashes. The scratch relative-path check remains unexecuted past its initial error. Offline 49 Blackhole objects, seven controls byte-identical. 1728 scanner interleavings, 8388608 products, 16777216 normalized outputs CPU exact. 454+8 checks passed. Start with all three single modes plus edge+query, all, and all with rolling adjustment, control on both ends.

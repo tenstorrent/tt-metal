@@ -18,7 +18,7 @@ ALWI void record(uint32_t source, uint32_t count) {
 // U = P + W S, query values have the opposite sign of the readout.
 ALWI void read_state(uint32_t prev) {
     cb_wait_front(prev, 8);
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
     cb_reserve_back(45, 2);
 #endif
     cb_reserve_back(corrections, 2);
@@ -36,7 +36,7 @@ ALWI void read_state(uint32_t prev) {
     }
     emit<true>(corrections, 2);
     cb_push_back(corrections, 2);
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
     cb_push_back(45, 2);
 #endif
 #ifdef NEMO_PACK_ROWS
@@ -177,7 +177,7 @@ ALWI void gate_output(bool dump, bool flush) {
         cb_reserve_back(35, 7);
         record(corrections, 2);
     }
-#if NEMO_REMOTE_GATE != 2
+#if NEMO_REMOTE_GATE != 2 && !defined(NEMO_LOCAL_QUERY_GATE)
     multiply_gate<corrections, input, 10>();
 #endif
     cb_pop_front(corrections, 2);
@@ -188,7 +188,16 @@ ALWI void gate_output(bool dump, bool flush) {
     if (!flush) {
         return;
     }
+#ifdef NEMO_LOCAL_QUERY_GATE
+    // The writer has compacted four sets of query rows from the FP32
+    // correction and gate operands. Multiply and scale only those rows.
+    cb_wait_front(43, 4);
+    multiply_gate<43, 43, 2>();
+    cb_pop_front(43, 4);
+    normalize_gate<gated, 52>(dump, 0);
+#else
     normalize_gate<43, 52>(dump, 0);
+#endif
 #else
     normalize_gate<gated, output>(dump, 0);
 #endif

@@ -66,7 +66,7 @@ void kernel_main() {
 #ifdef NEMO_PIPELINE_SCAN
     // Prime the first slot. Each iteration adds the next credit before
     // waiting on its own completion, leaving a third slot for compute.
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
     cb_reserve_back(44, 13);
 #endif
     cb_reserve_back(20, 13);
@@ -94,7 +94,7 @@ void kernel_main() {
         stamps.mark(80);
 #endif
         if (issue < chunks) {
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
             cb_reserve_back(44, reserve);
 #endif
             cb_reserve_back(20, reserve);
@@ -129,7 +129,7 @@ void kernel_main() {
             }
         }
 #endif
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
         // The writer independently packs out the live query rows.
         cb_push_back(44, 13);
 #endif

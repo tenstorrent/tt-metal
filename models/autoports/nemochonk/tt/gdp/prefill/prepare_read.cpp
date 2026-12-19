@@ -122,7 +122,36 @@ void kernel_main() {
             zeros(raw, 3 * 2048);
         }
 #endif
-#ifdef NEMO_W1_PACKETS
+#ifdef NEMO_W1_EDGES
+        // In each head the five internal stripes retain their row-major
+        // positions. Crop only the two packetized edges, including in
+        // the 1408-byte halo that can stop before the second edge.
+        auto gather = [&](uint64_t base, uint32_t block, uint32_t skip, uint32_t width, uint32_t count, uint32_t out) {
+            const uint32_t first = 256 - 32 * head;
+            const uint32_t last = first + 5 * 256;
+            auto read = [&](uint32_t src, uint32_t offset, uint32_t length, uint32_t stride) {
+                noc_async_read_one_packet_set_state(base, length);
+                const uint32_t p = static_cast<uint32_t>(base) + src + skip * stride;
+                for (uint32_t i = 0; i < count; ++i) {
+                    noc_async_read_one_packet_with_state(p + i * stride, out + offset + 2048 * i);
+                }
+            };
+            read(edge_offset(block) + 32 * head, 0, first, 256);
+            read(w1_offset(block) + first, first, (width < last ? width : last) - first, 1568);
+            if (last < width) {
+                read(edge_offset(block) + 2048, last, width - last, 256);
+            }
+        };
+        if (row) {
+            const uint32_t xy = get_arg_val<uint32_t>(13);
+            gather(get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(56)), start / 8 - 1, 5, 1408, 3, raw);
+        } else if (!fresh) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                noc_async_read(hist.get_noc_addr(slot) + i * 1408, raw + i * 2048, 1408);
+            }
+        }
+        gather(get_noc_addr(get_write_ptr(56)), start / 8, 0, 1568, valid, raw + 3 * 2048);
+#elif defined(NEMO_W1_PACKETS)
         // In stripe-local coordinates, head h starts at byte 32*h.
         // Clip both ends to keep the original row and halo padding zero.
         auto gather = [&](uint64_t base, uint32_t width, uint32_t count, uint32_t out) {
@@ -265,6 +294,29 @@ void kernel_main() {
                 stamps.mark(base + 5);
             }
 #endif
+#ifdef NEMO_QKV_SCATTER
+            // The four rows for a token always share a face. Split the
+            // contiguous Q, K, V and gate spans before the packet loop.
+            const uint32_t src = act + n * 4096;
+            const uint32_t dst = vec + n / 4 * 2048 + n % 4 * 256;
+            auto pair = [&](uint32_t from, uint32_t tile, uint32_t row) {
+                const uint32_t to = dst + tile * 4096 + row * 64;
+                noc_async_read_one_packet_with_state(src + from, to);
+                noc_async_read_one_packet_with_state(src + from + 64, to + 1024);
+            };
+            for (uint32_t h = 0; h < 4; ++h) {
+#pragma GCC unroll 4
+                for (uint32_t j = 0; j < 4; ++j) {
+                    pair((4 * h + j) * 128, j, (h + 3) % 4);
+                }
+            }
+            for (uint32_t h = 0; h < 3; ++h) {
+                pair(2048 + h * 256, 4, h);
+                pair(2176 + h * 256, 5, h);
+            }
+            pair(2832, 6, 3);
+            pair(2960, 7, 3);
+#else
             for (uint32_t i = 0; i < 48; ++i) {
                 uint32_t row = n * 4 + (i < 32 ? ((i / 8 + 3) % 4) : i < 44 ? (i - 32) / 4 : 3);
                 uint32_t tile = i < 32 ? (i % 8) / 2 : (i < 44 ? 4 : 6) + (i % 4) / 2;
@@ -276,6 +328,7 @@ void kernel_main() {
                 noc_async_read(get_noc_addr(src), dest, 64);
 #endif
             }
+#endif
         }
         noc_async_read_barrier();
 #ifdef NEMO_OVERLAP_PREPARE

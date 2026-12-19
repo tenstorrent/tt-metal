@@ -721,6 +721,23 @@ void kernel_main() {
                         send(receiver + 1, page + 1);
                     }
 #else
+#ifdef NEMO_W1_EDGES
+                    static_assert(up == 4 && NEMO_WAVE_W1 == 2);
+                    // Heads are 6*256+32 bytes apart. Stripes 6*h and
+                    // 6*h+6 cover the edges. Send each as one packet.
+                    if (index % 6 == 0) {
+                        const uint32_t a = get_write_ptr(52) + edge_offset(slot);
+                        auto packet = [&](uint32_t id, uint32_t edge) {
+                            const uint32_t xy = get_arg_val<uint32_t>(id);
+                            noc_async_write_one_packet(src, get_noc_addr(xy >> 16, xy & 65535, a + edge), 2048);
+                        };
+                        packet(receiver, index ? 2048 : 0);
+                        if (index && page + 1 < ngroups) {
+                            packet(receiver + 1, 0);
+                        }
+                        continue;
+                    }
+#endif
                     // The unpublished rows of a ragged final chunk are padding.
                     auto send = [&](uint32_t id, uint32_t begin, uint32_t delta, uint32_t width) {
                         const uint32_t xy = get_arg_val<uint32_t>(id);

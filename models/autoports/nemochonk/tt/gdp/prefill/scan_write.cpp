@@ -78,7 +78,7 @@ void kernel_main() {
 #endif
     Markers stamps;
     for (uint32_t start = 0; start < rows; start += 8) {
-#if NEMO_REMOTE_GATE == 2
+#if NEMO_REMOTE_GATE == 2 || defined(NEMO_LOCAL_QUERY_GATE)
         cb_wait_front(44, 13);
         cb_wait_front(45, 2);
 #elif defined(NEMO_BATCH_GATE)
@@ -132,6 +132,34 @@ void kernel_main() {
             auto ready = get_noc_addr(partner >> 16, partner & 65535, get_semaphore(3 + head % 3));
             noc_semaphore_inc(ready, 1);
             noc_async_atomic_barrier();
+        }
+#elif defined(NEMO_LOCAL_QUERY_GATE)
+        // CB44 and CB45 independently retain the two operands while
+        // compute updates the state. The four query rows per sixteen
+        // source rows go to consecutive positions, exactly as below.
+        if (start % 32 == 0) {
+            cb_reserve_back(43, 4);
+        }
+        const auto corr = get_read_ptr(45), gate = get_read_ptr(44) + 10 * 4096;
+        const auto dst = get_write_ptr(43) + (start % 32) / 16 * 2048 + (start % 16) * 64;
+        noc_async_read_one_packet_set_state(get_noc_addr(corr), 64);
+        for (uint32_t t = 0; t < 8; ++t) {
+            const auto row = t * 4 + 3;
+            const auto off = (row / 16) * 2048 + (row % 16) * 64;
+#pragma GCC unroll 4
+            for (uint32_t j = 0; j < 4; ++j) {
+                const auto face = (j / 2) * 4096 + (j % 2) * 1024;
+                noc_async_read_one_packet_with_state(corr + face + off, dst + face + t * 64);
+                noc_async_read_one_packet_with_state(gate + face + off, dst + face + t * 64 + 8192);
+            }
+        }
+        noc_async_read_barrier();
+        cb_pop_front(45, 2);
+        cb_pop_front(44, 13);
+        if (start % 32 == 24) {
+            cb_push_back(43, 4);
+            cb_wait_front(52, 2);
+            cb_pop_front(52, 2);
         }
 #elif defined(NEMO_BATCH_GATE)
         if (start % 32 == 0) {
