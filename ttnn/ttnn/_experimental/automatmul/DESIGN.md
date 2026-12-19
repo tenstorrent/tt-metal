@@ -14697,6 +14697,10 @@ fabric should run the line schedule (tt-metal's semantics) although the ring com
   10 of 4), every one now the multicast FusedAG; every ring and QB2 program identical.
 - Every multicast gather kernel config of the line cases (natural bf16 2-tile, natural bf8 4-tile, prepared 2-tile)
   and of a forced ring (two ranges, 4-tile) compiles with the JIT's flags (riscv-tt-elf-g++, 0 warnings).
+- Merged with head 47dc62b97b8 (f2b4a2b6403): 332 / 498 picks 0 changes vs the head, determinism 0 / 0, 551 accuracy
+  identical, plan time <= 73 ms; krn audit off / on clean and identical to the head's; collective audit 174 cases /
+  2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
+  -Werror, 0 warnings.
 
 ## 3. Rejected or removed: do not retry
 
