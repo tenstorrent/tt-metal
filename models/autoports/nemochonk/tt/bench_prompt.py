@@ -290,6 +290,34 @@ def run(model, args, data):
                     for key, values in expected.items():
                         assert torch.equal(again[key], values), ("nonrepeatable GDP state", key)
                     print("paired GDP replay", alternate, dict(timings), flush=True)
+                if args.cold_pairs:
+                    from .compare_prompt import uninterrupted
+
+                    def request():
+                        return admit(model, data, table, 0, length).float().flatten()
+
+                    def verify(actual, check_state):
+                        assert torch.equal(actual, ref)
+                        if check_state:
+                            state = recurrent_snapshot(model)
+                            assert state.keys() == expected.keys()
+                            for key, values in expected.items():
+                                assert torch.equal(state[key], values), ("state differs after full prompt", key)
+                        model.release_request(0)
+
+                    pairs = uninterrupted(g.model.prompt, length, request, verify, args.cold_pairs)
+                    row["cold_pairs_s"] = pairs
+                    savings = [a - b for a, b in pairs]
+                    print(
+                        "paired cold savings ms",
+                        1000 * statistics.mean(savings),
+                        1000 * statistics.median(savings),
+                        "wins",
+                        sum(x > 0 for x in savings),
+                        "of",
+                        len(pairs),
+                        flush=True,
+                    )
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
         torch.save(ref, f"last_{length}.pt")
@@ -334,6 +362,7 @@ def main():
         choices=("direct8lead8", "lead8", "direct8", *Prefill.wave64_trials),
         help="Compare T4096 GDP transport against rolling projections",
     )
+    p.add_argument("--cold-pairs", type=int, default=0, help="Compare uninterrupted cold traces in both orders")
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
@@ -439,6 +468,8 @@ def main():
         PairedPrefill.paired_mode = a.paired_mode
         PairedPrefill.vc_readback = a.vc_readback
         model_module.Prefill = PairedPrefill
+    if a.cold_pairs and (not a.paired_transport or a.cold_pairs < 2 or a.cold_pairs % 2):
+        p.error("--cold-pairs needs --paired-transport and a positive even count")
     if a.paired_transport:
         from . import model as model_module
 

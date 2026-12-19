@@ -4,10 +4,11 @@
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from types import SimpleNamespace
 
 import torch
 
-from .compare_prompt import bind_schedule, compare, schedules
+from .compare_prompt import bind_schedule, compare, schedules, uninterrupted
 
 
 class Runtime:
@@ -31,6 +32,46 @@ class Runtime:
 
 
 class ComparePrompt(unittest.TestCase):
+    def test_full(self):
+        rt = Runtime()
+        names = []
+        states = []
+
+        def control():
+            names.append("A")
+
+        def candidate():
+            names.append("B")
+
+        p = SimpleNamespace(rt=rt, traces={4096: control}, alternate=[candidate])
+
+        def request():
+            rt.replay(p.traces[4096])
+            return len(names)
+
+        def verify(actual, state):
+            self.assertEqual(actual, len(names))
+            if state:
+                states.append(names[-1])
+
+        with redirect_stdout(StringIO()):
+            elapsed = uninterrupted(p, 4096, request, verify, 4)
+        self.assertEqual("".join(names), "BA" + "ABBA" * 2 + "AB")
+        self.assertEqual(len(elapsed), 4)
+        self.assertEqual(states, ["A", "B"])
+        self.assertFalse(rt.live)
+        self.assertIs(p.traces[4096], control)
+        with self.assertRaises(ValueError):
+            uninterrupted(p, 4096, request, verify, 3)
+
+        def fail(actual, state):
+            raise AssertionError("bad logits")
+
+        with self.assertRaisesRegex(AssertionError, "bad logits"):
+            uninterrupted(p, 4096, request, fail, 2)
+        self.assertFalse(rt.live)
+        self.assertIs(p.traces[4096], control)
+
     def trial(self, layer, damage=None):
         runtime = Runtime()
         data = [torch.tensor([0.0]) for _ in range(4)]

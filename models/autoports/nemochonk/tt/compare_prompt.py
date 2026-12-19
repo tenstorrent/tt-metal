@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""In-process expert schedule comparisons with identical residuals, exchanges and weights."""
+"""In-process prompt schedule comparisons with identical residuals, exchanges and weights."""
 
 import json
 import time
@@ -9,6 +9,40 @@ from unittest.mock import patch
 import torch
 
 from .read_channels import channel_schedules, local_schedules
+
+
+def uninterrupted(prompt, rows, request, verify, pairs):
+    """Keep both full traces live. Alternate the first trace of each timed pair."""
+    if pairs < 2 or pairs % 2:
+        raise ValueError("Expected a positive even number of paired trials")
+    rt = prompt.rt
+    control = prompt.traces[rows]
+
+    def run():
+        for op in prompt.alternate:
+            op()
+
+    candidate = rt.capture(run)
+    times = []
+    try:
+        # One warm pair and a final pair with complete state readback.
+        for i in range(pairs + 2):
+            elapsed = [None, None]
+            for which in (0, 1) if i % 2 else (1, 0):
+                prompt.traces[rows] = (control, candidate)[which]
+                rt.sync()
+                start = time.perf_counter()
+                actual = request()
+                rt.sync()
+                elapsed[which] = time.perf_counter() - start
+                verify(actual, i == pairs + 1)
+            if 1 <= i <= pairs:
+                times.append(elapsed)
+                print("paired cold seconds", i, *elapsed, flush=True)
+    finally:
+        prompt.traces[rows] = control
+        rt.release(candidate)
+    return times
 
 
 def schedules():

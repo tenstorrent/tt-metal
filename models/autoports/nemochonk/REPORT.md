@@ -1,4 +1,4 @@
-Current item: Measure GDP output rotation at T4096 and review relay address reuse | Started 2026-12-19T04:03:30Z | Next: Check six-page pulls and two-face score transfers against native data | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Pair uninterrupted 4096-row adapter runs with alternating GDP schedules | Started 2026-12-19T04:06:41Z | Next: Qualify the conversation teacher and compare saved logits | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3048,3 +3048,33 @@ See tt/dsa/prefill/MULTICAST.md for packet and address checks
 (36.54M pages, 3066 schedules). Total of .25 h agent work
 so far of 1.5–2.5 estimated plus .01 h for integration.
 304 + 7 CPU tests clean. Both switches default off.
+
+04:05 UTC. 1797652997 at 9517dd0df9, 89 s, identical T4096
+logits and 28,409,856 state/history bytes. GDP control
+119.405/118.951 vs wave64_roll 119.348/119.310 ms. Pairing
+each layer across both orders gives 15/32 wins and median
+-0.84 µs saving. The trial adds 151 µs per prompt overall
+vs anticipated 1.1 ms saving from the earlier isolated layer.
+Drop the rolling variant. Analysis .005 h, board .025 h.
+
+04:06 UTC. 1797653087 at 0e1267c0a7, 76 s. Wave64_mix matched
+logits and state, 118.930/120.210 → 119.108/118.511 ms for
+32 GDP layers. Mean saving 760 µs across the layers vs
+1.1 ms expected. 24/32 wins averaging over both orders,
+median 29 µs per layer, but one of the two pairs regressed.
+The first 16 layers saved 793 µs, the others cost 33.
+Try 12 full pairs timed in ABBA order, for the same cold
+adapter run with no profiling or inter-layer synchronization.
+Use both steady traces in the same process, keep the cold
+logits check and compare the full recurrent state again.
+Expect <0.2% at 4096 and ~6 ms at 32768 if sustained.
+Budget .08 h coding, .04 device including model load.
+
+04:07 UTC. The optional --cold-pairs measure uses the same
+prefill admission and request release as the cold adapter
+benchmark. One unmeasured warmup and one final pair with
+all history and state reads surround the balanced ABBA
+interval. Compare every output to the cold reference and
+retain the earlier per-layer synchronized checks. 305 + 7
+tests including order, final verification, rejected counts
+and error cleanup passed. Implementation .019 h.
