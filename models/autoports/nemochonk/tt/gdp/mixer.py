@@ -971,6 +971,7 @@ class ProjectionPair:
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=(streaming or bool(short_depth)) and bool(self.mode & (1 << 44)),
                 packed_gdp=packed_gdp,
+                snapshot_lane=getattr(stage, "snapshot_lane", None),
                 lane=lane,
                 start=start,
                 metadata=metadata,

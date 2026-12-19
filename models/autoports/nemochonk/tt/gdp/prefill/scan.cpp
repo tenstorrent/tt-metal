@@ -49,10 +49,15 @@ ALWI void read_state(uint32_t prev) {
 }
 
 // Carry S in fp32 between chunks. Decay and accumulation target full DST.
-ALWI void update_state(uint32_t prev, bool last) {
+ALWI void update_state(uint32_t prev, bool last, [[maybe_unused]] bool snapshot = false) {
     cb_wait_front(prev, 8);
     uint32_t dest = last ? final_state : state;
     cb_reserve_back(dest, 8);
+#ifdef NEMO_PAGE_CARRY
+    if (snapshot) {
+        cb_reserve_back(final_state, 8);
+    }
+#endif
     if (!last) {
         cb_reserve_back(exact, 8);
     }
@@ -80,7 +85,24 @@ ALWI void update_state(uint32_t prev, bool last) {
         for (uint32_t t = 0; t < count; ++t) {
             matmul_tiles(input, corrections, (start + t) / 2 + 4, t % 2, t);
         }
+#ifdef NEMO_PAGE_CARRY
+        // The normal FP32 carry ring and the terminal page CB have
+        // identical formats. Reuse DST before releasing its half.
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(dest);
+        for (uint32_t t = 0; t < count; ++t) {
+            pack_tile(t, dest);
+        }
+        if (snapshot) {
+            for (uint32_t t = 0; t < count; ++t) {
+                pack_tile(t, final_state);
+            }
+        }
+        tile_regs_release();
+#else
         emit(dest, count);
+#endif
     }
 #ifdef NEMO_PACK_ROWS
     if (prev != original)
@@ -89,6 +111,11 @@ ALWI void update_state(uint32_t prev, bool last) {
         cb_pop_front(prev, 8);
     }
     cb_push_back(dest, 8);
+#ifdef NEMO_PAGE_CARRY
+    if (snapshot) {
+        cb_push_back(final_state, 8);
+    }
+#endif
     if (!last) {
         cb_push_back(exact, 8);
     }
@@ -191,6 +218,10 @@ void kernel_main() {
 void kernel_main() {
     compute_kernel_hw_startup(input, initial, corrections);
     uint32_t chunks = get_arg_val<uint32_t>(0);
+    [[maybe_unused]] uint32_t checkpoint = 0;
+#ifdef NEMO_PAGE_CARRY
+    PACK(checkpoint = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#endif
     cb_wait_front(scaler, 1);
     cb_wait_front(gamma_w, 2);
     for (uint32_t i = 0; i < chunks; ++i) {
@@ -205,7 +236,7 @@ void kernel_main() {
         update_state(local ? exact : original, local + 1 == segment);
 #else
         read_state(i ? state : initial);
-        update_state(i ? exact : original, i + 1 == chunks);
+        update_state(i ? exact : original, i + 1 == chunks, i + 1 == checkpoint);
 #endif
         gate_output(i == 0 && get_arg_val<uint32_t>(1), (i + 1) % 4 == 0 || i + 1 == chunks);
     }

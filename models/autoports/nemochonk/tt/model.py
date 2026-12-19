@@ -37,6 +37,9 @@ class Model:
         assert tuple(mesh.shape) == (1, 4) and 1 <= capacity <= 16
         self.mesh = mesh
         self.capacity = capacity
+        self.inline_prefix = os.getenv("NEMO_PREFIX_INLINE") == "1"
+        if self.inline_prefix:
+            assert capacity == 16 and self.conversation_pool and os.getenv("NEMO_PREFIX_PROMPT_ONLY") == "1"
         self.max_seq_len = max_seq_len
         if cache_dir is None:
             cache_dir = Path(os.environ["HF_HOME"]) / "tt-nemochonk" / "734979ee6f2e51b194a223139ce58b00f7a6dde2"
@@ -182,7 +185,11 @@ class Model:
             elif kind == "M":
                 stage = self.layers[i].stage
                 if self.capacity != 1:
-                    stage.reset(torch.zeros(self.capacity, 24, 3, 704), torch.zeros(self.capacity, 24, 128, 64))
+                    # One extra private lane. Each prompt and the following
+                    # prefix-store copy run in order on the same CQ.
+                    stage.snapshot_lane = self.capacity if self.inline_prefix else None
+                    lanes = self.capacity + int(self.inline_prefix)
+                    stage.reset(torch.zeros(lanes, 24, 3, 704), torch.zeros(lanes, 24, 128, 64))
                 cache[i] = (stage.history, stage.state)
         return cache
 

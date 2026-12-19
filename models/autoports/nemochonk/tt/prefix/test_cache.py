@@ -2,12 +2,14 @@
 """CPU prefix scheduling tests with the same lane and sampler management as serving."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from ...serving.prefix_sizing import replay
 from ...serving.test_adapter import decode, prefill
+from ..cache_size import same_trace
 from ..test_generator import engine
 from .cache import PrefixCache
 
@@ -45,6 +47,46 @@ def setup(capacity=2, *, retire=False):
 
 
 class TestCache(unittest.TestCase):
+    def test_inline_trace_boundaries(self):
+        sizes = (128, 512, 1024, 2048, 4096)
+        for n in range(1, 4097):
+            before = n // 32 * 32
+            chosen = next(size for size in sizes if size >= n)
+            expected = before > 0 and n != before and before not in sizes
+            self.assertEqual(same_trace(64, n + 64, before + 64, sizes), expected, (n, chosen))
+            self.assertFalse(same_trace(65, n + 65, before + 64, sizes))
+        self.assertFalse(same_trace(0, 4199, 4192, sizes))
+        self.assertFalse(same_trace(0, 128, 96, sizes))
+
+    def test_inline_snapshot(self):
+        # Fake the separate writer destination. Hold the real lane's
+        # final state and use only the stored prefix on the new lane.
+        for tail in range(1, 32):
+            model, cache, backend = setup()
+            backend.inline_prefix = True
+            backend.state.append(None)
+            backend.prompt = SimpleNamespace(sizes=(128,))
+            ordinary = backend.prefill
+
+            def prefill_with_snapshot(data, chunks, starts, table, slots, final):
+                if starts[0] == 0:
+                    backend.state[4] = int((chunks[0][:64] + torch.arange(64)).sum()) % 32
+                return ordinary(data, chunks, starts, table, slots, final)
+
+            backend.prefill = prefill_with_snapshot
+            table = torch.tensor([[3, 2, 1]])
+            prompt = (torch.arange(64 + tail) * 2 + 3).reshape(1, -1)
+            first = prefill(model, prompt, table, slots=[3]).clone()
+            self.assertEqual(backend.prefills, [([3], [0], [64 + tail])])
+            self.assertEqual(cache.latest[3], prompt[0, :64].int().numpy().tobytes())
+            self.assertNotIn(4, cache.latest)
+            model.release_request(3)
+            ids = Tokens(prompt[0])
+            self.assertEqual(cache.clip(ids, 64), 64)
+            again = prefill(model, prompt, torch.tensor([[3, 2, 4]]), starts=[64], slots=[1])
+            self.assertTrue(torch.equal(again, first))
+            self.assertEqual(cache.reused, 64)
+
     def test_continuation_and_reused_lane(self):
         model, cache, backend = setup()
         table = torch.tensor([[3, 2, 1]])

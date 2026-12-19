@@ -63,8 +63,22 @@ def prefix_boundary(end, final, tail):
     return end // BLOCK * BLOCK
 
 
+def same_trace(start, end, boundary, buckets):
+    """Can one prompt trace also save its final complete page?"""
+    if not (start % BLOCK == 0 and start < boundary < end and boundary == end // BLOCK * BLOCK):
+        return False
+    # Keep the existing split across trace boundaries. It can avoid
+    # doubling the first pass to handle just a few more rows.
+    return any(end - start <= n for n in buckets) and not any(boundary - start <= n < end - start for n in buckets)
+
+
 def prefix_features(parser, *, served=False):
     if served:
+        parser.add_argument(
+            "--prefix-inline",
+            action="store_true",
+            help="Save a whole-page recurrent checkpoint before the final prompt rows",
+        )
         parser.add_argument(
             "--prefix-consumed",
             action="store_true",
@@ -97,6 +111,7 @@ def feature_flags(args):
             "--prefix-prompt-only",
             "--prefix-retire",
             "--prefix-consumed",
+            "--prefix-inline",
         )
         if getattr(args, flag[2:].replace("-", "_"), False)
     ]

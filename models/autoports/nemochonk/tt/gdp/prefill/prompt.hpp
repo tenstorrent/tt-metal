@@ -14,6 +14,11 @@ struct Prompt {
     bool fresh;
 };
 
+#ifdef NEMO_PAGE_CARRY
+static_assert(NEMO_PAGE_CARRY == 16);
+inline uint32_t checkpoint_rows(const Prompt& meta) { return (meta.count & 31) ? meta.count & ~31u : 0; }
+#endif
+
 #ifdef NEMO_PACK_ROWS
 // A cold packed trace has independent 128-row segments. Keep the page
 // resident on the reader or writer while their physical rings advance.

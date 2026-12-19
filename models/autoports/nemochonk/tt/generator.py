@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from ..serving.sampler.reference import VOCAB, pack
+from .cache_size import same_trace
 from .page_order import check_order, index_pages
 
 
@@ -297,7 +298,13 @@ class Generator:
             prompt_end = min(original[i], end)
             replay = prompt_end < end
             boundary = self.prefix.boundary(prompt_end, sample or replay) if self.prefix is not None else 0
-            if self.prefix is not None and start < boundary < prompt_end:
+            inline = (
+                self.prefix is not None
+                and not replay
+                and getattr(self.model, "inline_prefix", False)
+                and same_trace(start, end, boundary, self.model.prompt.sizes)
+            )
+            if not inline and self.prefix is not None and start < boundary < prompt_end:
                 self.model.prefill(kv_cache, [chunk[: boundary - start]], [start], table[i : i + 1], [lane], [False])
                 self.prefix.save(lane, history[i, :boundary])
                 chunk = chunk[boundary - start :]
@@ -327,6 +334,10 @@ class Generator:
                 output = outputs.pop(i)
             else:
                 output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])
+            if inline:
+                # The GDP writers preserved the page boundary in a private
+                # lane. Ownership and eviction still use the real lane.
+                self.prefix.save(lane, history[i, :boundary], source=self.capacity)
             if self.prefix is not None and end == boundary:
                 self.prefix.save(lane, history[i, :end])
             self.ends[lane] = end

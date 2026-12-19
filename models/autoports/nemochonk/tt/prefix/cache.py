@@ -167,7 +167,7 @@ class PrefixCache:
         self.saved += 1
         return True
 
-    def save(self, lane, tokens):
+    def save(self, lane, tokens, *, source=None):
         assert len(tokens) > 0 and len(tokens) % BLOCK == 0
         key = tokens.int().contiguous().numpy().tobytes()
         if key in self.slots:
@@ -175,7 +175,7 @@ class PrefixCache:
             return
         slot = self._reserve(lane)
         if slot is not None:
-            self.store.copy(lane, slot, save=True)
+            self.store.copy(lane if source is None else source, slot, save=True)
             self._publish(lane, slot, key)
 
     def begin(self, lane, prompt):

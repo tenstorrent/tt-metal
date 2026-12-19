@@ -139,6 +139,11 @@ def main():
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
+    p.add_argument(
+        "--check-inline",
+        action="store_true",
+        help="Compare page-boundary state and terminal logits through the prefix cache",
+    )
     p.add_argument("--chunk", type=int, default=128)
     p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
     p.add_argument("--mode", type=int, default=Prefill.gdp_mode)
@@ -147,6 +152,13 @@ def main():
     prefix_features(p)
     page_option(p)
     a = p.parse_args()
+    if a.check_inline and not (
+        a.session
+        and len(a.directories) == 1
+        and not (a.compare or a.load_log)
+        and os.getenv("NEMO_PREFIX_INLINE") == "1"
+    ):
+        p.error("--check-inline requires one teacher with inline checkpoints in a session")
     if a.bf16_head:
         from ..tt.model import Model
 
@@ -226,6 +238,11 @@ def main():
 
                 if model.prefix_slots != slots or model.generator.prefix.store.capacity != slots:
                     raise AssertionError("Session snapshot capacity differs from launcher")
+                if a.check_inline:
+                    from .check_inline import check
+
+                    check(model, load(a.directories[0], "tokens")["input_ids"], a.chunk, vllm_tt_plugin.prefix_hit_clip)
+                    return
                 for group, prime in cases:
                     session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
                 return

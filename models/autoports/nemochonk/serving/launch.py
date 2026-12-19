@@ -441,6 +441,8 @@ def options(argv=None):
     # A generated diagnostic explicitly opts into the original publication
     # policy. Otherwise every enabled snapshot must come from prefill KV.
     args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
+    if args.prefix_inline and not (args.conversation_pool and args.prefix_prompt_only and not args.prefix_tail):
+        parser.error("--prefix-inline requires the conversation pool with ordinary prompt-only snapshots")
     if args.prefix_consumed and (args.prefix_retire or not args.prefix_prompt_only):
         parser.error("--prefix-consumed requires prompt-only snapshots without early retirement")
     if args.prefix_retire and (args.users < 12 or not args.prefix_prompt_only):
@@ -562,6 +564,7 @@ def command(args, directory):
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_DEVICE_SEEDED_COMPANIONS": str(int(args.device_seeded_companions)),
         "NEMO_DEVICE_PREFILL": str(int(args.device_prefill)),
+        **({"NEMO_PREFIX_INLINE": "1"} if args.prefix_inline else {}),
         "NEMO_PREFIX_RETIRE": str(int(args.prefix_retire)),
         "NEMO_PREFIX_CONSUMED": str(int(args.prefix_consumed)),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
@@ -665,6 +668,7 @@ def worker_environment(environment):
     os.environ.pop("NEMO_TP_PACKETS", None)
     os.environ.pop("NEMO_BATCH_ATTENTION_DEPTH", None)
     os.environ.pop("NEMO_BATCH_SHARED_DEPTH", None)
+    os.environ.pop("NEMO_PREFIX_INLINE", None)
     os.environ.pop("NEMO_SPLIT_EXPANSION", None)
     os.environ.update(environment)
     # The CLI defaults to spawn, but a fork inherits the launcher's

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt.hpp"
+#ifdef NEMO_PAGE_CARRY
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#endif
 #include "../markers.hpp"
 #include "../projection/sync.hpp"
 
@@ -18,6 +22,12 @@ void kernel_main() {
 #endif
     uint32_t head = get_arg_val<uint32_t>(4), rows = get_arg_val<uint32_t>(5);
     const auto first = read_prompt<42, 7>(head, rows);
+#ifdef NEMO_PAGE_CARRY
+    // Only PACK needs the additional destination. One mailbox word
+    // per invocation, before waiting for any packets from the scan.
+    const uint32_t checkpoint = checkpoint_rows(first);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, checkpoint / 8);
+#endif
     // Private history scratch, safe to reuse after the write barrier.
     cb_reserve_back(34, 3);
     auto finish = [&](const Prompt& meta, uint32_t offset) {
@@ -183,6 +193,14 @@ void kernel_main() {
 #ifndef NEMO_REMOTE_GATE
             publish_panel(9, 1 + start / 64);
 #endif
+        }
+#endif
+#ifdef NEMO_PAGE_CARRY
+        if (start + 8 == checkpoint) {
+            // Always at least 32 rows. The three convolution history rows
+            // came from this trace, never from a previous slot occupant.
+            // Drain CB26 here before PACK can need it for the live carry.
+            finish(Prompt{6 * NEMO_PAGE_CARRY + head, checkpoint, true}, 0);
         }
 #endif
 #ifdef NEMO_PACK_ROWS

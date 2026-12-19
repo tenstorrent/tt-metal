@@ -102,6 +102,14 @@ class Release(unittest.TestCase):
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
 
+    def test_inline_checkpoint(self):
+        argv = CONVERSATION.server() + ["--prefix-inline"]
+        opt = launch.options(argv)
+        self.assertIn("--prefix-inline", feature_flags(opt))
+        for unsupported in (release.STANDARD.server(), MILLION.server(), CONVERSATION.server() + ["--prefix-tail"]):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(unsupported + ["--prefix-inline"])
+
     def test_tall_projection(self):
         for profile in (CONVERSATION, release.STANDARD):
             opt = launch.options(

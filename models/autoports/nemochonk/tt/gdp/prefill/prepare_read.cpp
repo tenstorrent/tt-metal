@@ -174,8 +174,15 @@ void kernel_main() {
 #ifdef NEMO_DIRECT_W1
         // Only history extraction in scan_write needs this scratch.
         // Complete the last three live rows before releasing their chunks.
-        if (valid && left < 11) {
-            for (uint32_t i = left > 3 ? left - 3 : 0; i < valid; ++i) {
+        // A checkpoint ends on a full eight-row chunk. Preserve its
+        // final three rows too, coalescing overlapping halo writes.
+#ifdef NEMO_PAGE_CARRY
+        const bool checkpoint = start + 8 == checkpoint_rows(meta);
+#else
+        constexpr bool checkpoint = false;
+#endif
+        if (valid && (left < 11 || checkpoint)) {
+            for (uint32_t i = checkpoint ? 5 : (left > 3 ? left - 3 : 0); i < valid; ++i) {
                 noc_async_write(raw + (i + 3) * 2048, projected.get_noc_addr((start + i) * 6 + head), 1408);
             }
             noc_async_write_barrier();

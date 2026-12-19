@@ -80,6 +80,7 @@ def stage(
     lane=0,
     start=0,
     metadata=None,
+    snapshot_lane=None,
     profile=None,
     panels=False,
     local_gate=None,
@@ -272,6 +273,12 @@ def stage(
     if profile is not None:
         cbs.append(cb(sg, [51], 1, BF16))
 
+    if snapshot_lane is not None:
+        assert snapshot_lane == 16 and metadata is not None and not packed_gdp and diagnostic is None
+        # A single logical scan in the whole physical trace. A split
+        # into windows must not publish an older chunk into the lane.
+        assert start == 0 and rows in (128, 512, 1024, 2048, 4096)
+
     def kernel(name, config, tensors, extra):
         is_prep = name.startswith("prepare")
         cta = [groups]
@@ -297,6 +304,8 @@ def stage(
             flags.append(("NEMO_REMOTE_GATE", str(remote_gate)))
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
+        if snapshot_lane is not None and name in ("prepare_read", "scan_write", "scan"):
+            flags.append(("NEMO_PAGE_CARRY", str(snapshot_lane)))
         if packed_gdp and name in ("prepare_read", "scan_read", "scan_write", "scan"):
             flags.append(("NEMO_PACK_ROWS", "128"))
         if panels and name in ("prepare_read", "scan_write"):

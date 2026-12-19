@@ -1,4 +1,4 @@
-Current item: Check complete tool responses in CPU free decoding and the live API | Started 2026-12-19T04:54:02Z | Next: Test whether precision sensitivity persists with valid chat framing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Save the last whole prefix page inside the fused GDP prompt program | Started 2026-12-19T04:58:37Z | Next: Validate all 31 suffix lengths and cache reuse on real turns | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3557,3 +3557,57 @@ header, KL mean/p95 .0010875/.006626 and 127/128 match.
 The framed response describes the limits of the files read.
 Added a separate cold/warm HTTP check and --reply for
 teacher generation. 311+7 CPU checks pass, .022 h host.
+
+04:56 UTC. Parallel CPU work. Remaining stage gaps on 1797655240
+T128 experts 35.778 vs 1.335 ms useful work, with about 20 ms
+physical weight floor and best measured 33.160 ms. At T32768
+experts 1719 vs 342 ms. At 1M the earlier 155.37 s DSA towers
+over the 8.95 s FPU floor, even after the 23 s recent improvement
+in overall time. B16 GDP is 3.271 vs 1.564 ms, DSA
+2.255 vs .963 ms. Investigate changes independent of existing
+queued work. Estimate 1–2 h/agent, first .1 h each checking
+feasibility and bounds.
+
+#### 04:58 UTC. Snapshot at the last full page
+
+First 790 seconds including the launch probe of 1797655417.
+At 12 active decodes, 16015 steady intervals averaged
+18.923 ms with mean max context 65717. At 11 and 10 active,
+18.562 and 18.110 ms. HTTP at 347 completed eval calls had
+301042 completion tokens, 7283200 cached of 8108581, zero
+preemptions. The early part is biased toward shorter tasks.
+Current prefill submits a second full 128-row trace to
+process a 1–31 row suffix after saving an aligned snapshot.
+Of single-row prefill calls in the longer 790 s window,
+355 could omit the second pass without increasing trace size,
+at 128/512/1024/2048/4096 respectively 9/57/66/105/118.
+11 others would increase the first trace size. Keep their
+split. Exclude generated tokens from the checkpoint as usual.
+1797655240 T128 extension 52.449/57.307 ms at P4096/28672.
+At most 18.6–20.3 s of 790 at those rates (shorter actual
+tails read fewer experts). Cost to duplicate each GDP scan
+result is 32 × 6 × (32768 + 4224) bytes per chip, ~14 µs
+at peak plus extra history reads and synchronization. Goal
+25–40 ms per eligible suffix. Estimate .45 h implementation
+and CPU checks, .18 h device. No accuracy change allowed.
+
+05:02 UTC. Opt in with --prefix-inline on the conversation
+pool only. A 17th private GDP state lane holds one additional
+copy of 32 × 6 heads. In the last complete eight-row group
+of a whole prompt page, PACK writes the same FP32 tiles to
+the carry ring and the terminal CB. Its writer drains the
+terminal CB before the final live state, preserving CB
+footprint. The direct projection also writes the last three
+history rows of that checkpoint. After the trace, CQ0 copies
+that lane under the existing prefix owner and eviction rules.
+Generated positions, unaligned starts, exact pages and
+trace size changes use the old path. No slot 16 in decode.
+
+Host work .08 h. The CPU simulator covers all 4096 counts
+and every 1–31 token tail with a lane change. All 314+7
+checks pass. Fifty BH synthetic objects across five compile
+configurations and control/treatment build cleanly. The
+--check-inline session test compares restored and split logits
+bitwise and both checkpoint tensors on 4 ranks × 32 layers
+for all suffix lengths across all five traces. Require exact
+matches and served turn/profile replays before selection.
