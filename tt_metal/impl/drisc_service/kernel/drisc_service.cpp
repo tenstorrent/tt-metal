@@ -695,7 +695,7 @@ FORCE_INLINE void start_transaction(
 }
 
 
-__attribute__((noinline)) bool issue_krow_scatter_write(
+FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart);
 
 __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& st, Client& client, uint32_t next_wr) {
@@ -712,7 +712,7 @@ __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& s
 // chunk where BounceArena cannot fit another chunk until this chunk retires), waits ~30..68 cycles for the last
 // posted packet to depart local L1 so retire_transactions() frees the slot on try #1 and accept launches DMA i+1
 // with zero arena_stalls and zero mid-scatter yields.
-__attribute__((noinline)) bool issue_krow_scatter_write(
+FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart) {
     const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
     volatile uint32_t* const cb = noc_cmd_buf_base(s_noc, write_reg_cmd_buf);
@@ -820,9 +820,8 @@ __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(
 }
 
 // Unified KRowMajor contiguous-row/receiver carver on BounceArena (<= 48 KB sole / <= 24 KB shared) + TransactionRing.
-// Reads StreamState fields directly from 1-cycle local RAM (no hoisting 20 locals across calls -> minimal stack frame
-// and zero register-spill overhead on every chunk or arena-stall tick).
-__attribute__((noinline)) AcceptOutcome accept_pipe_krow(
+// Reads StreamState fields directly from local RAM.
+FORCE_INLINE AcceptOutcome accept_pipe_krow(
     uint32_t slot,
     bool shared,
     uint32_t& turn,
@@ -918,29 +917,26 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_krow(
         const uint32_t trid = txn_ring.claim_trid();
         Transaction& t = transactions[trid];
         t.dst.local_addr = st.desc.recv_l1_base + wr + cur_boff;
-        t.dst.noc_xy_addr = st.desc.recv_noc_xy[cur_recv];
         t.l1_addr = extent.addr;
         t.payload_bytes = bytes;
         t.alloc_bytes = extent.alloc_bytes;
-        t.last_of_cmd = last;
-        t.client_slot = static_cast<uint8_t>(slot);
-        t.dma_read_pending = true;
-        t.noc_read_pending = false;
-        t.dma_write = false;
-        t.stream_recv = static_cast<uint8_t>(cur_recv);
         t.stream_blocks = rows_end ? need_u : 0u;
         t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_recv << 4);
-        t.stream_fan = static_cast<uint8_t>(count);
-        t.scatter_idx = 0u;
-        t.krow_row_idx = 0u;
         t.scatter_blk_bytes = rbytes;
-        if constexpr (noc_index != 0) {
-            t.stream_noc = st.stream_noc;
-        }
+        static_assert(offsetof(Transaction, client_slot) == 52u && offsetof(Transaction, stream_recv) == 53u &&
+                      offsetof(Transaction, stream_fan) == 54u && offsetof(Transaction, scatter_idx) == 55u &&
+                      offsetof(Transaction, stream_noc) == 56u && offsetof(Transaction, last_of_cmd) == 57u &&
+                      offsetof(Transaction, dma_read_pending) == 58u &&
+                      offsetof(Transaction, noc_read_pending) == 59u && offsetof(Transaction, dma_write) == 60u &&
+                      offsetof(Transaction, krow_rows) == 61u && offsetof(Transaction, krow_row_idx) == 62u);
+        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write, krow_row_idx = 0; dma_read_pending = 1.
+        uint32_t flags[3];
+        flags[0] = slot | (cur_recv << 8) | (count << 16);
+        flags[1] = ((noc_index != 0) ? st.stream_noc : 0u) | (static_cast<uint32_t>(last) << 8) | (1u << 16);
         if (count > 1u) {
             static_assert(offsetof(abi::StreamDesc, recv_noc_xy) % 4u == 0u);
             static_assert(sizeof(st.desc.recv_noc_xy) == 16u);
-            t.krow_rows = static_cast<uint8_t>(cur_rows);
+            flags[2] = cur_rows << 8;
             const uint32_t* const sxy = reinterpret_cast<const uint32_t*>(st.desc.recv_noc_xy);
             uint32_t* const dxy = reinterpret_cast<uint32_t*>(krow_scatter_xy[trid]);
             dxy[0] = sxy[0];
@@ -948,8 +944,10 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_krow(
             dxy[2] = sxy[2];
             dxy[3] = sxy[3];
         } else {
-            t.krow_rows = 0u;
+            t.dst.noc_xy_addr = st.desc.recv_noc_xy[cur_recv];
+            flags[2] = 0u;
         }
+        __builtin_memcpy(reinterpret_cast<uint8_t*>(&t) + 52u, flags, sizeof(flags));
 
         experimental::dma_async_read<false>(dma_read_stream, chunk_src, extent.addr, bytes);
         dma.read_started = true;
