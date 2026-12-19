@@ -211,44 +211,12 @@ def _topk_install():
 if TOPK_ONLY:
     _topk_install()
 
-# (lv, diagnosis) DFLASH_SAMPT: time the plugin's host sampler (prefill first tokens) per call; every 100 calls log the
-# mean ms, rows and how many calls were all-greedy (argmax path) vs sampled.
-SAMPT = os.environ.get("DFLASH_SAMPT", "0") == "1"
-
-
-def _sampt_install():
-    from vllm_tt_plugin.host_sampler import TTHostSampler as _HS
-
-    orig = _HS.forward
-    st = dict(n=0, ms=0.0, rows=0, greedy=0)
-
-    def timed(self, logits, sampling_metadata, *a, **k):
-        t_ = time.perf_counter()
-        out = orig(self, logits, sampling_metadata, *a, **k)
-        st["n"] += 1
-        st["ms"] += (time.perf_counter() - t_) * 1e3
-        st["rows"] += int(logits.shape[0])
-        st["greedy"] += 1 if getattr(sampling_metadata, "all_greedy", False) else 0
-        if st["n"] % 100 == 0:
-            logger.info(
-                f"gpt-oss batched DFlash: DFLASH_SAMPT {st['n']} host sampler calls, {st['ms'] / st['n']:.2f} ms/call, "
-                f"{st['rows'] / st['n']:.2f} rows/call, all-greedy {st['greedy']}"
-            )
-        return out
-
-    _HS.forward = timed
-    logger.info("gpt-oss batched DFlash: DFLASH_SAMPT installed")
-
-
-if SAMPT:
-    _sampt_install()
 # (lv) DFLASH_SHIFT: a row whose commit differs from the round queued for it takes the rest of the latest round that
 # wrote its positions (drafts past the commit, already verified there) instead of a synchronous round of its own.
 # DFLASH_FOLD: a row that still has no round offers no drafts this step and joins the queued round (its verify answer
-# is read from that round in the next decode step). DFLASH_RT: per-step host / device-idle timing in the 500-step log.
+# is read from that round in the next decode step).
 SHIFT = os.environ.get("DFLASH_SHIFT", "0") == "1"
 FOLD = os.environ.get("DFLASH_FOLD", "0") == "1"
-RT = os.environ.get("DFLASH_RT", "0") == "1"
 # (lv) DFLASH_SWR_RELSNAP: at release, snapshot the sliding layers' window before the last 256-aligned position of the
 # request's tokens (prompt + output) from its ring into the pool, so the next turn resumes near the output's end
 RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
@@ -1491,22 +1459,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._limit_live[U] = tuple(live)
         return kcap
 
+
     def _launch(self, rows):
-        if not RT:
-            out = self._launch_impl(rows)
-            self._last_launch = out
-            return out
-        t_ = time.perf_counter()
-        tc_ = getattr(self, "_t_coll", None)
         out = self._launch_impl(rows)
-        t1_ = time.perf_counter()
-        s_ = self._bstats
-        s_["t_launch"] = s_.get("t_launch", 0.0) + t1_ - t_
-        if tc_ is not None and 0 < t1_ - tc_ < 0.2 and getattr(self, "_t_idle_ref", None) != tc_:
-            # (host time from the latest collect, when the device had finished, to this enqueue: device idle)
-            s_["t_idle"] = s_.get("t_idle", 0.0) + t1_ - tc_
-            s_["n_idle"] = s_.get("n_idle", 0) + 1
-            self._t_idle_ref = tc_
         self._last_launch = out
         return out
 
@@ -1549,7 +1504,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         lk_all, col2, l2 = None, {}, {}
         dl_lo = dl_seq = None
         isk_order = None
-        _rt0 = time.perf_counter() if RT else 0.0
         if COMPACT:  # lane row j runs slot order[j]: the smallest lane holding as many rows as are live
             # (DFLASH_BA_SORT: longest context first, so each block-attention program's users have similar
             # histories: a program takes as long as its longest user)
@@ -1626,12 +1580,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             starts = [rows[slots[j][0]][1] + B_ * slots[j][1] if live[j] else 0 for j in range(U)]
             lasts = [(rows[slots[j][0]][0] if slots[j][1] == 0 else lk_all[slots[j][0]][0][B_ - 1]) if live[j] else mask
                      for j in range(U)]  # fmt: skip
-            _rt1 = time.perf_counter() if RT else 0.0
             kcap_ = self._upload_tables(live, r, [u for u, _ in slots] + [0] * (U - len(slots)))
-            if RT:
-                _rt2 = time.perf_counter()
-                self._bstats["t_l_look"] = self._bstats.get("t_l_look", 0.0) + _rt1 - _rt0
-                self._bstats["t_l_tab"] = self._bstats.get("t_l_tab", 0.0) + _rt2 - _rt1
             col = {u: j for j, (u, k) in enumerate(slots) if k == 0}
             col2 = {u: j for j, (u, k) in enumerate(slots) if k == 1}
             l2 = {u: lk_all[u][0][B_ - 1] for u in col2}
@@ -1645,14 +1594,10 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             lasts = [rows[u][0] if live[u] else mask for u in range(U)]
             kcap_ = self._upload_tables(live, r)
             col = {u: u for u in rows}
-        _rt3 = time.perf_counter() if RT else 0.0
         if COMPACT and lk_all is None and isk_order is not None:
             self._bstats["inskip"] = self._bstats.get("inskip", 0) + 1  # (the device wrote these inputs)
         else:
             r._set_inputs(starts, lasts)
-        if RT:
-            self._bstats["t_l_inp"] = self._bstats.get("t_l_inp", 0.0) + time.perf_counter() - _rt3
-            _rt3 = time.perf_counter()
         looks = {}
         if COMPACT and lk_all is not None:  # (DFLASH_LOOK2: the lookups made above)
             lk = None
@@ -1693,17 +1638,11 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._bstats["rounds"] += 1
         self._bstats.setdefault("lane_rounds", {}).setdefault(U, 0)
         self._bstats["lane_rounds"][U] += 1
-        if RT:
-            self._bstats["t_l_slook"] = self._bstats.get("t_l_slook", 0.0) + time.perf_counter() - _rt3
-            _rt3 = time.perf_counter()
         self._lseq = getattr(self, "_lseq", 0) + 1  # (DFLASH_INSKIP: lane rounds enqueued)
         if r.traces is not None:
             host, event = r._enqueue_round()
         else:  # (before the warmup's capture)
             host, event = [t.cpu() for t in r._round_pass()], None
-        if RT:
-            self._bstats["t_l_enq"] = self._bstats.get("t_l_enq", 0.0) + time.perf_counter() - _rt3
-            self._bstats["n_lane"] = self._bstats.get("n_lane", 0) + 1
         out_ = dict(
             rows=dict(rows),
             host=host,
@@ -3435,36 +3374,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 f"look_block {s.get('early_look_block', 0)} inskip {s.get('inskip', 0)} "
                 f"inskip_chk {s.get('inskip_chk', 0)} inskip_bad {s.get('inskip_bad', 0)}"
             )
-            if RT:
-                logger.info(
-                    f"DFLASH_RT last {n} steps per step: gap {s['t_gap'] / n * 1e3:.2f} decode {s['t_decode'] / n * 1e3:.2f} "
-                    f"propose {s['t_propose'] / n * 1e3:.2f} wait {s['t_wait'] / n * 1e3:.2f} launch "
-                    f"{s.get('t_launch', 0.0) / n * 1e3:.2f} ms; device idle collect->enqueue "
-                    f"{s.get('t_idle', 0.0) / n * 1e3:.2f} ms/step ({s.get('n_idle', 0)} rounds); sync rounds "
-                    f"{s.get('sync_rounds', 0)} shift rows {s.get('shift_rows', 0)} fold rows {s.get('fold_rows', 0)} "
-                    f"fold used {s.get('fold_used', 0)} rounds {s['rounds']} relsnap {s.get('relsnap', 0)} prefill "
-                    f"{s['t_prefill']:.2f} s; lane launches {s.get('n_lane', 0)} ms total: lookups+order "
-                    f"{s.get('t_l_look', 0.0) * 1e3:.1f} tables {s.get('t_l_tab', 0.0) * 1e3:.1f} inputs "
-                    f"{s.get('t_l_inp', 0.0) * 1e3:.1f} look upload {s.get('t_l_slook', 0.0) * 1e3:.1f} enqueue "
-                    f"{s.get('t_l_enq', 0.0) * 1e3:.1f}"
-                )
-                for key in (
-                    "t_launch",
-                    "t_idle",
-                    "n_idle",
-                    "sync_rounds",
-                    "shift_rows",
-                    "fold_rows",
-                    "fold_used",
-                    "t_l_look",
-                    "t_l_tab",
-                    "t_l_inp",
-                    "t_l_slook",
-                    "t_l_enq",
-                    "n_lane",
-                ):
-                    s[key] = 0
-                s["rounds"] = 0
             for key in ("t_decode", "t_propose", "t_wait", "t_gap", "t_prefill"):
                 s[key] = 0.0
             s["prefills"] = 0
@@ -3531,8 +3440,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._bstats["fold_used"] = self._bstats.get("fold_used", 0) + len(fr_)
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
-            if RT:
-                self._bstats["sync_rounds"] = self._bstats.get("sync_rounds", 0) + 1
             answers.update(self._round(need))
             if SHIFT:
                 for u in need:
@@ -3743,8 +3650,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._bstats["fold_rows"] = self._bstats.get("fold_rows", 0) + len(fold)
                 rest = {}
             if rest:
-                if RT:
-                    self._bstats["sync_rounds"] = self._bstats.get("sync_rounds", 0) + 1
                 props.update(self._round(rest))
                 self._bstats["ahead_partial"] = self._bstats.get("ahead_partial", 0) + 1
             self._bstats["ahead_used"] += 1
@@ -3761,8 +3666,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             props = self._shift_rows(round_rows, ahead, got) if SHIFT else {}
             rest = {u: rp for u, rp in round_rows.items() if u not in props}
             if rest:
-                if RT:
-                    self._bstats["sync_rounds"] = self._bstats.get("sync_rounds", 0) + 1
                 props.update(self._round(rest))
         self._stale = False
         self._fresh.clear()
