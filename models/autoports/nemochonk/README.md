@@ -130,14 +130,16 @@ the generated tokens. KV capacity is shared across active requests.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | standard (default) | 16 | 73,728 | 589,312 | 4,096 | 0 |
 | conversation | 16 | 131,072 | 983,040 | 4,096 | 32 |
+| extended (validation) | 16 | 245,760 | 983,040 | 4,096 | 32 |
 | million | 1 | 1,048,576 | 1,048,576 | 4,096 | 0 |
 
 The standard profile serves independent requests. It can combine up to
 16 short rows while keeping their attention state and recurrent histories
 separate. The scheduler allows 12 ms to form a batch when several short
 requests are pending at idle. A lone request starts immediately.
-Conversation uses a 1,024-row intermediate trace and automatic prefix
-caching. Only complete prompt pages with a corresponding recurrent
+Both conversation profiles use a 1,024-row intermediate trace and automatic
+prefix caching. With `--profile extended`, the same pool allows four full-length
+requests or a mixture of up to 16 shorter requests. Only complete prompt pages with a corresponding recurrent
 snapshot are reused. The next turn processes previous actions and tool
 output as prompt text. See [snapshot ownership](tt/prefix/notes.md).
 

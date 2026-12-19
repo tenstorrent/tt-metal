@@ -78,7 +78,7 @@ ALWI void conv() {
         silu_tile(0);
 #endif
         round_source(0);
-        emit(activations, 1);
+        emit<true>(activations, 1);
 #ifdef NEMO_OVERLAP_PREPARE
         cb_push_back(activations, 1);
 #endif
@@ -137,7 +137,7 @@ ALWI void decay() {
     sigmoid_tile<VectorMode::RC, false>(0);
 #endif
     round_source(0);
-    emit(beta, 1);
+    emit<true>(beta, 1);
     cb_push_back(beta, 1);
 
     cb_reserve_back(rates, rate_tiles);
@@ -178,7 +178,7 @@ ALWI void decay() {
     for (uint32_t i = 0; i < rate_tiles; ++i) {
         mul_binary_tile(i, 2, i);
     }
-    emit(rates, rate_tiles);
+    emit<true>(rates, rate_tiles);
     cb_push_back(rates, rate_tiles);
     cb_pop_front(control, 5);
     cb_wait_front(rates, rate_tiles);
@@ -224,7 +224,7 @@ ALWI void normalize() {
     for (uint32_t i = 0; i < 4; ++i) {
         round_source(i);
     }
-    emit(unit, 4);
+    emit<true>(unit, 4);
     cb_push_back(unit, 4);
     cb_pop_front(stat, 1);
     cb_wait_front(unit, 4);
@@ -252,6 +252,7 @@ ALWI void solve() {
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(power);
+    round_pack_source();
     pack_tile(0, power);
     pack_tile(2, inverse);
     tile_regs_release();
@@ -301,7 +302,7 @@ ALWI void solve() {
         matmul_init(coeff, inverse);
         matmul_tiles(coeff, inverse, slot, 0, 0);
         round_source(0);
-        emit(secondary, 1);
+        emit<true>(secondary, 1);
         cb_push_back(secondary, 1);
 #ifndef NEMO_BATCH_MASKS
         cb_pop_front(coeff, 1);
@@ -317,7 +318,7 @@ ALWI void solve() {
         matmul_init(inverse, secondary);
         matmul_tiles(inverse, secondary, 0, 0, 0);
         round_source(0);
-        emit(inverse, 1);
+        emit<true>(inverse, 1);
         cb_pop_front(secondary, 1);
         cb_pop_front(inverse, 1);
         cb_push_back(inverse, 1);
@@ -333,6 +334,8 @@ ALWI void solve() {
 ALWI void pack_affine() {
     cb_wait_front(decays, 2 * rate_tiles);
     cb_reserve_back(payload, 13);
+    // Round only the two matrix operands W and K^T. The additive
+    // term P and state decay below use full-precision destination loads.
     for (uint32_t i = 0; i < 4; i += 2) {
         tile_regs_acquire();
         reconfig_data_format<SrcOrder::Reverse>(inverse, unit);
@@ -345,7 +348,7 @@ ALWI void pack_affine() {
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);
         mul_binary_tile(1, 2, 1);
-        emit(payload, 2);
+        emit<true>(payload, 2);
     }
 
 #ifdef NEMO_REUSE_TAIL
@@ -369,7 +372,7 @@ ALWI void pack_affine() {
         mul_binary_tile(2, 3, 2);
         mul_binary_tile(0, 2, 0);
         mul_binary_tile(1, 2, 1);
-        emit(payload, 2);
+        emit<true>(payload, 2);
     }
 #ifdef NEMO_BATCH_MASKS
     // The single Gram slot is free once solve() has consumed its masks.
@@ -389,7 +392,7 @@ ALWI void pack_affine() {
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     round_source(0);
-    emit(weighted, 1);
+    emit<true>(weighted, 1);
     cb_push_back(weighted, 1);
     cb_pop_front(inverse, 1);
     cb_wait_front(weighted, 1);

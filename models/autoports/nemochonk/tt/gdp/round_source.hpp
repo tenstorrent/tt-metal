@@ -24,3 +24,12 @@ ALWI void round_source([[maybe_unused]] uint32_t dst, [[maybe_unused]] bool top 
     MATH((_llk_math_eltwise_unary_sfpu_params_(nearest_face<steps>, dst, top ? VectorMode::R : VectorMode::RC)));
 #endif
 }
+
+// Blackhole PckDestRdCtrl rounds to ten fraction bits independently of the
+// packed format. The next unconditional one-argument pack reconfiguration
+// drains the packer and resets this field, including on FP32 -> FP32.
+ALWI void round_pack_source() {
+#if defined(NEMO_GDP_PACK_ROUND) && defined(TRISC_PACK)
+    ckernel::cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1);
+#endif
+}

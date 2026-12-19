@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Program descriptors for the GDP recurrence inside the fused decode layer."""
 
+import os
 from pathlib import Path
 
 import torch
@@ -40,6 +41,18 @@ def worker_coords(mesh, rows, excluded=None):
     waves = (rows + max_groups - 1) // max_groups
     groups = (rows + waves - 1) // waves
     return tuple(free[: groups * 6])
+
+
+def source_rounding(path, round_sources):
+    """Opt-in Blackhole packer precision trial, independent of the serving schedule."""
+    mode = os.environ.get("NEMO_GDP_PACK_ROUND", "off")
+    if mode not in ("off", "decode", "prompt", "both"):
+        raise ValueError("NEMO_GDP_PACK_ROUND must be off, decode, prompt or both")
+    if mode not in (path, "both"):
+        return []
+    if round_sources:
+        raise ValueError("Select one of GDP packer rounding and SFPU source rounding")
+    return [("NEMO_GDP_PACK_ROUND", "1")]
 
 
 def stage(
@@ -144,6 +157,7 @@ def stage(
             config=config,
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
             + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
+            + (source_rounding("decode", round_sources) if name == "compact_compute" else [])
             + ([("NEMO_SHORT_ROWS", "1")] if short_rows and name == "compact_compute" else [])
             + ([("NEMO_BOTH_GATES", "1")] if both_gates else [])
             + ([("NEMO_PAIRED_CONV", "1")] if paired_conv else []),

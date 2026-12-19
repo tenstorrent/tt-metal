@@ -5,7 +5,7 @@ import torch
 
 import ttnn
 
-from .op import BF16, FP32, HERE
+from .op import BF16, FP32, HERE, source_rounding
 from .prefill_cases import masks, solve_masks
 
 # 64-byte records on DRAM. See the corresponding offsets in markers.hpp.
@@ -279,6 +279,8 @@ def stage(
         # into windows must not publish an older chunk into the lane.
         assert start == 0 and rows in (128, 512, 1024, 2048, 4096)
 
+    pack_round = source_rounding("prompt", round_sources)
+
     def kernel(name, config, tensors, extra):
         is_prep = name.startswith("prepare")
         cta = [groups]
@@ -342,6 +344,8 @@ def stage(
             flags.append(("NEMO_BATCH_MASKS", "1"))
         if round_sources and name == "prepare":
             flags.append(("NEMO_ROUND_SOURCES", "1"))
+        if name in ("prepare", "scan"):
+            flags.extend(pack_round)
         if grouped_state and name == "scan":
             flags.append(("NEMO_GROUPED_STATE", "1"))
         if column_norm and name in ("prepare", "scan"):
@@ -431,7 +435,7 @@ def stage(
                     core_ranges=gg,
                     compile_time_args=[],
                     runtime_args=read,
-                    defines=flags,
+                    defines=flags + pack_round,
                     config=compute_config([]),
                 ),
                 ttnn.KernelDescriptor(

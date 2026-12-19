@@ -21,10 +21,14 @@ using namespace ckernel;
 
 #include "../round_source.hpp"
 
+template <bool source = false>
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(dest);
+    if constexpr (source) {
+        round_pack_source();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         pack_tile(first + i, dest);
     }
@@ -46,7 +50,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     for (uint32_t i = 1; i < count; ++i) {
         add_binary_tile(0, i, 0);
     }
-    emit(squares, 1);
+    emit<true>(squares, 1);
     cb_push_back(squares, 1);
     cb_wait_front(squares, 1);
     cb_reserve_back(statistic, 1);
@@ -68,7 +72,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     rsqrt_tile_init();
     rsqrt_tile(0, faces);
     round_source(0);
-    emit(statistic, 1);
+    emit<true>(statistic, 1);
     reduce_uninit(squares);
     cb_pop_front(squares, 1);
     cb_push_back(statistic, 1);

@@ -47,10 +47,14 @@ constexpr uint32_t innovations = delta;
 #endif
 constexpr uint32_t squares = 34, statistic = 35, scaler = 36, gated = 37, output = 38, vectors = 39;
 
+template <bool source = false>
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(dest);
+    if constexpr (source) {
+        round_pack_source();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         pack_tile(first + i, dest);
     }
@@ -81,9 +85,10 @@ ALWI void conv() {
     add_binary_tile(0, 2, 0);
     silu_tile_init();
     silu_tile(0);
-    // Q and K occupy the upper two faces. Keep V exact for the innovation subtraction.
+    // SFPU mode rounds only Q and K. Packer mode also rounds the gate
+    // and V on the lower faces before the FP32 innovation subtraction.
     round_source(0, true);
-    emit(activated, 1);
+    emit<true>(activated, 1);
     cb_push_back(activated, 1);
     cb_pop_front(data, 4);
 }
@@ -203,7 +208,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     for (uint32_t i = 1; i < count; ++i) {
         row_add(0, i, 0);
     }
-    emit(squares, 1);
+    emit<true>(squares, 1);
     cb_push_back(squares, 1);
     cb_wait_front(squares, 1);
     cb_reserve_back(statistic, 1);
@@ -220,7 +225,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_rsqrt, (APPROX, active_steps, DST_ACCUM_MODE, false), 0, active_mode));
     round_source<active_steps>(0, true);
-    emit(statistic, 1);
+    emit<true>(statistic, 1);
     reduce_uninit(squares);
     cb_pop_front(squares, 1);
     cb_push_back(statistic, 1);
@@ -279,7 +284,7 @@ ALWI void system_matrices(uint32_t state) {
     for (uint32_t i = 0; i < 4; ++i) {
         round_source<active_steps>(i, true);
     }
-    emit(unit, 4);
+    emit<true>(unit, 4);
     cb_push_back(unit, 4);
     cb_pop_front(statistic, 1);
     cb_wait_front(unit, 4);
@@ -312,7 +317,7 @@ ALWI void system_matrices(uint32_t state) {
     row_mul(0, 1, 0);
     row_mul(0, 2, 0);
     round_source<active_steps>(0, true);
-    emit(squares, 1);
+    emit<true>(squares, 1);
     cb_push_back(squares, 1);
 
     // R = B ([V;0] - A S), where S has already decayed.
@@ -352,7 +357,7 @@ ALWI void system_matrices(uint32_t state) {
     row_mul(3, 0, 3);
     round_source<active_steps>(2, true);
     round_source<active_steps>(3, true);
-    emit(delta, 2, 2);
+    emit<true>(delta, 2, 2);
     cb_push_back(delta, 2);
 #ifndef NEMO_PIPELINED
     cb_pop_front(unit, 4);
@@ -414,7 +419,7 @@ ALWI void feedback_solve() {
         matmul_tiles(squares, delta, 0, j, 0);
         feedback<0>(j);
         feedback<1>(j);
-        emit(gated, 1, 2);
+        emit<true>(gated, 1, 2);
     }
     cb_push_back(gated, 2);
     cb_wait_front(gated, 2);
@@ -444,7 +449,7 @@ ALWI void solve() {
         }
         round_source<active_steps>(0, true);
         round_source<active_steps>(1, true);
-        emit(gated, 2);
+        emit<true>(gated, 2);
         if (step) {
             cb_pop_front(gated, 2);
         }
@@ -472,7 +477,7 @@ ALWI void solve() {
     }
     round_source<active_steps>(0, true);
     round_source<active_steps>(1, true);
-    emit(gated, 2);
+    emit<true>(gated, 2);
 #if !(NEMO_READOUT_MODE & 2)
     cb_pop_front(gated, 2);
 #endif

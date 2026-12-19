@@ -34,7 +34,7 @@ ALWI void read_state(uint32_t prev) {
             matmul_tiles(input, prev, k, 2 * k + v, v);
         }
     }
-    emit(corrections, 2);
+    emit<true>(corrections, 2);
     cb_push_back(corrections, 2);
 #if NEMO_REMOTE_GATE == 2
     cb_push_back(45, 2);
@@ -133,7 +133,7 @@ ALWI void multiply_gate() {
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0xbdb504f3);
     mul_unary_tile(1, 0xbdb504f3);
-    emit(gated, 2);
+    emit<true>(gated, 2);
     cb_push_back(gated, 2);
 }
 
@@ -245,6 +245,11 @@ void kernel_main() {
     cb_pop_front(original, 8);
 #endif
     cb_pop_front(scaler, 1);
+#if defined(NEMO_GDP_PACK_ROUND) && NEMO_REMOTE_GATE == 1
+    // Only this scanner ends on an intermediate, the gated readout.
+    // Drain it before restoring the normal FP32 packer for the next program.
+    pack_reconfig_data_format(gated);
+#endif
     cb_pop_front(gamma_w, 2);
 }
 #endif

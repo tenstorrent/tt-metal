@@ -2,6 +2,7 @@
 """Run a stock check with optional nearest source rounding and GDP/LM projection precision controls."""
 
 import argparse
+import os
 import runpy
 import sys
 
@@ -34,6 +35,11 @@ def main():
     parser.add_argument(
         "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
     )
+    parser.add_argument(
+        "--pack-round",
+        choices=("off", "decode", "prompt", "both"),
+        help="Round GDP packer sources to ten fraction bits on selected paths",
+    )
     parser.add_argument("--round-compact", action="store_true", help="round compact GDP FPU sources to nearest")
     parser.add_argument(
         "--first",
@@ -58,6 +64,9 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.pack_round is not None:
+        os.environ["NEMO_GDP_PACK_ROUND"] = args.pack_round
+        print("GDP source pack rounding", args.pack_round, flush=True)
     if args.pace_output and not (args.protect_v or args.shadow_v):
         parser.error("--pace-output requires --protect-v or --shadow-v")
     ProjectionPair.short_w1_depth = args.short_w1_depth
