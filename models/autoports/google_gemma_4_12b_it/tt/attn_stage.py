@@ -506,7 +506,8 @@ class AttnStage:
         taper, tf, tt_ = taper_arg(full)
         # ATTN_PS2_FULL / ATTN_PS2_SLIDING = "PSBIG,NPU2": segments whose pieces would exceed PSBIG chunks split into
         # ~NPU2 pieces (at most the stack ring; off when unset)
-        v = os.environ.get("ATTN_PS2_FULL" if full else "ATTN_PS2_SLIDING", "")
+        # default full: 6,270 (b1 262K 38.10 -> 37.21 ms, 128K -0.30, <= 32K and b16 unchanged; attn_gate PASS at 79aa72be808)
+        v = os.environ.get("ATTN_PS2_FULL" if full else "ATTN_PS2_SLIDING", "6,270" if full else "")
         psbig, npu2 = (int(x) for x in v.split(",")) if v else (0, 0)
         npu2 = min(npu2, RING * 32 - 8)
         ps2 = (psbig << 16) | npu2 if v else 0
