@@ -79,7 +79,8 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
     region: the served decode build threw the static-CB clash on them after the prefill warm-up (compile_all2,
     l1dump), and without the warm-up they land there after the decode build, unchecked. Same two ops, so the
     result is the same; semaphores in L1_SMALL. NEMOCHONK_ALLREDUCE_STOCK=1 restores ttnn.all_reduce."""
-    if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0:
+    if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0 and \
+            _ring_rs(t):
         rs = ttnn.reduce_scatter(t, 3, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring,
                                  use_l1_small_for_semaphores=True)
         out = ttnn.all_gather(rs, 3, cluster_axis=1, memory_config=mem)
@@ -89,6 +90,21 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
 
 
 _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
+_ELEM = {ttnn.bfloat16: 2, ttnn.float32: 4}
+
+
+def _ring_rs(t):
+    """True where the stock reduce_scatter takes its ring program (the one with L1 semaphores): per-device input
+    above 512 KB (reduce_scatter.cpp k_direct_rs_max_input_bytes). Smaller inputs take the direct one-shot program,
+    whose semaphores already go to L1_SMALL (ar_l1s2: 0 L1 bytes left) and which use_l1_small_for_semaphores=True
+    would turn off (a different reduction order: not bit-identical at T=32), so those keep the stock call."""
+    e = _ELEM.get(t.dtype)
+    if e is None:
+        return False
+    n = e
+    for d in t.padded_shape:
+        n *= d
+    return n > (512 << 10)
 
 
 def all_gather(t, dim, mem=ttnn.DRAM_MEMORY_CONFIG):

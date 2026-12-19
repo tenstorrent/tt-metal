@@ -20,8 +20,8 @@ def main():
     mesh = open_mesh(l1_small_size=int(os.environ.get("L1_SMALL", 24576)))
     fails = []
     try:
-        cases = [(32, 3072, ttnn.bfloat16), (128, 3072, ttnn.bfloat16), (1120, 3072, ttnn.bfloat16),
-                 (8192, 3072, ttnn.bfloat16), (32, 768, ttnn.float32), (1120, 768, ttnn.float32),
+        cases = [(32, 3072, ttnn.bfloat16), (64, 3072, ttnn.bfloat16), (96, 3072, ttnn.bfloat16), (128, 3072, ttnn.bfloat16), (1120, 3072, ttnn.bfloat16),
+                 (8192, 3072, ttnn.bfloat16), (32, 768, ttnn.float32), (160, 768, ttnn.float32), (192, 768, ttnn.float32), (1120, 768, ttnn.float32),
                  (4096, 768, ttnn.float32)]
         gen = torch.Generator().manual_seed(0)
         for T, D, dt in cases:
