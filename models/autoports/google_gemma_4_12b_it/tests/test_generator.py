@@ -101,7 +101,8 @@ class Ctx:
             flush=True,
         )
         t1 = time.time()
-        self.gen.warmup(prefill=False)
+        # GEMMA4_PREFILL_WARM_EAGER=1: also compile the eager prefill shapes (Gemma4Prefill.warmup_eager), as served
+        self.gen.warmup(prefill=os.environ.get("GEMMA4_PREFILL_WARM_EAGER", "0") == "1")
         print(
             json.dumps(
                 dict(setup_s=round(t1 - t0, 1), warmup_s=round(time.time() - t1, 1), stats=dict(self.gen.stats))

@@ -1002,9 +1002,44 @@ class Gemma4Prefill:
         return out
 
     def warmup(self, kv, layout, capture_now=False):
-        """Compile (capture_now: and capture) the traced passes (no-op unless GEMMA4_PREFILL_TRACE=1)."""
+        """Compile (capture_now: and capture) the traced passes (GEMMA4_PREFILL_TRACE=1), and with
+        GEMMA4_PREFILL_WARM_EAGER=1 the eager one-row passes (warmup_eager)."""
         if self.tracer is not None:
             self.tracer.warmup(kv, layout, capture_now=capture_now)
+        if os.environ.get("GEMMA4_PREFILL_WARM_EAGER", "0") == "1" and layout is not None:
+            self.warmup_eager(kv, layout)
+
+    def warmup_eager(self, kv, layout):
+        """Compile the eager prefill programs of every one-row pass length (the _bucket sizes up to the chunk), each
+        with an aligned start and with every unaligned start class (1 .. align/32 head-patch tiles), so a served
+        one-row prefill of those shapes does not miss the program cache after the decode traces are captured (each
+        miss releases and recaptures them and reruns the prefill). Every page-table entry is the KV pool's spare block:
+        K/V writes land only there, the outputs are discarded. Not covered: multi-row passes (other total lengths) and
+        SDPA page-table widths of later positions (pow2 classes of the prefix), which compile on first use.
+        Returns (passes, seconds)."""
+        import time
+
+        t0 = time.perf_counter()
+        spare = {}
+        for i in range(self.n_layers):
+            spare.setdefault(layout.layer_group[i], int(kv[i][0].shape[0]) - 1)
+        tables = []
+        for g, grp in enumerate(layout.groups):
+            w = -(-self.chunk // grp.block_size) + 1
+            tables.append(torch.full((1, w), spare.get(g, 0), dtype=torch.int32))
+        lens = sorted({-(-_bucket(n, self.chunk) // ALIGN) * ALIGN for n in range(1, self.chunk + 1, 32)})
+        starts = [0] + [TILE * j + 5 for j in range(self.align // TILE)]  # head-patch tiles 0, 1, .., align/32
+        tokens = torch.zeros(1, self.chunk, dtype=torch.int64)
+        n = 0
+        for P in lens:
+            for s in starts:
+                if s >= P:
+                    continue
+                out = self.forward(tokens[:, :P], [s], [P], tables, kv, layout)
+                ttnn.deallocate(out)
+                n += 1
+        ttnn.synchronize_device(self.dev)
+        return n, time.perf_counter() - t0
 
 
 def contiguous_page_tables(rows, max_len, layout, first_block=1):
