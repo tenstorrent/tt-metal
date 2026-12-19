@@ -76,6 +76,7 @@ def program(
     fold_width=3,
     sparse_rows=False,
     router_copies=0,
+    router_short=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -146,6 +147,11 @@ def program(
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
         flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
+    if router_short:
+        if not (team and scaled and route_sum and "D" in experiment and low_x is not None):
+            raise ValueError("Parallel router columns require masked routes and shared W2")
+        if rows <= 512:
+            flags.append(("INK_MOE_SHORT_COLUMNS", "4" if rows <= 256 else "2"))
     if router_copies:
         if router_copies not in (1, 2, 4) or not (team and scaled and route_sum and "D" in experiment):
             raise ValueError("Router banks require one, two or four replicas on the shared-W2 team")
@@ -423,6 +429,7 @@ def launch(
     fold_width=3,
     sparse_rows=False,
     router_copies=0,
+    router_short=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -491,6 +498,7 @@ def launch(
         fold_width=fold_width,
         sparse_rows=sparse_rows,
         router_copies=router_copies,
+        router_short=router_short,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

@@ -25,7 +25,11 @@ constexpr uint32_t router_weights = 6;
 constexpr uint32_t router_burst = 24;
 constexpr uint32_t max_rows = 256;
 #else
+#ifdef INK_MOE_SHORT_COLUMNS
+constexpr uint32_t router_parts = INK_MOE_SHORT_COLUMNS;
+#else
 constexpr uint32_t router_parts = 1;
+#endif
 constexpr uint32_t router_weights = 1;
 constexpr uint32_t router_burst = 8;
 constexpr uint32_t max_rows = 2048;
@@ -53,7 +57,7 @@ constexpr uint32_t router_step = 32;
 constexpr uint32_t input_tiles = 1;
 constexpr uint32_t activation_tiles = 1;
 constexpr uint32_t router_input = 0;
-#ifdef INK_MOE_ROUTE_GROUP
+#if defined(INK_MOE_ROUTE_GROUP) || defined(INK_MOE_SHORT_COLUMNS)
 constexpr uint32_t router_rows = router_step;
 #else
 constexpr uint32_t router_rows = 32;

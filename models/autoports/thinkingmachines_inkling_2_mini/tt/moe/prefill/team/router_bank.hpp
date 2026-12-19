@@ -12,7 +12,7 @@ struct RouterBank {
     static constexpr uint32_t owners = 96, packets = 3, size = 8 * 2048;
     static_assert(copies == 1 || copies == 2 || copies == 4);
     static_assert(20 + copies * packets * 8 <= 116);
-    static_assert(router_burst == 8 && router_parts == 1 && router_weights == 1);
+    static_assert(router_burst == 8 && router_weights == 1);
     const uint32_t worker;
     const uint32_t base = DataflowBuffer(47).get_write_ptr() + 20 * 2048;
 

@@ -5,6 +5,9 @@
 #include "layout.hpp"
 #ifdef INK_MOE_TEAM
 #include "team/writer.hpp"
+#ifdef INK_MOE_SHORT_COLUMNS
+#include "team/route_short.hpp"
+#endif
 #ifdef INK_MOE_DUAL_ROUTE
 #include "team/select.hpp"
 #endif
@@ -284,8 +287,12 @@ void kernel_main() {
 #else
     constexpr uint32_t prior_arrivals = 0;
 #endif
+#ifdef INK_MOE_SHORT_COLUMNS
+    resident::route_short(worker, rows, x, low);
+#endif
     if (worker < blocks) {
         const uint32_t remaining = rows - worker * 32;
+#ifndef INK_MOE_SHORT_COLUMNS
         for (uint32_t part = 0; part < 32 && part < remaining; part += router_step) {
 #ifdef INK_MOE_ROUTER_PAIR
             resident::paired_input(worker, rows, dense, x, low);
@@ -334,6 +341,7 @@ void kernel_main() {
             scores.pop_front(8);
 #endif
         }
+#endif
 #ifdef INK_MOE_RECORDS
         constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
         const auto debug = TensorAccessor(c, get_arg_val<uint32_t>(4));
