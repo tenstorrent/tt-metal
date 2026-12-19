@@ -31,6 +31,7 @@ TOPK = 512
 CTX = [int(v) for v in os.environ.get("FZI_CTX", "32768,100000,500000").split(",")]
 RATIOS = [int(v) for v in os.environ.get("FZI_RATIO", "1,2").split(",")]
 R = int(os.environ.get("FZI_R", "8"))
+SCORES = os.environ.get("FZI_SCORES", "randn,zeros").split(",")
 REPS = int(os.environ.get("FZI_REPS", "15"))
 INNER = int(os.environ.get("FZI_INNER", "10"))
 DEV = [
@@ -91,34 +92,38 @@ def test_fzs_idx_long(mesh_device):
             n = max(1024, -(-(ctx // ratio) // (cols * 32)) * 32)
             ix = _Ix(md, n_alloc, ccl, mc)
             consts = _cs_consts(md, n_alloc)
-            x = (torch.randn(cols * R, 1, 1, n, generator=g) * 3 + 4).to(
-                torch.bfloat16
-            )  # (column c: rows c*R..c*R+R-1)
-            d = up(x, ttnn.bfloat16)
-            vl = up(torch.full((cols, 1, 1, 1), n, dtype=torch.int32), ttnn.uint32)
-            tag = f"ratio={ratio} ctx={ctx} n_local={n} R={R}"
-            res = {}
-            res["chain"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
-            sr4 = ttnn.reshape(d, [1, 1, R, n])
-            res["topk"] = traced_us(
-                md, lambda: ttnn.experimental.topk_large_indices(sr4, k=TOPK, valid_length_tensor=vl)
-            )
-            lids = ttnn.experimental.topk_large_indices(sr4, k=TOPK, valid_length_tensor=vl)
-            lids = ttnn.reshape(
-                lids if lids.dtype == ttnn.uint32 else ttnn.typecast(lids, ttnn.uint32), [R, 1, 1, TOPK]
-            )
-            res["candpk"] = traced_us(md, lambda: cs_cand_pk(d, lids, consts["col_u32"], cols))
-            pk = cs_cand_pk(d, lids, consts["col_u32"], cols)
-            for st in (0, 1, 2, 3):
-                os.environ["DSV41_SEL3_STAGE"] = str(st)
+            for sc in SCORES:
+                if sc == "zeros":  # every score equal: an all-zero index-key slab, as the round harnesses build it
+                    x = torch.zeros(cols * R, 1, 1, n, dtype=torch.bfloat16)
+                else:
+                    x = (torch.randn(cols * R, 1, 1, n, generator=g) * 3 + 4).to(
+                        torch.bfloat16
+                    )  # (column c: rows c*R..)
+                d = up(x, ttnn.bfloat16)
+                vl = up(torch.full((cols, 1, 1, 1), n, dtype=torch.int32), ttnn.uint32)
+                tag = f"scores={sc} ratio={ratio} ctx={ctx} n_local={n} R={R}"
+                res = {}
+                res["chain"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
+                sr4 = ttnn.reshape(d, [1, 1, R, n])
+                res["topk"] = traced_us(
+                    md, lambda: ttnn.experimental.topk_large_indices(sr4, k=TOPK, valid_length_tensor=vl)
+                )
+                lids = ttnn.experimental.topk_large_indices(sr4, k=TOPK, valid_length_tensor=vl)
+                lids = ttnn.reshape(
+                    lids if lids.dtype == ttnn.uint32 else ttnn.typecast(lids, ttnn.uint32), [R, 1, 1, TOPK]
+                )
+                res["candpk"] = traced_us(md, lambda: cs_cand_pk(d, lids, consts["col_u32"], cols))
+                pk = cs_cand_pk(d, lids, consts["col_u32"], cols)
+                for st in (0, 1, 2, 3):
+                    os.environ["DSV41_SEL3_STAGE"] = str(st)
 
-                def ps():
-                    p = idx_push.get_push(md, R, TOPK)
-                    p(pk)
-                    return idx_push.cs_sel3(p, TOPK, n_alloc * cols)
+                    def ps():
+                        p = idx_push.get_push(md, R, TOPK)
+                        p(pk)
+                        return idx_push.cs_sel3(p, TOPK, n_alloc * cols)
 
-                res[f"push_sel3_s{st}"] = traced_us(md, ps)
-                res[f"chain_s{st}"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
-            os.environ["DSV41_SEL3_STAGE"] = "3"
-            print("FZI " + tag + " " + " ".join(f"{k}={v:.1f}" for k, v in res.items()), flush=True)
+                    res[f"push_sel3_s{st}"] = traced_us(md, ps)
+                    res[f"chain_s{st}"] = traced_us(md, lambda: cs_merge_fast(ix, consts, d, R, n, vl))
+                os.environ["DSV41_SEL3_STAGE"] = "3"
+                print("FZI " + tag + " " + " ".join(f"{k}={v:.1f}" for k, v in res.items()), flush=True)
     print("FZI_DONE", flush=True)

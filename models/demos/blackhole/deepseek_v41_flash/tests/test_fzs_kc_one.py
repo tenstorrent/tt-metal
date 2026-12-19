@@ -56,12 +56,20 @@ def _log(m):
     print(m, flush=True)
 
 
+IDS = os.environ.get(
+    "KFZ_IDS", "rand"
+)  # rand | tie8: every 8th entry (what an all-tie selection over zero index keys returns)
+
+
 def _ids(md, pos_h, ratio, seed):
     rows = []
     rnd = torch.Generator().manual_seed(seed)
     for p in pos_h:
         n_e = (max(p, 0) + 1) // ratio
-        pick = torch.randperm(max(n_e, 1), generator=rnd)[:512].sort().values.tolist() if n_e > 512 else []
+        if IDS == "tie8" and n_e > 8 * 512:
+            pick = list(range(n_e - 8 * 512 + 7, n_e, 8))[:512]
+        else:
+            pick = torch.randperm(max(n_e, 1), generator=rnd)[:512].sort().values.tolist() if n_e > 512 else []
         rows.append(pick + [0] * (512 - len(pick)))
     return ttnn.from_torch(
         torch.tensor(rows, dtype=torch.int32).reshape(len(pos_h), 1, 1, 512),
