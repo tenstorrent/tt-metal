@@ -25,6 +25,12 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked im
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import decode as D
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import fp8idx as F8
+
+# fp8 indexer (NEMOCHONK_MQA_FP8IDX=1, cache.IDX_FP8): the history's keys go into the cache fp8-qdq'd in bf16 (as
+# prefill writes them), DRAM-mode qI inputs fp8-qdq'd from fp32 (the stage quantizes again: idempotent), the stage's
+# own new key / landing-mode qI quantized on device
+FP8 = bool(getattr(C, "IDX_FP8", False))
 
 
 
@@ -141,12 +147,12 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             C.fill_kv(mesh, cache, kv_dev, pt_dev, 0, t)
             tp = (t + 31) // 32 * 32
             ki = torch.zeros(1, 1, tp, 128)
-            ki[0, 0, :t] = P["kI"][:t]
-            ki_dev = ttnn.from_torch(ki, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh,
+            ki[0, 0, :t] = F8.qdq_rows(P["kI"][:t].bfloat16().float()) if FP8 else P["kI"][:t]
+            ki_dev = ttnn.from_torch(ki, dtype=getattr(C, "IDX_DTYPE", ttnn.bfloat8_b), layout=ttnn.TILE_LAYOUT, device=mesh,
                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             C.fill_idx(mesh, cache, ki_dev, pt_dev, 0, t)
         ins["q"].append(P["Q"][t].reshape(-1))
-        ins["qi"].append(P["qI"][t].reshape(-1))
+        ins["qi"].append((F8.qdq_rows(P["qI"][t]) if FP8 else P["qI"][t]).reshape(-1))
         ins["wi"].append(P["wI"][t])
         ins["kvnew"].append(kv[t])
         ins["kinew"].append(P["kI"][t])
@@ -196,7 +202,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         tp = (t + 1 + 31) // 32 * 32
         kid = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, cache, pt_dev, tp))[0]).float()[0, 0, : t + 1]
         app_kv = float((kvd[t] - bf(ins["kvnew"][u])).abs().max())
-        app_ki = rel(kid[t], P["kI"][t])
+        ki_ref = F8.qdq_rows(P["kI"][t : t + 1].bfloat16().float())[0] if FP8 else P["kI"][t]
+        app_ki = rel(kid[t], ki_ref)
         if app_ki > 0.02:  # diagnose the appended indexer key
             kr = P["kI_raw"][t]
             ln0 = (kr - kr.mean()) / (kr.var(unbiased=False) + 1e-6).sqrt()
@@ -206,7 +213,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
                   f"rows: " + " ".join(f"{pcc(kid[t][32*k:32*k+32], P['kI'][t][32*k:32*k+32]):.3f}" for k in range(4)),
                   flush=True)
         Kq, Vq = kvd[:, :256], kvd[:, 256:]
-        sc = G.index_scores(bf(P["qI"][t : t + 1]), bf(P["wI"][t : t + 1]), kid)[0]  # [t+1]
+        qd = F8.qdq_rows(P["qI"][t : t + 1]) if FP8 else bf(P["qI"][t : t + 1])  # the stage's qI
+        sc = G.index_scores(qd, bf(P["wI"][t : t + 1]), kid)[0]  # [t+1]
         sel_dev = torch.sort(torch.cat([d[u][0] for d in dbgs])).values
         info = dbgs[0][u][1]
         n_dev = len(sel_dev)

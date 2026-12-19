@@ -22,6 +22,7 @@
 // taken in chip, then core order. Positions t < 2048: every position 0..t (dense), no scoring.
 #include "../../fused/kernels/fused_common.hpp"
 #include "mqa_decode_common.hpp"
+#include "mqa_fp8.h"
 
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -175,6 +176,16 @@ constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
 // mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
 // fp32 (biased at t < 32). Default since mqa_r7e at 6be4517dda7 (NEMO_MQA_EXP=nor7even: the old rounding)
 constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
+// fp8 indexer (cache.IDX_FP8, the checkpoint config's act_quant): the indexer cache holds bf16 tiles of fp8-qdq'd keys
+// (IDXB = 2048 B per tile; else bfp8_b, 1088), qI and the new key are quantized per head / token (mqa_fp8.h, e4m3 with
+// a pow2 scale per 128 values): landing mode on the leader's BRISC (qI from the fp32 q-LayerNorm tile TRISC leaves in
+// cb_s, the new key from cb_cout page 0), DRAM mode on each core's NCRISC (the staged bf16 rows). Key tiles go in KH
+// sub-pushes of KT tiles (bf16: 2 x 16, the kidx CB holding 32 pages)
+constexpr bool FP8IDX = NAMED("FP8IDX") != 0;
+constexpr uint32_t IDXB = NAMED("IDXB");
+constexpr uint32_t KH = FP8IDX ? 2 : 1;
+constexpr uint32_t KT = 32 / KH;
+constexpr uint32_t KG = 8 / KH;  // key groups per sub-push
 // (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
 // 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
 constexpr uint32_t NSP_MIN = 64;
@@ -265,6 +276,25 @@ FORCE_INLINE void group_put(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t
     group_inc(sem);
 }
 FORCE_INLINE void cbarrier() { asm volatile("" ::: "memory"); }
+// fp8 qdq in place of one group of 128 bf16 values held in 8 runs of 16 (run i at run(i))
+template <typename F>
+FORCE_INLINE void qdq_bf16_group(F run) {
+    uint32_t amax = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        volatile tt_l1_ptr uint16_t* p = L1H(run(i));
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t a = (uint32_t)(p[c] & 0x7FFFu) << 16;
+            amax = a > amax ? a : amax;
+        }
+    }
+    const int32_t se = mqa_fp8::scale_exp(amax);
+    for (uint32_t i = 0; i < 8; ++i) {
+        volatile tt_l1_ptr uint16_t* p = L1H(run(i));
+        for (uint32_t c = 0; c < 16; ++c) {
+            p[c] = (uint16_t)(mqa_fp8::qdq((uint32_t)p[c] << 16, se) >> 16);
+        }
+    }
+}
 // key n = 32 i + c: owned group i (local group j = g + i G), position c of the group; 0 = not a key
 FORCE_INLINE uint32_t key_code(uint32_t n, uint32_t g) { return (g + (n >> 5) * G) * 32 + (n & 31); }
 FORCE_INLINE uint32_t okey(uint32_t v) { return (v & 0x80000000u) ? ~v : (v | 0x80000000u); }
@@ -568,6 +598,15 @@ void kernel_main() {
             }
             noc_async_read_barrier();
         }
+        if constexpr (FP8IDX) {  // fp8 indexer: qI per head, the new key per token (bf16 rows as staged)
+            invalidate_l1_cache();
+            for (uint32_t h = 0; h < 4; ++h) {
+                qdq_bf16_group([&](uint32_t i) { return stage + (h * 128 + i * 16) * 2; });
+            }
+            if (owner) {
+                qdq_bf16_group([&](uint32_t i) { return stage + 1088 + i * 32; });
+            }
+        }
         for (uint32_t h = 0; h < 4; ++h) {
             for (uint32_t k = 0; k < 4; ++k) {  // indexer q
                 const uint32_t src = stage + (h * 128 + k * 32) * 2;
@@ -597,12 +636,12 @@ void kernel_main() {
     tr.mark(3);
 
     // local key group j = block j of the page table: one tile row (4 tiles) of the chip's indexer cache
-    const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = 1088};
+    const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = IDXB};
     if (owner) {  // the old tiles of the last key group (patched by TRISC, written back by BRISC)
         cb_reserve_back(cb_kold, 4);
         const uint32_t kb = get_write_ptr(cb_kold);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_read(idxg.get_noc_addr(pt[jb] * 4 + k), kb + k * 1088, 1088);
+            noc_async_read(idxg.get_noc_addr(pt[jb] * 4 + k), kb + k * IDXB, IDXB);
         }
         noc_async_read_barrier();
         cb_push_back(cb_kold, 4);
@@ -669,33 +708,38 @@ void kernel_main() {
         ++nsp_done;
         *L1W(get_semaphore(s_nsp)) = nsp_done;  // BRISC may pop this tile
     };
-    // ---- key tiles of the owned groups, 8 groups (32 tiles) per push, zero tiles past the last group
+    // ---- key tiles of the owned groups, 8 groups (32 tiles) per S_r tile in KH sub-pushes, zero tiles past the
+    //      last group
     for (uint32_t pi = 0; pi < npush; ++pi) {
-        if constexpr (EXP_NSPLIT) {  // never block on the key CB while a score tile waits (TRISC needs both)
-            while (!cb_pages_reservable_at_back(cb_kidx, 32)) {
+        for (uint32_t hh = 0; hh < KH; ++hh) {
+            if constexpr (EXP_NSPLIT) {  // never block on the key CB while a score tile waits (TRISC needs both)
+                while (!cb_pages_reservable_at_back(cb_kidx, KT)) {
+                    if (nsp_done < nsp_tiles && nsp_avail()) nsp_tile();
+                }
+            }
+            cb_reserve_back(cb_kidx, KT);
+            const uint32_t kb = get_write_ptr(cb_kidx);
+            for (uint32_t mm = 0; mm < KG; ++mm) {
+                const uint32_t i = pi * 8 + hh * KG + mm;
+                if (i < ngroups) {
+                    const uint32_t j = g + i * G;
+                    if (owner && j == jb) {
+                        noc_semaphore_wait(L1W(get_semaphore(s_patch)), 1);  // BRISC wrote the patched tiles
+                    }
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        noc_async_read(idxg.get_noc_addr(pt[j] * 4 + k), kb + (mm * 4 + k) * IDXB, IDXB);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < 4; ++k) {  // (bfp8 zeros: all-zero bytes too)
+                        l1copy(kb + (mm * 4 + k) * IDXB, zero_tile, IDXB);
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_kidx, KT);
+            if constexpr (EXP_NSPLIT) {
                 if (nsp_done < nsp_tiles && nsp_avail()) nsp_tile();
             }
-        }
-        cb_reserve_back(cb_kidx, 32);
-        const uint32_t kb = get_write_ptr(cb_kidx);
-        for (uint32_t m = 0; m < 8; ++m) {
-            const uint32_t i = pi * 8 + m;
-            if (i < ngroups) {
-                const uint32_t j = g + i * G;
-                if (owner && j == jb) {
-                    noc_semaphore_wait(L1W(get_semaphore(s_patch)), 1);  // BRISC wrote the patched tiles
-                }
-                for (uint32_t k = 0; k < 4; ++k) {
-                    noc_async_read(idxg.get_noc_addr(pt[j] * 4 + k), kb + (m * 4 + k) * 1088, 1088);
-                }
-            } else {
-                l1copy(kb + m * 4 * 1088, zero_tile, 4 * 1088);
-            }
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_kidx, 32);
-        if constexpr (EXP_NSPLIT) {
-            if (nsp_done < nsp_tiles && nsp_avail()) nsp_tile();
         }
     }
     if constexpr (EXP_NSPLIT) {
@@ -854,6 +898,54 @@ void kernel_main() {
             // normalized indexer q (4 tiles) and new key (1 tile) from TRISC -> every core's cb_in
             cb_wait_front(cb_cout, COUT_PAGES);
             tr.mark(0x13);
+            if constexpr (FP8IDX) {
+                // fp8 indexer: TRISC left the fp32 q-LayerNorm tile (rows 4k + h = head h, d chunk k) in cb_s (its
+                // first, whole-CB push: at the base; TRISC writes cb_s again only after cb_in, i.e. after this
+                // multicast) and the bf16 new key in cb_cout page 0 (rows k = key [32k + c]). qI_k -> page k row h,
+                // per head (the PT_k placement), the key -> page 4 rows 0..3, per token
+                invalidate_l1_cache();
+                const uint32_t co = get_read_ptr(cb_cout);
+                const uint32_t qs = base_of(cb_s);
+                for (uint32_t r = 0; r < 4; ++r) {
+                    for (uint32_t c = 0; c < 32; c += 16) {
+                        volatile tt_l1_ptr uint32_t* d = L1W(co + 4 * 2048 + tofs(r, c, 2));
+                        volatile tt_l1_ptr uint32_t* sp = L1W(co + tofs(r, c, 2));
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            d[w] = sp[w];
+                        }
+                    }
+                }
+                qdq_bf16_group([&](uint32_t i) { return co + 4 * 2048 + tofs(i >> 1, (i & 1) * 16, 2); });
+                const uint32_t zt = base_of(cb_const) + K_ZERO * 2048;
+                for (uint32_t k = 0; k < 4; ++k) {
+                    l1copy(co + k * 2048, zt, 2048);
+                }
+                noc_async_read_barrier();
+                for (uint32_t h = 0; h < 4; ++h) {
+                    uint32_t amax = 0;
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        for (uint32_t c = 0; c < 32; c += 16) {
+                            volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
+                            for (uint32_t w = 0; w < 16; ++w) {
+                                const uint32_t a = sp[w] & 0x7FFFFFFFu;
+                                amax = a > amax ? a : amax;
+                            }
+                        }
+                    }
+                    const int32_t se = mqa_fp8::scale_exp(amax);
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        for (uint32_t c = 0; c < 32; c += 16) {
+                            volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
+                            volatile tt_l1_ptr uint16_t* d = L1H(co + k * 2048 + tofs(h, c, 2));
+                            for (uint32_t w = 0; w < 16; ++w) {
+                                d[w] = (uint16_t)(mqa_fp8::qdq(sp[w], se) >> 16);
+                            }
+                        }
+                    }
+                }
+                asm volatile("fence" ::: "memory");  // the stores reach L1 before the multicast reads them
+                tr.mark(0x14);
+            }
             group_put(get_read_ptr(cb_cout), base_of(cb_in), (EXP_KSPLIT ? 4 : N_LN) * 2048, s_qln);
             cb_pop_front(cb_cout, COUT_PAGES);
         }
@@ -887,10 +979,10 @@ void kernel_main() {
             append_kv();
         }
         cb_wait_front(cb_patched, 4);
-        const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = 1088};
+        const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = IDXB};
         const uint32_t pb = get_read_ptr(cb_patched);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_write(pb + k * 1088, idxg.get_noc_addr(pt[jb] * 4 + k), 1088);
+            noc_async_write(pb + k * IDXB, idxg.get_noc_addr(pt[jb] * 4 + k), IDXB);
         }
         noc_async_write_barrier();
         cb_pop_front(cb_patched, 4);
@@ -1766,8 +1858,10 @@ void kernel_main() {
             //      qI_k = PT_k x qI (rows 4k + h -> rows h; exact) -> cb_cout tiles 0..3
             //      (cb_p in whole-CB steps: LLK tile indices do not wrap at the CB end, so the kI pass's 2 tiles must
             //      start at its base)
-            NL_pack_reconfig_data_format(cb_p);
-            NL_cb_reserve_back(cb_p, 2);
+            const uint32_t cb_qo = FP8IDX ? cb_s : cb_p;  // fp8: the fp32 tile for BRISC (cb_s: whole CB, 4 pages)
+            const uint32_t nqo = FP8IDX ? 4 : 2;
+            NL_pack_reconfig_data_format(cb_qo);
+            NL_cb_reserve_back(cb_qo, nqo);
             NL_tile_regs_acquire();
             NL_reconfig_data_format_srca(cb_x);
             NL_copy_init(cb_x);
@@ -1788,16 +1882,21 @@ void kernel_main() {
             NL_copy_tile(cb_const, K_C2, 1);
             NL_add_binary_tile_init();
             NL_add_binary_tile(0, 1, 0);
-            NL_round_bf16(0);
+            if constexpr (!FP8IDX) {
+                NL_round_bf16(0);
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            NL_pack_tile(0, cb_p, 0);
+            NL_pack_tile(0, cb_qo, 0);
             NL_tile_regs_release();
-            NL_cb_push_back(cb_p, 2);
+            NL_cb_push_back(cb_qo, nqo);
             NL_cb_pop_front(cb_corr, 2);
-            NL_cb_wait_front(cb_p, 2);
+            NL_cb_wait_front(cb_qo, nqo);
             NL_pack_reconfig_data_format(cb_cout);
             NL_cb_reserve_back(cb_cout, COUT_PAGES);  // the whole CB: the combiner phases start at its base again
+            if constexpr (FP8IDX) {  // BRISC quantizes the fp32 tile (read in place) into cb_cout pages 0..3
+                NL_cb_pop_front(cb_s, 4);
+            } else {
             NL_reconfig_data_format(cb_p, cb_const);
             NL_matmul_init(cb_const, cb_p, 0);
             NL_tile_regs_acquire();
@@ -1811,6 +1910,7 @@ void kernel_main() {
             }
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
+            }
             tr.mark(0x13);
             if constexpr (EXP_KSPLIT) {
                 NL_cb_push_back(cb_cout, COUT_PAGES);
@@ -1990,15 +2090,19 @@ void kernel_main() {
             const uint32_t nr = (b + 1 == ntiles) ? (npush - b * 4) : 4;  // S_r tiles in this block
             NL_cb_reserve_back(cb_relu, 4);
             for (uint32_t r = 0; r < nr; ++r, ++pi) {
-                NL_cb_wait_front(cb_kidx, 32);
                 NL_reconfig_data_format(cb_kidx, cb_qsel);
                 NL_pack_reconfig_data_format(cb_relu);
                 NL_matmul_init(cb_qsel, cb_kidx, 1);
                 NL_tile_regs_acquire();
-                for (uint32_t m = 0; m < 8; ++m) {
-                    for (uint32_t k = 0; k < 4; ++k) {
-                        NL_matmul_tiles(cb_qsel, cb_kidx, m * 4 + k, m * 4 + k, 0);
+                for (uint32_t hh = 0; hh < KH; ++hh) {  // KH sub-pushes of KG groups (KT tiles)
+                    NL_cb_wait_front(cb_kidx, KT);
+                    for (uint32_t mm = 0; mm < KG; ++mm) {
+                        const uint32_t m = hh * KG + mm;
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            NL_matmul_tiles(cb_qsel, cb_kidx, m * 4 + k, mm * 4 + k, 0);
+                        }
                     }
+                    NL_cb_pop_front(cb_kidx, KT);
                 }
                 relu_tile_init();
                 relu_tile(0);
@@ -2006,7 +2110,6 @@ void kernel_main() {
                 NL_tile_regs_wait();
                 NL_pack_tile(0, cb_relu, r);
                 NL_tile_regs_release();
-                NL_cb_pop_front(cb_kidx, 32);
             }
             NL_cb_push_back(cb_relu, 4);
             NL_cb_wait_front(cb_relu, 4);

@@ -307,10 +307,17 @@ class MQADecode:
         spec = "spec" in exp
         nhs = 3 if spec else 2  # chip histogram slots per chip / user (spec: round 1 carries 2)
         dm_bytes = o_lh + nhs * nd * HB
+        # fp8 indexer (cache.IDX_FP8, NEMOCHONK_MQA_FP8IDX=1: one switch with prefill and the cache format): bf16 key
+        # tiles holding fp8-qdq'd keys, qI / the new key quantized in the stage (kernel FP8IDX); kidx 32 bf16 pages
+        # (2 sub-pushes of 16 per S_r tile) instead of 64 bfp8_b
+        fp8 = bool(getattr(C, "IDX_FP8", False))
+        if fp8 and "ksplit" in exp:
+            raise ValueError("NEMO_MQA_EXP=ksplit is not built for the fp8 indexer (NEMOCHONK_MQA_FP8IDX=1)")
+        kdt, kpages = (bf, 32) if fp8 else (b8, 64)
         cb = {}
         for name, dt, pages in (
             ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
-            ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
+            ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", kdt, kpages), ("kold", kdt, 4), ("patched", kdt, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 4), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
             ("x", f32, 2), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
@@ -359,7 +366,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
