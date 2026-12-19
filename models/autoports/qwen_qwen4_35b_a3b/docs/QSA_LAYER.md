@@ -494,3 +494,14 @@ The design:
   - test_prefill: K/V pages equal as bytes after a reorder, and prefill logits bit-identical RM vs TILE.
   - acc_decode / time_decoder: tokens and logits bit-identical over a short greedy run at B=1 and B=32.
   - Then served-check (batched equals solo, session reuse).
+
+## Leaders off the HC-mix reducer cores (QSA_AOFF, r92 / r93; default off)
+
+- **Cause of the served B=2 clash at 262144 (val13).** At B=2 the second group's leader is core 107, which is also an HC-mix reducer (cores 99..107). The fold buffer xo is one CB, so all leaders share its address: it sits above the reducer stack (rdp alone is 256 KB). Leader 86 then peaks at 1314.0 KB, CB end 0x175fc0 (r92). With STREAM at 262000, B=1, 4, 8 and 32 peak at 1285.9 KB, set by the HC cores; B=2 is the only exception.
+- **Fix, QSA_AOFF=auto (qsa_layer.att_off).** Each group starts after the spare attention cores when that moves every leader off cores 99..107. This applies to B=2, 3 and 4, with shifts of 1, 1 and 3. With it on, B=2 at 262000 with STREAM peaks at 1285.9 KB (r93).
+- **r93 (auto vs QSA_AOFF=0).**
+  - Unit test (RES_SELF): bit-identical at B2 4K, 32K and 22000, B3 16K and B4 4K.
+  - Whole model, B2 4K, HOST=300: h and tokens identical to r88.
+  - Walk at B2 from 21400 for 1600 steps: clean.
+  - Program time: B2 32K 320.9 → 278.9 µs; the other cases are unchanged.
+- **Default off.** It has not been validated on the served path.
