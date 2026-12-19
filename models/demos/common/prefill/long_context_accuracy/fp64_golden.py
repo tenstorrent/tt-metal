@@ -371,6 +371,13 @@ class Fp64Golden:
     path: Path
     manifest: dict
 
+    @classmethod
+    def open(cls, golden_id: str) -> Fp64Golden:
+        """The golden ``golden_id`` as this reader, from the registry (``open_golden``). A reader of references that
+        live outside the registry overrides it (``vllm_trace.VllmTrace``); ``run.run_case`` opens a case's golden
+        through its reader."""
+        return open_golden(golden_id, reader=cls)
+
     @property
     def golden_id(self) -> str:
         return self.manifest["golden_id"]
