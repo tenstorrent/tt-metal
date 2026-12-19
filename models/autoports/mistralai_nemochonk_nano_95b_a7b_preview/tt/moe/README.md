@@ -366,12 +366,29 @@ NCF_W2UP_STAGE=1 (framework flag, measured here): whole step B=1 5.304 -> 5.251 
 expected -1.8 from moe_w2gate4), logits sha identical.
 
 
+moe_tail1 (14e53b5e94f, B=1, us/program from test_moe_ffn's timed replays; whole step = test_decode_step 1 16):
+
+| run | stage us/program | z sha1 | whole step ms | logits sha |
+|---|---|---|---|---|
+| default | 83.73 | b2461feddc191ae6 | 5.295 | f19478f37d90802d |
+| NEMO_MOE_RED2=1 | 82.77 | same | 5.276 | same |
+| NEMO_MOE_NC1=12 | 84.19 | same | 5.301 | same |
+| NEMO_MOE_NC1=8 | 84.76 | same | - | - |
+
+In-step trace (b1t0 default vs b1t1 RED2 + NC1=12; medians over 28 programs x 4 chips): RED TRISC start -> rn DEST
+start 4.9 -> 4.2 us (stats 2.8 -> 2.3, norm 1.5 -> 1.3). NC1=12 puts the combine 0.6 us later (combine BRISC done
+66.5 -> 67.1), which offsets most of it in that run. RED2 is bit-identical: the kt=24 K-block keeps the 24 kt=1
+calls' accumulation order, and rs in the norm passes gives the same fp32 values as the rs pack round trip. Its
+whole-step gain (-0.019 ms, -0.7 us/program) is at the low end of the -0.8..-1.5 expected, because the norm passes
+were not the RS pass's cost: the pass removed was ~0.2 us. A.2 by fewer combine cores fails: per-core combine work
+grows faster than the send shrinks.
+
 Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = ~0.3 ms/step), bounded before building:
 
 | option | hop: measured -> floor | expected per program | hours (est.) | state |
 |---|---|---|---|---|
-| A.5 RED TRISC: row sum as one kt=24 matmul, rs inside the norm passes (`NEMO_MOE_RED2=1`) | 4.3 -> ~1.5 | -0.8..-1.5 us | 1.5 | built (14e53b5e94f), moe_tail1 |
-| A.2 y slices: fewer combine cores at B=1 (`NEMO_MOE_NC1` 12 / 8) | send 1.9 + combine 1.9 -> ~1.6 | -0.3 (send -0.7, combine +0.4) | 0.2 | knob built, moe_tail1 |
+| A.5 RED TRISC: row sum as one kt=24 matmul, rs inside the norm passes (`NEMO_MOE_RED2=1`) | 4.3 -> ~1.5 | -0.8..-1.5 us | 1.5 | measured (moe_tail1): -0.96 us/program (stage), -0.019 ms/step, bit-identical (z and logits sha) |
+| A.2 y slices: fewer combine cores at B=1 (`NEMO_MOE_NC1` 12 / 8) | send 1.9 + combine 1.9 -> ~1.6 | -0.3 (send -0.7, combine +0.4) | 0.2 | measured (moe_tail1): +0.46 (12) / +1.03 (8) us/program, step +0.006 ms (12): rejected, default stays 24 |
 | A.2 stateful NoC commands for the y slices | send 1.9 -> ~1.4 | -0.3..-0.5 (the coordinate changes per write, the two barriers stay) | 0.5 | not built (revised down from -1.0) |
 | A.1 weights pushed per unit (last expert's compute overlaps its second unit's read; `NEMO_MOE_UPUSH=1`) | 1.7 -> ~1.0 | -0.3..-0.5 | 0.5 | built (0daed6433e0), moe_upush |
 | A.6 rn to the streamers (rn sent per 3-tile norm pass, the first half overlapping the second pass) | 0.5-0.8 -> ~0.4 | -0.2 | 1 | not built: re-bounded below |

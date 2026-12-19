@@ -48,3 +48,4 @@
 | A.5 NEMO_MOE_RED2 (kt=24 row-sum matmul, rs in the norm passes, J tiles by NoC doubling copies), A.2 NEMO_MOE_NC1 knob, offline compiles | 1.5 | 0.5 | expected -0.8..-1.5 (RED2), -0.3 (NC1) us/program; moe_tail1 queued |
 | moe_final2 readout (pk2 confirms the prologue = W1 wait; W2UP_STAGE -0.053 ms/step), expert BRISC fix (start on ids) | 0.3 | 0.3 | moe_final3 queued |
 | A.1 NEMO_MOE_UPUSH (per-unit transaction ids and pushes, W1 per unit), offline compiles B=1/16; A.6 re-bounded from the moe_final2 trace (rn send 0.5-0.8 us after the TRISC's rn, half of it overlappable) | 0.5 | 0.4 | A.1 expected -0.3..-0.5 us/program, moe_upush queued; A.6 -0.2 us/program (-0.006 ms/step): not built |
+| moe_tail1 readout (RED2 bit-identical -0.96 us/program, -0.019 ms/step; NC1 12/8 slower, rejected) | 0.2 | 0.2 | RED2 default flip proposed to the lead (B=1 only) |
