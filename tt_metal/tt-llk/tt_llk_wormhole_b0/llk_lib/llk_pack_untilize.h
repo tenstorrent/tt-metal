@@ -19,6 +19,25 @@ using namespace ckernel;
 using namespace ckernel::packer;
 
 /**
+ * @brief Whether a partial-block untilize waits for each row to drain before moving the packers' L1 destination.
+ *
+ * The row replay rewrites the L1 destination with REG2FLOP, which does not wait for the row's PACRs. A row of more than
+ * 512 B (more than 4 Float32 tiles, so only a Float32 pack from a 16-bit Dest) can still be in flight then, and some of
+ * its datums come out wrong (tt-llk#1405). Only those rows pay for the stall, which costs about as much as their pack.
+ */
+inline bool _llk_pack_untilize_syncs_row_address_(const std::uint32_t pack_dst_format, const std::uint32_t block_ct_dim)
+{
+    constexpr std::uint32_t max_unsynced_row_bytes = 512;
+    return SCALE_DATUM_SIZE(pack_dst_format, block_ct_dim * TILE_C_DIM) > max_unsynced_row_bytes;
+}
+
+// Length of the row replay recorded by _llk_pack_untilize_mop_config_: one more with the row stall.
+inline std::uint32_t _llk_pack_untilize_row_replay_len_(const bool sync_row_address)
+{
+    return sync_row_address ? 11 : 10;
+}
+
+/**
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
  * Programs the src Y increment/clear patterns the untilize MOP relies on to walk face rows and reset
@@ -75,6 +94,8 @@ inline void _llk_pack_untilize_configure_addrmod_()
  * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param sync_row_address: When packing a partial block, wait for each row to drain before moving the packers' L1
+ *        destination (see @ref _llk_pack_untilize_syncs_row_address_).
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
 template <
@@ -83,7 +104,7 @@ template <
     bool diagonal                = false,
     bool narrow_row              = false,
     std::uint32_t row_num_datums = TILE_C_DIM>
-inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
+inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool sync_row_address = false)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     const std::uint32_t PACKCNT              = diagonal ? (num_faces > 2 ? num_faces / 2 : num_faces) : ((face_r_dim < FACE_R_DIM) ? 1 : num_faces);
@@ -133,14 +154,17 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
 
         if (block_ct_dim != full_ct_dim)
         {
-            const std::uint32_t replay_buf_len = 10;
-            TTI_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 1);
+            TT_REPLAY(ckernel::packer::replay_buf_offset, _llk_pack_untilize_row_replay_len_(sync_row_address), 0, 1);
             TTI_PACR(ADDR_MOD_3, 0, 0xf, 0, 0, 1, 1); // close block
             // update l1 address
             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR_OFFSET);
             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 1, p_gpr_pack::OUTPUT_ADDR + 1, p_gpr_pack::OUTPUT_ADDR_OFFSET);
             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 2, p_gpr_pack::OUTPUT_ADDR + 2, p_gpr_pack::OUTPUT_ADDR_OFFSET);
             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 3, p_gpr_pack::OUTPUT_ADDR + 3, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+            if (sync_row_address)
+            {
+                TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::PACK);
+            }
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::OUTPUT_ADDR);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG8_L1_Dest_addr_ADDR32 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::OUTPUT_ADDR + 1);
             TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC1_REG1_L1_Dest_addr_ADDR32 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::OUTPUT_ADDR + 2);
@@ -187,7 +211,8 @@ inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const 
 
     _llk_pack_untilize_configure_addrmod_<diagonal, narrow_row>();
 
-    _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums>(face_r_dim, num_faces);
+    _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums>(
+        face_r_dim, num_faces, _llk_pack_untilize_syncs_row_address_(pack_dst_format, block_ct_dim));
 
     if (block_ct_dim != full_ct_dim)
     {
@@ -256,6 +281,7 @@ inline void _llk_pack_untilize_(
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
 
     program_packer_untilized_destination<block_ct_dim, full_ct_dim, diagonal, row_num_datums>(address, pack_dst_format);
+    const std::uint32_t row_replay_len = _llk_pack_untilize_row_replay_len_(_llk_pack_untilize_syncs_row_address_(pack_dst_format, block_ct_dim));
 
     if constexpr (narrow_row)
     {
@@ -272,7 +298,7 @@ inline void _llk_pack_untilize_(
             TTI_ADDRCRXY(p_setadc::PAC, 0, 0, 1, 0, 0b0010); // Read new row in the tile
             if constexpr (block_ct_dim != full_ct_dim)
             {
-                TTI_REPLAY(ckernel::packer::replay_buf_offset, 10, 0, 0); // update row address
+                TT_REPLAY(ckernel::packer::replay_buf_offset, row_replay_len, 0, 0); // update row address
             }
         }
     }
