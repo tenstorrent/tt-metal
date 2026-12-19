@@ -533,5 +533,10 @@ class StepTrace:
         w = nprog * TRACE_WORDS_PER_CORE
         shard = ttnn.ShardSpec(crs(self.cores), [1, w], ttnn.ShardOrientation.ROW_MAJOR)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        self.tensor = ttnn.allocate_tensor_on_device(ttnn.Shape([len(self.cores), w]), ttnn.uint32,
-                                                     ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+        # zero-filled: timeline() reads every core of every slot and only a program's own cores write its slot; an
+        # uninitialized tensor kept earlier residents' words (decode_mqaf_b16g2d: negative starts, tens-of-ms spans)
+        import torch
+
+        self.tensor = ttnn.from_torch(torch.zeros(len(self.cores), w, dtype=torch.int32), dtype=ttnn.uint32,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=mc,
+                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))

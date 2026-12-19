@@ -319,7 +319,8 @@ class DecodeStep:
         marks = []
         for fp in self._traced:
             tr = fp.read_trace()[chip]
-            marks.append([t for core in tr.values() for ev in core.values() for _, t in ev if t])
+            own = {(c.x, c.y) for r in fp.roles for c in r.cores}  # only a program's own cores write its slot
+            marks.append([t for xy, core in tr.items() if xy in own for ev in core.values() for _, t in ev if t])
         # the last replay's marks cluster within one step; stale words (roles without Tracer.init, earlier runs) lie
         # far from them: keep marks within 100 ms of the median mark (signed, 32-bit wrap-safe), per program
         allm = sorted(t for m in marks for t in m)
