@@ -179,6 +179,11 @@ def interleave_options(parser):
         help="Start B1 expert reads on sparse attention workers after this many thousand cycles",
     )
     parser.add_argument(
+        "--index-overlap",
+        choices=tuple(dispatch.INDEX_OVERLAP),
+        help="Read B1 sparse index keys as projection workers finish the index query",
+    )
+    parser.add_argument(
         "--sparse-waves",
         type=int,
         choices=(24, 32, 40, 48),
@@ -526,6 +531,10 @@ def options(argv=None):
         parser.error("--deep-experts requires --batch-unpack and 16 users")
     if args.sparse_experts and not (args.stage_input == 6 and args.early_experts and args.row_decode):
         parser.error("--sparse-experts requires --stage-input 6, --early-experts and --row-decode")
+    if args.index_overlap and not (
+        args.dual and args.stripe_decode and 4096 <= args.context <= 131072 and not service_pool(args).compact
+    ):
+        parser.error("--index-overlap requires --dual --stripe-decode and a 4K to 128K BF16 context")
     if args.sparse_waves and args.sparse_experts != 48:
         parser.error("--sparse-waves needs --sparse-experts 48")
     if args.stagger_input and not (args.stage_input == 6 and args.sparse_experts == 48 and not args.protect_gdp):
@@ -783,6 +792,7 @@ def weight_environment(args):
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),
         **({"NEMO_STAGE_INPUT": str(args.stage_input)} if getattr(args, "stage_input", None) else {}),
         NEMO_STAGGER_INPUT="1" if getattr(args, "stagger_input", False) else "0",
+        NEMO_INDEX_OVERLAP=getattr(args, "index_overlap", None) or "",
         NEMO_SPARSE_WAVES=str(getattr(args, "sparse_waves", None) or 0),
         NEMO_SPARSE_EXPERTS=str(getattr(args, "sparse_experts", None) or 0),
         NEMO_EARLY_EXPERTS=str(int(bool(getattr(args, "early_experts", False)))),

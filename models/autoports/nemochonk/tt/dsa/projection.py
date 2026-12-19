@@ -40,7 +40,7 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         ]
         cbs.append(layer._cb(51, ttnn.bfloat16, 2048, 1))
     schedule = stage.projection_schedule
-    lead = stage.index_lead
+    lead = stage.active_index_lead
     if lead is not None:
         assert schedule == 2 and stage.active_index_mode == "all_digits" and stage.weight_queue == (6, 4)
         assert projection is None and not stage.scan_trial and len(stage.ready) == 1

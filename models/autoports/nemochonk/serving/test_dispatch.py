@@ -183,6 +183,19 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(argv)
 
+    def test_index_overlap(self):
+        base = ["--dual", "--stripe-decode"]
+        for users in (1, 16):
+            for name in ("late16", "early0", "early32", "early64"):
+                cfg = options([*base, "--users", str(users), "--context", "73728", "--index-overlap", name])
+                self.assertEqual(options(flags(cfg)).index_overlap, name)
+                with TemporaryDirectory() as tmp:
+                    env, _ = command(cfg, tmp)
+                self.assertEqual(env["NEMO_INDEX_OVERLAP"], name)
+        for extra in ("--context 2048", "--context 245760", "--no-stripe-decode", "--no-dual"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--index-overlap", "late16", *extra.split()])
+
     def test_sparse_waves(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6".split()
         for users in (1, 16):

@@ -1,4 +1,4 @@
-Current item: Align projected history rounding and convolution operand precision | Started 2026-12-19T12:45:50Z | Next: Profile long sparse attention arrivals and GDP controls | B1 32768 decode DRAM utilization: 75.585% best marked at 6.1788 ms, latest repeated control 74.794% (1797683699), best unmarked 74.754% at 6.2474 ms (1797674242)
+Current item: Study combined B1 sparse reads and 32K index overlap | Started 2026-12-19T12:49:02Z | Next: Check the T128 GDP and expert trials | B1 32768 decode DRAM utilization: 74.511% unmarked at 6.2678 ms, 173 KiB (1797684387), best unmarked 74.754% (1797674242), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2240,3 +2240,13 @@ T128 planes experiment after pulse (.35 agent h estimated, .05 board h). Move se
 1797684131 (.0247 h) twin-pack on recorded 811008, eight layers, all heads and rank-local IDs exact versus single-sender full selection. 6.9617 ms per 512 rows including index readback. Mesh last index arrivals 4.502–5.391 ms dominate. 1797684248 (.0386 h), paired direct rank windows T4096 split at 512, 35 exact update, residual and normalized comparisons across seven prefixes 32768–1044480. Continue long-window checks.
 
 1797684220 (.0076 h) B16 sender releases L70 and L36 with exact controls and unchanged inactive lanes. Staging (2) 100.103/100.119 µs vs 101.322/101.543 before and 101.693/101.469 after. Direct (1) 100.972/101.113, gather (3) 100.492/100.698. Push (4) 110.481/110.523 and replicate (5) 114.175/114.595 lose. Projected .045 ms gain per step, test unmarked against the 40-step route snapshot.
+
+### Standard B1 overlap and prompt controls
+
+fd287a2b029, 423+8 CPU passed. History rounding implementation took .060 h through commit. Trial conditional on the strict native controls. The later comparison of 1797683832 with the prior ID-retaining 1797678111 matched 11904/11904 sampled tokens over 93 requests. The planned expert study for 4096-row chunks targets another 10 ms over 193 ms against 42.71 ms useful matmul floor, 2.4 agent h estimated.
+
+1797684387 (.0397 h) 173 KiB configuration ring costs .0204 ms in unmarked sampled B1 at 32768, 6.2678 vs 6.2474 ms. At 4096 costs .0174 ms, 6.1128 vs 6.0954. Marked 6.2642/6.1116. All 31360 routes in each forward and feedback trial matched the respective inputs from 1797674242. GDP and DSA totals at 32768 1.870/1.083 ms, MoE 2.400 ms vs 2.385 previously. Keep 149 KiB.
+
+Bring the sparse index lead into automatic dispatch for standard BF16 capacity only. Exposure estimate .118 ms using L5. Keep benchmark overrides strict, suppress lookahead for B2–B16 sharing the same module as B1, and test interactions with the 48-page two-wave expert transfer. Integration estimate .066 h. 63 CLI tests passed. An initial unittest invocation used the package-local report module prefix and failed import before tests, then used the standalone unittest module.
+
+1797684531 (.005 h) GDP depth-eight short W1. L0 control 391.429/391.585 µs, prep 377.353, compact 368.541, fold 365.935, lag 366.029. L2 357.455/356.677, 317.283, 311.867, 310.008, 310.372. Five tensors identical across the 12 snapshots. Projected .0256 + 31×.0471 = 1.49 ms T128 saving from fold before any contention.

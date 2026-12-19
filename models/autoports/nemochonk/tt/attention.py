@@ -48,6 +48,7 @@ class Attention:
     key_burst = 1
     key_wave = 1
     scan_trial = 0
+    single_index_lead = None  # automatic dispatch for a mixed-width server
     index_lead = None  # (early W2 tiles, late W2 packet bytes) for standard B1
     kv_pipeline = 0
     batch_return = 0
@@ -173,7 +174,13 @@ class Attention:
             assert mode == "all_digits" and self.single_projection in (None, 2)
         if self.index_selected is not None:
             assert batch == 1 and mode == "all_digits" and self.index_timing is not None
-        if self.index_lead is not None:
+        # One module binds all physical buckets. Keep the strict explicit
+        # test override separate from the automatic B1 schedule.
+        lead = self.index_lead
+        if self.single_index_lead is not None and batch == 1:
+            assert lead is None
+            lead = self.single_index_lead
+        if lead is not None:
             assert batch == 1 and mode == "all_digits" and self.single_projection in (None, 2)
             assert self.projection_ahead is None and not self.scan_trial
         part = dsa.bind(
@@ -201,7 +208,7 @@ class Attention:
             key_burst=self.key_burst,
             key_wave=self.key_wave,
             scan_trial=self.scan_trial,
-            index_lead=self.index_lead is not None,
+            index_lead=lead is not None,
             projection_peers=peers,
             direct=direct if getattr(direct, "waves", None) is None else None,
             wave_relay=direct if getattr(direct, "waves", None) is not None else None,
@@ -217,6 +224,7 @@ class Attention:
             batch=batch,
         )
         self.active_index_mode = mode
+        self.active_index_lead = lead
         self.exchange = part.exchange
         self.spare = part.spare
         self.ready = part.leaders

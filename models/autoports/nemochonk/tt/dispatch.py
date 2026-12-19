@@ -11,6 +11,9 @@ from .page_order import page_option
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 149
+# B1 index lookahead. Values give the number of output tiles to fetch
+# before releasing the index workers and the late packet cap in bytes.
+INDEX_OVERLAP = {"late16": (0, 16384), "early0": (0, 4096), "early32": (32, 4096), "early64": (64, 4096)}
 HEAD_PRECISION = "bfp8"
 # 1 selects the single-row kernel only. 2 also reads native columns
 # in the batched decoder. Both use the same rounded BF16 prompt copy.

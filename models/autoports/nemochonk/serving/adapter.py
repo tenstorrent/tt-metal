@@ -11,7 +11,7 @@ import torch
 
 from .. import floors
 from ..tt.cache_size import CacheSize, conversation_pool, default_tokens
-from ..tt.dispatch import protected_w1
+from ..tt.dispatch import INDEX_OVERLAP, protected_w1
 
 # Match the split expert trials. VC overrides only apply at 512 rows and above.
 DUAL_PHASES = 2
@@ -137,6 +137,8 @@ def configure_weights():
         MoE.route_stage = int(os.getenv("NEMO_BATCH_STAGE", "0"))
         MoE.batch_idle = int(os.getenv("NEMO_BATCH_IDLE", "0"))
         MoE.batch_startup = int(os.getenv("NEMO_BATCH_STARTUP", "0"))
+        schedule = os.getenv("NEMO_INDEX_OVERLAP")
+        Attention.single_index_lead = INDEX_OVERLAP[schedule] if schedule else None
         Attention.batch_return = int(os.getenv("NEMO_BATCH_RETURN", "0"))
         MoE.shared_depth = int(os.getenv("NEMO_BATCH_SHARED_DEPTH", "1"))
         MoE.route_input = int(os.getenv("NEMO_ROUTE_INPUT", "0"))
