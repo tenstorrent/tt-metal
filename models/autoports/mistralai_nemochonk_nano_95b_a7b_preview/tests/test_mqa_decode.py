@@ -377,14 +377,14 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             print(f"    DIAG gain per head " + " ".join(f"{x:.4f}" for x in hg) + f" | r7(o_set) gain {g7:.5f}"
                   f" | dev vs r7(o_set) maxdiff {float((o_dev - r7(o_set)).abs().max()):.3g}", flush=True)
         if "dbgo" in os.environ.get("NEMO_MQA_EXP", "") and t < int(os.environ.get("MQA_DBGO_TMAX", 512)) and n_dev:
-            # (MQA_DBGO_TMAX: the dump words 272.. of o_sel are written after the attention used the list; a dense
-            # row with up to ~512 keys per core, e.g. B=16 G=2 t=2047, reads correctly)
+            # (MQA_DBGO_TMAX limits the printed rows; the dump has its own area after the sel list in the dbg page,
+            # so the selection checks read every row; before, the dump overwrote words 272.. of the list)
             # dbgo dump (core g = 0 of chip c): partial tiles O~_0, l~ and the combiner output o_0 (d tile 0, rows =
             # the 16 heads); per-head gains of each stage vs the chip's fp32 attention over its own keys
             full = attend_set(Qb, Kq, Vq, sel_dev.long())[:, :32].double()
             for c in range(nd):
                 raw = ttnn.to_torch(ttnn.get_device_tensors(dec.dbg)[c]).to(torch.int64) & 0xFFFFFFFF
-                w = raw[u * dec.G, 528:2064]
+                w = raw[u * dec.G, 16 + D.SELCAP + 528:16 + D.SELCAP + 2064]
                 hv = torch.stack([w & 0xFFFF, w >> 16], 1).reshape(-1).to(torch.int32) << 16
                 vals = hv.view(torch.float32).double().reshape(3, 4, 16, 16)
                 tiles = torch.stack([torch.cat([torch.cat([v[0], v[1]], 1), torch.cat([v[2], v[3]], 1)], 0)
@@ -393,7 +393,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
                 f32 = lambda a: a.to(torch.int32).view(torch.float32).double()  # noqa: E731
                 b16 = lambda a: (torch.stack([a & 0xFFFF, a >> 16], 1).reshape(-1).to(torch.int32) << 16  # noqa: E731
                                  ).view(torch.float32).double()
-                lw = raw[u * dec.G]
+                lw = raw[u * dec.G, 16 + D.SELCAP:]  # the dbgo dump area (after the sel list)
                 fm = f32(lw[272:296]).reshape(3, 8)
                 U = [f32(lw[296 + 64 * p_: 360 + 64 * p_]).reshape(4, 16)[:, : 4 * nd] for p_ in range(2)]
                 stk = b16(lw[424:488]).reshape(8, 16)[: 4 * nd]

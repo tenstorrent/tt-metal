@@ -57,6 +57,8 @@ constexpr uint32_t ND = NAMED("ND");       // chips the sequence is sharded over
 constexpr uint32_t BLK = 32 * ND;          // positions per block
 constexpr uint32_t NB = NAMED("NB");       // batch (users)
 constexpr uint32_t SELCAP = NAMED("SELCAP");
+constexpr uint32_t DBGW = NAMED("DBGW");  // dbg page words: 16 + SELCAP (+ 2064 dbgo dump area)
+constexpr uint32_t DBGO_OFS = 4 * (16 + SELCAP);  // dbgo dump area in the dbg page (bytes)
 constexpr uint32_t SROWS = NAMED("SROWS");  // stack rows per combiner d tile: max(32, 16 G)
 constexpr uint32_t KEYCAP = NAMED("KEYCAP");
 // landing mode (the stage as a role of the fused mixer program): inputs from [RR,32]-tile landings, output face rows
@@ -1721,7 +1723,7 @@ void kernel_main() {
     }
     }
     if (dbg_addr) {
-        const InterleavedAddrGen<true> dg{.bank_base_address = dbg_addr, .page_size = 4 * (16 + SELCAP)};
+        const InterleavedAddrGen<true> dg{.bank_base_address = dbg_addr, .page_size = 4 * DBGW};
         for (uint32_t i = 0; i < 4; ++i) selbuf[1 + i] = dinfo[i];
         noc_async_write(dm(o_sel), dg.get_noc_addr(u * G + g), 4 * (16 + SELCAP));
         noc_async_write_barrier();
@@ -1829,8 +1831,8 @@ void kernel_main() {
             }
             l1copy(dm(o_sel) + 4 * 1552, cb0, 2048);
             noc_async_read_barrier();
-            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * (16 + SELCAP)};
-            noc_async_write(dm(o_sel) + 4 * 528, dg.get_noc_addr(u * G + g) + 4 * 528, 4 * 1536);
+            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * DBGW};
+            noc_async_write(dm(o_sel) + 4 * 528, dg.get_noc_addr(u * G + g) + DBGO_OFS + 4 * 528, 4 * 1536);
             noc_async_write_barrier();
         }
         if constexpr (EXP_OUTW) {  // this chip's rows to the leader, then the other chips' to the CCL core
@@ -1996,8 +1998,8 @@ void kernel_main() {
             l1copy(dm(o_sel) + 4 * 424, base_of(cb_stack), 256);
             l1copy(dm(o_sel) + 4 * 488, cb0, 128);
             noc_async_read_barrier();
-            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * (16 + SELCAP)};
-            noc_async_write(dm(o_sel) + 4 * 272, dg.get_noc_addr(u * G + g) + 4 * 272, 4 * 248);
+            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * DBGW};
+            noc_async_write(dm(o_sel) + 4 * 272, dg.get_noc_addr(u * G + g) + DBGO_OFS + 4 * 272, 4 * 248);
             noc_async_write_barrier();
         }
         if constexpr (IN_LAND) {  // face rows straight into the relay's landing: head h, d tile k -> tile 8h + k, row u % RR

@@ -282,8 +282,11 @@ class MQADecode:
         if debug or self.kspill:
             self.dbgk = _rm(mesh, (batch * G, self.keycap * self.kby // 4), ttnn.uint32,
                             data=torch.zeros(batch * G, self.keycap * self.kby // 4, dtype=torch.int32))
-            self.dbg = _rm(mesh, (batch * G, 16 + SELCAP), ttnn.uint32,
-                           data=torch.zeros(batch * G, 16 + SELCAP, dtype=torch.int32))
+            # dbg page per core: [n, info.., sel list (SELCAP)] then, with dbgo, its own 2064-word dump area (the dump
+            # used to overwrite words 272.. of the sel list: core-0 lists past 256 keys came back garbled, mqa_diag)
+            self.dbgw = 16 + SELCAP + (2064 if ("dbgo" in exp0 and debug) else 0)
+            self.dbg = _rm(mesh, (batch * G, self.dbgw), ttnn.uint32,
+                           data=torch.zeros(batch * G, self.dbgw, dtype=torch.int32))
 
         # ---- cores: user u -> rectangle of the 8x8 area; one CCL core
         cores, where = [], {}
@@ -392,7 +395,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), PT16=int(self.pt16), EXP_SEL24=int(self.sel24), EXP_QFAST=int("noqfast" not in exp), EXP_SCAN4=int("scan4" in exp), EXP_KLNX=int("noklnx" not in exp), EXP_KLNX3=int("klnx3" in exp), EXP_KX=int("kx" in exp and self.kring), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), PT16=int(self.pt16), EXP_SEL24=int(self.sel24), EXP_QFAST=int("noqfast" not in exp), EXP_SCAN4=int("scan4" in exp), EXP_KLNX=int("noklnx" not in exp), EXP_KLNX3=int("klnx3" in exp), EXP_KX=int("kx" in exp and self.kring), KL1=self.kl1, KDUMP=int(debug), DBGW=getattr(self, "dbgw", 16 + SELCAP), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
