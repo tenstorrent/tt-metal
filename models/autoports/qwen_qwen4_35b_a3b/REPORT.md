@@ -655,3 +655,13 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   null-perturbation spread on both texts (0.0626 vs ceiling 0.0589; 0.168 vs 0.166). Largest remaining 4096 gaps: HC
   norm/Wu/prod/combine/Wd 591 ms, MoE expert kernel 151, router 97 (~−80 ms on more cores), expert-weight gather 63
   (~−50 ms folded), QSA indexer 66. Unfused ops and reasons: docs/PREFILL.md.
+- 01:25Z GDN_WO_LATE (GDN HC cores issue the out-proj weight read after the projection weights): whole model
+  bit-identical on every real row at B=1 and B=32 (job30, job33; an apparent B=1 difference was NaN in unused padding
+  rows of the dump, NaN ≠ NaN). B=1 4K 11.55 → 11.29 ms (−0.27 ms, DRAM util 0.354 → 0.362; expected −0.33);
+  B=32 4K +0.16 ms (ROUTES=text) → default on for B ≤ 8 only (12341bdfd36). MoE direct-multicast variants
+  (MOE_XM_DIRECT, MOE_H_DIRECT, GDN_XF_DIRECT, GDN_H_DIRECT) measured slower and stay off: 9 or 64 cores
+  multicasting into one rectangle serialize at ~3–4 µs each, so the earlier bounds were wrong.
+- 01:25Z 262144 + QSA_STREAM validated (val13, root 867fed8083b): B=1 at 200000 12.70 ms traced; fresh 199,962-token
+  prompt (99,712 cached) TTFT 129.8 s, needle correct; resume at 99.7K 0.56 s; parity 0; churn coherent. Buckets
+  1,2,8,32 fail at build (static CB clash; QSA's page-table row grows with context and one L1 buffer sits 8.4 KB below
+  what check_l1 sees); 1,8,32 serves but leaves ~1.7 KB, below the 2 KB rule → **long evals at 262144, buckets 1,32**.
