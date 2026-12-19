@@ -320,7 +320,8 @@ def test_nat6_bias_refusals(device, kind):
 # ------------------------------------------------------------------ F13: a trailing activation with a bf4 output
 @pytest.mark.parametrize("name, f, floor", [("square", torch.square, 0.95), ("mish", torch.nn.functional.mish, 0.94)])
 def test_nat6_trailing_activation_bf4(device, name, f, floor):
-    """as tt-metal's linear: the matmul writes bfloat4_b, ttnn.unary_chain runs on it (its accuracy is bf4's)"""
+    """a bfloat4_b output with ttnn.linear's other activations: tt-metal's linear writes bf4, then runs unary_chain on
+    it; automatmul (NAT12) applies the op to the fp32 result before the bf4 pack (at least as accurate)"""
     K, N, M = 1024, 1024, 64
     w_q, w = raw(device, K, N)
     a, a_q = act(device, (1, 1, M, K))

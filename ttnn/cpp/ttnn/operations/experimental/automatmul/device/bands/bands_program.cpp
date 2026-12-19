@@ -634,7 +634,7 @@ BandsProgram build_bands_program(
         // path (SPILL 0 packed it on the hw-startup configuration and returned garbage at M 16)
         ck.defines.emplace_back("AMM_OUT_RECONF", "1");
     }
-    const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th));
+    const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th), epi.odt);
     ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
     ck.defines.insert(ck.defines.end(), wslot_def.begin(), wslot_def.end());
     if (epi.bias) {

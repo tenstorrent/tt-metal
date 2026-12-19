@@ -82,6 +82,7 @@ struct Last {
     std::string mlp_mode;  // set by mlp() on the gate / up weight
     std::vector<std::string> io;  // set by matmul_io() after the call
     bool bias_fused = false;      // NAT: the call's bias was added in the kernels
+    bool act_after = false;       // NAT13: the call ran without its UNARY activation (the caller applies it)
     bool tern_fused = false;      // GCL5 (C9): the call's addcmul was applied in the kernels
 };
 
@@ -422,7 +423,9 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 // interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
-        return false;  // SwiGLU: no fused bias (matmul_io refuses it; GCL4 F22 held)
+        // SwiGLU (GCL4 F22): the 2D program's bias before the fold (matmul_io serves it on a natural-order paired weight;
+        // debug hook SWIGLU_BIAS=0: never)
+        return prim::debug::get_or("SWIGLU_BIAS", "") != "0" && !e.l1s && e.call.plan.mode == "2D";
     }
     // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
     // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
@@ -628,6 +631,10 @@ Tensor launch(
 static thread_local int amm_bias_after_depth = 0;
 BiasAfterScope::BiasAfterScope() { ++amm_bias_after_depth; }
 BiasAfterScope::~BiasAfterScope() { --amm_bias_after_depth; }
+// NAT13: open ActAfterScopes on this thread
+static thread_local int amm_act_after_depth = 0;
+ActAfterScope::ActAfterScope() { ++amm_act_after_depth; }
+ActAfterScope::~ActAfterScope() { --amm_act_after_depth; }
 
 Tensor matmul(
     const Tensor& a,
@@ -775,9 +782,9 @@ Tensor matmul(
     std::optional<std::string> force_c = force;
     if (nch > 1) {
         if (output.has_value() || in_sh || out_sh || th != 32 || layout->batch > 1 || tra || prim::hw::is_pair(epi.act) ||
-            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0) {
+            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0 || tern.has_value()) {
             refuse("output chunks are written natively by the 2D program on interleaved 32x32-tile tensors with N in "
-                   "whole tiles per chunk (no preallocated output, SwiGLU or transpose_a)");
+                   "whole tiles per chunk (no preallocated output, SwiGLU, transpose_a or fused addcmul)");
         }
         epi.ochunk = layout->Nt / nch;
         out_sig += ";oc" + std::to_string(nch);
@@ -905,8 +912,16 @@ Tensor matmul(
             }
             return y;
         }
-        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
-                          koff, ktf, tern);
+        // NAT13: a plan priced cheaper with its UNARY activation after the call runs without it (matmul_io only)
+        const bool act_after = !en.l1s && en.call.act_after && amm_act_after_depth > 0;
+        Tensor y = launch(en, a, w, layout, act_after ? std::nullopt : activation, odt, omc, output, kernel_dir,
+                          arg_tables, th, force, bias, tra, koff, ktf, tern);
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (cache.last) {
+                cache.last->act_after = act_after;
+            }
+        }
         // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
         const bool l1s_route = en.l1s && !en.l1s_choice.gather && !en.l1s_choice.native2d;
         if ((bias.has_value() || tern.has_value()) && !l1s_route) {
@@ -1026,6 +1041,12 @@ Tensor mlp(
     std::lock_guard<std::mutex> lock(cache.mu);
     cache.last = Last{nullptr, uint32_t(y.logical_shape()[-2]), y.tensor_spec().tile().get_height(), {}, "MLP_SPLIT", io};
     return y;
+}
+
+bool last_act_after(const prim::WeightLayout& w) {
+    auto& cache = cache_of(w);
+    std::lock_guard<std::mutex> lock(cache.mu);
+    return cache.last && cache.last->act_after;
 }
 
 bool Tern::brow() const { return b.logical_shape().volume() == uint64_t(b.logical_shape()[-1]); }

@@ -221,15 +221,15 @@ def test_use_linear_arguments(device):
 @pytest.mark.parametrize("name, ref", [("exp", torch.exp), ("mish", lambda x: x * torch.tanh(torch.nn.functional.softplus(x))),
                                        ("square", torch.square)])
 def test_use_trailing_activation(device, name, ref):
-    """an activation automatmul does not fuse runs after the call (and its bias) as one ttnn.unary_chain, as ttnn.linear
-    runs it; last_info io records it; an unknown name still raises"""
+    """ttnn.linear's other activations (run by ttnn.linear as a trailing ttnn.unary_chain) are fused after the bias
+    (NAT12: tt-metal's SFPU op on the final Dst tiles): no op after the call; an unknown name still raises"""
     w_t, w = weight(device, seed=8)
     a, a_q = act(device, 64)
     b = ttnn.from_torch(torch.randn(1, 1, 1, N0) * 0.1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     y = amm.linear(a, w, bias=b, activation=name)
     exp = ref(a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N0))
     assert pcc(ttnn.to_torch(y).float(), exp) >= 0.99
-    assert any("unary_chain" in s for s in w.last_info["io"]), w.last_info
+    assert not any("unary_chain" in s for s in (w.last_info.get("io") or [])), w.last_info  # NAT12: fused
     y = amm.linear(a, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE) if name == "square" else name)
     with pytest.raises(ValueError, match="not supported"):
         amm.linear(a, w, activation="not_an_activation")

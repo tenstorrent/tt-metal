@@ -1041,7 +1041,7 @@ def test_io_refusals(device):
         "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),
         "output_tile": (dict(output_tile=ttnn.Tile((16, 32))), "output_tile"),
         "bias with swiglu": None,
-        "activation": (dict(activation="not_an_activation"), "not supported"),  # (USE: "exp" runs after the call)
+        "activation": (dict(activation="not_an_activation"), "not supported"),  # (NAT12: "exp" is fused)
         "core_grid": (dict(core_grid=ttnn.CoreGrid(y=4, x=8)), "core_grid"),
         "prefetcher_pipes": (dict(prefetcher_pipes=[object()]), "prefetcher_pipes"),
     }
@@ -1066,6 +1066,13 @@ def test_io_refusals(device):
     b = ttnn.from_torch(torch.randn(1, 1, 1, 256), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with pytest.raises(ValueError, match="swiglu"):
         amm.linear(a, wp, activation="swiglu", bias=b)
+    # GCL4: SwiGLU on a ttnn weight read in place (DRAM interleaved, Nt % 8 == 0: read as permuted strips) is refused
+    # before C++ (native matmul()'s TT_FATAL on a SwiGLU over permuted columns is never reached from Python)
+    wr = ttnn.from_torch(torch.randn(K0, 512), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    for f in (amm.linear, amm.matmul):
+        with pytest.raises(ValueError, match="paired weight"):
+            f(a, wr, activation="swiglu")
     log_cell("refusals", w, 1.0, refused=sorted(cases))
 
 

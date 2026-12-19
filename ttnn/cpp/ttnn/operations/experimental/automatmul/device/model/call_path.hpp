@@ -35,10 +35,18 @@ std::optional<uint32_t> call_cb_room(uint32_t room);
 struct CallPlan {
     PlanC plan;
     bool half32 = false;  // the 16-row view of a 32-row input (faces 0-1), its rows 16-31 written as zeros
+    // NAT13 (DESIGN.md "Native epilogue: two routes"): a math-thread (UNARY) activation run after the call by one
+    // ttnn.unary_chain over the whole grid, priced cheaper (unary_after_us) than the best plan with it fused (its SFPU
+    // cycles on the plan's own output cores): the plan runs without it and the caller applies it
+    bool act_after = false;
 };
 // automatmul._matmul's planning on an interleaved call: the plan for the input's tile height, and at M <= 16 with
 // 32-row tiles also the 16-row view (half32), the cheaper one
 CallPlan plan_call(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1);
+// one planning walk for the call's epilogue as given (plan_call adds the routes around it)
+CallPlan plan_call_one(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1);
 
@@ -75,6 +83,11 @@ inline double conversion_us(double in_bytes, double out_bytes) {
     }
     return s;
 }
+// NAT13: ttnn.unary_chain of a UNARY op over the [M, N] output (tt-metal's unary program: every worker core of the
+// grid, its tiles round robin): the conversion op's bytes (read and write, cost::conversion_us) against its compute,
+// the op's measured SFPU cycles per tile (hw::unary_table) plus the unpack (copy) and pack per tile, the per-core
+// share of ceil(tiles / cores) at F_MAX, plus one application's init
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores);
 // NAT: a bias added after the call (modes without the fused bias: 2D / 1D / ROWS): one eltwise op over the output,
 // priced as a conversion of its bytes read and written [A: the add runs at the conversion rate]
 inline double bias_add_us(uint32_t M, uint32_t out_N, Dt odt) {

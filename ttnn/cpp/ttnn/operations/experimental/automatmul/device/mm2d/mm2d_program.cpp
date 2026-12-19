@@ -282,7 +282,7 @@ Mm2dProgram build_batched_program(
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.emplace_back("AMM_FASTBLK", "1");
         if (q > 1) {
@@ -584,7 +584,7 @@ static Mm2dProgram build_sparse_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
@@ -682,7 +682,9 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
-    TT_FATAL(!bias || (nobt == 1 && !pair), "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
+    // (GCL4 F22: a bias with SwiGLU, added before the fold; debug hook SWIGLU_BIAS=0: refused)
+    TT_FATAL(!bias || (nobt == 1 && (!pair || debug::get_or("SWIGLU_BIAS", "") != "0")),
+             "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul (amm_tern.h): automatmul's in0 sender (its in0 RISC reads the
     // operands), one output block per core, no activation (tt-metal refuses one with the ternary), DRAM / L1 operands
     // through their accessors
@@ -1331,7 +1333,7 @@ Mm2dProgram build_mm2d_program(
         // NAT8: a [32, 16] output tile is Dst faces 0-1 (rows 0-31 of the tile's slot: the in1 32x16 MOP's DEST rows),
         // the region act_half's 16-row form covers (VectorMode::R, 16 SFPU rows per tile), so the bf16-grade forms run
         // on it alone; tt-metal's own forms (whole tile) run on all four faces, as tt-metal does (faces 2-3 unpacked)
-        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act));
+        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
         if (rem) {
