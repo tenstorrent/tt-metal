@@ -307,7 +307,7 @@ NativeCachedProgram native_create(
     // address there (it knows only the output's): the conversion then kept chunk 0's address in every chunk's slot, so
     // every core wrote chunk 0 (wrong data, ARGTAB on). Other slots are written with their own address already
     for (const auto& s : io_slots) {
-        if (s.io < kIoChunk1) {
+        if (s.io < kIoChunk1 || s.io >= kIoAfterChunks) {  // (the chunk slots only; GCL5's addcmul a / b are written right)
             continue;
         }
         TT_FATAL(s.io < addr.size() && s.kernel < pd.kernels.size(), "automatmul: io slot {} without an address", s.io);
