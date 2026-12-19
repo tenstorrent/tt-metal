@@ -559,6 +559,15 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
     invalidate_l1_cache();
 #endif
 #ifdef SPLIT_MERGE
+#ifdef NEMO_TEAM_REFINE
+    if (refine::team::active(id, first, nr)) {
+        auto gate = words(get_read_ptr(Q_RM) + refine::team::GATES);
+        gate[0] = 0;
+        gate[1] = 0;
+        gate[2] = 0;
+        asm volatile("fence" ::: "memory");
+    }
+#endif
     cb_reserve_back(MERGE_READY, 1);
     cb_push_back(MERGE_READY, 1);
 #endif

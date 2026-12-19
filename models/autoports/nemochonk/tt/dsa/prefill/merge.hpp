@@ -152,11 +152,24 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
 #ifdef REFINE_INDEX
         if (first + r >= 262144) {
             // Keep the lists intact while locating the provisional cutoff.
-            rank_merge<Offset>(scores, local + page * i, scratch, count, hist);
+#ifdef NEMO_RANK_WINDOW
+            const auto near = get_read_ptr(Q_RM) + (r % 2) * 8192 + 3072;
+            const auto window = refine::rank_window(scores, local + page * i, count, hist, scratch, near);
+#else
+            constexpr refine::Window window{};
+#endif
+            if (!window.count) {
+                rank_merge<Offset>(scores, local + page * i, scratch, count, hist);
+            }
 #ifdef SCAN_PROFILE
             const auto refine_start = stamp();
 #endif
-            const bool repaired = refine::cutoff(r, scores, ids, count, local + page * i);
+#ifdef NEMO_TEAM_REFINE
+            const bool parallel = refine::team::active(id, first, nr);
+#else
+            constexpr bool parallel = false;
+#endif
+            const bool repaired = refine::cutoff<Half>(r, scores, ids, count, local + page * i, parallel, window);
 #ifdef SCAN_PROFILE
             words(get_read_ptr(INFO) + 1024)[6 + Half] = stamp() - refine_start;
 #endif

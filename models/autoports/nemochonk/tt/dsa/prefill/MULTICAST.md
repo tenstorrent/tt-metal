@@ -1498,3 +1498,75 @@ kernels with mocked network and math calls. These covered no keys,
 partial groups, both sides of the 40-block boundary and 16384 pairs.
 Device correctness and speed remain unverified. Estimated 0.30 h,
 actual 0.17 h (01:34–01:45 UTC).
+
+### Sharing the terminal rescore across five processors
+
+At 811008 in 1797639473, the last scan to last index interval
+averaged 1.941 µs/query over eight layers. On rank zero the slower
+of the two peak cutoff checks averaged 0.695. A host FP32 scoring
+proxy over the 4096 captured queries and the pilot and final
+checkpoint keys estimated 2.6–3.0k merged candidates per row on
+average by layer. This proxy estimates work. It does not duplicate
+device rounding or every intervening compaction.
+
+The largest rank-zero near list averaged 33.75 keys. Dealing both
+lists on each owner to five processors brings the mean peak down
+to 11.375. Fitting the measured maxima to the proxy gives 0.219
+µs/query fixed plus 0.0141 per rescored key. The resulting 0.315
+µs/query potential excludes synchronization, code size, processor
+speed differences and the possibility of another worker finishing
+last. The second option aims to eliminate another 0.10–0.18 by
+avoiding the 2048-entry minimum, full-list near scan, winner
+compaction and final ranking digits. A net 0.35 depends on both.
+
+* `--team-refine` activates for full eight-row owner groups
+  starting at 262144 or later. The two movers prefetch at most 96
+  BF16 rows of 256 bytes each into the unused last 32 KiB of their
+  ranking buffers. BRISC clears the three synchronization words
+  before MERGE_READY. After both descriptors are ready it releases
+  NCRISC and sends one task to each compute thread. The five
+  processors use the same integer arithmetic, disjoint exception
+  scratch and disjoint score writes. BRISC waits for all four peers
+  before releasing the two unchanged repair passes. Even the
+  exact-tie exit contributes an empty descriptor. Partial groups
+  and short scans have no mailbox dependency.
+* `--rank-window` finds the 2048th score through high-11 and
+  following 8-bit histograms. Retaining one 8192-key-unit digit
+  on either side covers the full refinement interval. A small
+  exact sort within the crossing digit locates the threshold.
+  The near list stays in original merge order. Strong winners can
+  change order because chronological sorting follows repair.
+  Oversized buckets or near lists revert to the original selector
+  before any score changes. Repair can still request a complete
+  rerank. Shortlisting now precedes the refinement timer, so
+  compare the full mesh index time as well as that counter.
+
+Host checks covered 1152 descriptors, 4333824 dispatch predicates,
+9409 near-list size pairs and 7168 simulated paired-row schedules
+with mocked mailboxes and reads. The original integer rescore,
+stable repair and chronological sort matched every score and ID.
+These checks used the eight captures' BF16 operands with proxy
+provisional scores and synthetic cases including large ties and
+scalar fallbacks. No additional CB or semaphore storage is needed.
+The device replay remains necessary. Estimated 0.35 agent h,
+actual 0.20 h (01:52–02:04 UTC).
+
+Repeat 1797639473 with the two options below. Omit either to
+isolate its contribution. The single-sender control always clears
+both options and retains the exact per-rank ID and head comparison.
+
+```sh
+M=$PWD/models/autoports/nemochonk
+python "$M/job.py" --stall 185 tt.dsa.prefill.check "$M/reference/_local/gold_32768" \
+  --fabric --own-queries --tokens 512 --queries 8 --shards 6 --trim-merge --compact \
+  --canonical --refine --scan-profile --split-index --expand-replay --share-cutoff \
+  --fine-cutoff --prefetch-index --split-merge --ordered-bits --split-kv --lookahead \
+  --fast-refine --four-head-refine --local-refine --check-transport --screen-rows \
+  --multicast-after 32768 --align-cutoff --global-cutoff --replay "$M/.work/1797603235-a1a634d6b3" \
+  --repeats 1 --overlap-loader --adaptive-compact --screen-bands --scan-epochs \
+  --sample-blocks 4 --fast-cutoff --paired-counts 1 --blend-and-screen --block-qk \
+  --dual-sender --pilot-carry --pilot-tail 81920 --early-stream --pilot-bins \
+  --striped-tail --shared-tiles --key-masks --aligned-loaders --local-pilot \
+  --ring-pairs 3 --flow-ring --pair-stream --window-stream --relay-ring \
+  --peer-signals --handoff-tail --mask-pairs --team-refine --rank-window
+```

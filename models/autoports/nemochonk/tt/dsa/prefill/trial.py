@@ -98,6 +98,8 @@ def main():
         "relay_prefetch",
         "relay_pilot",
         "mask_pairs",
+        "team_refine",
+        "rank_window",
         "retained_pairs",
         "window_stream",
         "pilot_bins",

@@ -11,6 +11,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#ifdef NEMO_TEAM_REFINE
+#include "refine_team.hpp"
+#endif
 #ifdef NEMO_FOUR_SCATTER
 #include "four_scatter.hpp"
 #endif
@@ -902,6 +905,17 @@ void kernel_main() {
 #endif
 #endif
         }
+#ifdef NEMO_TEAM_REFINE
+        if (refine::team::active(id, start + s.mine, s.count)) {
+            const auto task = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
+            asm volatile("fence" ::: "memory");
+            UNPACK(refine::team::run(task, 2));
+            MATH(refine::team::run(task, 3));
+            PACK(refine::team::run(task, 4));
+            asm volatile("fence" ::: "memory");
+            ckernel::mailbox_write(ckernel::ThreadId::BriscThreadId, 1);
+        }
+#endif
 #if defined(NEMO_FOUR_SCATTER) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
         // Exactly the full direct groups which exchange_short dispatches
         // to parallel_select. Partial groups still use the serial merge.

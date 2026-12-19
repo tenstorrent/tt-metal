@@ -1,4 +1,4 @@
-Current item: Verify concurrent teacher logits at 16 users | Started 2026-12-19T02:03:09Z | Next: B16 expert and GDP timing, then wave64 regression checks | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Integrate distributed attention score refinement and queue replay | Started 2026-12-19T02:05:18Z | Next: Compare B16 expansion and verify GDP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -578,31 +578,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 01:36:43 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1379 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1379 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 02:04:06 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1389 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1389 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,198.6008 API-equivalent · 4,067,973,798 tokens
+$2,239.0823 API-equivalent · 4,140,337,786 tokens
 
-24.4156 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+24.8722 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4057799950 | 4021512497 | 0 | 7477509 | 4065277459 | 2198.0050 | 122.6583 |
+| gpt-6.3-astra | 4130011437 | 4093000714 | 0 | 7630010 | 4137641447 | 2238.4865 | 125.0041 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4060477509 | 4024116229 | 0 | 7496289 | 4067973798 | 2198.6008 | 24.4156 |
+| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1691108879 | 1677101857 | 0 | 2557417 | 1693666296 | 885.1936 | 24.4156 |
+| main | 1730025562 | 1715726083 | 0 | 2610221 | 1732635783 | 905.0951 | 24.8722 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 909417330 | 901049691 | 0 | 1934306 | 911351636 | 504.7332 | 24.2648 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 922800879 | 914245507 | 0 | 1978622 | 924779501 | 513.2861 | 24.7221 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 93337944 | 92329752 | 0 | 210788 | 93548732 | 53.4290 | 2.2350 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 57016496 | 56190829 | 0 | 154871 | 57171367 | 35.2765 | 1.9481 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 24.3940 |
-| Total (elapsed) | 4060477509 | 4024116229 | 0 | 7496289 | 4067973798 | 2198.6008 | 24.4156 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 100064992 | 98955525 | 0 | 233100 | 100298092 | 57.7819 | 2.7562 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 70200703 | 69233231 | 0 | 187940 | 70388643 | 42.9507 | 2.4064 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 24.8464 |
+| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1308,8 +1308,30 @@ $2,198.6008 API-equivalent · 4,067,973,798 tokens
 | Pipeline batched expert expansion with the second half of W2 | 3461481 | 3427837 | 0 | 13634 | 3475115 | 2.1856 | 0.0436 |
 | Reproduce route unions for HTTP floors and time the release through vLLM | 2288380 | 2266764 | 0 | 4187 | 2292567 | 1.2471 | 0.0116 |
 | Verify difficulty breakdown and confidence intervals during release HTTP sweep | 2409292 | 2392160 | 0 | 6329 | 2415621 | 1.3471 | 0.0158 |
-| Reconcile standard HTTP, adapter and FP32 measurements in the report | 790626 | 785023 | 0 | 2288 | 792914 | 0.4504 | 0.0029 |
-| Total (elapsed) | 4060477509 | 4024116229 | 0 | 7496289 | 4067973798 | 2198.6008 | 24.4156 |
+| Reconcile standard HTTP, adapter and FP32 measurements in the report | 2336463 | 2320438 | 0 | 4506 | 2340969 | 1.2366 | 0.0113 |
+| Prepare 16-row GDP projection experiment and verify 149 KiB control | 2089647 | 2078012 | 0 | 4453 | 2094100 | 1.1024 | 0.0193 |
+| Measure wave64 GDP transport over complete prefill with state checks | 662823 | 659139 | 0 | 1536 | 664359 | 0.3546 | 0.0072 |
+| Select wave64 for served prefill and verify staggered GDP input timings | 3223339 | 3150767 | 0 | 3628 | 3226967 | 1.9860 | 0.0248 |
+| Monitor GPQA-10 and sweep bidirectional prefetch delays on the CPU | 7636637 | 7573516 | 0 | 15201 | 7651838 | 4.1424 | 0.0534 |
+| Bound DSA projection savings with isolated work omissions during GPQA-10 | 5310363 | 5284492 | 0 | 8876 | 5319239 | 2.6758 | 0.0372 |
+| Test attention projection handoff from the six retiring index relays | 2609695 | 2599951 | 0 | 2033 | 2611728 | 1.1993 | 0.0166 |
+| Calibrate GPQA-198 duration and KV pressure using the live short run | 617662 | 596673 | 0 | 2226 | 619888 | 0.4956 | 0.0430 |
+| SWE-short response review, verifier and audit | 187750 | 176203 | 0 | 954 | 188704 | 0.2010 | 0.0108 |
+| Batch SWE audit evidence export while SWE-short runs | 74526 | 72992 | 0 | 826 | 75352 | 0.0745 | 0.0037 |
+| Track SWE-short, examine captured commands and verifier results | 250298 | 241316 | 0 | 722 | 251020 | 0.1973 | 0.0067 |
+| SWE-short audit and parallel studies of GDP and expert prefill | 4935430 | 4787589 | 0 | 10248 | 4945678 | 3.5077 | 0.0307 |
+| Rebalance six attention shards after paired mask selection, track SWE-short | 5503285 | 5428169 | 0 | 13856 | 5517141 | 3.3264 | 0.0265 |
+| Verify SWE-short submissions and review retrieval flags | 7585602 | 7521372 | 0 | 18164 | 7603766 | 4.2489 | 0.0349 |
+| Model SWE-100 KV pressure and wall time from two served trajectories | 4264997 | 4225149 | 0 | 14749 | 4279746 | 2.5988 | 0.0265 |
+| Set SWE-100 worker count and complete short eval audit | 3352862 | 3329828 | 0 | 10242 | 3363104 | 1.9259 | 0.0165 |
+| Evaluate TP history buffers at 1048576 and W1 prefix publication at 4096 | 1779310 | 1766640 | 0 | 5555 | 1784865 | 1.0302 | 0.0112 |
+| Check shared expert expansion on idle down-projection workers | 4353125 | 4324560 | 0 | 12456 | 4365581 | 2.4566 | 0.0212 |
+| Enable eight historical pages on TP million-token decode and check admission | 2898743 | 2879663 | 0 | 5890 | 2904633 | 1.5401 | 0.0116 |
+| Compare expert prefix transfers on 28 layers | 5114076 | 5089508 | 0 | 7638 | 5121714 | 2.5379 | 0.0197 |
+| Test rolling W1 and early normalization on GDP, inspect B16 DSA | 3066191 | 3047935 | 0 | 4459 | 3070650 | 1.5436 | 0.0110 |
+| Verify concurrent teacher logits at 16 users | 4953060 | 4923661 | 0 | 6324 | 4959384 | 2.4576 | 0.0157 |
+| Compare expansion timing at B16 and prepare first long evals | 196229 | 195667 | 0 | 247 | 196476 | 0.0926 | -0.0000 |
+| Total (elapsed) | 4132688996 | 4095604446 | 0 | 7648790 | 4140337786 | 2239.0823 | 24.8722 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -1728,3 +1750,30 @@ GDP paired replay integration .006 h plus the host study. 400
 randomized four-rank simulations, 17.7M events, 96 paired
 bindings, CPU 282+7. Keep activation slot n+7 unread until
 W1 completes n−1 by dependency through the first TP receipt.
+
+02:04 UTC. 1797645778 3a185810ea 57 s. Sixteen concurrent
+teacher rows through 512 steps vs 1797643714 solo controls
+have zero mismatched logits rows on all four checked suffixes.
+At 128/32768/33811 KL mean .001081/.001871/.002318, p95
+.004124/.006021/.006983 and top-1 98.02/98.13/99.22%.
+All pass after the wave64 change. Expansion trial 1797645835.
+
+02:04 UTC. Budget .5 agent h for the next short prompt study.
+T128 experts 35.599 ms with 1797643178 vs about 20–21 ms for
+the full weight pass on the HTTP prompts. At 75 µs/layer a
+saving of 2.1 ms would trim ~4% from single-user TTFT. Require
+the gain on a matched 28-layer comparison and the routed HTTP
+points. Earlier fourth-lane idea lost in full replay despite
+good isolated results, so use the full64_late2 baseline.
+
+02:05 UTC. Final attention ranking and rescore study .20
+agent h vs .35 planned. Rescore candidates on five processors
+per worker, use two histograms and an exact small sort before
+the unchanged tie repair and chronological sort. Fall back for
+oversize groups. Across 4096 proxy queries, simulated maximum
+33.75 rescored keys per mover to 11.38. Estimate .315 µs/query
+saved plus .10–.18 from shortlisting before communication.
+Host 7168 schedules matched including 1825 fallbacks.
+See [long attention](tt/dsa/prefill/MULTICAST.md). Allow .04 h
+for eight-layer replay. CPU binding and launch tests 282+7
+plus five strict summary tests. Image manifest digest unchanged.

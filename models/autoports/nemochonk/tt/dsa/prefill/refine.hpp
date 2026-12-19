@@ -2,45 +2,13 @@
 #pragma once
 #include "../index_cache.hpp"
 #include "io.hpp"
+#include "refine_math.hpp"
+#include "rank_window.hpp"
+#ifdef NEMO_TEAM_REFINE
+#include "refine_team.hpp"
+#endif
 
 namespace pf::refine {
-// Convert an integer with 26 fractional bits to an ordered IEEE FP32
-// key. Keep the lower bits until rounding, including the tie-to-even bit.
-inline uint32_t ordered_key(int64_t value) {
-    if (!value) {
-        return 0x80000000u;
-    }
-    const uint64_t mag = value < 0 ? -value : value;
-    uint64_t sig = mag;
-    uint32_t exp = 127 + 23 - 26;
-    while (sig < (1u << 23)) {
-        sig <<= 1;
-        --exp;
-    }
-    uint32_t shift = 0;
-    while (sig >= (1u << 24)) {
-        sig >>= 1;
-        ++exp;
-        ++shift;
-    }
-    if (shift) {
-        const auto rest = mag - (sig << shift);
-        const auto half = uint64_t(1) << (shift - 1);
-        sig += rest > half || (rest == half && (sig & 1));
-    }
-    const auto bits = ((exp - 1) << 23) + uint32_t(sig);
-    return value < 0 ? 0x7fffffffu - bits : 0x80000000u + bits;
-}
-
-template <uint32_t Elements>
-inline uint32_t channel(uint32_t j) {
-#ifdef TILED_INDEX_CACHE
-    return j + (j / Elements) * Elements;
-#else
-    return j;
-#endif
-}
-
 inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup) {
     int64_t mixed = 0;
     for (uint32_t h = 0; h < 4; ++h) {
@@ -107,96 +75,6 @@ inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup)
     return ordered_key(mixed);
 }
 
-#ifdef FOUR_HEAD_REFINE
-// The product used by score() has 26 fractional bits. Its operands are
-// exact signed integers after scaling by 2^13 when exponent >= 121.
-// Store a row of four coefficients and a common key exponent bound.
-inline int32_t coefficient(uint32_t bits, uint32_t shift) {
-    const auto value = static_cast<int32_t>(((bits & 127) | 128) << shift);
-    return bits & 0x8000 ? -value : value;
-}
-
-inline void prepare(uint32_t q, uint32_t scratch) {
-    const auto source = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q);
-    auto packed = words(scratch);
-    for (uint32_t i = 0; i < 128; ++i) {
-        uint32_t limit = 24;
-        for (uint32_t h = 0; h < 4; ++h) {
-            const uint32_t bits = source[h * PITCH * 128 + i];
-            const uint32_t shift = ((bits >> 7) & 255) - 121;
-            if (shift >= 24) {
-                limit = 0;
-            } else {
-                packed[i * 5 + h] = coefficient(bits, shift);
-                // Maximum allowed combined shift is 24, inclusive.
-                if (limit > 25 - shift) {
-                    limit = 25 - shift;
-                }
-            }
-        }
-        packed[i * 5 + 4] = limit;
-    }
-}
-
-inline uint32_t four_scores(uint32_t q, uint32_t k, uint32_t w, uint32_t backup, uint32_t scratch) {
-    const auto prepared = words(scratch);
-    auto exceptions = words(scratch + 2560);
-    const auto key = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(k);
-    uint32_t n = 0;
-    int64_t sums[4] = {};
-    for (uint32_t j = 0; j < 128; ++j) {
-        const uint32_t bits = key[channel<16>(j)];
-        const auto shift = ((bits >> 7) & 255) - 121;
-        const auto p = prepared + j * 5;
-        if (__builtin_expect(shift >= p[4], 0)) {
-            exceptions[n++] = j;
-            continue;
-        }
-        const auto y = coefficient(bits, shift);
-#pragma GCC unroll 4
-        for (uint32_t h = 0; h < 4; ++h) {
-            const auto x = static_cast<int32_t>(p[h]);
-            sums[h] += static_cast<int64_t>(x) * y;
-        }
-    }
-    // Preserve the reference's per-product truncation and overflow
-    // fallback for the uncommon coefficients outside the fast range.
-    int64_t mixed = 0;
-    for (uint32_t h = 0; h < 4; ++h) {
-        int64_t dot = sums[h];
-        const auto query = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q + 256 * PITCH * h);
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto j = exceptions[i];
-            const uint32_t x = query[j], y = key[channel<16>(j)];
-            const auto shift = int((x >> 7) & 255) + int((y >> 7) & 255) - 242;
-            if (shift > 24) {
-                return backup;
-            }
-            if (shift <= -16) {
-                continue;
-            }
-            const uint32_t prod = ((x & 127) | 128) * ((y & 127) | 128);
-            const int64_t mag = shift < 0 ? prod >> -shift : int64_t(prod) << shift;
-            dot += (x ^ y) & 0x8000 ? -mag : mag;
-        }
-        if (dot > 0) {
-            const auto weight = words(w + 4 * mix_offset(PITCH * h))[0] & 65535;
-            const auto shift = int((weight >> 7) & 255) - 134;
-            if (shift > 1) {
-                return backup;
-            }
-            if (shift <= -55) {
-                continue;
-            }
-            const int64_t raw = dot * ((weight & 127) | 128);
-            const auto mag = shift < 0 ? raw >> -shift : raw << shift;
-            mixed += weight & 0x8000 ? -mag : mag;
-        }
-    }
-    return ordered_key(mixed);
-}
-#endif
-
 #ifdef LOCAL_REFINE
 // The original shortlist order is immaterial because the next pass
 // sorts positions chronologically. Break score ties in source order.
@@ -242,14 +120,59 @@ inline bool repair(
     return true;
 }
 #endif
+#ifdef NEMO_TEAM_REFINE
+// BRISC clears the three doorbells before MERGE_READY. NCRISC seals its
+// descriptor and waits for both halves. The three compute threads have
+// already published all score tiles and can do scalar work before QK.
+template <uint32_t Half>
+inline void cooperate(uint32_t scratch, uint32_t n, uint32_t scores, uint32_t q, uint32_t w, uint32_t batch) {
+    using namespace team;
+    const auto base = scratch - Half * ROW;
+    auto gate = ptr(base + GATES);
+    describe(scratch, n, scores, q, w, batch);
+    asm volatile("fence" ::: "memory");
+    if constexpr (Half) {
+        noc_semaphore_set(gate, 1);
+        noc_semaphore_wait(gate + 1, 1);
+        invalidate_l1_cache();
+        run(base, 1);
+        asm volatile("fence" ::: "memory");
+        noc_semaphore_set(gate, 2);
+        noc_semaphore_wait(gate + 2, 1);
+    } else {
+        noc_semaphore_wait(gate, 1);
+        invalidate_l1_cache();
+        noc_semaphore_set(gate + 1, 1);
+        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, base);
+        ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, base);
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, base);
+        run(base, 0);
+        asm volatile("fence" ::: "memory");
+        (void)ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+        (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+        (void)ckernel::mailbox_read(ckernel::ThreadId::PackThreadId);
+        noc_semaphore_wait(gate, 2);
+        noc_semaphore_set(gate + 2, 1);
+    }
+    invalidate_l1_cache();
+}
+#endif
 // Sparse decode consumes all selected IDs. Here a prefill worker sees
 // several shard lists. Revisit close competitors before publishing the
 // final IDs. Stop shrinking an overfull window on an exact tie.
-inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint32_t picked) {
+template <uint32_t Half>
+inline bool cutoff(
+    uint32_t row,
+    uint32_t scores,
+    uint32_t ids,
+    uint32_t n,
+    uint32_t picked,
+    [[maybe_unused]] bool parallel = false,
+    Window window = {}) {
     constexpr uint32_t block = get_compile_time_arg_val(5);
     const auto keys = words(scores);
-    auto threshold = 0xffffffffu;
-    for (uint32_t i = 0; i < TOP; ++i) {
+    auto threshold = window.threshold;
+    for (uint32_t i = 0; !window.count && i < TOP; ++i) {
         const auto v = keys[words(picked)[i]];
         threshold = threshold < v ? threshold : v;
     }
@@ -261,8 +184,8 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
 #ifdef LOCAL_REFINE
     auto near = words(get_read_ptr(Q_RM) + (row % 2) * 8192 + 3072);
 #endif
-    uint32_t close_count = 0;
-    for (;;) {
+    uint32_t close_count = window.count;
+    while (!window.count) {
         close_count = 0;
         for (uint32_t i = 0; i < n; ++i) {
             if (close(i, gap)) {
@@ -280,6 +203,12 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
         gap >>= 1;
         if (!gap) {
 #ifdef LOCAL_REFINE
+#ifdef NEMO_TEAM_REFINE
+            if (parallel) {
+                // A large exact tie must still meet its sibling at the gate.
+                cooperate<Half>(get_read_ptr(Q_RM) + Half * team::ROW, 0, scores, 0, 0, 0);
+            }
+#endif
             return true;  // No scores changed.
 #else
             return false;
@@ -288,8 +217,8 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     }
 #ifdef LOCAL_REFINE
     auto list = words(picked);
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < TOP; ++i) {
+    uint32_t kept = window.kept;
+    for (uint32_t i = 0; !window.count && i < TOP; ++i) {
         const auto index = list[i];
         if (!close(index, gap)) {
             list[kept++] = index;
@@ -319,9 +248,18 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
 #else
     constexpr uint32_t packet = 16;
 #endif
+#ifdef NEMO_TEAM_REFINE
+    // After provisional ranking the last 32 KiB of this half's CUTOFF
+    // buffer can hold all 96 keys. A fallback rank rebuilds its histogram.
+    const auto full_batch = scores + 2 * SHARDS * TOP * 4;
+#endif
     for (uint32_t base = 0; base < close_count; base += packet) {
         const auto size = close_count - base < packet ? close_count - base : packet;
+#ifdef NEMO_TEAM_REFINE
+        const auto batch = parallel ? full_batch + 256 * base : scratch + 4096;
+#else
         const auto batch = scratch + 4096;
+#endif
         for (uint32_t j = 0; j < size; ++j) {
             const auto token = words(ids)[near[base + j]];
             const auto slot = pt[token / block] * block + token % block;
@@ -333,6 +271,11 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
+#ifdef NEMO_TEAM_REFINE
+        if (parallel) {
+            continue;
+        }
+#endif
         for (uint32_t j = 0; j < size; ++j) {
             const auto i = near[base + j];
 #ifdef TILED_SCAN
@@ -345,6 +288,11 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
             keys[i] = four_scores(q, key, w, keys[i], scratch);
         }
     }
+#ifdef NEMO_TEAM_REFINE
+    if (parallel) {
+        cooperate<Half>(scratch, close_count, scores, q, w, full_batch);
+    }
+#endif
 #else
     const auto scratch = get_read_ptr(Q_RM) + (row % 2) * 512;
 #ifdef LOCAL_REFINE

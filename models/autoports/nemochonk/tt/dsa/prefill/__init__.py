@@ -164,6 +164,8 @@ def bind(
     relay_prefetch=False,
     relay_pilot=False,
     mask_pairs=False,
+    team_refine=False,
+    rank_window=False,
     retained_pairs=False,
     window_stream=False,
     pilot_bins=False,
@@ -841,6 +843,15 @@ def bind(
         # Below this threshold the kernel uses the original FP32
         # score order. A raw-score probe must reflect that same order.
         refine = shards > 1 and table.shape[-1] * block_size >= 262144 and probe is None
+    if team_refine or rank_window:
+        assert relay_ring and handoff_tail and tokens == 512 and queries == 8 and shards == 6 and n == 96
+        assert split_index and split_merge and own_queries and local_refine and four_head_refine
+        assert not (tiled_scan or cache.TILED_INDEX or retained_pairs or four_scatter)
+        if team_refine:
+            cache_options.append(("NEMO_TEAM_REFINE", "1"))
+        if rank_window:
+            assert not fast_tail
+            cache_options.append(("NEMO_RANK_WINDOW", "1"))
     if local_refine:
         assert refine and split_merge and ordered_bits and canonical
         cache_options.append(("LOCAL_REFINE", "1"))

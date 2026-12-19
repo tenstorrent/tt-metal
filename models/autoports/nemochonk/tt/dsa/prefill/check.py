@@ -207,6 +207,8 @@ def run(
     relay_prefetch,
     relay_pilot,
     mask_pairs,
+    team_refine,
+    rank_window,
     retained_pairs,
     window_stream,
     pilot_bins,
@@ -443,6 +445,8 @@ def run(
         relay_prefetch=relay_prefetch,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
+        team_refine=team_refine,
+        rank_window=rank_window,
         retained_pairs=retained_pairs,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
@@ -685,7 +689,14 @@ def run(
                 *baseline,
                 block,
                 selected=control_ids,
-                **{**options, "max_scores": False, "probe": None, "four_head_refine": False},
+                **{
+                    **options,
+                    "max_scores": False,
+                    "probe": None,
+                    "four_head_refine": False,
+                    "team_refine": False,
+                    "rank_window": False,
+                },
             )
         reference()
         assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
@@ -968,6 +979,8 @@ def check_case(mesh, args, ckpt, path):
                 a.relay_prefetch,
                 a.relay_pilot,
                 a.mask_pairs,
+                a.team_refine,
+                a.rank_window,
                 a.retained_pairs,
                 a.window_stream,
                 a.pilot_bins,
@@ -1073,6 +1086,8 @@ def main():
     parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
+    parser.add_argument("--team-refine", action="store_true")
+    parser.add_argument("--rank-window", action="store_true")
     parser.add_argument("--retained-pairs", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
