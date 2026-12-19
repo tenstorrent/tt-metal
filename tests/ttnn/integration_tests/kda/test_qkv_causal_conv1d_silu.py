@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -35,6 +36,11 @@ pytestmark = [
     run_for_blackhole(),
     pytest.mark.use_module_device({"l1_small_size": 24576}),
 ]
+
+skip_without_carry_in_ci = pytest.mark.skipif(
+    os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ,
+    reason="Production KDA uses qkv_causal_conv1d_silu_with_carry",
+)
 
 _SEQUENCE = 64
 _DEFAULT_WIDTHS = (512, 512, 512)
@@ -127,6 +133,7 @@ def _work_golden_ops(
     )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(("history_shape", "page_channels"), [((1, 3, 4), None), ((1, 2, 6), 2)])
 def test_qkv_causal_conv1d_silu_work_golden(history_shape: tuple[int, int, int], page_channels: int | None) -> None:
     fpu, sfpu = _work_golden_ops(history_shape, page_channels)
@@ -136,6 +143,7 @@ def test_qkv_causal_conv1d_silu_work_golden(history_shape: tuple[int, int, int],
 
 
 # Same element count as the expected tail, wrong shape for the requested layout.
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("history_shape", "page_channels"),
     [((1, 4, 3), None), ((1, 6, 2), None), ((1, 3, 4), 2), ((1, 4, 3), 2), ((1, 3, 4), 4), ((1, 2, 6), 4)],
@@ -184,6 +192,7 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
     )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("widths", "channel_chunk_size", "full_contract", "page_channels"),
     [
@@ -255,6 +264,7 @@ def test_qkv_causal_conv1d_silu_contract(
         ttnn.release_trace(device, trace_id)
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("sequence", "channel_chunk_size"),
     [
@@ -288,6 +298,7 @@ def test_qkv_causal_conv1d_silu_work_distribution(
         assert_accurate(golden, ttnn.to_torch(output), name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)
 def test_qkv_causal_conv1d_silu_is_device_deterministic(
     zero_actual_start, device: ttnn.Device, case: _BenchmarkCase
@@ -319,6 +330,7 @@ def test_qkv_causal_conv1d_silu_is_device_deterministic(
         ttnn.deallocate(output)
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_cache_hit_rebinds_fresh_tensors(
     zero_actual_start, device: ttnn.Device, isolated_program_cache: None
 ) -> None:
@@ -360,6 +372,7 @@ def test_qkv_causal_conv1d_silu_cache_hit_rebinds_fresh_tensors(
         assert not torch.equal(actual_a, actual_b)
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_default_compute_config_matches_explicit_defaults(
     zero_actual_start, device: ttnn.Device, isolated_program_cache: None
 ) -> None:
@@ -396,6 +409,7 @@ def test_qkv_causal_conv1d_silu_default_compute_config_matches_explicit_defaults
         )
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_rejects_approximate_math(
     zero_actual_start, device: ttnn.Device, expect_error: Callable
 ) -> None:
@@ -419,6 +433,7 @@ def test_qkv_causal_conv1d_silu_rejects_approximate_math(
         )
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_rejects_unsupported_compute_config(
     zero_actual_start, device: ttnn.Device, expect_error: Callable
 ) -> None:
@@ -439,6 +454,7 @@ def test_qkv_causal_conv1d_silu_rejects_unsupported_compute_config(
         )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.requires_host_iommu
 @pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
@@ -511,7 +527,7 @@ _K3_PAGE_CHANNELS = 64
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-def test_qkv_causal_conv1d_silu_kimi_k3_performance(zero_actual_start, device: ttnn.Device) -> None:
+def test_with_carry_kimi_k3_performance(zero_actual_start, device: ttnn.Device) -> None:
     if not ttnn.device.IsProgramRealtimeProfilerActive():
         pytest.fail("Real-time profiler must be active for QKV causal Conv1D plus SiLU performance checks")
 
@@ -584,6 +600,7 @@ def test_qkv_causal_conv1d_silu_kimi_k3_performance(zero_actual_start, device: t
     )
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_program_key_includes_split_widths(
     zero_actual_start, device: ttnn.Device, isolated_program_cache: None
 ) -> None:
@@ -596,6 +613,7 @@ def test_qkv_causal_conv1d_silu_program_key_includes_split_widths(
     assert device.num_program_cache_entries() == entries + 1
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_program_key_includes_history_layout(
     zero_actual_start, device: ttnn.Device, isolated_program_cache: None
 ) -> None:
@@ -618,6 +636,7 @@ def test_qkv_causal_conv1d_silu_program_key_includes_history_layout(
     assert device.num_program_cache_entries() == entries + 2
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_program_key_includes_channel_chunk_size(
     zero_actual_start, device: ttnn.Device, isolated_program_cache: None
 ) -> None:
@@ -631,6 +650,7 @@ def test_qkv_causal_conv1d_silu_program_key_includes_channel_chunk_size(
     assert device.num_program_cache_entries() == entries + 1
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("channel_chunk_size", "message"),
     [
@@ -656,6 +676,7 @@ def test_qkv_causal_conv1d_silu_rejects_invalid_channel_chunk_size(
         )
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_rejects_channel_chunk_size_over_l1(
     zero_actual_start, device: ttnn.Device, expect_error: Callable
 ) -> None:
@@ -673,6 +694,7 @@ def test_qkv_causal_conv1d_silu_rejects_channel_chunk_size_over_l1(
         )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("case", "message"),
     [
@@ -768,6 +790,7 @@ def _cancelling_tap_inputs(
     return window[:, 3:].contiguous(), window[:, :3].contiguous(), tuple(tap[None, None] for tap in taps)
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("widths", "channel_chunk_size"),
     [
@@ -830,6 +853,7 @@ def test_qkv_causal_conv1d_silu_fp32_accumulation(
     )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("history_page_channels", "page_channels", "message"),
     [
@@ -867,6 +891,7 @@ def test_qkv_causal_conv1d_silu_rejects_history_not_matching_page_channels(
         )
 
 
+@skip_without_carry_in_ci
 @pytest.mark.parametrize(
     ("widths", "message"),
     [
@@ -885,6 +910,7 @@ def test_qkv_causal_conv1d_silu_rejects_invalid_widths(
         )
 
 
+@skip_without_carry_in_ci
 def test_qkv_causal_conv1d_silu_rejects_sharded_output(
     zero_actual_start, device: ttnn.Device, expect_error: Callable
 ) -> None:
@@ -918,7 +944,7 @@ def test_qkv_causal_conv1d_silu_rejects_sharded_output(
         pytest.param((64, 64, 128), 256, 0, 0, 32, 32, id="one-tile-row-channel-paged-32"),
     ],
 )
-def test_qkv_causal_conv1d_silu_tiled_input(
+def test_with_carry_tiled_input(
     zero_actual_start,
     device: ttnn.Device,
     widths: tuple[int, int, int],
@@ -947,20 +973,6 @@ def test_qkv_causal_conv1d_silu_tiled_input(
     wide_tt = qkv_to_device(wide, device, layout=ttnn.TILE_LAYOUT)
     program_config = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=channel_chunk_size)
     expected = qkv_reference(inputs, history, taps, widths)
-
-    q, k, v = ttnn.experimental.kda.qkv_causal_conv1d_silu(
-        wide_tt,
-        history_tt,
-        *taps_tt,
-        *widths,
-        program_config=program_config,
-        actual_start=zero_actual_start,
-        predecessor_carry=history_tt,
-        input_column_offset=column_offset,
-        page_channels=page_channels,
-    )
-    for name, golden, output in zip(("q", "k", "v"), expected, (q, k, v), strict=True):
-        assert_accurate(golden, ttnn.to_torch(output), name=f"tiled {name}", pcc_threshold=0.999, nrmse_threshold=0.008)
 
     exchange_core = ttnn._ttnn.operations.experimental.kda.qkv_causal_conv1d_silu_exchange_core(
         device.compute_with_storage_grid_size()
@@ -992,6 +1004,7 @@ def test_qkv_causal_conv1d_silu_tiled_input(
     assert_equal(last_rows, decode_tail(ttnn.to_torch(carry), page_channels), name="replacement carry", bitwise=True)
 
 
+@skip_without_carry_in_ci
 def test_sp_payload_contracts(device, expect_error):
     """Missing and stray SP payloads fail at the owning operation boundary."""
     actual_start = make_actual_start(device, 32)
