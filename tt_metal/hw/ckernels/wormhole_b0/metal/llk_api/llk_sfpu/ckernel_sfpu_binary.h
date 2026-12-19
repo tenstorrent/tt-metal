@@ -218,18 +218,11 @@ inline void calculate_sfpu_binary(
             result = calculate_sfpu_binary_power(in0, in1);
         } else if constexpr (BINOP == BinaryOp::XLOGY) {
             if constexpr (is_fp32_dest_acc_en) {
-                // ln(in1) on the register. The Dest round trip below (a store of in1, the
-                // in-place log body's load and store, and a reload) is exact on a 32-bit Dest
-                // except for its denormal flush, which the register body reproduces for
-                // sign-clear in1; the guard turns the sign-set lanes, where the two differ,
-                // into NaN. So this is bit-identical and four Dest accesses per row cheaper.
+                // ln(in1) on the register; shared guards below fix signed-zero, negative and NaN lanes.
                 result = _calculate_log_body_on_reg_(in1, log_c, log_d) * in0;
-                v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
-                v_endif;
             } else {
-                // The store to a 16-bit Dest truncates the log intermediate to the Dest format
-                // before the multiply; kept so the result stays bit-identical on that Dest.
-                v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
+                // bf16 Dest path: round-trip narrows the log intermediate to the 16-bit Dest.
+                v_if(((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) || sfpi::is_nan(in1)) { result = nan; }
                 v_else {
                     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = in1;
                     _calculate_log_body_(log_c, log_d, dst_index_out);
@@ -237,6 +230,18 @@ inline void calculate_sfpu_binary(
                 }
                 v_endif;
             }
+            // bf16 Dest log body's bitwise zero test misses -0.0; force log(±0) = -inf (no-op on fp32).
+            v_if(sfpi::abs(in1) == 0.0f) { result = in0 * -std::numeric_limits<float>::infinity(); }
+            v_endif;
+            // -0 is a zero, not a negative y; only a true negative y is NaN.
+            v_if((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) { result = nan; }
+            v_endif;
+            // exexp==0 covers ±0 and subnormals; xlogy(0, y) = 0 (SFPMAD flushes a subnormal in0 anyway).
+            v_if(sfpi::exexp(in0, sfpi::ExponentMode::Biased) == 0) { result = 0.0f; }
+            v_endif;
+            // SFPSETCC is unspecified for a NaN comparand, so classify NaN by bit pattern.
+            v_if(sfpi::is_nan(in0) || sfpi::is_nan(in1)) { result = nan; }
+            v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are
             // consecutive integers when the bit pattern is read as an integer, so the step is taken

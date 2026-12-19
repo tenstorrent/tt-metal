@@ -522,6 +522,19 @@ _DIV_SPECIAL_CASE_LANES = [
     (4, -3.3, -3.3, "one"),
 ]
 
+# pow base lanes in face 0: ±0 / subnormal bases (exexp==0 flushes to 0 -> 1 at exp ±0, 0 for +exp,
+# NaN for -exp) and a negative base with a -0 exponent (|pow| drops the -0 sign -> 1).
+_POW_SUBNORMAL = 1.0e-40
+_POW_SPECIAL_CASE_LANES = [
+    (0, 0.0, -2.0, "nan"),
+    (1, 0.0, 2.0, "zero"),
+    (2, 0.0, 0.0, "one"),
+    (3, -0.0, -0.0, "one"),
+    (4, -2.0, -0.0, "one"),
+    (5, _POW_SUBNORMAL, -2.0, "nan"),
+    (6, _POW_SUBNORMAL, 2.0, "zero"),
+]
+
 
 def _get_valid_float_formats_dest_acc():
     """Resolve all executable float binary format and path variants."""
@@ -558,10 +571,13 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
     """
     torch_format = format_dict[data_format]
     if mathop == MathOperation.SfpuElwpow:
-        # A positive base keeps every exponent real; results stay within [1/8, 8].
+        # Positive bases keep every exponent real; the planted lanes add ±0 / subnormal bases.
         flat = _map_operand_tiles(
             src_A, src0_idx, src1_idx, lambda u: 0.5 + 1.5 * u, lambda u: (u - 0.5) * 6
         )
+        for lane, base, exponent, _ in _POW_SPECIAL_CASE_LANES:
+            flat[src0_idx * MAX_TILE_ELEMENTS + lane] = base
+            flat[src1_idx * MAX_TILE_ELEMENTS + lane] = exponent
         return flat.to(torch_format).reshape(src_A.shape)
     if mathop in (MathOperation.SfpuLogaddexp, MathOperation.SfpuLogaddexp2):
         # Gaps from 0 to 40, the band where the log1p correction matters.
@@ -642,6 +658,17 @@ def _check_div_special_cases(res_tensor):
         assert (
             actual == 1.0
         ), f"x/x special case at lane {lane}: expected 1.0, got {actual}"
+
+
+def _check_pow_special_cases(res_tensor):
+    """A -0 or zero exponent must give exactly 1.0 (the |pow| parity fix), never NaN."""
+    for lane, _, _, kind in _POW_SPECIAL_CASE_LANES:
+        if kind != "one":
+            continue
+        actual = res_tensor[lane].item()
+        assert (
+            actual == 1.0
+        ), f"pow special case at lane {lane}: expected 1.0, got {actual}"
 
 
 _DIV_FP32_MAX_ULP = 4
@@ -761,9 +788,12 @@ def test_eltwise_binary_sfpu_float_quasar(
     assert (
         format_variant is not None
     ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
-    post_check = (
-        _check_div_special_cases if mathop == MathOperation.SfpuElwdiv else None
-    )
+    if mathop == MathOperation.SfpuElwdiv:
+        post_check = _check_div_special_cases
+    elif mathop == MathOperation.SfpuElwpow:
+        post_check = _check_pow_special_cases
+    else:
+        post_check = None
     # A 32-bit Dest DIV runs two Newton-Raphson steps in every approximation mode; the
     # default 5% tolerance would also pass the bare LUT seed, so gate it by ULP instead.
     max_ulp = (
