@@ -331,9 +331,21 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 - Max context served: 262144, the model's (since 6990f49266a); at most ~2 requests at that length fit the pool at once.
 
 ## Not done yet (estimates, agent-hours)
-- Prefill fusion / speed (TTFT tier, FPU 0.20): 6-10 h. Decode: fused attention (KV update + SDPA + concat) ~3-4 h,
-  P1/P4 to floor ~2-3 h, sampler fusion ~1.5 h. 262K decode timing ~0.5 h. Long evals GPQA-198 (~2-3 h device) and
-  tau2 (~5-10 h device).
+- Prefill chunks of <= 256 rows (128-token TTFT, agent turns): the 1D matmuls run at 2.5-3.7x their weight-read floors
+  (down 154 vs 61 µs, qkv 81 vs 33, o 47 vs 16 at 256 rows) and every stock alternative tried is slower
+  (`logs/pm256.log`, `logs/pmm.log`); a custom matmul with resident activation rows and per-column weight streaming
+  multicast down each column: ~4-6 h, expected -4 to -8 ms of a 49 ms chunk (128-token TTFT 57 -> ~50 ms).
+- Prefill long chunks: all-reduces ~20% of a 4096 chunk; the fused matmul + reduce-scatter gave nothing in the model
+  and the all-gather matmul gathers only K, so a sequence-parallel layout needs a row-gathering all-gather matmul:
+  ~6-10 h, expected up to -15%. GeGLU at 0.68 of its FPU floor (2.35 vs 1.59 ms per layer at 4096): ~3 h, uncertain.
+- Decode b16 (0.77-0.81 of floor): P4's reader stalls 37-44 µs per layer on a full ring during the exchange waits
+  (a deeper ring does not fit next to the server's L1); ~3-4 h for an outside buffer, expected up to -1 ms.
+  Two-link all-reduce in P4 is written (`GEMMA4_P4_2LINK`, off) but not yet measured: ~0.5 h, expected -0.2 ms at b16.
+  The stock KV update at B=16 (0.63 ms per step; the P2-fused write is slower there): ~2 h.
+- A 16 GB KV pool (3 GB per chip more): needs the short-chunk path off the separate gate / up weights (above).
+- Accuracy: a bf16-weight TT run to size the bfp8 weight cost directly (~1-1.5 h; bf16 weights fit for a test, not
+  next to the served KV pool); decode accuracy against fp32 beyond 32K positions (CPU reference ~6-10 h per long text).
+- SWE-100 (replaced by tau2, per the owner); multimodal (vision) inputs.
 
 ## Changes outside the model folder
 `git diff 705a5d04518 HEAD -- . ':!models/autoports/google_gemma_4_12b_it'` (705a5d04518 is the run setup's own commit):
