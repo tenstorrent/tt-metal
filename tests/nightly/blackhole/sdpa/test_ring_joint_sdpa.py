@@ -45,15 +45,17 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
-from models.demos.gemma4_d_p.tt.attention.global_kv_cache import GLOBAL_PACKED_DIM
-from models.demos.gemma4_d_p.tt.attention import ring_prefill
-from models.demos.gemma4_d_p.tt.attention.ring_prefill import ring_sdpa_chunk_sizes
-from models.demos.gemma4_d_p.tt.runners.adapters.gemma4 import Gemma4ServiceConfig
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import bounded_blockcyclic_positions, sliding_capacity_tokens
 
 # ============================================================================
 # CONFIGURATION CONSTANTS
 # ============================================================================
+from tests.nightly.blackhole.sdpa.ring_sdpa_geometry import (
+    GLOBAL_PACKED_DIM,
+    _load_global_ring_sdpa_configs,
+    prefill_chunk_geometry_error,
+    ring_sdpa_chunk_sizes,
+)
 from tests.nightly.sdpa_perf_utils import MeshConfig
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import (
     comp_pcc,
@@ -6998,7 +7000,7 @@ GEMMA4_CHUNKED_PRODUCTION_PERF_CONFIGS = [
 GEMMA4_PERF_SWEEP_CHUNK_SIZES_ENV = "GEMMA4_PERF_SWEEP_CHUNK_SIZES"
 GEMMA4_PERF_SWEEP_ISL_ENV = "GEMMA4_PERF_SWEEP_ISL"
 GEMMA4_PERF_SWEEP_PREFIXES_ENV = "GEMMA4_PERF_SWEEP_PREFIXES"
-GEMMA4_PERF_SWEEP_DEFAULT_CHUNK_SIZES = (Gemma4ServiceConfig.CHUNK_SIZE,)
+GEMMA4_PERF_SWEEP_DEFAULT_CHUNK_SIZES = (int(os.environ.get("GEMMA4_TEST_CHUNK_SIZE", 4096)),)
 GEMMA4_PERF_SWEEP_DEFAULT_PREFIXES = "0,c,isl/2,isl-c"
 _PREFIX_OPERATORS = {
     ast.Add: operator.add,
@@ -7036,7 +7038,6 @@ def _gemma4_perf_sweep_options():
 
     if not GEMMA4_CHUNKED_PERF_MODEL_CONFIGS:
         return invalid()
-    from models.demos.gemma4_d_p.tt.model import prefill_chunk_geometry_error
 
     default_sizes = ",".join(map(str, GEMMA4_PERF_SWEEP_DEFAULT_CHUNK_SIZES))
     sizes_text = os.environ.get(GEMMA4_PERF_SWEEP_CHUNK_SIZES_ENV) or default_sizes
@@ -9984,7 +9985,7 @@ def test_ring_joint_attention_rejects_inapplicable_ksplit_and_segmented(
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "chunk_size, config",
-    sorted((chunk, config) for chunk, config in ring_prefill._load_global_ring_sdpa_configs().items() if config[2] > 1),
+    sorted((chunk, config) for chunk, config in _load_global_ring_sdpa_configs().items() if config[2] > 1),
     ids=lambda v: f"chunk{v}" if isinstance(v, int) else None,
 )
 def test_ring_joint_attention_gemma4_tuned_configs_apply(chunk_size, config):
