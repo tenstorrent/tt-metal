@@ -29,9 +29,12 @@ struct MoeRoutedCombineReduceScatterParams {
     MoeRoutedCombineDeviceOperation::operation_attributes_t combine;
     ttnn::experimental::prim::ReduceScatterMinimalAsyncParams reduce_scatter;
     uint32_t num_batches = 1;
+    // the combine hands its rows to the reduce-scatter through an L1 staging buffer (else through the combined
+    // tensor in DRAM)
+    bool l1_handover = true;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "num_batches");
-    auto attribute_values() const { return std::forward_as_tuple(combine.output_dtype, num_batches); }
+    static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "num_batches", "l1_handover");
+    auto attribute_values() const { return std::forward_as_tuple(combine.output_dtype, num_batches, l1_handover); }
 };
 
 using MoeRoutedCombineReduceScatterInputs = MoeRoutedCombineDeviceOperation::tensor_args_t;
@@ -111,6 +114,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
-    ttnn::ccl::Topology topology);
+    ttnn::ccl::Topology topology,
+    bool l1_handover = true);
 
 }  // namespace ttnn::prim

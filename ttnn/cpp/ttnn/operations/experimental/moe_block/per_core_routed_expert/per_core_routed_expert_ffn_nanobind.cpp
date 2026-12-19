@@ -340,6 +340,9 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
                 them for the size; they take whole grid rows from the combine).
             num_batches (int, optional): batches of rows (default 1).
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+            l1_handover (bool, optional): the combine hands its rows to the reduce-scatter through an L1 staging
+                buffer (default True; about 2 / (ring_size * num_batches) of the combined rows' bytes spread over the
+                cores' L1 during the call) instead of through the combined tensor in DRAM. Same result.
 
         Returns:
             ttnn.Tensor: TILE (num_batches, 1, T / ring, d), this device's part of the reduced rows.
@@ -355,7 +358,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("num_links") = 1,
         nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
         nb::arg("num_batches") = 1,
-        nb::arg("dtype") = nb::none());
+        nb::arg("dtype") = nb::none(),
+        nb::arg("l1_handover") = true);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
