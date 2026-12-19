@@ -15,8 +15,8 @@ PRODUCER_USERS=${SC1_NUM_USERS}
 WARMUP_CHUNKS=0
 PCC_THRESHOLD="${PREFILL_STANDALONE_CHUNKED_PCC:-0.88}"
 PROBE_CHUNKS=0
-# Runner bring-up took 4-6 min warm; below the leg's 50 min timeout so a stalled bring-up still prints its diagnostic.
-TABLE_WAIT_DEFAULT=1200
+# Runner bring-up took 3.5-6 min warm; below the leg's 40 min timeout so a stalled bring-up still prints its diagnostic.
+TABLE_WAIT_DEFAULT=900
 MEDIA=$((CHUNK_SIZE - 256)):576,$((CHUNK_SIZE + 1024)):576
 # Per prompt, one ref per image per chunk it overlaps: the first image in both chunks, the second in the second.
 EXPECTED_MEDIA_REFS=$((3 * SC1_NUM_USERS))

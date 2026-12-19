@@ -1245,6 +1245,7 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
+    export PREFILL_STALL_SECS=300
     exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh minimax_m3 sc1
   test_type: minimax_prefill_runner_media
   test_tags: [minimax_m3, runner, kv_cache]
@@ -1252,10 +1253,10 @@
   skus:
     bh_sc1:
       # The step took 4.3 min in run 50333204088: the rank ready 3.7 min after launch, the 4 forwards under 2 s. The
-      # bound is the slowest failing run: the launcher's 20 min readiness wait (runner_config.sh TABLE_WAIT_DEFAULT),
-      # <=1 min of request, 10.5 min for the stall watchdog, 10.25 min of stacks and tt-triage, then the exit trap's
-      # Inspector collection (<=2 min): ~44 min. 50 min leaves 6 min over it.
-      timeout: 50
+      # bound is the slowest failing run: the launcher's 15 min readiness wait (runner_config.sh TABLE_WAIT_DEFAULT),
+      # <=1 min of request, 5.5 min for the stall watchdog (PREFILL_STALL_SECS=300, 30 s poll), 10.25 min of stacks and
+      # tt-triage, then the exit trap's Inspector collection (<=2 min): ~34 min. 40 min leaves 6 min over it.
+      timeout: 40
       tier: 2
       release_ready: false
   owner_id: U0A5V5Q9SRF # Lukasz Galas
