@@ -88,7 +88,9 @@ def main():
         gen = torch.Generator().manual_seed(0)
         # (1) ttnn e4m3 rounding of y in [-448, 448]
         v, mids = e4m3_values()
-        y = torch.cat([v, mids, (torch.rand(60000, generator=gen) * 2 - 1) * 448,
+        near = torch.cat([torch.nextafter(mids, torch.full_like(mids, 1e9)),
+                          torch.nextafter(mids, torch.full_like(mids, -1e9))])  # 1 fp32 ulp off every tie
+        y = torch.cat([v, mids, near, (torch.rand(60000, generator=gen) * 2 - 1) * 448,
                        (torch.rand(8000, generator=gen) * 2 - 1) * 2.0**-6])
         y = torch.cat([y, torch.zeros((-y.numel()) % 1024)]).reshape(1, 1, -1, 32)
         ref = y.to(torch.float8_e4m3fn).float()
@@ -129,6 +131,19 @@ def main():
                           f"{d[row][j].item()!r}", flush=True)
                 if int(rb.sum()) or sb:
                     fails.append(f"qdq {shape} {in_dt}: {int(rb.sum())} rows, {sb} scales")
+        # (2a) fp32 rows (qI: the reference quantizes from fp32), wide dynamic range: full-mantissa values in the
+        # subnormal range; bit-exact vs the exact-ceil qdq (REFLOG2 rows counted apart)
+        xf = torch.randn(2048, 128, generator=gen) * torch.exp2(torch.randint(-14, 4, (2048, 128), generator=gen).float())
+        d = down(F.qdq_rows_tt(up(mesh, xf.reshape(1, 4, -1, 128), ttnn.float32))).reshape(xf.shape)
+        r_ex = qdq_exact(xf).bfloat16().float()
+        lg = (torch.exp2(torch.ceil(torch.log2(xf.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448)))
+              != exact_scale(xf)).flatten()
+        bad = (d != r_ex).any(-1)
+        nsub = int(((xf.abs() / exact_scale(xf)) < 2.0**-6).sum())
+        print(f"RES qdq_rows_tt fp32 rows [1,4,512,128]: rows differing from the exact-ceil qdq {int(bad.sum())} / "
+              f"{bad.numel()} ({nsub} values in the subnormal range); REFLOG2 rows {int(lg.sum())}", flush=True)
+        if int(bad.sum()):
+            fails.append(f"fp32 rows vs exact-ceil qdq: {int(bad.sum())}")
         # (2b) fp32 rows at the reference's log2 boundary: the device takes the exact ceil; rows where the reference
         # scale differs are counted apart (REFLOG2), never hidden; every row must equal the exact-ceil qdq
         xb = boundary_rows_fp32(gen)

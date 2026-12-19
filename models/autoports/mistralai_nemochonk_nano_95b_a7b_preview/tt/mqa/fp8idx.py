@@ -64,16 +64,18 @@ def _rne3(w):
     return ttnn.bitcast(ttnn.bitcast(r, ttnn.uint32), ttnn.float32)
 
 
+MAGIC = 1.5 * 2.0**23  # (z + MAGIC) - MAGIC: z rounded to an integer, nearest-even, in one fp32 rounding (|z| < 2^22)
+
+
 def e4m3_round_tt(y):
     """e4m3fn rounding of fp32 y with |y| <= 448 (TILE; ttnn's FP8_E4M3 dtype is ROW_MAJOR only): RNE to 3 mantissa
-    bits on the bits; below 2^-6 (subnormal step 2^-9) as RNE of |y| + 2^-6 to 3 bits, minus 2^-6 (2^-6 is an even
-    multiple of 2^-9, so ties still go to even). Exact for y with <= 22 significant bits below its leading bit in
-    the subnormal range (bf16-derived inputs; fp32 qI may double-round a tie there)."""
+    bits on the bits; below 2^-6 (subnormal step 2^-9): z = |y| 2^9 (exact), RNE to an integer by the magic number
+    (one rounding, so exact for any fp32 y; needs the device's fp32 add to round to nearest-even, checked by
+    test_fp8idx), times 2^-9."""
     a = ttnn.abs(y)
     sub = ttnn.lt(a, SUB_MIN)
-    w = ttnn.where(sub, ttnn.add(a, SUB_MIN), a)
-    r = _rne3(w)
-    r = ttnn.where(sub, ttnn.subtract(r, SUB_MIN), r)
+    zs = ttnn.subtract(ttnn.add(ttnn.multiply(a, 2.0**9), MAGIC), MAGIC)
+    r = ttnn.where(sub, ttnn.multiply(zs, 2.0**-9), _rne3(a))
     return ttnn.where(ttnn.lt(y, 0.0), ttnn.neg(r), r)
 
 
