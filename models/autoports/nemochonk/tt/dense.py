@@ -116,7 +116,10 @@ class Wide:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None, *, routed_tp=False):
+    def program(
+        self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None, *, routed_tp=False, ffn_tp=False
+    ):
+        assert not (mixer and ffn_tp)
         recv, sem = b.sites[site]
         cb = b._cb
         cbs = [
@@ -171,6 +174,7 @@ class Wide:
             defines=self.formats(res, out)
             + ([("MOE", "1")] if moe else [])
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
+            + ([("NEMO_FFN_TP", "1")] if ffn_tp else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
             config=self.compute(res, moe=bool(moe), retain=retain),
         )
@@ -178,6 +182,9 @@ class Wide:
 
 
 class Dense(stream._BankStreamOp):
+    dense_tp = False
+    wide_dense = False
+
     def __init__(self, mesh, ckpt, index, readers=3):
         super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE,))
         assert index in (1, 3, 69, 71) and 12 % readers == 0
@@ -205,7 +212,21 @@ class Dense(stream._BankStreamOp):
 
         def build():
             cb = self._cb
-            cbs = [cb(0, BF16, 64, 192, tiny=True), cb(1, BF16, 2048, 96 * 3), cb(16, BF16, 64, 2 * cols, tiny=True)]
+            flags = [("NEMO_WIDE_DENSE", "1")] if self.wide_dense else []
+            if self.wide_dense:
+                cbs = [
+                    cb(0, BF16, 64, 96, tiny=True),
+                    cb(1, BF16, 2048, 96 * 3),
+                    cb(2, ttnn.float32, 128, 96, tiny=True),
+                    cb(16, ttnn.float32, 128, cols, tiny=True),
+                    cb(17, BF16, 64, cols, tiny=True),
+                ]
+            else:
+                cbs = [
+                    cb(0, BF16, 64, 192, tiny=True),
+                    cb(1, BF16, 2048, 96 * 3),
+                    cb(16, BF16, 64, 2 * cols, tiny=True),
+                ]
             reader = ttnn.KernelDescriptor(
                 kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
                 core_ranges=self.cores,
@@ -218,6 +239,7 @@ class Dense(stream._BankStreamOp):
                 core_ranges=self.cores,
                 compile_time_args=[cols],
                 runtime_args=wt,
+                defines=flags,
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
@@ -225,11 +247,12 @@ class Dense(stream._BankStreamOp):
                 core_ranges=self.cores,
                 compile_time_args=[cols],
                 runtime_args=[],
+                defines=flags + ([("NEMO_FFN_TP", "1")] if self.dense_tp else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
             )
-            extra, kernels = self.wide.program(b, site, self.peers, res, x, out, update)
+            extra, kernels = self.wide.program(b, site, self.peers, res, x, out, update, ffn_tp=self.dense_tp)
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.cores.merge(b.cores), 0) for i in (1, 2)]
             return ttnn.ProgramDescriptor(kernels=[reader, writer, compute, *kernels], semaphores=sems, cbs=cbs + extra)
 

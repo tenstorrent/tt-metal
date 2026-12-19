@@ -243,6 +243,16 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.gdp_pack_round, mode)
             self.assertEqual(weight_environment(cfg)["NEMO_GDP_PACK_ROUND"], mode)
 
+    def test_dense_act(self):
+        from .launch import weight_environment
+
+        for enable in (True, False):
+            args = ["--wide-dense", "--dense-tp"] if enable else ["--no-wide-dense", "--wide-shared"]
+            cfg = options(flags(options(args)))
+            self.assertEqual(cfg.wide_dense, enable)
+            self.assertEqual(cfg.wide_shared, not enable)
+            self.assertEqual(weight_environment(cfg)["NEMO_WIDE_DENSE"], str(int(enable)))
+
     def test_shared_act(self):
         from .launch import options, weight_environment
         from .sweep import flags
@@ -251,6 +261,17 @@ class TestDispatch(unittest.TestCase):
             cfg = options(flags(options(["--wide-shared"] if wide else [])))
             self.assertEqual(cfg.wide_shared, wide)
             self.assertEqual(weight_environment(cfg)["NEMO_WIDE_SHARED"], str(int(wide)))
+
+    def test_ffn_tp(self):
+        from .launch import weight_environment
+
+        for shared in (True, False):
+            for dense in (True, False):
+                args = (["--shared-tp"] if shared else []) + (["--dense-tp"] if dense else [])
+                cfg = options(flags(options(args)))
+                self.assertEqual((cfg.shared_tp, cfg.dense_tp), (shared, dense))
+                env = weight_environment(cfg)
+                self.assertEqual((env["NEMO_SHARED_TP"], env["NEMO_DENSE_TP"]), (str(int(shared)), str(int(dense))))
 
     def test_gdp_wide_gate(self):
         from .launch import weight_environment
@@ -484,6 +505,7 @@ class TestDispatch(unittest.TestCase):
         moe = SimpleNamespace(half_row=False, bank_mode=None)
         pipe = SimpleNamespace(partition=True, small_groups=32, group_rows=32, pairs=0, block=0)
         modules = {
+            tt + ".dense": SimpleNamespace(Dense=SimpleNamespace()),
             tt + ".mixer": SimpleNamespace(GDP=gdp),
             tt + ".attention": SimpleNamespace(Attention=attention),
             tt + ".dsa": SimpleNamespace(cache=SimpleNamespace()),
@@ -516,6 +538,11 @@ class TestDispatch(unittest.TestCase):
             self.assertTrue(modules[tt + ".moe.prompt.front"].Prompt.local_plans)
             self.assertEqual(modules[tt + ".moe.prompt.front"].Prompt.short_fourth, 3)
             self.assertEqual(moe.batch_unpack, 3)
+            dense = modules[tt + ".dense"].Dense
+            for shared_tp, dense_tp in (("1", "0"), ("0", "1"), ("1", "1"), ("0", "0")):
+                with patch.dict(os.environ, NEMO_SHARED_TP=shared_tp, NEMO_DENSE_TP=dense_tp):
+                    adapter.configure_weights()
+                    self.assertEqual((moe.shared_tp, dense.dense_tp), (shared_tp == "1", dense_tp == "1"))
             with patch.dict(
                 os.environ, NEMO_SHORT_FOURTH="0", NEMO_SHORT_READ="full", NEMO_ROUTE_INPUT="2", NEMO_EARLY_TP="7"
             ):

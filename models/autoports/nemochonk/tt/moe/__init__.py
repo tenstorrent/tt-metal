@@ -394,10 +394,11 @@ class MoE:
     correction = True
     gate_accumulators = 1
     gate_fraction = 0
+    wide_shared = False
+    shared_tp = False
     # Decode only. Bit 0 reads both existing gate planes for the latent
     # projection. Bit 1 rounds the result to nearest TF32 for expert W1.
     # Bit 2 carries scaled binary16 W2 partials over the TP exchange.
-    wide_shared = False
     routed_precision = int(os.getenv("NEMO_ROUTED_PRECISION", "0"))
     if routed_precision not in range(8):
         raise ValueError("NEMO_ROUTED_PRECISION must be in [0, 7]")
@@ -469,6 +470,7 @@ class MoE:
                 update,
                 moe=(routed, normed, self.gamma),
                 routed_tp=bool(self.routed_precision & 4),
+                ffn_tp=self.shared_tp,
             )
 
             def add(fragment):
@@ -589,6 +591,12 @@ class MoE:
                     and kernel.compile_time_args[0] == SHARED
                 ):
                     kernel.defines = [*kernel.defines, ("NEMO_WIDE_SHARED", "1")]
+                if (
+                    self.shared_tp
+                    and Path(kernel.kernel_source).name == "worker.cpp"
+                    and kernel.compile_time_args[0] == SHARED
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_FFN_TP", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_ROW_ACTIVATION", "1")]
                 if (

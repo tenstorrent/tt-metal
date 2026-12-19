@@ -16,6 +16,9 @@
 
 #include "activation.hpp"
 #include "expert_math.hpp"
+#ifdef NEMO_FFN_TP
+#include "../kernels/ffn_tp.hpp"
+#endif
 #if NEMO_ROUTED_PRECISION & 4
 #include "../kernels/routed_tp.hpp"
 #endif
@@ -103,6 +106,11 @@ void reused() {
         if constexpr (x == 0) {
             round_projection();
         }
+#ifdef NEMO_FFN_TP
+        if constexpr (role == shared && out == 17) {
+            ffn_tp::send();
+        }
+#endif
         emit<out>();
     }
     cb_pop_front(w, kt);

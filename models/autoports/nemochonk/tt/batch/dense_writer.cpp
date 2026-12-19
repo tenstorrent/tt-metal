@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "../kernels/dense_exchange.hpp"
+
+using namespace dense_exchange;
 
 void kernel_main() {
     constexpr uint32_t cols = get_compile_time_arg_val(0);
@@ -24,10 +27,12 @@ void kernel_main() {
         return (((c * groups + r / rows) * 2 + f) * rows + r % rows) * 32;
     };
     auto exchange = [&](uint32_t pass, uint32_t src) {
-        const auto dst = get_write_ptr(0) + slot * bytes;
+        const uint32_t buffer = pass ? activation : 0;
+        const uint32_t count = pass ? bytes * ratio : bytes;
+        const auto dst = get_write_ptr(buffer) + slot * count;
         for (uint32_t i = 0; i < peers; ++i) {
             if (pass || i != slot) {
-                noc_async_write(src, addr(batch + i, dst), bytes);
+                noc_async_write(src, addr(batch + i, dst), count);
             }
         }
         noc_async_write_barrier();
@@ -36,7 +41,7 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
         wait(2, (pass + 1) * peers);
-        cb_push_back(0, 96 * groups);
+        cb_push_back(buffer, 96 * groups);
     };
     cb_reserve_back(0, 96 * groups);
     wait(1, 1);
@@ -55,22 +60,22 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     exchange(0, packed);
-    cb_reserve_back(0, 96 * groups);
+    cb_reserve_back(activation, 96 * groups);
     cb_wait_front(16, cols * groups);
     exchange(1, get_read_ptr(16));
     cb_pop_front(16, cols * groups);
 
-    cb_wait_front(16, cols * groups);
-    const auto result = get_read_ptr(16);
+    cb_wait_front(result, cols * groups);
+    const auto partials = get_read_ptr(result);
     for (uint32_t c = 0; c < cols; ++c) {
         for (uint32_t r = 0; r < batch; ++r) {
             for (uint32_t f = 0; f < 2; ++f) {
-                noc_async_write(result + stripe(c, r, f), addr(r, partial + (slot * cols + c) * 64 + f * 32), 32);
+                noc_async_write(partials + stripe(c, r, f), addr(r, partial + (slot * cols + c) * 64 + f * 32), 32);
             }
         }
     }
     noc_async_write_barrier();
-    cb_pop_front(16, cols * groups);
+    cb_pop_front(result, cols * groups);
     noc_semaphore_inc(addr(0, get_semaphore(0)), 1);
     noc_async_atomic_barrier();
 }

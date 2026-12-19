@@ -1,4 +1,4 @@
-Current item: Move short-prompt expert selections into planner L1 and split weight traffic | Started 2026-12-19T10:26:52Z | Next: Test precision of TP partials and dense activations | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Integrate TP partial and dense activation precision | Started 2026-12-19T10:28:40Z | Next: Check the million-token carry and T128 panel split | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2380,3 +2380,11 @@ Estimate .20 agent h for dense activation plus .06 h hardware. Increase from sev
 a49a2081e3a queued sampler checks. Dense activation dry compile took .022 h for 120 Blackhole objects (all 40 disabled identical bytewise to baseline) plus 40 combined with TP. First script exited 1 because grep had no DIFFERENT lines after compiling 120. Verified counts.
 
 Since 10:18:44, short expert estimate 2–4 agent h. Based on 1797673660, T128 dot-five-all costs 30.472 ms total, 358.2 + 9.535 × ceil(groups/3) µs/layer fit, mean absolute error 10.04. At mean 228.61 groups routed payload consumes ~730 µs/layer vs 615 µs floor. 1797666521 bank 0 waits on weights throughout, planner waits 43–46 µs on IDs. Target 1.21–2.06 ms total from 20 µs earlier overlap plus 431 → 445–465 GB/s. Try a local copy of selected routes with the DRAM mirror kept and a mix of NoCs, independently. For the new two-port schedules check the complete mapping of each core onto both movers against the per-bank mask. Original single-mover assertions retained for all existing schedules.
+
+#### 10:28 UTC • Higher-precision projections without increasing TP traffic
+
+4ba2fc8dc60 passed 394 + 8 host checks. New T128 paired movers reproduced all nine expected maps with and without profiling. L1 peak 725504 B. The follow-on experiment targets 5–25 µs/layer exposing the earlier selections. Estimate .25–.50 agent h.
+
+Dense activation work 10:22:53–10:29:05, .103 h including interleaved work. All 240 dense binding trials with and without higher precision TP, two reader counts, six retention choices, BF16/FP32 residuals, and all batch sizes matched their controls with activation mode off. Enabling changes only W1/W2 exchange buffers and writer/compute flags. Worker L1 peak 609024/302592/340992/417792/573440 B for B1/2/4/8/16. Min margin 174720 B for a 783744 B arena. Independently selectable via `--wide-dense`. No extra program or additional weights.
+
+For `--dense-tp` and `--shared-tp`, store the rank subtotal in the existing 16-bit pages as IEEE half shifted into the normal BF16 range by adding 128 to the bit pattern. Undo the shift and reduce in order at the receiver. The abs row sum times 256 of each rank's checkpoint is bounded by 52766 dense and 16695 shared vs max 65504, so no scale necessary. CPU mock compared 33937408 codec values, including deliberate overflow, 9142272 wire words and 4571136 ordered sums. Estimates +.08–.12 ms B1, +.03–.12 ms B16 with expansion overlap. Measured B1 expansion 4.43 µs, B16 31.31 µs. Check replicated words, TP sum and independent FP32 goldens on the chips at each physical batch before integrated trials. Estimate .14 h board for isolated cases, .10 h per six-teacher sweep.

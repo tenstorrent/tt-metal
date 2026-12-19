@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../terminal/readout.hpp"
+#ifdef NEMO_FFN_TP
+#include "ffn_tp.hpp"
+#endif
 #ifdef NEMO_ROUTED_TP
 #include "routed_tp.hpp"
 #endif
@@ -18,6 +21,16 @@
 
 #if defined(MOE) && defined(NEMO_RETAIN) && (NEMO_RETAIN == 3 || NEMO_RETAIN == 5)
 #define NEMO_EARLY_REDUCTION
+#ifdef NEMO_FFN_TP
+template <uint32_t tile>
+ALWI void shared_sum() {
+    copy_tile(4, tile, tile);
+    for (uint32_t rank = 1; rank < 4; ++rank) {
+        copy_tile(4, rank * 4 + tile, 2 + rank);
+    }
+    ffn_tp::reduce<tile, 3>();
+}
+#endif
 #endif
 
 #if defined(NEMO_RETAIN) && NEMO_RETAIN == 6
@@ -168,6 +181,11 @@ void kernel_main() {
     // is still running. Keep the original addition tree for each tile.
     tile_regs_acquire();
     copy_init(cb_recv);
+#ifdef NEMO_FFN_TP
+    shared_sum<0>();
+    shared_sum<1>();
+    shared_sum<2>();
+#else
 #pragma GCC unroll 3
     for (uint32_t t = 0; t < tiles; ++t) {
         copy_tile(cb_recv, t, t);
@@ -179,6 +197,7 @@ void kernel_main() {
         add_binary_tile(4, 5, 4);
         add_binary_tile(t, 4, t);
     }
+#endif
     cb_wait_front(14, 3);
     copy_init(14);
     for (uint32_t t = 0; t < tiles; ++t) {
@@ -218,6 +237,8 @@ void kernel_main() {
             copy_tile(retained, j * tiles + t, 4 + j);
         }
         sum_gains();
+#elif defined(NEMO_FFN_TP)
+        ffn_tp::reduce();
 #elif defined(NEMO_RETAIN) && NEMO_RETAIN == 6
         four_sum();
 #else

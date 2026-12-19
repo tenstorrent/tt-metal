@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "dense_exchange.hpp"
+
+using namespace dense_exchange;
 
 void kernel_main() {
     constexpr uint32_t cols = get_compile_time_arg_val(0);
@@ -19,14 +22,14 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(0, 96);
 
-    // The second half of CB 0 is reserved for incoming columns. Producers use
+    // Reserve the incoming W1 columns. Producers use
     // identical local CB layouts and each writes only its own slice.
-    cb_reserve_back(0, 96);
+    cb_reserve_back(activation, 96);
     cb_wait_front(16, cols);
-    const auto dst = get_write_ptr(0) + slot * bytes;
+    const auto dst = get_write_ptr(activation) + slot * bytes * ratio;
     for (uint32_t i = 0; i < workers; ++i) {
         const auto xy = get_arg_val<uint32_t>(5 + i);
-        noc_async_write(get_read_ptr(16), get_noc_addr(xy >> 16, xy & 65535, dst), bytes);
+        noc_async_write(get_read_ptr(16), get_noc_addr(xy >> 16, xy & 65535, dst), bytes * ratio);
     }
     noc_async_write_barrier();
     cb_pop_front(16, cols);
@@ -36,11 +39,11 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     wait(2, workers);
-    cb_push_back(0, 96);
-    cb_wait_front(16, cols);
-    noc_async_write(get_read_ptr(16), get_noc_addr(bx, by, partial + slot * bytes), bytes);
+    cb_push_back(activation, 96);
+    cb_wait_front(result, cols);
+    noc_async_write(get_read_ptr(result), get_noc_addr(bx, by, partial + slot * bytes), bytes);
     noc_async_write_barrier();
-    cb_pop_front(16, cols);
+    cb_pop_front(result, cols);
     noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(0)), 1);
     noc_async_atomic_barrier();
 }

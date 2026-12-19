@@ -11,7 +11,7 @@ import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..batch.wide import Boundary
-from ..check_dense import check
+from ..check_dense import check, check_ffn_tp
 from ..dense import ring
 from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..probe import traced_us
@@ -492,13 +492,15 @@ def main():
                                 striped=striped,
                             )
 
-                        if model.routed_precision:
+                        if model.routed_precision or model.shared_tp:
                             from .check import check_projection
 
                             op, view = check_projection(model, bind, gold, pos[:batch], ckpt, index)
                         else:
                             op, view = bind(model)
                             op()
+                        if model.shared_tp:
+                            check_ffn_tp(b.sites[0][0], view["ffn_output"], batch, view["routed_output"])
                         if model.gate_accumulators != 1 or model.gate_fraction:
                             # Check all 512 raw gate scores bitwise on every rank
                             # and all overlapping rows of the requested buckets.

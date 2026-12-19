@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
-from ..check_dense import check
+from ..check_dense import check, check_ffn_tp
 from ..dense import Dense
 from ..probe import traced_us
 from .dense import bind_dense
@@ -22,24 +22,36 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=[1, 3, 69, 71])
     p.add_argument("--batches", type=int, nargs="+", default=[2, 4, 8, 16])
     p.add_argument("--readers", type=int, default=3)
+    p.add_argument("--dense-tp", action="store_true")
+    p.add_argument("--wide-fp32", action="store_true")
+    p.add_argument("--retain", type=int, choices=(0, 1, 2, 4, 6, 7), default=0, help="Retention at B16")
+    p.add_argument("--wide-dense", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        b = Boundary(mesh)
+        b = Boundary(mesh, wide_fp32=args.wide_fp32)
+        if args.retain:
+            b.retain_decode = 1
         for index in args.layers:
             print("loading dense", index, flush=True)
             layer = Dense(mesh, ckpt, index, args.readers)
+            layer.wide_dense = args.wide_dense
+            layer.dense_tp = args.dense_tp
+            if args.retain:
+                layer.wide.retain_mode = args.retain
             ref = torch.load(args.goldens / f"layer_{index-1:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
-            res = b.alloc(9, ref["post_attention"][:16])
+            res = b.alloc(9, ref["post_attention"][:16], dtype=b.residuals[0].dtype)
             out = b.edge if index == 71 else b.residuals[1]
             for batch in args.batches:
                 print("dense layer", index, "batch", batch, flush=True)
                 op, x, update = bind_dense(layer, b, 0, res, out, batch)
                 other, _, _ = bind_dense(layer, b, 1, res, out, batch)
                 op()
+                if args.dense_tp:
+                    check_ffn_tp(b.sites[0][0], update, batch)
                 assert check("normalized", x, ref["ffn_input"][:batch])
                 assert check("update", update, ref["ffn_output"][:batch])
                 assert check("output", out, ref["output"][:batch])

@@ -10,7 +10,7 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, rms, snapshot_path
-from ..check_dense import check
+from ..check_dense import check, check_ffn_tp
 from ..dense import flat, ring
 from ..probe import traced_us
 from . import MoE, MoeExchange, layout
@@ -112,6 +112,7 @@ def check_projection(layer, bind, gold, pos, ckpt, index):
 
     control = copy(layer)
     control.routed_precision = 0
+    control.shared_tp = False
     _, _, before, base = capture(control)
     op, view, after, trial = capture(layer)
     assert torch.equal(before, after), "Gate scores, expert IDs or mixture weights changed"
@@ -283,13 +284,15 @@ def main():
                     res = flat(mesh, 9, gold["post_attention"][pos], dtype=dtype)
                     out = flat(mesh, 9, dtype=dtype)
                     print("layer", index, "position", pos)
-                    if layer.routed_precision:
+                    if layer.routed_precision or layer.shared_tp:
                         op, view = check_projection(
                             layer, lambda m: m.bind(b, 0, old, res, out, profile=a.profile), gold, pos, ckpt, index
                         )
                     else:
                         op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
                         op()
+                    if layer.shared_tp:
+                        check_ffn_tp(b.sites[0][0], view["ffn_output"], 1, view["routed_output"])
                     actual = ttnn.to_torch(ttnn.get_device_tensors(view["output"])[0]).clone()
                     selected = unpack(view["selected"]).view(torch.int32)
                     for key, value in (("output", actual), ("expert_ids", selected[:10]), ("mixture", selected[16:26])):

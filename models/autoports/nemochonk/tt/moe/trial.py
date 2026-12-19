@@ -5,7 +5,7 @@ import argparse
 import runpy
 import sys
 
-from ..dense import Wide
+from ..dense import Dense, Wide
 from ..gdp.connection import Exchange
 from ..mixer import GDP
 from ..model import Model
@@ -42,6 +42,8 @@ def main():
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--wide-shared", action="store_true")
+    p.add_argument("--shared-tp", action="store_true")
+    p.add_argument("--dense-tp", action="store_true")
     p.add_argument("--routed-precision", type=int, choices=range(8), default=0)
     p.add_argument(
         "--gate-fraction",
@@ -247,6 +249,8 @@ def main():
     if a.routed_precision and not (a.gate_fraction == 3 and a.dual and a.precise and a.correction):
         p.error("--routed-precision requires split experts and a corrected three-bit gate")
     MoE.wide_shared = a.wide_shared
+    MoE.shared_tp = a.shared_tp
+    Dense.dense_tp = a.dense_tp
     MoE.routed_precision = a.routed_precision
     MoE.gate_fraction = a.gate_fraction
     MoE.gate_accumulators = a.gate_accumulators

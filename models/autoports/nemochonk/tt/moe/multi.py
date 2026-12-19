@@ -229,6 +229,7 @@ class Group:
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_STEADY_UP", str(layer.steady_up))] if up and layer.steady_up and name == "compute" else [])
                 + ([("NEMO_PUBLISH", str(publish))] if publish and name in ("compute", "traffic") else [])
+                + ([("NEMO_FFN_TP", "1")] if role == SHARED and layer.shared_tp and name == "compute" else [])
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
                 + ([("NEMO_WIDE_SHARED", "1")] if wide_shared and name in ("traffic", "compute") else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
@@ -574,6 +575,7 @@ def bind_moe(
             batch,
             gamma=layer.gamma,
             routed_tp=bool(layer.routed_precision & 4),
+            ffn_tp=layer.shared_tp,
             split_expansion=batch == 16 and bool(layer.split_expansion),
         )
 

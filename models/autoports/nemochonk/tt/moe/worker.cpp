@@ -18,6 +18,9 @@ constexpr uint32_t role = get_compile_time_arg_val(0);
 #include "decode_projection.hpp"
 #include "activation.hpp"
 #include "expert_math.hpp"
+#ifdef NEMO_FFN_TP
+#include "../kernels/ffn_tp.hpp"
+#endif
 #if NEMO_ROUTED_PRECISION & 4
 #include "../kernels/routed_tp.hpp"
 #endif
@@ -149,6 +152,9 @@ void kernel_main() {
             for (uint32_t c = 0; c < 3; ++c) {
                 tile_regs_acquire();
                 dot<2, 3, 32>();
+#ifdef NEMO_FFN_TP
+                ffn_tp::send();
+#endif
                 emit<17>();
             }
             cb_pop_front(2, 32);

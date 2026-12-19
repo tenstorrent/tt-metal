@@ -79,6 +79,12 @@ def verify_split(model, cache, arena, slots):
 
 def configure_weights():
     """Use the same projections in the HTTP worker and standalone generator."""
+    from ..tt.dense import Dense
+    from ..tt.moe import MoE
+
+    Dense.wide_dense = os.getenv("NEMO_WIDE_DENSE") == "1"
+    Dense.dense_tp = os.getenv("NEMO_DENSE_TP") == "1"
+    MoE.shared_tp = os.getenv("NEMO_SHARED_TP") == "1"
     if os.getenv("NEMO_SHADOW_V") == "1":
         from ..tt.mixer import GDP
         from ..tt.prefill import Prefill
@@ -107,7 +113,6 @@ def configure_weights():
 
     if os.getenv("NEMO_DUAL") == "1":
         from ..tt.model import Model
-        from ..tt.moe import MoE
         from ..tt.moe.prompt.front import Prompt
         from ..tt.moe.prompt.grouped import Pipeline
 
