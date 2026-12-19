@@ -32,6 +32,10 @@ def chip0(t, shape):
 
 def desc(name, sc, Z, keep):
     z = sc[Z]
+    if not bool(keep.any()):  # (lowov_t2: SEL32 kept no key)
+        print(f"{name}: kept 0 keys; tied-set Z ({int(Z.sum())} keys) device score min {z.min():.3e} max {z.max():.3e}",
+              flush=True)
+        return
     nz = int((z == 0).sum())
     neg0 = int(((z == 0) & torch.signbit(z)).sum())
     print(f"{name}: tied-set Z ({int(Z.sum())} keys): device score == 0: {nz} (of which -0: {neg0}), min {z.min():.3e} "

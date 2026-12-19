@@ -156,8 +156,12 @@ def check_scores(mesh, L, first_pos, gen):
     d = (got - s)[fin].abs()
     rel = d / s[fin].abs().clamp(min=1e-30)
     exact = float((got[fin] == s[fin]).float().mean())
-    print(f"SCORES L={L} p={first_pos}: causal mask equal {inf_ok} max abs {d.max():.3e} max rel(|s|>1e-3) "
-          f"{rel[s[fin].abs() > 1e-3].max():.3e} exact {exact:.4f}", flush=True)
+    # also printed (not a check): the error over the row's max |s| (sel32_t2: the matmul is off the fp32 sums with
+    # packer_l1_acc on or off; the strict bound below stays)
+    rowmax = s.masked_fill(~fin, 0).abs().amax(-1, keepdim=True).expand_as(s)[fin]
+    relm = float((d / rowmax.clamp(min=1e-30)).max())
+    print(f"SCORES L={L} p={first_pos}: causal mask equal {inf_ok} max abs {d.max():.3e} max |err| / row max {relm:.3e} "
+          f"max rel(|s|>1e-3) {rel[s[fin].abs() > 1e-3].max():.3e} exact {exact:.4f}", flush=True)
     if not inf_ok or rel[s[fin].abs() > 1e-3].max() > 1e-5:
         FAILS.append(f"scores L={L}")
     if L > TOPK:

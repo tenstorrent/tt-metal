@@ -72,6 +72,19 @@ void kernel_main() {
     uint32_t* cand = reinterpret_cast<uint32_t*>(bs + 13312);
     const uint32_t nblk = (Lt + 31) / 32;  // blocks of 32 tiles = 1024 values of the row
     uint32_t cur_tr = 0xFFFFFFFFu;
+    if (r0 == 0) {  // probe (sel32_t2: no output word written): row me's face row, cols 16..31 (not written by the rows)
+        volatile tt_l1_ptr uint32_t* pr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bs + 10240 + 64);
+        pr[0] = 0xC0FFEE00u | me;
+        pr[1] = r0;
+        pr[2] = n;
+        pr[3] = L;
+        pr[4] = nblk;
+        for (uint32_t k = 5; k < 16; ++k) {
+            pr[k] = 0;
+        }
+        noc_async_write(bs + 10240 + 64, og.get_noc_addr(0, face_row(me, 4) + 1024), 64);
+        noc_async_write_barrier();
+    }
 
     for (uint32_t j = me; j < n; j += 2) {
         const uint32_t row = r0 + j, tr = row / 32, rr = row & 31;

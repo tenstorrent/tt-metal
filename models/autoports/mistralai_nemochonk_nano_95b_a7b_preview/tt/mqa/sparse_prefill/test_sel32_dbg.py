@@ -57,11 +57,17 @@ def main():
         # (B) kernel output: pre-filled pattern, then tau32
         sc_b = ttnn.typecast(sc, ttnn.bfloat16)
         tau = rep(mesh, torch.full((1, 1, R, 1), 0.5), ttnn.bfloat16)
-        out = S.tau32(sc, tau)
+        pre = ttnn.from_torch(torch.full((1, 1, R, 32), 0x12345678, dtype=torch.int32), dtype=ttnn.uint32,
+                              layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        print(f"KERNEL pre-filled out {hex(int(ttnn.to_torch(ttnn.get_device_tensors(pre)[0]).reshape(R, 32)[0, 0]) & 0xFFFFFFFF)} "
+              f"addr {pre.buffer_address()} sc addr {sc.buffer_address()} tau addr {tau.buffer_address()}", flush=True)
+        out = S.tau32(sc, tau, out=pre)
         raw = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).reshape(R, 32).to(torch.int64)
         print("KERNEL out rows 0..3 cols 0..7 (hex):", flush=True)
         for i in range(4):
             print("  ", " ".join(f"{int(x) & 0xFFFFFFFF:08x}" for x in raw[i, :9]), flush=True)
+        print(f"KERNEL probe row 0 cols 16..20 (BRISC) {[hex(int(x) & 0xFFFFFFFF) for x in raw[0, 16:21]]} row 1 "
+              f"(NCRISC) {[hex(int(x) & 0xFFFFFFFF) for x in raw[1, 16:21]]}", flush=True)
         print(f"KERNEL out nonzero words {int((raw != 0).sum())} of {raw.numel()}; tau tile chip0 {d0(tau)[0, 0, :2, 0].tolist()}",
               flush=True)
         del sc_b

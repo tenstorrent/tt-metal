@@ -98,7 +98,7 @@ def _cores(mesh):
     return [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
 
 
-def tau32(sc32, tau_b):
+def tau32(sc32, tau_b, out=None):
     """sc32 fp32 [1,1,R,L] TILE, tau_b bf16 [1,1,R,1] TILE -> out uint32 [1,1,R,32] TILE (sel32.cpp: col 0 tau32 bits;
     cols 1..5: keep count, candidates, flags, above, need; 6..8 debug)."""
     mesh = sc32.device()
@@ -108,8 +108,9 @@ def tau32(sc32, tau_b):
     per = -(-R // len(cores))
     rows = {(c.x, c.y): [min(R, i * per), max(0, min(R, (i + 1) * per) - min(R, i * per))]
             for i, c in enumerate(cores)}
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh,
-                                         ttnn.DRAM_MEMORY_CONFIG)
+    if out is None:  # (tests pass a pre-filled one)
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh,
+                                             ttnn.DRAM_MEMORY_CONFIG)
     P = FusedProgram(mesh, "sel32")
     cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=2 * HALF))
     named = dict(CAP=CAP, **cb)
