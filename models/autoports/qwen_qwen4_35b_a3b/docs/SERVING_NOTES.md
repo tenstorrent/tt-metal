@@ -948,3 +948,23 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
 - scan_replies: 124 replies, 1 request_error (the rejection above), 4 audit commands in the passed anko task (`git stash` around a local
   test run: local, not a fetched fix).
 - Host note: the fp32 CPU reference of the anko trajectory ran on cores 8-15 from 00:54Z (load on the host; timings here are before it).
+
+### 7.14 262144 with QSA_STREAM=1 on 867fed8083b (val13, 2026-12-19 01:05-01:15Z, device 9.5 min, logs/val13.log)
+- Env: 7.12 plus `QSA_STREAM=1 MAX_MODEL_LEN=262144`. Host was loaded (load 11-13, fp32 CPU reference on cores 8-15): the
+  speed numbers below are not quiet-host numbers.
+- time_decoder HOST=300: B=1 CTX 44100 12.08 / 13.54 ms; B=32 CTX 4096 39.80 / 37.50 ms; B=1 CTX 200000 12.70 / 14.28 ms
+  (traced / HOST). No NaN, no hang.
+- Buckets 1,2,8,32: **fail** at decode warm-up. `TT_THROW: Statically allocated circular buffers in program 5416 clash with L1
+  buffers ... L1 buffer allocated at 1520768 (0x173480) and static circular buffer region ends at 1531840 (0x175fc0)`, raised from
+  qsa_layer.run in warmup_model_decode. Two corrections to the plan: (a) with STREAM the B=32 QSA CB end at 262144 is 0x175fc0,
+  not 0x16ef80 (the DM scratch still holds the page-table row, `pt` = ptw); (b) the lowest real L1 buffer at runtime (0x173480)
+  is 0x2180 below the lowest address check_l1 sees (0x175600 with 4 decoders).
+- Buckets 1,8,32: served (warm-up 2411 prefill programs in 31 s warm cache, decode warm-up 10.8 s). check_l1 lowest 0x178800.
+  128/128 TTFT 0.28-0.30 s, 12.70 ms/token (loaded host); cold TTFT 2048 0.78 s, 8192 2.87 s. Parity 0 mismatches. Churn
+  coherent (0/5 identical to solo; first differences at tokens 24-69). Long check PASS: fresh 99,758 TTFT 63.2 s, needle
+  correct; resume (99,712 cached) TTFT 0.56-0.60 s, 200 steps, coherent; device-sampled resume 72.5 tok/s; fresh2 199,962
+  (99,712 cached) TTFT 129.8 s, needle correct. 0 preemptions, recompute 0, tracker on.
+- Margin for 1,8,32 after warm-up is **not measured**: if the 0x2180 untracked buffer is also there, the lowest buffer is about
+  0x176680 against the 0x175fc0 CB end = about 1.7 KB, below the 2 KB rule. 1,32 by the same estimate: about 0x179880, about
+  14.5 KB. Recommendation: serve 262144 with buckets 1,32 (subset of what passed) and check it in the root re-validation,
+  including a B=32 burst (served B=32 decode was not exercised in val13; only its warm-up ran).
