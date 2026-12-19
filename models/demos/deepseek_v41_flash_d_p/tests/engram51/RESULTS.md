@@ -1,3 +1,5 @@
+[Balanced routing and on-chip network experiments](LINKS.md)
+
 [Fast split lookup, both native profile orders and full-table measurements](ISSUE.md)
 
 [Controlled bottleneck experiments](STALLS.md)

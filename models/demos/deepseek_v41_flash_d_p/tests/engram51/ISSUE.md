@@ -1,5 +1,7 @@
 # Reducing the cost of a 5,120-token Engram lookup
 
+> Historical benchmark. The current fast option on a two-link Galaxy torus uses [balanced routing](LINKS.md). The harness preserves this earlier schedule as `direct_fast`.
+
 One Blackhole Galaxy has 32 chips. In SP32 × TP1 each chip owns 160 tokens and produces their complete embeddings. Each token needs eight rows for each of three n-gram lengths per layer. The lookup returns all 245,760 rows for layers 1 and 14 of Flash 1017. Every row is 256 values. The tables stay sharded by row across the Galaxy.
 
 A token ID is the integer identifying an input token. A hash selects a row for a group of neighboring tokens. The owner is the chip storing that row. The [split implementation](FLOW.md) shares token IDs, computes hashes and groups row requests by owner. One processor reads the requested rows from device memory while another sends packets of up to 13 rows. A receiver packs incoming rows into the tiled layout used by matrix multiplication. A **trace** records device commands for replay. The [packet experiment](STALLS.md) measured the penalty for *adding* packets. Here we keep the packet count fixed and reduce the work to submit each one.
@@ -13,7 +15,7 @@ lookup = EngramLookup(mesh, hasher, tables, 5120, direct=True, parallel=True,
                       pipeline=True, split_sender=True, fast=True)
 ```
 
-The harness calls this configuration `direct_fast`. Omit `fast=True` for `direct_flow`, the prior split control. Defaults, table placement, packet format and projection code are unchanged. Both paths use two links per direction and 89 active workers per chip.
+At the measured revision the harness calls this configuration `direct_fast`. Omit `fast=True` for `direct_flow`, the prior split control. Defaults, table placement, packet format and projection code are unchanged. Both paths use two links per direction and 89 active workers per chip.
 
 ## Measured device time
 
