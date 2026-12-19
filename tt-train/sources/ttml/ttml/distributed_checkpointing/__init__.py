@@ -19,12 +19,17 @@ saved beside the header. A load restores the scheduler and dataloader passed, an
 defaults to restoring them whenever any rank passes a scheduler or dataloader); see ``load`` and ``_train_state``.
 
 Under ``tt-run`` with several ranks (a mesh spread over hosts, or one mesh per host) ``save`` and ``load`` are
-collective: every rank of the world calls them at the same point, with the same directory and options (checked before
-anything is written or read); each writes and reads only the shards of the coordinates it holds, and rank 0 merges the
-ranks' parts into one ``index.json`` (``_coordinator``). A failure on any rank makes every rank raise the same error
-class. While a save or load runs, no other point-to-point MPI traffic may be outstanding between the ranks, and no
-other code may use the MPI tag ``DCP_TAG`` (``0x7DC0``) on the world communicator: the ranks' metadata travels under
-it. A single process is the group of one and takes the same path.
+collective: every rank of the current context calls them at the same point, with the same directory and options
+(checked before anything is written or read); each writes and reads only the shards of the coordinates it holds, and
+rank 0 merges the ranks' parts into one ``index.json`` (``_coordinator``). A failure on any rank makes every rank raise
+the same error class. When the world also holds ranks that do not train (the rollout ranks of an asynchronous GRPO
+run), ``ranks=`` lists the ranks of the current context that save or load, sorted and without repeats (a group of some
+but not all of them needs a job launched by mpirun, prterun or tt-run, and an MPI with ``MPI_Comm_create_from_group``):
+only they call it, every one of them with the same list, which holds the calling rank, and the others never hear of
+it. A listed rank must share its mesh with listed ranks only. The ranks exchange their metadata on a communicator of
+their own, so other MPI traffic between the same ranks never mixes with it. Per-rank state (the generators, a
+dataloader whose state differs between ranks) is keyed by the rank's position in that group, so a checkpoint resumes
+on any world ranks. A single process is the group of one and takes the same path.
 
 Every failure of ``save`` and ``load``, on one process as on many, is a ``CheckpointError`` or one of its subclasses
 (``MissingKeyError``, ``IncompleteCheckpointError``, ...). An error from outside this package (an ``OSError`` for a
@@ -65,7 +70,7 @@ from ._index import find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._load import LoadResult, load
 from ._save import SaveResult, save
-from ._train_state import capture_rng, read_train_state, restore_rng
+from ._train_state import read_train_state
 
 
 __all__ = [
@@ -86,7 +91,6 @@ __all__ = [
     "VersionError",
     "assign_canonical",
     "canonical_parameters",
-    "capture_rng",
     "find_latest",
     "is_complete",
     "iter_canonical",
@@ -94,7 +98,6 @@ __all__ = [
     "read_header",
     "read_index",
     "read_train_state",
-    "restore_rng",
     "save",
     "step_dir_name",
 ]
