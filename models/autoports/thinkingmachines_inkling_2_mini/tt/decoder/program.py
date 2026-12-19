@@ -245,6 +245,8 @@ def descriptor(
         early = {"INK_CTRL_STAGE", "INK_CTRL_BALANCE", "INK_CTRL_PRIORITY", "INK_CTRL_AHEAD"}
         compute_flags = [(k, v) for k, v in compute_flags if k not in early]
         compute_flags.append(controller_flag(w, variant))
+    if "INK_SIX_QKV" in variant and "INK_HALF_QKV" not in variant:
+        raise ValueError("Six-bit QKV leading terms need binary16 operands")
     if "INK_HALF_QKV" in variant or "half_qkv" in w:
         from .planes import validate_half
 

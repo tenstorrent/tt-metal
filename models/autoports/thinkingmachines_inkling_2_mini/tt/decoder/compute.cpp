@@ -115,8 +115,14 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
             unsigned off = j * 256 + i * 16;
 #ifdef INK_HALF_QKV
             if (qkv) {
+#ifdef INK_SIX_QKV
+                constexpr float low_scale = 0x1p-28f;
+#else
+                constexpr float low_scale = 0x1p-31f;
+#endif
                 save(
-                    dst + off, add(mul(read(src + off), splat(0x1p-21f)), mul(read(src + off + 512), splat(0x1p-31f))));
+                    dst + off,
+                    add(mul(read(src + off), splat(0x1p-21f)), mul(read(src + off + 512), splat(low_scale))));
                 continue;
             }
 #endif

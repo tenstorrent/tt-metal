@@ -1,4 +1,4 @@
-Current item: cancel the directional error in TP projection and expert sums | started 2026-12-18 23:55:45 UTC | next: quantify the effect on routing and on long contexts | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
+Current item: improve QKV accuracy with a shorter leading term | started 2026-12-18 23:58:33 UTC | next: quantify signed accumulation and prefix routing | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 330 completed jobs through 2026-12-18 23:45:32 UTC. Total 7.5214 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 336 completed jobs through 2026-12-18 23:58:27 UTC. Total 7.7356 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 23:47:05 UTC
+## Run cost at 2026-12-18 23:58:34 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$748.9327 API-equivalent · 1,399,960,214 tokens
+$765.1441 API-equivalent · 1,428,079,778 tokens
 
-8.4096 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.6010 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1390937799 | 1379989703 | 0 | 2702242 | 1393640041 | 747.6703 | 40.6099 |
+| gpt-6.3-astra | 1418998541 | 1407703829 | 0 | 2761064 | 1421759605 | 763.8818 | 41.5776 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
+| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 562418607 | 557881164 | 0 | 1010661 | 563429268 | 299.8784 | 8.4096 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 311707921 | 309306725 | 0 | 609794 | 312317715 | 167.3240 | 8.4004 |
+| main | 570998226 | 566350065 | 0 | 1029218 | 572027444 | 304.8940 | 8.6010 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 317822575 | 315305002 | 0 | 625099 | 318447674 | 171.2665 | 8.5905 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 283147302 | 280961741 | 0 | 604007 | 283751309 | 154.0295 | 8.2150 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 291119898 | 288834433 | 0 | 619465 | 291739363 | 158.5961 | 8.4059 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 119820104 | 118842864 | 0 | 286324 | 120106428 | 66.8080 | 4.2370 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.3791 |
-| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 125213977 | 124217120 | 0 | 295826 | 125509803 | 69.4947 | 4.4284 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.5829 |
+| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -273,8 +273,11 @@ $748.9327 API-equivalent · 1,399,960,214 tokens
 | isolate activation rounding at the first expert disagreement | 2141897 | 2125963 | 0 | 5875 | 2147772 | 1.2129 | 0.0173 |
 | attribute the gap to projections, attention, TP and convolutions | 20019896 | 19728935 | 0 | 30132 | 20050028 | 11.4245 | 0.0818 |
 | probe projection accuracy and cost against partial sum and operand width | 17913994 | 17830637 | 0 | 28470 | 17942464 | 8.9379 | 0.0567 |
-| parallelize the sixteen independent router sums | 11650152 | 11608020 | 0 | 14862 | 11665014 | 5.5747 | 0.0290 |
-| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
+| parallelize the sixteen independent router sums | 11650152 | 11608020 | 0 | 14862 | 11665014 | 5.5747 | 0.0291 |
+| profile the local masked decoder with 786432-token capacity | 15612492 | 15384829 | 0 | 26455 | 15638947 | 9.0334 | 0.1132 |
+| measure the precision boundary for a 1M pool | 3903179 | 3852927 | 0 | 11513 | 3914692 | 2.4037 | 0.0311 |
+| cancel the directional error in TP projection and expert sums | 8545071 | 8476370 | 0 | 20854 | 8565925 | 4.7743 | 0.0470 |
+| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
 
 <!-- /measured-costs -->
 
@@ -2713,3 +2716,18 @@ bfa10633580 (0.023 device h) decomposed the first SWE margin change using local 
 Measured the error relative to the exact FP64 product on the actual stored inputs and BF16 weights, with the same comparison on the reference's original inputs. At visits 0 through 3 the projection mean errors were all positive, +3.638, +3.677, +3.929, +3.790 ppm of output RMS. Overall RMS relative errors 4.354, 4.282, 4.501, 4.289 ppm. CPU means <0.001 ppm in magnitude, RMS 0.242–0.257 ppm. The complete expert result also has a large positive component (+2.455, +2.521 and +2.439 ppm in the first three visits). This direction predicts a negative shift in the sensitive margin via the derivative. CPU analysis 0.013 h.
 
 Sign trial, estimate 0.06 agent h and 0.05 device h. Multiply each odd TP rank's WO and W2 shards by −1 on upload. Replace the first two adds with subtraction, leaving the tree, mathematical product and DRAM floor unchanged. No extra multiply or synchronization in a forward pass. Equal directional bias would cancel. The visit 1 projection would have 2.194 ppm scatter left if that were the only change. Expect near-neutral speed and a smaller signed error. Check both ordinary and vector summation, wide against decode and against FP32. The active dense path uses local masks and four partial accumulators, which can also reduce the original expanded-bank bias.
+
+#### High and low projection terms
+
+At bec9b4b46c3 (.0061 h), QKV RMS errors in ppm against FP64 from the original FP32 inputs were as follows. Four vs eight denotes independent accumulation groups, not the number of masked lanes (eight throughout).
+
+| Visit | 10 fraction bits, four | 6 bits, four | 6 bits, eight | Four, high HiFi4 / HiFi2 µs |
+|---:|---:|---:|---:|---:|
+| 0 | 3.142 | .664 | .433 | 83.82 / 84.06 |
+| 5 | 3.112 | .666 | .474 | 82.58 / 82.57 |
+| 18 | 2.798 | .576 | .395 | 82.72 / 83.03 |
+| 47 | 3.466 | .782 | .483 | 83.51 / 82.57 |
+
+The six-bit HiFi2 high products were bitwise identical for both group counts. The saved 13.65 µs of matrix arithmetic did not shorten the critical path, so leave HiFi4 on. Try this split in the existing four-group kernels, using a single RNE step to prevent double rounding. Scale the low word by 8192 here (65536 in the microfixture) to cover any residual up to 4 given the 648 normalized activation bound. The high-product scale stays 2²¹ and the low product scale becomes 2²⁸. Expect QKV error below one ppm on real activations and near-neutral speed. Budget .045 agent hours and .05 device hours. Compare to the other signed trial before adding any schedule improvements.
+
+All six TRISC compilations for wide and decoder passed with opposite TP signs, six-bit leading operands and local controller, QKV and WO masks. Job 74228b32e23 (.0518 h) established bitwise equivalence for the nine-option wide schedule on individual rows through 1M by repeated pages, across B1 and B16, and on actual unaligned and resumed segments (32765+2039, 32768+2048) in both attention types. The combined experiment exited nonzero when two later diagnostic sets including the tiled bias operation diverged. Those sets remain excluded.

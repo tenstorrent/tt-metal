@@ -13,7 +13,17 @@ inline vuint16m2_t projection_half(Vec x) {
     auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
     auto scaled = __riscv_vsub_vx_u32m4(mag, bias, lanes);
     scaled = __riscv_vmerge_vxm_u32m4(scaled, 0, tiny, lanes);
-    auto value = __riscv_vnclipu_wx_u16m2(scaled, 13, __RISCV_VXRM_RNE, lanes);
+#ifdef INK_SIX_QKV
+    // Round directly to six fraction bits. Rounding to binary16 first
+    // would misround values on either side of an exact midpoint.
+    constexpr unsigned padding = Shift == 6 ? 4 : 0;
+#else
+    constexpr unsigned padding = 0;
+#endif
+    auto value = __riscv_vnclipu_wx_u16m2(scaled, 13 + padding, __RISCV_VXRM_RNE, lanes);
+    if constexpr (padding > 0) {
+        value = __riscv_vsll_vx_u16m2(value, padding, lanes);
+    }
     auto sign = __riscv_vand_vx_u16m2(__riscv_vnsrl_wx_u16m2(bits, 16, lanes), 0x8000, lanes);
     return __riscv_vor_vv_u16m2(value, sign, lanes);
 }
@@ -27,6 +37,12 @@ static __attribute__((noinline)) void save_projection(uint16_t* dst, Vec x, bool
     y = __riscv_vmerge_vxm_u32m4(y, 0, __riscv_vmseq_vx_u32m4_b8(mag, 0, lanes), lanes);
     auto sign = __riscv_vsll_vx_u32m4(__riscv_vand_vx_u32m4(bits, 0x8000, lanes), 16, lanes);
     auto rounded = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vor_vv_u32m4(y, sign, lanes));
+#ifdef INK_SIX_QKV
+    // The largest possible input is below 650. The maximum residual
+    // before scaling is 4, leaving an exponent of headroom.
+    auto low = projection_half<13>(sub(x, rounded));
+#else
     auto low = projection_half<16>(sub(x, rounded));
+#endif
     __riscv_vse16_v_u16m2(dst + (tile ? 512 : width), low, lanes);
 }

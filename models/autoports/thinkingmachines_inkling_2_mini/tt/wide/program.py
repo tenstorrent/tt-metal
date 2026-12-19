@@ -71,6 +71,8 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         )
         cargs.append((c, args))
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
+    if "INK_SIX_QKV" in variant and "INK_HALF_QKV" not in variant:
+        raise ValueError("Six-bit QKV leading terms need binary16 operands")
     if "INK_HALF_QKV" in variant or "half_qkv" in w:
         from ..decoder.planes import validate_half
 

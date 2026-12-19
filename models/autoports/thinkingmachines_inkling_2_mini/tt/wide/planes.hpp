@@ -18,7 +18,13 @@ inline void combine(DataflowBuffer& pair, DataflowBuffer& out, unsigned tiles) {
     for (unsigned j = 0; j < tiles * 1024; j += lanes) {
 #ifdef INK_HALF_QKV
         if constexpr (QKV) {
-            save(dst + j, add(mul(read(src + j), splat(0x1p-21f)), mul(read(src + j + tiles * 1024), splat(0x1p-31f))));
+#ifdef INK_SIX_QKV
+            constexpr float low_scale = 0x1p-28f;
+#else
+            constexpr float low_scale = 0x1p-31f;
+#endif
+            save(
+                dst + j, add(mul(read(src + j), splat(0x1p-21f)), mul(read(src + j + tiles * 1024), splat(low_scale))));
             continue;
         }
 #endif
