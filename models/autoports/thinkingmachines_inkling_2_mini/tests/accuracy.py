@@ -41,6 +41,8 @@ def measure(model, kv, args, pages):
                 **history.inputs([begin], [end], [user]),
             )
             assert out.shape == (1, 1, VOCAB)
+            if hi - lo >= 16384 and ((end - lo) % 16384 == 0 or end == hi):
+                print("cold prefill", end, "of", hi, flush=True)
         return out[0, 0].clone()
 
     def decode(ids, pos, history):
@@ -103,6 +105,12 @@ def measure(model, kv, args, pages):
             partial = ids.clone()
             partial[:boundary] = 0
             resumed = prefill(partial, boundary, boundary + 17, history, 0)
+            # Logits for this append predict the token after its last
+            # input. Compare before issuing the second append so stale
+            # rows cannot be hidden by a correct terminal projection.
+            index = boundary + 16 - int(wanted[0])
+            assert 0 <= index < len(wanted) and int(wanted[index]) == boundary + 16
+            torch.testing.assert_close(candidate[index], resumed, rtol=0, atol=0)
             final = prefill(partial, boundary + 17, end, history, 0)
             print(
                 name,

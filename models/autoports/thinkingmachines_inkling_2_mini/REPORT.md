@@ -1,4 +1,4 @@
-Current item: compare long reasoning at two expert and two cache boundaries | started 2026-12-19 04:06:07 UTC | next: profile precise output projections and late attention | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: make long adapter progress visible and check the first resumed segment | started 2026-12-19 04:11:22 UTC | next: read the integrated speed and first expert schedules | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2668,3 +2668,24 @@ Device .1297 h including capture, five full checks and replays. All 12 prefill w
 The 32K matched continuation has 12 top-1 differences from fp32 including nine in the first full bucket. The 2.75 percentage-point gap vs short exceeds the two-point goal, although reversing the fp32 expert summation alone gave 13 differences. Leave the original comparison in effect. Model-written SWE tokens differed at 0/67, 1/512 and 2/512 including the two independent longer continuations.
 
 **Boundary measurements.** Compare 6/12 ordered visits with 18 expanded KV visits, and six ordered visits with 12 expanded. Same long reasoning reference, independent prompts and recorded sets. One ordered bank fewer could save up to 12.5 ms at 128 at the cost of more early set changes. Target a balanced trade on both prompts. Estimate .02 h setup and .094 device h based on 713dae6cc26. Compare to the 12/12 adapter above.
+
+### Resident late attention at 7890db3d4fa
+
+Device .0213 h. All eight output comparisons exact, including an unaligned 2039-row continuation at 32765 on both visits. Both sides used fixed dynamic reductions and Q28 tau. Six complete-page cases below are successive traced milliseconds. The baseline also omits dense-page specialization.
+
+| Visit | Start | Rows | Resident | Original | Saved |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 4096 | 6.7597 | 9.4397 | 2.6801 |
+| 0 | 4096 | 2048 | 3.4740 | 4.8140 | 1.3400 |
+| 0 | 32768 | 2048 | 3.4865 | 4.8223 | 1.3358 |
+| 5 | 0 | 4096 | 10.4343 | 20.0687 | 9.6344 |
+| 5 | 4096 | 2048 | 6.8082 | 16.4859 | 9.6777 |
+| 5 | 32768 | 2048 | 18.3073 | 87.0226 | 68.7154 |
+
+**Compact decoding.** In 72e789bd457, 32K global visits cost 567.41 µs compact vs 351.09 expanded. Four such visits and 20 local ones add 1.36 ms, including read and conversion differences. Check compiled instructions for waste before a candidate change. Estimate .035 h CPU and .035 h device if promising.
+
+**Physical late attention.** a39e15b78f1, .0118 device h. At 1048064 plus 512 rows the last global visit took 105.417 ms vs 645.457 ms. All words matched using dynamic packed metadata and 8192 physical page addresses filled with repeated history. Shared KV traffic was 17.177 GB per chip vs 51.530 GB, floors 33.58/100.68 ms. This checks the kernel and address range only. Retain the late specialization if the model path stays exact.
+
+**Compiled correction loop.** The PACK image for 64-word carry groups contains contiguous 16-bit and byte loads, mask and shift, add, compare, widening multiply-add, select and store. No spills. Both vector-type switches are needed for the widening operation as written. Replacing it with extension and multiply-add requires another eight vector beats to save two scalar instructions, so skip that change. Actual .020 h including native compilation. The larger opportunity is to reduce how many banks require expansion at fixed capacity, subject to both accuracy controls above.
+
+**Long adapter progress.** Estimated .02 h. A 524749-token cold replay uses 8451 physical pages across two users, within 9232. Printing progress only after the full resumed comparison would look idle for much longer than the watchdog. Emit progress for each 16384 completed cold tokens and extend the existing final-logit comparison to the intermediate 17-token append too. This path runs outside serving. No change to the watchdog.
