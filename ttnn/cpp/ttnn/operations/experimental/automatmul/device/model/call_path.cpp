@@ -40,7 +40,9 @@
 
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "clock.hpp"
 #include "cost_bands_internal.hpp"
+#include "noc.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -93,7 +95,10 @@ CallPlan plan_call(
         // walk is skipped (unbounded) where the planner's kept rule can override a BANDS pick by a 2D plan regardless of
         // its price, and for a UNARY activation (plan_call's two routes)
         const uint32_t out_N = hw::is_pair(epi.act) ? w.N / 2 : w.N;
-        const double after = rm_after_us(M, out_N, epi.odt);
+        // NAT21: to_layout's price at the clock of the plan it follows: the native plan's here (the bound; the tiled
+        // plan's own below)
+        const uint32_t cores_all = w.gx * w.gy;
+        double after = rm_after_us(M, out_N, epi.odt, cores_all, clk::F_MAX);
         std::optional<CallPlan> native;
         try {
             CostEpi e = epi;
@@ -116,6 +121,9 @@ CallPlan plan_call(
                 tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
             }
         } catch (const std::invalid_argument&) {  // (no tiled plan under the bound, or none at all)
+        }
+        if (tiled) {
+            after = rm_after_us(M, out_N, epi.odt, cores_all, plan_clock(tiled->plan));
         }
         if (native && (!tiled || native->plan.t_us <= (tiled->plan.t_us + after) * (1.0 + 1e-12))) {
             return *native;
@@ -160,6 +168,58 @@ double plan_clock(const PlanC& p) {
         }
     }
     return clk::price_clock();
+}
+
+namespace {
+// pack_untilize_block's untilize of n tiles (bf16, block_ct_dim 8), AICLK cycles: TL_U_INIT + n TL_U_TILE. Measured:
+// Galaxy 296287 ttnn.to_layout zones, per core TRISC_2 end less NCRISC (reader) end, the same on all 64 cores to +-6:
+// 128 tiles 10696-10708 (m2048), 64 tiles 5548-5557 (dt_up): 80.4 a tile, 406 the call
+constexpr double TL_U_INIT = 406.0, TL_U_TILE = 80.4;
+// a lone DRAM page's round trip (us; L_PAGE_DRAM of cost1d / cost2d), a page read's issue (astream_out's
+// C_PG_ISSUE_DRAM), a page write's issue and an acked DRAM write's round trip (cost2d C_WPG / RTT_W_DRAM_CYC)
+constexpr double TL_L_PAGE_US = 0.43, TL_C_RD = 34.2, TL_C_WPG = 48.0, TL_RTT_W = 389.0;
+// dispatch.hpp DISP_ONE_CYC's notify (770) and launch (280) parts (TRC, DESIGN 2.18)
+constexpr double TL_GAP_CYC = 770.0 + 280.0;
+}  // namespace
+
+double rm_after_us(uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz) {
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;  // bytes per datum
+    const double tile_b = 1024.0 * ob;
+    const int64_t wt = (int64_t(out_N) + 31) / 32, ht = (int64_t(M) + 31) / 32;
+    const int64_t nc = std::max<int64_t>(1, cores);
+    const bool aligned = M % 32 == 0 && out_N % 32 == 0;
+    int64_t units = ht, tpc = wt;  // work units and tiles per unit (main split: whole tile rows)
+    if (aligned && ht == 1 && wt > 1) {  // build_column_parallel (split_work_to_cores over the tiles)
+        units = std::min(nc, wt);
+        tpc = (wt + units - 1) / units;
+    } else if (aligned && wt > 1 && ht < nc) {  // build_2d_column when choose_2d_ncol >= 2
+        int64_t ncol = 1;
+        for (int64_t d = 2; d <= std::min(nc / ht, wt); ++d) {
+            if (wt % d == 0) {
+                ncol = d;
+            }
+        }
+        if (ncol >= 2) {
+            units = ht * ncol;
+            tpc = wt / ncol;
+        }
+    }
+    const int64_t used = std::min(nc, units), per_core = (units + used - 1) / used;
+    // one core's chain outside the shared DRAM: the first page's round trip, its untilize, the last write's ack; and
+    // its own issue (the reader's page issues, the writer's 32 row writes). The DRAM part: the cores' phases drift apart
+    // (Galaxy 296287 to_layout zones: reads end 8-73 k cycles apart, writes start as each core's untilize ends), so the
+    // reads' doors, the writes' doors and the channel's bytes (reads and writes on one GDDR channel) bind as totals
+    const double chunk = double(tpc) * 32.0 * ob;
+    const double rd_door = double(units * tpc) / 8.0 * noc::door_read_cycles(tile_b, f_ghz, 4);
+    const double wr_door = double(units * 32) / 8.0 * noc::wr_door_cyc(chunk);
+    const double chan = 2.0 * double(units * tpc) * tile_b / 8.0 / noc::ch_bclk(f_ghz);
+    const double own = double(per_core) * (double(tpc) * TL_C_RD + 32.0 * TL_C_WPG);
+    const double un = TL_U_INIT + double(tpc) * TL_U_TILE;
+    const double cyc = TL_L_PAGE_US * f_ghz * 1e3 + double(per_core) * un + TL_RTT_W +
+                       std::max({own, rd_door, wr_door, chan});
+    // the launch between the two programs: the previous program's done notify and this one's launch message (dispatch
+    // TRC: notify 770 + launch 280 dispatch-core cycles; its configuration and binaries go out while the matmul runs)
+    return (cyc + TL_GAP_CYC) / (f_ghz * 1e3);
 }
 
 double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz) {

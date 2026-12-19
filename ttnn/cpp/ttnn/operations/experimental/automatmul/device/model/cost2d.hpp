@@ -224,6 +224,16 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
 // banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
 // perm: the writer's AMM_OUT_PERM_WB column map: every tile its own run (Nt requests of 32 datums per row)
 double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm);
+// NAT21 (DESIGN.md 2.82 "Price"): a request's share of the busiest GDDR bank, ns, when the writing regions' first tile
+// rows are in flight together (2D: one per block row; 1D 1): each datum row's page (one row of a bank pair per 8 KB)
+// split in its segments (perm: one per tile; else per column block), counted per GDDR bank (noc::gddr::touched). A bank
+// holding two or more rows serves each of its requests in a full row cycle (noc::gddr::t_conf_ns: ACT, write, recovery,
+// precharge); a bank with one row only its bursts. The largest of the busiest such bank's total and the channel's
+// bursts, over the requests. Measured: Galaxy 296287 dt_up (11 regions, 64 B) 4.02 ns a request a door (3.26 AICLK
+// cycles at ~0.81 GHz, saturated 32 k cycles) against 3.68 here; 296146 m2048's chunk (10 regions) 4.35 against 4.05:
+// the busiest bank's share sets the ratio (1.08 measured, 1.10 here); il_head (1 region: one row per bank) writes its
+// 7760 requests a door within the tiled tail + 3.4 us (bursts only)
+double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm);
 // the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
 inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
 

@@ -1637,13 +1637,68 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
     return noc::wr_door_cyc(seg_bytes) + door_loc_cyc(seg_bytes, regions, true, f);
 }
-double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
+double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm) {
+    // (memo: the planner prices the same output geometry at every candidate's clock)
+    using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
+    static thread_local std::map<Key, double> memo;
+    const Key key{rows, Nt, pcn, int64_t(ob * 64.0), regions, perm};
+    if (const auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    const int64_t mt = internal::cdiv(rows, int64_t(32)), reg = std::max<int64_t>(1, std::min(regions, mt));
+    const int64_t pcm = internal::cdiv(mt, reg);
+    const uint64_t rowb = uint64_t(Nt) * 32 * uint64_t(ob);  // a datum row's page (Nt x 32 datums; 64 B multiple)
+    // the segments of one datum row: perm, one per tile (32 datums); else one per column block of pcn tiles
+    std::vector<std::pair<uint64_t, uint32_t>> segs;
     if (perm) {
-        return double(internal::cdiv(rows, int64_t(8))) * double(Nt) * rm_door_seg_cycles(32.0 * ob, regions, f);
+        for (int64_t n = 0; n < Nt; ++n) {
+            segs.emplace_back(uint64_t(n) * 32 * uint64_t(ob), uint32_t(32.0 * ob));
+        }
+    } else {
+        for (int64_t c0 = 0; c0 < Nt; c0 += pcn) {
+            segs.emplace_back(uint64_t(c0) * 32 * uint64_t(ob), uint32_t(double(std::min(pcn, Nt - c0) * 32) * ob));
+        }
+    }
+    std::array<double, 16> busy{};
+    std::array<std::set<uint32_t>, 16> rws;
+    double bus = 0, n = 0;
+    for (int64_t r = 0; r < reg; ++r) {
+        const int64_t t = r * pcm;  // the region's first tile row: its rows of bank 0 are pages 4 t .. 4 t + 3
+        for (int64_t j = 0; j < 4; ++j) {
+            const uint64_t base = uint64_t(4 * t + j) * rowb;
+            for (const auto& [off, by] : segs) {
+                const auto br = noc::gddr::touched(base + off, by);
+                for (int b = 0; b < 16; ++b) {
+                    if ((br.mask >> b) & 1) {
+                        busy[b] += noc::gddr::t_conf_ns(by, true);
+                        rws[b].insert(br.row[b]);
+                    }
+                }
+                bus += noc::gddr::t_bus_ns(by);
+                n += 1.0;
+            }
+        }
+    }
+    double worst = bus;
+    for (int b = 0; b < 16; ++b) {
+        if (rws[b].size() >= 2) {
+            worst = std::max(worst, busy[b]);
+        }
+    }
+    const double v = n > 0 ? worst / n : 0.0;
+    memo.emplace(key, v);
+    return v;
+}
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
+    // NAT21: each request's door time is at least its share of the busiest GDDR bank's row cycles (rm_bank_conflict_ns)
+    const double gd = rm_bank_conflict_ns(rows, Nt, pcn, ob, regions, perm) * f;
+    if (perm) {
+        return double(internal::cdiv(rows, int64_t(8))) * double(Nt) *
+               std::max(rm_door_seg_cycles(32.0 * ob, regions, f), gd);
     }
     const int64_t nbx = internal::cdiv(Nt, pcn), wl = Nt - (nbx - 1) * pcn;
-    const double per_row = double(nbx - 1) * rm_door_seg_cycles(double(pcn * 32) * ob, regions, f) +
-                           rm_door_seg_cycles(double(wl * 32) * ob, regions, f);
+    const double per_row = double(nbx - 1) * std::max(rm_door_seg_cycles(double(pcn * 32) * ob, regions, f), gd) +
+                           std::max(rm_door_seg_cycles(double(wl * 32) * ob, regions, f), gd);
     return double(internal::cdiv(rows, int64_t(8))) * per_row;
 }
 
@@ -3383,6 +3438,18 @@ namespace {
 // soon as the sender's own slot frees, so the own-slot loop is a plain cycle (no skip orbit).
 // T = each chain's first block + its middle blocks at its period + its last interval (max-plus over the chains), the
 // last block's compute and the writer's tail.
+// NAT21 (DESIGN.md 2.82 "Price"): a row-major output's doors from the first written unit when they bind (out_door more
+// than one writer's own issue, ns units of w each): the router input-port round robin (noc::rr_shares, the saturated
+// parking lot) serves the writer that merges last least, so its first unit completes only as the doors drain and its
+// other ns - 1 units then run at its own issue (their door share, out_door / (ns cores) each, already in out_door).
+// Galaxy 296287 dt_up (11 x 10 writers, 3 units): east writers' first unit 42-51 k cycles against 10-12 k issue, the
+// next two 12 k each, the last writer done at 190.7 k (this term: 188.6 k from the first write at 111.5 k)
+double rm_door_tail(const Blk& b, double ns) {
+    if (!b.rm || b.out_door <= ns * b.w) {
+        return b.out_door;
+    }
+    return b.out_door + (ns - 1.0) * std::max(0.0, b.w - b.out_door / (ns * std::max(1.0, double(b.cores))));
+}
 struct SimpleOut {
     double span, lam, fill, rho, busy0, c_last, exp0, exp1;  // exp0 / exp1: compute's waits on the in0 / in1 chains
     int bind;  // the binding loop (0: compute)
@@ -3685,7 +3752,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     wr = std::max(wr, avail(ns - 1) + b.w);
     double span = std::max({wr, c_last, avail(ns - 1)});
     if (b.out_door > 0.0) {
-        span = std::max(span, last_start + per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door);
+        span = std::max(span, last_start + per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + rm_door_tail(b, ns));
     }
     span += b.fence;  // KRN: the posted writes' fence after the last page
     // the in0 read duty (IN0_CONC): the rows' stream busy time over the stream's span
@@ -3751,7 +3818,7 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0));
     double tail = std::max(ns * (nsc * mth + b.rm_u) + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
     if (b.out_door > 0.0) {
-        tail = std::max(tail, per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door - tb - rl);
+        tail = std::max(tail, per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + rm_door_tail(b, ns) - tb - rl);
     }
     return c_last + std::max(0.0, tail) + b.fence;  // KRN: the fence, as the prices add it
 }

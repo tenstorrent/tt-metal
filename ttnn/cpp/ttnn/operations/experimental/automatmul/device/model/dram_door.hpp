@@ -94,6 +94,10 @@ std::vector<DoorStream> il_door_streams(uint32_t page_bytes, int Nt, int bank, i
 // row, the rows dealt round robin over the banks a request of `bytes` can start in (16 banks below 512 B, else the 8
 // BG0 pairs) with the next 128 KB row set after each round. Cycles at f GHz.
 double rows_locality_cycles(uint32_t bytes, int n_rows, bool write, double f_ghz);
+// NAT21: one request's words on the channel (ns) and the ACT -> ACT of one bank across two conflicting requests (ns),
+// the T_conf above (exported for the row-major writes' busiest-bank term, cost2d::rm_bank_conflict_ns)
+double t_bus_ns(uint32_t bytes);
+double t_conf_ns(uint32_t bytes, bool write);
 // Read <-> write turnaround when a fraction mix of a door's consecutive services change direction, ns per request:
 // write -> read waits WL + tBURST + tWTR after the last write burst (datasheet); read -> write is bounded below by 0
 // (tRTW needs the controller's CL, not documented). Not part of door_locality (the Rambus queue batches by direction).

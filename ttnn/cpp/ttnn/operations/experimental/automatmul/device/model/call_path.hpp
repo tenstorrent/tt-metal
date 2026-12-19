@@ -85,12 +85,20 @@ inline double conversion_us(double in_bytes, double out_bytes) {
     }
     return s;
 }
-// NAT13: ttnn's to_layout(ROW_MAJOR) of the [M, out_N] output (the row-major call's tiled route): one conversion op
-// over the bytes it reads and writes, as every conversion route
-inline double rm_after_us(uint32_t M, uint32_t out_N, Dt odt) {
-    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
-    return conversion_us(2.0 * double(M) * double(out_N) * ob, 0.0);
-}
+// NAT21 (DESIGN.md 2.82 "Price"; was NAT13's conversion_us over the bytes): ttnn's to_layout(ROW_MAJOR) of the
+// [M, out_N] interleaved output (the row-major call's tiled route) priced as its program: ttnn::untilize's codegen
+// factory (untilize_codegen_program_factory.cpp; bf16 / bf8, 32x32 tiles, interleaved; the native factories for
+// fp32 are priced the same way). Its work units: one tile row split into ncol column blocks (build_2d_column, ncol the
+// largest divisor of the tile width <= cores / tile rows), a single tile row over the cores (build_column_parallel), or
+// whole tile rows round robin (build_main_split / build_with_unpadding). Each unit: the reader issues its tiles and
+// waits for all (one batch), the compute untilizes them (pack_untilize_block: TL_U_INIT + TL_U_TILE per tile), the
+// writer posts 32 row chunks and waits for their acks. Every core holds one unit in all the cells (64-110 cores), so
+// the phases run one after the other on every core and their DRAM traffic shares the doors: each phase is the larger of
+// one core's own chain and the busiest door's total (reads noc::door_read_cycles, writes noc::wr_door_cyc with its
+// per-request floor). More units per core pipeline through the double-buffered CBs at the slowest phase. At f_ghz, the
+// clock of the plan it follows (the firmware's 1 ms DVFS loop, as unary_after_us), plus the conversion op's traced
+// fixed CONV_FIXED_US.
+double rm_after_us(uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz);
 // NAT13: ttnn.unary_chain of a UNARY op over the [M, N] output (tt-metal's unary program: every worker core of the
 // grid, its tiles round robin): the conversion op's bytes (read and write, cost::conversion_us) against its compute,
 // the op's measured SFPU cycles per tile (hw::unary_table) plus the unpack (copy) and pack per tile, the per-core
