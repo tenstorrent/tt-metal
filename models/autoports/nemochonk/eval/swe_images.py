@@ -6,6 +6,9 @@ import re
 
 STOCK = "nemochonk-swebench-4.1.0"
 QUALIFIED = STOCK + "-astra-r1"
+REPAIRED = STOCK + "-astra-r2"
+# Pin the full r2 candidate set before taking any task subset. See SWE100.md.
+REPAIRED_SHA = "b549b9c080165e1e81abe11880a0b33275fec96f7ebffddbe21882be61407157"
 
 
 def require(condition, reason):
@@ -17,13 +20,18 @@ def image_id(value):
     return re.fullmatch("sha256:[0-9a-f]{64}", value or "") is not None
 
 
-def tagged(name):
+def tagged(name, tag=QUALIFIED):
     require(name.endswith(":" + STOCK), f"Unexpected stock tag in {name}")
-    return name.rsplit(":", 1)[0] + ":" + QUALIFIED
+    require(tag in (QUALIFIED, REPAIRED), "Unexpected image tag")
+    return name.rsplit(":", 1)[0] + ":" + tag
 
 
 def verify_evidence(images, rows, revision, parquet_sha, spec_for):
-    require(images["tag"] == QUALIFIED, "Unexpected image tag")
+    tag = images["tag"]
+    require(tag in (QUALIFIED, REPAIRED), "Unexpected image tag")
+    if tag == REPAIRED:
+        canonical = json.dumps(images, sort_keys=True, separators=(",", ":")).encode()
+        require(hashlib.sha256(canonical).hexdigest() == REPAIRED_SHA, "Unknown r2 image inventory")
     require(images["dataset_revision"] == revision and images["parquet_sha256"] == parquet_sha, "Wrong dataset")
     require(image_id(images["base_id"]), "Missing local base digest")
     selected = {}
@@ -39,7 +47,7 @@ def verify_evidence(images, rows, revision, parquet_sha, spec_for):
             ("instance", spec.instance_image_key, spec.install_repo_script),
         ):
             build = record[key]
-            alias = tagged(name)
+            alias = tagged(name, tag)
             require(build["name"] == alias, f"Unexpected image for {item}")
             require(image_id(build["id"]), f"Invalid digest for {alias}")
             require(refs.setdefault(alias, build["id"]) == build["id"], f"Conflicting digests for {alias}")
@@ -83,6 +91,16 @@ def check_local(images, lookup=None):
             require(
                 len(current) > len(parent) and current[: len(parent)] == parent, f"Bad ancestry for {build['name']}"
             )
+            if images["tag"] == REPAIRED:
+                previous_name = build["name"].rsplit(":", 1)[0] + ":" + QUALIFIED
+                repair = build.get("repair")
+                if repair is None:
+                    layers(previous_name, build["id"])
+                else:
+                    require(name == "instance", "Unexpected r2 environment replacement")
+                    require(repair["parent_id"] != build["id"], "No change from r1")
+                    previous = layers(previous_name, repair["parent_id"])
+                    require(len(previous) > len(parent) and current[: len(previous)] == previous, "Wrong r1 parent")
             parent = current
 
 
@@ -91,7 +109,8 @@ def check_run(output, manifest, lookup=None):
     if manifest["image_tag"] == STOCK:
         require(evidence is None, "Unexpected private image evidence in stock run")
         return
-    require(evidence and manifest["image_tag"] == evidence["tag"] == QUALIFIED, "Missing image evidence")
+    tag = manifest["image_tag"]
+    require(evidence and tag == evidence["tag"] and tag in (QUALIFIED, REPAIRED), "Missing image evidence")
     rows = json.loads((output / "agent_dataset/test.json").read_text())
     expected = [t["id"] for t in manifest["tasks"]]
     require(list(evidence["tasks"]) == expected, "Image evidence covers a different task list")
@@ -105,5 +124,5 @@ def check_run(output, manifest, lookup=None):
     ):
         args = manifest[command]
         for flag in flags:
-            require(args.count(flag) == 1 and args[args.index(flag) + 1] == QUALIFIED, "Inconsistent harness tag")
+            require(args.count(flag) == 1 and args[args.index(flag) + 1] == tag, "Inconsistent harness tag")
     check_local(evidence, lookup)

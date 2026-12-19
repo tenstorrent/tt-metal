@@ -104,7 +104,7 @@ def command(a):
                     "--swe-workers",
                     "12",
                     "--swe-images",
-                    str(harness / "swe100-astra-r1.json"),
+                    str(harness / "repair-r2" / "swe100-astra-r2.json"),
                 ]
         return "evaluate", args
 

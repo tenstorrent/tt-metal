@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from swe_images import QUALIFIED, STOCK, image_id, require
+from swe_images import QUALIFIED, REPAIRED, STOCK, image_id, require
 
 
 def load(path):
@@ -19,12 +19,12 @@ def load(path):
     return json.loads(path.read_text(), object_pairs_hook=unique)
 
 
-def classify(task, record):
+def classify(task, record, expected_tag=QUALIFIED):
     kind, state, evidence = "stock", "stock_selected", []
     for stage in ("env", "instance"):
         build = record[stage]
         repo, sep, tag = build["name"].rpartition(":")
-        require(sep and tag == QUALIFIED and image_id(build["id"]), f"Invalid {stage} image for {task}")
+        require(sep and tag == expected_tag and image_id(build["id"]), f"Invalid {stage} image for {task}")
         expected = repo.startswith("sweb.env.py.x86_64.") if stage == "env" else repo == f"sweb.eval.x86_64.{task}"
         require(expected, f"Unexpected {stage} name for {task}")
         if build["source"] == f"{repo}:{STOCK}":
@@ -44,6 +44,11 @@ def classify(task, record):
             state = "stock_smoke_failed"
             rejected = build["rejected_stock"]
             entry["failed_import"] = {key: rejected[key] for key in ("source", "id", "failures", "smoke_sha")}
+        if "repair" in build:
+            require(expected_tag == REPAIRED and stage == "instance", f"Unexpected repair for {task}")
+            entry["repair"] = build["repair"]
+            if state == "stock_unavailable":
+                state = "stock_test_setup_failed"
         if "runtime_override" in build:
             kind = "runtime_override"
             entry["runtime_override"] = build["runtime_override"]
@@ -69,12 +74,12 @@ def verify_rows(tasks, summary):
 
 def compare(images, summary=None):
     tasks = images["tasks"]
-    require(images["tag"] == QUALIFIED and tasks, "Expected a nonempty qualified image inventory")
+    require(images["tag"] in (QUALIFIED, REPAIRED) and tasks, "Expected a nonempty qualified image inventory")
     scored = verify_rows(tasks, summary) if summary is not None else {}
     groups = {"stock": [], "setup_only": [], "runtime_override": []}
     exceptions = {}
     for task, record in tasks.items():
-        group, status, evidence = classify(task, record)
+        group, status, evidence = classify(task, record, images["tag"])
         groups[group].append(task)
         if group != "stock":
             outcome = scored.get(task)
@@ -124,7 +129,10 @@ def review(path):
         return compare(load(path))
     manifest = load(path / "manifest.json")
     images = manifest["image_evidence"]
-    require(manifest["image_tag"] == QUALIFIED and images, "Expected a qualified run with frozen evidence")
+    require(
+        images and manifest["image_tag"] == images["tag"] and images["tag"] in (QUALIFIED, REPAIRED),
+        "Expected a qualified run with frozen evidence",
+    )
     require(list(images["tasks"]) == [t["id"] for t in manifest["tasks"]], "Evaluation task order changed")
     for key in ("dataset_revision", "parquet_sha256"):
         require(images[key] == manifest[key], "Evaluation dataset differs from frozen evidence")

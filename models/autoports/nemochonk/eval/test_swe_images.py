@@ -151,6 +151,33 @@ class Images(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stock digest"):
             failed_smoke(self.root, original, evidence)
 
+    def test_repaired_inventory_requires_original_digests_and_exact_layer_parent(self):
+        self.verify()
+        publish(self.images, self.registry.get, create=True)
+        self.images["tag"] = swe_images.REPAIRED
+        build = self.task["instance"]
+        previous = self.registry[build["name"]]
+        repaired = LocalImage(4, ["base", "env", "instance", "dependencies"], self.registry)
+        self.registry["nemochonk-astra-diag-demo:deps"] = repaired
+        build.update(id=repaired.id, source="nemochonk-astra-diag-demo:deps", repair=dict(parent_id=previous.id))
+        for key, name in self.source.items():
+            self.task[key]["name"] = swe_images.tagged(name, swe_images.REPAIRED)
+        with self.assertRaisesRegex(ValueError, "Unknown r2"):
+            self.verify()
+        canonical = json.dumps(self.images, sort_keys=True, separators=(",", ":")).encode()
+        with patch.object(swe_images, "REPAIRED_SHA", hashlib.sha256(canonical).hexdigest()):
+            self.verify()
+            publish(self.images, self.registry.get, create=True)
+            with patch.dict(build, {"id": previous.id}), self.assertRaisesRegex(ValueError, "Unknown r2"):
+                self.verify()
+        repaired.attrs["RootFS"]["Layers"][2] = "foreign"
+        with self.assertRaisesRegex(ValueError, "Wrong r1 parent"):
+            swe_images.check_local(self.images, self.registry.get)
+        repaired.attrs["RootFS"]["Layers"][2] = "instance"
+        self.registry[swe_images.tagged(self.source["env"])] = self.registry[self.base]
+        with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+            swe_images.check_local(self.images, self.registry.get)
+
     def test_stock_stays_independent(self):
         swe_images.check_run(self.root, dict(image_tag=swe_images.STOCK), lambda key: self.fail(key))
 

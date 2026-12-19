@@ -23,7 +23,7 @@ from common import (
     snapshot,
     token_counts,
 )
-from swe_images import QUALIFIED, STOCK, check_local, check_run, verify_evidence
+from swe_images import STOCK, check_local, check_run, verify_evidence
 
 MINI_VERSION = "2.4.6"
 VERIFIER_VERSION = "4.1.0"
@@ -71,7 +71,7 @@ def prepare(args):
             json.loads(args.image_manifest.read_text()), chosen, TASKS["swe"]["revision"], parquet_sha, make_test_spec
         )
         check_local(evidence)
-        image_tag = QUALIFIED
+        image_tag = evidence["tag"]
     output = args.out.resolve()
     server_config = args.server_config.read_text() if args.server_config else None
     output.mkdir(parents=True, exist_ok=False)

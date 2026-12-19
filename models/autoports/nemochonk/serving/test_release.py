@@ -166,6 +166,9 @@ class Release(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--workers") + 1], str(expected))
                 self.assertEqual(args.users, 16)
                 self.assertEqual(args.capture_turns, task == "swe100")
+                if task == "swe100":
+                    self.assertEqual(args.swe_images.name, "swe100-astra-r2.json")
+                    self.assertEqual(cmd[cmd.index("--image-manifest") + 1], str(args.swe_images.resolve()))
                 self.assertTrue(prepare.kwargs["check"] and agent.kwargs["check"])
 
     def test_expansion_trigger(self):
