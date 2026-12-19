@@ -362,6 +362,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   is recomputed from position 0 in 8192-token chunks, counted as miss_recomputed, instead of raising. Host stub test:
   a pinned key survives 4 saves into a full pool, and an all-pinned pool still evicts (counted). Queued: rc_served4 at
   fad8742fa3f (API tests, swe100, stall limit 25 min).
+- Correction (framework agent, mqaf16_e3): served_hang_bis's "third hang" (10:27Z) was NOT a device hang. It was a logging
+  artifact. The job piped python through `grep -vE` into a file, and grep block-buffers there, so the progress lines
+  stayed in its buffer. A fresh snapshot recompiles every kernel cold (warm_p0 ~95 s per T0 bucket vs 6 s hot), the log
+  looked silent, and the 420 s stall killer fired. The triage agrees: no stuck command buffer, all chips idle. That
+  leaves two real hangs, both on chip 1 core (8,0) under EPB16=4; the chip-1-health hypothesis is weaker. The agents'
+  scripts are now line-buffered, with a 900 s stall limit.
+- mqaf16_e3 (fused B=16 restore, side commit 00fd8d1a642): by the rule, fused alone vs interim has KL max 0.563, fused+qlnx
+  0.018, so the checks ran with qlnx. test_decode_step B=16: KL mean 0.00099, max 0.020, top-1 64/64, inactive-row
+  checks PASS. 1M buckets PASS (KL max 0.0065), with row 0 at 32K: bucket 16 17.14 ms/step, bucket 1 5.97. The soaks
+  were cut by the logging artifact and are requeued (mqaf16_e4 at f1af3eef5ab: fused + qlnx at B=16 by default). That
+  lands only after both soaks pass and a served run.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
