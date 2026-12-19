@@ -52,6 +52,10 @@ struct SDPAProgramConfig {
     // behind, so the pack thread's exp overlaps those matmuls. Byte-identical outputs; faster where the pack thread
     // limits the QK^T phase (low math fidelity).
     bool interleave_pv = false;
+    // Ring joint SDPA with interleave_pv only: the score block is a FIFO of a few row groups instead of the whole Q
+    // chunk (each softmax @ V row group frees its rows), which leaves L1 for larger Q / K chunks, e.g. one Q chunk
+    // per core. Byte-identical outputs.
+    bool stream_scores = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
