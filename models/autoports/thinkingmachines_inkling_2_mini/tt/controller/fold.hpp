@@ -12,6 +12,17 @@ constexpr unsigned fold_rows = 4;
 #else
 constexpr unsigned fold_rows = 1;
 #endif
+
+constexpr bool use_folded([[maybe_unused]] unsigned rows) {
+#if defined(INK_COMPACT_ROWS) && defined(INK_MASK_FOLD_ROWS)
+    // Compact decoder stripes always carry exactly two or four rows.
+    // Avoid emitting full-width mask builders and matmuls as a fallback.
+    static_assert(INK_COMPACT_ROWS == 2 || INK_COMPACT_ROWS == 4);
+    return true;
+#else
+    return rows <= fold_rows;
+#endif
+}
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_MASK_FOLD_GATHER
 // Two destination rows in one vector. Select their K lanes, filling

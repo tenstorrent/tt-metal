@@ -297,7 +297,7 @@ void kernel_main() {
     // per iteration, using the first eight for lane masks. All three
     // slots complete eight full rotations before the MLP input arrives.
 #ifdef INK_WO_FOLD
-    if (p.rows <= control::fold_rows) {
+    if (control::use_folded(p.rows)) {
         control::folded_projection<3, 1, 61, 17, 24>(p.rows);
     } else
 #endif

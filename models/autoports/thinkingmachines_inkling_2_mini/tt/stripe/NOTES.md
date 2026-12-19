@@ -1617,3 +1617,60 @@ mask banks. It also checked 3,840 schedules and three missing dependency
 cases. Thirty final offline builds passed without whole-vector PACK
 spills, predicate spills or full m8 copies. About 0.08 agent h through
 these checks.
+
+## Signed controller replay after restoring matmul
+
+Log `065a1c2da1-1797655139`, 0.0117 device h. The signed scaled B1
+configuration that previously stalled in the second gate completed all
+nine comparisons. The 72 stage snapshots had zero changed words across
+all ranks. Each instrumented result and every trace replay matched the
+ordinary run. The table reports complete visit times in µs. At visit 18
+residual and output errors against FP32 were 1.637 and 1.301 ppm.
+
+| Visit | Cached heads | Gate input masks | Uncached heads | Streamed QKV |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | 328.92 | 303.47 | 327.20 | 374.31 |
+| 21 | 325.81 | 314.82 | 329.58 | 383.67 |
+| 23 | 345.07 | 312.80 | 334.04 | 377.52 |
+
+INK_CTRL_UP_INPUT saved a median 25.45 µs while preserving the same
+4.55 µs up-projection math floor per call. This is a paired comparison
+of entire visits. It includes the rest of the decoder and does not
+isolate the up projection.
+
+With INK_QKV_PIPE, INK_FOLD_RUN and INK_MASK_QKV_FACES all absent,
+compare the four changed kernel sources from `c059731fbf0` against
+`21703e10819` with the remaining sources held at the latter revision.
+All 134,214 instructions from the five offline RISC binaries at each
+of the five serving widths were byte-identical. With the signed compact
+probe instead, the only differences in 123,154 instructions at B1, B2
+and B4 were two independent PACK loads exchanging places at B2 and B4.
+The words were 00452683 and 00052303, loading a3 from offset 4 and
+t1 from offset 0 of the same address. About 0.06 agent h including
+all 80 builds.
+
+## Compact controller and WO text budget
+
+Log `c059731fbf-1797657101`, 0.0113 device h, completed five exact
+comparisons at visit 18. The B2 baseline took 485.79 µs. The controller
+fold alone saved 18.05 µs and WO alone saved 10.86 µs. Both saved
+27.08 µs. At B4, 634.96 µs baseline, they saved 1.84 µs and 0.63 µs
+separately. The two B4 folds together required 174,016 bytes of kernel
+configuration space, exceeding 171,104 by 2,912 bytes. The runner reset
+the devices after this JIT failure. The remaining comparisons including
+the QKV options did not execute.
+
+Estimate 0.06 agent h for a compile-time correction. In descriptors
+that explicitly request INK_MASK_FOLD_ROWS and compact multirow
+stripes, the compiler now knows that both inputs have at most four
+active rows. Keep the same matrix operations and omit the unreachable
+full-width fallback for those two shapes. Other schedules still test
+the row count. No L1 allocation or setup limits change.
+
+Across 24 offline RISC builds the resulting UNPACK, MATH and PACK
+instructions together shrank by 5,236 bytes at both widths, or 6,400
+with the three QKV options. The first saving would leave 2,324 bytes
+against the observed limit if reproduced exactly by the linked device
+program. Another 21 builds checked both options combined, each alone
+and B1. About 0.06 agent h to that point. Keep INK_MASK_FOLD_ROWS
+out of the subsequent pipeline comparison pending a fresh device test.
