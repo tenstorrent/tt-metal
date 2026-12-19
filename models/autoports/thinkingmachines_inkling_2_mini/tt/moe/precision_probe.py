@@ -300,7 +300,11 @@ def main():
                 or {"FOLD_PUSH", "ROWSEND"}.issubset(flags)
             ):
                 ap.error("FOLD_LINE requires unexpanded folded pairs with direct or row unicast")
-            allowed.update({"FOLD_LINE", "ROWSEND"})
+            if "FOLD_FAN" in flags and {"PUSH", "ROWSEND"}.intersection(flags):
+                ap.error("FOLD_FAN cannot be combined with PUSH or ROWSEND")
+            allowed.update({"FOLD_LINE", "ROWSEND", "FOLD_SLOT", "FOLD_FAN"})
+        if {"FOLD_SLOT", "FOLD_FAN"}.intersection(flags) and "FOLD_LINE" not in flags:
+            ap.error("FOLD_SLOT and FOLD_FAN require FOLD_LINE")
         if "FOLD_BURST" in flags and not (args.fold and "FOLD_PAIR" in flags):
             ap.error("FOLD_BURST needs --fold and FOLD_PAIR")
         if "FOLD_ROLL" in flags and "FOLD_BURST" not in flags:
@@ -374,6 +378,8 @@ def main():
                 "FOLD_BURST",
                 "FOLD_ROLL",
                 "FOLD_LINE",
+                "FOLD_FAN",
+                "FOLD_SLOT",
                 "FOLD_SHORT",
                 "FOLD_GLU",
                 "SEPARATE_LOW",

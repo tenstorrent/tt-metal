@@ -55,7 +55,7 @@ __attribute__((noinline)) void expand(
 #ifdef INK_MOE_FOLD_LINE
                 // Compact rows use contiguous face lines. Row exchange
                 // also places its nine compact stripes consecutively.
-#ifdef INK_MOE_ROWSEND
+#if defined(INK_MOE_ROWSEND) || defined(INK_MOE_FOLD_FAN)
                 const unsigned stripe = Compact ? off / 16 * INK_MOE_LINE_ROWS : off;
 #else
                 const unsigned stripe = off;
@@ -184,9 +184,21 @@ inline void clear(float* out, unsigned words) {
 #endif
 
 template <bool Compact, unsigned Group, unsigned Columns, unsigned W>
-inline void product(uint32_t addr, unsigned code, unsigned weight, unsigned dst) {
+inline void product(
+    uint32_t addr,
+    unsigned code,
+    unsigned weight,
+    unsigned dst
+#ifdef INK_MOE_FOLD_LINE
+    ,
+    unsigned pages = Group
+#endif
+) {
+#ifndef INK_MOE_FOLD_LINE
+    constexpr unsigned pages = Group;
+#endif
     DataflowBuffer x(60);
-    x.reserve_back(Group);
+    x.reserve_back(pages);
 #ifdef TRISC_PACK
     expand<Compact>(
         reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(x.get_write_ptr() << 4), code, Group);
@@ -194,10 +206,10 @@ inline void product(uint32_t addr, unsigned code, unsigned weight, unsigned dst)
     (void)addr;
     (void)code;
 #endif
-    x.push_back(Group);
-    x.wait_front(Group);
+    x.push_back(pages);
+    x.wait_front(pages);
     matmul_block_k<true>(60, W, 0, weight, dst, 0, Columns, 1, Group, Group, Columns);
-    x.pop_front(Group);
+    x.pop_front(pages);
 }
 
 #ifdef INK_MOE_FOLD_STREAM
@@ -337,7 +349,11 @@ inline void emit_activation([[maybe_unused]] unsigned code) {
 inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     DataflowBuffer meta(50), wt(48), out(16);
 #ifndef INK_MOE_FOLD_ACT
+#ifdef INK_MOE_FOLD_FAN
+    const auto addr = DataflowBuffer(47).get_tile_address(0) + (wave % 2) * 36 * 2048;
+#else
     const auto addr = DataflowBuffer(47).get_tile_address(0);
+#endif
 #endif
     if (!wave) {
         out.reserve_back(1);
@@ -350,7 +366,11 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     matmul_block_init<true>(47, 48, 0, 1, 1, 9);
 #else
     reconfig_data_format<SrcOrder::Reverse>(60, 48);
+#ifdef INK_MOE_FOLD_SLOT
+    matmul_block_init<true>(60, 48, 0, 1, 1, 9);
+#else
     matmul_block_init<true>(60, 48, 0, 1, 1, 3);
+#endif
 #endif
     for (unsigned slot = 0; slot < live; ++slot) {
         [[maybe_unused]] const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
@@ -371,14 +391,26 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
 #ifdef INK_MOE_FOLD_ACT
         matmul_block_k<true>(47, 48, slot * 9, 0, 0, 0, 1, 1, 9, 9, 1);
 #else
-        for (unsigned k = 0; k < 9; k += 3) {
-#if defined(INK_MOE_FOLD_LINE) && defined(INK_MOE_ROWSEND)
-            constexpr unsigned stride = 128 * INK_MOE_LINE_ROWS;
+#if defined(INK_MOE_FOLD_LINE) && (defined(INK_MOE_ROWSEND) || defined(INK_MOE_FOLD_FAN))
+        constexpr unsigned stride = 128 * INK_MOE_LINE_ROWS;
 #else
             constexpr unsigned stride = 2048;
 #endif
-            product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0);
-        }
+#ifdef INK_MOE_FOLD_SLOT
+        // Each projection occupies one half of CB60. Use the whole
+        // ring for the final projection of a wave with an odd tail.
+        const unsigned pages = (slot + 1 == live && live % 2) ? 24 : 12;
+        product<true, 9, 1, 48>(addr + stride * 9 * slot, code, 0, 0, pages);
+#else
+            for (unsigned k = 0; k < 9; k += 3) {
+#ifdef INK_MOE_FOLD_LINE
+                const unsigned pages = (slot + 1 == live && live % 2) ? 8 : 4;
+                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0, pages);
+#else
+                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0);
+#endif
+            }
+#endif
 #endif
         wt.pop_front(9);
         [[maybe_unused]] uint32_t src = capture<1>();

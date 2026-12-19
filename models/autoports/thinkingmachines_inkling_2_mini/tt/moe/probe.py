@@ -81,6 +81,10 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if {"FOLD_SLOT", "FOLD_FAN"}.intersection(diagnostic) and "FOLD_LINE" not in diagnostic:
+        raise ValueError("Full compact stripes and direct publication both need face lines")
+    if "FOLD_FAN" in diagnostic and (not early or {"PUSH", "ROWSEND"}.intersection(diagnostic)):
+        raise ValueError("Direct publication requires early dedicated compact transfers")
     if "FOLD_LINE" in diagnostic:
         unsafe = {"FOLD_ACT", "RELAY", "ROWCAST", "PACKET", "FORWARD", "COLUMNSEND"}
         if (

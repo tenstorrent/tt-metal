@@ -204,7 +204,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     // Start clearing the unused faces while the router projection runs.
     if (rows <= 16) {
         gathered.reserve_back(72);
+#ifndef INK_MOE_FOLD_FAN
         noc.async_write_zeros(gathered, 72 * 2048);
+#endif
 #ifdef INK_MOE_FOLD_SHORT
         // The same scale tile rotates once per wave. Initialize the
         // inactive rows once, while routing is still in flight.
@@ -780,6 +782,29 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.async_read_barrier();
 #endif
 #else
+#ifdef INK_MOE_FOLD_FAN
+#if !defined(INK_MOE_EARLY) || !defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_PUSH) || defined(INK_MOE_ROWSEND)
+#error "Direct publication requires private compact face lines"
+#endif
+        // Alternate halves of CB47 without changing its full rotation.
+        // Before wave w can write, every worker has passed the w-1
+        // publication fence, proving all reads from w-2 have retired.
+        if (active) {
+            const unsigned dst = gathered.get_write_ptr() + (wave % 2) * 36 * 2048 + worker * line_bytes;
+            for (unsigned j = 0; j < 72; ++j) {
+                const unsigned peer = (worker + j) % 72;
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    line_bytes,
+                    {.addr = line},
+                    {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = dst});
+            }
+            noc.async_write_barrier();
+        }
+        barrier(scheduled + 72 * (wave + 1), 3 + wave);
+        mark(7 + wave * 3);
+#else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
 #ifdef INK_MOE_FOLD_LINE
@@ -828,6 +853,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
 #endif
         noc.async_read_barrier();
+#endif
 #endif
         gathered.push_back(72);
         mark(8 + wave * 3);
