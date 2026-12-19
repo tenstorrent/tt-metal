@@ -2250,6 +2250,9 @@ def main() -> None:
     ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
         verify_ok = False
+    if drain is not None and drain.reader.failed_chunks:
+        logger.error(f"[producer] {drain.reader.failed_chunks} chunk(s) failed")
+        verify_ok = False
 
     if world_size > 1:
         verdicts = _mr_allgather_verdict(verify_ok)
