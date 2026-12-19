@@ -1,4 +1,4 @@
-Current item: Expose resident scan timing choices for whole-prompt comparisons | Started 2026-12-19T16:44:53Z | Next: Measure 4096-token rank selection and recheck 128-token performance | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Trace FP32 divergences to exact scored positions | Started 2026-12-19T16:48:01Z | Next: Reconcile memory-pool HTTP timings and stage estimates | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2179,3 +2179,12 @@ Schedule and audit work estimated .15 host h, .042 h through tests. The default 
 f28fa43130d. Estimate .08 h host for the scan modifier path and tests, .035 h actual. 469+8 CPU tests. Expose the three-phase start, idle count, ordered tail fallback and buffered relay to both one-user scan variants, with exactly one allocation for the latter from the previously validated decode workspace. All 30 nonempty combinations propagate through the worker. No modifier by default. Prior component projections .5–1.8 s per option need combined verification with actual prompts.
 
 1797698561 (.0450 h) rank schedules, T4096, 28 expert layer outputs matched. half_both control 191.998/190.439 ms. Four simultaneous loads 187.352 (23 wins, paired 3.866 ± 1.465 ms). With direct planner copy 187.228 (22 wins, 3.991 ± 1.514 ms). Simple rank_pair control 190.502. Whole prompt estimate 2–4 ms saving before interaction effects. Compare direct vs half and blocked vs direct on the selected worker using 16 pairs and the unchanged exact assertions. Estimate .04 h device each. Selector gains are judged on served measurements.
+
+### Locate distribution changes
+
+54f0c415fbf. 1797698723 (.0244 h), 18 exact snapshot sets on 4096 rows. L5/L27 time in µs, rank-base 7229.5/6711.6, rank-sort 7203.6/6685.7, 216-row team 7124.1/6688.5, 288-row team 7161.5/6729.6, team-sort 7046.8/6694.2, team-overlap 7104.2/6664.0 and team-unroll 7061.7/6701.2. Do not infer a whole-worker improvement from these two layers. 1797698812 (.0233 h) repeated 1797697290, exact on all eight captures, 12.4633 vs 12.5361 µs/query P811008, latest index 8.6331 vs 8.6501.
+
+Position report, .08 h estimated and .04 actual to tested CLI. 471+8 tests. Recompute FP64 log-softmax on all scored rows at the same reference positions. CLI also checks input IDs for session files. Run alongside the full role and cold-restored checks. For example from checkout root, `python -B -m models.autoports.nemochonk.report_positions "$MODEL_DIR/reference/_local/tool-control" "$MODEL_DIR"/.work/{1797672542,1797693386,1797680600}-*`. Throws on any aggregate miss.
+
+* 1797690870→1797697771, exactly reproduced the 1.1106664 total increase at 1048064. 1797672542→1797680600, complete control, protected weights reduce the reference probability error on token 40223 at position 315 from .16635 to .05555. That row accounts for .06260 of the .27021 KL reduction. Mean .0027892, top-1 128/128, p95 .0130998 fails.
+* 1797693386, wide gates. At 255 KL dropped .050337→.016038. Reply aggregate .0018343/.0095705 and 98.33% passes despite KL .067341 at position 350. The control fails .0035346/.0209503 and 99.22%. The clipped teacher p95 fell 1.48389→1.02459 but remains a failure. KL changes include −6.997 at 376 and +6.183 at 234. The masked position comparisons preserve every scored row, including these outliers. All four supplemental commands containing at least one failing run returned status 1 as required.
