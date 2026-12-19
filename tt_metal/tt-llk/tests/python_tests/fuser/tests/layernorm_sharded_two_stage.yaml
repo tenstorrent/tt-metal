@@ -1,6 +1,10 @@
 dest_acc: true
-# At the default loop_factor 16 the Wormhole L1_TO_L1 pack.elf
-# overflows TRISC2_CODE; 32 fits.
+# At loop_factor 16 the Wormhole L1_TO_L1 pack.elf overflows TRISC2_CODE and
+# at 32 it fits. loop_factor is only the compiled-in bound of the profiled loop,
+# so this comes from how the compiler treats that constant (likely unrolling at
+# 16), not from the value itself; a toolchain or body change can flip it.
+# LLK_PERF_LOOP_FACTOR overrides this for every case, so setting it to 16 brings
+# the overflow back.
 loop_factor: 32
 
 indexes:
