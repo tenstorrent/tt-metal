@@ -107,3 +107,16 @@
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
+
+- name: LLK util BH Galaxy Qwen3-32B
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=1800
+    HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B QWEN_BH_PREFETCHER=1 ./llk_util_run.sh bh-galaxy-qwen3-32b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 1700 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_qwen_demo"
+    ls -R generated/test_reports/llk_util | head -100
+  model: llk-util
+  skus:
+    bh_galaxy:
+      timeout: 90
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
