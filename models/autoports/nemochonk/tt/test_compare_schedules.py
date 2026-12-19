@@ -25,6 +25,7 @@ class Compare(unittest.TestCase):
             ("batch", 16, 32768),
             ("networks", 16, 32768),
             ("route_input", 16, 32768),
+            ("shared_depth", 16, 32768),
             ("exchange", 16, 32768),
             ("expansion", 16, 32768),
             ("single", 1, 4096),
@@ -60,6 +61,7 @@ class Compare(unittest.TestCase):
                     batch_unpack=None,
                     batch_networks=0,
                     route_input=0,
+                    shared_depth=1,
                     early_tp=0,
                     split_expansion=0,
                     cache_level=None,
@@ -111,6 +113,13 @@ class Compare(unittest.TestCase):
         for batch in (1, 2, 4, 8):
             with self.assertRaises(ValueError):
                 schedules.plan("dsa_tall", batch, [32768])
+
+    def test_shared_depth(self):
+        cases = schedules.plan("shared_depth", 16, [32768])
+        self.assertEqual([changes for _, changes in cases], [{}, {"E.shared_depth": 2}, {"E.shared_depth": 3}])
+        for batch in (1, 2, 4, 8):
+            with self.assertRaises(ValueError):
+                schedules.plan("shared_depth", batch, [32768])
 
     def test_batched_options(self):
         model = SimpleNamespace(

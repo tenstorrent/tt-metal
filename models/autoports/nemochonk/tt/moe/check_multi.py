@@ -156,6 +156,40 @@ def padded_check(model, b, args, pos, reference, settings):
         print("padded", active.int().tolist(), round(us, 3), "us", flush=True)
 
 
+def schedules(p, a):
+    """Keep the usual Cartesian product or pin the B16 shared-read comparison to release settings."""
+    if not a.release_shared:
+        return product(a.batch_networks, a.early_tp, a.route_input, [0], a.shared_depth)
+    if not (
+        MoE.dual
+        and MoE.gate_fraction == 3
+        and a.batches == [16]
+        and a.profile
+        and a.skip_inactive
+        and not a.padded
+        and a.shared_depth[0] == 1
+    ):
+        p.error("--release-shared needs --dual --gate-fraction 3 and --batches 16 --profile --skip-inactive")
+    # Keep the ordinary all-zero schedule as a cross-check before
+    # replaying the release control and deeper buffers. Vary only CB3.
+    for key, value in {
+        "pipeline": 1,
+        "reuse": 96,
+        "striped": 1,
+        "fast_dual": 1,
+        "dual_phases": 2,
+        "stripe_unpack": 3,
+        "cache_level": 6,
+        "batch_networks": 0,
+        "early_tp": 0,
+        "route_input": 0,
+    }.items():
+        if getattr(a, key) not in (p.get_default(key), [value]):
+            p.error(f"--release-shared sets {key}")
+        setattr(a, key, [value])
+    return [(0, 0, 0, 0, 1), *((14, 5, 2, 16, depth) for depth in a.shared_depth)]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=Path)
@@ -190,6 +224,9 @@ def main():
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--shared-depth", type=int, nargs="+", choices=(1, 2, 3), default=[1])
+    p.add_argument(
+        "--release-shared", action="store_true", help="Compare shared W2 buffer depths on B16 release routing"
+    )
     p.add_argument("--stride", type=int, help="Select 16 equally-spaced reference rows")
     p.add_argument(
         "--capture-gate", action="store_true", help="Retain pre-sigmoid FP32 logits in striped gate validation"
@@ -211,6 +248,7 @@ def main():
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
     a = p.parse_args()
+    plans = tuple(schedules(p, a))
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
@@ -253,9 +291,18 @@ def main():
     )
     try:
         b = Boundary(mesh, wide_fp32=a.wide_fp32)
+        positions = None
+        if a.release_shared:
+            from ..runtime import Runtime
+
+            b.retain_decode = 3
+            # All lanes active, using the release masking kernels.
+            positions = Runtime(mesh, sampler=False).zeros(1, 32)
         for index in a.layers:
             print("layer", index)
             model = MoE(mesh, ckpt, index, a.cache)
+            if a.release_shared:
+                model.wide.scalar_mode = "both"
             if a.capture_gate:
                 if not a.diagnose_routing or a.striped != [1]:
                     raise ValueError("--capture-gate requires --diagnose-routing --striped 1")
@@ -295,10 +342,7 @@ def main():
                         fast_dual,
                         phases,
                         plane_reads,
-                        networks,
-                        early_tp,
-                        route_input,
-                        shared_depth,
+                        (networks, early_tp, route_input, split, shared_depth),
                         steady_up,
                         publish,
                         native_w1,
@@ -322,10 +366,7 @@ def main():
                         a.fast_dual,
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
-                        a.batch_networks,
-                        a.early_tp,
-                        a.route_input,
-                        a.shared_depth,
+                        plans,
                         a.steady_up,
                         a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
@@ -338,6 +379,9 @@ def main():
                         if any(a.early_tp):
                             assert batch == 16 and a.early_tp[0] == 0
                             print("early TP", early_tp, flush=True)
+                        if a.release_shared:
+                            print("networks, early TP, input, expansion", networks, early_tp, route_input, split)
+                            model.split_expansion = split
                         model.early_tp = early_tp
                         model.route_input = route_input
                         model.batch_networks = networks
@@ -397,6 +441,7 @@ def main():
                             depth=depth,
                             pipeline=pipeline,
                             profile=a.profile,
+                            positions=positions,
                             reuse=reuse,
                             striped=striped,
                         )
@@ -424,7 +469,15 @@ def main():
                             diagnose_routing(index, view, gold, pos[:batch], ckpt(f"layers.{index}.gate.weight"), bias)
                         assert validate(batch, view, gold, pos[:batch], bias)
                         other, _ = bind_moe(
-                            model, b, 1, *args, depth=depth, pipeline=pipeline, reuse=reuse, striped=striped
+                            model,
+                            b,
+                            1,
+                            *args,
+                            depth=depth,
+                            pipeline=pipeline,
+                            reuse=reuse,
+                            striped=striped,
+                            positions=positions,
                         )
                         us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
                         print(f"layer {index} B{batch} {us:.3f} us depth={depth} pipeline={pipeline}")

@@ -1,8 +1,8 @@
-Current item: Advance an active response within its remaining decode allowance | Started 2026-12-19T02:40:58Z | Next: Check the HTTP sweep, DSA windows and GPQA launch | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
+Current item: Audit six-block HTTP and DSA prompt windows | Started 2026-12-19T02:42:48Z | Next: Inspect the expert join and sparse handoff before GPQA-198 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 02:33 UTC, 19 December
+## Checkpoint at 02:43 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
@@ -10,8 +10,8 @@ Validation is in progress on four Blackhole chips. These checkpoints span differ
 |---|---|---|
 | Sampled decode on seeded KV | B1 4096/32768 6.2186/6.3668 ms at 73.26/73.35% (1797647431). B16 20.1622/20.9528 ms at 66.74/66.82% (1797647486). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Measure the effect on HTTP decode. |
 | Cold prompt through adapter | 1797646190 B16 capacity T128/4096/32768 0.04685/0.41961/3.66540 s, 5.22/18.97/17.64% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
-| Served | HTTP 1797644100, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 161.46/158.17/153.77 t/s and TTFT .05132/.42613/3.70290 s. All three targets met. B16 51.30/30.39/32.91 t/s/user and TTFT .26747/5.22329/37.89718 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
-| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797643714, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
+| Served | HTTP 1797647996, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 163.06/160.08/155.84 t/s and TTFT .05033/.42230/3.66220 s. All three targets met. B16 51.68/30.63/33.31 t/s/user and TTFT .26700/5.17106/37.46814 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
+| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
 | Served evaluations | GPQA 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md) and [20:28–01:15 UTC](EXPERIMENTS_03.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -51,30 +51,30 @@ At 08:38:16–20 I ran the CPU reuse calculation via a module whose package init
 report_served.py computes total decode rate from the first to last
 response token. The last throughput column includes TTFT. The
 single-user TTFT floor adds one decode to the larger of prompt
-matmul time and one weight pass. Route replay 1797644070 verifies
+matmul time and one weight pass. Route replay 1797647964 verifies
 the prompt hashes for 128 and 2048. Longer prompts use the FPU
 bound. Each 32K input spans eight prefill chunks. At 16 users, the
 1:16 interleave advances the first request by 127 decode steps
 while the next prompt is admitted. Total decode/s can fall below
 mean per-user speed when those streams do not overlap.
 
-### HTTP job 1797644100-f58415b9fa
+### HTTP job 1797647996-6b9712ce20
 
 | Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 128 | 128 | 3 | 51.323 | 25.990 | 50.64% | 6.1934 | 4.5084 | 72.79% | 161.462 | 161.462 | 152.748 | 0/381 | 0/3 |
-| 1 | 2048 | 128 | 3 | 260.704 | 44.088 | 16.91% | 6.3182 | 4.5473 | 71.97% | 158.274 | 158.274 | 120.391 | 0/381 | 0/3 |
-| 1 | 4096 | 128 | 3 | 426.133 | 84.171 | 19.75% | 6.3222 | 4.5555 | 72.06% | 158.172 | 158.172 | 104.138 | 0/381 | 0/3 |
-| 1 | 8192 | 128 | 3 | 871.251 | 164.506 | 18.88% | 6.3491 | 4.5719 | 72.01% | 157.502 | 157.502 | 76.297 | 0/381 | 0/3 |
-| 1 | 32768 | 128 | 1 | 3702.896 | 651.260 | 17.59% | 6.5034 | 4.6702 | 71.81% | 153.765 | 153.765 | 28.263 | 0/127 | 0/1 |
-| 16 | 128 | 128 | 3 | 267.467 | 20.447 | 7.64% | 19.4919 | 12.3560 | 63.39% | 51.303 | 820.599 | 746.412 | 0/381 | 0/48 |
-| 16 | 4096 | 128 | 1 | 5223.293 | 676.259 | 12.95% | 32.9010 | 7.9531 | 24.17% | 30.394 | 176.568 | 171.472 | 0/367 | 0/16 |
-| 16 | 32768 | 128 | 1 | 37897.182 | 5494.868 | 14.50% | 30.3875 | 4.6705 | 15.37% | 32.908 | 29.363 | 28.080 | 0/2032 | 0/16 |
+| 1 | 128 | 128 | 3 | 50.331 | 25.990 | 51.64% | 6.1327 | 4.5084 | 73.51% | 163.059 | 163.059 | 154.352 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 259.110 | 44.088 | 17.02% | 6.2386 | 4.5473 | 72.89% | 160.291 | 160.291 | 121.731 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 422.300 | 84.171 | 19.93% | 6.2467 | 4.5555 | 72.93% | 160.084 | 160.084 | 105.288 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 860.444 | 164.506 | 19.12% | 6.2743 | 4.5719 | 72.87% | 159.381 | 159.381 | 77.231 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 3662.199 | 651.260 | 17.78% | 6.4169 | 4.6702 | 72.78% | 155.837 | 155.837 | 28.589 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 266.998 | 20.447 | 7.66% | 19.3507 | 12.3560 | 63.85% | 51.678 | 826.571 | 751.446 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 5171.056 | 676.193 | 13.08% | 32.6457 | 7.9058 | 24.22% | 30.632 | 178.042 | 172.897 | 0/367 | 0/16 |
+| 16 | 32768 | 128 | 1 | 37468.136 | 5494.838 | 14.67% | 30.0259 | 4.6705 | 15.55% | 33.305 | 29.714 | 28.410 | 0/2032 | 0/16 |
 
 T128 expert unions across layers were 6689, 6475, 6496.
-The 128/128 point meets **COMPLETE**, with 85.84% of the BF16 decode ceiling (188.095 tokens/s) and 0.604× its TTFT ceiling (84.993 ms).
+The 128/128 point meets **COMPLETE**, with 86.69% of the BF16 decode ceiling (188.095 tokens/s) and 0.592× its TTFT ceiling (84.993 ms).
 T2048 expert unions across layers were 11469, 11479, 11558.
-Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797644100-f58415b9fa.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797647996-6b9712ce20.
 Preemptions 0, recomputed prompt tokens 0.
 
 ### Standard profile audit
@@ -83,13 +83,12 @@ Worker settings verified against the release launcher and plugin `6b5d58cb06a420
 
 | Job | tt-metal revision | Profile | Measurement | Worker parameters |
 |---|---|---|---|---:|
-| 1797643626-0772d752bc | 0772d752bc191064d7d8b18ee563db3d6e2facac | standard | layers | 60 |
-| 1797643714-0772d752bc | 0772d752bc191064d7d8b18ee563db3d6e2facac | standard | accuracy | 60 |
-| 1797643792-c7c9d85ebe | c7c9d85ebea47126df01d7bc0bb67494454817df | standard | decode-one | 58 |
-| 1797643848-1413d4534e | 1413d4534e7b8c5ba1e53584e295f15182647412 | standard | decode | 60 |
-| 1797643955-1413d4534e | 1413d4534e7b8c5ba1e53584e295f15182647412 | standard | prompt | 60 |
-| 1797644070-1413d4534e | 1413d4534e7b8c5ba1e53584e295f15182647412 | standard | routes | 60 |
-| 1797644100-f58415b9fa | f58415b9faa6d17b505ad4adfc4fe73ce93418a7 | standard | http | 60 |
+| 1797647231-47a3c855e2 | 47a3c855e24c6d15765fb7d5ad2bea8dc47e74d8 | standard | layers | 62 |
+| 1797647910-6b9712ce20 | 6b9712ce20767044b29faebf0ec10e021322c45a | standard | accuracy | 62 |
+| 1797647431-47a3c855e2 | 47a3c855e24c6d15765fb7d5ad2bea8dc47e74d8 | standard | decode-one | 59 |
+| 1797647486-d1b8a33272 | d1b8a332727583e15a11cf253c8f784aa52607ee | standard | decode | 62 |
+| 1797647964-6b9712ce20 | 6b9712ce20767044b29faebf0ec10e021322c45a | standard | routes | 62 |
+| 1797647996-6b9712ce20 | 6b9712ce20767044b29faebf0ec10e021322c45a | standard | http | 62 |
 
 ## Served evaluation checkpoints
 
@@ -184,7 +183,7 @@ has p95 0.01668 and 99.05% agreement. Only tool output is excluded.
 [Earlier precision trials](CHECKPOINTS_02.md) include the
 superseded BFP8_B shared projection setup.
 
-### 1797643714-0772d752bc
+### 1797647910-6b9712ce20
 
 | Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
 |---|---|---:|---:|---:|---:|---|
@@ -2174,3 +2173,30 @@ and 71.67 s total unchanged. Same throughput at 512 and
 2048 outputs and at 4096 inputs. By contrast a fixed 32
 steps extends mean T4096/128 TTFT 5.19→6.29 s. CPU time
 .055 h including forecasts, 292+7 checks passed. Opt-in only.
+
+02:43 UTC. Six-block update, routes 1797647964 (32 s) and HTTP
+1797647996 (165 s) 6b9712ce20. Single-user 128/2048/4096/8192/32768
+decode improves 6.191→6.133/6.315→6.239/6.323→6.247/6.351→6.274/
+6.511→6.417 ms against 1797646281. B16 128/4096/32768
+19.319→19.351/32.743→32.646/30.134→30.026. No preemptions,
+no recomputed prompts. Keep six. Strict release audit found
+1797646190 has a different NEMO_STAGE_INPUT (the B1 decode
+setting). Keep those prompt numbers labeled until the identical
+worker configuration completes. Review .02 h.
+
+1797648161 10602953fa 20 s exact at 15 DSA endpoints and
+3 KV comparisons, retained down rows 2.112/3.356/4.397 µs
+at prefixes 0/12288/28672 vs 2.272/4.559 at 0/28672 in
+1797646683. Implied saving 42 ms at T32768. Check all lengths
+before adopting.
+
+B16 shared W2 depth small trial. 1797640534 shared reads
+8.91 MB with 31–32 µs slack, estimate 13.82–15.24 µs/layer
+or .387–.427 ms/step at B16 C32768 before gate contention.
+CPU .189 agent h vs .50 estimate. 864 rank descriptors,
+54 static layouts, 1728 sanitizer schedules, 5557248 ordered
+products, 702848 B high water with markers. Isolated .02 and
+paired .04 h planned. Parallel DSA score FIFO feasibility
+.356 h vs .40 including sparse table. Allow .38 h for
+PACK probe, predicted 0.94–1.15 µs/query with deeper FIFO
+and faster issue if 480–540 cycles/page at P811008.
