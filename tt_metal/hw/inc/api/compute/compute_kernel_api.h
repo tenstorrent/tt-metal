@@ -145,7 +145,9 @@ ALWI void sigmoid_tile_init() {
  * available on the compute engine.
  *
  * Call sigmoid_tile_init immediately before: another SFPU op's init in between overwrites the programmable
- * constants (vConstFloatPrgm0..2) this op reads.
+ * constants (vConstFloatPrgm0..2) this op reads. On Quasar the op reads no programmable constants; the init
+ * programs SFPLOADMACRO sequence 0, macro templates 4 and 5 and MACRO_CTRL, which the signbit and exp inits
+ * overwrite.
  *
  * Return value: None
  *
@@ -187,6 +189,9 @@ ALWI void sigmoid_tile(uint32_t idst) {
  * Silu[x] = x*Sigmoid[x]
  *
  * Ref: https://pytorch.org/docs/stable/generated/torch.nn.SiLU.html?highlight=silu#torch.nn.SiLU
+ *
+ * Call silu_tile_init immediately before. On Quasar the init programs SFPLOADMACRO sequence 0, macro templates 4 and
+ * 5 and MACRO_CTRL, which another SFPU op's init (signbit, exp) in between overwrites.
  *
  * Return value: None
  *

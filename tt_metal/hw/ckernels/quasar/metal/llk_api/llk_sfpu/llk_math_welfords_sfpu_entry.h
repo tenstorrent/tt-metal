@@ -258,6 +258,23 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(const std::uint32_t recip
     sfpu::_two_pass_finish_shifted_mean_<dual_sum, retain_anchor>(reciprocal_bits);
 }
 
+// Shared kernels can include welford.h, but using a width-shard helper must fail even without LLK assertions.
+[[gnu::error("two_pass_stats_finish_mean_offset is not supported on Quasar")]]
+void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_bits);
+
+[[gnu::error("two_pass_stats_accumulate_anchored_m2_tile is not supported on Quasar")]]
+void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx, std::uint32_t num_rows);
+
+[[gnu::error("two_pass_stats_fold_accumulator_block is not supported on Quasar")]]
+void llk_math_two_pass_sfpu_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last);
+
+template <bool dual_m2>
+[[gnu::error("two_pass_stats_save_compact_state is not supported on Quasar")]]
+void llk_math_two_pass_sfpu_store_compact_state(std::uint32_t state_dst_idx);
+
+[[gnu::error("two_pass_stats_restore_compact_state is not supported on Quasar")]]
+void llk_math_two_pass_sfpu_load_compact_state(std::uint32_t state_dst_idx);
+
 /**
  * @brief Spill the current mean and M2 into two consecutive DST tiles.
  *
