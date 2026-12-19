@@ -20,6 +20,62 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
+// Instruction counts of the step loads below, which _llk_unpack_AB_matmul_mop_config_ records in the replay buffer.
+// Each must equal the number of instructions its helper issues, or every MOP REPLAY window shifts.
+constexpr std::uint32_t MATMUL_SRCA_STEP_LOAD_LEN = 2;
+constexpr std::uint32_t MATMUL_SRCB_STEP_LOAD_LEN = 3;
+// The STALLWAIT(STALL_UNPACK, TRISC_CFG) recorded after the step load, ahead of the MOP body.
+constexpr std::uint32_t MATMUL_TRISC_CFG_STALL_LEN = 1;
+
+/**
+ * @brief Replay-buffer length of the sequence _llk_unpack_AB_matmul_ issues before each MOP: the streamed
+ * operand's step load (none under kernel broadcast of that operand) and the unpack stall on TRISC config writes.
+ *
+ * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
+ * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam reuse_a: Whether operand A is reused and operand B (SrcA) streamed (ct_dim >= rt_dim).
+ */
+template <std::uint32_t kernel_broadcast_a, std::uint32_t kernel_broadcast_b, bool reuse_a>
+constexpr std::uint32_t _llk_unpack_AB_matmul_pre_mop_len_()
+{
+    if constexpr (reuse_a)
+    {
+        return (kernel_broadcast_b == 1 ? 0 : MATMUL_SRCA_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
+    }
+    else
+    {
+        return (kernel_broadcast_a == 1 ? 0 : MATMUL_SRCB_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
+    }
+}
+
+/**
+ * @brief Load the per-tile SrcA L1 step of the matmul unpack: SCRATCH_SEC0 = TILE_SIZE_A, stream-ordered.
+ *
+ * The matmul MOP advances the streamed SrcA base with CFGSHIFTMASK (base += SCRATCH_SEC0), so the step
+ * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ replays this before each MOP.
+ * @note Must issue exactly MATMUL_SRCA_STEP_LOAD_LEN instructions.
+ */
+inline void _llk_unpack_AB_matmul_load_srca_step_()
+{
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TTI_WRCFG(p_gpr_unpack::TILE_SIZE_A, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
+}
+
+/**
+ * @brief Load the per-tile SrcB L1 step of the matmul unpack: SCRATCH_SEC1 = TILE_SIZE_B * KT_DIM, stream-ordered.
+ *
+ * The matmul MOP advances the streamed SrcB base with CFGSHIFTMASK (base += SCRATCH_SEC1), so the step
+ * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ replays this
+ * before each MOP.
+ * @note Must issue exactly MATMUL_SRCB_STEP_LOAD_LEN instructions.
+ */
+inline void _llk_unpack_AB_matmul_load_srcb_step_()
+{
+    TTI_MULDMAREG(0, p_gpr_unpack::TMP_LO, p_gpr_unpack::TILE_SIZE_B, p_gpr_unpack::KT_DIM);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TTI_WRCFG(p_gpr_unpack::TMP_LO, p_cfg::WRCFG_32b, SCRATCH_SEC1_val_ADDR32);
+}
+
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
  *
@@ -61,18 +117,28 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
     const bool reuse_a                      = ct_dim >= rt_dim;
-    const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 18 : ((!reuse_a && unpB_partial_face) ? 18 : 12);
+    const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 12 : ((!reuse_a && unpB_partial_face) ? 12 : 6);
     const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
+    // The replay buffer starts with what _llk_unpack_AB_matmul_ replays before each MOP, then holds the MOP body.
+    const std::uint32_t pre_mop_len = reuse_a ? _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()
+                                              : _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>();
 
     if (reuse_a)
     {
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         load_replay_buf(
             0,
-            replay_buf_prog_len,
+            pre_mop_len + replay_buf_prog_len,
             // Lambda function to set up replay buffer
             [unpA_partial_face]
             {
+                if constexpr (kernel_broadcast_b != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srca_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
+                TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
                 if (unpA_partial_face)
                 {
                     TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -114,18 +180,18 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 if constexpr (kernel_broadcast_b == 1)
                 {
                     TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
                 }
                 else
                 {
-                    TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC0_REG3_Base_address_ADDR32);
-                    TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_A);
-                    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-                    TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        0 /*scratch_sel: SCRATCH_SEC0*/,
+                        THCON_SEC0_REG3_Base_address_ADDR32); // base += TILE_SIZE_A
                 }
-                // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+                // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
 
                 if (unpA_partial_face)
@@ -169,18 +235,18 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 if constexpr (kernel_broadcast_b == 1)
                 {
                     TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
                 }
                 else
                 {
-                    TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
-                    TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_A);
-                    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-                    TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        0 /*scratch_sel: SCRATCH_SEC0*/,
+                        THCON_SEC0_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_A
                 }
-                // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+                // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
             });
     }
@@ -189,10 +255,17 @@ inline void _llk_unpack_AB_matmul_mop_config_(
         static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
         load_replay_buf(
             0,
-            replay_buf_prog_len,
+            pre_mop_len + replay_buf_prog_len,
             // Lambda function to set up replay buffer
             [unpB_partial_face]
             {
+                if constexpr (kernel_broadcast_a != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srcb_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
+                TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
                 if (unpB_partial_face)
                 {
                     TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -234,18 +307,18 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 if constexpr (kernel_broadcast_a == 1)
                 {
                     TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
                 }
                 else
                 {
-                    TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_address_ADDR32);
-                    TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP_LO);
-                    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-                    TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_address_ADDR32);
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        1 /*scratch_sel: SCRATCH_SEC1*/,
+                        THCON_SEC1_REG3_Base_address_ADDR32); // base += TILE_SIZE_B * kt_dim
                 }
-                // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+                // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
 
                 if (unpB_partial_face)
@@ -289,30 +362,30 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 if constexpr (kernel_broadcast_a == 1)
                 {
                     TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
-                    TTI_NOP;
                 }
                 else
                 {
-                    TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
-                    TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP_LO);
-                    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-                    TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        1 /*scratch_sel: SCRATCH_SEC1*/,
+                        THCON_SEC1_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_B * kt_dim
                 }
-                // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+                // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
             });
     }
 
     ckernel_unpack_template tmp = ckernel_unpack_template(
-        false,                                    // src B
-        false,                                    // halo - just used for 4 unpacks
-        TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), // runs when context is 0
+        false,                                               // src B
+        false,                                               // halo - just used for 4 unpacks
+        TT_OP_REPLAY(pre_mop_len, replay_buf_run_len, 0, 0), // runs when context is 0
         0,
         0,
         0,
-        TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
+        TT_OP_REPLAY(pre_mop_len + replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
         0,
         0);
 
@@ -463,11 +536,6 @@ inline void _llk_unpack_AB_matmul_(
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
 
-    if (!reuse_a)
-    {
-        TTI_MULDMAREG(0, p_gpr_unpack::TMP_LO, p_gpr_unpack::TILE_SIZE_B, p_gpr_unpack::KT_DIM);
-    }
-
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
         std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
@@ -492,8 +560,26 @@ inline void _llk_unpack_AB_matmul_(
 
         semaphore_post(semaphore::UNPACK_SYNC); // Trisc::SEMPOST for context acquire
 
-        // Stall unpacker until pending CFG writes from Trisc have completed
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+        // Replay the streamed operand's SCRATCH_SEC step load and the unpack stall on the config writes above, both
+        // recorded by the init: the step comes from the tile sizes in effect now, so a SrcA/SrcB reconfig after the init
+        // and another op's use of the scratch register (8-bit tilize, custom_mm) are honored. Reloading it before every
+        // MOP, not only the first, measured faster on Blackhole for calls with more than one MOP.
+        if (reuse_a)
+        {
+            TTI_REPLAY(
+                0 /*start_idx*/,
+                (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()) /*len*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/);
+        }
+        else
+        {
+            TTI_REPLAY(
+                0 /*start_idx*/,
+                (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>()) /*len*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/);
+        }
 
         if (reuse_a)
         {
