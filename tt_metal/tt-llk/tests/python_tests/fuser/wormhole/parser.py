@@ -55,11 +55,12 @@ from fuser.validator import (
     UnarySfpuMathSchema,
     eltwise_unpacker_rules,
     forced_unpackers,
+    reject,
     require_dest_tiles,
     require_src_a_tiles,
     require_src_b_tiles,
 )
-from helpers.llk_params import MathOperation
+from helpers.llk_params import AccToDest, BroadcastType, MathOperation, Transpose
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -137,7 +138,33 @@ _eltwise_checks = [
 ]
 _eltwise_lofi_checks = [*_eltwise_checks, LOFI_ONLY]
 
+# Configs the WH LLK refuses (llk_math_matmul.h and experimental/llk_math_reduce_custom.h
+# assert them), documents as unsupported (llk_math_transpose_dest.h) or never accumulates
+# (llk_math_eltwise_unary_datacopy.h: B2D broadcasts only)
+_matmul_transpose_full_in1 = reject(
+    lambda s, a, b: b is not None
+    and s.transpose_within_face == Transpose.Yes
+    and b.tile_shape.tile_dims in ((32, 16), (16, 32)),
+    "Matmul transpose is not supported with 32x16 or 16x32 in1 tiles",
+)
+_block_max_16x32_no_dest_acc = reject(
+    lambda s, a, b: s._dest_acc
+    and a is not None
+    and a.tile_shape.tile_dims == (16, 32),
+    "16x32 reduce_block_max_row is not supported with dest_acc",
+)
+_datacopy_acc_needs_broadcast = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.broadcast_type == BroadcastType.None_,
+    "Datacopy acc_to_dest needs a broadcast: the math datacopy accumulates only for B2D broadcasts",
+)
+_transpose_dest_16b_needs_faces = reject(
+    lambda s, a, b: not s._dest_acc and s.transpose_faces == Transpose.No,
+    "TransposeDest of a 16-bit Dst always transposes the faces too: set transpose_faces",
+)
+
 _matmul_checks = [
+    _matmul_transpose_full_in1,
     NO_REUSE_DEST,
     MATMUL_OPERAND_DIMS,
     forced_unpackers("MatmulUnpacker"),
@@ -163,6 +190,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
+            _datacopy_acc_needs_broadcast,
         ],
     ),
     "Matmul": (
@@ -191,6 +219,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "ReduceBlockMaxRuntime": (
@@ -199,6 +228,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxRuntimeUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "SubBcastColCustom": (
@@ -216,6 +246,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("TransposeDestUnpacker"),
             TRANSPOSE_WITHIN_FACE_REQUIRED,
+            _transpose_dest_16b_needs_faces,
             require_dest_tiles((32, 32)),
         ],
     ),

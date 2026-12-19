@@ -1,0 +1,25 @@
+# Elwadd/Elwsub with reuse_dest DEST_TO_SRCA after a matmul: Dst op in0, with no accumulation
+# into Dst. acc_to_dest only routes the L1 operand to SrcB for the unpacker.
+
+supported_archs: ["wormhole", "blackhole"]
+
+dest_acc: false
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16_b}
+  - {name: b, dims: [32, 32], format: Float16_b}
+  - {name: c, dims: [32, 32], format: Float16_b}
+  - {name: sub_out, dims: [32, 32], format: Float16_b}
+  - {name: add_out, dims: [32, 32], format: Float16_b}
+
+operations:
+  - math:
+      - {type: Fpu, operation: MatmulNoMop, unpacker: MatmulUnpacker, in0: a, in1: b}
+      - {type: Fpu, operation: Elwsub, unpacker: UnpackerA, in0: c, reuse_dest: DEST_TO_SRCA, acc_to_dest: true}
+    pack:
+      - {output: sub_out, packer: Packer}
+  - math:
+      - {type: Fpu, operation: MatmulNoMop, unpacker: MatmulUnpacker, in0: a, in1: b}
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerA, in0: c, reuse_dest: DEST_TO_SRCA, acc_to_dest: true}
+    pack:
+      - {output: add_out, packer: Packer}
