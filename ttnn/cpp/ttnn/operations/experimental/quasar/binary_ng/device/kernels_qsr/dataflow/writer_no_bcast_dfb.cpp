@@ -57,7 +57,8 @@ void kernel_main() {
         constexpr uint32_t num_tcs = get_arg(args::num_tcs);
         Noc noc;
         DataflowBuffer tail_out(dfb::out_tail);
-        const LocalTensorAccessor<uint32_t> out_shard(tensor::out);
+        // The tail copies move whole tiles of the end core's shard, padding tiles included.
+        const LocalTensorAccessor<uint32_t> out_shard(tensor::out, BoundsCheck::Off);
         const uint32_t tile_bytes = tail_out.get_entry_size();
         const uint32_t num_threads = get_num_threads();
         uint32_t slot = get_my_thread_id();

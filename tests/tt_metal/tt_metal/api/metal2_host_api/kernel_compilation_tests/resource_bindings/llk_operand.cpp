@@ -295,7 +295,8 @@ TEST_F(ProgramSpecTestGen1, CPU_TensorWithoutMetadataFailsToGetDataFormat) {
     spec.kernels[0].source = KernelSpec::SourceCode{R"(
 #include "api/tensor/tensor_binding_token.h"
 void kernel_main() {
-    constexpr decltype(tensor::a) token{binding_details::LLKMetadata{}};
+    constexpr decltype(tensor::a) token{
+        binding_details::LLKMetadata{}, ::tensor_accessor::kNoPageCheckRtaOffset};
     constexpr auto format = get_dataformat(token);
     (void)format;
 }
@@ -508,6 +509,399 @@ void kernel_main() {
 )"};
 
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, ScratchpadOperandCompilesInLlkDebugMode) {
+    // A compute kernel in LLK debug mode compiles an LLK op on a Scratchpad operand, with the bounds check.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using Op = LLKOperandFrom<scratch::pad>;
+    compute_kernel_hw_startup(Op{0}, Op{0}, Op{0});
+    ckernel::experimental::add_init(Op{0}, /*acc_to_dest=*/false);
+    tile_regs_acquire();
+    ckernel::experimental::add_tiles(pad.operand<Op>(), pad.operand<Op>(), 0, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    ckernel::experimental::pack_tile(pad.operand<Op>(), 0, 0);
+    tile_regs_release();
+}
+)"};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, L1TensorOperandAtATileOffsetCompiles) {
+    // A compute kernel in LLK debug mode makes an LLK operand that starts a number of tiles into a
+    // LocalTensorAccessor's region.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>(TileOffset{1});
+}
+)"};
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, OperandAtABracedOffsetFailsToCompile) {
+    // operand() takes a TileOffset spelled out at the call site: a bare braced offset does not compile.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>({1});
+}
+)"};
+
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, OperandAtAnEmptyBracedOffsetFailsToCompile) {
+    // operand() takes a TileOffset spelled out at the call site: an empty braced offset does not compile.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>({});
+}
+)"};
+
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, ScratchpadOperandAtATileOffsetCompiles) {
+    // A compute kernel in LLK debug mode makes an LLK operand that starts a number of tiles into a Scratchpad.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    (void)pad.operand<PadOp>(TileOffset{1});
+}
+)"};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+// Test helper (not a public API): the source of a compute kernel that makes LLK operands, accesses elements and locks
+// elements through a LocalTensorAccessor on binding "a" and a Scratchpad on binding "pad", both made with the bounds
+// check `bounds_check` (for example "BoundsCheck::Off").
+std::string MakeBoundsCheckSourcesKernelSource(const std::string& bounds_check) {
+    return R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a, )" +
+           bounds_check + R"();
+    Scratchpad<uint32_t> pad(scratch::pad, )" +
+           bounds_check + R"();
+    using AOp = LLKOperandFrom<tensor::a>;
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    (void)a.operand<AOp>(TileOffset{1});
+    (void)pad.operand<PadOp>(TileOffset{1});
+    auto a_lock = a.scoped_lock(0, 2);
+    auto pad_lock = pad.scoped_lock(0, 2);
+    a[0] = pad[1];
+    pad[0] = a[1];
+}
+)";
+}
+
+// Test helper (not a public API): a ProgramSpec whose compute kernel, in LLK debug mode `llk_debug_mode`, runs
+// `source` with a sharded TensorParameter "a" bound as "a" and a Float16_b scratchpad of 2 tiles bound as "pad".
+ProgramSpec MakeBoundsCheckSourcesProgramSpec(const std::string& source, LLKDebugMode llk_debug_mode) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.kernels[1].advanced_options.llk_debug_mode = llk_debug_mode;
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    spec.kernels[1].source = KernelSpec::SourceCode{source};
+    return spec;
+}
+
+TEST_F(LLKOperandInterop, SourcesWithEachBoundsCheckCompile) {
+    // A compute kernel in LLK debug mode makes a LocalTensorAccessor and a Scratchpad with each BoundsCheck, and uses
+    // their LLK operands and elements.
+    for (const std::string bounds_check : {"BoundsCheck::Default", "BoundsCheck::Off"}) {
+        SCOPED_TRACE(bounds_check);
+        const ProgramSpec spec =
+            MakeBoundsCheckSourcesProgramSpec(MakeBoundsCheckSourcesKernelSource(bounds_check), LLKDebugMode::ENABLE);
+        ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+        EXPECT_NO_THROW(Program(*mesh_device_, spec));
+    }
+}
+
+TEST_F(LLKOperandInterop, SourcesWithEachBoundsCheckCompileOutsideLlkDebugMode) {
+    // A compute kernel with llk_debug_mode DISABLE still compiles a LocalTensorAccessor and a Scratchpad made with each
+    // BoundsCheck.
+    for (const std::string bounds_check : {"BoundsCheck::Default", "BoundsCheck::Off"}) {
+        SCOPED_TRACE(bounds_check);
+        const ProgramSpec spec =
+            MakeBoundsCheckSourcesProgramSpec(MakeBoundsCheckSourcesKernelSource(bounds_check), LLKDebugMode::DISABLE);
+        ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+        EXPECT_NO_THROW(Program(*mesh_device_, spec));
+    }
+}
+
+TEST_F(LLKOperandInterop, OperandWithABoundsCheckFailsToCompile) {
+    // An LLK operand takes the bounds check of its source: operand() does not take a BoundsCheck.
+    for (const std::string operand_call :
+         {"a.operand<AOp>(TileOffset{0}, BoundsCheck::Off)", "pad.operand<PadOp>(TileOffset{0}, BoundsCheck::Off)"}) {
+        SCOPED_TRACE(operand_call);
+        const ProgramSpec spec = MakeBoundsCheckSourcesProgramSpec(
+            R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using AOp = LLKOperandFrom<tensor::a>;
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    (void)a;
+    (void)pad;
+    (void))" + operand_call +
+                R"(;
+}
+)",
+            LLKDebugMode::DISABLE);
+
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("no matching function")));
+    }
+}
+
+TEST_F(LLKOperandInterop, SourceWithANonBoundsCheckArgumentFailsToCompile) {
+    // The second constructor argument of a LocalTensorAccessor or a Scratchpad must be a BoundsCheck.
+    for (const std::string declaration :
+         {"LocalTensorAccessor<uint32_t> a(tensor::a, true)", "Scratchpad<uint32_t> pad(scratch::pad, 1)"}) {
+        SCOPED_TRACE(declaration);
+        const ProgramSpec spec = MakeBoundsCheckSourcesProgramSpec(
+            R"(
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    )" + declaration +
+                R"(;
+}
+)",
+            LLKDebugMode::DISABLE);
+
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("no matching function")));
+    }
+}
+
+// Test helper (not a public API): the source of a compute kernel that evaluates `expression` with a LocalTensorAccessor
+// "a" on binding "a", a Scratchpad "pad" on binding "pad", and their LLK operands "a_op" and "pad_op".
+std::string MakeCheckMemoryAccessKernelSource(const std::string& expression) {
+    return R"(
+#include <type_traits>
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using AOp = LLKOperandFrom<tensor::a>;
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    const AOp a_op = a.operand<AOp>();
+    const PadOp pad_op = pad.operand<PadOp>();
+    (void)a;
+    (void)pad;
+    (void)a_op;
+    (void)pad_op;
+    (void)()" +
+           expression + R"();
+}
+)";
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessWithATypedOffsetCompiles) {
+    // check_memory_access takes an ElementOffset or a ByteOffset on a LocalTensorAccessor or a Scratchpad, and a
+    // TileOffset on an LLK operand, with an optional extent that may be 0. It is declared in and out of LLK debug mode.
+    for (const LLKDebugMode llk_debug_mode : {LLKDebugMode::ENABLE, LLKDebugMode::DISABLE}) {
+        for (const std::string expression : {
+                 "check_memory_access(a, ElementOffset{0})",
+                 "check_memory_access(a, ElementOffset{1}, 4)",
+                 "check_memory_access(a, ElementOffset{1}, 0)",
+                 "check_memory_access(a, ByteOffset{4}, 16)",
+                 "check_memory_access(a, ByteOffset{4}, 0)",
+                 "check_memory_access(pad, ElementOffset{0})",
+                 "check_memory_access(pad, ElementOffset{1}, 4)",
+                 "check_memory_access(pad, ElementOffset{1}, 0)",
+                 "check_memory_access(pad, ByteOffset{4}, 16)",
+                 "check_memory_access(pad, ByteOffset{4}, 0)",
+                 "check_memory_access(a_op, TileOffset{0})",
+                 "check_memory_access(a_op, TileOffset{0}, 2)",
+                 "check_memory_access(pad_op, TileOffset{1})",
+                 "check_memory_access(pad_op, TileOffset{0}, 0)",
+                 "check_memory_access(AOp{a_op.l1_address}, TileOffset{0}, 2)",
+             }) {
+            SCOPED_TRACE(expression);
+            const ProgramSpec spec =
+                MakeBoundsCheckSourcesProgramSpec(MakeCheckMemoryAccessKernelSource(expression), llk_debug_mode);
+            ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+            EXPECT_NO_THROW(Program(*mesh_device_, spec));
+        }
+    }
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessReturnsAnAccessValidity) {
+    // check_memory_access returns an AccessValidity on each source and on an LLK operand.
+    const ProgramSpec spec = MakeBoundsCheckSourcesProgramSpec(
+        MakeCheckMemoryAccessKernelSource(
+            "[&] {"
+            "    static_assert(std::is_same_v<decltype(check_memory_access(a, ElementOffset{0})), AccessValidity>);"
+            "    static_assert(std::is_same_v<decltype(check_memory_access(pad, ByteOffset{0})), AccessValidity>);"
+            "    static_assert(std::is_same_v<decltype(check_memory_access(a_op, TileOffset{0})), AccessValidity>);"
+            "    return check_memory_access(pad_op, TileOffset{0}) != AccessValidity::Invalid;"
+            "}()"),
+        LLKDebugMode::ENABLE);
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessWithoutATypedOffsetFailsToCompile) {
+    // check_memory_access takes an offset spelled out at the call site, in a unit its first argument knows: a bare
+    // integer, a braced offset, a TileOffset on a LocalTensorAccessor or a Scratchpad (they do not know a tile's size)
+    // and an ElementOffset or a ByteOffset on an LLK operand do not compile.
+    for (const std::string expression : {
+             "check_memory_access(a, 0u)",
+             "check_memory_access(pad, 0u)",
+             "check_memory_access(a_op, 0u)",
+             "check_memory_access(a, {1})",
+             "check_memory_access(pad, {1})",
+             "check_memory_access(a_op, {1})",
+             "check_memory_access(a, {})",
+             "check_memory_access(a_op, {})",
+             "check_memory_access(a, TileOffset{0})",
+             "check_memory_access(pad, TileOffset{0})",
+             "check_memory_access(a_op, ElementOffset{0})",
+             "check_memory_access(a_op, ByteOffset{0})",
+         }) {
+        SCOPED_TRACE(expression);
+        const ProgramSpec spec =
+            MakeBoundsCheckSourcesProgramSpec(MakeCheckMemoryAccessKernelSource(expression), LLKDebugMode::ENABLE);
+
+        // The call is found but rejected: a name that is not declared at all would also fail to compile.
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::AllOf(
+                ::testing::HasSubstr("check_memory_access"),
+                ::testing::Not(::testing::HasSubstr("was not declared")))));
+    }
+}
+
+TEST_F(LLKOperandInterop, LlkOpsThatTakeAnOperandsBaseAddressCompile) {
+    // The LLK ops that hand an operand's base address to the LLK, and check the tiles they read or write themselves,
+    // compile on LocalTensorAccessor and Scratchpad operands, in and out of LLK debug mode.
+    const std::string source = R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/bcast.h"
+#include "api/compute/experimental/2_0/compressed_custom_mm.h"
+#include "api/compute/experimental/2_0/custom_mm.h"
+#include "api/compute/experimental/2_0/custom_mm_reuse_dest_srcb.h"
+#include "api/compute/experimental/2_0/generic_moe_gate.h"
+#include "api/compute/experimental/2_0/hadamard.h"
+#include "api/compute/experimental/2_0/matmul.h"
+#include "api/compute/experimental/2_0/pack_untilize.h"
+#include "api/compute/experimental/2_0/tilize.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using AOp = LLKOperandFrom<tensor::a>;
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    const AOp a_op = a.operand<AOp>();
+    const PadOp pad_op = pad.operand<PadOp>();
+    ckernel::experimental::matmul_tiles(a_op, pad_op, 0, 1, 0);
+    ckernel::experimental::matmul_block(a_op, pad_op, 0, 0, 0, /*ct_dim=*/1, /*rt_dim=*/1, /*kt_dim=*/1);
+    ckernel::custom_mm_block(a_op, pad_op, 0, 0, 0, /*kt_dim=*/2);
+    ckernel::custom_mm_block(0u, pad_op, 0, 0, 0, /*kt_dim=*/2);
+    ckernel::custom_mm_reuse_dest_srcb_block<8>(pad_op, 0, 0, 0, /*kt_dim=*/1, /*nt_dim=*/1, /*in1_k_stride=*/1);
+    ckernel::compressed_custom_mm_block(a_op, pad_op, 0, 0, /*kt_dim=*/2);
+    ckernel::compressed_custom_mm_block(0u, pad_op, 0, 0, /*kt_dim=*/2);
+    ckernel::experimental::pack_untilize_block<1>(a_op, pad_op);
+    ckernel::experimental::pack_untilize_dest_block<1>(pad_op);
+    ckernel::experimental::tilize_block(a_op, 1, pad_op);
+    ckernel::experimental::unary_bcast_tile<BroadcastType::ROW>(a_op, 0);
+    // Hadamard takes one 16x16 face, which no source here makes, so its operand comes from a raw L1 address.
+    const ckernel::experimental::LLKOperand<DataFormat::Float16_b, TensorShape{16, 16, 1, 1}> h16{a_op.l1_address};
+    ckernel::hadamard_h128_init(0, h16, 16);
+    ckernel::hadamard_h128_init_short(0, h16, 16);
+    ckernel::generic_moe_gate(0, a_op, 0, 0);
+}
+)";
+    for (const LLKDebugMode llk_debug_mode : {LLKDebugMode::ENABLE, LLKDebugMode::DISABLE}) {
+        SCOPED_TRACE(llk_debug_mode == LLKDebugMode::ENABLE ? "LLK debug mode" : "no LLK debug mode");
+        const ProgramSpec spec = MakeBoundsCheckSourcesProgramSpec(source, llk_debug_mode);
+        ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+        EXPECT_NO_THROW(Program(*mesh_device_, spec));
+    }
 }
 
 }  // namespace

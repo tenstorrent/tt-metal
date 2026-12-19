@@ -37,7 +37,8 @@ void kernel_main() {
     // the byte offset into the input shard held in that bank.
     const TensorAccessor src(tensor::src);
     const BankView src_bank(src);
-    const LocalTensorAccessor<uint32_t> dst_shard(tensor::dst);
+    // A core past the output's last row still writes rows, which nothing reads back.
+    const LocalTensorAccessor<uint32_t> dst_shard(tensor::dst, BoundsCheck::Off);
 
     // Byte offset into this core's output shard, which the rows fill front to back.
     uint32_t dst_offset = 0;

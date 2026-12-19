@@ -27,15 +27,13 @@ inline void Noc::async_write_zeros(
     const uint32_t max_chunk =
         (size_bytes > (uint32_t)NOC_MAX_BURST_SIZE) ? (uint32_t)NOC_MAX_BURST_SIZE : size_bytes;
     if constexpr (is_dataflow_buffer_v<Scratch>) {
-        // DFB exposes get_entry_size(); assert one reserved entry is big enough. Scratchpad also has
-        // an extent, checked in the branch below. CircularBuffer, CoreLocalMem and
-        // LocalTensorAccessor expose no size at all, so for those three scratch capacity stays the
+        // DFB exposes get_entry_size(); assert one reserved entry is big enough. A Scratchpad or a
+        // LocalTensorAccessor checks the bytes read from it below (see noc_checks_transfer_bytes_v).
+        // CircularBuffer and CoreLocalMem expose no size, so for those two scratch capacity stays the
         // caller's responsibility.
         ASSERT(scratch.get_entry_size() >= max_chunk);
-    } else if constexpr (is_scratchpad_v<Scratch>) {
-        ASSERT(scratch.size_in_bytes() >= max_chunk);
     }
-    uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(scratch, src_args_t<Scratch>{});
+    uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(scratch, src_args_t<Scratch>{}, max_chunk);
     // Addressed directly rather than through get_dst_ptr, so note the write here.
     tt_buf_rw::note_if_bound<tt_buf_rw::kWrite, ::TensorAccessor<DSpecT>>();
     uint64_t dst = tensor_accessor::detail::transfer_noc_addr(accessor, args.page_id, args.offset_bytes, noc_id_);

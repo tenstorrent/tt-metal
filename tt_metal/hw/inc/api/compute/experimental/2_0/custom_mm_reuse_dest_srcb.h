@@ -48,6 +48,15 @@ ALWI void custom_mm_reuse_dest_srcb_block(
     const std::uint32_t src_tile_stride = CUSTOM_MM_DEST_TILE_ROWS) {
     SAN_HOOK(unsupported());
     constexpr std::uint32_t in1_tile_size = experimental::tile_stride_words(F, S);
+    // The block reads kt_dim rows of nt_dim consecutive tiles of in1, in1_k_stride tiles apart.
+    UNPACK(({
+        for (std::uint32_t k = 0; k < kt_dim; ++k) {
+            LLK_ASSERT(
+                check_memory_access(in1, TileOffset{in1_tile_index + k * in1_k_stride}, nt_dim) !=
+                    AccessValidity::Invalid,
+                "custom_mm_reuse_dest_srcb_block: in1 tiles fail the operand's bounds check");
+        }
+    }));
     UNPACK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
     UNPACK((_llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
         in1.l1_address, in1_tile_index, in1_tile_size, kt_dim, nt_dim, in1_k_stride)));

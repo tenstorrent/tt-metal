@@ -27,7 +27,8 @@ void kernel_main() {
     constexpr auto input_indices = std::make_integer_sequence<uint32_t, num_inputs>();
 
     Noc noc;
-    const LocalTensorAccessor<uint32_t> output(tensor::output);
+    // Writes whole shard rows and columns, padding pages of partial shards included.
+    const LocalTensorAccessor<uint32_t> output(tensor::output, BoundsCheck::Off);
 
     for (uint32_t c = 0; c < num_copies; c++) {
         const uint32_t src_offset = get_arg(args::src_offset)[c];

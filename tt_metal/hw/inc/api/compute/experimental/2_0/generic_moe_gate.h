@@ -82,7 +82,7 @@ ALWI void generic_moe_gate(
     // Copy add (FPU)
     UNPACK(({
         const auto& in0 = get_local_cb_interface(get_operand_id(icb0));
-        llk_unpack_AB_impl<BroadcastType::NONE>(in0.fifo_rd_ptr - 1, bias.l1_address, 0, 0);
+        llk_unpack_AB_impl<BroadcastType::NONE>(in0.fifo_rd_ptr - 1, experimental::detail::tile_address(bias, 0), 0, 0);
     }));
     MATH(({
         const auto in0_id = get_operand_id(icb0);

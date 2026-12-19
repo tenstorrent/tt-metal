@@ -203,11 +203,14 @@ public:
         // We need to disable -mtt-fix-ebreak for asserts using ebreak.
         // After asserts, we don't want to continue code execution, so we don't need 8 nops after ebreak (as it will
         // unnecessarily grow code size).
-        if (params.rtoptions.get_lightweight_kernel_asserts() || params.rtoptions.get_llk_asserts()) {
+        if (params.rtoptions.get_lightweight_kernel_asserts()) {
             cflags += "-mno-tt-fix-ebreak ";
         }
         return cflags;
     }
+
+    // LLK asserts use ebreak too; see common_flags.
+    std::string llk_debug_compile_flags(const Params& /*params*/) const override { return "-mno-tt-fix-ebreak "; }
 
     std::string linker_script(const Params& params) const override {
         const std::string_view path = "runtime/hw/toolchain/wormhole";

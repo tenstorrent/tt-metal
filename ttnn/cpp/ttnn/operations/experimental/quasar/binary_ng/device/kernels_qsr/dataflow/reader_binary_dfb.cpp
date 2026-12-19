@@ -104,8 +104,9 @@ void kernel_main() {
             Noc noc;
             DataflowBuffer tail_in0(dfb::in0_tail);
             DataflowBuffer tail_in1(dfb::in1_tail);
-            const LocalTensorAccessor<uint32_t> a_shard(tensor::in0);
-            const LocalTensorAccessor<uint32_t> b_shard(tensor::in1);
+            // The tail copies move whole tiles of the end core's shard, padding tiles included.
+            const LocalTensorAccessor<uint32_t> a_shard(tensor::in0, BoundsCheck::Off);
+            const LocalTensorAccessor<uint32_t> b_shard(tensor::in1, BoundsCheck::Off);
             const uint32_t a_tile_bytes = tail_in0.get_entry_size();
             const uint32_t b_tile_bytes = tail_in1.get_entry_size();
             uint32_t slot = get_my_thread_id();

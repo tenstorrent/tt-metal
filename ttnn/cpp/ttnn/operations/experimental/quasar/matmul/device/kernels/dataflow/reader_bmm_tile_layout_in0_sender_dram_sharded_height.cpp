@@ -37,7 +37,8 @@ void kernel_main() {
     // in0's L1 shard. The factory requires the input storage core to be this worker core, so the
     // shard is this core's own L1 and is read as a loopback NoC source (input_storage_noc_x/y name
     // this core and are not needed).
-    const LocalTensorAccessor<uint32_t> in0_shard(tensor::in0);
+    // Every worker reads the same number of batches, padding batches of a short last shard included.
+    const LocalTensorAccessor<uint32_t> in0_shard(tensor::in0, BoundsCheck::Off);
 
     const Noc noc;
     DataflowBuffer dfb_in0(dfb::in0);
