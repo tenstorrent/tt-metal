@@ -15,6 +15,7 @@
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 
@@ -33,16 +34,15 @@ struct SMCRuntimeTelemetryBuffer {
 };
 
 std::optional<SMCRuntimeTelemetryBuffer> discover_smc_dispatch_telemetry_control(tt::umd::TTDevice& tt_device) {
-    tt::umd::DeviceFirmware* firmware = nullptr;
+    tt::umd::FirmwareInfoProvider* firmware = nullptr;
     try {
-        // Throws when the device has no firmware module (ex: simulators)
         // Dispatch telemetry is best-effort: any failure to reach the SMC/firmware side must degrade to
         // "unavailable" rather than propagate, otherwise it would break device init/close on devices that
         // don't back a firmware info provider.
-        firmware = tt_device.get_device_firmware();
+        firmware = tt_device.get_firmware_info_provider();
     } catch (...) {
         log_warning(
-            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no device firmware, e.g. simulator)");
+            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no firmware info provider, e.g. simulator)");
     }
     if (firmware == nullptr) {
         return std::nullopt;
@@ -108,7 +108,7 @@ std::optional<T> read_telemetry_impl(
     }
 
     T telemetry{};
-    tt_device.read_from_device(&telemetry, virtual_core, addr_offset, sizeof(telemetry));
+    tt_device.read_data(&telemetry, virtual_core, addr_offset, sizeof(telemetry));
 
     if (telemetry.signature != signature) {
         // Copy to avoid taking a reference to a packed struct's member variable, which could be unaligned.
@@ -158,7 +158,7 @@ std::optional<dispatch_telemetry_types::SMCDispatchTelemetryControl> read_smc_di
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
 
     dispatch_telemetry_types::SMCDispatchTelemetryControl control{};
-    tt_device.read_from_device(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
+    tt_device.read_data(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
 
     if (control.signature != dispatch_telemetry_types::SMC_TELEMETRY_SIGNATURE) {
         uint32_t control_signature = control.signature;
@@ -189,7 +189,7 @@ bool write_smc_dispatch_telemetry_control(
         return false;
     }
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
-    tt_device.write_to_device(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
+    tt_device.write_data(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
     return true;
 }
 
@@ -201,7 +201,7 @@ bool invalidate_smc_dispatch_telemetry_control(tt::umd::TTDevice& tt_device) {
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
 
     uint32_t invalid_signature = dispatch_telemetry_types::INVALID_TELEMETRY_SIGNATURE;
-    tt_device.write_to_device(
+    tt_device.write_data(
         &invalid_signature,
         smcBufferInfo.arc_core,
         smcBufferInfo.addr + offsetof(dispatch_telemetry_types::SMCDispatchTelemetryControl, signature),

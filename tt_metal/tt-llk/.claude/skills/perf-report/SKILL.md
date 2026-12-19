@@ -99,7 +99,8 @@ consumer never reached session finish, or every selected test was skipped
    across its sweep (usually a parameter that is `None` for some values) or
    two ops share one module. Fix the test.
 2. **Row count.** Reconcile rather than assert equality. Start from
-   `selected variants × markers` (`INIT`, `TILE_LOOP`, `KERNEL`), then
+   `selected variants × markers` (`INIT`, `TILE_LOOP`, `KERNEL`, plus any
+   module zones such as `UNINIT`), then
    subtract skipped or deselected variants; duplicate keys are rejected,
    never merged. A counter run's `.counters.csv` has only `INIT` and
    `TILE_LOOP`. An unexplained shortfall means an aborted or partly skipped

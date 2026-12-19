@@ -270,8 +270,8 @@ TOPK_LARGE_INDICES_PERF_MARGIN = 0.01
 # regressions and unexpected speedups that should trigger baseline review.
 TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS = [
     # (case_id, num_rows, allocated_length, valid_length, k, metadata_length, expected_duration_ns)
-    ("glm_indexer", 160, 524288, None, 2048, False, 2_311_000),
-    ("prefill", 640, 51200, None, 1536, False, 896_000),
+    ("glm_indexer", 160, 524288, None, 2048, False, 2_277_000),
+    ("prefill", 640, 51200, None, 1536, False, 886_000),
     # bounded_cache rows are split across a core pair; joining the two halves fused (#63408) takes ~1.1 us
     # off both bounded_cache cases (p150b, median of 15: 111.5 -> 110.4 us and 112.9 -> 111.7 us).
     # The topk_xl SFPU cleanup brought them to ~109.0 us and ~110.1 us.
@@ -2217,11 +2217,15 @@ def test_two_level_long_rows(device, n, columns, noc):
     _check_rows(torch_input, _indices(out, rows), n, _edge_rows(rows, columns))
 
 
-@pytest.mark.parametrize("n", [1_500, 3_000])
-def test_two_level_program_short_single_level_rows(device, n):
-    """A two-level program running single-level on rows of one or two chunks, with split pairs, in scalar mode."""
-    rows, width = 3, 131_072
+@pytest.mark.parametrize("rows,n", [(3, 1_500), (3, 3_000), (3, 9_000), (160, 3_000), (160, 5_000), (160, 65_537)])
+def test_two_level_program_short_single_level_rows(device, rows, n):
+    """Single-level fallback with short rows, a mid-block split, or a one-chunk half in block two."""
+    # At 160 rows a core can process whole rows before its split half. With three chunks the
+    # receiver handles one chunk while the sender processes two starting inside the block.
+    width = 131_072
     torch_input = generate("iid", rows, width, 15, n=n)
+    # Make the final position a required winner, including the first key of the second 32-chunk block.
+    torch_input[:, n - 1] = 1000.0
     out = _topk(device, torch_input, valid_length=n, two_level_cutover=FORCE_SINGLE_LEVEL)
     _check_rows(torch_input, _indices(out, rows), n, range(rows))
 

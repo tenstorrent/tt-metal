@@ -23,7 +23,6 @@ from ttml.common.utils import round_up_to_tile
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, LinearLayer, ModuleList
 
 from .. import RunnerType, memory_efficient_runner
-from ..llama.autograd_ops import SliceLastDim
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 
@@ -177,7 +176,7 @@ class DeepSeek(AbstractModuleBase):
                     logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
                 )
             else:
-                logits = SliceLastDim.apply(logits, self.config.vocab_size)
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
         return logits
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:

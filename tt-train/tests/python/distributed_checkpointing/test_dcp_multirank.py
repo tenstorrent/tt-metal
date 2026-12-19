@@ -18,7 +18,6 @@ system temporary directory otherwise. Without ``tt-run`` the module skips; ``tes
 under tt-run, which is how CI runs it.
 """
 
-import gc
 import os
 import random
 import shutil
@@ -29,7 +28,9 @@ import pytest
 import torch
 import ttnn
 from dcp_oracle import Loader, advance_generators, host_draws
-from dcp_harness import ranks_in_step, two_rank_world
+
+# ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
+from dcp_harness import ranks_in_lockstep, two_rank_world
 from dcp_shards import assert_same_shards, model_shards, optimizer_shards
 from tp_block import TPBlock, fresh_tp, train_step
 
@@ -53,23 +54,6 @@ def two_ranks():
         ]
         assert local == [(0, 2 * rank), (0, 2 * rank + 1)], f"rank {rank} holds {local}"
         yield rank, local, root
-
-
-@pytest.fixture(autouse=True)
-def _ranks_in_step(request, two_ranks):
-    ranks_in_step(request.node.nodeid)
-
-
-@pytest.fixture(autouse=True)
-def ranks_in_lockstep():
-    """Ranks that share a mesh must make the same device allocations and frees in the same order. A test can leave
-    device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's traceback
-    holds the frames that raised it), so every test ends with a collection on each rank before the next one starts.
-    This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its test, and
-    a barrier of the test's own would leave it one collective behind the other rank."""
-    yield
-    gc.collect()
-    ttnn.distributed_context_barrier()
 
 
 def test_ranks_write_their_coordinates(two_ranks):
@@ -309,7 +293,7 @@ def test_a_rank_that_placed_its_tensors_says_so_when_another_rank_fails(two_rank
 
 def test_differing_dataloaders_are_stored_per_rank(two_ranks, expect_error):
     """Data-parallel loaders keep a position (a seed, a shard) of their own: the ranks' differing states are stored
-    per world rank, and each rank restores its own. A rank that saved without a dataloader has no state to restore,
+    per rank, and each rank restores its own. A rank that saved without a dataloader has no state to restore,
     which a strict load with one refuses on every rank. A rank that passes no scheduler while the other passes one is
     refused by a strict load on both ranks, since every rank restores the one stored scheduler state; a load that is
     not strict leaves the scheduler and dataloader state stored for that rank unread, with a warning."""

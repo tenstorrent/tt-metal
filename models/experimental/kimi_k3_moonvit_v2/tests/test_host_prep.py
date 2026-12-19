@@ -20,7 +20,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.modeling_kimi_k3 import (
     apply_rope,
     tpool_patch_merger,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.common import GRIDS, random_patches, random_tensor
+from models.experimental.kimi_k3_moonvit_v2.tests.common import GRIDS, VIDEO_GRIDS, random_patches, random_tensor
 
 
 @pytest.fixture(scope="module")
@@ -47,6 +47,41 @@ def test_pos_embeds(config, tower, grid):
     expected = tower.patch_embed.pos_emb(zeros, torch.tensor(grid))
     actual = host_prep.pos_embeds(tower.patch_embed.pos_emb.weight, h, w, config.pos_emb_interpolation_mode)
     torch.testing.assert_close(actual, expected)
+
+
+def test_time_embeds_match_reference(config, tower):
+    """The reference builds `time_weight` at init (not in the checkpoint); time_embeds is it, bit for bit."""
+    expected = tower.patch_embed.pos_emb.time_weight[:, 0]
+    assert torch.equal(host_prep.time_embeds(config.hidden_size, config.pos_emb_time), expected)
+
+
+@pytest.mark.parametrize("grid", {**GRIDS, **VIDEO_GRIDS}.values(), ids={**GRIDS, **VIDEO_GRIDS}.keys())
+@torch.no_grad()
+def test_grid_pos_embeds(config, tower, grid):
+    """Position embeddings of a still image or a video chunk (with the time embedding), as the reference adds them."""
+    (t, h, w) = grid[0]
+    zeros = torch.zeros(t * h * w, config.hidden_size)
+    expected = tower.patch_embed.pos_emb(zeros, torch.tensor(grid))
+    actual = host_prep.grid_pos_embeds(config, tower.patch_embed.pos_emb.weight, t, h, w)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("grid", VIDEO_GRIDS.values(), ids=VIDEO_GRIDS.keys())
+def test_rope_tables_match_complex_rope_for_video(config, grid):
+    """The device tables of a chunk (one frame's repeated per frame, in window order) rotate as the reference does."""
+    (t, h, w) = grid[0]
+    n = t * h * w
+    q = random_tensor(n, config.num_attention_heads, config.head_dim, dtype=torch.float32)
+    freqs_cis = Rope2DPosEmbRepeated(config.head_dim, config.max_side_patches, config.max_side_patches).get_freqs_cis(
+        torch.tensor(grid), device=torch.device("cpu")
+    )
+    expected, _ = apply_rope(q, q, freqs_cis)
+
+    k = config.merge_kernel_size
+    cos, sin = (table[:n] for table in host_prep.rope_tables(config, h, w, t))
+    q_window = host_prep.to_window_order(q, h, w, k, t).transpose(0, 1)
+    actual = host_prep.from_window_order(host_prep.apply_rope(q_window, cos, sin).transpose(0, 1), h, w, k, t)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("grid", GRIDS.values(), ids=GRIDS.keys())
@@ -79,6 +114,19 @@ def test_window_order_merges_by_reshape(config, grid):
     window = host_prep.to_window_order(x, h, w, config.merge_kernel_size)
     torch.testing.assert_close(window.reshape(-1, config.merge_area, config.hidden_size), expected)
     torch.testing.assert_close(host_prep.from_window_order(window, h, w, config.merge_kernel_size), x)
+
+
+@pytest.mark.parametrize("grid", VIDEO_GRIDS.values(), ids=VIDEO_GRIDS.keys())
+def test_window_order_merges_video_by_reshape(config, grid):
+    """In window order a chunk's window is 4t consecutive rows, frame by frame, so the merger is a reshape to the t
+    merged tokens of each window side by side and their mean: the reference's tokens, averaged over frames."""
+    (t, h, w) = grid[0]
+    x = random_tensor(t * h * w, config.hidden_size, dtype=torch.float32)
+    (expected,) = tpool_patch_merger(x, torch.tensor(grid), merge_kernel_size=config.merge_kernel_size)
+    window = host_prep.to_window_order(x, h, w, config.merge_kernel_size, t)
+    merged = window.reshape(-1, t, config.merged_dim).mean(dim=1)
+    torch.testing.assert_close(merged.reshape(-1, config.merge_area, config.hidden_size), expected)
+    torch.testing.assert_close(host_prep.from_window_order(window, h, w, config.merge_kernel_size, t), x)
 
 
 def test_prepare_host_inputs(config, tower):
@@ -152,6 +200,44 @@ def test_host_fill_matches_prepare_host_inputs(config, fill_weight, h, w):
     assert table.batch is not None and torch.equal(table.window_rows(h, w), want.float())
     cos, sin = host_fill.rope_window_rows(config, h, w)
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
+
+
+# (t, h, w) chunks for host_fill: every t of a chunk, the native table size, and the side limit.
+FILL_VIDEO_GRIDS = [(2, 6, 20), (3, 20, 6), (4, 64, 64), (4, 2, 512)]
+
+
+@pytest.mark.parametrize("t,h,w", FILL_VIDEO_GRIDS, ids=[f"{t}x{h}x{w}" for t, h, w in FILL_VIDEO_GRIDS])
+def test_host_fill_matches_prepare_host_inputs_for_video(config, fill_weight, t, h, w):
+    """For a video chunk, every input host_fill builds is prepare_host_inputs' (before its padding), bit for bit, with
+    the float32 checkpoint weight and the bf16 one the model loads."""
+    pixel_values, grid_thws = random_patches(config, [(t, h, w)], seed=t * 1000 + h)
+    n = t * h * w
+    for weight in (fill_weight, fill_weight.to(torch.bfloat16)):
+        expected = host_prep.prepare_host_inputs(config, weight, pixel_values, grid_thws)
+        assert expected["logical_n"] == n and expected["frames"] == t
+        for dtype in (torch.bfloat16, torch.float32):
+            from_values = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
+            host_fill.patch_values_into(from_values, pixel_values, h, w, config, t)
+            assert torch.equal(from_values, expected["patches"][:n].to(dtype)), f"patch_values_into, {dtype}"
+        table = host_fill.PosEmbedTable(weight, config)
+        assert torch.equal(table.window_rows(h, w, t), expected["pos_emb"][:n].float()), weight.dtype
+    cos, sin = host_fill.rope_window_rows(config, h, w, t)
+    assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
+
+
+@pytest.mark.parametrize("t,h,w", FILL_VIDEO_GRIDS, ids=[f"{t}x{h}x{w}" for t, h, w in FILL_VIDEO_GRIDS])
+def test_normalized_patches_into_for_video(config, t, h, w):
+    """A chunk's uint8 frames [t, H, W, 3] normalized straight into the rows: prepare_host_inputs' patches of the same
+    frames, bit for bit, in bf16 and float32."""
+    frames = np.random.default_rng(t * 1000 + h).integers(0, 256, (t, h * 14, w * 14, 3), dtype=np.uint8)
+    pixel_values, grid_thws = image_prep.pixels_to_patches(frames, config)
+    weight = torch.zeros(64, 64, config.hidden_size)
+    expected = host_prep.prepare_host_inputs(config, weight, pixel_values, grid_thws)["patches"]
+    n = t * h * w
+    for dtype in (torch.bfloat16, torch.float32):
+        rows = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
+        host_fill.normalized_patches_into(rows, frames, config)
+        assert torch.equal(rows, expected[:n].to(dtype)), dtype
 
 
 def test_pos_embed_table_falls_back_for_other_weights(config):
