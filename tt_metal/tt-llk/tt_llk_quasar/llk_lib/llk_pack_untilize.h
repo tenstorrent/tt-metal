@@ -60,28 +60,44 @@ inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id)
 }
 
 /**
+ * @brief Returns the number of 16-datum face columns each tile contributes to an output row in L1.
+ *
+ * @tparam NARROW_ROW: True when only the first face column of each tile is packed (see @ref _llk_pack_untilize_init_).
+ * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
+ */
+template <bool NARROW_ROW>
+constexpr std::uint32_t _llk_pack_untilize_l1_face_columns_(const TensorShape& tensor_shape)
+{
+    return NARROW_ROW ? 1 : tensor_shape.num_faces_c_dim;
+}
+
+/**
  * @brief Builds the MOP for pack of a row of tiles, using strided reads to untilize.
  *
  * @tparam FULL_CT_DIM: Number of tiles per block in c_dim * number of blocks = full c_dim size of the tensor.
  * @tparam BLOCK_CT_DIM: c_dim of tiles in each block (<= MOP_LOOP_LEN_MAX).
+ * @tparam NARROW_ROW: True to pack only the first face column of each tile. The MOP then covers one face row, and
+ *         @ref _llk_pack_untilize_ runs it once per face row, because the next face row is not the next Dest row.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
  */
-template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
+template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM, bool NARROW_ROW = false>
 inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape)
 {
     using ckernel::pack::PACR_STRIDE_ROWS;
     const std::uint32_t face_dest_rows      = padded_face_rows(tensor_shape);
     const std::uint32_t tile_dest_rows      = padded_tile_rows(tensor_shape);
     const std::uint32_t num_row_groups      = (tensor_shape.face_r_dim + PACR_STRIDE_ROWS - 1) / PACR_STRIDE_ROWS;
-    const std::uint32_t l1_row_stride       = tensor_shape.num_faces_c_dim * FULL_CT_DIM;
-    const std::uint32_t block_face_columns  = BLOCK_CT_DIM * tensor_shape.num_faces_c_dim;
-    const std::uint32_t next_tile_dest_rows = tile_dest_rows - (tensor_shape.num_faces_c_dim - 1) * face_dest_rows;
+    const std::uint32_t l1_face_columns     = _llk_pack_untilize_l1_face_columns_<NARROW_ROW>(tensor_shape);
+    const std::uint32_t l1_row_stride       = l1_face_columns * FULL_CT_DIM;
+    const std::uint32_t block_face_columns  = BLOCK_CT_DIM * l1_face_columns;
+    const std::uint32_t next_tile_dest_rows = tile_dest_rows - (l1_face_columns - 1) * face_dest_rows;
     LLK_ASSERT(
-        tensor_shape.num_faces_r_dim == 1 || (tensor_shape.num_faces_c_dim == 1 && num_row_groups * PACR_STRIDE_ROWS == face_dest_rows),
+        NARROW_ROW || tensor_shape.num_faces_r_dim == 1 || (tensor_shape.num_faces_c_dim == 1 && num_row_groups * PACR_STRIDE_ROWS == face_dest_rows),
         "Strided pack untilize steps into the second face row only when it follows the first in Dest");
-    const std::uint32_t num_outer_loops = tensor_shape.num_faces_r_dim * num_row_groups;
+    LLK_ASSERT(next_tile_dest_rows / PACR_STRIDE_ROWS < 64, "Dest rows to the next tile exceed the 6-bit PACR_STRIDE row increment");
+    const std::uint32_t num_outer_loops = (NARROW_ROW ? 1 : tensor_shape.num_faces_r_dim) * num_row_groups;
 
     // Packs one 4-row group of a face, then steps L1 one face column right and Dest to the next face along the output row.
     const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face)
@@ -98,7 +114,7 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     };
 
     // With two face columns the second face of a tile is followed by the first face of the next tile.
-    ckernel_template temp = (tensor_shape.num_faces_c_dim == 1)
+    ckernel_template temp = (l1_face_columns == 1)
                                 ? ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(next_tile_dest_rows))
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
     temp.set_start_op(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_pacr::PACK0, 0));
@@ -110,14 +126,17 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
 }
 
 /**
- * @brief Returns whether pack untilize uses strided pack (PACR_STRIDE): for every tile shape but 32x32.
+ * @brief Returns whether pack untilize uses strided pack (PACR_STRIDE): for every tile shape but 32x32, and for narrow rows.
  *
+ * @tparam NARROW_ROW: Same as in @ref _llk_pack_untilize_init_.
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
  * @note When this returns true, program the buffer descriptor passed to @ref _llk_pack_untilize_init_ with L1AccessMode::Strided.
  */
+template <bool NARROW_ROW = false>
 constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
 {
-    return tensor_shape.total_num_faces() != NUM_FACES;
+    // PACR_UNTILIZE always writes all four faces of a tile, so a narrow row of a 32x32 tile goes through PACR_STRIDE.
+    return NARROW_ROW || tensor_shape.total_num_faces() != NUM_FACES;
 }
 
 /**
@@ -131,18 +150,24 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
  *         (BLOCK_CT_DIM * padded_tile_rows) must fit in it. Only the largest section (the full 16-bit Dest) is checked here,
  *         because the sync mode and Dest width are not template parameters; callers enforce their mode's limit and split
  *         wider rows into FULL_CT_DIM / BLOCK_CT_DIM blocks.
+ * @tparam NARROW_ROW: True to pack only the first face column of each tile, so each tile contributes ROW_NUM_DATUMS datums
+ *         to an output row and L1 rows are FULL_CT_DIM * ROW_NUM_DATUMS datums long.
+ * @tparam ROW_NUM_DATUMS: Datums per tile in an output row: TILE_C_DIM, or FACE_C_DIM when NARROW_ROW is set. The packer
+ *         addresses L1 in 16-datum rows and has no per-row datum count, so it cannot place rows narrower than one face.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
- * @note Program buf_desc_id with L1AccessMode::Strided when @ref _llk_pack_untilize_is_strided_ is true.
+ * @note Program buf_desc_id with L1AccessMode::Strided when @ref _llk_pack_untilize_is_strided_<NARROW_ROW> is true.
  * @note The dst register is produced by the datacopy trio: on the unpack thread pair with @ref _llk_unpack_unary_operand_init_ (T0) and on the math thread with
  *       @ref _llk_math_eltwise_unary_datacopy_init_ (T1, A2D).
  * @note @ref _llk_pack_untilize_ is the matching execute call on this thread.
  */
-template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
+template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM, bool NARROW_ROW = false, std::uint32_t ROW_NUM_DATUMS = TILE_C_DIM>
 inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape)
 {
     static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
+    static_assert(NARROW_ROW || ROW_NUM_DATUMS == TILE_C_DIM, "ROW_NUM_DATUMS other than TILE_C_DIM needs NARROW_ROW");
+    static_assert(!NARROW_ROW || ROW_NUM_DATUMS == FACE_C_DIM, "Narrow-row pack untilize supports only rows of FACE_C_DIM datums per tile");
     static_assert(BLOCK_CT_DIM <= MOP_LOOP_LEN_MAX, "BLOCK_CT_DIM exceeds the MOP inner loop length");
     LLK_ASSERT(
         BLOCK_CT_DIM * padded_tile_rows(tensor_shape) <= ckernel::trisc::DEST_REGISTER_FULL_SIZE,
@@ -153,7 +178,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
-    if (!_llk_pack_untilize_is_strided_(tensor_shape))
+    if (!_llk_pack_untilize_is_strided_<NARROW_ROW>(tensor_shape))
     {
         ckernel::pack::pack_untilize_stride_cfg_u pk_cfg = {};
 
@@ -169,7 +194,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
     }
 
     ckernel::pack::pack_untilize_stride_cfg_u stride_cfg = {};
-    stride_cfg.f.stride_offset_0                         = tensor_shape.num_faces_c_dim * FULL_CT_DIM; // one tensor row, in 16-datum units
+    stride_cfg.f.stride_offset_0 = _llk_pack_untilize_l1_face_columns_<NARROW_ROW>(tensor_shape) * FULL_CT_DIM; // one tensor row, in 16-datum units
     cfg[THCON_PACKER0_REG1_PACK_STRIDE_OFFSET_0_ADDR32]  = stride_cfg.val[1];
 
     // Rows of a 4-row group past face_r_dim belong to the next face: mask them and skip their L1 writes.
@@ -180,15 +205,16 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
     cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, row_mask);
     cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, row_mask != 0);
 
-    _llk_pack_untilize_strided_mop_config_<FULL_CT_DIM, BLOCK_CT_DIM>(buf_desc_id, tensor_shape);
+    _llk_pack_untilize_strided_mop_config_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(buf_desc_id, tensor_shape);
 }
 
 /**
  * @brief Packs out tiles and untilizes them; always uses Packer 0 for untilize.
  *
+ * @tparam NARROW_ROW: Same as in @ref _llk_pack_untilize_init_.
  * @param dest_idx: Index into the DEST register for a tile.
  * @param l1_tile_idx: L1 offset of the first tile of the block, in tile widths: for tile row y and tile column x,
- *        y * num_faces_r_dim * face_r_dim * FULL_CT_DIM + x.
+ *        y * num_faces_r_dim * face_r_dim * FULL_CT_DIM + x. With NARROW_ROW a tile width is one face column.
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
  * @note Call @ref _llk_pack_untilize_init_ with the same tensor_shape before this function.
  * @note The strided path keeps TILE_SEL on the index instructions: it issues PACR_STRIDE, not PACR_UNTILIZE (which is unsupported
@@ -199,9 +225,10 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
  *       not document this; tests/python_tests/quasar/test_pack_untilize_semaphore_sync_quasar.py establishes it for
  *       1x32, 2x32 and 8x32 tiles.
  */
+template <bool NARROW_ROW = false>
 inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)
 {
-    if (!_llk_pack_untilize_is_strided_(tensor_shape))
+    if (!_llk_pack_untilize_is_strided_<NARROW_ROW>(tensor_shape))
     {
         // With semaphore math <-> pack sync and DstSync::Half, dest_register_offset flips at every Dest bank switch, so dest_idx
         // is offset by the number of tiles in one bank when bank 1 is current. With DstSync::Full, or with dvalid sync (which packs
@@ -219,11 +246,25 @@ inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_
         return;
     }
 
-    const std::uint32_t l1_row_idx   = l1_tile_idx * tensor_shape.num_faces_c_dim;
+    const std::uint32_t l1_row_idx   = l1_tile_idx * _llk_pack_untilize_l1_face_columns_<NARROW_ROW>(tensor_shape);
     const std::uint32_t dest_row_idx = dest_idx * padded_tile_rows(tensor_shape);
     LLK_ASSERT(l1_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "L1 row index exceeds the 18-bit SET_DST_TILE_FACE_ROW_IDX value field");
     LLK_ASSERT(dest_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "Dest row index exceeds the 18-bit SET_SRC_TILE_FACE_ROW_IDX value field");
     TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, l1_row_idx);
     TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, dest_row_idx);
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+
+    if constexpr (NARROW_ROW)
+    {
+        // The MOP packed one face row and left L1 at the start of the next. Dest still has to skip the face row's
+        // other faces, which the narrow row does not pack (face 1 of a 32x32 tile sits between faces 0 and 2).
+        const std::uint32_t num_row_groups = (tensor_shape.face_r_dim + ckernel::pack::PACR_STRIDE_ROWS - 1) / ckernel::pack::PACR_STRIDE_ROWS;
+        const std::uint32_t skipped_dest_rows =
+            tensor_shape.num_faces_c_dim * padded_face_rows(tensor_shape) - num_row_groups * ckernel::pack::PACR_STRIDE_ROWS;
+        for (std::uint32_t face_r = 1; face_r < tensor_shape.num_faces_r_dim; face_r++)
+        {
+            TT_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, skipped_dest_rows);
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+        }
+    }
 }
