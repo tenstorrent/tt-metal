@@ -399,6 +399,13 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   16 KB above the ring's end): a serving setup that keeps more L1 (other trace sizes, more buckets) fails at warmup with
   a CB / L1 clash; `GEMMA4_P4_RING` lowers it (28 costs ~0.2 ms per step).
 - Max context served: 262144, the model's (since 6990f49266a); at most ~2 requests at that length fit the pool at once.
+- Up to 5ddf6fcc40a's fix, a prefill row could read prefix blocks that another row of the same call was still writing
+  (two requests with one uncomputed prompt prefix scheduled together): one garbled tau2 reply in 6990f49266a's evals.
+  The GPQA-198 and swe-short scores at 6990f49266a are not affected (no shared uncomputed prefix); tau2 at most 1 task.
+- `tests/test_post_attn.py` at its default th=1 for B=1 gives wrong outputs (since before 2026-12-18 21:18Z); the model
+  runs B=1 with th=16 (`P4_TH=16`), which passes (pcc 0.99996). The th=1 program is not served.
+- Prefill of a row of <= 256 rows (1D matmuls) can differ by ~1 bf16 ulp from the same row in a longer chunk
+  (GEMMA4_BATCH_INVARIANT=1 turns that path off); the served probe's session-reuse == cold check passes.
 
 ## Not done yet (estimates, agent-hours)
 - Prefill chunks of <= 256 rows (128-token TTFT, agent turns): the 1D matmuls run at 2.5-3.7x their weight-read floors
