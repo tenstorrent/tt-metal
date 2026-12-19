@@ -151,6 +151,8 @@ tt_metal/api/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation int
 tt_metal/api/internal/drisc_service/ @tenstorrent/metalium-runtime-performance
 tt_metal/api/internal/fabric/ @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT # fabric internal APIs
 tt_metal/api/internal/l1_ecc_halt.hpp @sidnadTT @tenstorrent/metalium-developers-triage
+tt_metal/api/internal/ethernet_cores.hpp @avelickovTT @pavlepopovic @mbezuljTT
+tt_metal/api/internal/noc_test_endpoints.hpp @avelickovTT @pavlepopovic @mbezuljTT
 tt_metal/common/ @abhullar-tt @tt-aho @tt-asaigal @cfjchu
 tt_metal/common/**/CMakeLists.txt @abhullar-tt @tt-aho @tt-asaigal @cfjchu @tenstorrent/metalium-developers-infra
 tt_metal/common/broadcast_ring.hpp @yusufbashiTT @mo-tenstorrent @abhullar-tt @tt-aho @tt-asaigal @cfjchu
@@ -213,8 +215,6 @@ tt_metal/impl/emulation/ @xanderchin @arminaleTT @vtangTT @sgholamiTT
 tt_metal/impl/event @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/impl/experimental/blaze/ @esmalTT @cfjchu @azaytsev-epam @tenstorrent/metalium-runtime # blaze experimental impl
 tt_metal/impl/experimental/disaggregation/ @SeanNijjar @ubcheema # disaggregation experimental impl
-tt_metal/impl/experimental/ethernet/ @avelickovTT @pavlepopovic @mbezuljTT
-tt_metal/impl/experimental/noc/ @avelickovTT @pavlepopovic @mbezuljTT
 tt_metal/impl/experimental/noc_estimator/ @nstamatovicTT @atatuzunerTT
 tt_metal/impl/experimental/noc_estimator/**/CMakeLists.txt @nstamatovicTT @atatuzunerTT @tenstorrent/metalium-developers-infra
 tt_metal/impl/experimental/offline_compile/ @ruizhangTT @tenstorrent/metalium-runtime
@@ -227,6 +227,8 @@ tt_metal/impl/host_api/tt_metal.cpp @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho 
 tt_metal/impl/internal/ @tenstorrent/metalium-runtime-features @tenstorrent/metalium-runtime-performance
 tt_metal/impl/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal impl (moved from experimental in #48638)
 tt_metal/impl/internal/service/ @tt-asaigal @tenstorrent/metalium-runtime-performance
+tt_metal/impl/internal/ethernet_cores.cpp @avelickovTT @pavlepopovic @mbezuljTT
+tt_metal/impl/internal/noc_test_endpoints.cpp @avelickovTT @pavlepopovic @mbezuljTT
 tt_metal/impl/jit_server/ @ruizhangTT @tenstorrent/metalium-runtime
 tt_metal/impl/kernels/ @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho @sagarwalTT
 tt_metal/impl/lightmetal/ @kmabeeTT @gsarabandoTT
