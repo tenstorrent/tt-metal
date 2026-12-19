@@ -854,8 +854,9 @@ def test_mhc_mix_norm(mesh_device):
             _bitwise(got3, ref)
 
 
-def _boundary_case(mesh_device, gen, t, nm):
-    """Random inputs of one mHC boundary (t rows, the next sublayer's norm of nm modalities)."""
+def _boundary_case(mesh_device, gen, t, nm, mm=False):
+    """Random inputs of one mHC boundary (t rows, the next sublayer's norm of nm modalities; mm: its mHC norm of nm
+    modalities too, phi one 32-column block per modality)."""
     n, c, w = tm.MHC_STREAMS, tm.HIDDEN, 24
     put = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
     scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
@@ -870,7 +871,13 @@ def _boundary_case(mesh_device, gen, t, nm):
     xs, ys = put(xh), put(torch.randn(t, c, generator=gen) * 4)
     res = put(torch.rand(t, n * n, generator=gen) ** 3 - 0.1)
     hps = put(torch.rand(t, w, generator=gen) * 2)
-    phi = put(torch.randn(n * c, w, generator=gen) / 100, ttnn.float32)
+    if mm:
+        ph = torch.zeros(n * c, nm * 32)
+        for m in range(nm):
+            ph[:, 32 * m : 32 * m + w] = torch.randn(n * c, w, generator=gen) / 100
+        phi = put(ph, ttnn.float32)
+    else:
+        phi = put(torch.randn(n * c, w, generator=gen) / 100, ttnn.float32)
     norm = lm.MultiModalityRMSNorm(c, num_modality=nm, mesh_device=mesh_device)
     norm.load_torch_state_dict({"weight": torch.randn(nm * c, generator=gen) * 0.3})
     masks = None
@@ -881,7 +888,7 @@ def _boundary_case(mesh_device, gen, t, nm):
             modality[a:b] = m % 3
         masks = [put((modality == m).float().view(t, 1), ttnn.float32) for m in range(3)]
     return SimpleNamespace(n=n, c=c, sk=sk, consts=consts, xs=xs, ys=ys, res=res, hps=hps, phi=phi, norm=norm,
-                           masks=masks, codes=mhc_row_codes(masks) if masks else None)  # fmt: skip
+                           masks=masks, codes=mhc_row_codes(masks) if masks else None, mm=mm)  # fmt: skip
 
 
 def _boundary(b, fold=False):
@@ -897,17 +904,21 @@ def _boundary(b, fold=False):
 
 @GALAXY
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("nm", [1, 3])
-def test_mhc_boundary(mesh_device, nm):
+@pytest.mark.parametrize("nm, mm", [(1, False), (3, False), (3, True)], ids=["nm1", "nm3", "mm3"])
+def test_mhc_boundary(mesh_device, nm, mm):
     """mhc_boundary + mhc_sinkhorn, and mhc_boundary with the Sinkhorn folded in, vs mhc_post_stats(defer) ->
     mhc_fincoef -> mhc_mix_norm and mhc_mix_sk's Sinkhorn: bit-identical (row counts of one and several rows per
-    group and leader)."""
+    group and leader). mm: the multi-modality layers' path (mhc_post_stats -> mhc_coef(masks) -> mhc_mix_norm)."""
     gen = torch.Generator().manual_seed(46)
     for t in (96, 928, 3648):
-        b = _boundary_case(mesh_device, gen, t, nm)
+        b = _boundary_case(mesh_device, gen, t, nm, mm)
         sk = b.sk
-        s2, pend = mhc_post_stats(b.xs, b.res, b.ys, b.hps, b.phi, post_off=b.n, n=b.n, defer=True)
-        _, hp, hr = mhc_fincoef(pend, b.consts)
+        if mm:
+            s2, ss, p = mhc_post_stats(b.xs, b.res, b.ys, b.hps, b.phi, post_off=b.n, n=b.n)
+            _, hp, hr = mhc_coef(ss, p, b.consts, masks=b.masks, width=24)
+        else:
+            s2, pend = mhc_post_stats(b.xs, b.res, b.ys, b.hps, b.phi, post_off=b.n, n=b.n, defer=True)
+            _, hp, hr = mhc_fincoef(pend, b.consts)
         xn, _ = mhc_mix_norm(s2, hp, b.n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, b.n * b.n, 0,
                              b.norm._weight_bcast(), b.masks, inv_dim=1.0 / b.c, norm_eps=b.norm.eps)  # fmt: skip
         h_res = mhc_mix_sk(s2, hp, b.n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, b.n * b.n,
@@ -924,15 +935,16 @@ def test_mhc_boundary(mesh_device, nm):
 @GALAXY
 @pytest.mark.timeout(600, method="thread")
 def test_mhc_boundary_soak(mesh_device):
-    """Hang watchdog: 48 mhc_boundary calls back to back through the program cache, changing row counts and
+    """Hang watchdog: 54 mhc_boundary calls back to back through the program cache, changing row counts and
     modalities, the Sinkhorn folded in or not, each call's outputs equal to the first call's of its case (a hang fails
     on the op timeout / this test's timeout, logged per call)."""
     gen = torch.Generator().manual_seed(47)
-    cases = [_boundary_case(mesh_device, gen, t, nm) for t, nm in ((928, 1), (3648, 3), (1888, 1), (96, 3))]
+    cases = [_boundary_case(mesh_device, gen, t, nm, mm)
+             for t, nm, mm in ((928, 1, False), (3648, 3, True), (1888, 1, False), (96, 3, False), (1888, 3, True))]
     first = {}
-    for it in range(48):
-        ci = it % 7  # 4 cases, the first three also folded
-        outs = [device0(o) for o in _boundary(cases[ci % 4], fold=ci >= 4)]
+    for it in range(54):
+        ci = it % 9  # 5 cases, the first four also folded
+        outs = [device0(o) for o in _boundary(cases[ci % 5], fold=ci >= 5)]
         ref = first.setdefault(ci, outs)
         for a, b in zip(outs, ref):
             assert torch.equal(a, b), f"call {it} case {ci} differs from the case's first call"
@@ -997,7 +1009,9 @@ def test_mhc_speed(mesh_device):
     hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes,
                                 inv_dim=1.0 / c, eps=bc.norm.eps)[2::2]  # fmt: skip
     cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk, hc_sk)]
-    for nm, b in ((1, bc1), (3, bc)):
+    bmm = _boundary_case(mesh_device, gen, t, 3, mm=True)
+    bmm.hc = mhc_compact(bmm.res, bmm.hps, post_off=n)
+    for nm, b in ((1, bc1), (3, bc), ("mm3", bmm)):
         cases[f"boundary nm={nm} sk"] = lambda b=b: mhc_boundary(
             b.xs, b.hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.codes, inv_dim=1.0 / c, eps=b.norm.eps,
             sk=b.sk)
