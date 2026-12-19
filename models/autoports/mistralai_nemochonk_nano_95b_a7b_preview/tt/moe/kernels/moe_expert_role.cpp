@@ -86,7 +86,8 @@ void kernel_main() {
     const uint32_t w_base = a.next();
     const uint32_t unit_off = a.next();
     const uint32_t stride = a.next();
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), 1);  // lead combine core relay
+    // the lead combine core's relay (1) or, at B = 1 and with NEMO_MOE_ROUTE_DIRECT, the B routers' records
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_n"));
     invalidate_l1_cache();
     tr.mark(0x101);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr));
@@ -150,7 +151,8 @@ void kernel_main() {
             y[i] = 0;
         }
     }
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), 1);  // lead combine core relay
+    // the lead combine core's relay (1) or, at B = 1 and with NEMO_MOE_ROUTE_DIRECT, the B routers' records
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_n"));
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr) + 2048);

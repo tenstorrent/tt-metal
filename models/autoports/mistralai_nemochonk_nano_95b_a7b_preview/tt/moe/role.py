@@ -61,6 +61,10 @@ PHASE_DEFINES = [("MOE_PHASE_PROF", "1")] if os.environ.get("NEMO_MOE_PHASE_PROF
 # word per worker after the partials) instead of after the last one (B=16 EPB=4: 14.6 us after the last partial)
 COMB_EARLY = os.environ.get("NEMO_MOE_COMB_EARLY", "0") == "1"
 COMB_DEFINES = [("MOE_COMB_EARLY", "1")] if COMB_EARLY else []
+# Head chain, B > 1 (opt-in): each token's merge router multicasts its route record straight to the experts' bounding
+# box (as at B = 1) and the experts wait for B records, instead of the relay through the lead combine core (wait for
+# all B, then one multicast): removes the relay hop (route sent -> routes relayed 2.3 us at B=16 EPB=4, moe_epb16).
+ROUTE_DIRECT = os.environ.get("NEMO_MOE_ROUTE_DIRECT", "0") == "1"
 
 
 def tail_ag(R, RT, TP):
@@ -408,7 +412,7 @@ class MoEDecode:
         def r_brisc(chip, core):
             t, sub = divmod(self._tok(core), NSUB)
             rank = chip[1]
-            if B == 1:  # the route straight to the experts (no relay hop)
+            if B == 1 or ROUTE_DIRECT:  # the route straight to the experts (no relay hop)
                 d = bbox_dest(mesh, ex, routes, s_routes, core)
             else:
                 lx, ly = noc_xy(mesh, cc[0])
@@ -457,7 +461,8 @@ class MoEDecode:
              "moe_cb_x": cb_x,
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
-             "moe_w_ring": W_RING, "moe_flag_off": NWc * RT * CT * tb32},
+             "moe_w_ring": W_RING, "moe_flag_off": NWc * RT * CT * tb32,
+             "moe_route_n": B if (B == 1 or ROUTE_DIRECT) else 1},
             [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES + COMB_DEFINES,
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
@@ -475,7 +480,7 @@ class MoEDecode:
             else:
                 dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
             lead = []
-            if k == 0 and B > 1:
+            if k == 0 and B > 1 and not ROUTE_DIRECT:
                 lead = [B, s_rlead, routes, B * ROUTE] + bbox_dest(mesh, ex, routes, s_routes, core).words()
             return ([B] + lead[1:] if lead else [0]) + [dst, S * tb32, rx, ry, sem]
 
