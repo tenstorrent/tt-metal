@@ -12,7 +12,10 @@ on 8x4 (6.6 GB for layers 1 and 14). Built from the checkpoint (pread + tt/engra
 code) or from the process's resident table, uploaded a block of 2^19 rows a chip at a time and copied into place by a
 small DRAM copy program (ttnn has no partial host write).
 
-Lookup (``EngramLookup``, one prepared program for the mesh, both engram layers, at begin_chunk). Per chip (66 cores):
+On a two-link Galaxy torus the 5,120-token, two-layer Flash lookup plans requests on the chip consuming the
+rows. See _engram_galaxy.py for the protocol. Other supported configurations use the range lookup below.
+
+Range lookup (``EngramLookup``, one prepared program for the mesh, both engram layers, at begin_chunk). Per chip:
   * hub (core (0, 0)): its mesh row's ids (the engine's [1, 1, W] uint32 shard, server order) into the chip's
     ids buffer, waits for the column peers' ids (fabric, an L1_SMALL counter), starts the hash cores, writes the
     chip's natural-order ids for the embedding (pad -> vocab - 1, as the host path's clamp), waits for every row of
@@ -897,7 +900,7 @@ class DeviceTable:
         n = chips(self.mesh)
         R, C = tuple(self.mesh.shape)
         block_pages = BLOCK_ROWS // ROWS_PER_PAGE
-        host = torch.zeros(n, BLOCK_ROWS * ROW, dtype=torch.uint8)
+        host = torch.zeros(n, min(self.pages, block_pages) * PAGE, dtype=torch.uint8)
         copier = _Copy(self.mesh)
         for b in range(-(-self.nc // BLOCK_ROWS)):
             pages = min(block_pages, self.pages - b * block_pages)
@@ -1020,13 +1023,17 @@ class EngramLookup:
 
         self.mesh, self.hasher, self.chunk = mesh, hasher, int(chunk)
         self.layers = sorted(tables)
-        assert 1 <= len(self.layers) <= 2, self.layers
+        if not 1 <= len(self.layers) <= 2:
+            raise ValueError("Engram needs one or two layer tables")
         self.tables = tables
         self.R, self.C = tuple(mesh.shape)
         self.n = self.R * self.C
+        if self.chunk <= 0 or self.chunk % (self.n * HIST_PAGE):
+            raise ValueError(
+                f"Engram needs whole {HIST_PAGE}-token pages per chip, got {self.chunk} tokens on {self.n} chips"
+            )
         self.W = self.chunk // self.R
         self.Q = self.chunk // self.n
-        assert self.Q % 32 == 0, (self.chunk, self.n)
         self.heads = int(hasher.n_heads)
         assert hasher.max_ngram_size == 4 and hasher.tail_len == 3, "the kernel's hash is for 4-grams"
         self.slots = 3 * self.heads
@@ -1041,16 +1048,34 @@ class EngramLookup:
         self.tmap = ttnn.from_torch(tm, dtype=ttnn.int32, layout=rm, device=mesh, memory_config=dram)
         alloc = lambda shape, dt, lay=rm: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, lay, mesh, dram)  # noqa
         self.ids_all = alloc([1, 1, self.R, self.W], ttnn.uint32)
-        # the inbox: a region per source chip: its meta (count + an index word a row) then its row windows, a page = a
-        # full packet of RPP windows (contiguous within a page; interleaved pages are not)
-        L = len(self.layers)
+        self.torus = _torus(mesh)
+        self.links = int(settings.get("ENGRAM_DEVICE_LINKS") if links is None else links)  # (op tests: a sweep)
+        self.ports, _, self.wraps = mesh_plan(mesh, self.links, self.torus)
         self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
         self.pkt = self.rpp * STAGE
-        nrows = L * self.Q * self.slots
-        self.meta_p = -(-((1 + nrows) * 4) // self.pkt)
-        self.region = self.meta_p + -(-nrows // self.rpp)
+        # The direct wire format and two-wave tiling require this geometry. Preserve
+        # the range program for other models, meshes, packet sizes and diagnostics.
+        self._galaxy = (
+            (self.R, self.C, self.Q, self.slots, len(self.layers)) == (8, 4, 160, 24, 2)
+            and self.rpp == 13
+            and self.links == 2
+            and all(self.wraps)
+            and int(settings.get("P87_DIAG")) == 0
+        )
+        if self._galaxy:
+            from . import _engram_galaxy
+
+            self._plan = _engram_galaxy.RequestPlan(self)
+            self.meta_p = self._plan.groups
+            self.region = self._plan.region
+        else:
+            # Each source sends indices before the rows. The coordinator builds
+            # a pointer table in DRAM for the packing kernels.
+            nrows = len(self.layers) * self.Q * self.slots
+            self.meta_p = -(-((1 + nrows) * 4) // self.pkt)
+            self.region = self.meta_p + -(-nrows // self.rpp)
+            self.ptab = alloc([1, 1, nrows // 32, 32], ttnn.uint32)
         self.inbox = alloc([1, 1, self.n * self.region, self.pkt // 4], ttnn.int32)
-        self.ptab = alloc([1, 1, nrows // 32, 32], ttnn.uint32)  # the hub's pointer table (convert reads it)
         self.out = {i: alloc([1, 1, self.Q, self.width], ttnn.bfloat8_b, ttnn.TILE_LAYOUT) for i in self.layers}
         self.emb_ids = alloc([1, self.W], ttnn.uint32)
         self.status = alloc([1, 1, 1, 16], ttnn.uint32)
@@ -1059,9 +1084,9 @@ class EngramLookup:
         hcrs = _crs([hub])
         self.ids_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.rows_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
-        self.torus = _torus(mesh)
-        self.links = int(settings.get("ENGRAM_DEVICE_LINKS") if links is None else links)  # (op tests: a sweep)
-        self.ports, _, self.wraps = mesh_plan(mesh, self.links, self.torus)
+        if self._galaxy:
+            self.req_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
+            self.early_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.ids_seg, _ = segments(self.W * 4, int(ttnn.get_tt_fabric_max_payload_size_bytes()))
         self._pp = None
         self.cores = None
@@ -1380,17 +1405,30 @@ class EngramLookup:
                 md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))] = prog
         return md
 
-    def __call__(self, ids_in, hist, start: int, valid: int, tail=None):
-        L = self.layers
+    def __call__(
+        self, ids_in: ttnn.Tensor, hist: ttnn.Tensor, start: int, valid: int, tail: ttnn.Tensor | None = None
+    ) -> tuple[dict[int, ttnn.Tensor], ttnn.Tensor]:
+        """Enqueue one chunk. Outputs are borrowed until this instance's next call.
+
+        Supply engine-order IDs and a replicated history. The valid prefix updates
+        history at a page-aligned start. A supplied compressed tail is consumed
+        once. Trace replay fixes addresses, start and valid at capture time.
+        """
+        start, valid = int(start), int(valid)
+        if start < 0 or start % HIST_PAGE or not 0 <= valid <= self.chunk:
+            raise ValueError(f"Invalid Engram span: start={start}, valid={valid}, chunk={self.chunk}")
+        if start + valid > hist.shape[-2] * HIST_PAGE:
+            raise ValueError("Engram span exceeds the device history")
         io = self._io(ids_in, hist, tail if tail is not None else self.no_tail)
+        # Scalar arguments belong to the coordinator and both the hash and
+        # packing kernels (one kernel per data mover on Galaxy).
+        scalar_kernels = 5 if self._galaxy else 3
         if self._pp is None:
-            md = self._build(io)
-            self._pp = ttnn.bringup.prepare_program(
-                md, io, value_slots=[(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
-            )
-        s, v = int(start), int(valid)
-        ttnn.bringup.run_prepared(self._pp, io, [s, v, s, v, s, v])
-        return {i: self.out[i] for i in L}, self.emb_ids
+            md = self._plan.build(self, io) if self._galaxy else self._build(io)
+            slots = [(k, i) for k in range(scalar_kernels) for i in range(2)]
+            self._pp = ttnn.bringup.prepare_program(md, io, value_slots=slots)
+        ttnn.bringup.run_prepared(self._pp, io, [start, valid] * scalar_kernels)
+        return {i: self.out[i] for i in self.layers}, self.emb_ids
 
     def read_status(self) -> list:
         return [ttnn.to_torch(t).reshape(-1)[:8].tolist() for t in ttnn.get_device_tensors(self.status)]
