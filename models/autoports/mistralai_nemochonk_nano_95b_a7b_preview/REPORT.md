@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served4 (API tests + swe100 at B=16, WORKERS=16) at fad8742fa3f (prefix snapshot pin fix; EPB16=2; gpqa198 at the RC: 89.9% [84.9, 93.4]) | queued 2026-12-19T13:2xZ | next: fused B=16 restore (mqaf16_e3); EPB16=4 hang replay; batched prefill; MoE B=1 tail | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC defect: L1_SMALL exhaustion in the stable prefill path under agentic traffic (swe100, rc_served4 14:41Z) | started 2026-12-19T14:45Z | next: rerun API + swe100 at the fix; fused B=16+qlnx (mqaf16_e4); SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -383,6 +383,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     new file was swapped in by rename), so a watcher runs the drop when each of them starts.
   - Disk: / had 3 GB free. 459 snapshot worktrees (239 GB) were removed (446 older than 3 h and unused). snapjob.sh
     now prunes unused snapshots older than 6 h. 237 GB free after.
+- 14:41Z RC DEFECT in swe100 (rc_served4 at fad8742fa3f). API tests 12/22, same empty-content class, no hang. ~17 min into
+  swe100 the engine died with TT_FATAL "Out of Memory: Not enough space to allocate 1760 B L1_SMALL buffer across 110
+  banks" (L1_SMALL 24576 B per bank, all allocated) in sparse_prefill/stable.py _gather's ttnn.all_gather. It was
+  reached from prefix.prepare_rows' final-chunk split prefill. The prefix fix itself held: no snapshot miss. Hypothesis:
+  each all_gather shape keeps L1_SMALL, and the gathered KV length varies with every agentic prefix, so distinct shapes
+  accumulate; fixed-length workloads (GPQA, bench) never reach the limit. I stopped the job (its eval process group)
+  instead of waiting 25 min for the stall killer, and removed the 64 mini-swe-agent containers my two swe100 runs had
+  left. Assigned to the MQA prefill agent: confirm, bound the shapes (bucketed gather lengths), and add a test over
+  many prefix lengths that L1_SMALL stays bounded.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
