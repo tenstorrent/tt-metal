@@ -116,6 +116,13 @@ ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing
 # in P4's all-reduce / norm tail); that P1 starts with them in L1 (p4_reader.cpp PRE_OUT / PRE_IN)
 PRELOAD = os.environ.get("GEMMA4_PRELOAD", "1") == "1"
 PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "8"))
+PRELOAD_K_BIG = int(os.environ.get("GEMMA4_PRELOAD_K_BIG", str(PRELOAD_K)))  # buckets B > 4 (longer P4 tail)
+
+
+def preload_k(B):
+    return PRELOAD_K if B <= 4 else PRELOAD_K_BIG
+
+
 # weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
 # P4's O -> gate/up exchange and P1's wait for x
 P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
@@ -218,7 +225,7 @@ class DecodeLayer:
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
         nx = self.next_layer
-        assert not (pre_on and nx) or (P4_BLOCK == 20 and PRELOAD_K < P1_RING <= P4_RING), "preload: ring geometry"
+        assert not (pre_on and nx) or (P4_BLOCK == 20 and preload_k(bk.B) < P1_RING <= P4_RING), "preload geometry"
         # GEMMA4_P4_PROF_LAYER=i: layer i's P4 writes its stage stamps (tests/test_post_attn.py show_prof) to self.p4prof
         prof = None
         if os.environ.get("GEMMA4_P4_PROF_LAYER") == str(self.i):
@@ -243,7 +250,7 @@ class DecodeLayer:
             num_bufs=P4_NBUF,
             block_tiles=P4_BLOCK,
             prof=prof,
-            pre=(nx.pre, PRE_TAG0 + nx.i, PRELOAD_K, P1_RING) if (pre_on and nx is not None) else None,
+            pre=(nx.pre, PRE_TAG0 + nx.i, preload_k(bk.B), P1_RING) if (pre_on and nx is not None) else None,
             ring_blocks=P4_RING,
             pre_in=(PRE_TAG2 + self.i, PRE2_TAG_BLOCK) if self.pre2(bk.B) else None,
         )
