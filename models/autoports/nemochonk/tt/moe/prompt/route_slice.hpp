@@ -35,4 +35,15 @@ constexpr uint32_t prefix(uint32_t panel) {
     constexpr uint32_t all = slots == 4 ? 0x01010101u : 0x01041041u;
     return all & (~0u << shift(panel));
 }
+#ifdef NEMO_ROUTE_L1
+// The planner is the only producer of address 6 on the 56 projection
+// workers and 16 shortcut workers. A selector writes one private row
+// of CB22. Its existing write fence covers both this copy and DRAM.
+constexpr uint32_t inbox = 6;
+inline void deliver(uint32_t planner, uint32_t row, uint32_t src) {
+    auto base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(inbox));
+    noc_semaphore_wait_min(base, 1);
+    noc_async_write_one_packet(src, get_noc_addr(planner >> 16, planner & 65535, *base + row * 128), 128);
+}
+#endif
 }  // namespace route_slice

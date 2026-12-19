@@ -143,6 +143,27 @@ def short_active():
     }
 
 
+def short_delivery():
+    """T128 only. Bit 0..2 moves the W1 lane to NoC1, 3..5 the W2 lane.
+
+    The paired activation mover always takes the other network. W1
+    lanes 0 and 1 gather the gate input. W2 gathers the latent input.
+    """
+    base = short_active()["dot-five-all"]
+    direct = dict(base, route_l1=True)
+    return {
+        "local-routes": direct,
+        "local-split": dict(direct, split_gate=True),
+        "gate-port": dict(base, weight_noc1=(3,) * 8),
+        "local-gate": dict(direct, weight_noc1=(3,) * 8),
+        "local-up": dict(direct, weight_noc1=(7,) * 8),
+        "local-pair": dict(direct, weight_noc1=(1 | 8,) * 8),
+        "local-edge": dict(direct, weight_noc1=(7, 3, 3, 3) * 2),
+        "local-banks": dict(direct, weight_noc1=(3, 0, 0, 0) * 2),
+        "local-ends": dict(direct, weight_noc1=(7, 0, 0, 0) * 2, split_gate=True),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

@@ -313,6 +313,8 @@ class Prompt:
         self.short_tail = self.short_dma = 0
         self.short_list = self.short_tilize = self.short_faces = 0
         self.short_split_gate = False
+        self.route_l1 = False
+        self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
@@ -342,6 +344,8 @@ class Prompt:
                 "sparse",
                 "active_rows",
                 "dot_rows",
+                "route_l1",
+                "weight_noc1",
             }
             if "channel" in self.short_reads:
                 assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
@@ -379,6 +383,14 @@ class Prompt:
             self.short_sparse = self.short_reads.get("sparse", 0)
             self.short_activation = self.short_reads.get("active_rows", 0)
             self.short_dot = self.short_reads.get("dot_rows", 0)
+            self.route_l1 = self.short_reads.get("route_l1", False)
+            self.weight_noc1 = self.short_reads.get("weight_noc1", ())
+            if self.route_l1 or self.weight_noc1:
+                assert self.short_route == 5 and self.short_sparse == 3
+                assert self.short_activation == 2 and self.short_dot == 3
+                assert not (self.short_tilize or self.short_faces)
+                if self.weight_noc1:
+                    assert len(self.weight_noc1) == 8 and all(0 <= mask < 64 for mask in self.weight_noc1)
             if self.short_route or self.short_sparse or self.short_activation or self.short_dot:
                 assert self.short_dot in (0, 1, 2, 3, 4)
                 assert not self.short_dot or not self.short_tilize
@@ -1020,6 +1032,8 @@ class Prompt:
             if self.short_route:
                 assert self.paired_shared == 2 and n == 128 and not extra
                 ks[0].defines = [*ks[0].defines, ("NEMO_SHORT_ROUTE", str(self.short_route))]
+                if self.route_l1:
+                    ks[0].defines = [*ks[0].defines, ("NEMO_ROUTE_L1", "1")]
                 space.append(raw(grid, 22, 4224))
             if self.stage_shared:
                 space.extend([cb(grid, [25], 12, BF16), cb(grid, [27], 96, BF16)])

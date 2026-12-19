@@ -42,14 +42,24 @@ void kernel_main() {
 #else
     constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
 #endif
+#ifndef NEMO_ROUTE_L1
     constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
+#endif
     const uint32_t dst = get_write_ptr(20);
     const uint32_t tmp = get_write_ptr(22);
 #ifdef NEMO_WIDE_PLAN
     constexpr uint32_t scratch_rows = route_slice::rows;
 #else
     constexpr uint32_t scratch_rows = rows;
+#endif
+#ifdef NEMO_ROUTE_L1
+    static_assert(rows == 128 && scratch_rows == rows && NEMO_PLAN_WORKERS == 56 && NEMO_SHORT_ROUTE == 5);
+    for (uint32_t i = 0; i < NEMO_PLAN_WORKERS + 16; ++i) {
+        const auto xy = get_arg_val<uint32_t>(1 + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(route_slice::inbox)), tmp);
+    }
+    noc_async_atomic_barrier();
 #endif
     auto table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp + 128 * scratch_rows);
     for (uint32_t e = 0; e < 512; ++e) {
@@ -90,11 +100,17 @@ void kernel_main() {
 #endif
         stalls.charge(base ? 1 : 0);
         const uint32_t first_row = scratch_rows == rows ? 0 : base;
+#ifdef NEMO_ROUTE_L1
+        // The prefix wait already covers both writes of each selection.
+        // No other writer may touch a released row.
+        stalls.charge(2);
+#else
         for (uint32_t i = base; i < end; ++i) {
             noc_async_read(ids.get_noc_addr(i), tmp + 128 * (i - first_row), 128);
         }
         stalls.charge(2);
         noc_async_read_barrier();
+#endif
         invalidate_l1_cache();
         stalls.charge(3);
         if (!base) {

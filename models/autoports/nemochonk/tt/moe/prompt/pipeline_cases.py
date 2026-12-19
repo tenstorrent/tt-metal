@@ -3,7 +3,7 @@
 
 
 def short_schedules():
-    from ...read_channels import short_active, short_panels
+    from ...read_channels import short_active, short_delivery, short_panels
 
     front = dict(planner=True, parallel_input=True)
     both = dict(front, lag=True)
@@ -33,6 +33,7 @@ def short_schedules():
         "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
         **panels,
         **short_active(),
+        **short_delivery(),
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

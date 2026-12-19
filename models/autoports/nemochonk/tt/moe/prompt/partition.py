@@ -188,6 +188,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         plan_flags = [("NEMO_LANE_PLAN", "3"), ("NEMO_SHORT_LIST", str(full.short_list))]
         if full.short_route:
             plan_flags.append(("NEMO_SHORT_ROUTE", str(full.short_route)))
+        if full.route_l1:
+            plan_flags.append(("NEMO_ROUTE_L1", "1"))
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -247,12 +249,18 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     if large:
         # Preserve the same CB16 base on all up and down workers.
         cbs.append(raw(ranges(up), 22, 4224))
+    plan_peers = up + down + bonus
+    if full and full.route_l1:
+        assert len(plan_peers) == 56 and len(full.spares) == 16
+        # Extra selectors get only the initial scratch address. The
+        # preview and the completed lists still go to the main workers.
+        plan_peers += full.spares
     kplan = kernel(
         "plan.cpp",
         plan,
         ttnn.ReaderConfigDescriptor(),
         [rows, 56 if full else 0, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
-        args(planner, [ids.buffer_address(), *coords(mesh, up + down + bonus)]),
+        args(planner, [ids.buffer_address(), *coords(mesh, plan_peers)]),
         group_rows=m,
     )
     kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down) + len(bonus)))]
@@ -389,6 +397,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if Pipeline.bank_networks and lane < 3:
                 bit = 6 * bank + (0 if k == 24 else 3) + lane
                 reverse = bool(Pipeline.bank_networks & (1 << bit))
+            if full and full.weight_noc1 and lane < 3:
+                bit = (0 if k == 24 else 3) + lane
+                reverse = bool(full.weight_noc1[bank] & (1 << bit))
             if reverse not in movers:
                 movers[reverse] = ([], ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
             group, rd, wr = movers[reverse]
@@ -483,6 +494,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.
         # Bit 0 moves W1 weights to NoC1. Bit 1 moves W2 weights.
+        if full and full.weight_noc1:
+            assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.asymmetric or Pipeline.bank_networks)
+            assert lanes == 3 and k in (24, 32) and len(cores) == 8 * (96 // k)
+            expected = {}
+            for i, core in enumerate(cores):
+                bank, lane = divmod(i, 96 // k)
+                bits = (full.weight_noc1[bank] >> (3 if k == 32 else 0)) & 7
+                expected.setdefault(bool(bits & (1 << lane)), []).append(core)
+            assert {port: group for port, (group, _, _) in movers.items()} == expected
+        activation_movers = []
         for reverse, (group, rd, wr) in movers.items():
             if reverse:
                 reader = ttnn.DataMovementConfigDescriptor(
@@ -517,6 +538,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ),
                 ]
             )
+            activation_movers.append(kernels[-1])
             if readback is not None:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC_LOG", str(readback.buffer_address()))]
             if lane_plan:
@@ -645,14 +667,22 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(pack_activation))]
             if full and full.short_activation:
-                assert rows == 128 and pack_activation == 2 and len(movers) == 1 and lane_plan == 3
-                for op in kernels[-2:]:
+                assert rows == 128 and pack_activation == 2 and lane_plan == 3
+                if full.weight_noc1:
+                    assert len(activation_movers) == len(expected) == len(movers)
+                else:
+                    assert len(movers) == 1
+                for op in [*activation_movers, kernels[-1]]:
                     op.defines = [*op.defines, ("NEMO_ACTIVE_ROWS", str(full.short_activation))]
         if full and (full.short_dot == 4 or full.short_dot & (1 if k == 24 else 2)):
-            assert rows == 128 and len(movers) == 1 and lane_plan == 3 and full.short_list == 2
+            assert rows == 128 and lane_plan == 3 and full.short_list == 2
+            if full.weight_noc1:
+                assert len(activation_movers) == len(expected) == len(movers)
+            else:
+                assert len(movers) == 1
             assert full.short_lag and full.short_pack and not (full.short_tilize or full.tilize_latent)
             # Mode 1 is the MATH-only ablation. Mode 2 also shortens SrcB reads.
-            for op in kernels[-2:]:
+            for op in [*activation_movers, kernels[-1]]:
                 op.defines = [*op.defines, ("NEMO_DOT_ROWS", "1" if full.short_dot == 4 else "2")]
         # The separate lane tiler leaves the W2 TRISCs entirely on
         # the fast dual-plane matmul and inline pack-untilize path.

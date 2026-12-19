@@ -51,6 +51,9 @@ void route_rows() {
             noc_async_read_barrier();
             select_experts(scratch);
             noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
+#ifdef NEMO_ROUTE_L1
+            route_slice::deliver(planner, row, scratch + 4096);
+#endif
             noc_async_write_barrier();
         }
 #ifdef NEMO_STREAM_PLAN

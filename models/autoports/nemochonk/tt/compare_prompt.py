@@ -149,6 +149,14 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
         variants = short_schedules()
+        if short == "delivery":
+            from .read_channels import short_delivery
+
+            variants = {
+                "dot-five-all": variants["dot-five-all"],
+                **short_delivery(),
+                "dot_repeat": variants["dot-five-all"].copy(),
+            }
         if short == "active":
             variants = {
                 "full64_late2": variants["full64_late2"],

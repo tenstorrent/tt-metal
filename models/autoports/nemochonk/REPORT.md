@@ -1,4 +1,4 @@
-Current item: Verify sampler rotation across user counts and penalties | Started 2026-12-19T10:25:04Z | Next: Check compiled dense kernels at all five physical batches | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Move short-prompt expert selections into planner L1 and split weight traffic | Started 2026-12-19T10:26:52Z | Next: Test precision of TP partials and dense activations | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2374,3 +2374,9 @@ Estimate .20 agent h for dense activation plus .06 h hardware. Increase from sev
 1797675710 (.0422 h) skew relay, exact at all incoming cache sizes and partial counts. Six rolling waves saved 1595/1040/1326/1629 µs per layer at 32768/262144/811008/1044480 vs non-rolling in this variant. Projection 2.545 s from 32K to 1M. The integrated trial includes skew and comparison with the carried controls.
 
 1797675862 (.0039 h). Eight groups of 16 at each of short, long, agent and tool-reply. Original and repeat 119.75/119.40, 112.86/111.48, 110.81/107.49, 100.62/99.90 µs. Rotating with region 128 took 76.38, 72.48, 71.55, 69.96 µs vs 8.192 µs data floor. Faster than both region 64 and score-first alone on all four. Exact token and position vs CPU on first and last iterations. Expect .03–.04 ms or ~.2% B16 integrated. Estimate .14 h for smaller buckets, penalties and 112 steps checked across schedules.
+
+#### 10:26 UTC • Delivery to the short expert planner
+
+a49a2081e3a queued sampler checks. Dense activation dry compile took .022 h for 120 Blackhole objects (all 40 disabled identical bytewise to baseline) plus 40 combined with TP. First script exited 1 because grep had no DIFFERENT lines after compiling 120. Verified counts.
+
+Since 10:18:44, short expert estimate 2–4 agent h. Based on 1797673660, T128 dot-five-all costs 30.472 ms total, 358.2 + 9.535 × ceil(groups/3) µs/layer fit, mean absolute error 10.04. At mean 228.61 groups routed payload consumes ~730 µs/layer vs 615 µs floor. 1797666521 bank 0 waits on weights throughout, planner waits 43–46 µs on IDs. Target 1.21–2.06 ms total from 20 µs earlier overlap plus 431 → 445–465 GB/s. Try a local copy of selected routes with the DRAM mirror kept and a mix of NoCs, independently. For the new two-port schedules check the complete mapping of each core onto both movers against the per-bank mask. Original single-mover assertions retained for all existing schedules.

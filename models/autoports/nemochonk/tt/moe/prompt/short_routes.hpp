@@ -31,6 +31,9 @@ inline void select(uint32_t index, uint32_t planner, uint32_t scratch) {
     noc_async_read_barrier();
     select_experts(scratch);
     noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
+#ifdef NEMO_ROUTE_L1
+    route_slice::deliver(planner, row, scratch + 4096);
+#endif
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8)), 1u << route_slice::shift(wave));
     noc_async_atomic_barrier();
