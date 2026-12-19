@@ -94,6 +94,22 @@ def placement(batch, ncores):
     return dict(ncores=ncores)
 
 
+def e4m3_nbr_misses(dev, ref32):
+    """fp8 append, per element: dev (the cached key, qdq'd) must be one of the two e4m3 values bracketing the fp32
+    reference (scale: the reference's, a pow2 per 128 from bf16(ref)) -> (misses, flips vs the reference's rounding)."""
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.reference.model import pow2_ceil_scale
+
+    s = pow2_ceil_scale(ref32.bfloat16().float().abs().amax(-1, keepdim=True), floor=1e-10)
+    y, yd = ref32 / s, dev / s
+    f8 = y.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    f, b = f8.float(), f8.view(torch.uint8).int()
+    away = ((f < y) & (y > 0)) | ((f > y) & (y < 0))  # the other neighbour has the larger magnitude
+    ob = torch.where(f == y, b, torch.where(away, b + 1, b - 1)).clamp(0, 255).to(torch.uint8)
+    other = ob.view(torch.float8_e4m3fn).float()
+    qref = F8.qdq_rows(ref32.bfloat16().float()[None])[0] / s
+    return int(((yd != f) & (yd != other)).sum()), int((yd != qref).sum())
+
+
 def r7(x):
     """Round to 1+6 mantissa bits, nearest (the hub's rounding of h)."""
     m, e = torch.frexp(x)
@@ -204,6 +220,12 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         app_kv = float((kvd[t] - bf(ins["kvnew"][u])).abs().max())
         ki_ref = F8.qdq_rows(P["kI"][t : t + 1].bfloat16().float())[0] if FP8 else P["kI"][t]
         app_ki = rel(kid[t], ki_ref)
+        if FP8:  # per element (with the rel check): one of the two e4m3 neighbours of the fp32 reference
+            nmiss, nflip = e4m3_nbr_misses(kid[t], P["kI"][t].float())
+            print(f"APPEND8 b{batch} u{u} t={t}: e4m3 neighbour misses {nmiss} / 128, differs from the reference "
+                  f"rounding in {nflip}", flush=True)
+            if nmiss:
+                fails.append((batch, u, t, "append-nbr"))
         if app_ki > 0.02:  # diagnose the appended indexer key
             kr = P["kI_raw"][t]
             ln0 = (kr - kr.mean()) / (kr.var(unbiased=False) + 1e-6).sqrt()
