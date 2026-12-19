@@ -1,4 +1,4 @@
-Current item: audit FP32 logit margins and disagreement changes as the six adapter fixtures run | started 2026-12-19 06:26:14 UTC | next: run the 22 TTI cases with cold speed, concurrent sessions and short tasks | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: check the deployed server with all 22 TTI parameter cases | started 2026-12-19 06:36:23 UTC | next: measure cold HTTP speed and session invariance before the SWE and Terminal subsets | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -1979,3 +1979,87 @@ The first in-tree CPU-only preflight caught an import of the hardware sampler pa
 **Launch at 3d05333c791.** 116 of 116 guard-protected CPU checks passed, 2.638 s after formatting. The launch and hooks took .024 h. Test whether the first 32K bucket's changes occur at the same FP32 decision boundaries as the previous serving build. Compare the full unchanged masks, exact matched continuation masks and generated SWE populations. Record losses as well as recovered positions by FP32 margin. Estimate .05 h for the audit and comparison. Keep all wide-margin misses and all ties in the primary score.
 
 The [decision comparison](tools/decision_report.py) recomputed identical scores and zero lost or recovered positions in a self-comparison on the initial served build's 553 and 436 rows. Absolute gaps are in FP32 logit units. Tests cover ties, both bin edges, masked errors, changed choice, different vocabulary sizes and nonfinite scores in the final incomplete block. 118 CPU checks passed with device imports forbidden. The tool is offline only. The deployed source remains 3d05333c791.
+
+**FP32 decision changes.** 939318ec58f is the offline reporting change only. The first SWE prompt missed 8 of 1066, down from 153. All 67 generated targets matched and all eight misses had reference margins below .25. On the 32K reasoning continuation, 11 of 17 previous misses recovered and six new misses appeared. Of the current twelve, eleven gaps were below .25 and none was at least one logit. SWE at 10K and 32K had one and two misses respectively, also below .25. These are diagnostics, with all misses retained. Report implementation, CPU checks and first analysis .034 h, separate from board wait.
+
+**End-to-end validation.** Run the unmodified 22-case suite on 3d05333c791 with 1,048,576 logical tokens and 192 MiB of traces. Then measure 128 output tokens with cold prefixes, compare staggered and resumed sessions to solo and offline controls, and run the two SWE and nine allowed Terminal tasks on this same worker. Budget .3 h warmup and parameters, .30 h speed and sessions (including 16 independent 32K prefills), .5 h SWE and 1.2 h Terminal. Test caps remain unchanged and every call is included in the sampling counters.
+
+## Adapter accuracy at 3d05333c791
+
+The 1,048,576-token hybrid adapter with 9,232 physical pages matched the cold, resumed and teacher-forced final logits exactly on all six datasets. The first resumed append checked logits after 17 positions of a partial page. The controls also ran offline with the same plans. Device job including compilation, warmup, checks and reporting took 651.4 s. First-pass 32K and 131K prefill times were 21.026 and 107.376 s. HTTP timings exclude these offline controls.
+
+All figures compare the full 200,058-token vocabulary against the CPU FP32 reference. The matched population is the same 436 reasoning targets from the short text and the long continuations, including the next-token prediction at the prefill boundary. Agent first includes the original prompt plus the reply and also reports the reply in isolation. Both later agent samples consist entirely of model-written targets. No unpredictable tool replies are scored. The mask also excludes the ignored positions in each reasoning prompt. Positions label the previous input token.
+
+At 32K the matched top-1 gap versus the new short score is 2.75 points. The 98% agreement target is still missed and p95 KL is higher than at short context. At 131K the gap is 1.61 points and p95 is still elevated. Both long mean and p95 are lower than the earlier serving build. The 131K result has seven misses, six of them among the first 128 targets after the boundary. The separate reversed-order CPU comparison in [the development record](DEVELOPMENT.md) also changes long predictions. It is a sensitivity test and does not change either the reference or the bound.
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | all | 553 | 0.0004710218 | 0.0005457519 | 100.00% |
+| short | matched | all | 436 | 0.0003533684 | 0.0003497884 | 100.00% |
+| long | matched | all | 436 | 0.002987795 | 0.01057237 | 97.25% |
+| agent_first | all scored | all | 1066 | 0.005320212 | 0.006458866 | 99.25% |
+| agent_first | generated | all | 67 | 1.011293e-06 | 3.118275e-06 | 100.00% |
+| agent10k | generated | all | 512 | 0.0001012835 | 0.0003936131 | 99.80% |
+| agent32k | generated | all | 512 | 0.0002827692 | 0.00126672 | 99.61% |
+| long131k | matched | all | 436 | 0.002243678 | 0.009348786 | 98.39% |
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | 0-127 | 128 | 0.0008320394 | 0.003235153 | 100.00% |
+| short | all scored | 128-255 | 128 | 0.001096056 | 0.001054378 | 100.00% |
+| short | all scored | 256-383 | 128 | 6.675915e-05 | 0.0003271143 | 100.00% |
+| short | all scored | 384-511 | 117 | 2.980198e-05 | 1.592489e-05 | 100.00% |
+| short | all scored | 512-639 | 52 | 3.167098e-05 | 0.000193659 | 100.00% |
+| short | matched | 0-127 | 11 | 8.602132e-06 | 1.78068e-05 | 100.00% |
+| short | matched | 128-255 | 128 | 0.001096056 | 0.001054378 | 100.00% |
+| short | matched | 256-383 | 128 | 6.675915e-05 | 0.0003271143 | 100.00% |
+| short | matched | 384-511 | 117 | 2.980198e-05 | 1.592489e-05 | 100.00% |
+| short | matched | 512-639 | 52 | 3.167098e-05 | 0.000193659 | 100.00% |
+| long | matched | 32640-32767 | 1 | 0.002022589 | 0.002022589 | 100.00% |
+| long | matched | 32768-32895 | 128 | 0.00731841 | 0.02298329 | 92.97% |
+| long | matched | 32896-33023 | 128 | 0.0009874531 | 0.004882102 | 99.22% |
+| long | matched | 33024-33151 | 127 | 0.001365502 | 0.004649107 | 98.43% |
+| long | matched | 33152-33279 | 52 | 0.001232438 | 0.005632637 | 100.00% |
+| agent_first | all scored | 0-127 | 128 | 0.001046853 | 0.001343558 | 100.00% |
+| agent_first | all scored | 128-255 | 128 | 6.353492e-05 | 0.0001166451 | 100.00% |
+| agent_first | all scored | 256-383 | 128 | 0.0002871413 | 0.0003575433 | 99.22% |
+| agent_first | all scored | 384-511 | 128 | 0.02424455 | 0.001668777 | 100.00% |
+| agent_first | all scored | 512-639 | 128 | 0.00101162 | 0.0007961624 | 100.00% |
+| agent_first | all scored | 640-767 | 128 | 0.00563094 | 0.02396855 | 100.00% |
+| agent_first | all scored | 768-895 | 128 | 0.003974967 | 0.01371629 | 97.66% |
+| agent_first | all scored | 896-1023 | 128 | 0.008047436 | 0.06626252 | 96.88% |
+| agent_first | all scored | 1024-1151 | 42 | 1.050084e-06 | 1.516678e-06 | 100.00% |
+| agent_first | generated | 896-1023 | 25 | 9.461237e-07 | 3.257484e-06 | 100.00% |
+| agent_first | generated | 1024-1151 | 42 | 1.050084e-06 | 1.516678e-06 | 100.00% |
+| agent10k | generated | 10368-10495 | 126 | 0.0002699098 | 0.001233324 | 100.00% |
+| agent10k | generated | 10496-10623 | 128 | 3.145982e-05 | 0.0001464782 | 99.22% |
+| agent10k | generated | 10624-10751 | 128 | 5.221575e-05 | 0.0001295327 | 100.00% |
+| agent10k | generated | 10752-10879 | 128 | 5.563491e-05 | 9.55114e-05 | 100.00% |
+| agent10k | generated | 10880-11007 | 2 | 8.399891e-06 | 9.498158e-06 | 100.00% |
+| agent32k | generated | 33536-33663 | 54 | 0.0006218942 | 0.002594146 | 100.00% |
+| agent32k | generated | 33664-33791 | 128 | 0.0004069539 | 0.00111283 | 100.00% |
+| agent32k | generated | 33792-33919 | 128 | 0.0001073673 | 0.0006841769 | 100.00% |
+| agent32k | generated | 33920-34047 | 128 | 0.0001327439 | 0.0007084758 | 99.22% |
+| agent32k | generated | 34048-34175 | 74 | 0.0003833949 | 0.002140609 | 98.65% |
+| long131k | matched | 130944-131071 | 1 | 0.001193327 | 0.001193327 | 100.00% |
+| long131k | matched | 131072-131199 | 128 | 0.003666609 | 0.01236416 | 95.31% |
+| long131k | matched | 131200-131327 | 128 | 0.0007285917 | 0.003333218 | 100.00% |
+| long131k | matched | 131328-131455 | 127 | 0.002810661 | 0.007918887 | 99.21% |
+| long131k | matched | 131456-131583 | 52 | 0.001105969 | 0.004317787 | 100.00% |
+
+### FP32 logit margins
+
+The three margin columns are misses over total positions grouped by the gap between the two highest reference logits. Fixed and new count changes against the earlier adapter snapshots 4def4a1d25f for short and 32K, 76c122ccd66 for the first SWE reply, 10K SWE and 131K reasoning. A dash indicates no previous adapter logits for that population. The first 128 rows after the prefill prediction are included in all targets.
+
+| Fixture | Targets | Count | Misses | <0.25 | 0.25 to <1 | ≥1 | Fixed | New | Both missed |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| short | all | 553 | 0 | 0/40 | 0/82 | 0/431 | 19 | 0 | 0 |
+| short | matched | 436 | 0 | 0/27 | 0/64 | 0/345 | 11 | 0 | 0 |
+| long | all | 436 | 12 | 11/39 | 1/55 | 0/342 | 11 | 6 | 6 |
+| long | first 128 | 128 | 9 | 8/20 | 1/17 | 0/91 | 8 | 3 | 6 |
+| agent_first | all | 1066 | 8 | 8/124 | 0/249 | 0/693 | 149 | 4 | 4 |
+| agent_first | generated | 67 | 0 | 0/1 | 0/2 | 0/64 | 0 | 0 | 0 |
+| agent10k | all | 512 | 1 | 1/22 | 0/27 | 0/463 | 2 | 0 | 1 |
+| agent32k | all | 512 | 2 | 2/30 | 0/65 | 0/417 | — | — | — |
+| long131k | all | 436 | 7 | 7/34 | 0/54 | 0/348 | 11 | 3 | 4 |
+| long131k | first 128 | 128 | 6 | 6/18 | 0/16 | 0/94 | 5 | 3 | 3 |
