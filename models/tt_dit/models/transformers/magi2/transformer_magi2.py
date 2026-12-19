@@ -130,6 +130,7 @@ class PreviewAttention(Module):
         )
         self.single_k_chunk = 0  # low precision: one Q chunk per core where possible, with this K chunk
         self.kv_bf8 = False  # low precision: K / V in bfloat8_b
+        self.matmul_row_sums = False  # low precision: the softmax row sums on the math thread (score bound only)
         self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -185,6 +186,7 @@ class PreviewAttention(Module):
             pc.score_bound = self.score_bound
             pc.interleave_pv = fixed  # byte-identical; the exp overlaps P@V
             pc.stream_scores = fixed  # byte-identical; a few score row groups in L1 instead of the Q chunk
+            pc.matmul_row_sums = fixed and self.matmul_row_sums  # LP: frees the pack thread, which bounds LoFi
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
@@ -935,8 +937,9 @@ class Magi2PreviewTransformer(Module):
     def set_low_precision(self) -> None:
         """The lossy low-precision configuration: bf16 linears' weights in bfloat8_b (HiFi2, fp32 accumulation; the
         MoE split linear on HiFi2 too); the routed experts' own configuration (CoreMultiHeadMoE.set_low_precision);
-        the pre-norms as the fused op below BIG_ROWS rows; ring attention at LoFi with bf8 K / V and one Q chunk per
-        core where possible. Router, mHC, q / k norms, RoPE and adapters stay as they are."""
+        the pre-norms as the fused op below BIG_ROWS rows; ring attention at LoFi with bf8 K / V, one Q chunk per
+        core where possible and the row sums on the math thread. Router, mHC, q / k norms, RoPE and adapters stay as
+        they are."""
         dev = self.layout.mesh_device
         self.release_trace()
         linear = ttnn.init_device_compute_kernel_config(
@@ -958,6 +961,7 @@ class Magi2PreviewTransformer(Module):
                 mod.lp_fused = True
             elif isinstance(mod, PreviewAttention):
                 mod.sdpa_compute, mod.kv_bf8, mod.single_k_chunk = sdpa, True, SDPA_K_CHUNK
+                mod.matmul_row_sums = True
                 mod._sdpa_configs = {}
         logger.info("preview DiT: low-precision configuration")
 
