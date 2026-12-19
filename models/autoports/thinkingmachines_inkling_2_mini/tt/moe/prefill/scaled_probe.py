@@ -217,6 +217,8 @@ def check(
     mask_low=False,
     weight_mask=False,
     mask_batch=False,
+    wide_load=False,
+    mask_bench=False,
     signed_w13=False,
     fold=False,
 ):
@@ -243,6 +245,7 @@ def check(
     hi = x.bfloat16()
     lo = (x - hi.float()).bfloat16()
     configured = (dual, reuse, share, spread)
+    mask_schedules = [(mask_batch, wide_load)] if not mask_bench else list(itertools.product((False, True), repeat=2))
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
         expected, reference = decode(
@@ -273,10 +276,12 @@ def check(
             ]
         elif sweep and mode == "XA":
             variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
-        for (dual, reuse, share, spread), exchange, run_id in itertools.product(
-            variants, exchanges, range(len(experiments))
+        for (dual, reuse, share, spread), exchange, run_id, (mask_batch, wide_load) in itertools.product(
+            variants, exchanges, range(len(experiments)), mask_schedules
         ):
             experiment = experiments[run_id]
+            if weight_mask:
+                print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
             workers = 108 if "T" in experiment else 72
             print("variant", dual, reuse, share, spread, exchange, experiment, flush=True)
             for rows in sizes:
@@ -328,6 +333,7 @@ def check(
                             mask_low=mask_low,
                             weight_mask=weight_mask,
                             mask_batch=mask_batch,
+                            wide_load=wide_load,
                             signed_w13=signed_w13,
                             fold=fold,
                             mask_cache=planes == 8 and "8" in experiment,
@@ -370,6 +376,7 @@ def check(
                     mask_low=mask_low,
                     weight_mask=weight_mask,
                     mask_batch=mask_batch,
+                    wide_load=wide_load,
                     signed_w13=signed_w13,
                     fold=fold,
                 )
@@ -436,6 +443,8 @@ def main():
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--mask-batch", action="store_true")
+    ap.add_argument("--wide-load", action="store_true")
+    ap.add_argument("--mask-bench", action="store_true")
     ap.add_argument("--signed-w13", action="store_true")
     ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
     ap.add_argument("--precise-situ", action="store_true")
@@ -450,6 +459,8 @@ def main():
     )
     ap.add_argument("--fold", action="store_true")
     args = ap.parse_args()
+    if args.mask_bench and (args.mask_batch or args.wide_load or not args.weight_mask):
+        ap.error("--mask-bench compares all mask schedules with --weight-mask")
     if args.signed_w13 and args.expert_sum not in (2, 3):
         ap.error("--signed-w13 requires W13 quarters")
     if args.long and any(visit not in (0, 5) for visit in args.visits):
@@ -491,6 +502,8 @@ def main():
                 args.mask_low,
                 args.weight_mask,
                 args.mask_batch,
+                args.wide_load,
+                args.mask_bench,
                 args.signed_w13,
                 args.fold,
             )

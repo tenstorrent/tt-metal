@@ -113,6 +113,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:17 | Share folded inputs between W13 and W2 consumers | 0.08 | 0.042 | Five native builds passed. Disabled instructions matched all five folded baselines. |
 | 00:20 | 1dbd81003b, capture projection states | 0.02 | 0.0063 | Stopped on the original raw router order check. Reference stores the unsorted top eight. |
 | 00:21 | Verify raw router order and align captured states with saved expert order | 0.025 | 0.012 | All micro-reference IDs and scales recovered exactly after synthetic cyclic permutations. |
+| 00:34 | 651a644499, issue all eight sparse products as one MATH group in prefill | 0.03 | 0.0093 | 24 bit-exact runs at visits 0 and 5. No changes to routing. |
+| 00:35 | Load four adjacent rows together in each PACK load | 0.07 | 0.037 | 9,000 emulated ring slots passed. Native compiler required constant group extraction indices. Disabled instructions match all ten baselines. |
 
 ### Device results on 8f3296e606b
 
@@ -675,3 +677,18 @@ FOLD_PAIR interleaves the two matrices in each eight-tile weight burst and uses 
 ### Snapshot order control
 
 The CPU reference selects topk with sorted=False while the device emits descending biased-score order. For the projection-state diagnostic, check each raw device ID against a fresh descending CPU topk. Apply the CPU permutation to each pair of captured IDs and scales, then check all IDs against the original unsorted saved IDs and check scales against the saved weights before reading any activation snapshots.
+
+### Batched sparse products and larger loads
+
+651a644499 compared narrow unbatched masks to both prefill launch methods using TMXACDO89, MASK_LOW, WEIGHT_MASK, MASK_BATCH, eight router and expert planes, router partial sums and corrected SiTU and normalization. Every route, active partial and padding value passed. The 2048-row FP32 relative errors were 4.895 and 3.288 ppm. At visit 0 the last arrival was 2.00 ms for compact routing, 14.10 ms for W13 completion and 22.16 ms for W2.
+
+| Rows | Fast visit 0 µs | Fast visit 5 µs | Timed visit 0 µs | Timed visit 5 µs |
+|---|---:|---:|---:|---:|
+| 1 | 536 | 533 | 541 | 537 |
+| 17 | 2360 | 2176 | 2374 | 2177 |
+| 128 | 4880 | 5407 | 4876 | 5413 |
+| 512 | 8251 | 8452 | 8238 | 8469 |
+| 1024 | 12717 | 13010 | 12729 | 13013 |
+| 2048 | 22453 | 22691 | 22474 | 22707 |
+
+The 22.45 ms duration at 2048 rows is 2.74 times the 8.2 ms matrix floor. INK_MOE_WIDE_LOAD replaces 64 individual loads per weight tile with 16 four-row loads. The compiler emits contiguous stores from subregisters with no moves. At one column this drops native PACK instructions from 326 to 244 per tile, or 13.12 µs saved per full decode wave at one scalar instruction per cycle if PACK is the only bottleneck. The source and destination byte counts and matrix order remain unchanged. Use --mask-bench in the prefill test to compare batching and larger loads independently.

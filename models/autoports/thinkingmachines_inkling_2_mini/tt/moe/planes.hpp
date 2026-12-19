@@ -183,12 +183,29 @@ template <unsigned Columns>
 __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
     for (unsigned c = 0; c < Columns; ++c) {
         for (unsigned base = 0; base < 512; base += 64) {
+#ifdef INK_MOE_WIDE_LOAD
+            // Each vector contains four consecutive rows. Extract the
+            // eight-register group in place as four two-register stores.
+            auto lo = __riscv_vle32_v_u32m8(src + c * 512 + base, 32);
+            auto hi = __riscv_vle32_v_u32m8(src + c * 512 + base + 32, 32);
+            auto* p = dst + c * 512 + base;
+            constexpr unsigned step = Columns * 512 + 8;
+            __riscv_vse32_v_u32m2(p + 0 * step, __riscv_vget_v_u32m8_u32m2(lo, 0), 8);
+            __riscv_vse32_v_u32m2(p + 1 * step, __riscv_vget_v_u32m8_u32m2(lo, 1), 8);
+            __riscv_vse32_v_u32m2(p + 2 * step, __riscv_vget_v_u32m8_u32m2(lo, 2), 8);
+            __riscv_vse32_v_u32m2(p + 3 * step, __riscv_vget_v_u32m8_u32m2(lo, 3), 8);
+            __riscv_vse32_v_u32m2(p + 4 * step, __riscv_vget_v_u32m8_u32m2(hi, 0), 8);
+            __riscv_vse32_v_u32m2(p + 5 * step, __riscv_vget_v_u32m8_u32m2(hi, 1), 8);
+            __riscv_vse32_v_u32m2(p + 6 * step, __riscv_vget_v_u32m8_u32m2(hi, 2), 8);
+            __riscv_vse32_v_u32m2(p + 7 * step, __riscv_vget_v_u32m8_u32m2(hi, 3), 8);
+#else
 #pragma GCC unroll 8
             for (unsigned k = 0; k < 8; ++k) {
                 const unsigned row = base + 8 * k;
                 auto v = __riscv_vle32_v_u32m2(src + c * 512 + row, 8);
                 __riscv_vse32_v_u32m2(dst + (Columns * k + c) * 512 + row, v, 8);
             }
+#endif
         }
     }
 }
@@ -201,7 +218,7 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     DataflowBuffer split(60);
     constexpr unsigned slab = Columns * (X == 0 ? 8 : 9);
     const unsigned offset = w % slab;
-    static uint32_t first;
+    [[maybe_unused]] static uint32_t first;
     if (!offset) {
         first = DataflowBuffer(W).get_tile_address(w);
     }

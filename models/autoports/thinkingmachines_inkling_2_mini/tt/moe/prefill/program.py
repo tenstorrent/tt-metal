@@ -67,6 +67,7 @@ def program(
     half_mlp=False,
     weight_mask=False,
     mask_batch=False,
+    wide_load=False,
     signed_w13=False,
     fold=False,
 ):
@@ -94,6 +95,8 @@ def program(
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     if fold and (planes != 8 or experiment != "TMXACDO" or fine_a or expert_sum or mask_low or weight_mask):
         raise ValueError("Folded prefill needs ordinary high-only planes and TMXACDO")
+    if wide_load and not weight_mask:
+        raise ValueError("Wide loads require weight masks")
     if mask_batch and not weight_mask:
         raise ValueError("Batched masks require weight masks")
     if signed_w13 and expert_sum not in (2, 3):
@@ -139,6 +142,8 @@ def program(
         flags.append(("INK_MOE_FOLD", "1"))
     if weight_mask:
         flags.append(("INK_MOE_WEIGHT_MASK", "1"))
+    if wide_load:
+        flags.append(("INK_MOE_WIDE_LOAD", "1"))
     if mask_batch:
         flags.append(("INK_MOE_MASK_BATCH", "1"))
     if signed_w13:
@@ -370,6 +375,7 @@ def launch(
     half_mlp=False,
     weight_mask=False,
     mask_batch=False,
+    wide_load=False,
     signed_w13=False,
     fold=False,
     mask_cache=False,
@@ -431,6 +437,7 @@ def launch(
         half_mlp=half_mlp,
         weight_mask=weight_mask,
         mask_batch=mask_batch,
+        wide_load=wide_load,
         signed_w13=signed_w13,
         fold=fold,
         low_x=low_x,

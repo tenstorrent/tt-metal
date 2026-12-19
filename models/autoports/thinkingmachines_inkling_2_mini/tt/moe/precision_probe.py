@@ -306,8 +306,8 @@ def main():
         exchanges.update({"FORWARD", "COLUMNSEND"})
         if {"AHEAD", "CACHE"}.intersection(flags) and args.planes != 8:
             ap.error("AHEAD and CACHE require --planes 8")
-        if "MASK_BATCH" in flags and "WEIGHT_MASK" not in flags:
-            ap.error("MASK_BATCH requires WEIGHT_MASK")
+        if {"MASK_BATCH", "WIDE_LOAD"}.intersection(flags) and "WEIGHT_MASK" not in flags:
+            ap.error("MASK_BATCH and WIDE_LOAD require WEIGHT_MASK")
         if "WEIGHT_MASK" in flags and (
             not args.mask_low
             or args.planes != 8
@@ -323,7 +323,7 @@ def main():
             flags
             - exchanges
             - readers
-            - {"WEIGHT_MASK", "MASK_BATCH", "FOLD_PAIR", "FOLD_ACT"}
+            - {"WEIGHT_MASK", "MASK_BATCH", "WIDE_LOAD", "FOLD_PAIR", "FOLD_ACT"}
             - {
                 "AHEAD",
                 "CACHE",
