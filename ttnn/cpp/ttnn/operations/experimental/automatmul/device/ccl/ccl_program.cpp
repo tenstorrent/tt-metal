@@ -185,6 +185,9 @@ std::vector<ProgramDescriptor> die_programs(
              "automatmul CCL: under a 2D fabric only the all-gather runs automatmul's fabric kernels (GCL9)");
     const uint32_t poff = gather_poff(s.tpp, f2d ? env.ring.hdr_b : 0);
     const uint32_t slot = poff + s.tpp * s.tb;
+    // GCL11 (DESIGN.md 2.90): the multicast gather on a line paced to its farthest source (xag_wr.cpp XAG_PACE, in
+    // packets); 0 = unpaced (the GCL7 / GCL9 programs, token-identical)
+    const uint32_t pace = gather_pace(s.mc && !env.ring.ring, f2d, s.ch);
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
     Sems wsems;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -281,6 +284,9 @@ std::vector<ProgramDescriptor> die_programs(
                         v.back().defines.emplace_back("XAG_F2D", "1");
                         v.back().defines.emplace_back("XAG_F2D_DIR", std::to_string(f2d_dir[i]));
                         v.back().defines.emplace_back("XAG_POFF", std::to_string(poff));
+                    }
+                    if (pace > 0) {  // GCL11 (DESIGN.md 2.90)
+                        v.back().defines.emplace_back("XAG_PACE", std::to_string(pace));
                     }
                 }
             }
@@ -537,6 +543,19 @@ uint32_t gather_poff(uint32_t tpp, uint32_t hdr2d) {
         return tpp <= 2 ? 64 : 128;
     }
     return (hdr2d + 4 * (2 * tpp + 1) + 63) / 64 * 64;
+}
+
+uint32_t gather_pace(bool mc_line, bool f2d, uint32_t ch) {
+    if (!mc_line) {
+        return 0;
+    }
+    uint32_t pace = f2d ? GAG_PACE : 0;
+    if (const auto h = debug::get("CCL_PACE")) {
+        pace = uint32_t(std::stoul(*h));
+    }
+    TT_FATAL(pace == 0 || pace >= 2 * ch, "automatmul CCL: CCL_PACE {} must be 0 or at least two increment strides ({})",
+             pace, 2 * ch);
+    return pace;
 }
 
 std::vector<Core> default_cores(uint32_t L, uint32_t y, uint32_t x0) {

@@ -232,6 +232,13 @@ static_assert(NSS <= 1, "a multicast worker sends its own slice only");
 // range the same): every header's map is built once, never per packet
 static_assert(MC_RA == MC_RB && MC_RR == MC_RA, "GCL9: the 2D multicast gather is a line's");
 #endif
+#ifdef XAG_PACE
+// GCL11 (DESIGN.md 2.90): the paced line multicast (xag_wr.cpp): a worker's own packet j waits until its farthest
+// upstream source has landed j - PACE packets on this core's counter (one range per worker: a line)
+constexpr uint32_t PACE = XAG_PACE;
+static_assert(PACE >= 2 * CH, "GCL11: the lag covers two increment strides (an increment every CH packets)");
+static_assert(MC_RA == MC_RB && MC_RR == MC_RA && !MC_FARHALF, "GCL11: pacing is a line's");
+#endif
 // GCL7 (DESIGN.md 2.83): 2- or 4-tile packets. A 2-tile packet's increment rides its fused header; a 4-tile packet's,
 // when due, is its own multicast atomic-increment packet behind it on the same channel, with the data packet's range
 // (xag_wr.cpp): every router on the path processes the channel in order and flushes its writes before the increment
