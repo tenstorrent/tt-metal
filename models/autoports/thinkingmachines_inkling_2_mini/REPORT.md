@@ -1,4 +1,4 @@
-Current item: check the 42-visit replay and choose wide attention options | started 2026-12-19 05:15:43 UTC | next: compare independent signed router projections on the full graph | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: compare direct ordered experts and post-projection corrections at 32K | started 2026-12-19 05:23:14 UTC | next: verify the full hybrid pool and native PACK expansion | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -73,35 +73,35 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 464 completed jobs through 2026-12-19 04:54:48 UTC. Total 12.3724 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 471 completed jobs through 2026-12-19 05:22:52 UTC. Total 12.8107 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 04:55:10 UTC
+## Run cost at 2026-12-19 05:23:15 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,201.5907 API-equivalent · 2,263,656,283 tokens
+$1,225.4756 API-equivalent · 2,312,611,597 tokens
 
-13.5443 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+14.0122 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2253150613 | 2235828479 | 0 | 4185497 | 2257336110 | 1200.3283 | 66.2379 |
+| gpt-6.3-astra | 2302043496 | 2284480504 | 0 | 4247928 | 2306291424 | 1224.2133 | 68.6132 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
+| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 904360984 | 897384827 | 0 | 1569978 | 905930962 | 477.5623 | 13.5443 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 480829947 | 477019507 | 0 | 909584 | 481739531 | 257.6747 | 13.4940 |
+| main | 933507915 | 926411011 | 0 | 1610448 | 935118363 | 491.7576 | 14.0122 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 486621477 | 482801632 | 0 | 913016 | 487534493 | 260.2001 | 14.0016 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 510828196 | 507055438 | 0 | 989910 | 511818106 | 272.6006 | 13.3480 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 520223214 | 516357048 | 0 | 1001513 | 521224727 | 277.5327 | 13.8167 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 243287621 | 241371498 | 0 | 524569 | 243812190 | 132.8603 | 9.3630 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.5198 |
-| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 247847025 | 245913604 | 0 | 531495 | 248378520 | 135.0926 | 9.8158 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.9980 |
+| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -455,8 +455,23 @@ $1,201.5907 API-equivalent · 2,263,656,283 tokens
 | measure unscaled signed QKV at both early expert boundaries | 3439726 | 3430475 | 0 | 4357 | 3444083 | 1.6205 | 0.0632 |
 | measure corrected late projections and 42 corrected visits with scaled weights | 8117198 | 8093875 | 0 | 7148 | 8124346 | 3.7101 | 0.0420 |
 | bound the memory cost of scoring the full evaluation logs | 1912891 | 1907451 | 0 | 2321 | 1915212 | 0.8993 | 0.0111 |
-| measure paired attention loop and bias prefetch schedules | 1511178 | 1507054 | 0 | 1168 | 1512346 | 0.6825 | 0.0109 |
-| Total (elapsed) | 2259434479 | 2241969772 | 0 | 4221804 | 2263656283 | 1201.5907 | 13.5443 |
+| measure paired attention loop and bias prefetch schedules | 2429672 | 2420877 | 0 | 3007 | 2432679 | 1.1590 | 0.0181 |
+| verify the ordered-direct sampler pilot on the complete 1M cache | 1654694 | 1651253 | 0 | 2358 | 1657052 | 0.7823 | 0.0132 |
+| isolate packed correction expansion on the decode critical path | 2400999 | 2383933 | 0 | 4758 | 2405757 | 1.2804 | 0.0327 |
+| test saturating unsigned subtraction for tiny corrections | 2190459 | 2183141 | 0 | 4040 | 2194499 | 1.0934 | 0.0300 |
+| check the 42-visit cache boundary against two full FP32 prompts | 5066500 | 5055603 | 0 | 4304 | 5070804 | 2.2816 | 0.0492 |
+| measure the integrated 32K history and test router signs on the 42-visit layout | 957983 | 955157 | 0 | 1186 | 959169 | 0.4521 | 0.0148 |
+| validate progress and deadline estimates from completed SWE trials | 1175191 | 1171536 | 0 | 1849 | 1177040 | 0.5718 | 0.0117 |
+| check stage times at six ordered visits with the production cache capacity | 1951395 | 1947006 | 0 | 2114 | 1953509 | 0.8985 | 0.0199 |
+| make SWE-10 a checkpoint within the agreed 100 unique trials | 599640 | 598104 | 0 | 1663 | 601303 | 0.3180 | 0.0108 |
+| measure integrated real text throughput and trace memory at 32K | 3905982 | 3898647 | 0 | 2342 | 3908324 | 1.7118 | 0.0446 |
+| verify the six-ordered path on every layer and independent branch | 3155544 | 3144514 | 0 | 3794 | 3159338 | 1.4978 | 0.0388 |
+| separate router sign effects from the 42-visit precision boundary | 3780938 | 3769932 | 0 | 3230 | 3784168 | 1.7252 | 0.0174 |
+| check arithmetic, memory and trace sizing for the release candidate | 8862316 | 8805707 | 0 | 10050 | 8872366 | 4.3772 | 0.0399 |
+| verify worst-case hybrid page usage at the largest independent served points | 1289798 | 1277104 | 0 | 3219 | 1293017 | 0.7412 | 0.0129 |
+| check the 42-visit replay and choose wide attention options | 5599024 | 5554369 | 0 | 8781 | 5607805 | 2.9302 | 0.0404 |
+| bind the real-history benchmark to the serving configuration and trace size | 5383926 | 5342196 | 0 | 6904 | 5390830 | 2.7469 | 0.0843 |
+| Total (elapsed) | 2308327362 | 2290621797 | 0 | 4284235 | 2312611597 | 1225.4756 | 14.0122 |
 
 <!-- /measured-costs -->
 
@@ -3453,3 +3468,11 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 **Page bound.** Check that both long served points fit when all active rows need an independent global page table, each local group has a 1024-token history, the scheduler has 2048 input rows in total and the physical allocator reserves page zero. Estimate .04 h for enumeration, a tight disjoint allocation witness and rejection of a missing live lease. This is independent of vLLM's management of evictable cached prefixes.
 
 **Independent page capacity.** Enumerated all 262144 combinations of chunk length and page alignment. For n rows the sliding window can touch at most floor((n + 1277)/128) pages per local group. Summing and bounding the floors for R active rows subject to 2048 new tokens in total gives at most floor((2048 + 1277 R)/128). All five sliding groups together need up to 125 pages with one user and 875 with sixteen. Reserving 8192 independent global IDs and null page 0 yields **8318/9232** pages for 1048448+128 and **9068/9232** for 16 × (65408+128). Both bounds have concrete misaligned witnesses. The page checker accepted both and rejected nulling the first live sliding page. This bounds live tokens. Cached prefixes may still need eviction and server metrics are checked separately. The 16-user shape evenly divides the nominal pool, leaving 164 spare physical pages. Estimated .04 h, actual .012 h through first test execution.
+
+**Six expanded visits at 17494ae1cb5.** Device .05833 h. The unscaled 6/36/6 path measured .1781/3.0316/26.4792 seconds at 128/4096/32768. Of 436 scored positions the mean and p95 KL were .0066391/.0316482 at 96.10% agreement, with bucket matches 1/1, 115/128, 125/128, 127/127 and 51/52. Replay, resumed and cold final rows agreed. There were 233178 changed expert sets, starting at visit 0, position 11220. This version also failed the full short SWE check. Do not promote it.
+
+**Reproduction.** Estimate .04 h to stage a real-history mode that uses the same configuration file and trace allocation as the serving engine. Keep the diagnostic CLI and pass a single explicit mode for all release benchmarks. Verify the mutual exclusion checks on the host.
+
+The staged benchmark parser passed all eight length selections, the 32K suffix replay and the four documented commands, rejecting seven conflicting or malformed invocations. Setup and checks .04 agent h. The diagnostic mode remains available with explicit options.
+
+**Selection run.** Estimate .08 h to align long teacher-forcing scores and router sets across post-projection corrections. Compare speed with the resident ordinary path, then check whether the direct ordered experts fit in the full pool before choosing a serving path.
