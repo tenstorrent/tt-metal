@@ -95,6 +95,24 @@ class TestPairedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedule(base + required + (opt,), 1)
 
+    def test_correction_window(self):
+        flags = self.base + (
+            "INK_PAIR_ALL",
+            "INK_PRECISE_TAU",
+            "INK_FLOAT_ATTN",
+            "INK_WIDE_FLOAT_PIPE",
+            "INK_WIDE_FLOAT_TILED",
+            "INK_BYTE_KV",
+            "INK_BYTE_WINDOW",
+        )
+        for flag in flags[:-1]:
+            with self.assertRaises(ValueError):
+                paired_visits(tuple(f for f in flags if f != flag))
+        for packed in ((), ("INK_PACK_PROMPTS",)):
+            for v in range(48):
+                self.assertEqual(cache_planes(flags + packed, v), 6)
+            self.assertEqual(wide_attention_options(flags + packed, True), wide_attention_options(flags[:-1], True))
+
     def test_compact_schedule(self):
         base = self.base + ("INK_FLOAT_ATTN", "INK_PAIR_ALL")
         opts = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES")

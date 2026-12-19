@@ -10,7 +10,7 @@ import ttnn
 
 from ..hybrid_layout import GROUPS
 from ..tail import LOCAL
-from .graph import Prompt
+from .graph import Prompt, correction_buffer
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +39,22 @@ class Sequence:
         self.packed_logits = {}
         if "INK_PACK_PROMPTS" in variant:
             self.packed_logits = {b: backbone.tail.allocate(b, LOCAL) for b in range(1, 17)}
+        # Prompt traces run one at a time on the same command queue.
+        # No state in this scratch buffer is live between calls.
+        byte_workspace = None
+        if "INK_BYTE_WINDOW" in variant and any(w % 512 == 0 for w in self.widths):
+            byte_workspace = correction_buffer(backbone.mesh)
         self.prompts = {
-            width: Prompt(backbone, cache, width, context, dynamic=True, variant=variant, hybrid=hybrid)
+            width: Prompt(
+                backbone,
+                cache,
+                width,
+                context,
+                dynamic=True,
+                variant=variant,
+                hybrid=hybrid,
+                byte_workspace=byte_workspace,
+            )
             for width in self.widths
         }
 

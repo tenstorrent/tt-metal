@@ -21,8 +21,18 @@ from .output import project
 from .program import front
 
 
+def correction_buffer(mesh):
+    """Two correction matrices for each of 512 KV pages, shared across visits."""
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1024, 128, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
 class Workspace:
-    def __init__(self, mesh, rows, variant=()):
+    def __init__(self, mesh, rows, variant=(), *, byte_workspace=None):
+        if byte_workspace is not None and "INK_BYTE_WINDOW" not in variant:
+            raise ValueError("Unexpected correction buffer")
+        self.byte_workspace = byte_workspace
         if "INK_LOCAL_WO" in variant:
             variant = tuple(k for k in variant if k != "INK_WO_SUM")
         self.variant = variant
@@ -190,6 +200,7 @@ class Workspace:
             poly_exp="INKLING_POLY_EXP" in self.variant,
             **({"precise_tau": True} if "INK_PRECISE_TAU" in self.variant else {}),
             **wide_attention_options(self.variant, paired),
+            **({"byte_workspace": self.byte_workspace} if paired and self.byte_workspace is not None else {}),
             **({"paired": True} if paired else {}),
             **({"half_wo": True} if "INK_HALF_WO" in self.variant else {}),
             **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
@@ -295,7 +306,7 @@ class Workspace:
 
 
 class Prompt:
-    def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=(), hybrid=False):
+    def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=(), hybrid=False, byte_workspace=None):
         self.dynamic = dynamic
         self.trace = None
         if getattr(backbone, "signs", False) != ("INK_TP_SIGNS" in variant):
@@ -305,7 +316,9 @@ class Prompt:
         self.net = backbone
         self.cache = cache
         self.context = context
-        self.workspace = Workspace(backbone.mesh, rows, variant)
+        if "INK_BYTE_WINDOW" in variant and dynamic and rows % 512 == 0 and byte_workspace is None:
+            byte_workspace = correction_buffer(backbone.mesh)
+        self.workspace = Workspace(backbone.mesh, rows, variant, byte_workspace=byte_workspace)
         self.boundary = len(VISITS)
         if "INK_LIGHT_LATE" in variant or "INK_LIGHT_POST" in variant:
             self.boundary = paired_visits(variant)

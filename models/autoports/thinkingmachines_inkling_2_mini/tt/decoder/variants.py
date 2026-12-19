@@ -16,6 +16,7 @@ VARIANTS = (
     "INK_LIGHT_POST",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
+    "INK_BYTE_WINDOW",
     "INK_NINTH_BIT",
     "INK_OFFSET_KV",
     "INK_PIPE_BYTES",
@@ -344,6 +345,8 @@ def paired_visits(variant):
         raise ValueError("The paired schedule extends the fixed FP16 KV path")
     if "INK_BYTE_KV" in variant and (not selected or "INK_FLOAT_ATTN" not in variant or "INK_LIGHT_LATE" in variant):
         raise ValueError("Byte corrections require precise paired attention with a uniform compute schedule")
+    if "INK_BYTE_WINDOW" in variant and not {"INK_BYTE_KV", "INK_WIDE_FLOAT_TILED"}.issubset(variant):
+        raise ValueError("A shared correction window requires compact KV and tiled prefill")
     if "INK_BYTE_KV" not in variant and any(k in variant for k in BYTE_OPTIONS):
         raise ValueError("Compact expansion options require the six-plane layout")
     if "INK_BYTE_KV" in variant and {"INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"}.intersection(variant):
