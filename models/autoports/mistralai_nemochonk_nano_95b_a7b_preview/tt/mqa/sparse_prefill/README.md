@@ -222,6 +222,10 @@ kchunk vs whole: rel 1.7e-2, PCC 0.999883. Peak per chip over the start / ms per
   tf32-like operand truncation fits L 2080). Keeps a superset near tau. Decision by sel32_model1 (test_sel32_model);
   lead: if SEL32 becomes the default, the mask compare is fixed first (a mask disagreeing with the selected count is
   a defect in a default path); else it stays a known issue of the opt-in path.
+- sel32_model1 (27ee1a7a4e5, test_sel32_model, TT on vs off, teacher-forced tech_reports text to 32K): past 2048 KL
+  mean 1.17e-3, p95 5.1e-3, max 1.5e-2, top-1 agree 98.75 % (rule: KL < 1e-4 and top-1 > 99.5 % keeps bf16);
+  next-token accuracy vs the text equal on and off (71.56 %) in every bucket; prefill time on ~ off (32K 7.0 / 7.6 s).
+  Decision with the lead.
 
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
