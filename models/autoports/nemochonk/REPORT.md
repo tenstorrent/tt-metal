@@ -1,4 +1,4 @@
-Current item: Measure sparse page-table reads and rebalanced index work at 811008 | Started 2026-12-19T03:59:48Z | Next: Isolate the additional team-refinement benefit and qualify exact windows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Combine sparse page tables with five-processor index refinement | Started 2026-12-19T04:02:03Z | Next: Check all 35 exact comparisons at seven prefix positions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2994,3 +2994,35 @@ vs 1.15 h measured. The 122880-token sensitivity run projects
 average. 234/500 exceed the standard token pool, none exceed
 983040. Use the 16-user conversation profile, keep the original
 question order and report both runs. These are planning estimates.
+
+#### 04:01 UTC. Sparse page-table replay
+
+1797652723 vs 1797652818, P811008, 8 layers, identical
+all-rank IDs, cache and attention. Both use the rebalanced
+ring. Average median-worker table and cache-to-barrier
+timings dropped .1931/.1842 → .0219/.0540 µs/query.
+Average max-worker table .3316 → .0257, consistent with
+the saved 9.59 MB at 64 GB/s. Overlap absorbs much of
+this change. Host 13.2864 → 13.2373 including readback,
+5/8 faster, mean gain .0491, median .139. Compared with
+earlier control 1797646773, 6/8 faster and mean gain
+.1866. Last scan 7.448 → 7.443 and last index within
+.002 of the new control. Actual board .026 and .025 h,
+analysis .036 h. Keep as a candidate only.
+
+Team refinement in 1797647042 improved all eight captures
+vs 1797639473 by .413 µs/query mean including .446 in
+post-scan merge. Try the two improvements together with
+adjacent projections, both with and without relay skew.
+Skew alone reduced host mean 13.778 → 13.424 on captured
+long keys but cost .049 to .226 µs/query in every 1797648237
+synthetic window vs 1797640911. Combined expectation ~.4–.7
+µs/query at P811008, ~2.5–4.4 s at one million if sustained
+over the last 786432 positions. Budget .03 h CPU and .09 h
+device. Compare full windows and check tails and cache
+before considering release.
+
+04:02 UTC. Added three explicit opt-in schedules to the million
+launcher. The team alone, team with sparse startup, and both
+with skew preserve adjacent projections and the original six
+shards. No default changes. 304 + 7 tests pass, .008 h CPU.

@@ -54,7 +54,14 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
-                extra = mode in ("paired", "pilot", "paired_adjacent", "pilot_adjacent")
+                team = mode in ("team_adjacent", "sparse_team_adjacent", "skew_team_adjacent")
+                extra = team or mode in ("paired", "pilot", "paired_adjacent", "pilot_adjacent")
+                for field in ("team_refine", "rank_window"):
+                    self.assertEqual(getattr(stage, field, False), team)
+                self.assertEqual(
+                    getattr(stage, "sparse_table", False), mode in ("sparse_team_adjacent", "skew_team_adjacent")
+                )
+                self.assertEqual(getattr(stage, "relay_skew", False), mode == "skew_team_adjacent")
                 self.assertEqual(getattr(stage, "mask_pairs", False), extra)
                 self.assertEqual(getattr(stage, "relay_pilot", False), mode in ("pilot", "pilot_adjacent"))
                 self.assertEqual(getattr(stage, "overlap_projections", False), mode.endswith("_adjacent"))

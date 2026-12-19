@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configure the six-shard 512-row windows on a BF16 million-token server."""
 
-# The last two schedules combine adjacent projections with the same
+# Adjacent schedules combine the projections with the same
 # six-shard transport. Each long window remains exactly 512 rows.
 EXTRA = {
     "paired": (False, False),
     "pilot": (True, False),
     "paired_adjacent": (False, True),
     "pilot_adjacent": (True, True),
+    "team_adjacent": (False, True),
+    "sparse_team_adjacent": (False, True),
+    "skew_team_adjacent": (False, True),
 }
 
 MODES = (*EXTRA, "striped", "bins", "balanced", "ring", "handoff", "flow", "isolated", "peers", "peers_hand")
@@ -34,6 +37,10 @@ def configure(stage, mode):
         pilot, adjacent = EXTRA[mode]
         stage.mask_pairs = True
         stage.relay_pilot = pilot
+        if mode in ("team_adjacent", "sparse_team_adjacent", "skew_team_adjacent"):
+            stage.team_refine = stage.rank_window = True
+            stage.sparse_table = mode != "team_adjacent"
+            stage.relay_skew = mode == "skew_team_adjacent"
         if adjacent:
             stage.overlap_projections = True
             stage.pull_rows = 8
