@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,9 @@ class ControlPlane;
 namespace tt::tt_metal {
 
 class dispatch_core_manager;
+namespace internal {
+class DeviceEventListener;
+}  // namespace internal
 
 class RiscFirmwareInitializer : public FirmwareInitializer {
 public:
@@ -91,6 +95,8 @@ private:
         dev_msgs::go_msg_t::ConstView go_msg,
         std::optional<CoreCoord> end_core = std::nullopt);
     void initialize_and_launch_firmware(tt::ChipId device_id);
+    // An emulated device has no firmware to load or start; this writes the L1 state firmware launch leaves.
+    void initialize_emulated_firmware_state(tt::ChipId device_id);
     dev_msgs::core_info_msg_t populate_core_info_msg(
         tt::ChipId device_id, HalProgrammableCoreType programmable_core_type) const;
     uint32_t get_active_erisc_launch_flag_addr();
@@ -120,6 +126,9 @@ private:
     std::unordered_map<tt::ChipId, std::vector<uint8_t>> worker_logical_col_to_virtual_col_;
     std::unordered_map<tt::ChipId, std::vector<uint8_t>> worker_logical_row_to_virtual_row_;
     std::unordered_map<tt::ChipId, std::vector<uint32_t>> tensor_prefetcher_signal_noc_xy_;
+
+    // Reads device events while the firmware runs; started before launch, stopped first at teardown.
+    std::unique_ptr<internal::DeviceEventListener> device_events_;
 
     bool initialized_ = false;
 };

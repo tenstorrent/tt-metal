@@ -16,6 +16,18 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.param_config import get_max_dst_index, max_dest_tiles
+from helpers.stimuli_config import StimuliConfig
+
+
+def matmul_tile_count(rt_dim, ct_dim, kt_dim, num_blocks=1):
+    """The ``TILE_COUNT`` divisor of ``perf_matmul`` and Quasar matmul: tile multiply-accumulates.
+
+    One per output tile per K step, times the independent repeated outputs
+    (``num_blocks``, 1 outside the Dest hand-off rows). ``matmul_custom_test.cpp``
+    also packs ``TILE_COUNT`` tiles, so ``test_matmul_custom`` passes
+    ``TileDimensions.output_tile_cnt`` instead.
+    """
+    return rt_dim * ct_dim * kt_dim * num_blocks
 
 
 # =========================
@@ -29,7 +41,6 @@ class TileDimensions:
     rt_dim: int
     ct_dim: int
     kt_dim: int
-    tile_cnt: int
     tile_cnt_in0: int
     tile_cnt_in1: int
     output_tile_cnt: int
@@ -168,8 +179,26 @@ def matmul_config_from_axes(
     )
 
 
-# Keep in sync with tests/helpers/include/perf.h (PERF_ADDRESS wrap).
-PERF_RING_TILES = 16
+def matmul_fits_l1(
+    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int
+) -> bool:
+    """True when A, B and the result of a ``matmul_test.cpp`` variant fit in L1 below the perf counters."""
+    # test_config imports this module (via test_variant_parameters), so import it here
+    from helpers.test_config import TestConfig
+
+    layout = StimuliConfig(
+        None,
+        formats.input_format,
+        None,
+        formats.input_format,
+        formats.output_format,
+        tile_count_A=rt_dim * kt_dim,
+        tile_count_B=kt_dim * ct_dim,
+        tile_count_res=rt_dim * ct_dim,
+    )
+    res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
+    return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
 # Filtered by dest capacity. Dest-fill vectors/square and mid-fill stay separate.
@@ -195,6 +224,15 @@ ODD_REUSE_RT_CT = ((3, 3), (3, 4), (4, 3), (3, 5), (5, 3))
 ODD_REUSE_KT_DIMS = (1, 2)
 
 
+def matmul_tile_dims(rt_ct: Iterable[tuple], kt_dims: Iterable[int]) -> List[tuple]:
+    """(input_A_dimensions, input_B_dimensions) in elements for every (rt, ct) pair and kt, all in tiles."""
+    return [
+        ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
+        for rt_dim, ct_dim in rt_ct
+        for kt_dim in kt_dims
+    ]
+
+
 def mid_fill_rt_ct_pairs(max_tiles: int) -> List[tuple]:
     """Half-dest occupancy: 2×2, 1×(cap/2), (cap/2)×1 when they fit."""
     half = max_tiles // 2
@@ -211,22 +249,6 @@ def dest_corner_mn(max_tiles: int) -> List[tuple]:
     corners.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
     corners.extend(mid_fill_rt_ct_pairs(max_tiles))
     return list(dict.fromkeys(corners))
-
-
-def unpack_matmul_fits_perf_ring(
-    rt_dim: int, ct_dim: int, kt_dim: int, ring_tiles: int = PERF_RING_TILES
-) -> bool:
-    """True when one `_llk_unpack_AB_matmul_` from index 0 stays in the perf ring.
-
-    PERF_ADDRESS only wraps the caller-programmed base. The unpack MOP then
-    strides THCON: A by `kt_dim` for each extra output row, B by 1 for each
-    extra output column. Last A index is `(rt-1)*kt`; last B index is `ct-1`.
-    1×N keeps long-K (A does not stride); N×1 drops K that would walk A off
-    the ring (and through PERF_INPUT_B / past L1).
-    """
-    last_a = (rt_dim - 1) * kt_dim
-    last_b = ct_dim - 1
-    return last_a < ring_tiles and last_b < ring_tiles
 
 
 # ======================================================================
@@ -433,7 +455,6 @@ def generate_tile_dims(
         rt_dim=rt_dim,
         ct_dim=ct_dim,
         kt_dim=kt_dim,
-        tile_cnt=output_tile_cnt,
         tile_cnt_in0=(input0_dims[0] * input0_dims[1]) // (32 * 32),
         tile_cnt_in1=(input1_dims[0] * input1_dims[1]) // (32 * 32),
         output_tile_cnt=output_tile_cnt,
@@ -588,7 +609,7 @@ def sweep_matmul(
                         max_dst_index = get_max_dst_index(
                             dest_sync,
                             dest_acc == DestAccumulation.Yes,
-                            tile_dims.tile_cnt,
+                            tile_dims.output_tile_cnt,
                         )
 
                         face_layout_config_sweep = generate_face_layout_config_sweep(
@@ -692,7 +713,7 @@ def sweep_tiny_tiles_matmul(
             max_dst_index = get_max_dst_index(
                 config["dest_sync"],
                 config["dest_acc"] == DestAccumulation.Yes,
-                tile_dims.tile_cnt,
+                tile_dims.output_tile_cnt,
             )
             max_dst_indices = [0]
             if math_matmul and max_dst_index != 0:

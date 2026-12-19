@@ -969,8 +969,8 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // after an unpack to dest that stays false until the next unpack to SrcA, across kernels too. A done with
     // no datum write behind it (UNPACR_NOP set-dvalid, SETDVALID) then advances only one copy, and from then
     // on each tile lands in one bank while its dvalid is set on the other, so math reads the bank the tile
-    // didn't go into. One unpack to SrcA after the last unpack to dest puts it back. It writes one row of the
-    // unpacker's own SrcA bank, without dvalid, which no math op reads: an unpack to SrcA overwrites it, and
+    // didn't go into. One unpack to SrcA after the last unpack to dest puts it back. It writes up to face_r_dim rows of
+    // the unpacker's own SrcA bank, without dvalid, which no math op reads: an unpack to SrcA overwrites it, and
     // the paths that set SrcA's dvalid without unpacking either zero it first or don't read SrcA.
 
     // SrcA cannot take FP32 or INT32 from the unpacker: save the two format words, then unpack Float16_b in and out
@@ -978,9 +978,11 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     TTI_RDCFG(p_gpr_unpack::TMP1, THCON_SEC0_REG2_Out_data_format_ADDR32);
     cfg_reg_rmw_tensix<THCON_SEC0_REG0_TileDescriptor_ADDR32, 0 /*Shamt*/, DATA_FORMAT_CONFIG_MASK>(to_underlying(DataFormat::Float16_b));
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Out_data_format_RMW>(to_underlying(DataFormat::Float16_b));
-    // Z/W counters zeroed and one row of X: read 16 datums at the current base address into SrcA row 0
+    // Z/W counters zeroed: read the first face_r_dim rows at the current base address into SrcA. The X range is left
+    // as the op configured it (face_r_dim rows, one row for ROW/SCALAR broadcast): it is a counter that can't be read
+    // back, so a SETADCXX here would need the caller to restore the right value, and a fixed 16-row restore made
+    // every later tile of a tiny face unpack 16 rows (tt-metal#69564)
     TTI_SETADCZW(p_setadc::UNP_A, 0 /*Ch1_W*/, 0 /*Ch1_Z*/, 0 /*Ch0_W*/, 0 /*Ch0_Z*/, SETADC_CH01(p_setadc::ZW));
-    TTI_SETADCXX(p_setadc::UNP_A, FACE_C_DIM - 1, 0x0);
     // Context number 0, so the current context is used (CfgContextOffset already selects it)
     TTI_UNPACR(
         p_srcs::SrcA,
@@ -999,11 +1001,11 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // Only the restore waits for the dummy unpack; the format writes above are already behind the
     // UNPACK_TO_DEST post at the top, which waits for the last unpack to dest
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_TDMA, p_stall::UNPACK0);
-    // Restore the two format words and the face-sized X range. On WH an unpacker instruction needs at least two
-    // instructions between it and a WRCFG to a THCON_ field it reads, so the SETADCXX and NOP come after the WRCFGs
+    // Restore the two format words. On WH an unpacker instruction needs at least two instructions between it and a
+    // WRCFG to a THCON_ field it reads, so the NOPs keep the next unpacker instruction away from the WRCFGs
     TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, THCON_SEC0_REG0_TileDescriptor_ADDR32);
     TTI_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, THCON_SEC0_REG2_Out_data_format_ADDR32);
-    TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+    TTI_NOP;
     TTI_NOP;
 }
 

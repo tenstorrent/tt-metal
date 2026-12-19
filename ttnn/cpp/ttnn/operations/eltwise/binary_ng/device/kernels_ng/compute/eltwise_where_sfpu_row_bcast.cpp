@@ -11,17 +11,18 @@
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    const uint32_t scalar_value = get_arg_val<uint32_t>(3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t scalar_value = get_arg(args::scalar);
     const auto scalar_val = reinterpret_cast<const float*>(&scalar_value);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
-    constexpr auto cb_in0 = tt::CBIndex::c_0;
-    constexpr auto cb_in1 = tt::CBIndex::c_1;
-    constexpr auto cb_out = tt::CBIndex::c_2;
+    constexpr auto cb_in0 = dfb::in_a;
+    constexpr auto cb_in1 = dfb::in_b;
+    constexpr auto cb_out = dfb::out;
     DataflowBuffer exp_dfb_out(cb_out);
 
     // DEST slots per tile (stride 3): [0] condition, [1] true, [2] false; the scalar fills the other.

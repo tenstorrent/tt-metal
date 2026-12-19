@@ -46,7 +46,6 @@ using namespace tt::test_utils;
 namespace unit_tests::compute::matmul_partials {
 
 struct CopyBlockMatmulPartialsConfig {
-    std::uint32_t single_tile_size = 2 * 32 * 32;
     std::uint32_t num_tiles = 1;
     // *_ublock defines no. of tiles finished with single LLK API call:
     std::uint32_t reader_ublock = 1;
@@ -79,15 +78,15 @@ static std::vector<std::uint32_t> generate_copy_block_stimulus(
 
 void run_single_core_copy_block_matmul_partials(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CopyBlockMatmulPartialsConfig& test_config) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     const NodeCoord node{0, 0};
 
-    std::uint32_t single_tile_size = test_config.single_tile_size;
+    tt::DataFormat data_format = test_config.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+
+    std::uint32_t single_tile_size = tt::tile_size(data_format);
     std::uint32_t num_tiles = test_config.num_tiles;
     std::uint32_t dram_buffer_size = single_tile_size * num_tiles;
-
-    tt::DataFormat data_format = test_config.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
 
     distributed::DeviceLocalBufferConfig dram_local_config{
         .page_size = dram_buffer_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
@@ -311,9 +310,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyBlockMultiple) {
                 .dst_full_sync_en = dst_full_sync_en};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
 }
@@ -331,9 +327,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyBlockComputeBottleneck) {
                 .dst_full_sync_en = dst_full_sync_en};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
 }
@@ -355,9 +348,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyPackBlockMultiple) {
                 .compute_kernel = unit_tests::compute::matmul_partials::kBlockKernel};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
 }
@@ -377,9 +367,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyPackBlockComputeBottleneck) {
                 .compute_kernel = unit_tests::compute::matmul_partials::kBlockKernel};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
 }
