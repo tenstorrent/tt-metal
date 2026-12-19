@@ -27,6 +27,76 @@ inline unsigned triple(unsigned first, unsigned n) {
 inline unsigned quad(unsigned first) { return triple(first, 16) | ((first + 4) << 15); }
 #endif
 
+#ifdef INK_MOE_FOLD_COLUMNS
+#if INK_MOE_FOLD_COOP != 1 || !defined(INK_MOE_FOLD_TEAMS) || defined(INK_MOE_FOLD_STREAM) || defined(INK_MOE_FOLD_W2)
+#error "Two-column pairs require private inputs, shared W2 and four-page product rings"
+#endif
+
+inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsigned columns) {
+    const auto flags = factors.read_tile_value<uint32_t>(0, factors_flags + i);
+    const unsigned n = flags & 31;
+    DataflowBuffer a(1), b(57), raw(59), expanded(60), ready(62);
+    raw.wait_front(72);
+    [[maybe_unused]] const auto input = raw.get_tile_address(0);
+    ready.reserve_back(4);
+    reconfig_data_format<SrcOrder::Reverse>(60, 1);
+    matmul_block_init<true>(60, 1, 0, 2, 1, 8);
+    unsigned first = 0;
+    do {
+        const unsigned code = triple(first, n);
+        tile_regs_acquire();
+        for (unsigned k = 0; k < 72; k += 8) {
+            expanded.reserve_back(8);
+#ifdef TRISC_PACK
+            fold::expand<false>(
+                reinterpret_cast<const uint32_t*>(input + k * 64),
+                reinterpret_cast<uint32_t*>(expanded.get_write_ptr() << 4),
+                code,
+                8);
+#endif
+            expanded.push_back(8);
+            expanded.wait_front(8);
+            if (load && !first) {
+                a.wait_front(2 * k + 16);
+                if (columns == 2) {
+                    b.wait_front(2 * k + 16);
+                }
+            }
+            matmul_block_k<true>(60, 1, 0, 2 * k, 0, 0, 2, 1, 8, 8, 2);
+            if (columns == 2) {
+                matmul_block_k<true>(60, 57, 0, 2 * k, 2, 0, 2, 1, 8, 8, 2);
+            }
+            expanded.pop_front(8);
+        }
+        lap<4>();
+        [[maybe_unused]] const auto addr = columns == 2 ? fold::capture<4>() : fold::capture<2>();
+#ifdef TRISC_PACK
+        // Each pair keeps the single-column reduction and high/low
+        // order. Both columns use the same routing weights and factors.
+        for (unsigned c = 0; c < columns; ++c) {
+            fold::gate(
+                reinterpret_cast<const float*>(addr + c * 8192),
+                reinterpret_cast<float*>((ready.get_write_ptr() << 4) + c * 8192),
+                code,
+                first);
+        }
+#endif
+        DataflowBuffer(fold::products).pop_front(2 * columns);
+        lap<5>();
+        first += 3;
+    } while (first < n);
+    if (flags & 256) {
+        a.pop_front(144);
+        if (columns == 2) {
+            b.pop_front(144);
+        }
+    }
+    raw.pop_front(72);
+    ready.push_back(4);
+    return flags & 256;
+}
+#endif
+
 inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
     const auto flags = factors.read_tile_value<uint32_t>(0, factors_flags + i);
     DataflowBuffer weights(1);

@@ -73,7 +73,11 @@ inline uint32_t write(
     compact.reserve_back(compact_pages);
     const uint32_t addr = reinterpret_cast<uint32_t>(full);
     const uint32_t average = full->waves;
-#ifdef INK_MOE_BALANCE
+#ifdef INK_MOE_FOLD_COLUMNS
+    const ColumnSpan span{worker};
+    const unsigned start = span.boundary(average * teams, 0);
+    const unsigned waves = span.boundary(average * teams, 1) - start;
+#elif defined(INK_MOE_BALANCE)
     const uint32_t start = full->pad[worker / 9];
     const uint32_t waves = full->pad[worker / 9 + 1] - start;
 #else
@@ -95,7 +99,10 @@ inline uint32_t write(
         {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr + prefix + start * 64},
         {.offset_bytes = prefix});
     noc.async_read_barrier();
-#ifdef INK_MOE_BALANCE
+#ifdef INK_MOE_FOLD_COLUMNS
+    plan->waves = waves;
+    plan->pad[19] = start;
+#elif defined(INK_MOE_BALANCE)
     plan->waves = waves;
 #endif
     compact.push_back(compact_pages);
@@ -104,13 +111,31 @@ inline uint32_t write(
     const uint32_t cache = DataflowBuffer(6).get_write_ptr();
     const uint32_t stash_base = stash.get_write_ptr();
     auto send = [&](uint32_t i) {
+#ifdef INK_MOE_FOLD_COLUMNS
+        const unsigned pages = span.columns();
+        source.wait_front(pages);
+#else
         source.wait_front(1);
+#endif
         mark(20 + 6 * i);
 #ifdef INK_MOE_ROTATE
         const uint32_t b = start + wave_index(i, worker, waves);
 #else
         const uint32_t b = start + i;
 #endif
+#ifdef INK_MOE_FOLD_COLUMNS
+        for (unsigned c = 0; c < pages; ++c) {
+            const uint32_t dst = xy((b % teams) * 9 + span.column() + c);
+            noc.async_write(
+                source,
+                UnicastEndpoint{},
+                2048,
+                {.offset_bytes = c * 2048},
+                {.noc_x = dst & 255, .noc_y = dst >> 8, .addr = stash_base + b / teams * 2048});
+        }
+        noc.async_write_barrier();
+        source.pop_front(pages);
+#else
         const uint32_t peer = xy((b % teams) * 9 + worker % 9);
         noc.async_write(
             source,
@@ -120,6 +145,7 @@ inline uint32_t write(
             {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = stash_base + b / teams * 2048});
         noc.async_write_barrier();
         source.pop_front(1);
+#endif
         mark(21 + 6 * i);
     };
 #ifdef INK_MOE_FOLD_COOP

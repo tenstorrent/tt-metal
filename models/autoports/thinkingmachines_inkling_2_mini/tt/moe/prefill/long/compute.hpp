@@ -41,7 +41,19 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #ifdef INK_MOE_PHASES
     lap<1>();
 #endif
-#ifdef INK_MOE_FOLD
+#ifdef INK_MOE_FOLD_COLUMNS
+    const unsigned columns = ColumnSpan{get_arg_val<uint32_t>(0)}.columns();
+    const bool retire = folded_columns(factors, i, load, columns);
+    DataflowBuffer ready(62), scales(45);
+    ready.wait_front(4);
+    scales.wait_front(1);
+    for (unsigned c = 0; c < columns; ++c) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(62);
+        copy_init(62);
+        copy_tile(62, 2 * c, 0);
+        copy_tile(62, 2 * c + 1, 1);
+#elif defined(INK_MOE_FOLD)
     const bool retire = folded_gate(factors, i, load);
 #elif defined(INK_MOE_PLANES)
 #ifdef INK_MOE_W13_COLUMNS
@@ -158,7 +170,13 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     situ_glu_tile_init();
     situ_glu_tile(0, 1, 0);
 #endif
+#ifdef INK_MOE_FOLD_COLUMNS
+    reconfig_data_format_srca(45);
+    copy_init(45);
+    copy_tile(45, 0, 2);
+#else
     load_scalar_tile<45>(2);
+#endif
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * i + 1);
@@ -166,6 +184,11 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     mul_unary_tile(0, down_factor);
     ink_residual_tile<true>(0);
     store_tiles<46>();
+#ifdef INK_MOE_FOLD_COLUMNS
+    }
+    scales.pop_front(1);
+    ready.pop_front(4);
+#endif
 #ifndef INK_MOE_FOLD_GRID
     DataflowBuffer(0).pop_front(72);
 #endif

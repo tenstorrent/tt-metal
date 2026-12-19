@@ -9,6 +9,25 @@ namespace ink::moe::prefill::resident {
 // workers sharing two output stripes, each worker owning every third tile row.
 constexpr uint32_t teams = 12;
 constexpr uint32_t workers = 108;
+#ifdef INK_MOE_FOLD_COLUMNS
+// Four groups produce adjacent column pairs. The remaining workers
+// produce just column eight. Each group partitions the same sorted
+// slot list and publishes into the original nine-stripe stash.
+struct ColumnSpan {
+    static constexpr unsigned singles = INK_MOE_FOLD_COLUMNS;
+    static constexpr unsigned width = (workers - singles) / 4;
+    static constexpr unsigned cutoff = 4 * width;
+    static_assert((singles == 16 || singles == 20 || singles == 24) && cutoff + singles == workers);
+    const unsigned worker;
+    unsigned columns() const { return worker < cutoff ? 2 : 1; }
+    unsigned column() const { return worker < cutoff ? worker / width * 2 : 8; }
+    unsigned boundary(unsigned total, unsigned side) const {
+        const bool pair = worker < cutoff;
+        const auto index = pair ? worker % width : worker - cutoff;
+        return (index + side) * total / (pair ? width : singles);
+    }
+};
+#endif
 constexpr uint32_t partitions = 3;
 constexpr uint32_t max_span = 116;
 constexpr uint32_t max_slots = teams * max_span;

@@ -40,7 +40,10 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
     epoch.wait_min(3);
     const auto* plan = reinterpret_cast<volatile tt_l1_ptr Compact*>(DataflowBuffer(54).get_read_ptr());
     const uint32_t waves = plan->waves;
-#ifdef INK_MOE_BALANCE
+#ifdef INK_MOE_FOLD_COLUMNS
+    const ColumnSpan span{worker};
+    const unsigned start = plan->pad[19];
+#elif defined(INK_MOE_BALANCE)
     const uint32_t start = plan->pad[worker / 9];
 #else
     const uint32_t start = worker / 9 * waves;
@@ -82,7 +85,34 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         const uint32_t e = plan->expert[b];
         mark(16 + 6 * i);
         if (i == 0 || e != plan->expert[start + wave_index(i - 1, worker, waves)]) {
-#ifdef INK_MOE_W13_COLUMNS
+#ifdef INK_MOE_FOLD_COLUMNS
+            DataflowBuffer a(1), b2(57);
+            for (unsigned k = 0; k < 72; k += 8) {
+                a.reserve_back(16);
+                if (span.columns() == 2) {
+                    b2.reserve_back(16);
+                }
+                for (unsigned stripe = 0; stripe < span.columns(); ++stripe) {
+                    const unsigned base = (e * 9 + span.column() + stripe) * 144;
+                    auto& dest = stripe ? b2 : a;
+                    for (unsigned c = 0; c < 2; ++c) {
+                        for (unsigned j = 0; j < 8; ++j) {
+                            noc.async_read(
+                                pair,
+                                dest,
+                                2048,
+                                {.page_id = base + c * 72 + k + j},
+                                {.offset_bytes = (2 * j + c) * 2048});
+                        }
+                    }
+                }
+                noc.async_read_barrier();
+                a.push_back(16);
+                if (span.columns() == 2) {
+                    b2.push_back(16);
+                }
+            }
+#elif defined(INK_MOE_W13_COLUMNS)
             // Keep the DRAM layout. Interleave gate and up pairs in CB1
             // so the two-column product can reuse each input tile.
             const uint32_t base = (e * 9 + worker % 9) * 144;

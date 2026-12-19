@@ -89,6 +89,7 @@ def program(
     fold_publish="",
     fold_coop=0,
     fold_order=0,
+    fold_columns=0,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -120,6 +121,16 @@ def program(
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
     if fold_w2 and (fold_w2 not in (1, 2) or not (fold_teams and fold_issue) or (fold_w2 == 2 and not fold_stream)):
         raise ValueError("Adjacent lanes require down teams and grouped copies, paired W2 requires pipelined capture")
+    if fold_columns and (
+        fold_columns not in (16, 20, 24)
+        or rows <= 32
+        or fold_coop != 1
+        or fold_stream
+        or fold_w2
+        or not fold_teams
+        or experiment != "TMXACDO"
+    ):
+        raise ValueError("Dual projections need >32 live rows, supported worker counts and ordinary TMXACDO triples")
     if fold_order and (fold_coop != 2 or fold_order not in (3, 7, 15, 21, 56)):
         raise ValueError("Chunked W13 order requires two local processors and a supported mask")
     if fold_coop and (fold_coop not in (1, 2, 3) or fold_publish or not (fold_grid and fold_local and fold_issue)):
@@ -212,6 +223,8 @@ def program(
             flags.append(("INK_MOE_FOLD_ISSUE", "1"))
         if fold_w2:
             flags.append(("INK_MOE_FOLD_W2", str(int(fold_w2))))
+        if fold_columns:
+            flags.append(("INK_MOE_FOLD_COLUMNS", str(int(fold_columns))))
         if fold_coop:
             flags.append(("INK_MOE_FOLD_COOP", str(int(fold_coop))))
             if fold_order:
@@ -426,13 +439,21 @@ def program(
                         cores,
                         60,
                         ttnn.bfloat16,
-                        40 if separate_low and not first_low else 32 if weight_mask else 24 if fold else 16,
+                        (
+                            40
+                            if separate_low and not first_low
+                            else 32
+                            if weight_mask
+                            else 24
+                            if fold and not fold_columns
+                            else 16
+                        ),
                     )
                 ]
                 if planes == 8
                 else []
             )
-            + ([buffer(cores, i, ttnn.float32, 2) for i in (61, 62)] if fold else [])
+            + ([buffer(cores, i, ttnn.float32, 4 if fold_columns else 2) for i in (61, 62)] if fold else [])
             + ([buffer(cores, 4, ttnn.float32, 2)] if expert_sum >= 2 else [])
             if resident
             else [
@@ -502,6 +523,7 @@ def launch(
     fold_publish="",
     fold_coop=0,
     fold_order=0,
+    fold_columns=0,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -583,6 +605,7 @@ def launch(
         fold_publish=fold_publish,
         fold_coop=fold_coop,
         fold_order=fold_order,
+        fold_columns=fold_columns,
         fold_w2=fold_w2,
         router_copies=router_copies,
         router_short=router_short,

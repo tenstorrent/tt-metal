@@ -132,11 +132,21 @@ def report(profile, dual):
     )
 
 
-def resident_times(profile, experiment="", fold_clocks=False):
+def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0):
     workers = profile.shape[1]
     raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
     sizes = raw[:, :, 6]
-    if "B" in experiment:
+    if fold_columns:
+        width = (108 - fold_columns) // 4
+        assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
+        total = int(sizes[0, :width].sum())
+        assert total % 12 == 0 and 24 <= total <= 1392
+        expected = []
+        for n in (width, width, width, width, fold_columns):
+            expected += [total * (i + 1) // n - total * i // n for i in range(n)]
+        assert (sizes == torch.tensor(expected)[None, :]).all()
+        waves = int(sizes.max())
+    elif "B" in experiment:
         assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
         assert (sizes.reshape(4, 12, 9) == sizes[0, ::9].reshape(1, 12, 1)).all()
         assert sizes[0, ::9].sum() % 12 == 0
@@ -392,6 +402,9 @@ def check(
             fold_publish = method if method in ("write", "cast") else ""
             fold_order = {"lead24": 3, "lead": 7, "lead48": 15, "alternate": 21, "tail": 56}.get(method, 0)
             fold_coop = 2 if fold_order else {"solo": 1, "duo": 2, "trio": 3}.get(method, 0)
+            fold_columns = {"columns16": 16, "columns20": 20, "columns24": 24}.get(method, 0)
+            if fold_columns:
+                fold_coop = 1
             if fold_publish or fold_coop:
                 method = "teams"
             fold_width = 4 if method in ("quads", "sparse4") else 3
@@ -470,6 +483,7 @@ def check(
                             fold_publish=fold_publish,
                             fold_coop=fold_coop,
                             fold_order=fold_order,
+                            fold_columns=fold_columns,
                             fold_w2=fold_w2,
                             router_copies=copies,
                             router_short=router_short,
@@ -530,6 +544,7 @@ def check(
                     fold_publish=fold_publish,
                     fold_coop=fold_coop,
                     fold_order=fold_order,
+                    fold_columns=fold_columns,
                     fold_w2=fold_w2,
                     fold_clocks=fold_clocks,
                     router_copies=copies,
@@ -541,7 +556,7 @@ def check(
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -workers:], experiment, fold_clocks)
+                    resident_times(routes[:, -workers:], experiment, fold_clocks, fold_columns)
                 else:
                     report(routes[:, -workers:], dual)
                 routes = routes[:, :-workers]
@@ -672,6 +687,9 @@ def main():
             "alternate-stream",
             "tail",
             "tail-stream",
+            "columns16",
+            "columns20",
+            "columns24",
         ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
