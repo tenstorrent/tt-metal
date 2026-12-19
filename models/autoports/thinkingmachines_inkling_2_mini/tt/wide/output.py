@@ -38,18 +38,32 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
     rows = x.shape[0]
     assert rows % 32 == 0 and 32 <= rows <= 2048
     assert x.shape[1] == 768 and tuple(out.shape) == (rows, 2304)
-    coords, cores = workers(72)
+    grid = "INK_WO_GRID" in variant and rows > 256
+    if grid:
+        if not fused:
+            raise ValueError("Balanced output projection requires interleaved high and low inputs")
+        flags.append(("INK_WO_GRID", "1"))
+    peers = 12 if grid else 24
+    coords, cores = workers(108 if grid else 72)
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
     b = rows // 32
-    read = []
+    read, write, compute = [], [], []
+    # Split only between 4-tile waves, allowing the second bank to pad its last wave.
+    boundary = 4 * ((2 * ((b + 3) // 4) + 2) // 3)
     for i, c in enumerate(coords):
-        group = xy[i // 24 * 24 : i // 24 * 24 + 24]
+        group = xy[i // peers * peers : i // peers * peers + peers]
+        if i < 72:
+            args = [boundary, i, 0] if grid else [b, i]
+        else:
+            column = 24 * ((i - 72) // 12) + i % 12
+            args = [b - boundary, column, boundary]
+        compute.append((c, args if grid else [b]))
+        write.append((c, [*args, out.buffer_address()]))
         read.append(
             (
                 c,
                 [
-                    b,
-                    i,
+                    *args,
                     x.buffer_address(),
                     w.buffer_address(),
                     *[u | (v << 8) for u, v in group],
@@ -76,17 +90,17 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
                 cores,
                 [out],
                 ttnn.WriterConfigDescriptor(),
-                [(c, [b, i, out.buffer_address()]) for i, c in enumerate(coords)],
+                write,
                 flags,
             ),
-            kernel(name, cores, [], cfg, [(c, [b]) for c in coords], flags),
+            kernel(name, cores, [], cfg, compute, flags),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 192 if one_wave else 384),
             buffer(cores, 1, ttnn.bfloat16, 24 * planes),
             *([buffer(cores, 60, ttnn.bfloat16, 192)] if local else []),
-            buffer(cores, 2, ttnn.bfloat16, 8),
-            buffer(cores, 16, ttnn.float32, 8 if overlap else 16),
+            buffer(cores, 2, ttnn.bfloat16, 16 if grid else 8),
+            buffer(cores, 16, ttnn.float32, 8 if overlap or grid else 16),
             *([buffer(cores, 17, ttnn.float32, 8)] if extra and not fused else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)],

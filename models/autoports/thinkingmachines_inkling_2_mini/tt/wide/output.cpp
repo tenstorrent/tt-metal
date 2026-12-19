@@ -77,18 +77,30 @@ inline void wait(control::Group group, unsigned local) {
     auto xy = group.coord(0);
     Semaphore<>(0).up(noc, xy & 255, xy >> 8, 1);
     if (!local) {
+#ifdef INK_WO_GRID
+        group.await(0, 12);
+        group.notify(12, 1);
+#else
         group.await(0, 24);
         group.notify(24, 1);
+#endif
     }
     group.await(1, 1);
 }
 }  // namespace ink::wide
 #endif
 
+#ifdef INK_WO_GRID
+namespace {
+inline void project_column(unsigned blocks, unsigned first_row, unsigned column) {
+#else
 void kernel_main() {
     const auto blocks = get_arg_val<uint32_t>(0);
+#endif
 #ifdef COMPILE_FOR_TRISC
+#ifndef INK_WO_GRID
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#endif
     DataflowBuffer x(0), w(1), out(16);
 #if defined(INKLING_LOW_WO) && !defined(INK_WO_FUSE)
     DataflowBuffer pair(17);
@@ -234,9 +246,46 @@ void kernel_main() {
     w.pop_front(weight_tiles);
 #else
     constexpr auto a = TensorAccessorArgs<0>();
+#ifdef INK_WO_GRID
+    constexpr unsigned base = 3;
+    auto tensor = TensorAccessor(a, get_arg_val<uint32_t>(base));
+#else
     auto worker = get_arg_val<uint32_t>(1);
     auto tensor = TensorAccessor(a, get_arg_val<uint32_t>(2));
+#endif
 #ifdef COMPILE_FOR_NCRISC
+#ifdef INK_WO_GRID
+    auto w = TensorAccessor(a, get_arg_val<uint32_t>(base + 1));
+    const ink::control::Group group{base + 2};
+    constexpr unsigned peers = 12;
+    const auto local = column % peers;
+    DataflowBuffer x(0), temp(2);
+    ink::stream<1, weight_tiles, 8>(w, column * weight_tiles);
+    for (unsigned start = 0; start < blocks; start += wave) {
+        unsigned n = blocks - start < wave ? blocks - start : wave;
+        auto bottom = TensorAccessor(a, get_arg_val<uint32_t>(base + 2 + peers));
+        for (unsigned part = 0; part < 24 / peers; ++part) {
+            const unsigned offset = temp.get_write_ptr() + part * pitch * 2048;
+            for (unsigned j = 0; j < wave; ++j) {
+                unsigned row = (first_row + start + (j < n ? j : 0)) * 24 + local + part * peers;
+                const unsigned hi = 2 * j, lo = hi + 1;
+                noc_async_read(tensor.get_noc_addr(row), offset + hi * 2048, 2048);
+                noc_async_read(bottom.get_noc_addr(row), offset + lo * 2048, 2048);
+            }
+        }
+        const unsigned count = pitch;
+        x.reserve_back(pitch * 24);
+        noc_async_read_barrier();
+        ink::wide::wait(group, local);
+        for (unsigned peer = 0; peer < peers; ++peer) {
+            auto xy = group.coord((local + peer) % peers);
+            for (unsigned part = 0; part < 24 / peers; ++part) {
+                auto target = x.get_write_ptr() + (local + part * peers) * pitch * 2048;
+                auto src = temp.get_write_ptr() + part * pitch * 2048;
+                noc_async_write(src, get_noc_addr(xy & 255, xy >> 8, target), count * 2048);
+            }
+        }
+#else
     auto w = TensorAccessor(a, get_arg_val<uint32_t>(3));
     const ink::control::Group group{4};
     const auto local = worker % 24;
@@ -271,6 +320,7 @@ void kernel_main() {
             auto target = x.get_write_ptr() + local * pitch * 2048;
             noc_async_write(temp.get_write_ptr(), get_noc_addr(xy & 255, xy >> 8, target), count * 2048);
         }
+#endif
         noc_async_write_barrier();
         ink::wide::wait(group, local);
         x.push_back(pitch * 24);
@@ -280,7 +330,12 @@ void kernel_main() {
     for (unsigned start = 0; start < blocks; start += wave) {
         out.wait_front(wave);
         for (unsigned j = 0; j < wave && j + start < blocks; ++j) {
+#ifdef INK_WO_GRID
+            noc_async_write(
+                out.get_read_ptr() + j * 4096, tensor.get_noc_addr((first_row + start + j) * 72 + column), 4096);
+#else
             noc_async_write(out.get_read_ptr() + j * 4096, tensor.get_noc_addr((start + j) * 72 + worker), 4096);
+#endif
         }
         noc_async_write_barrier();
         out.pop_front(wave);
@@ -288,3 +343,20 @@ void kernel_main() {
 #endif
 #endif
 }
+#ifdef INK_WO_GRID
+}  // namespace
+
+void kernel_main() {
+#ifdef COMPILE_FOR_TRISC
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#endif
+    // The last 36 workers each cover two columns, reusing the mask buffer.
+    const auto blocks = get_arg_val<uint32_t>(0);
+    const auto col = get_arg_val<uint32_t>(1);
+    const auto offset = get_arg_val<uint32_t>(2);
+    project_column(blocks, offset, col);
+    if (offset) {
+        project_column(blocks, offset, col + 12);
+    }
+}
+#endif
