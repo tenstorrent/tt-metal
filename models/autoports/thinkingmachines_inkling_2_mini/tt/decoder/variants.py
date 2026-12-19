@@ -132,6 +132,8 @@ VARIANTS = (
     "INK_DENSE_PAGES",
     "INK_HEAD_WORKERS",
     "INK_HEAD_SHORT",
+    "INK_HEAD_ARRIVAL",
+    "INK_HEAD_SEND",
     "INK_NEW_PARTIAL",
     "INK_EARLY_PAD",
     "INK_RNE_PACK",
@@ -241,6 +243,18 @@ def schedule(variant, rows):
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
     if expansion and ("INK_FOLD_QKV" not in variant or len(expansion) > 1):
         raise ValueError("Select a single expansion for folded QKV")
+    if "INK_HEAD_SEND" in variant and "INK_HEAD_ARRIVAL" not in variant:
+        raise ValueError("Head placement requires independent arrivals")
+    if "INK_HEAD_ARRIVAL" in variant:
+        required = {
+            "INKLING_TEAM_REDUCE",
+            "INKLING_DUAL_KV",
+            "INKLING_FAST_DECODE",
+            "INK_MULTICAST",
+            "INKLING_FIXED_SPLITS",
+        }
+        if not required.issubset(variant) or "INK_PREFETCH_LOCAL" in variant:
+            raise ValueError("Independent head arrivals require direct broadcast and the dual KV streams")
     if "INK_ROUTE_SIGNS" in variant and ("INK_ROUTE_SUM" not in variant or "INK_HALF_MLP" in variant):
         raise ValueError("Router signs require four BF16 lane pairs")
     if "INK_QKV_SIGNS" in variant:

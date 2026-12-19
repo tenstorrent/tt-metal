@@ -52,6 +52,47 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group, bool sin
     query.push_back(query_tiles);
 }
 
+#ifdef INK_HEAD_ARRIVAL
+#if !defined(INKLING_TEAM_REDUCE) || !defined(INKLING_FAST_DECODE) || !defined(INKLING_DUAL_KV)
+#error "Independent arrivals require the fixed-split, two-reader direct broadcast path"
+#endif
+inline bool head_arrival(const Grid& grid, unsigned batch) { return batch <= 2 && grid.last && !grid.epoch_base; }
+
+// Counters at workers 64..69 are independent of the barrier leader
+// (worker 71). Every producer arrives once, including inactive splits.
+// The leader still releases all writers after the final WO multicast.
+inline void publish_partials(const Grid& grid, unsigned batch, [[maybe_unused]] bool full) {
+    const unsigned local = grid.worker % 32;
+    const unsigned base = 64 + grid.worker / 32 * 3;
+#ifdef INK_HEAD_SEND
+    if (batch == 1) {
+        // The nine metadata pages stay in the same physical slot through
+        // the final release. The writer observed them when reading V.
+        const auto pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(20).get_read_ptr());
+        const bool single = split_heads(batch, full, pos);
+        const unsigned split = single ? local / 3 : local;
+        if (split < active_splits(pos, full)) {
+            const auto start = DataflowBuffer(28).get_read_ptr();
+            const auto dst = DataflowBuffer(30).get_write_ptr() + __builtin_offsetof(Combination, parts);
+            for (unsigned h = 0; h < 3; ++h) {
+                if (!single || local % 3 == h) {
+                    noc_async_write(
+                        start + h * sizeof(Partial),
+                        grid.remote(base + h, dst + split * sizeof(Partial)),
+                        sizeof(Partial));
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
+#endif
+    for (unsigned j = 0; j < 3; ++j) {
+        noc_semaphore_inc(grid.remote(base + (local + j) % 3, get_semaphore(grid.sem_base)), 1);
+    }
+    noc_async_atomic_barrier();
+}
+#endif
+
 #ifdef INKLING_FIXED_SPLITS
 inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contiguous) {
 #ifdef INKLING_TEAM_REDUCE
@@ -89,8 +130,23 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
         noc_async_read_barrier();
         if (u == first) {
-            grid.await(3);
+#ifdef INK_HEAD_ARRIVAL
+            if (head_arrival(grid, batch)) {
+                auto counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(grid.sem_base));
+                noc_semaphore_wait_min(counter, 32);
+                noc_semaphore_set(counter, 0);
+            } else
+#endif
+            {
+                grid.await(3);
+            }
         }
+#ifdef INK_HEAD_SEND
+        if (batch == 1 && head_arrival(grid, batch)) {
+            cb.push_back(combination_pages);
+            continue;
+        }
+#endif
         unsigned count = active_splits(a->positions[u], full);
         for (unsigned s = 0; s < count; ++s) {
             const unsigned source = split_heads(batch, full, a->positions[u]) ? s * 3 + h % 3 : u * n + s % n;
@@ -410,7 +466,7 @@ inline void sdpa_read(
 }
 
 #ifdef INKLING_TEAM_REDUCE
-inline void sdpa_write(const Grid& grid, unsigned batch) {
+inline void sdpa_write(const Grid& grid, unsigned batch, [[maybe_unused]] bool full) {
 #else
 inline void sdpa_write(const Grid& grid) {
 #endif
@@ -429,7 +485,16 @@ inline void sdpa_write(const Grid& grid) {
     const bool direct = grid.rectangles && grid.last && !grid.epoch_base;
 #endif
 #endif
-    grid.barrier(3);
+#ifdef INK_HEAD_ARRIVAL
+    if (head_arrival(grid, batch)) {
+        if (worker < 64) {
+            publish_partials(grid, batch, full);
+        }
+    } else
+#endif
+    {
+        grid.barrier(3);
+    }
 #ifdef INKLING_TEAM_REDUCE
     if (worker < 64) {
         Reduction task(worker, batch);
@@ -478,8 +543,12 @@ inline void sdpa_write(const Grid& grid) {
 #ifdef INKLING_FAST_DECODE
     if (direct) {
         auto done = grid;
+#ifdef INK_HEAD_ARRIVAL
+        done.final_epoch = 3;
+#else
         done.final_epoch = 4;
-        done.barrier(4);
+#endif
+        done.barrier(done.final_epoch);
     } else {
         grid.barrier(5);
     }

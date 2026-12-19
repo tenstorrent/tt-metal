@@ -46,7 +46,7 @@ void kernel_main() {
     uint32_t fetched = timer();
 #endif
 #ifdef INKLING_TEAM_REDUCE
-    ink::attn::sdpa_write(grid, batch);
+    ink::attn::sdpa_write(grid, batch, get_arg_val<uint32_t>(2));
 #else
     ink::attn::sdpa_write(grid);
 #endif

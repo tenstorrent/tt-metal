@@ -550,7 +550,7 @@ void kernel_main() {
     attn::sdpa_values(grid, p.rows, p.full, kv);
 #endif
 #ifdef INKLING_TEAM_REDUCE
-    attn::sdpa_write(grid, p.rows);
+    attn::sdpa_write(grid, p.rows, p.full);
 #else
     attn::sdpa_write(grid);
 #endif
