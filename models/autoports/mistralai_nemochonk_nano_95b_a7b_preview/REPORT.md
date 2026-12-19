@@ -238,6 +238,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 01:3xZ served L1 clash found (l1dump at 4c4d3ecb082): the allocator table (bank offsets, base 178112) shows the
+  prefill warm-up adding 116 x 64 B L1 blocks per bank right below the decode residents (absolute 1350016-1353472),
+  and the decode build 10 more down to 1349376 = the clash address. Owner: ttnn.all_reduce (tt/common.py, every
+  prefill block) -> reduce_scatter, which allocates 4 global semaphores per new program in L1 unless
+  use_l1_small_for_semaphores=True (all_reduce does not pass it). Without the warm-up the same semaphores land
+  there after the decode build, inside the decode CB region and unchecked, so the default served path had the
+  overlap too. Fix c456d08cce7: reduce_scatter with L1_SMALL semaphores + all_gather (the same two ops);
+  NEMOCHONK_ALLREDUCE_STOCK=1 restores the stock op. Check job ar_l1s (bit-identity, 0 L1 left per shape, l1dump
+  in server order with the compile flags). Probably also the cause of the decode re-capture per prefill.
 - 01:1xZ indexer defect: the device indexer (bf16 qI, bfloat8_b kI cache) is not the checkpoint's fp8 e4m3 indexer;
   CPU emulation on real weights: its top-2048 overlaps the fp8 selection only ~0.97 (0.97-0.99 vs the fp32
   selection), and every past-2048 MQA decode case would miss |gain-1| < 1e-3 vs the fp8-indexer golden. Fix in
