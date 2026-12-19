@@ -23,10 +23,11 @@
  *   worker 2-2 reads (2,2); under the QSR1 boot image it reads (4,4). The
  *   endpoint words here are grendel_qsr1's with its frame offset taken off,
  *   and this map's offset is zero.
- * - DRAM. ttsim has the descriptor's two channels, tiles (2,7) and (4,0), and
- *   each takes a bare offset. QSR1 reaches four channels through Mimir nodes
- *   that take the whole address. The DRAM window keeps grendel_qsr1's place
- *   and shape but translates, and its rows are ttsim's two tiles.
+ * - DRAM. ttsim has the descriptor's two channels, Mimir tiles (9,7) and
+ *   (7,0), and each takes a bare offset. QSR1 reaches four channels through
+ *   Mimir nodes that take the whole address. The DRAM window keeps
+ *   grendel_qsr1's place and shape but translates, and its rows are ttsim's
+ *   two tiles.
  *
  * The frame conversion below (package_to_descriptor_frame) is here only
  * because of the first difference. Which frame Quasar uses is being settled in
