@@ -102,14 +102,20 @@ void kernel_main() {
     }
     noc.write_zeros_l1_barrier();
     noc.async_read_barrier();
+#if !defined(FZ_EARLY_A)
     {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM2));
+#if defined(FZ_FWD2)
+        noc_semaphore_wait(sem, 2 * GPC * QN);  // both RISCs of every projection core have delivered their faces
+#else
         noc_semaphore_wait(sem, GPC * QN);  // every projection core has delivered its x rows
+#endif
         noc_semaphore_set(sem, 0);
     }
     {
         DeviceZoneScopedN("CR_xdone");
     }
+#endif
     {
         volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbpre.get_write_ptr());
         volatile tt_l1_ptr uint32_t* A = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cba.get_write_ptr());
@@ -124,6 +130,22 @@ void kernel_main() {
     }
     cba.push_back(G);
     cbw.push_back(GPC);
+#if defined(FZ_EARLY_A)
+    // DSV41_FZMHC: A (pre_in only) is built and handed to the compute before the x rows arrive (FZ_FWD2: the two faces
+    // of a forwarded quad come from the two RISCs of the projection core)
+    {
+        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM2));
+#if defined(FZ_FWD2)
+        noc_semaphore_wait(sem, 2 * GPC * QN);  // both RISCs of every projection core have delivered their faces
+#else
+        noc_semaphore_wait(sem, GPC * QN);  // every projection core has delivered its x rows
+#endif
+        noc_semaphore_set(sem, 0);
+    }
+    {
+        DeviceZoneScopedN("CR_xdone");
+    }
+#endif
     cbx.push_back(GPC * G);
 
     // ---- exchange of the partial sums of squares ----

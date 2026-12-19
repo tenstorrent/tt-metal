@@ -118,6 +118,38 @@ def mhcpost_flags(T, TL, emit_rm, ff):
     }
 
 
+def fzmhc_flags(G, ff, xf, wbank, wbf16):
+    """fz_mhc lane switches (call time, default off; bit-identical to the stock front: same tiles in the same L1 places, same compute):
+    DSV41_FZMHC=1 turns on, for the FRONT_FAST reader in the stock order with fp32 interleaved weights:
+      xs (DSV41_FZMHC_XS, default 1): the x gather issued on two NoCs (face 0 by the projection reader, face 1 by the projection writer)
+          with the stateful one-packet read path, before the weight copy;
+      gs (DSV41_FZMHC_GS, default 1; G >= DSV41_FZMHC_GS_G, default 2): a twin core per column range (columns >= 4, the next S cores) owns every second token group,
+          so each projection core gathers and computes half the groups; with FPF every core computes from its FPF buffer in place
+          (CB pinned on it; kft_fpf.front_job prefetches the twins' blocks too; a buffer on the first S cores only is copied by
+          the twins), without FPF both read DRAM;
+      ae (DSV41_FZMHC_AE, default 1): the collapse cores build A before the x rows arrive, and the norm exchange takes the mhcpost
+          unicast path (DSV41_MHCPOST_XCH=2) when the catalog leaves it off.
+    -> dict or None."""
+    e = os.environ.get
+    if e("DSV41_FZMHC", "0") != "1" or not ff or xf or wbank or wbf16:
+        return None
+    return {
+        "xs": e("DSV41_FZMHC_XS", "1") == "1",
+        "gs": e("DSV41_FZMHC_GS", "1") == "1" and G >= int(e("DSV41_FZMHC_GS_G", "2")),
+        "ae": e("DSV41_FZMHC_AE", "1") == "1",
+    }
+
+
+def fz_core_plan(S, G, avail, gs):
+    """projection cores of the front: (KS cores per column range, the cores, the token groups of each core). Core c serves column
+    range c % S; without gs one core per range handles every group (weights read once), with gs (DSV41_FZMHC) core c owns the groups
+    g = c // S (mod KS) and the first S cores stay where kft_fpf.proj_cores expects them."""
+    KS = 2 if gs and G >= 2 else 1
+    pcores = list(avail[: S * KS])
+    assert len(pcores) == S * KS, (len(avail), S, KS)
+    return KS, pcores, [[g for g in range(G) if g % KS == c // S] for c in range(S * KS)]
+
+
 def _sfr_it(rows):
     """SFPU vectors per face that cover token rows 0..rows-1 (a vector is 4 rows of one column parity)"""
     return 2 * ((rows + 3) // 4)
@@ -157,7 +189,11 @@ def mhc_mixes_cn(
     grid = mesh.compute_with_storage_grid_size()
     gx, gy = int(grid.x), int(grid.y)
     avail = [(cx, cy) for cy in range(gy) for cx in range(4, gx)]
-    pcores = avail[:S]  # one core per column range handles ALL token groups (weights read once)
+    lp0 = os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
+    ff0 = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp0
+    fz = fzmhc_flags(G, ff0, ff0 and mhc_front_xfirst(), wbank, wbf16)
+    KS, pcores, pgroups = fz_core_plan(S, G, avail, bool(fz and fz["gs"]))
+    NGMAX = max(len(gl) for gl in pgroups)
     assert gy >= 9, gy
     # DSV41_MHC_PAR_SINKHORN=1: one post core per token group of 4 (each runs exactly the T=4 post program on its group: rows are independent, so the
     # result is bit-identical); the post-core work (partial sums, mixes, permutes, SFPU Sinkhorn, output writes) no longer grows with T
@@ -232,9 +268,25 @@ def mhc_mixes_cn(
         sems.append(ttnn.SemaphoreDescriptor(id=SEM2, core_ranges=c_set, initial_value=0))
 
     # ---------------- projection cores (proj2 reader / compute, proj3 writer) ----------------
+    # DSV41_FZMHC gs with FPF: the call_post prefetched the twins' blocks too (kft_fpf.front_job) when the buffer spans every core
+    res_all = resident is not None and resident.memory_config().shard_spec.grid.num_cores() == S * KS
     rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for r, (cx, cy) in enumerate(pcores):
-        nvs = [max(0, min(TG, plan.tv - g * TG)) for g in range(max(G, 2))]
+    nv_of = lambda g: max(0, min(TG, plan.tv - g * TG))  # noqa: E731
+    for c, (cx, cy) in enumerate(pcores):
+        r = c % S
+        if fz:
+            gl = pgroups[c]
+            twin = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*pcores[r]))
+            wsrc = 0 if resident is None else (1 if c < S or res_all else 2)
+            rrt[cx][cy] = [r, len(gl), wsrc, int(twin.x), int(twin.y)] + [v for g in gl for v in (g, nv_of(g))]
+            wa = [r, len(gl), (r % PPT) * TG]
+            for g in gl:
+                q = pns[g] if par else pn
+                wa += [g, nv_of(g), int(q.x), int(q.y), r // PPT if par else g * PGPG + r // PPT]
+            wrt[cx][cy] = wa
+            crt[cx][cy] = [len(gl)]
+            continue
+        nvs = [nv_of(g) for g in range(max(G, 2))]
         rrt[cx][cy] = (
             [r] + nvs + ([8 * ((r // 8) * 4 * TPJ) + r % 8] if wbank else [])
         )  # WBANK: first page of the block (mhc._wt_bank)
@@ -245,9 +297,15 @@ def mhc_mixes_cn(
         crt[cx][cy] = []
     # projection CB indices 10..17 (index 1 is the shared packed-partial pages: post2_compute hard-codes Q = 1)
     X, W, ONES, SEL, SQ, Z, Q1, P = range(10, 18)
+    if fz and resident is not None:
+        # the first S cores compute straight from their FPF buffer (CB W pinned on it); the twins copy it into their own
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(W, resident))
+        if KS > 1 and not res_all:
+            cbs.append(_cb(cs(pcores[S:]), W, 4 * TPJ, WTILE, f32))
+    else:
+        cbs.append(_cb(p_set, W, 4 * TPJ, WTILE, bf16 if wbf16 else f32))
     cbs += [
-        _cb(p_set, X, G * TPJ, TILE, f32),
-        _cb(p_set, W, 4 * TPJ, WTILE, bf16 if wbf16 else f32),
+        _cb(p_set, X, (NGMAX if fz else G) * TPJ, TILE, f32),
         _cb(p_set, ONES, 1, TILE, f32),
         _cb(p_set, SEL, 5, TILE, f32),
         _cb(p_set, SQ, TPJ, TILE, f32),
@@ -256,28 +314,81 @@ def mhc_mixes_cn(
         _cb(p_set, P, 1, TILE, f32),
     ]
     NCONST = int(consts.shape[0])
-    proj_reader = _kernel(
-        "mhc_proj5_reader.cpp" if ff else "mhc_proj3_reader.cpp",
-        p_set,
-        [X, W, TG, plan.NJ, TPJ, G]
-        + ([FX, SEM2, gpc, GG, int(p0.x), int(p0.y), GX] if ff else [])
-        + _acc(x)
-        + _acc(wt),
-        rrt,
-        None,
-        ttnn.ReaderConfigDescriptor(),
-        common=[x.buffer_address(), wt.buffer_address()]
-        + ([resident.buffer_address()] if resident is not None else []),
-    )
-    rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
-    rdef += [("MHC_WBF16", "1")] if wbf16 else []
-    if resident is not None:
-        assert (
-            ff and not wbank and not wbf16
-        ), "DSV41_KF_TAIL_FPF: the FRONT_FAST reader with interleaved fp32 weights only"
-        rdef += [("KFT_FPF", "1")]
-    if rdef:
-        proj_reader.defines = rdef
+    if fz:
+        SEMX = 2  # projection writer -> reader of the same core: face-1 rows of a group landed
+        sems.append(ttnn.SemaphoreDescriptor(id=SEMX, core_ranges=p_set, initial_value=0))
+        proj_reader = _kernel(
+            "mhc_fz_preader.cpp",
+            p_set,
+            [X, W, TG, plan.NJ, TPJ, NGMAX, FX, SEM2, gpc, GG, int(p0.x), int(p0.y), GX, SEMX, int(fz["xs"])]
+            + _acc(x)
+            + _acc(wt),
+            rrt,
+            None,
+            ttnn.ReaderConfigDescriptor(),
+            common=[x.buffer_address(), wt.buffer_address(), resident.buffer_address() if resident is not None else 0],
+        )
+        proj_writer = _kernel(
+            "mhc_fz_pwriter.cpp",
+            p_set,
+            [
+                ONES,
+                SEL,
+                P,
+                ncol,
+                TG,
+                1,
+                SEMID,
+                TPJ,
+                plan.NJ,
+                SEMX,
+                int(fz["xs"]),
+                X,
+                FX,
+                SEM2,
+                gpc,
+                GG,
+                int(p0.x),
+                int(p0.y),
+                GX,
+            ]
+            + _acc(x),
+            wrt,
+            None,
+            ttnn.WriterConfigDescriptor(),
+            common=[x.buffer_address()],
+        )
+    else:
+        proj_reader = _kernel(
+            "mhc_proj5_reader.cpp" if ff else "mhc_proj3_reader.cpp",
+            p_set,
+            [X, W, TG, plan.NJ, TPJ, G]
+            + ([FX, SEM2, gpc, GG, int(p0.x), int(p0.y), GX] if ff else [])
+            + _acc(x)
+            + _acc(wt),
+            rrt,
+            None,
+            ttnn.ReaderConfigDescriptor(),
+            common=[x.buffer_address(), wt.buffer_address()]
+            + ([resident.buffer_address()] if resident is not None else []),
+        )
+        rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
+        rdef += [("MHC_WBF16", "1")] if wbf16 else []
+        if resident is not None:
+            assert (
+                ff and not wbank and not wbf16
+            ), "DSV41_KF_TAIL_FPF: the FRONT_FAST reader with interleaved fp32 weights only"
+            rdef += [("KFT_FPF", "1")]
+        if rdef:
+            proj_reader.defines = rdef
+        proj_writer = _kernel(
+            "mhc_proj4_writer.cpp" if par else "mhc_proj3_writer.cpp",
+            p_set,
+            [ONES, SEL, P, ncol, TG, 1, SEMID, G, PGPG],
+            wrt,
+            None,
+            ttnn.WriterConfigDescriptor(),
+        )
     proj_compute = _kernel(
         "mhc_proj5_compute.cpp" if ff else "mhc_proj3_compute.cpp",
         p_set,
@@ -286,20 +397,10 @@ def mhc_mixes_cn(
         None,
         ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
     )
-    if wbf16:
-        proj_compute.defines = [("MHC_WBF16", "1")]
-    kernels += [
-        proj_reader,
-        _kernel(
-            "mhc_proj4_writer.cpp" if par else "mhc_proj3_writer.cpp",
-            p_set,
-            [ONES, SEL, P, ncol, TG, 1, SEMID, G, PGPG],
-            wrt,
-            None,
-            ttnn.WriterConfigDescriptor(),
-        ),
-        proj_compute,
-    ]
+    cdef = ([("MHC_WBF16", "1")] if wbf16 else []) + ([("FZ_NG", "1")] if fz else [])
+    if cdef:
+        proj_compute.defines = cdef
+    kernels += [proj_reader, proj_writer, proj_compute]
 
     # ---------------- post core (post2 compute / writer, post3 reader) ----------------
     # per post core: the pages / groups / tokens it handles (par: its own group: PGPG pages, 1 group, TG tokens)
@@ -325,6 +426,10 @@ def mhc_mixes_cn(
     if not par:
         qrt = empty
     mp = mhcpost_flags(T, TL, emit_rm, ff)
+    if fz and fz["ae"] and not mp["xch"]:
+        mp[
+            "xch"
+        ] = 2  # DSV41_FZMHC ae: the mhcpost unicast exchange (bit-identical) also where the catalog leaves it off (B=4)
     post_w = _kernel(
         "mhc_post4_writer.cpp" if par else "mhc_post2_writer.cpp",
         q_set,
@@ -395,9 +500,11 @@ def mhc_mixes_cn(
         cbs.append(_cb(c_set, RMU, gpc, 2048, bf16))
     eps_bits = _bits(D * norm_eps)
     cn_r_def = [("MHC_XCH", str(mp["xch"])), ("XCH_RT", str(RT))] if mp["xch"] else []
+    cn_r_def += [("FZ_EARLY_A", "1")] if fz and fz["ae"] else []
+    cn_r_def += [("FZ_FWD2", "1")] if fz and fz["xs"] else []  # the two faces of a forwarded quad come from two RISCs
     cn_w_def = [("MHC_RMU", "1"), ("RMU_CB", str(RMU))] if mp["rmu"] else []
     cn_c_def = (
-        cn_r_def
+        [d for d in cn_r_def if d[0] not in ("FZ_EARLY_A", "FZ_FWD2")]
         + cn_w_def
         + ([("MHC_SFR", "1"), ("SFR_IT", str(_sfr_it(T)))] if mp["sfr_c"] else [])
         + ([("MHC_CNC", "1")] if mp["cnc"] else [])
@@ -480,6 +587,7 @@ def mhc_mixes_cn(
         int(wbf16),
         resident.buffer_address() if resident is not None else -1,
         *((tuple(sorted(mp.items())),) if any(mp.values()) else ()),
+        *((("fz",) + tuple(sorted(fz.items())),) if fz else ()),
     )
     ttnn.generic_op(
         [x, pre_in, w4, wt, consts, pre, post, comb, h]

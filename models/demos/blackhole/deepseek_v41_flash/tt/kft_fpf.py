@@ -74,7 +74,11 @@ def front_job(mhc, T):
         return None
     wt = mhc._wt(plan, bf16=False)
     NW = 4 * plan.TPJ
-    bases = {c: r * NW for r, c in enumerate(proj_cores(mhc.device, plan.S))}
+    fz = mhc_pre.fzmhc_flags(plan.G, ff, mhc_pre.mhc_front_xfirst(), False, False)
+    KS = (
+        2 if fz and fz["gs"] and plan.G >= 2 else 1
+    )  # DSV41_FZMHC gs: the twin projection cores (the next S cores) get the same blocks
+    bases = {c: (k % plan.S) * NW for k, c in enumerate(proj_cores(mhc.device, plan.S * KS))}
     return dict(kind="front", src=wt, page=4096, count=NW, stride=1, bases=bases, dtype=ttnn.float32)
 
 
