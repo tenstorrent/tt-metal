@@ -15,6 +15,7 @@ from unittest.mock import patch
 import torch
 
 from ..reference.score import score
+from ..reference.trace_diff import layer_rows
 from .session import admit
 
 
@@ -145,7 +146,7 @@ def hidden(folder, pattern, positions, cold, single):
         if kind in "M*":
             layer = torch.load(folder / f"layer_{i:02d}.pt", mmap=True, weights_only=True, map_location="cpu")
         key = "post_attention" if kind in "M*" else "output"
-        expected.append(layer[key][list(positions)])
+        expected.append(layer[key][layer_rows(layer, positions)])
     target = torch.stack(expected, 1)
     assert target.shape == a.shape == b.shape
     return dict(positions=list(positions), cold=relative(a, target), single=relative(b, target), between=relative(a, b))

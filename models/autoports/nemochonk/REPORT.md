@@ -1,4 +1,4 @@
-Current item: Choose prompt expert schedule and isolate the cost of cold HTTP admission | Started 2026-12-19T08:52:06Z | Next: Verify B16 exact token sweeps and inactive lanes | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Check suffix-only fp32 position maps and long agent replay | Started 2026-12-19T08:55:29Z | Next: Measure the price of deferring DSA score consumption | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2129,3 +2129,7 @@ GDP 1797669939 took .045 h. Direct eight with lag, compact local reads and x24 m
 #### 08:52 UTC • T4096 peer reads
 
 1797670143 across all 28 expert layers at 5 repetitions. Prefix32 bracket 213.581 and 213.400 ms. Replica with mixed reads 204.373, peer only 202.092, front + guarded peer 193.694, front + three-way peer 192.522, all 28 faster by a combined 20.969 ms, nominal cross-layer 95% interval ±1.942 ms. All expert output comparisons passed. Device .067 h. Next hold every non-expert program, data and workspace fixed in two full traces, check history/state and terminal values, and measure 12 cold pairs in both orders. Bound 21 ms, estimate 12–21 ms. Combine with 16-row early release to check a further ~1 ms. Tooling .027 h vs .06 estimated, device estimate .044 h each. In parallel estimate 1–2 agent h each for pipelining reductions and improving routed latent precision, .12 h for suffix support.
+
+#### 08:55 UTC • Long agent position isolation
+
+At 33811 the original reference retained only logits and tokens. Extend the ingress and router check to accept per-layer FP32 goldens saved only on the final 512 rows. Map the actual high-KL observations by absolute position, require a strict one-to-one match and fail on missing positions. Retain all earlier checks. Recompute the same input under a 9.5 GiB anonymous memory limit. Before using the new goldens check exact equality to the existing FP32 result. Estimate 1.2 h reference + .12 h device for prefix length one vs full ordinary admission. Position checks and wiring .03 h.

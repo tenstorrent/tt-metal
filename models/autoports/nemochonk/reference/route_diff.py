@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from .fp32 import Checkpoint, read, snapshot_path
-from .trace_diff import load
+from .trace_diff import layer_rows, load
 
 
 def project(ckpt, gold, observations, i):
@@ -16,7 +16,7 @@ def project(ckpt, gold, observations, i):
     bias = ckpt(base + "router_biases")
     gamma = ckpt(base + "shortcut_moe_pre_norm.weight")
     gains = ckpt(base + "shortcut_moe_reader.read_logit")
-    ix = list(observations)
+    ix = layer_rows(gold, observations)
     obs = [o[i + 1] for o in observations.values()]
     src = torch.stack([o[i - 1]["output"].reshape(3, -1) for o in observations.values()]).float()
     norm = read(src, gains, gamma)
