@@ -29,6 +29,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "moe_ring_balance.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -148,6 +149,7 @@ void kernel_main() {
     const uint32_t rows = row1 - row0;
 
     // ---- 1. scan: each pair's slot, the counts
+    DeviceTimestampedData("IX-SCAN", 1);
     for (uint32_t w = 0; w < W; ++w) {
         counts[w] = 0;
     }
@@ -235,7 +237,9 @@ void kernel_main() {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_l1), round);
         asm volatile("fence" ::: "memory");
     };
+    DeviceTimestampedData("IX-BAR1", 1);
     barrier(1);
+    DeviceTimestampedData("IX-COLS", 1);
 
     // ---- 2. column sums: words [4 g, 4 g + 4) of the chunks' count rows
     for (uint32_t g = me; g < W / 4; g += NV) {
@@ -264,7 +268,9 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+    DeviceTimestampedData("IX-BAR2", 1);
     barrier(2);
+    DeviceTimestampedData("IX-PLAN", 1);
 
     // ---- 3. plan
     for (uint32_t s = 0; s < L; ++s) {
@@ -335,6 +341,7 @@ void kernel_main() {
     }
 
     // ---- x_row_index: slot s's rows, chunk by chunk
+    DeviceTimestampedData("IX-XRI", 1);
     for (uint32_t s = me; s < L; s += NV) {
         if (here[s] == 0) {
             continue;
@@ -403,6 +410,7 @@ void kernel_main() {
     }
 
     // ---- combine_row_index: this chunk's pairs, in the same order as the lists
+    DeviceTimestampedData("IX-CRI", 1);
     for (uint32_t s = 0; s < L; ++s) {
         run[s] = offset[s] + before[s];
     }
@@ -449,4 +457,5 @@ void kernel_main() {
     }
     noc.async_write_barrier();
     noc_async_atomic_barrier();
+    DeviceTimestampedData("IX-END", 1);
 }

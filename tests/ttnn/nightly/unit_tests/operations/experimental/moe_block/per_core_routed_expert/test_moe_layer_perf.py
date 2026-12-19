@@ -271,6 +271,11 @@ def test_moe_layer_fused_l1_handover(mesh_device, device_params, rows):
 @pytest.mark.timeout(900)
 def test_moe_layer_perf(mesh_device, device_params, rows, weight_dtype):
     layer = Layer(mesh_device, rows, weight_dtype)
+    if os.environ.get("MOE_LAYER_EAGER"):  # device-profiler runs: plain calls, no trace
+        for _ in range(3):
+            layer.fused(layer.x)
+            ttnn.synchronize_device(mesh_device)
+        return
     for l1 in (False, True):
         ms = traced_ms(mesh_device, lambda: layer.fused(layer.x, l1_handover=l1))
         logger.info(f"MOE LAYER rows {rows} {weight_dtype} l1_handover={l1}: {ms:.3f} ms per layer")
