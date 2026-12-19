@@ -14706,6 +14706,8 @@ absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under
   range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
   sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
   all, 0 bad words on either consumer NoC.
+- test_automatmul_ccl_io.py's line cases (every fused line call on the multicast gather): 160 pass, 2 skip (the
+  Galaxy's mrs_async, by design), 0 fail of 162.
 - fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
   alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
 
