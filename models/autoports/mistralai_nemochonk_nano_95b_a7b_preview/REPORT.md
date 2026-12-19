@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served (API tests, bench, gpqa198, swe100 at B=16, WORKERS=16) at RC commit 02944439a60 (decode as 9b84ca68c38; prefill: + stable-path row cap 32M; KV pool from a DRAM budget, 8208 blocks) | started 2026-12-19T08:33Z | next: fix what the evals find; inactive-row A/B; key-chunked long prefill default; reserve from measured peaks; served re-captures | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served2 (API, bench, gpqa198, swe100 at B=16, WORKERS=16) at 2458279b3ff (B=16 MQA back to interim after the fused placement hung in serving) | started 2026-12-19T09:45Z | next: the fused B=16 served hang; fix what the evals find; key-chunked long prefill default; reserve from measured peaks | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -307,6 +307,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   prefill peak x 1.15, checked after traces). Per-op peaks were not measured (ttnn fast runtime mode skips post-op
   hooks; fixed bfd4af40096). Host RAM: session unit peak 57 GB during the server's load and warm-up.
 - 08:33Z rc_served queued and started at 02944439a60 (NEMOCHONK_STEP_LOG on for compile / re-capture counts).
+- 08:38Z rc_served HUNG one minute into the API tests: the last step-log record is a traced B=16 decode_forward with 5
+  of 16 rows active (no read_decode_output after it); the stall killer reset the board at 09:40Z (1 h lost). The fused
+  B=16 MQA placement (default since fe7fbec) and kring had never run in the served path (served_warm and warmcheck
+  predate them); offline tests with inactive rows had passed. B=16 MQA back to interim by default (2458279b3ff; 15% slower
+  B=16 decode at 2800-7000 tokens: 19.60 vs 16.66 ms/step), rc_served2 queued there with a 20 min stall limit. The hang
+  goes to the framework agent (placement owner) with the step log.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
