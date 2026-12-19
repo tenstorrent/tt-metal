@@ -12,6 +12,9 @@
 //                  signals land_sem, wave 2 (v, z) land_sem2 (= land_sem with the total count for a one-wave producer)
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
 //                  GDP_STATE_BR: the BRISC also reads the items' states into cb_s / cb_sc first (mark 0x608)
+//                  GDP_PRE_BR (two waves): + conv, hcb, hcf, pre_sem after the Dest; the BRISC reads the conv history
+//                  and head constants (mark 0x60A) and sets pre_sem; the NCRISC (+ pre_sem after users) reads the
+//                  states tagged trid 1 and pushes them after wave 1's x (mark 0x609)
 // TRISC: none.
 // Binary size: two back-to-back programs' kernels must fit the 69 KB kernel-config ring of a core. GDP_OS (bit 0
 // unpack, 1 math, 2 pack) builds those TRISCs at Os (role.py OS_MASK).
@@ -32,6 +35,9 @@
 constexpr uint32_t R = get_named_compile_time_arg_val("gdp_R");
 constexpr uint32_t NI = get_named_compile_time_arg_val("gdp_items");
 
+#if defined(GDP_PRE_BR) && GDP_WAVES != 2
+#error "GDP_PRE_BR needs two landing waves"
+#endif
 #if defined(COMPILE_FOR_NCRISC)
 using namespace gdp;
 void kernel_main() {
@@ -53,6 +59,9 @@ void kernel_main() {
     for (uint32_t k = 0; k < NI; ++k) {
         users[k] = a.next();
     }
+#if defined(GDP_PRE_BR)
+    const uint32_t pre_sem = ncf::resolve_sem(a.next());
+#endif
     // scratch: slot table (128 B, reader) | writer's copy (128 B) | staging, 4 rows of STAGE_ROW per item
     const uint32_t slot_l1 = get_write_ptr(cb_prj);
     const uint32_t stage0 = slot_l1 + 256;
@@ -63,7 +72,9 @@ void kernel_main() {
     zero_cb(cb_gt, NI * 3 * BF16_TILE);
     zero_cb(cb_x, NI * BF16_TILE);
     zero_cb(cb_z, NI * 2 * BF16_TILE);
+#if !defined(GDP_PRE_BR)
     zero_cb(cb_h, NI * 3 * BF16_TILE);
+#endif
     noc_async_read_barrier();
     cb_push_back(cb_cb, n_const_bf16);
     cb_push_back(cb_cf, n_const_fp32);
@@ -71,6 +82,33 @@ void kernel_main() {
     tr.mark(0x601);
 
     // activation-independent inputs of every item
+#if defined(GDP_PRE_BR)
+    // the BRISC reads the conv history and head constants (cb_h / cb_hc / cb_hf) on its NoC; this RISC's NoC queues
+    // behind the weight stream at the DRAM (gdp_statebr: these small reads alone end at 48 us here, the BRISC's 128 KB
+    // of states at 12). The states stay here, tagged trid 1 (they end near the weight stream's end, out of its way);
+    // the landing reads are trid 2 and their barriers wait for trid 2 only (GDP_LAND_BARRIER)
+    (void)conv;
+    (void)hcb;
+    (void)hcf;
+#if !defined(GDP_STATE_BR)
+    cb_reserve_back(cb_s, NI * state_tiles);
+    cb_reserve_back(cb_sc, NI * state_tiles);
+    {
+        const uint32_t s_l1 = get_write_ptr(cb_s);
+        noc_async_read_set_trid(1);
+        for (uint32_t k = 0; k < NI; ++k) {
+            const uint32_t sh = slot_tab[users[k]] * 6 + h;
+            for (uint32_t t = 0; t < state_tiles; ++t) {
+                noc_async_read_page(sh * state_tiles + t, state, s_l1 + (k * state_tiles + t) * FP32_TILE);
+            }
+        }
+        noc_async_read_set_trid(2);
+    }
+#define GDP_LAND_BARRIER() noc_async_read_barrier_with_trid(2)
+#else
+    (void)state;
+#endif
+#else
     // GDP_STATE_BR: the BRISC reads the states (cb_s / cb_sc), this RISC only the conv history and head constants
 #if !defined(GDP_STATE_BR)
     cb_reserve_back(cb_s, NI * state_tiles);
@@ -113,6 +151,10 @@ void kernel_main() {
     cb_push_back(cb_s, NI * state_tiles);
     cb_push_back(cb_sc, NI * state_tiles);
 #endif
+#endif  // GDP_PRE_BR
+#ifndef GDP_LAND_BARRIER
+#define GDP_LAND_BARRIER() noc_async_read_barrier()
+#endif
     tr.mark(0x602);
 
 #if GDP_WAVES == 2
@@ -125,19 +167,32 @@ void kernel_main() {
     for (uint32_t k = 0; k < NI; ++k) {
         build_item_g(land, R, users[k] % R, h, gt_l1 + k * 3 * BF16_TILE);
     }
-    noc_async_read_barrier();
+    GDP_LAND_BARRIER();
     cb_push_back(cb_gt, NI * 3);
     cb_reserve_back(cb_x, NI);
     uint32_t x_l1 = get_write_ptr(cb_x);
     for (uint32_t k = 0; k < NI; ++k) {
         build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE, 0, ROWS_W1);
     }
-    noc_async_read_barrier();
+    GDP_LAND_BARRIER();
     cb_push_back(cb_x, NI);
     for (uint32_t k = 0; k < NI; ++k) {  // conv history row of x_t, q / k part
         tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE, 0, ROWS_W1);
     }
     tr.mark(0x604);
+#if defined(GDP_PRE_BR) && !defined(GDP_STATE_BR)
+    // the states (the compute needs them first at r1, after every item's gate, conv and sel)
+    noc_async_read_barrier_with_trid(1);
+    noc_async_read_set_trid(0);
+    cb_push_back(cb_s, NI * state_tiles);
+    cb_push_back(cb_sc, NI * state_tiles);
+    tr.mark(0x609);
+#endif
+#if defined(GDP_PRE_BR)
+    // the BRISC's first cb_hf / cb_hc pages and the conv history rows 0..2 of the stage are in (the pushes below
+    // and write_conv_history come after them)
+    noc_semaphore_wait_min(ncf::sem_ptr(pre_sem), 1);
+#endif
     // the gate stage's head constants again for the later items before waiting for wave 2: every item's gate stage
     // (cb_hf) runs on wave 1 (one-wave flow: after x, below)
     for (uint32_t k = 1; k < NI; ++k) {
@@ -157,7 +212,7 @@ void kernel_main() {
     for (uint32_t k = 0; k < NI; ++k) {
         build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE, ROWS_W1, ITEM_ROWS);
     }
-    noc_async_read_barrier();
+    noc_async_read_barrier();  // (GDP_PRE_BR: the states are in and the trid is back to 0 by now)
     cb_push_back(cb_x, NI);
     cb_push_back(cb_z, NI * 2);
     tr.mark(0x607);
@@ -235,8 +290,46 @@ void kernel_main() {
     wo.load(a);
     const uint32_t slot_l1 = get_write_ptr(cb_prj) + 128;
     noc_async_read_page(0, slots, slot_l1);
+#if defined(GDP_PRE_BR)
+    const InterleavedAddrGen<true> conv{a.next(), 4224 * 2};
+    const InterleavedAddrGen<true> hcb{a.next(), BF16_TILE};
+    const InterleavedAddrGen<true> hcf{a.next(), FP32_TILE};
+    const uint32_t pre_sem = ncf::resolve_sem(a.next());
+    zero_cb(cb_h, NI * 3 * BF16_TILE);
+#endif
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+#if defined(GDP_PRE_BR)
+    // every item's conv history (staging rows 0..2) and the head constants (the reader's part without GDP_PRE_BR)
+    {
+        const uint32_t stage0 = get_write_ptr(cb_prj) + 256;
+        cb_reserve_back(cb_h, NI * 3);
+        cb_reserve_back(cb_hc, 6);
+        cb_reserve_back(cb_hf, 2);
+        const uint32_t h_l1 = get_write_ptr(cb_h);
+        for (uint32_t k = 0; k < NI; ++k) {
+            read_conv_history(conv, slot_tab[users[k]], h, stage0 + k * 4 * STAGE_ROW);
+        }
+        for (uint32_t t = 0; t < 6; ++t) {
+            noc_async_read_page(h * 6 + t, hcb, get_write_ptr(cb_hc) + t * BF16_TILE);
+        }
+        for (uint32_t t = 0; t < 2; ++t) {
+            noc_async_read_page(h * 2 + t, hcf, get_write_ptr(cb_hf) + t * FP32_TILE);
+        }
+        noc_async_read_barrier();
+        for (uint32_t k = 0; k < NI; ++k) {
+            for (uint32_t t = 0; t < 3; ++t) {
+                stage_to_tile_noc(h_l1 + (k * 3 + t) * BF16_TILE, stage0 + (k * 4 + t) * STAGE_ROW);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_h, NI * 3);
+        cb_push_back(cb_hc, 6);
+        cb_push_back(cb_hf, 2);
+        noc_semaphore_set(ncf::sem_ptr(pre_sem), 1);
+        tr.mark(0x60A);
+    }
+#endif
 #if defined(GDP_STATE_BR)
     // every item's fp32 state (activation independent; the compute needs it first at the recurrence)
     cb_reserve_back(cb_s, NI * state_tiles);

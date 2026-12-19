@@ -50,6 +50,12 @@ ILV = os.environ.get("NEMO_GDP_ILV", "1") == "1"
 # B=16 upc2 0x602 state-in med 46.6 us, the landing wait 0x603 returns 0.02 us later; the relays are done by 38-40).
 # The compute needs the state first at r1 (after gates, conv, sel: ~7.8 us at upc 2).
 STATE_BR = os.environ.get("NEMO_GDP_STATE_BR", "0") == "1"
+# NEMO_GDP_PRE_BR (opt-in, default 0; two waves): gdp_statebr showed the NCRISC's DRAM reads queue behind the weight
+# stream on its NoC (with STATE_BR its small conv-history / head-constant reads alone end at 48 us, while the BRISC's
+# 128 KB of states end at 12, but those state bytes then slow the weights: projection +2.5 us, 102.83 -> 104.92).
+# PRE_BR: the BRISC reads the conv history and head constants (small, early); the NCRISC keeps the state reads
+# (trid 1, ending near the weight stream's end) and its landing reads wait on trid 2 only.
+PRE_BR = os.environ.get("NEMO_GDP_PRE_BR", "0") == "1"
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 # the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
 # recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
@@ -245,6 +251,8 @@ class GdpRole:
         self.two_wave = land_count2 is not None
         self.land_sem = prog.sem(f"{name}.land", self.cores)
         self.land_sem2 = prog.sem(f"{name}.land2", self.cores) if self.two_wave else self.land_sem
+        self.pre_br = PRE_BR and self.two_wave
+        self.pre_sem = prog.sem(f"{name}.pre", self.cores) if self.pre_br else None
         self.ilv = ILV and self.two_wave
 
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
@@ -279,21 +287,22 @@ class GdpRole:
         def ncrisc(chip, core):
             h, g = hg[(core.x, core.y)]
             return [*rd_addr, land, self.land_sem, land_count(chip, core), self.land_sem2, land_count2(chip, core), h,
-                    *self.users[(h, g)]]
+                    *self.users[(h, g)]] + ([self.pre_sem] if self.pre_br else [])
 
         def brisc(chip, core):
             h, g = hg[(core.x, core.y)]
             d = wo_dest(chip)
             assert d is not None, "wo_dest(chip) must give the wo activation landing Dest"
             return [st.rec.buffer_address(), slot_tab.buffer_address(), h, ROW_TILE_TILES * self.R * 64,
-                    *self.users[(h, g)], *d.words()]
+                    *self.users[(h, g)], *d.words()] + ([rd_addr[0], rd_addr[2], rd_addr[3], self.pre_sem]
+                                                         if self.pre_br else [])
 
         self.role = Role(
             name, KERNEL, {"gdp_R": self.R, "gdp_items": self.upc}, [Variant(self.cores)],
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
             defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK)),
-                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []) + (["GDP_ILV"] if self.ilv else []) + (["GDP_STATE_BR"] if STATE_BR else []),
+                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []) + (["GDP_ILV"] if self.ilv else []) + (["GDP_STATE_BR"] if STATE_BR else []) + (["GDP_PRE_BR"] if self.pre_br else []),
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)
