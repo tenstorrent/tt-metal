@@ -15267,6 +15267,17 @@ a / b) / old route / tt's best (which):
   all_gather + automatmul's matmul, 1203.7 / 706.3) beats both: the gather-bound shape's fused program loses to a
   sequential gather + matmul where tt's standalone 2D gather runs near the link rate. Mechanism open (GCL9-1, §4).
 
+**Device results: correctness under FABRIC_2D (Galaxy 296583, a09u20, tree 9115aa3525d).**
+- test_automatmul_ccl_io.py test_fabric_2d (both axes x fused / split / priced x bf16 / bf8 / fp32 x in place and bf8 /
+  bf16 prepared, two calls each; every call's programs FusedAG / AllGather, never tt_all_gather; the RS still tt's): 30
+  pass / 0 fail. The AG suites under FABRIC_2D (AMM_IO_F2D=1: test_ag_x_dtype, test_ag_options, both axes): 64 pass / 0
+  fail.
+- 100 k consumer race (p_race_gcl2c.py topo f2d, both axes, consumers on NoC0 and NoC1, comparator check first): the
+  priced gather on 9 paths (bf8 x 4-tile multicast, bf16 2-tile multicast, the one-chunk bf16 S 4096, bf4 x with a
+  prepared weight's absolute G, a fused bias, fp32 x 1-tile fused and split, the bf16 and bf8 standalone gathers), the
+  store-and-forward gather forced (CCL_MC=0: bf8, bf16, go16_1c, fp32) and the workers' RISCs swapped (CCL_SWAP=1): 32
+  records, 3.2 M producer calls, 0 bad words on either consumer NoC, PCC >= 0.99997, comparator checks 1.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
