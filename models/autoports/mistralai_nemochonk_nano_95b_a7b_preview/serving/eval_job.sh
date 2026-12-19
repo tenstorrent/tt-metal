@@ -3,9 +3,10 @@
 # named evals (or 'api': the 22 API tests, 'bench': served speed points) one after another through evals/run_evals.sh (card setup), and record per eval: the server's
 # sampling/trace stats before and after (host share of decode steps), vLLM /metrics before and after, wall time.
 #   LANE=all MAX_NUM_SEQS=16 bash tools/snapjob.sh evals 36000 3600 -- bash serving/eval_job.sh gpqa10 swe-short
-set -u
+set -u -o pipefail
 ROOT=/home/ttuser/bringup-nemochonk-claude
-M=$ROOT/tt-metal/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview
+# inside tools/snapjob.sh run the frozen snapshot's scripts and tools ($SNAP), never the live working tree
+M=${SNAP:-$ROOT/tt-metal}/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview
 MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
 port() { python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1])"; }
 PORT=$(port); PPORT=$(port)

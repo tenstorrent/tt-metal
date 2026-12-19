@@ -264,6 +264,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 05:5xZ serving/eval_job.sh and serve.sh took their scripts and tools (serve.sh, compat shims, api_tests.sh,
+  served_bench.py, run_evals.sh, make_model_dir.py) from the live tree, not the snapshot (found by the sampling
+  agent). The model code itself was always the snapshot's (serve.sh puts $SNAP first on PYTHONPATH). Fixed: both
+  now use $SNAP under snapjob, and eval_job.sh sets pipefail. Earlier eval runs (gpqa10, swe-short) therefore ran
+  frozen model code with live-tree harness scripts. Those scripts' last commits before the runs were 14:21Z
+  (API tests) and earlier, and the next ones came at 00:49Z on 12-19, after both runs, so the harness used matched
+  the committed one (uncommitted edits at the time cannot be ruled out from git alone).
 - 05:4xZ kring DEFAULT (bc214733a19): bit-identical to the previous default on all 291 mqa_l1t lines including
   forced and real DRAM spills; cost +1.4 us per MQA layer at b1/32K, +22.8 at B=16/32K (being explained,
   mqa_kringd); makes the 1M max context fit. sel24 on device: fp8 selection fails 42 -> 32 (case list) and 33 -> 14

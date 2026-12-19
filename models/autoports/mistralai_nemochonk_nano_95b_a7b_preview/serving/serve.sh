@@ -6,7 +6,7 @@
 # models/autoports/<model>/tt/generator_vllm.py:NemoChonkForCausalLM (to be written; interface in serving/README.md).
 set -eu
 ROOT=/home/ttuser/bringup-nemochonk-claude
-M=$ROOT/tt-metal/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview
+M=${SNAP:-$ROOT/tt-metal}/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview  # the snapshot under snapjob
 cd $ROOT/tt-metal
 source python_env/bin/activate
 
