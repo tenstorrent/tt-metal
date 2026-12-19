@@ -15,6 +15,8 @@ for arm in ${ARMS:-base null}; do
   TT_METAL_CACHE=/tmp/llk_util_cache_$arm timeout -k 30 ${ARM_TIMEOUT:-1800} bash -c "$*" > $out/$arm/run.log 2>&1; rc=$?
   find $PROF generated/profiler -newermt "@$start" -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null
   echo "=== $name $arm rc=$rc secs=$(( $(date +%s) - start )) nulled=$(grep -c -E "TT_(METAL_)?LLK_NULL: " $out/$arm/run.log) csv=$(ls $out/$arm/*.csv 2>/dev/null | wc -l)"
-  grep -E "passed|failed|Timeout|TT_THROW|Error" $out/$arm/run.log | tail -3
+  grep -E "passed|failed|Timeout|TT_THROW|Error" $out/$arm/run.log | tail -3 || true
   [ $rc = 124 ] && [ $arm = base ] && { echo "base timed out; skip null"; break; }
 done
+
+exit 0
