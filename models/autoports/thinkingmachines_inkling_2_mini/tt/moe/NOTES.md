@@ -154,6 +154,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:42 | Adjacent W13 column pairs with shared folded inputs | 0.14 | 0.11 | Probe-only. Exhaustive ownership check for 2,198,340 columns. All five baseline instruction streams match. |
 | 03:51 | Compare ordered products independently of folded controls | 0.035 | 0.025 | Explicit ordered baseline plus CACHE, SEPARATE_LOW and DIRECT_LOW. CLI and call checks passed. |
 | 03:49 | Token-balanced spans and ordered prefill controls | 0.08 | 0.08 | 635,280 CPU span checks. All five baseline instruction streams match. |
+| 03:53 | W2 lane layout and double capture | 0.07 | 0.054 | 3b11dc806a passed 384 comparisons. Neither W2 option improved overall time. |
 
 ### Device results on 8f3296e606b
 
@@ -994,3 +995,18 @@ The precision probe option `--also-ordered` runs an independent original high-on
 For the 2048-token layer 0 prefix, the paired workers using 22 workers per pair run at most 314 triples. The W13 matrix floor is 4.287 ms. The single-column group runs up to 348 triples. For layer 5 the corresponding counts are 311 and 351 with a paired matrix floor of 4.246 ms. The diagnostic work split estimates a unit per slot plus one per triple. Each expert transition adds one more unit above 512 tokens and three at shorter lengths. A local scan splits cumulative cost at the nearest available boundary, leaving at least one slot and at most 116 for each remaining worker. The layer 0 predicted paired maximum falls to 290 triples. The ordinary cooperative projection has a predicted 527 in place of 563, reducing its matrix floor by 0.246 ms. The target is 0.5 ms saved at 2048. Host tests covered slot counts 12 through 1392, all supported worker group widths, both cost rules, constant and random occupancies.
 
 The independent switch `--compare-ordered-low` runs both SEPARATE_LOW and DIRECT_LOW against the same ordered narrow baseline, including signed weights when requested. The probe can select a 4096 or 8192 byte small allocation reserve with the tight 1328 KiB worker layout. These choices are confined to diagnostics.
+
+### W2 issue and capture timings
+
+The 3b11dc806a profile compared both signed and unsigned TP weights on visits 0 and 5. Each direct and recorded launch at 1, 17, 64, 128, 256, 512, 1024 and 2048 rows produced bit-identical rank payloads with zero route changes against the folded decoder. Median times in milliseconds follow. The counter columns describe the recorded run.
+
+| W13 | W2 | 128 | 512 | 2048 | W13 at 2048 | W2 at 2048 |
+|---|---|---:|---:|---:|---:|---:|
+| Private | Ordinary | 2.234 | 6.407 | 21.601 | 14.624 | 5.008 |
+| Private | Adjacent | 2.237 | 6.411 | 21.612 | 14.623 | 5.029 |
+| Private | Two triples | 2.347 | 6.651 | 22.239 | 14.817 | 5.657 |
+| Cooperative | Ordinary | 2.002 | 5.541 | 18.700 | 11.656 | 5.009 |
+| Cooperative | Adjacent | 2.012 | 5.544 | 18.703 | 11.666 | 5.036 |
+| Cooperative | Two triples | 2.112 | 5.791 | 19.338 | 11.654 | 5.642 |
+
+The 2048-row PACK counters on the worker with the most total ticks measured 2.848 ms reducing ordinary W2 products, rising to 3.151 ms for adjacent lanes. Other counters include stalls until W13 finishes on all workers. Plain W2 retains its 1.81 ms matrix floor. The two-triple option also computes padded products. Keep both experimental W2 modes in the probe.
