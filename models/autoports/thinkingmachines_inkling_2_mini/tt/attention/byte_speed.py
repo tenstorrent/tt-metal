@@ -40,10 +40,14 @@ def compare(fn, args, modes, common, failures):
             print("expansion failure", i, str(exc), flush=True)
 
 
-def decode(mesh, checkpoint, directory, failures, large, small, plain, ninth_bit, offset_kv, physical, carry=False):
+def decode(
+    mesh, checkpoint, directory, failures, large, small, plain, ninth_bit, offset_kv, physical, carry=False, heads=False
+):
     common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
     common.update(fast=True, teams=True, pipeline=True, dual=True, grouped_prologue=True, timing=True, repeated=True)
     cases = ((0, 2048, 1), (5, 4096, 16), (5, 32768, 1))
+    if heads:
+        cases += ((0, 2048, 16), (5, 4096, 4), (5, 32768, 16))
     if large:
         cases += ((5, 128, 1),)
     width = ("INK_WIDE_BYTES",)
@@ -72,6 +76,16 @@ def decode(mesh, checkpoint, directory, failures, large, small, plain, ninth_bit
             for variant in (ALIGNED, cached_dense):
                 for options in (both, ("INK_PIPE_BYTES", "INK_CARRY_BYTES"), (*both, "INK_CARRY_BYTES")):
                     modes.append(dict(extra=BASE + variant + options, byte_kv=True))
+        if heads:
+            # Use exactly the same uncompressed reference for the two
+            # layouts. Both use the production non-row-MOP head kernel.
+            modes = []
+            for compact in (False, True):
+                extras = (*both, "INK_CARRY_BYTES") if compact else ()
+                for opts in ((), ("INK_HEAD_LOOP",), ("INK_REL_AHEAD",), ("INK_HEAD_LOOP", "INK_REL_AHEAD")):
+                    modes.append(
+                        dict(extra=BASE + cached_dense + extras + opts, byte_kv=compact, byte_reference=not compact)
+                    )
         compare(
             narrow,
             args,
@@ -124,11 +138,16 @@ def main():
     parser.add_argument("--plain", action="store_true")
     parser.add_argument("--narrow", action="store_true")
     parser.add_argument("--carry", action="store_true")
+    parser.add_argument("--heads", action="store_true")
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--ninth-bit", action="store_true")
     parser.add_argument("--offset-kv", action="store_true")
     parser.add_argument("--physical", action="store_true")
     args = parser.parse_args()
+    if args.heads and (
+        args.carry or args.small or args.plain or not (args.narrow and args.ninth_bit and args.offset_kv)
+    ):
+        parser.error("--heads needs --narrow --ninth-bit --offset-kv without other variants")
     if args.carry and not (args.narrow and args.ninth_bit and args.offset_kv and not args.plain):
         parser.error("--carry requires --narrow --offset-kv --ninth-bit")
     if args.physical and args.plain:
@@ -164,6 +183,7 @@ def main():
                 args.offset_kv,
                 args.physical,
                 args.carry,
+                args.heads,
             )
         if not args.narrow:
             prefill(mesh, checkpoint, directory, failures, args.cross, args.ninth_bit, args.offset_kv, args.physical)

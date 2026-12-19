@@ -160,6 +160,8 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         // The half control also includes low×low before releasing DST.
 #ifdef INK_TYPED_PLANES
         matmul_block_k<true>(A, B, 4, 0, 0, Transpose, 4, 1, 4, 4, 4);
+#elif defined(INK_HEAD_LOOP)
+        matmul_block_k<false>(A, B, 4, 0, 0, Transpose, 4, 1, 4, 4, 4);
 #else
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
@@ -178,6 +180,8 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         b.wait_front(16);
 #ifdef INK_TYPED_PLANES
         matmul_block_k<true>(A, B, 0, 0, 0, Transpose, 4, 1, 4, 4, 4);
+#elif defined(INK_HEAD_LOOP)
+        matmul_block_k<false>(A, B, 0, 0, 0, Transpose, 4, 1, 4, 4, 4);
 #else
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, k, k * 4, 0, Transpose, 4, 1, 4);
@@ -186,6 +190,8 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
 #ifdef INK_FLOAT_ATTN
 #ifdef INK_TYPED_PLANES
         matmul_block_k<true>(A, B, 4, 0, 0, Transpose, 4, 1, 4, 4, 4);
+#elif defined(INK_HEAD_LOOP)
+        matmul_block_k<false>(A, B, 4, 0, 0, Transpose, 4, 1, 4, 4, 4);
 #else
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
@@ -435,7 +441,17 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             scores.pop_front(plan.relative(i) ? 8 : 4);
             // Unpack and math can start QK(i+1) while pack is still
             // evaluating probabilities for i. The two score slots alternate.
+#ifdef INK_REL_AHEAD
+#ifndef INKLING_DUAL_KV
+#error "Relative page prefetch requires independent V reads"
+#endif
+            // Newest pages come first, so relative pages always start
+            // at the beginning of the eight-tile score ring. Issue
+            // their QK here and add the bias on the next iteration.
+            prefetched = i + 1 < plan.count;
+#else
             prefetched = i + 1 < plan.count && !plan.relative(i + 1);
+#endif
 #ifdef INK_STREAM_QK
             prefetched &= !stream;
 #endif

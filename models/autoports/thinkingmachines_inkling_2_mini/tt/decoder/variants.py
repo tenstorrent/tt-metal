@@ -112,6 +112,8 @@ VARIANTS = (
     "INK_HEAD_CACHE",
     "INK_PREFETCH_HEAD_PLANES",
     "INK_DENSE_HEADS",
+    "INK_HEAD_LOOP",
+    "INK_REL_AHEAD",
     "INK_ALIGNED_HALF_RNE",
     "INK_DUAL_COEFF",
     "INK_STRIPE_ROWS",
@@ -513,6 +515,10 @@ def paired_visits(variant):
         raise ValueError("Compact expansion options require the six-plane layout")
     if "INK_BYTE_KV" in variant and {"INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"}.intersection(variant):
         raise ValueError("Alternate transfer layouts do not accept compact corrections")
+    if {"INK_HEAD_LOOP", "INK_REL_AHEAD"}.intersection(variant):
+        required = {"INK_TINY_HEADS", "INK_HEAD_CACHE", "INKLING_DUAL_KV", "INKLING_PIPELINED_QK"}
+        if not required.issubset(variant) or "INK_STREAM_QK" in variant:
+            raise ValueError("Narrow page scheduling needs independent reads and cached small heads")
     if "INK_WIDE_FLOAT_WORD8" in variant and "INK_WIDE_FLOAT_ROW" not in variant:
         raise ValueError("Word loads require pipelined probability products")
     if "INK_WIDE_FLOAT_ROW" in variant and "INK_WIDE_FLOAT_TILED" not in variant:
@@ -701,6 +707,8 @@ def visit_schedule(variant, visit):
         "INK_HEAD_CACHE",
         "INK_PREFETCH_HEAD_PLANES",
         "INK_DENSE_HEADS",
+        "INK_HEAD_LOOP",
+        "INK_REL_AHEAD",
         "INK_HALF_RNE",
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",
