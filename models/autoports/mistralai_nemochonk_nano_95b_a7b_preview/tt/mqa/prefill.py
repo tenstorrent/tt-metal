@@ -594,6 +594,46 @@ def stable_rows(T: int, nd: int, max_rows_per_chip: int = 1024):
     return R, passes * nd * R
 
 
+def _st_elems() -> int:
+    """NEMOCHONK_MQA_ST_ELEMS: cap on rows per chip x Lb of the shape-stable path's [R, Lb] temporaries (scores, finite,
+    ge, keep, mask: each R Lb elements; served_diag3 died in warm-up on a 96 MiB one at T0 6144, Lb 65536 with a
+    9232-block KV pool). 0 = no cap (R from max_rows_per_chip only)."""
+    return int(os.environ.get("NEMOCHONK_MQA_ST_ELEMS", "0"))
+
+
+def stable_row_cap(Lb: int, max_rows_per_chip: int = 1024) -> int:
+    """Rows per chip allowed at key length Lb: max_rows_per_chip, lowered (multiple of 32, >= 32) so R Lb <= the cap."""
+    e = _st_elems()
+    if e <= 0:
+        return max_rows_per_chip
+    return min(max_rows_per_chip, max(32, e // Lb // 32 * 32))
+
+
+def stable_plan(T: int, nd: int, p0: int, B: int, max_rows_per_chip: int = 1024):
+    """(R, Tp, Lb) of the shape-stable path for T rows from the aligned start p0: Lb = the key bucket of p0 + Tp
+    (rounded to the block size B), R at most stable_row_cap(Lb). Smallest Lb from key_bucket(p0 + T) up whose R gives
+    p0 + Tp <= Lb. With no cap: R, Tp = stable_rows(T, nd, max_rows_per_chip), Lb = bucket(p0 + Tp) (unchanged)."""
+    from .sparse_prefill import stable
+
+    def bk(x):
+        return (stable.key_bucket(x) + B - 1) // B * B
+
+    L = bk(p0 + T)
+    while True:
+        R, Tp = stable_rows(T, nd, stable_row_cap(L, max_rows_per_chip))
+        Lt = bk(p0 + Tp)
+        if Lt <= L:
+            return R, Tp, L
+        L = Lt
+
+
+def _free(*ts):
+    """Deallocate device tensors now (the stable path's [R, Lb] temporaries; None skipped)."""
+    for t in ts:
+        if t is not None:
+            ttnn.deallocate(t)
+
+
 def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False,
                         max_rows_per_chip=1024):
     """The dense path (mqa_prefill) with shapes that depend on the start only through key_bucket(p0 + Tp): keys over
@@ -613,11 +653,10 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     T = int(h.shape[2])
     nv = a + n_valid
     nd = mesh.shape[1]
-    R, Tp = stable_rows(T, nd, max_rows_per_chip)
+    B = caches.block_size
+    R, Tp, Lb = stable_plan(T, nd, p0, B, max_rows_per_chip)
     S4 = nd * R
     hp = h if Tp == T else ttnn.pad(h, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)
-    B = caches.block_size
-    Lb = (stable.key_bucket(p0 + Tp) + B - 1) // B * B
     pt = stable.page_table(mesh, page_table_row, Lb // B)
     kv, kI8 = _st_keys(w, hp, caches, pt, p0, a, nv)
     ttnn.deallocate(kv)
@@ -649,23 +688,38 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
             sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
                                                       chunk_start_idx=p0 + s0, seq_shard_axes=[1],
                                                       compute_kernel_config=_idx_cfg())  # [1,1,R,Lb] RM
-            sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
+            sc_t = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
+            if sc_t.buffer_address() != sc.buffer_address():
+                _free(sc)
+            sc = sc_t
             finite = ttnn.gt(sc, -1e30)
             if Lb > TOPK:
-                idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
+                sc_rm = ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT)
+                idx = ttnn.experimental.topk_large_indices(sc_rm, k=TOPK)
+                _free(sc_rm)
                 last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
+                _free(idx)
                 last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
                 last = ttnn.typecast(ttnn.minimum(last, float(Lb - 1)), ttnn.uint32)
                 tau = ttnn.gather(sc, -1, last)
-                keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
+                ge = ttnn.ge(sc, tau)
+                _free(sc, last, tau)
+                keep = ttnn.logical_and(finite, ge)
+                _free(finite, ge)
             else:
+                _free(sc)
                 keep = finite
         if DEBUG_KEEP is not None:
             _debug_keep(keep, p0 + s0, R)
-        mask = ttnn.typecast(ttnn.where(keep, 0.0, NEG_INF), ttnn.bfloat16)
+        m0 = ttnn.where(keep, 0.0, NEG_INF)
+        _free(keep)
+        mask = ttnn.typecast(m0, ttnn.bfloat16)
+        if mask.buffer_address() != m0.buffer_address():
+            _free(m0)
         o = ttnn.transformer.scaled_dot_product_attention(
             q, K, V, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
             program_config=_sdpa_cfg(mesh, R, Lb), compute_kernel_config=_hifi(_fid("SDPA")))  # [1,16,R,256]
+        _free(mask, q)
         o = ttnn.reshape(ttnn.permute(o, [0, 2, 1, 3]), [1, 1, R, A_H * A_D])
         y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,3072]
         if reduced:
@@ -705,19 +759,22 @@ def warm_p0_shapes(w: dict, mesh, chunk_lens, max_len: int, max_rows_per_chip: i
     B = cache.block_size
     t0, calls = time.perf_counter(), 0
 
-    def tp(T):
-        return stable_rows(T, nd, max_rows_per_chip)[1]
+    def tp(T, Lb):  # rows of the call that stable_plan puts on key bucket Lb (row cap at Lb)
+        return stable_rows(T, nd, stable_row_cap(Lb, max_rows_per_chip))[1]
 
     for T0 in chunk_lens:
         h = ttnn.from_torch(torch.zeros(1, 1, T0, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-        fams = [(0, T0, tp(T0))] + ([(1, T0 - 1, tp(T0)), (1, T0, tp(T0 + 32))] if T0 > 32 else [(1, T0, tp(T0 + 32))])
-        for a, n, Tp in fams:
+        fams = [(0, T0, T0)] + ([(1, T0 - 1, T0), (1, T0, T0 + 32)] if T0 > 32 else [(1, T0, T0 + 32)])
+        for a, n, T in fams:
             for Lb in stable.key_buckets(max_len):
                 Lb = (Lb + B - 1) // B * B
+                Tp = tp(T, Lb)
                 p0 = Lb - Tp
                 if p0 < 0 or (p0 == 0 and a):
                     continue
+                if stable_plan(T, nd, p0, B, max_rows_per_chip)[2] != Lb:  # host-checked: does not happen
+                    log is not None and log(f"warm_p0_shapes: T0 {T0} a {a} Lb {Lb}: start {p0} plans another Lb")
                 y = mqa_prefill(w, h, cache, [0], p0 + a, n, max_rows_per_chip=max_rows_per_chip)
                 ttnn.deallocate(y)
                 calls += 1
