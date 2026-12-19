@@ -250,7 +250,9 @@ def test_miss_long(c):
     before every chunk (as while other requests decode). After the eager warmup (head patch and SDPA page-table width
     classes up to max_seq_len) no chunk may miss the program cache. The 4096 prompt must also equal a one-call
     prefill bit-exactly. Needs a pool of about 6720 blocks (4096 prompt + its one-call reference + 32768 prompt; the
-    test never frees blocks): run it alone with TEST_NUM_BLOCKS=7168."""
+    test never frees blocks): run it alone with TEST_NUM_BLOCKS=7168. TEST_CHUNK sets the chunk (default 2048; 4096 for
+    a server run with --max-num-batched-tokens 4096; the pool size does not depend on it)."""
+    step = int(os.environ.get("TEST_CHUNK", "2048"))
     g = torch.Generator().manual_seed(1)
     res, ok = {}, True
     for n in (4096, 32768):
@@ -263,11 +265,11 @@ def test_miss_long(c):
         misses0 = c.gen.stats["prefill_cache_misses"]
         t0 = time.time()
         last = None
-        for s in range(0, n, 2048):
+        for s in range(0, n, step):
             if not c.gen.traces:
                 c.gen.capture()
-            last = c.prefill_logits([(req, text, s, min(n, s + 2048))])
-        r = dict(misses=c.gen.stats["prefill_cache_misses"] - misses0, seconds=round(time.time() - t0, 2))
+            last = c.prefill_logits([(req, text, s, min(n, s + step))])
+        r = dict(chunk=step, misses=c.gen.stats["prefill_cache_misses"] - misses0, seconds=round(time.time() - t0, 2))
         if n == 4096:
             ref = c.prefill_logits([(c.req(), text, 0, n)])
             r["chunked_vs_one_call"] = compare(last[0], ref[0])
