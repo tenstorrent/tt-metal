@@ -302,7 +302,10 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
         // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
         // cores); the cheaper plan wins, a tie keeps the strips
-        if (out_sg && w_.out_perm && !w_.il && !w_.trb && natw_enabled()) {
+        // NAT20 (DESIGN 2.82 "Price"): a row-major output too: under the column map every tile of a core's block is
+        // its own row write (32 x W 64 B requests per tile row, issue-bound); read in natural order a core's block is
+        // one run of consecutive output columns (one request per datum row)
+        if ((out_sg || epi_.rm) && w_.out_perm && !w_.il && !w_.trb && natw_enabled()) {
             cost2d::CandKw kn = kw;
             kn.il = true;
             kn.out_perm = 0;
