@@ -19,6 +19,7 @@
 #ifndef ARCH_QUASAR
 // The streaming path is not built on Quasar (factory: use_streaming_compute=false). Missing there so far:
 // pack-thread exp (exp_packthread_tile), exp_tile_first_column and the T6 semaphore handshake, among others.
+// Pack-thread exp has no Quasar equivalent by design: a port uses exp_tile on the SFPU thread instead.
 // See the guarded streaming branch in kernel_main() below.
 #include "compute_streaming.hpp"
 #endif

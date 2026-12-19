@@ -131,6 +131,8 @@ ALWI void exp_tile(
         scale));
 }
 
+// Not on Quasar, by design: Quasar runs the SFPU from its own thread (TRISC3), which borrows Dest from
+// math/pack, so math-thread FPU work already overlaps with exp_tile there and no pack-thread variant is needed.
 #ifndef ARCH_QUASAR
 
 /**
