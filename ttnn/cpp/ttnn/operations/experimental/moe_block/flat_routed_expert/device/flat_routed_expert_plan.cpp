@@ -776,7 +776,10 @@ FlatRoutedExpertPlan make_plan(
             all_down.size());
         p.down_cores.assign(all_down.begin(), all_down.begin() + teams * ks);
         ND = p.down_cores.size();
-        p.down_out_columns = kc / ks;
+        p.down_owners = env_u("FLAT_DN_OWNERS", ks);
+        TT_FATAL(p.down_owners >= 1 && p.down_owners <= ks && kc % p.down_owners == 0,
+                 "flat_routed_expert LAB K-split: {} owners of {} columns, {} members", p.down_owners, kc, ks);
+        p.down_out_columns = kc / p.down_owners;
         p.down_columns_per_core.assign(ND, kc);
         p.down_first_columns.assign(ND, 0);
         p.down_slice_chains = std::max(1u, env_u("FLAT_DN_SLICE_CHAINS", 1));
@@ -966,7 +969,7 @@ FlatRoutedExpertPlan make_plan(
                 p.down_member[d] = s;
                 p.down_team[d] = t;
                 p.down_first_columns[d] = t * kc;
-                p.down_out_first[d] = t * kc + s * p.down_out_columns;
+                p.down_out_first[d] = s < p.down_owners ? t * kc + s * p.down_out_columns : 0;
                 p.down_teams[t][s] = d;
             }
         }

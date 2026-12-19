@@ -259,7 +259,7 @@ void kernel_main() {
             noc_semaphore_inc(done_noc, freed - done_sent);
             done_sent = freed;
         }
-        if constexpr (flat_options::y_row_major) {
+        if constexpr (flat_options::y_row_major || !flat_options::down_rs_owner) {  // (LAB K-split non-owners: no y)
             out_done = num_v;  // (the y writes are down_weight_reader.cpp's)
         } else if (!y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
             const uint32_t src = get_read_ptr(out_cb);

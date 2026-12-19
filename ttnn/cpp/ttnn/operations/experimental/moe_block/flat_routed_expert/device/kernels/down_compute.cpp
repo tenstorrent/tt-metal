@@ -319,7 +319,7 @@ void compute_schedule() {
         if constexpr (!mm_rm) {
             cb_push_back(mm_out_cb, row_tiles * columns);
         }
-        if constexpr (ksplit > 1) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
+        if constexpr (ksplit > 1 && flat_options::down_rs_owner) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
             pending_rows[done % 4] = rows;
             if (done + 1 >= flat_options::reduce_depth) {  // (reduce lags the matmul by depth - 1 sub-blocks)
                 reduce_sub_block(pending_rows[(done + 1 - flat_options::reduce_depth) % 4]);
@@ -332,7 +332,7 @@ void compute_schedule() {
             read_entry();
         }
     }
-    if constexpr (ksplit > 1) {
+    if constexpr (ksplit > 1 && flat_options::down_rs_owner) {
         constexpr uint32_t lag = flat_options::reduce_depth - 1;
         const uint32_t left = total_sub_blocks < lag ? total_sub_blocks : lag;
         for (uint32_t i = 0; i < left; ++i) {

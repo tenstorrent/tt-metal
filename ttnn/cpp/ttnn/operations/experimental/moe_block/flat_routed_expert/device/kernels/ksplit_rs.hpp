@@ -17,6 +17,8 @@ template <uint32_t ks, uint32_t rows>
 struct TeamReduceScatter {
     static constexpr uint32_t ow = flat_options::down_out_columns, tcols = flat_options::down_team_columns;
     static constexpr uint32_t rsd = flat_options::reduce_depth, part_cb = 17, red_cb = 18, trid = 7;
+    static constexpr uint32_t owners = flat_options::down_rs_owners;
+    static constexpr bool is_owner = flat_options::down_rs_owner;
     static constexpr uint32_t part_tiles = rows * tcols, slot_tiles = rows * ow, slot_bytes = slot_tiles * 2048;
     static_assert(rsd >= 2 && rsd <= 3);
     uint32_t member = 0, red_addr = 0, mates[ks] = {}, num_v = 0;
@@ -42,14 +44,14 @@ struct TeamReduceScatter {
         free_ids[1] = flat_options::reduce_free_sem1;
         free_ids[2] = flat_options::reduce_free_sem2;
     }
-    bool done() const { return sent >= num_v && cons >= num_v; }
+    bool done() const { return sent >= num_v && (!is_owner || cons >= num_v); }
     void poll() {
         invalidate_l1_cache();
         if (!pending && sent < num_v && cb_pages_available_at_front(part_cb, part_tiles) &&
-            (sent < rsd || *sem_ptr(free_ids[sent % rsd]) >= ks * (sent / rsd))) {
+            (sent < rsd || *sem_ptr(free_ids[sent % rsd]) >= owners * (sent / rsd))) {
             const uint32_t src = get_read_ptr(part_cb);
             const uint32_t slot = red_addr + ((sent % rsd) * ks + member) * slot_bytes;
-            for (uint32_t t = 0; t < ks; ++t) {
+            for (uint32_t t = 0; t < owners; ++t) {
                 const uint64_t dst = mate(t, slot);
                 for (uint32_t r = 0; r < rows; ++r) {
                     noc_async_write_one_packet_with_trid(
@@ -66,18 +68,18 @@ struct TeamReduceScatter {
         }
         if (pending && noc_cmd_buf_ready(noc_index, write_cmd_buf) &&
             ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid)) {
-            for (uint32_t t = 0; t < ks; ++t) {
+            for (uint32_t t = 0; t < owners; ++t) {
                 noc_semaphore_inc(mate(t, get_semaphore(arr_ids[sent % rsd])), 1);
             }
             cb_pop_front(part_cb, part_tiles);
             ++sent;
             pending = false;
         }
-        while (pub < num_v && pub - cons < rsd && *sem_ptr(arr_ids[pub % rsd]) >= ks * (pub / rsd + 1)) {
+        while (is_owner && pub < num_v && pub - cons < rsd && *sem_ptr(arr_ids[pub % rsd]) >= ks * (pub / rsd + 1)) {
             cb_push_back(red_cb, ks * slot_tiles);
             ++pub;
         }
-        if (cons < pub && cb_pages_reservable_at_back(red_cb, (rsd - (pub - cons) + 1) * ks * slot_tiles)) {
+        if (is_owner && cons < pub && cb_pages_reservable_at_back(red_cb, (rsd - (pub - cons) + 1) * ks * slot_tiles)) {
             for (uint32_t t = 0; t < ks; ++t) {
                 noc_semaphore_inc(mate(t, get_semaphore(free_ids[cons % rsd])), 1);
             }

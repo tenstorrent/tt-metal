@@ -140,6 +140,8 @@ constexpr uint32_t reduce_free_sem = get_named_compile_time_arg_val("reduce_free
 // LAB timing switches (FLAT_LAB_FLAGS): 1 no reduce-scatter traffic (local partials only, wrong y)
 constexpr uint32_t lab_flags = get_named_compile_time_arg_val("lab_flags");
 constexpr uint32_t rs_arg_base = get_named_compile_time_arg_val("rs_arg_base");  // (LAB K-split)
+constexpr bool down_rs_owner = get_named_compile_time_arg_val("down_rs_owner") != 0;  // (owns columns, writes y)
+constexpr uint32_t down_rs_owners = get_named_compile_time_arg_val("down_rs_owners");  // (owners a team)
 // 16-column units a gate/up core computes per row (0: whole gate/up tile pairs, 2 x NP tiles a row)
 constexpr uint32_t gate_up_units = get_named_compile_time_arg_val("gate_up_units");
 // h tiles a gate/up core produces per row with 16-column units

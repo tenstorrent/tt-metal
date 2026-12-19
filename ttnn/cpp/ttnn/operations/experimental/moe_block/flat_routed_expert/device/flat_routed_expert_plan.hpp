@@ -134,6 +134,10 @@ struct FlatRoutedExpertPlan {
     // columns, then the team reduce-scatters: member s owns columns down_out_first[d] .. + down_out_columns. k = 1:
     // off.
     uint32_t down_ksplit = 1, down_k_tiles = 0, down_out_columns = 0, down_slice_chains = 1;
+    // (LAB K-split: members 0 .. down_owners - 1 of a team own its columns, c / owners each, and write y; the others
+    // only send partials - FLAT_DN_OWNERS, default k)
+    uint32_t down_owners = 1;
+    bool down_is_owner(uint32_t d) const { return down_ksplit <= 1 || down_member.at(d) < down_owners; }
     std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first;
     std::vector<std::vector<uint32_t>> down_teams;             // team t: its down core indices by member
     uint32_t down_rs_depth = 2;                                // (LAB: sub-blocks of partials in flight, FLAT_RS_DEPTH)
