@@ -61,10 +61,14 @@ def hook(m):
 
 
 def stat(a, b):
+    """(max |a - b|, that / max |a|, ||a - b|| / ||a||)"""
     a, b = a.float(), b.float()
-    d = float((a - b).abs().max()) if a.numel() else 0.0
-    ref = float(a.abs().max()) if a.numel() else 0.0
-    return d, d / ref if ref else 0.0
+    if not a.numel():
+        return 0.0, 0.0, 0.0
+    d = float((a - b).abs().max())
+    ref = float(a.abs().max())
+    na = float(a.norm())
+    return d, d / ref if ref else 0.0, float((a - b).norm()) / na if na else 0.0
 
 
 def main():
@@ -129,12 +133,13 @@ def main():
                 kind, ha, ya = per_row[r]["mix"][b]
                 _, hb, yb = bmix[b * B + r]
                 row_stats.append((stat(ha, hb), stat(ya, yb)))
-            line = f"RES {b:2d} {kind:4s} | h {max(s[0][0] for s in row_stats):.3g} ({max(s[0][1] for s in row_stats):.2g})" \
-                   f" | y {max(s[1][0] for s in row_stats):.3g} ({max(s[1][1] for s in row_stats):.2g})"
+            line = f"RES {b:2d} {kind:4s} | h {max(s[0][0] for s in row_stats):.3g} ({max(s[0][1] for s in row_stats):.2g}," \
+                   f" norm {max(s[0][2] for s in row_stats):.2g}) | y {max(s[1][0] for s in row_stats):.3g}" \
+                   f" ({max(s[1][1] for s in row_stats):.2g}, norm {max(s[1][2] for s in row_stats):.2g})"
             worst = [(f"block {b} {kind} mixer input", row_stats[r][0], r) for r in range(B)] + \
                     [(f"block {b} {kind} mixer output", row_stats[r][1], r) for r in range(B)]
             print(line, flush=True)
-            for what, (d, rel), r in worst:
+            for what, (d, rel, _nrm), r in worst:
                 if first is None and rel > 2e-2:
                     first = (what, r, d, rel)
         for k in range(min(len(per_row[0]["ffn"]), len(bffn))):
@@ -144,14 +149,35 @@ def main():
                 _, ga, za = per_row[r]["ffn"][k]
                 gs.append(stat(ga[: T[r]], gb_[off[r]: off[r] + T[r]]))
                 zs.append(stat(za[: T[r]], zb_[off[r]: off[r] + T[r]]))
-            print(f"RES ffn {k:2d} {kind:5s} | g {max(s[0] for s in gs):.3g} ({max(s[1] for s in gs):.2g}) | "
-                  f"z {max(s[0] for s in zs):.3g} ({max(s[1] for s in zs):.2g}) | per row z rel "
-                  f"{[round(s[1], 4) for s in zs]}", flush=True)
+            print(f"RES ffn {k:2d} {kind:5s} | g {max(s[0] for s in gs):.3g} ({max(s[1] for s in gs):.2g}, norm "
+                  f"{max(s[2] for s in gs):.2g}) | z {max(s[0] for s in zs):.3g} ({max(s[1] for s in zs):.2g}, norm "
+                  f"{max(s[2] for s in zs):.2g}) | per row z norm-rel {[round(s[2], 4) for s in zs]}", flush=True)
         for k in sa:
             for j, name in ((0, "conv"), (1, "rec")):
                 per_slot = [stat(sa[k][j][s], sb[k][j][s]) for s in range(B)]
                 print(f"RES state block {k} {name}: per slot max|d| {[round(p[0], 4) for p in per_slot]}", flush=True)
         print(f"RES first past 2% relative: {first}", flush=True)
+        # per-row prefill time, ROWINV off vs on (toggled in process: common._ROWINV), start 0 into the dummy slot
+        import time
+
+        from ..tt import common as C
+
+        m = g.model
+        for T in (21, 64, 128, 256, 512, 1000):
+            ids = torch.randint(1000, 100000, (T,), generator=gen)
+            row = pt[3]
+            ts = {}
+            for on in (False, True, False, True):
+                C._ROWINV = on
+                m.prefill_row(ids, 0, m.dummy_slot, row, want_hidden=True)  # compile / warm
+                ttnn.synchronize_device(mesh)
+                t0 = time.perf_counter()
+                for _ in range(3):
+                    m.prefill_row(ids, 0, m.dummy_slot, row, want_hidden=True)
+                ttnn.synchronize_device(mesh)
+                ts.setdefault(on, []).append((time.perf_counter() - t0) / 3 * 1e3)
+            C._ROWINV = True
+            print(f"RES prefill_row T={T}: ROWINV off {min(ts[False]):.1f} ms, on {min(ts[True]):.1f} ms", flush=True)
     finally:
         close_mesh(mesh)
     return 0
