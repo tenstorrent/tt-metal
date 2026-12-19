@@ -80,7 +80,7 @@ def test_request_groups() -> None:
 
 
 def test_link_assignment() -> None:
-    """The matched comparisons change only which parallel link carries each worker's traffic."""
+    """Check shortest paths, coverage and longest vertical distance first on the Galaxy."""
     from collections import Counter
     from types import SimpleNamespace
 
@@ -88,29 +88,28 @@ def test_link_assignment() -> None:
 
     from models.demos.deepseek_v41_flash_d_p.tt.engram_device import EngramLookup
 
-    from .link_trials import layout
-
-    plan = SimpleNamespace(R=8, C=4, n=32, wraps=(True, True), links=2, split_sender=True, fast=True)
-    loads = {name: Counter() for name in ("base", "hot", "stripe", "hot:flip", "stripe:flip")}
-    for q in range(plan.n):
-        chip = divmod(q, plan.C)
-        original = EngramLookup._sender_groups(plan, chip)
-        cases = {name: layout(original, chip, name) for name in loads}
-        assert cases["base"] == original
-        for name, (ports, workers, groups) in cases.items():
-            if name != "base":
-                assert (workers, groups) == cases["hot"][1:]
-            assert sorted(map(len, groups)) == [1, 1, 1, 1, 6, 6, 8, 8]
+    plan = SimpleNamespace(R=8, C=4, n=32, wraps=(True, True), links=2, split_sender=True)
+    for balanced in (False, True):
+        plan._balance_routes = balanced
+        loads = Counter()
+        for q in range(plan.n):
+            chip = divmod(q, plan.C)
+            ports, workers, groups = EngramLookup._sender_groups(plan, chip)
+            assert sorted(map(len, groups)) == [1] * 4 + ([7] * 4 if balanced else [6, 6, 8, 8])
+            assert len(set(ports)) == 8
             for d, k in enumerate(workers):
                 assert d in groups[k]
                 if d == q:
                     assert ports[k] == "local"
                     continue
                 direction, plane = ports[k]
-                hops = route(chip, divmod(d, plan.C), plan.R, plan.C, *plan.wraps, plane)
+                hops = route(chip, divmod(d, plan.C), plan.R, plan.C, *plan.wraps, plane, balanced)
                 assert hops[0][1] == direction
                 for pos, hop in hops:
-                    loads[name][pos, hop, plane] += 1
-    for name, counts in loads.items():
-        assert sum(counts.values()) == 3072
-        assert max(counts.values()) == (28 if name.startswith("hot") else 20)
+                    loads[pos, hop, plane] += 1
+            if balanced:
+                for group in groups:
+                    distances = [min((d // 4 - chip[0]) % 8, (chip[0] - d // 4) % 8) for d in group]
+                    assert distances == sorted(distances, reverse=True)
+        assert sum(loads.values()) == 3072
+        assert max(loads.values()) == (16 if balanced else 20)

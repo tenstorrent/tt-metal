@@ -98,19 +98,6 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
-    if trials := os.getenv("ENGRAM51_LINK_TRIALS"):
-        from .link_trials import install
-        from .stalls import configure
-
-        assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
-        for name in trials.split(","):
-            mode = "waits" if name.endswith("+waits") else "real"
-            with monkeypatch.context() as patch:
-                install(patch, name.removesuffix("+waits"), emit)
-                configure(mode, patch)
-                emit("mode", mode=mode, trial=name)
-                exercise(mesh, h, tables, load, "direct_fast", mode)
-        return
     if os.getenv("ENGRAM51_STALLS"):
         from .stalls import FOLLOW, MODES, configure
 
@@ -137,6 +124,7 @@ def test_galaxy(mesh_device, monkeypatch):
             "direct_pipeline",
             "direct_flow",
             "direct_fast",
+            "direct_balanced",
         )
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
@@ -149,11 +137,15 @@ def exercise(mesh, h, tables, load, method, diagnostic=None):
         tables,
         N,
         direct=method.startswith("direct"),
-        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow", "direct_fast"),
-        pipeline=method in ("direct_pipeline", "direct_flow", "direct_fast"),
-        split_sender=method in ("direct_flow", "direct_fast"),
-        fast=method == "direct_fast",
+        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow", "direct_fast", "direct_balanced"),
+        pipeline=method in ("direct_pipeline", "direct_flow", "direct_fast", "direct_balanced"),
+        split_sender=method in ("direct_flow", "direct_fast", "direct_balanced"),
+        fast=method in ("direct_fast", "direct_balanced"),
     )
+    if method == "direct_fast":
+        lookup._balance_routes = False  # prior benchmark control
+    if method == "direct_balanced":
+        assert lookup._balance_routes
     hist = ed.new_history(mesh, 160000)
     inputs = []
     for name, start, valid in CASES:
@@ -202,7 +194,7 @@ def exercise(mesh, h, tables, load, method, diagnostic=None):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range", "direct_pipeline", "direct_flow", "direct_fast")
+        assert method in ("direct48", "range", "direct_pipeline", "direct_flow", "direct_fast", "direct_balanced")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 

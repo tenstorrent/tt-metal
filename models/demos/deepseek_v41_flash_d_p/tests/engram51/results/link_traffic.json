@@ -1,0 +1,14 @@
+{
+  "remote_data_B": 76171840,
+  "data_packets": 21019,
+  "peak_link_B": 1265088,
+  "peak_sender_B": 580736,
+  "peak_link_floor_us": 50.60352,
+  "byte_hops": 236306176,
+  "active_forwarding_indices": [
+    [
+      0,
+      1
+    ]
+  ]
+}
