@@ -24,6 +24,9 @@ struct SDPABackwardQParams {
     bool has_gate{false};
     // Ring SDPA builds these params with only the mask type and dropout set and relies on the defaults.
     SDPABackwardQOutputs outputs{};
+    // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of key tiles for each query tile (see
+    // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
+    std::vector<uint32_t> tile_ranges{};
 };
 
 struct SDPABackwardQInputs {

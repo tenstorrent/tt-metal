@@ -436,10 +436,20 @@ void kernel_main() {
     cb_wait_front(cb_attn_mask, sdpa_items::kNumCausalMaskTiles);
 #endif
 
+#ifdef KV_RANGES
+    // Key ranges: the runtime args start with the core's item count and each item's K/V step count (the length of
+    // the step ranges the reader walks for it) in work-list order, then the work list.
+    const uint32_t num_range_items = get_arg_val<uint32_t>(0);
+    uint32_t steps_arg = 1U;
+    for_each_work_item(/* arg_idx */ 1U + num_range_items, [&](uint32_t item) {
+        process_q_chunk(item, get_arg_val<uint32_t>(steps_arg++));
+    });
+#else
     for_each_work_item(/* arg_idx */ 0, [](uint32_t item) {
         const uint32_t first_row_tile = sdpa_items::first_row_tile_of(item, q_num_chunks, Sq_chunk_t);
         process_q_chunk(item, num_kv_steps_of_chunk<Kt, Sq_chunk_t, Sk_chunk_t>(first_row_tile));
     });
+#endif
 
 #ifdef CAUSAL_MASK
     cb_pop_front(cb_attn_mask, sdpa_items::kNumCausalMaskTiles);
