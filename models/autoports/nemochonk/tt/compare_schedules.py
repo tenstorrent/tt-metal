@@ -20,6 +20,7 @@ MODES = (
     "late",
     "networks",
     "route_input",
+    "exchange",
     "mixer",
     "mixed",
     "row_depth",
@@ -46,6 +47,15 @@ def plan(mode, batch, contexts):
             ("rotate", {"*.key_network": 6}),
             ("project", {"*.key_network": 4, "*.projection_vc": 11}),
             ("pull", {"*.key_network": 4, "*.pull_exchange": True}),
+        ]
+    if mode == "exchange":
+        if batch != 16:
+            raise ValueError("Expert output exchange comparison requires B16")
+        # Include the edge-to-edge control, a second control for the
+        # input schedule and the send groups tested by check_multi.
+        return [
+            ("control", {"E.route_input": 0, "E.early_tp": 0}),
+            *((f"split_{mask}", {"E.route_input": 2, "E.early_tp": mask}) for mask in (0, 1, 2, 4, 6, 7)),
         ]
     if mode == "route_input":
         if batch != 16:

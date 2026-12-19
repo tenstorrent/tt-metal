@@ -2054,3 +2054,10 @@ in PACK. Watchdog terminated the job at 00:46:43, reset started
 audit and its tests took .022 h, 266+7 passed, including detection
 of a wrong plugin, altered gate arithmetic, altered measurement
 arguments, incorrect scheduler config path and unsuccessful exits.
+
+00:48 UTC. Reset and cooldown took 103 s. All four chips opened
+for 1797641306 at 00:48:28. Prepared full B16 exchange comparison
+for after the isolated check, .02 h estimate, .007 h coding, .045 h
+board. Compare all five masks plus input pipeline and unmodified
+controls under identical routing. The latent expansion starts after
+output exchange, so inspect its start against marks 4–6.
