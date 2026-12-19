@@ -327,6 +327,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   an EPB16=2 hang in served_hang_bis would clear MoE. NEMO_MOE_EPB16 default back to 2 (9f798fb7e57;
   costs ~1 ms/step at B=16, the gain moe_epb16 measured); =4 stays opt-in until the red core's stuck write is fixed.
   Confirmation runs: served_hang_bis (offline replay, EPB16 2 then 4, inspector on), then rc_served3 (served, EPB16=2).
+- 10:27Z served_hang_bis stalled in its EPB16=2 half, during warm-up prefill, before any decode: chip 1 ran a one-core scalar
+  BinaryNg ([1,1,96,5120] bf16, core (4,3)) that never finished, while the other chips idled. There was no stuck NOC buffer,
+  and (8,0) wasn't involved. The same warm-up had passed at this code in rc_served, rc_served2 and served_mem. Three hangs
+  in a row, all on chip 1, in three different programs: chip-1 health or board state after the resets joins EPB16=4 as a
+  candidate. rc_served3 (EPB16=2, interim) is the discriminator. If it hangs too, board-health runs follow (served_mem at
+  60abb7a, a pre-a654a42 decode test), and a recurring chip-1 fault goes into Known limits.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
