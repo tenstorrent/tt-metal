@@ -149,13 +149,14 @@ AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
 }
 
 AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
-    const Tensor& w, const std::string& fidelity, uint32_t kbw, std::optional<uint32_t> cluster_axis, bool swiglu) {
-    return amm::wrap_ag_weight(w, fid_of(fidelity), kbw, cluster_axis, swiglu);
+    const Tensor& w, const std::string& fidelity, uint32_t kbw, std::optional<uint32_t> cluster_axis, bool swiglu,
+    bool line) {
+    return amm::wrap_ag_weight(w, fid_of(fidelity), kbw, cluster_axis, swiglu, line);
 }
 
 AutomatmulCollectiveWeight automatmul_wrap_rs_weight(
-    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis) {
-    return amm::wrap_rs_weight(w, fid_of(fidelity), cluster_axis);
+    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis, bool line) {
+    return amm::wrap_rs_weight(w, fid_of(fidelity), cluster_axis, line);
 }
 
 namespace {

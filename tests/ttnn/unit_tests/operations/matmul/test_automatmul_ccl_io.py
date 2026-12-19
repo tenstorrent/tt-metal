@@ -328,6 +328,49 @@ def test_all_gather_minimal_matmul_async_signature(mesh_device, device_params, a
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("kind", ["ag", "rs"])
+def test_requested_topology(mesh_device, device_params, axis, kind):
+    """GCL7 (DESIGN.md 2.83): tt-metal's signatures honour topology=Linear (a line even where the fabric closes the
+    group into a ring); Ring / None run the fabric's topology. Same results either way."""
+    import ttnn._experimental.automatmul as A
+
+    n = ngroups(axis)[1]
+    S, K, Nn = 256, 5120, 1024
+    torch.manual_seed(0)
+    ckc = ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                 fp32_dest_acc_en=True, packer_l1_acc=True)
+    fabric_ring = A._op().automatmul_ccl_topology(mesh_device, axis)[1]
+    for topo in (ttnn.Topology.Linear, ttnn.Topology.Ring, None):
+        if kind == "ag":
+            Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+            wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+            Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+            x, xs = group_x(mesh_device, axis, S, K // n)
+            y = amm().all_gather_minimal_matmul_async(
+                x, wt, topology=topo, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.bfloat16,
+                compute_kernel_config=ckc, cluster_axis=axis)[0]
+            check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"agmm topology={topo}")
+        else:
+            Kr, N = 1024, 4096
+            Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+            wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+            Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+            x, xs = group_x(mesh_device, axis, S, Kr)
+            _, y = amm().minimal_matmul_strided_reduce_scatter_async(
+                x, wt, 3, None, ttnn.CoreCoord(0, 8), compute_kernel_config=ckc, topology=topo, cluster_axis=axis,
+                memory_config_mm=ttnn.DRAM_MEMORY_CONFIG, rs_output_mem_config=ttnn.DRAM_MEMORY_CONFIG)
+            check(y, lambda d: rs_ref(axis, xs, Wr, d), 0.998, f"mmrs topology={topo}")
+        cw = list(A._CCL_RAW.values())[-1]
+        assert cw.force_line == (topo == ttnn.Topology.Linear), (topo, cw.force_line)
+        line = cw.force_line or not fabric_ring
+        assert A._op().automatmul_ccl_topology(mesh_device, axis)[1] == fabric_ring  # the fabric's view unchanged
+        assert line == (topo == ttnn.Topology.Linear or not fabric_ring)
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
 def test_all_gather_minimal_matmul_async_refusals(mesh_device, device_params, axis):
     n = ngroups(axis)[1]
     K, Nn = 5120, 1024

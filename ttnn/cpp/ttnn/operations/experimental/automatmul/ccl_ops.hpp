@@ -68,11 +68,14 @@ CollectiveWeightPtr prepare_rs_weight(
 // gathered width, N' the die's columns; swiglu: N' = 2 n in gate / up tile pairs, tt-metal's fuse_swiglu layout) or
 // [K_r, N] (RS: the row-parallel shard), bf16 / bf8_b / bf4_b / fp32 TILE, DRAM interleaved or DRAM WIDTH_SHARDED
 // (wrap_weight's layouts). The weight object holds the layout only; each call passes the tensor (w_tensor).
+// GCL7 (DESIGN.md 2.83): line = the caller's topology=Linear (tt-metal's signatures): the axis' groups run as lines
+// even where the fabric closes them into rings (tt-metal's semantics: the requested topology is never changed)
 CollectiveWeightPtr wrap_ag_weight(
     const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, uint32_t kbw = 0,
-    std::optional<uint32_t> axis = std::nullopt, bool swiglu = false);
+    std::optional<uint32_t> axis = std::nullopt, bool swiglu = false, bool line = false);
 CollectiveWeightPtr wrap_rs_weight(
-    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, std::optional<uint32_t> axis = std::nullopt);
+    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, std::optional<uint32_t> axis = std::nullopt,
+    bool line = false);
 
 // GCL2: a call's I/O options (tt-metal's fused ops' arguments)
 struct CclOpts {

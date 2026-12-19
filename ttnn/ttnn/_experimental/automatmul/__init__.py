@@ -1530,6 +1530,24 @@ _CCL_RAW = collections.OrderedDict()
 _CCL_RAW_MESH = {}  # GCL4: each _CCL_RAW entry's mesh (_mesh_key), checked on a hit
 
 
+# GCL7 (DESIGN.md 2.83): the caller's topology=Linear in tt-metal's signatures: a ttnn weight read in place runs its
+# axis' groups as lines even where the fabric closes them into rings (tt-metal's semantics: the requested topology is
+# never changed). Set for the duration of one signature call (_requested_topology); a prepared weight keeps its own.
+_TOPO_LINE = [False]
+
+
+class _requested_topology:
+    def __init__(self, topology):
+        self.line = topology is not None and topology == ttnn.Topology.Linear
+
+    def __enter__(self):
+        self.old = _TOPO_LINE[0]
+        _TOPO_LINE[0] = self.line
+
+    def __exit__(self, *a):
+        _TOPO_LINE[0] = self.old
+
+
 def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swiglu=False):
     """(CollectiveWeight, the ttnn tensor of this call or None) for a prepared weight or a ttnn weight read in place."""
     if CollectiveWeight is not None and isinstance(w, CollectiveWeight):
@@ -1544,15 +1562,17 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
     _mesh_check(mesh)
     axis, _ = _group_size(mesh, cluster_axis)
     fid = _fid_name(math_fidelity if math_fidelity is not None else RAW_DEFAULT_FIDELITY)
-    key = (_raw_key(w, fid), kind, axis, int(kbw or 0), bool(swiglu))
+    line = bool(_TOPO_LINE[0])
+    key = (_raw_key(w, fid), kind, axis, int(kbw or 0), bool(swiglu), line)
     cw = _CCL_RAW.get(key)
     if cw is not None and _CCL_RAW_MESH.get(key) != key[0][0]:  # GCL4: an entry of another mesh: wrapped again
         cw = None
     if cw is None:
         if kind == "ag":
-            cw = _op().automatmul_wrap_ag_weight(w, fid, kbw=int(kbw or 0), cluster_axis=axis, swiglu=bool(swiglu))
+            cw = _op().automatmul_wrap_ag_weight(w, fid, kbw=int(kbw or 0), cluster_axis=axis, swiglu=bool(swiglu),
+                                                 line=line)
         else:
-            cw = _op().automatmul_wrap_rs_weight(w, fid, cluster_axis=axis)
+            cw = _op().automatmul_wrap_rs_weight(w, fid, cluster_axis=axis, line=line)
         _CCL_RAW[key] = cw
         _CCL_RAW_MESH[key] = key[0][0]
         if len(_CCL_RAW) > _RAW_MAX:
@@ -1641,8 +1661,9 @@ def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bi
 # ------------------------------------------------------------------------------------------------ tt-metal signatures
 # GCL2 (user decision 2026-12-17): the fused collectives take tt-metal's own signatures, so a model swaps the call
 # (ttnn.experimental.X -> automatmul.X). The transport and tuning arguments (semaphores, links, workers, buffers,
-# grids, core offsets, configs, topology) are accepted and ignored: automatmul places its own workers and plans its own
-# grid on the fabric the mesh has. What automatmul does not serve raises ValueError.
+# grids, core offsets, configs) are accepted and ignored: automatmul places its own workers and plans its own grid on
+# the fabric the mesh has. GCL7: topology=Linear is honoured (a line even on a ring fabric, tt-metal's semantics);
+# None / Ring: the fabric's topology (a ring where the fabric closes the group). What automatmul does not serve raises ValueError.
 def _ckc_fid(ckc):
     f = _ckc_fidelity(ckc)
     return f if f is not None else "HiFi2"  # tt-metal's fused ops: HiFi2 by default
@@ -1703,12 +1724,13 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
     sizes = [int(v) for v in (chunk_sizes or [])]
     nch = len(sizes) if sizes and len(set(sizes)) == 1 else (int(chunks or 1) if not sizes else 1)
     native_chunks = nch > 1
-    y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
-                          dtype=dtype, memory_config=memory_config, bias=bias_tensor,
-                          gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
-                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
-                          addcmul_input_tensor1=addcmul_input_tensor1, addcmul_input_tensor2=addcmul_input_tensor2,
-                          scalar=scalar, chunks=nch if native_chunks else 1)
+    with _requested_topology(topology):
+        y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
+                              dtype=dtype, memory_config=memory_config, bias=bias_tensor,
+                              gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
+                              math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
+                              addcmul_input_tensor1=addcmul_input_tensor1, addcmul_input_tensor2=addcmul_input_tensor2,
+                              scalar=scalar, chunks=nch if native_chunks else 1)
     if native_chunks:
         return y
     return _chunked(y, chunks, chunk_sizes, memory_config)
@@ -1740,9 +1762,10 @@ def all_gather_matmul_async(input_tensor, weight_tensor, persistent_output_buffe
         shp = list(input_tensor.shape)
         _, n = _group_size(mesh, None)
         gb = ttnn.empty(shp[:-1] + [shp[-1] * n], input_tensor.dtype, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
-    y = all_gather_matmul(input_tensor, weight_tensor, activation=activation, path="split", dtype=dtype,
-                          memory_config=memory_config_mm, bias=bias, gather_buffer=gb,
-                          math_fidelity=_ckc_fid(compute_kernel_config))
+    with _requested_topology(topology):
+        y = all_gather_matmul(input_tensor, weight_tensor, activation=activation, path="split", dtype=dtype,
+                              memory_config=memory_config_mm, bias=bias, gather_buffer=gb,
+                              math_fidelity=_ckc_fid(compute_kernel_config))
     ag = gb
     if memory_config_ag is not None and memory_config_ag != gb.memory_config():
         ag = ttnn.to_memory_config(gb, memory_config_ag)
@@ -1793,10 +1816,11 @@ def minimal_matmul_strided_reduce_scatter_async(input_tensor, weight_tensor, dim
     the addcmul ternary on the RS output (GCL5: in the reduce-scatter's last step on a ring, DESIGN 2.76)."""
     if sub_device_id is not None:
         raise ValueError("automatmul: sub_device_id is not served by the fused reduce-scatter")
-    mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,
-                       rs_output_mem_config, compute_kernel_config, optional_rs_output_tensor,
-                       fused_activation=fused_activation,
-                       tern=(addcmul_input_tensor1, addcmul_input_tensor2, fused_ternary_scalar))
+    with _requested_topology(topology):
+        mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,
+                           rs_output_mem_config, compute_kernel_config, optional_rs_output_tensor,
+                           fused_activation=fused_activation,
+                           tern=(addcmul_input_tensor1, addcmul_input_tensor2, fused_ternary_scalar))
     return [mm, y]
 
 
@@ -1813,9 +1837,10 @@ def matmul_reduce_scatter_async(input_tensor, weight_tensor, persistent_intermed
         raise ValueError("automatmul: transpose_a / transpose_b / subdevice_id / core_grid are not served")
     if activation is None and program_config is not None:
         activation = getattr(program_config, "fused_activation", None)
-    return _rs_common(input_tensor, weight_tensor, dim, None, bias, dtype, memory_config_mm, memory_config_rs,
-                      compute_kernel_config, persistent_output_buffer, intermediate=persistent_intermediate_buffer,
-                      fused_activation=activation)
+    with _requested_topology(topology):
+        return _rs_common(input_tensor, weight_tensor, dim, None, bias, dtype, memory_config_mm, memory_config_rs,
+                          compute_kernel_config, persistent_output_buffer, intermediate=persistent_intermediate_buffer,
+                          fused_activation=activation)
 
 
 def __getattr__(name):

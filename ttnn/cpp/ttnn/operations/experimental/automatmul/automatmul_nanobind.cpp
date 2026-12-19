@@ -649,6 +649,8 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("ilv", &amm::CollectiveWeight::ilv)
         .def_ro("Nb", &amm::CollectiveWeight::Nb)
         .def_ro("axis", &amm::CollectiveWeight::axis)
+        // GCL7 (DESIGN.md 2.83): the groups run as lines (the caller's topology=Linear, or the CCL_LINE hook)
+        .def_ro("force_line", &amm::CollectiveWeight::force_line)
         .def_prop_ro("layout", [](const amm::CollectiveWeight& w) {
             return std::const_pointer_cast<prim::WeightLayout>(w.layout);
         })
@@ -1070,10 +1072,11 @@ void bind_automatmul(nb::module_& mod) {
     ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
         mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
         &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
-        nb::arg("cluster_axis") = nb::none(), nb::arg("swiglu") = false);
+        nb::arg("cluster_axis") = nb::none(), nb::arg("swiglu") = false, nb::arg("line") = false);
     ttnn::bind_function<"automatmul_wrap_rs_weight", "ttnn.experimental.">(
         mod, R"doc(GCL2: matmul_reduce_scatter's weight read in place: a ttnn mesh tensor [K_r, N] per die.)doc",
-        &ops::automatmul_wrap_rs_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("cluster_axis") = nb::none());
+        &ops::automatmul_wrap_rs_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("cluster_axis") = nb::none(),
+        nb::arg("line") = false);
     ttnn::bind_function<"automatmul_matmul_reduce_scatter", "ttnn.experimental.">(
         mod,
         R"doc(out_r = columns r of sum_q x_q @ W_q on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4); x bf16 TILE [1, 1, S, K_r], S % 32 == 0; path: None (priced), "decoupled", "fused" or "split".)doc",

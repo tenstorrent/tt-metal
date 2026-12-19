@@ -978,7 +978,7 @@ void check_gbuf(const Tensor& g, uint32_t M, uint32_t width, DataType dt) {
 
 // ------------------------------------------------------------------------------------------------ GCL2: wrapped weights
 CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t kbw, std::optional<uint32_t> axis,
-                                   bool swiglu) {
+                                   bool swiglu, bool line) {
     MeshDevice* mesh = t.device();
     if (mesh == nullptr) {
         throw std::invalid_argument("automatmul: the weight must be a device tensor on the mesh");
@@ -1026,12 +1026,12 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
     cw->kbw = ag_kbw(Ktl, kbw);
     cw->ilv = 2;
     cw->axis = ring.axis;
-    cw->force_line = line_hook();
+    cw->force_line = line_hook() || line;  // GCL7: the caller's topology=Linear
     cw->natural = true;
     return cw;
 }
 
-CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::optional<uint32_t> axis) {
+CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::optional<uint32_t> axis, bool line) {
     MeshDevice* mesh = t.device();
     if (mesh == nullptr) {
         throw std::invalid_argument("automatmul: the weight must be a device tensor on the mesh");
@@ -1056,7 +1056,7 @@ CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::opt
     cw->mesh_id = mesh->id();
     cw->Nb = lay->N / ring.n;
     cw->axis = ring.axis;
-    cw->force_line = line_hook();
+    cw->force_line = line_hook() || line;  // GCL7: the caller's topology=Linear
     cw->natural = true;
     return cw;
 }

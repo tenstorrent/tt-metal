@@ -106,9 +106,10 @@ AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
 // tensor as w_tensor
 AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
     const Tensor& w, const std::string& fidelity, uint32_t kbw = 0, std::optional<uint32_t> cluster_axis = std::nullopt,
-    bool swiglu = false);
+    bool swiglu = false, bool line = false);
 AutomatmulCollectiveWeight automatmul_wrap_rs_weight(
-    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt);
+    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt,
+    bool line = false);
 Tensor automatmul_all_gather_matmul(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
     const std::optional<std::string>& path, const std::string& kernel_dir,
