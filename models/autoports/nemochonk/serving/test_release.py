@@ -55,7 +55,7 @@ class Release(unittest.TestCase):
             self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
-            self.assertEqual(opt.expert_read, "prefer4")
+            self.assertEqual(opt.expert_read, "hidden4_pack")
             self.assertEqual(opt.short_read, "lag")
             self.assertEqual(opt.gate_fraction, 3)
             self.assertEqual(opt.rms_scale, "both")

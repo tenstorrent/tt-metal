@@ -53,6 +53,7 @@ class Prefill:
     later_gdp_mode = None
     ordered_layers = 0
     rolling_gdp = False
+    tp_4096 = "control"
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
@@ -85,6 +86,9 @@ class Prefill:
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:
                     mode = self.later_gdp_mode
                 pair = ProjectionPair(layer, mode=prompt_gdp_mode(mode, rows, self.rolling_gdp) if kind == "M" else 0)
+                if rows == 4096 and kind == "M" and self.tp_4096 != "control":
+                    assert self.rolling_gdp
+                    pair.tp_plan = self.tp_4096
                 if kind == "*" and 32768 <= self.table.shape[-1] * 32 < 262144:
                     pair.stage.parallel_select = True
                     pair.stage.dual_sender = True

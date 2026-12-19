@@ -45,7 +45,7 @@ class Profile:
             "4096",
             "--local-plans",
             "--expert-read",
-            "prefer4",
+            "hidden4_pack",
             "--short-read",
             "lag",
             "--ring-kib",

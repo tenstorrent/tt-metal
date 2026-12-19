@@ -34,6 +34,7 @@ class PairedPrefill(Prefill):
     """In-process control with identical expert programs, allocations and weights."""
 
     paired_mode = None
+    paired_transport = None
     vc_readback = False
 
     def bind(self, model, cache, rows):
@@ -67,9 +68,14 @@ class PairedPrefill(Prefill):
         for role, value in sorted(self.exchange._scratch.items()):
             print("workspace", role, hex(value.buffer_address()), flush=True)
         primary = self.bindings[n].programs
-        self.gdp_mode = self.paired_mode
+        if self.paired_transport:
+            assert self.tp_4096 == "control" and self.rolling_gdp and n == 4096
+            self.tp_4096 = self.paired_transport
+        else:
+            self.gdp_mode = self.paired_mode
         other = self.bind(model, cache, n).programs
         self.gdp_mode = Prefill.gdp_mode
+        self.tp_4096 = Prefill.tp_4096
         self.alternate = tuple(
             b if kind == "M" else a for a, b, kind in zip(primary, other, "I" + model.pattern, strict=True)
         )
@@ -136,6 +142,14 @@ def parts(
                     from .compare_prompt import check
 
                     trials.append(check(p, m, idx - 1, trace, repeats))
+                if isinstance(p, PairedPrefill) and p.paired_transport and kind == "M":
+                    print(
+                        "GDP timing",
+                        idx - 1,
+                        p.paired_transport if alternate else "control",
+                        round(1e6 * elapsed, 3),
+                        flush=True,
+                    )
                 if isinstance(p, PairedPrefill) and kind == "E":
                     mode = p.paired_mode if alternate else p.gdp_mode
                     if p.vc_readback:
@@ -249,7 +263,7 @@ def run(model, args, data):
                 record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
-        if args.paired_mode is not None:
+        if args.paired_mode is not None or args.paired_transport:
             expected = recurrent_snapshot(model)
             row["alternate_s"], other = parts(
                 model, data, table, length, args.progress, repeats=args.trials, alternate=True
@@ -259,7 +273,17 @@ def run(model, args, data):
             for key, values in expected.items():
                 assert torch.equal(candidate[key], values), ("recurrent state differs", key)
             print("paired GDP exact history and state bytes", sum(x.numel() for x in expected.values()), flush=True)
-            print("paired GDP modes identical logits", args.mode, args.paired_mode, flush=True)
+            print("paired GDP modes identical logits", args.mode, args.paired_transport or args.paired_mode, flush=True)
+            if args.paired_transport:
+                # Cold zero-origin inputs replace all recurrent state. Repeat in
+                # reverse order and reject any nonrepeatable state or output.
+                for alternate in (True, False):
+                    timings, logits = parts(model, data, table, length, args.progress, repeats=1, alternate=alternate)
+                    assert torch.equal(logits, ref)
+                    again = recurrent_snapshot(model)
+                    for key, values in expected.items():
+                        assert torch.equal(again[key], values), ("nonrepeatable GDP state", key)
+                    print("paired GDP replay", alternate, dict(timings), flush=True)
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
         torch.save(ref, f"last_{length}.pt")
@@ -296,6 +320,11 @@ def main():
     )
     p.add_argument("--compare-fourth", action="store_true", help="Pair the T128 projection with fourth-stream experts")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
+    p.add_argument(
+        "--paired-transport",
+        choices=("direct8lead8", "lead8", "direct8"),
+        help="Compare T4096 GDP transport against rolling projections",
+    )
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
@@ -394,6 +423,22 @@ def main():
         assert a.parts and a.lengths == [max(a.sizes)] and not a.suffix and a.mode != a.paired_mode
         PairedPrefill.paired_mode = a.paired_mode
         PairedPrefill.vc_readback = a.vc_readback
+        model_module.Prefill = PairedPrefill
+    if a.paired_transport:
+        from . import model as model_module
+
+        if not (
+            a.parts
+            and a.lengths == [4096]
+            and max(a.sizes) == 4096
+            and not a.suffix
+            and os.getenv("NEMO_ROLLING_GDP") == "1"
+            and a.paired_mode is None
+            and not a.layer_check
+            and not (a.compare_experts or a.record_dsa or a.short_depth or a.compare_short)
+        ):
+            p.error("--paired-transport requires unpaired --parts at T4096 with rolling GDP")
+        PairedPrefill.paired_transport = a.paired_transport
         model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)
     check_order(os.getenv("NEMO_PAGE_ORDER"), a.capacity, a.context)

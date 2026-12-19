@@ -1,4 +1,4 @@
-Current item: Benchmark GDP cadence and million-profile accuracy | Started 2026-12-19T01:01:09Z | Next: Check shared W2 reads, B16 layout savings and dispatch | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Pair GDP transport schedules across 32 layers and compare recurrent states | Started 2026-12-19T01:02:57Z | Next: Check packed ring headroom, expert panel times and million decode | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2129,3 +2129,19 @@ planned, .012 h setup, .05 h board estimate. Target another .12–.30
 ms/layer on expansion and residual gain arithmetic, subject to the
 .425–.526 ms/tail upper bound in tt/moe/prompt/pipeline.md. 270+7
 CPU checks passed. Compare all eight settings on identical residuals.
+
+01:03 UTC. 1797642062 6226295496, 36 s. T4096 control 3867.310 µs,
+lead4 3861.090, lead8 3837.083, direct8lead8 3808.057. All exact.
+Delay waiting for input fell from 7.8 to 1.3 µs per 128 rows but W2
+data time increased. Project 1.9 ms per T4096 across 32 layers,
+paired check budget .05 h CPU + .025 h device. Compare recurrent
+state bytes after all 32 layers, repeat synchronizations separately
+to control for the impact of changed NoC channel assignments on MoE.
+1797642099 bd2a4b969d, 54 s, paired_adjacent million profile passed
+short/after 128/32K/agent 33811. Worst p95 KL .007298 on agent.
+
+01:03 UTC. Paired GDP transport implementation .012 h. Check
+control, direct8lead8, direct8lead8 and control in order. Also
+select hidden4_pack in launch profiles after 1797641965.
+1797642153 bd2a4b969d, seeded 1048576 unmarked 8.4206/8.4510 ms
+forward/sampled for 67.481/67.239% of 512 GB/s. 117 KiB config.
