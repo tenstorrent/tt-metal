@@ -3,7 +3,7 @@ the largest bucket, and each bucket's step time.
 
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_decode_buckets [steps per phase]
 NEMOCHONK_DECODE_BUCKETS=1,16 (the test sets it if unset). 16 rows, each its own prompt; row 0 padded to NEMO_CTX
-tokens (default 32768). Schedule: phase a only row 0 active (bucket 1), phase b every row (bucket 16), phase c only
+tokens (default 32768); NEMO_MAX_SEQ=<tokens> builds at that max context. Schedule: phase a only row 0 active (bucket 1), phase b every row (bucket 16), phase c only
 row 0 again (bucket 1; rows 1..15 paused at their positions).
 - Run A: the schedule with the generator's own bucket choice; the fed tokens are A's greedy tokens.
 - Run B: everything re-prefilled, the same schedule and tokens, but every step forced into the largest bucket.
@@ -42,6 +42,8 @@ def main():
     steps = 3 * K + 2
     per = [(len(s) + steps + 2 * bs) // bs for s in seqs]
     max_seq = (max(per) + 1) * bs
+    # NEMO_MAX_SEQ: build at the server's max context (MAX_MODEL_LEN; programs and page tables sized by it)
+    max_seq = max(max_seq, -(-int(os.environ.get("NEMO_MAX_SEQ", "0")) // bs) * bs)
     mesh = open_mesh()
     ok = False
     try:
