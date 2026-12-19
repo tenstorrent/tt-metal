@@ -13,8 +13,6 @@ bit, and that a run saved with tensor parallel over two devices resumes on one, 
 from __future__ import annotations
 
 import os
-import pickle
-import warnings
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -144,7 +142,7 @@ def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch,
     assert loaded[0][1]["trainable_only"] is True
 
 
-def test_sft_save_checkpoint_custom_return_and_default_pickle_no_deprecation(tmp_path):
+def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch):
     class _BytesPath:
         def __fspath__(self) -> bytes:
             return b"/tmp/bytes_path"
@@ -164,6 +162,7 @@ def test_sft_save_checkpoint_custom_return_and_default_pickle_no_deprecation(tmp
         stub.config = SFTConfig(checkpoint_dir=str(tmp_path), checkpoint_prefix="run")
         stub.step = 3
         stub._checkpoint_saver = saver
+        stub._checkpoint_loader = None
         stub._loss_composer = None
         arr = np.arange(6, dtype=np.float32).reshape(2, 3)
         stub.model = SimpleNamespace(parameters=lambda: {"w": _FakeParam(arr)})
@@ -175,16 +174,20 @@ def test_sft_save_checkpoint_custom_return_and_default_pickle_no_deprecation(tmp
     assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
     assert _make_stub(lambda _t, _p: _BytesPath())._save_checkpoint() == default_path
 
-    # Default pickle saver remains supported without emitting DeprecationWarning.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        written = _make_stub(None)._save_checkpoint()
-    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
+    written = _make_stub(None)._save_checkpoint()
     assert written == default_path
-    with open(written, "rb") as f:
-        payload = pickle.load(f)
-    assert payload["step"] == 3
-    np.testing.assert_array_equal(payload["model_state"]["w"], np.arange(6, dtype=np.float32).reshape(2, 3))
+
+    restored: list[tuple[object, np.ndarray]] = []
+    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda param, arr: restored.append((param, arr)))
+    target = _FakeParam(np.zeros((2, 3), dtype=np.float32))
+    reader = _make_stub(None)
+    reader.step = 0
+    reader.model = SimpleNamespace(parameters=lambda: {"w": target})
+    assert reader.load_checkpoint(written) == 3
+    assert reader.step == 3
+    assert len(restored) == 1 and restored[0][0] is target
+    np.testing.assert_array_equal(restored[0][1], np.arange(6, dtype=np.float32).reshape(2, 3))
 
 
 # ── Device tests ──
