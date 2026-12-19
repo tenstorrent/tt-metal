@@ -35,10 +35,99 @@ def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physica
     print("window exact", start, valid, physical, flush=True)
 
 
+def packed(mesh, checkpoint, gold, workspace, options):
+    from ..wide.segments import controls
+    from . import packing
+    from .check_prefill import host, upload
+    from .prefill import run
+
+    # Sixteen cold segments use identical projection words and distinct
+    # final lengths. Every unwritten KV row must retain its poison.
+    print("window packed check", flush=True)
+    expected = {}
+    solo = check(
+        mesh,
+        checkpoint,
+        gold,
+        5,
+        0,
+        128,
+        **CONTROL,
+        **options,
+        precise_tau=True,
+        byte_reference=True,
+        cache_capture=expected,
+    )
+    lengths = (1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128)
+    ids = torch.arange(16, 0, -1, dtype=torch.int32)
+    metadata = torch.nn.functional.pad(ids, (0, 16))[None]
+    metadata[0, -8:-3] = controls(lengths, 2048, ids)
+    metadata[0, -1] = 2048
+    page = upload(mesh, metadata, ttnn.int32)
+    weights = checkpoint.layer(5, experts=None)
+
+    def block(rank):
+        chunks = [
+            packing.injected_projections(gold, weights, rank, list(range(i, i + 32))).transpose(0, 1).reshape(32, -1)
+            for i in range(0, 128, 32)
+        ]
+        return torch.cat(chunks).repeat(16, 1)
+
+    x = upload(mesh, [block(rank) for rank in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    coeff = upload(mesh, [packing.coefficients(weights, r, fold=False) for r in range(4)])
+    profiles = upload(
+        mesh, packing.relative_bank(weights["attn.rel_logits_proj.proj"], paired=True), layout=ttnn.TILE_LAYOUT
+    )
+    raw = upload(mesh, torch.zeros(17 * 12, 128), ttnn.float32)
+    opts = {k: options[k] for k in ("ninth_bit", "offset_kv")}
+    poisoned = packing.paged_kv(gold, 0, [0], ids[None], 17, True, True, float_attn=True, byte_kv=True, **opts)
+    kv = upload(mesh, poisoned, layout=ttnn.TILE_LAYOUT)
+
+    def output():
+        return upload(mesh, torch.full((2048, 768), torch.nan, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+
+    out, low = output(), output()
+    config = dict(CONTROL)
+    config["low_wo"] = low
+    run(
+        mesh,
+        x,
+        coeff,
+        raw,
+        page,
+        kv,
+        profiles,
+        out,
+        start=0,
+        valid_rows=2048,
+        full=True,
+        packed=True,
+        byte_kv=True,
+        byte_workspace=workspace,
+        byte_options=("wide", "pipe"),
+        precise_tau=True,
+        **config,
+        **options,
+    )
+    ttnn.synchronize_device(mesh)
+    result = (host(out) + host(low)).transpose(0, 1).reshape(16, 128, -1)
+    words = torch.stack(
+        [packing.decompress(ttnn.to_torch(shard).contiguous(), **opts) for shard in ttnn.get_device_tensors(kv)]
+    )
+    assert torch.isnan(words[:, 0]).all()
+    for i, n in enumerate(lengths):
+        torch.testing.assert_close(result[i, :n], solo[:n], atol=0, rtol=0)
+        part = words[:, int(ids[i])]
+        torch.testing.assert_close(part[:, :, :n].view(torch.int16), expected["cache"][:, 7, :, :n], atol=0, rtol=0)
+        assert torch.isnan(part[:, :, n:]).all()
+    print("window packed exact", lengths, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--signed", action="store_true")
     parser.add_argument("--eight", action="store_true")
+    parser.add_argument("--packed", action="store_true")
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--stages", nargs="+", choices=("row", "defer", "staged", "native"))
     args = parser.parse_args()
@@ -57,6 +146,13 @@ def main():
         workspace = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1024, 128, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
+        if args.packed:
+            try:
+                packed(mesh, ckpt, gold, workspace, options)
+            except AssertionError as failure:
+                failures.append(("packed", str(failure)))
+                print("window packed failure", str(failure), flush=True)
+            options["packed_trace"] = True
         cases = [(0, 512, False), (32768, 512, False), (32765, 2039, False), (32768, 2048, False)]
         if args.physical:
             cases.append((128, 512, True))

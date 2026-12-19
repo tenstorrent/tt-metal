@@ -49,6 +49,15 @@ void kernel_main() {
     state->length = p.length;
 #ifdef INK_PACK_PROMPTS
     p.starts = words[lane + 4];
+#ifdef INK_KV_WINDOW
+    // Packed requests have a single common cold window. Every worker
+    // still enters it once, even if its attention reads just one page.
+    if (p.starts &&
+        (p.start || p.length > 2048 || p.length % 128 || !(p.starts & 1) || (p.starts >> (p.length / 128)))) {
+        p.length = 0;
+        state->length = 0;
+    }
+#endif
     state->starts = p.starts;
     for (unsigned i = 0; i < 4; ++i) {
         state->pad[i] = words[lane + i];

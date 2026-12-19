@@ -50,8 +50,8 @@ struct Parameters {
     unsigned q_count() const { return 6 * ((length + 31) / 32); }
 };
 #ifdef INK_KV_WINDOW
-#if !defined(INK_BYTE_KV) || !defined(INKLING_DYNAMIC) || !defined(INK_CROSS_PAGES) || defined(INK_PACK_PROMPTS) || \
-    defined(INK_CAPTURE_CONTEXT) || defined(INKLING_GROUPED)
+#if !defined(INK_BYTE_KV) || !defined(INKLING_DYNAMIC) || !defined(INK_CROSS_PAGES) || defined(INK_CAPTURE_CONTEXT) || \
+    defined(INKLING_GROUPED)
 #error "Expanded windows require global, dynamic, ungrouped tiled compact attention"
 #endif
 // A 32 MiB temporary holds 256 logical pages of expanded low words.

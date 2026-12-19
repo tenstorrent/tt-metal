@@ -90,6 +90,7 @@ def check(
     offset_kv=False,
     byte_options=(),
     byte_workspace=None,
+    packed_trace=False,
     cache_capture=None,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -221,6 +222,7 @@ def check(
             offset_kv=offset_kv,
             byte_options=byte_options,
             byte_workspace=byte_workspace,
+            packed=packed_trace,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,

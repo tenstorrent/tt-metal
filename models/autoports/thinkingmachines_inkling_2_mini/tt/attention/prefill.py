@@ -89,9 +89,10 @@ def run(
     Supplying a float32 raw ring selects lossless convolution history. Keep
     the same [12 * physical_pages, 128] row-major shape.
     Optional byte_workspace is a distinct BF16 TILE [1024,128,128] buffer
-    shared between serialized visits. Dynamic global, nonpacked, complete
+    shared between serialized visits. Dynamic global, complete
     512-row waves with the tiled crossing path expand up to 256 logical
-    pages into it at a time. Other calls keep the existing byte reader.
+    pages into it at a time. Packed cold prompts always fit a single
+    such window. Other calls keep the existing byte reader.
     """
     float_ring = raw.dtype == ttnn.float32
     if float_ring and (raw.layout != ttnn.ROW_MAJOR_LAYOUT or raw.shape[-1] != 128):
@@ -160,7 +161,9 @@ def run(
     if byte_workspace is not None and not byte_kv:
         raise ValueError("Temporary expansion applies only to byte corrections")
     if byte_workspace is not None:
-        enabled = wide and dynamic and full and not packed and capture is None and "cross" in float_options
+        enabled = (
+            wide and dynamic and full and (not packed or rows <= 2048) and capture is None and "cross" in float_options
+        )
         if not enabled or rows % 512 or rows > 16384:
             byte_workspace = None
         elif (
