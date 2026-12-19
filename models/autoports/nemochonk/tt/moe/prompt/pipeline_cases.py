@@ -350,6 +350,31 @@ def schedules():
             )
         },
         **{
+            f"gather-{name}": (
+                dict(replica, early_odd=16, half_transport=3, norm_prefix=64, gather_ahead=mode),
+                2,
+                128,
+            )
+            for name, mode in (
+                ("up", (1, 0)),
+                ("poll", (2, 0)),
+                ("latent", (0, 4)),
+                ("down", (0, 5)),
+                ("mixed", (1, 5)),
+                ("early", (2, 6)),
+            )
+        },
+        "gather-low": (
+            dict(replica, early_odd=16, half_transport=3, norm_prefix=64, low_plane="balanced", gather_ahead=(1, 5)),
+            2,
+            128,
+        ),
+        "gather-team": (
+            dict(columns, half_transport=3, norm_prefix=64, route_team=216, gather_ahead=(1, 5)),
+            2,
+            128,
+        ),
+        **{
             f"stream-{base}-{name}": (dict(settings, stream_groups=opts), 2, 128)
             for base, settings in (
                 ("mix", replica),

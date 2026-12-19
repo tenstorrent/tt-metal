@@ -1,4 +1,4 @@
-Current item: Check long-session routing and logits with the extended scan | Started 2026-12-19T15:00:47Z | Next: Compare packets and independent B1 input readers | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
+Current item: Choose a 2048-row expert schedule from paired traces | Started 2026-12-19T15:06:01Z | Next: Review full B16 transfer timing and session diagnostics | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2670,3 +2670,28 @@ HTTP C7 estimate .04 h host and .07 h board. Relative to C6, use half_both for 4
 Estimate .45–.75 agent h, .04 host h integration, .03–.06 h isolated, .07–.13 h integrated. Instead of moving whole workers, keep 54 KiB on the reader and put 30 KiB on the activation writer, for 24 selected lane-bank pairs per rank. UNPACK consumes CB2 before CB0 so two CB0 slots bound outstanding issues to the two CB2 slots even across parity reuse. Gate with compile time masks. No changes to activations, dequantization or arithmetic. Peak directed link estimate on 329 placement maps with 66.2% misses and three stripes moves 443.4→338.1 KiB and the eighth busiest link 359.0→291.5. At 43.2 GB/s and 20–40% exposure this gives .32–1.00 µs per group or ~3.6–7.7 ms through 28 layers. Extra writer traffic can delay TP and scatter. Probe W1, W2, both, fixed, balanced and with team-three. Agent .17 h, 1153 unchanged snapshots, 54 bindings, offline 40 signatures plus 16 controls and 24 paired equivalences, ASan/UBSan on 0–592 groups, 84 saved lane plans, 9 negative tests.
 
 Low-plane controls 447+8 CPU tests passed. .018 host h. Keep disabled pending timings. 1797692335, .0245 h, twin-score with idle histogram, three relay slots and decode workspace at 811008. Earlier summary attempt just before completion failed its eight-result assertion. All eight complete, ordered IDs and heads exact. 12.570 µs/query with readback, mesh index 8.741, scan 7.246, shared tail 5.783 and wait 1.737 vs 11.032/7.175/5.698/4.270/.314 for the four-resident plan. Departing from the paired-depth result at younger contexts needs evidence over the full prefix. 245248 scan under test against 1797683131.
+
+### 245248 extended scan failed a fixed KL bound
+
+1797692423, .0603 h vs .08 h estimated, review .028 h. Only change from 1797683131 was extended-scan. Keep it off. The six-shard configuration adds near-threshold score refinement and canonical token order above 32768, changing the winner computation and attention reduction order relative to native compact selection. It improved admission for 245631 by 8.37 s, but the conditional mean KL exceeded .003. All 512 cold and restored predictions exactly equal, 245248 reused, and 2560/2560 exact comparisons in rotating lanes at 2/4/8/9/16 active. Independently recomputed each score in float64 on the original role mask and checked all IDs and positions. The divergence persists with the same restored prefix and repeated cold runs, outside the remap and sampler.
+
+| Start | Count | Mean KL | p95 KL | Top 1 |
+|---:|---:|---:|---:|---:|
+| 245248 | 128 | .006898 | .017012 | 97.66% |
+| 245376 | 98 | .003136 | .010362 | 100% |
+| 245504 | 128 | .000669 | .002552 | 98.44% |
+| 245632 | 128 | .003721 | .008729 | 97.66% |
+| Full | 482 | .003635 | .008987 | 98.34% |
+| Native full | 482 | .002615 | .008466 | 97.30% |
+
+The sum of KL increased by .491706, of which .267337 was position 245733 and .106538 position 245267. At 245733 FP32 favors ID 1032 with .5541 vs .4451 for 157370. Native favors 157370 at .6148 and extended favors it at .8089. At 245267 both predict 34 at .8633/.9126, FP32 .7382. The same final 130 tokens at 245630 score .001383/.007860/96.15% native and .003664/.008655/97.69% extended. First top-1 disagreement between TT variants on those rows is 245738. At 245634 both favor 35787 (.49594/.50022) over 3771 (.47191/.46679). FP32 prefers 3771 (.51071 vs .45602). The next test moves the prefill boundary to the HTTP prompt end. The fast extension stays out even though top-1 improved. The standard profile, the original extended profile and the 1M BF16 profile use separate schedules.
+
+d47fd44f06d. Dry-run C8 commands validated for standard teacher, conversation six-teacher, extended horizon, million HTTP and decode. Estimate .02 h host integration and .08/.05/.08/.16/.05 h board time respectively. Combine 2-port GDP gains and sampler region 64, half_both, carry-low, and medium_lead for 2048 and where supported 1024. Standard also uses pack-join, non-million uses sparse waves 32. For million combine KV phase, fused twin with adjacent projections, packetized TP, half protection and wave64_lag_compact_x24. Forecast first admission ~190 s from 1797691921, minus .5 s for expert reads and the remaining GDP reduction, with HTTP overhead to measure separately. Compare 8.0327 ms for seeded million decode. Verify register settings before submission.
+
+### Early activation gathers in the expert prompt program
+
+C8 dry runs all propagated the chosen options through launch, including both 1024 and 2048 on the conversation profiles. All model environment values equal between million HTTP and offline decode. The 245760 profile uses the original native scan. Device validation pending.
+
+From 384 observations in 1797679950, W1 waits for PACK 2.419 µs, W2 send takes 1.891 µs. Assuming .8/.55 ready stripe fractions and .45–.65 utilization of 1.35/1.89 µs windows gives 4.1–5.45 ms/28, at .5/.3 readiness 2.56–3.79 ms. Probe early gathers into already reserved slots, issue only released stripes and leave pending reads with the existing wait and fence. Test W1 polling for up to four passes before CB16 is available, W2 latent issue right after CB25 release, independent and joint combinations with selector and low plane controls. Use wall cadence for comparisons since the early work charges different timing categories. Agent .17 h vs .25–.50 estimated. 1171 preserved snapshots, 72 full paired bindings, 18 modified signatures, 12 exact control objects, 84 saved plans, 0–592 groups, eight negative tests. Integration .04 h estimated, layer probe .04 h and full comparison .08 h.
+
+448+8 checks passed .018 host h. 1797692641 (.0234 h) chained attention relay. Eight ordered rank and head checks pass. Compared to 1797687249, 12.587→19.323 µs per query at 811008, mesh index 8.393→15.511 and tail 5.409→12.615. Packet issue 4.195→10.814. Reject. 1797692725 (.003 h) B1 input mode 1 passed 12 comparisons ×28 shard arrays and 15/15 routes exactly. 75 rank equality checks. Await modes 2 and 3 and full timing.

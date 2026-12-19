@@ -106,6 +106,7 @@ class Prompt:
     stream_groups = ()
     triple_queue = 0
     lane_tilers = ()
+    gather_ahead = ()
     cast_layout = 0
     cast_lag = 0
     residual_stream = 0
@@ -238,6 +239,7 @@ class Prompt:
             "stream_groups",
             "triple_queue",
             "lane_tilers",
+            "gather_ahead",
             "cast_layout",
             "cast_lag",
             "residual_stream",
@@ -744,6 +746,16 @@ class Prompt:
             assert not (self.stream_groups or self.group_batch or self.push_w1 or self.lane_drain)
             assert not (self.reader_store or self.overlap_scatter or self.short_dma or self.pair_columns)
             assert not (Pipeline.async_notify or Pipeline.read_mode)
+        if self.gather_ahead:
+            assert rows == 4096 and self.local_plans and self.tilize_latent and self.half_transport == 3
+            assert self.prefer_lane == 4 and self.lane_reuse == 96 and self.peer_reads == (3, 3, 2)
+            assert self.front_gate and self.front_half and self.expert_channel == "late2"
+            assert not (self.peer_paths or self.peer_guard or self.peer_schedule or self.partial_rows)
+            assert not (self.fourth_start or self.reader_store or self.lane_tilers or self.overlap_scatter)
+            assert not (self.stream_groups or self.group_batch or self.triple_queue or self.push_w1)
+            assert not (Pipeline.async_notify or Pipeline.read_mode or Pipeline.w1_lag or Pipeline.defer_scatter)
+            up, down = self.gather_ahead
+            assert up in (0, 1, 2) and down in (0, 1, 2, 4, 5, 6) and (up or down)
         if self.stream_groups:
             assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
             assert self.lane_reuse == 96 and not (self.group_batch or self.push_w1 or self.overlap_scatter)

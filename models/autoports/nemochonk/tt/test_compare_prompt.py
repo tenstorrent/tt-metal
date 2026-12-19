@@ -404,6 +404,18 @@ class ComparePrompt(unittest.TestCase):
                 self.assertEqual(value.get("group_batch", (1, 1))[1], 1)
                 self.assertFalse(value.get("overlap_scatter"))
 
+    def test_gather_schedules(self):
+        from .read_channels import available, gather_schedules
+
+        cases = gather_schedules()
+        self.assertEqual(cases["half_both"], cases["gather_repeat"])
+        self.assertEqual(cases["gather_team"], dict(cases["team_three"], gather_ahead=(1, 5)))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            if name.startswith("gather_") and not name.endswith("repeat"):
+                up, down = value["gather_ahead"]
+                self.assertTrue(up in (0, 1, 2) and down in (0, 4, 5, 6) and up + down)
+
     def test_stream_groups(self):
         from .read_channels import available, stream_schedules
 

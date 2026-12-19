@@ -595,6 +595,26 @@ def tiler_schedules():
     }
 
 
+def gather_schedules():
+    """Issue ready T4096 activation stripes before the preceding output finishes."""
+    base = team_schedules()
+    half = base["half_both"]
+    return {
+        "half_both": half,
+        "gather_up": dict(half, gather_ahead=(1, 0)),
+        "gather_poll": dict(half, gather_ahead=(2, 0)),
+        "gather_latent": dict(half, gather_ahead=(0, 4)),
+        "gather_down": dict(half, gather_ahead=(0, 5)),
+        "gather_mixed": dict(half, gather_ahead=(1, 5)),
+        "gather_early": dict(half, gather_ahead=(2, 6)),
+        "low_balanced": dict(half, low_plane="balanced"),
+        "gather_low": dict(half, low_plane="balanced", gather_ahead=(1, 5)),
+        "team_three": base["team_three"],
+        "gather_team": dict(base["team_three"], gather_ahead=(1, 5)),
+        "gather_repeat": half.copy(),
+    }
+
+
 def stream_schedules():
     base = peer_schedules()["front_peer"]
     return {
@@ -673,6 +693,7 @@ def available():
         **column_schedules(),
         **cast_schedules(),
         **stream_schedules(),
+        **gather_schedules(),
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),

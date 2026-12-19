@@ -122,6 +122,28 @@ inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
 #endif
 }
 
+#ifdef NEMO_EARLY_GATHER
+// Try only sources already released into the producer ring. The
+// pending order retains a stop bit even when bank zero is last.
+inline uint32_t begin(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
+    static_assert(tagged && prompt_rows::local == 4096 && NEMO_LANE_REUSE == 96);
+    const uint32_t src = base + (g % slots) * stripe;
+    uint32_t pending = 1;
+    invalidate_l1_cache();
+    for (; order > 1; order >>= 3) {
+        const uint32_t c = order & 7;
+        const auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
+        if (*count < g + 1) {
+            pending = (pending << 3) | c;
+        } else {
+            const auto xy = get_arg_val<uint32_t>(4 + c);
+            noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
+        }
+    }
+    return pending;
+}
+#endif
+
 template <typename Stalls>
 inline void assist(uint32_t order, uint32_t g, Stalls& waits) {
     noc_semaphore_wait_min(request(), (g + 1) * unit);

@@ -645,6 +645,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     if k == 32 and scatter:
                         writer = kernels[-1]
                         writer.defines = [*writer.defines, ("NEMO_SCATTER_AHEAD", str(scatter))]
+                if full.gather_ahead and (ahead := full.gather_ahead[int(k == 32)]):
+                    assert split and rows == 4096 and len(movers) == 1
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_EARLY_GATHER", str(ahead))]
                 if full.lane_drain:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LANE_DRAIN", str(full.lane_drain))]
                 if full.tilize_latent or full.short_tilize:

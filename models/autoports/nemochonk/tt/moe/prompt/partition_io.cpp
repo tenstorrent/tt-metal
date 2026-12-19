@@ -1023,6 +1023,36 @@ void kernel_main() {
 #endif
     }
 #endif
+#ifdef NEMO_EARLY_GATHER
+    static_assert(lag == 1 && lead == 8 && rows == 4096 && NEMO_PEER_READS == 2);
+    constexpr uint32_t point = NEMO_EARLY_GATHER & 3;
+    constexpr bool early_latent = NEMO_EARLY_GATHER & 4;
+    static_assert(point <= 2 && (!early_latent || k == 32));
+    uint32_t pending = own;
+    auto gather_next = [&](uint32_t next) {
+        if (next >= groups) {
+            return;
+        }
+        // CB0[next] was reserved before the preceding output drain.
+        // CB25[next+8] follows the completed push of CB25[next+7].
+        // Their shared read barrier remains in the next iteration.
+#if NEMO_EARLY_GATHER & 4
+        if (next + lead < groups) {
+            issue_latent(next + lead);
+        }
+#endif
+        if constexpr (point) {
+            pending = peer_reads::begin(own, next, tiles, get_write_ptr(0));
+            if constexpr (k == 24 && point == 2) {
+                // Once PACK is ready, leave outstanding sources for
+                // the ordinary waits after publication. Cap polling.
+                for (uint32_t i = 1; i < 4 && pending > 1 && !cb_pages_available_at_front(16, 4); ++i) {
+                    pending = peer_reads::begin(pending, next, tiles, get_write_ptr(0));
+                }
+            }
+        }
+    };
+#endif
 #ifdef NEMO_HANDOFF_BANKS
     static_assert(lag == 1 && NEMO_SHORT_ROUTE == 5 && NEMO_SHORT_LIST == 2 && rows == 128);
     static_assert(2 <= NEMO_HANDOFF_AHEAD && NEMO_HANDOFF_AHEAD <= 4);
@@ -1078,7 +1108,14 @@ void kernel_main() {
 #if NEMO_SHORT_FACES == 2
                     reorder(g + lead);
 #else
+#if NEMO_EARLY_GATHER & 4
+                    // The first two gathers precede the first scatter.
+                    if (g < 2) {
+                        issue_latent(g + lead);
+                    }
+#else
                     issue_latent(g + lead);
+#endif
 #endif
                 }
             }
@@ -1088,7 +1125,11 @@ void kernel_main() {
             stalls.charge(1);
             send_previous(t);
 #endif
+#ifdef NEMO_EARLY_GATHER
+            peer_reads::issue<false>(pending, g, tiles, get_write_ptr(0));
+#else
             peer_reads::issue<false>(own, g, tiles, get_write_ptr(0));
+#endif
 #else
 #ifdef NEMO_FEED
             if constexpr (k == 24) {
@@ -1303,6 +1344,11 @@ void kernel_main() {
         if (t < lag) {
             continue;
         }
+#ifdef NEMO_EARLY_GATHER
+        if constexpr (k == 24 || point == 2) {
+            gather_next(t + 1);
+        }
+#endif
         if constexpr (k == 24) {
 #ifdef NEMO_PUSH_DEFER
             // Fence after gathering the next input. Keep the source
@@ -1408,6 +1454,11 @@ void kernel_main() {
                 }
 #endif
             }
+#ifdef NEMO_EARLY_GATHER
+            if constexpr (point != 2) {
+                gather_next(t + 1);
+            }
+#endif
 #ifdef NEMO_OVERLAP_SCATTER
             stalls.charge(5);
             if (t + lead < groups) {
