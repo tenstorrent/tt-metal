@@ -58,11 +58,6 @@ targets_setup = {
         "hf_id": "Motif-Technologies/Motif-Image-6B-Preview",
         "num_inference_steps": 28,
         "pipeline": MotifPipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 31000000,
-        },
         "accuracy": {
             "5000": {"fid_valid_range": [33.85203, 35.9461165758], "clip_valid_range": [29.6529, 31.487228394]},
             "500": {"fid_valid_range": [86.02833, 91.3500424938], "clip_valid_range": [29.65581, 31.4903184066]},
