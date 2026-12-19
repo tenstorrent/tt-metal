@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# NoC, RISCV memory ordering and Ethernet rules, Blackhole: what code that moves data between tiles and chips must
+# keep, from the ISA documentation. Hardware only, like the Tensix files: nothing here names a software layer.
+#
+# Each rule:
+#   about   what the rule concerns
+#   rule    what software must (or should) do
+#   level   MUST (otherwise the result is wrong, undefined, or the NoC hangs) or SHOULD
+#   else    what goes wrong otherwise
+#   isa     the section that states it
+
+contract:
+  name: NoC, RISCV ordering and Ethernet rules
+  arch: blackhole
+  isa: tt-isa-documentation 894a5d6 (29 November 2026)
+
+rules:
+
+  # ------------------------------------------------------------------ alignment
+  NOC-ALIGN-L1:
+    about: a read or write request with a length, between L1 addresses
+    rule: source and destination addresses congruent mod 16
+    level: MUST
+    else: undefined behaviour
+    isa: 'WormholeB0/NoC/Alignment.md § "When `NOC_AT_LEN_BE` contains a length"'
+  NOC-ALIGN-DRAM:
+    about: a read from DRAM (or any non-L1, non-MMIO address) into L1
+    rule: the two addresses congruent mod 64 on Blackhole (mod 32 on Wormhole); writes from L1 to DRAM need mod 16
+    level: MUST
+    else: undefined behaviour
+    isa: 'NoC/Alignment.md § "Differences on Blackhole"'
+  NOC-ALIGN-MMIO:
+    about: a request whose source or destination is an MMIO address (>= 0xFF00_0000 in Tensix and Ethernet tiles)
+    rule: 4-byte aligned addresses, length 4 (or not crossing an aligned 4-byte boundary, see the table)
+    level: MUST
+    else: undefined behaviour
+    isa: 'WormholeB0/NoC/Alignment.md § "When `NOC_AT_LEN_BE` contains a length"'
+  NOC-ALIGN-ATOMIC:
+    about: atomic requests
+    rule: the target is an L1 address of a Tensix or Ethernet tile, the operation stays within an aligned 16-byte region, and a response address (NOC_CMD_RESP_MARKED) is a 4-byte aligned L1 address
+    level: MUST
+    else: undefined behaviour
+    isa: 'WormholeB0/NoC/Alignment.md § "When `NOC_AT_LEN_BE` contains atomic opcode and operands"'
+
+  # ------------------------------------------------------------------ issuing requests
+  NOC-INLINE-L1:
+    about: write requests with NOC_CMD_WR_INLINE to an L1 address
+    rule: do not use them on Blackhole; use an ordinary 4-byte write from L1 instead (inline writes to MMIO stay safe)
+    level: MUST
+    else: if the L1 port is busy, the receiving NIU stops accepting requests on that NoC until reset (hardware bug)
+    isa: 'NoC/MemoryMap.md § "`NOC_CTRL`"'
+  NOC-L1-ACC:
+    about: NOC_CMD_L1_ACC_AT_EN (accumulate into L1 instead of writing)
+    rule: always 0
+    level: MUST
+    else: hardware bug; the accumulation is not safe
+    isa: 'NoC/MemoryMap.md § "`NOC_CTRL`"'
+  NOC-CMD-BUSY:
+    about: reconfiguring an NIU request initiator
+    rule: read the low bit of NOC_CMD_CTRL and write no field of the initiator until it reads 0
+    level: MUST
+    else: the request in flight is corrupted
+    isa: 'NoC/MemoryMap.md § "`NOC_CMD_CTRL`"'
+  NOC-FIFO-FULL:
+    about: NOC_CMD_CTRL with the NIU request FIFOs enabled
+    rule: check that the initiator's byte of CMD_BUF_AVAIL is non-zero before each write to NOC_CMD_CTRL (or never queue more than 16)
+    level: MUST
+    else: the request is silently discarded and never counted
+    isa: 'NoC/MemoryMap.md § "NIU Request FIFOs"'
+  NOC-LINKED:
+    about: multi-request transactions (NOC_CMD_VC_LINKED)
+    rule: every request of the transaction goes to the same destination tile (or rectangle, with the same NOC_CMD_BRCST_XY); end it with a request without the flag
+    level: MUST
+    else: complete NoC failure, or the NIU can no longer initiate any request
+    isa: 'NoC/MemoryMap.md § "`NOC_CTRL`"'
+  NOC-SPLIT:
+    about: requests longer than 16384 bytes (split automatically)
+    rule: after writing 1 to NOC_CMD_CTRL, write NOC_CMD_CTRL of no initiator at the same NIU until it reverts to 0
+    level: MUST
+    else: the split request is disturbed
+    isa: 'NoC/Counters.md § "Automatic request splitting"'
+  NOC-BRCST-SELF:
+    about: a broadcast whose rectangle contains only the initiating tile
+    rule: never initiate it (unless NOC_CMD_BRCST_SRC_INCLUDE is 1 and NOC_CMD_PATH_RESERVE is 0)
+    level: MUST
+    else: it never completes, and every later broadcast from that NIU stays stuck behind it
+    isa: 'NoC/MemoryMap.md § "`NOC_CTRL`"'
+  NOC-BRCST-RESERVE:
+    about: broadcasts with NOC_CMD_PATH_RESERVE
+    rule: keep other broadcasts off the routers it passes through while it is in flight (e.g. wait for each such broadcast to complete); without path reservation, software must avoid deadlocking traffic patterns itself
+    level: MUST
+    else: a refused reservation two or more hops away can lose a flit and hang the NoC (hardware bug)
+    isa: 'NoC/MemoryMap.md § "`NOC_CTRL`"'
+  NOC-BRCST-MASKS:
+    about: broadcast receiver masks (ROUTER_CFG_1, ROUTER_CFG_3)
+    rule: keep the mask bits of non-Tensix and fused-off columns set, the same at every router on both NoCs
+    level: MUST
+    else: a clock-gated tile in the rectangle stalls the broadcast forever
+    isa: 'NoC/README.md § "Broadcast receivers"'
+  NOC-BRCST-COUNT:
+    about: completion of a non-posted broadcast
+    rule: count one acknowledgement per tile that receives it (tiles opted out by the masks send none)
+    level: MUST
+    else: waiting for the wrong number of acknowledgements hangs or returns early
+    isa: 'NoC/README.md § "Broadcast receivers"'
+  NOC-SELF-OVERLAP:
+    about: a request whose source and destination are in the same L1 and overlap without being identical
+    rule: split it into non-overlapping requests (highest addresses first when moving up), waiting for each
+    level: MUST
+    else: the overlapping destination bytes get unpredictable values
+    isa: 'WormholeB0/NoC/Ordering.md § "Source and destination in the same L1"'
+
+  # ------------------------------------------------------------------ ordering
+  NOC-ORDER-BYTES:
+    about: the bytes of one write packet to L1
+    rule: do not poll the end of a packet as a sign that the rest has arrived; on Blackhole the four 16-byte streams of each 64 bytes are unordered
+    level: MUST
+    else: the flag is seen before earlier bytes are written
+    isa: 'NoC/Ordering.md § "Differences on Blackhole"'
+  NOC-ORDER-WRITE-THEN-FLAG:
+    about: a data write followed by a write or atomic increment that signals it (to L1 or to MMIO)
+    rule: wait for the data write's acknowledgement (NOC_CMD_RESP_MARKED) before sending the signal
+    level: MUST
+    else: the atomic or MMIO write can be performed before every byte of the data is in L1, even on the same virtual channel
+    isa: 'WormholeB0/NoC/Ordering.md § "Ordering properties of two packets"'
+  NOC-ORDER-VC:
+    about: ordering between two requests
+    rule: two packets are ordered only if they share the route and the virtual channel at every hop (NOC_CMD_VC_STATIC, NOC_CMD_VC_LINKED, or the order of writes to NOC_CMD_CTRL); responses are never ordered; across NoCs only waiting for the response orders
+    level: MUST
+    else: requests are reordered or interleaved
+    isa: 'WormholeB0/NoC/Ordering.md § "Ordering properties of two packets"'
+  NOC-STRONGER:
+    about: any ordering stronger than the above
+    rule: issue the request, wait for its response, then issue the next
+    level: MUST
+    else: no other mechanism orders them
+    isa: 'WormholeB0/NoC/Ordering.md § "Stronger ordering"'
+  NOC-COUNTERS:
+    about: knowing that requests have completed
+    rule: use the NIU counters (all responses of a set, not individual ones); a write's source bytes have all been read once NIU_MST_WRITE_REQS_OUTGOING_ID of its transaction ID reads 0 or its acknowledgement arrived; do not read NIU_MST_RD_DATA_WORD_RECEIVED
+    level: MUST
+    else: the source is overwritten while still being read, or completion is assumed too early
+    isa: 'NoC/Counters.md § "Write requests with `NOC_CMD_WR_INLINE=false`"'
+
+  # ------------------------------------------------------------------ RISCV issuing NoC and Tensix work
+  RV-NOC-SOURCE:
+    about: a RISCV store to L1 followed by a NoC write that sends those bytes
+    rule: read the last store back (lw of the same address) and consume the value before the store to NOC_CMD_CTRL
+    level: MUST
+    else: the NoC can read the source bytes before the store is processed and send the old value
+    isa: 'TensixTile/BabyRISCV/MemoryOrdering.md § "Instructing the NoC"'
+  RV-NOC-REUSE:
+    about: a RISCV store to the source bytes of a NoC write already issued
+    rule: wait until the NoC has read them (NIU_MST_WRITE_REQS_OUTGOING_ID of the transaction ID reads 0, or the acknowledgement arrived)
+    level: MUST
+    else: the NoC sends the new bytes
+    isa: 'TensixTile/BabyRISCV/MemoryOrdering.md § "Instructing the NoC"'
+  RV-CFG-THEN-INSTR:
+    about: a RISCV store to Tensix GPRs or configuration, then a store that pushes a Tensix instruction that reads it
+    rule: Auto TTSync, or read the store back before pushing, or push a STALLWAIT with C10 in between (RISCV T only)
+    level: MUST
+    else: the instruction can execute before the configuration write takes effect
+    isa: 'TensixTile/BabyRISCV/MemoryOrdering.md § "Enforcing stronger ordering"'
+  RV-FENCE:
+    about: fence between a store and a later access to another memory region
+    rule: a fence only drains the store queue; to know a store was processed, read it back from the same region
+    level: MUST
+    else: the two requests can still be processed out of order
+    isa: 'TensixTile/BabyRISCV/MemoryOrdering.md § "Fences"'
+  RV-COUNTER-READ:
+    about: reading an NIU counter right after writing NOC_CMD_CTRL
+    rule: apply the RISCV memory-ordering rules so the read is not reordered, and allow for the counter updating a few cycles after the write arrives
+    level: MUST
+    else: the counter is read before it counts the request
+    isa: 'NoC/Counters.md § "NIU Counters"'
+
+  # ------------------------------------------------------------------ Ethernet (between chips)
+  ETH-ORDER:
+    about: TT-link writes between chips
+    rule: packets from one TX queue take effect in order; different TX queues are unordered; a flag polled by the receiver must sit within one aligned 16-byte unit
+    level: MUST
+    else: a flag written to two units can be seen half-updated; packets of different queues interleave
+    isa: 'EthernetTile/EthernetTxRx.md § "Ordering of TT-link writes"'
+  ETH-STRICT:
+    about: reading data after seeing the flag that follows it from the same TX queue
+    rule: for a strict guarantee, after seeing the flag wait for ETH_RXQ_OUTSTANDING_WR_CNT of the receiving RX queue to read 0
+    level: SHOULD
+    else: the last 16-byte units of the earlier data can become visible slightly after the flag
+    isa: 'EthernetTile/EthernetTxRx.md § "Ordering of TT-link writes"'
+  ETH-TX-ALIGN:
+    about: TT-link L1 write packets
+    rule: source and destination L1 addresses 16-byte aligned, size a multiple of 16; MMIO writes 4 bytes, 4-byte aligned
+    level: MUST
+    else: the transfer is malformed
+    isa: 'EthernetTile/EthernetTxRx.md § "TX Queue Memory Map"'
+  ETH-TX-CMD:
+    about: issuing TX queue commands
+    rule: after writing ETH_TXQ_CMD, write it again only once ETH_TXQ_STATUS_CMD_ONGOING_BIT shows the command was accepted (observing RISCV memory ordering when reading it straight after)
+    level: MUST
+    else: the command is lost or corrupted
+    isa: 'EthernetTile/EthernetTxRx.md § "`ETH_TXQ_CMD`"'
+  ETH-QUEUES:
+    about: which queues carry what
+    rule: TX queue 2 sends neither TT-link MMIO writes nor NoC Overlay packets, RX queue 2 receives no TT-link MMIO writes; at most one RX queue configured for MMIO writes and one for Overlay packets
+    level: MUST
+    else: those packets are not handled
+    isa: 'EthernetTile/EthernetTxRx.md § "RX Queues"'

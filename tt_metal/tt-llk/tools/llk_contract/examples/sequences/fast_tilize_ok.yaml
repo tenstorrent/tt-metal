@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Fast tilize of a BF16 row of tiles, then its uninit and a tilize. Expected: every requirement met.
+# (MOVA2D's own need for the zero flag at 1 is a hardware requirement, checked by prove_hw, not here.)
+kernel: {fp32_dest_acc: false, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float16_b, l1: Float16_b},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+calls:
+  - configure.hw_configure
+  - fast_tilize.init:    {ct_dim: 8, remap: true}
+  - fast_tilize.execute: {ct_dim: 8, remap: true}
+  - fast_tilize.uninit:  {ct_dim: 8, remap: true}
+  - tilize.init:         {ct_dim: 8, narrow_tile: false}
+  - tilize.execute:      {ct_dim: 8, narrow_tile: false}

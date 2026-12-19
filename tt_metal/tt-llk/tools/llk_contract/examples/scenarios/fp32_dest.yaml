@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# A kernel with FP32 inputs and FP32 DEST accumulation, with unpack_to_dest_mode UnpackToDestFp32 for its operands:
+# the 32-bit paths (unpack to DEST, 32-bit transposes).
+kernel: {fp32_dest_acc: true, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: true}
+operands:
+  srcA: {format: {l1: Float32, unpacked: Float32}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float32, unpacked: Float32}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float32, l1: Float32},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+params:                       # values for parameters the contract does not list, and fewer for matmul, to keep the search small
+  matmul: {fidelity: [HiFi4], throttle: [0, 1]}
+  tilize: {ct_dim: [4], narrow_tile: [false]}
+  fp32_dest_acc: {enable: [true]}           # the kernel's own setting: switching it is finding 16, not searched here
+  pack_l1_acc: {enable: [false, true]}
+  pack_relu: {relu: [0, 1]}

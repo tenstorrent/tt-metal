@@ -1,0 +1,81 @@
+contract-alloy search: fp32_dest, 145 entry points of 62 operation variants, up to 5 calls
+
+  reconfig_pack.reconfigure
+    pack.Reads_per_face = 1: is 16
+      after configure.hw_configure ; reduce[dim=row,high_fidelity=false,pool=max].init ; reconfig_pack.reconfigure
+
+  fast_tilize[remap=false].execute
+    math.Fp32_dest = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=false].init ; fp32_dest_acc[enable=true].reconfigure ; fast_tilize[remap=false].execute
+    pack.Dest_read_32b = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_pack.reconfigure ; fast_tilize[remap=false].execute
+    pack.In_data_format = Float16_b: is Float32
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_pack.reconfigure ; fast_tilize[remap=false].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=false].init ; pack_l1_acc[enable=true].reconfigure ; fast_tilize[remap=false].execute
+    pack.Ystride = 2048: is 64
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_pack.reconfigure ; fast_tilize[remap=false].execute
+    pack.Zstride = 32: is packer_z_stride(Float32, default)
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_pack.reconfigure ; fast_tilize[remap=false].execute
+    unpack.Num_faces[srcA] = 16: is 4
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_tile_shape_srca.reconfigure ; fast_tilize[remap=false].execute
+    unpack.Out_data_format[srcA] = Float16_b: is Float32
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_srca.reconfigure ; fast_tilize[remap=false].execute
+    unpack.Tile_x_dim[srcA] = 32: is 256
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_tile_shape_srca.reconfigure ; fast_tilize[remap=false].execute
+    unpack.Zstride[srcA] = 256: is 1024
+      after configure.hw_configure ; fast_tilize[remap=false].init ; reconfig_srca.reconfigure ; fast_tilize[remap=false].execute
+    math.Zero_flag = 0: is 1
+      after configure.hw_configure ; transpose_32b[transpose_of_faces=true,within_face_transpose=false].init ; transpose_32b[transpose_of_faces=true,within_face_transpose=false].execute ; fast_tilize[remap=false].init ; fast_tilize[remap=false].execute
+
+  fast_tilize[remap=true].execute
+    math.Fp32_dest = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=true].init ; fp32_dest_acc[enable=true].reconfigure ; fast_tilize[remap=true].execute
+    pack.Dest_read_32b = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_pack.reconfigure ; fast_tilize[remap=true].execute
+    pack.In_data_format = Float16_b: is Float32
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_pack.reconfigure ; fast_tilize[remap=true].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; fast_tilize[remap=true].init ; pack_l1_acc[enable=true].reconfigure ; fast_tilize[remap=true].execute
+    pack.Ystride = 2048: is 64
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_pack.reconfigure ; fast_tilize[remap=true].execute
+    pack.Zstride = 32: is packer_z_stride(Float32, default)
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_pack.reconfigure ; fast_tilize[remap=true].execute
+    unpack.Num_faces[srcA] = 16: is 4
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_tile_shape_srca.reconfigure ; fast_tilize[remap=true].execute
+    unpack.Out_data_format[srcA] = Float16_b: is Float32
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_srca.reconfigure ; fast_tilize[remap=true].execute
+    unpack.Tile_x_dim[srcA] = 32: is 256
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_tile_shape_srca.reconfigure ; fast_tilize[remap=true].execute
+    unpack.Zstride[srcA] = 256: is 1024
+      after configure.hw_configure ; fast_tilize[remap=true].init ; reconfig_srca.reconfigure ; fast_tilize[remap=true].execute
+    math.Zero_flag = 0: is 1
+      after configure.hw_configure ; transpose_32b[transpose_of_faces=true,within_face_transpose=false].init ; transpose_32b[transpose_of_faces=true,within_face_transpose=false].execute ; fast_tilize[remap=true].init ; fast_tilize[remap=true].execute
+
+  pack.execute
+    math.Dest_remap = 0: is 1
+      after configure.hw_configure ; pack_untilize_dest.init ; pack.init ; pack.execute
+
+  pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; pack_l1_acc[enable=true].reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.X_end = pack_untilize_x_end(op): is 15
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; reconfig_pack.reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.Zstride = 2048: is packer_z_stride(Float32, default)
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; reconfig_pack.reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+
+  pack_untilize_dest.execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; pack_untilize_dest.init ; pack_l1_acc[enable=true].reconfigure ; pack_untilize_dest.execute
+    pack.X_end = pack_untilize_x_end(op): is 15
+      after configure.hw_configure ; pack_untilize_dest.init ; reconfig_pack.reconfigure ; pack_untilize_dest.execute
+    pack.Zstride = 2048: is packer_z_stride(Float32, default)
+      after configure.hw_configure ; pack_untilize_dest.init ; reconfig_pack.reconfigure ; pack_untilize_dest.execute
+
+  tilize[ct_dim=4,narrow_tile=false].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; tilize[ct_dim=4,narrow_tile=false].init ; pack_l1_acc[enable=true].reconfigure ; tilize[ct_dim=4,narrow_tile=false].execute
+    pack.Zstride = packer_z_stride(Float32, tilize): is packer_z_stride(Float32, default)
+      after configure.hw_configure ; tilize[ct_dim=4,narrow_tile=false].init ; reconfig_pack.reconfigure ; tilize[ct_dim=4,narrow_tile=false].execute
+
+contract-alloy search: 7 entry points can be called with a requirement broken, 32 (entry point, field) pairs; 358301 states visited

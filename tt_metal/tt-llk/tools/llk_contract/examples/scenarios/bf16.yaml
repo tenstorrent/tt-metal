@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# A kernel with BF16 tiles everywhere and 16-bit DEST: the common case.
+# contract_alloy.py searches every short call sequence of every operation for this kernel.
+kernel: {fp32_dest_acc: false, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float16_b, l1: Float16_b},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+params:                       # values for parameters the contract does not list, and fewer for matmul, to keep the search small
+  matmul: {fidelity: [HiFi4], throttle: [0, 1]}
+  tilize: {ct_dim: [4], narrow_tile: [false]}
+  fp32_dest_acc: {enable: [false]}          # the kernel's own setting: switching it is finding 16, not searched here
+  pack_l1_acc: {enable: [false, true]}
+  pack_relu: {relu: [0, 1]}

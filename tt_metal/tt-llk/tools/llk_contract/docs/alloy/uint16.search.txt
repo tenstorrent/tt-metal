@@ -1,0 +1,33 @@
+contract-alloy search: uint16, 121 entry points of 54 operation variants, up to 5 calls
+
+  reconfig_pack.reconfigure
+    pack.Reads_per_face = 1: is 16
+      after configure.hw_configure ; reduce[dim=col,high_fidelity=false,pool=sum].init ; reconfig_pack.reconfigure
+
+  pack.execute
+    math.Dest_remap = 0: is 1
+      after configure.hw_configure ; pack_untilize_dest.init ; pack.init ; pack.execute
+
+  pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; pack_l1_acc[enable=true].reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.X_end = pack_untilize_x_end(op): is 15
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; reconfig_pack.reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+    pack.Zstride = 1024: is packer_z_stride(UInt16, default)
+      after configure.hw_configure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].init ; reconfig_pack.reconfigure ; pack_untilize[transpose_of_faces=false,within_face_transpose=false].execute
+
+  pack_untilize_dest.execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; pack_untilize_dest.init ; pack_l1_acc[enable=true].reconfigure ; pack_untilize_dest.execute
+    pack.X_end = pack_untilize_x_end(op): is 15
+      after configure.hw_configure ; pack_untilize_dest.init ; reconfig_pack.reconfigure ; pack_untilize_dest.execute
+    pack.Zstride = 1024: is packer_z_stride(UInt16, default)
+      after configure.hw_configure ; pack_untilize_dest.init ; reconfig_pack.reconfigure ; pack_untilize_dest.execute
+
+  tilize[ct_dim=4,narrow_tile=false].execute
+    pack.L1_acc = 0: is 1
+      after configure.hw_configure ; tilize[ct_dim=4,narrow_tile=false].init ; pack_l1_acc[enable=true].reconfigure ; tilize[ct_dim=4,narrow_tile=false].execute
+    pack.Zstride = packer_z_stride(UInt16, tilize): is packer_z_stride(UInt16, default)
+      after configure.hw_configure ; tilize[ct_dim=4,narrow_tile=false].init ; reconfig_pack.reconfigure ; tilize[ct_dim=4,narrow_tile=false].execute
+
+contract-alloy search: 5 entry points can be called with a requirement broken, 10 (entry point, field) pairs; 283203 states visited

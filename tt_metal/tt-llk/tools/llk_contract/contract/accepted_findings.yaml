@@ -1,0 +1,154 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Findings of `validate` that were read and accepted, each with why. With
+#   python3 tools/contract_tool.py validate contract/llk_contract.yaml --accepted contract/accepted_findings.yaml
+# validate lists only the findings no entry here accepts, and exits 1 when there is one, so a change to the LLK or
+# to the contract that creates a new interaction fails the check until someone reads it and either fixes it or
+# accepts it here.
+#
+# An entry accepts a finding when its kind matches and its regular expressions match (search, not full match):
+#   where   the finding's place: the requirement for establish, "op" for restore, "a -> b" for interfere,
+#           "a.entry | b" for between
+#   text    the rest of the finding
+# Keep entries narrow: accept a pattern only when every finding it matches has the same reason.
+
+accepted:
+
+  - kind: between
+    where: '\.init \| '
+    why: >-
+      Another operation's init between this operation's init and execute. The programming model has each execute
+      follow its own operation's init (the compute API's *_init before its tiles); a kernel that interleaves inits
+      breaks that rule, and check-sequence reports it for that kernel.
+
+  - kind: between
+    where: '\.uninit \| '
+    why: >-
+      An uninit runs after its own operation's executes, so it lands between another operation's init and execute
+      only in a kernel that interleaves operations, which the rule above already excludes.
+
+  - kind: between
+    where: '^(unary_bcast|reduce|transpose_32b|transpose_dest)\.execute \| '
+    text: 'changes math\.Zero_flag,'
+    why: >-
+      These executes leave the zero flag at 1 (findings 14 and 23). They follow their own init, so they sit between
+      another operation's init and execute only when inits are interleaved, as above.
+
+  - kind: establish
+    where: '^reduce\.execute\.requires:math\.Zero_flag$'
+    why: >-
+      validate compares values as text: reduce's execute requires the default flag except for max along rows,
+      which sets the flag itself (llk_math_reduce.h:244-247), and its init ensures 1 for max along rows and the
+      default otherwise. contract_z3.py prove decides it for every format: establish PROVED.
+
+  - kind: establish
+    where: '^(tilize|copy|pack_untilize)\.execute\.requires:math\.Zero_flag$'
+    why: >-
+      validate compares values as text: the execute requires configure's default flag only when the tile does not go
+      straight to DEST (not unpack_to_dest with 32-bit input and output), and configure ensures the default without
+      that condition, so the requirement holds whenever it applies. contract_z3.py prove decides it for every format:
+      establish PROVED.
+
+  - kind: restore
+    text: '^init sets unpack\.Haloize_mode '
+    why: >-
+      Unpacker transpose is left as the init set it. Every unpack init sets it again (finding 1), so no operation
+      runs with another's value.
+
+  - kind: restore
+    text: '^init sets math\.Dest_remap '
+    why: "Finding 15: pack untilize turns DEST remap on and nothing turns it off. Open."
+
+  - kind: restore
+    text: '^init sets pack\.Exp_section_size '
+    why: "Finding 18: harmless while only BFP output reads the exponent section size. Open."
+
+  - kind: interfere
+    text: 'leaves pack\.Exp_section_size '
+    why: "Finding 18, seen from the operation that runs next."
+
+  - kind: interfere
+    text: 'leaves math\.Dest_remap '
+    why: "Finding 15, seen from the operation that runs next."
+
+  - kind: between
+    where: '^reconfig_pack\.reconfigure \| (tilize|pack_untilize|pack_untilize_dest)$'
+    why: >-
+      Finding 30: a packer data-format reconfig between these inits and their executes sets the Z stride
+      (and for untilize the x end) back to the default program's values. Accepted: no kernel that issues this sequence is known.
+
+  - kind: establish
+    where: '^tilize\.execute\.requires:unpack\.(Num_faces|Tile_x_dim)\[in0\]$'
+    why: >-
+      validate compares values as text: the execute requires these only on the 8-bit path ("X if is_8bit"), and the
+      init ensures the same X there ("X if is_8bit else Y"). contract_z3.py prove decides it: establish PROVED. Finding
+      36: since the requirement holds only for 8-bit inputs, validate's textual between check no longer reports a
+      tile-shape reconfig between the tilize init and execute; examples/sequences/tilize_reconfig_tile_shape_8bit.yaml
+      shows it (check-sequence and prove-sequence).
+
+  - kind: restore
+    where: '^pack_untilize_dest$'
+    text: '^init sets pack\.Zstride '
+    why: "Finding 30: pack_untilize_dest has no uninit, so its Z stride stays until the next packer init or reconfig."
+
+  # ---- fast tilize (added 13 December 2026, findings 38-40) ----------------------------------------------
+
+  - kind: establish
+    where: '^fast_tilize\.execute\.requires:(unpack\.Out_data_format\[in0\]|math\.Fp32_dest|pack\.In_data_format|pack\.Dest_read_32b)$'
+    why: >-
+      validate compares values as text: the init changes these only with FP32 DEST or a 32-bit input ("X if C"), and
+      the execute requires the value either way ("X if C else configure's"). contract_z3.py prove decides it:
+      establish PROVED for fast_tilize.
+
+  - kind: restore
+    where: '^fast_tilize$'
+    text: '^init sets (math\.Fp32_dest|pack\.(In_data_format|Dest_read_32b|Fp8_exponent|Exp_threshold|Exp_threshold_en)) '
+    why: >-
+      The FP32-DEST path of the init switches the packer to a Float16_b source and clears Fp32_enabled; the uninit
+      switches both back under the same condition. The values differ only as text; contract_z3.py prove finds
+      math.Dest_remap the only field the uninit does not restore (finding 37).
+
+  - kind: interfere
+    where: '^fast_tilize -> '
+    text: 'leaves (math\.Fp32_dest|pack\.In_data_format) = '
+    why: >-
+      The fast tilize uninit sets these back to configure's value under the condition its init changed them ("1 if
+      kernel.fp32_dest_acc"); the values differ only as text, and contract_z3.py prove proves every "fast_tilize
+      then B" sequence except pack's, which fails on DEST remap (finding 37).
+
+  - kind: between
+    where: '^fast_tilize\.execute \| '
+    why: >-
+      fast_tilize_block reprograms the unpacker X end and the pack MOP for each chunk width (tilize.h:346-364). It
+      follows its own init, so it sits between another operation's init and execute only when inits are
+      interleaved, which the first entry above excludes.
+
+  - kind: between
+    where: '^(tilize|copy|unary_bcast|binary_reuse_dest|transpose|transpose_32b|pack_untilize)\.execute \| fast_tilize$'
+    text: 'changes unpack\.Zstride\[srcA\],'
+    why: >-
+      These executes write unpacker A's Z stride back after their unpack-to-DEST path. They follow their own init,
+      so they sit between the fast tilize init and execute only when inits are interleaved.
+
+  - kind: between
+    where: '^(reconfig_srca|reconfig_both)\.reconfigure \| fast_tilize$'
+    why: >-
+      Finding 40: a data-format reconfig of unpacker A between fast_tilize_init and fast_tilize_block
+      sets its Z stride back to the canonical value, while fast tilize reads 8 SrcA rows per UNPACR with a Z stride
+      of 256 bytes (llk_unpack_fast_tilize.h:93-98). fast_tilize_init_with_dt reconfigures before the init, which is
+      safe. Accepted: no kernel that issues this sequence is known.
+
+  - kind: between
+    where: '^reconfig_pack\.reconfigure \| fast_tilize$'
+    why: >-
+      Finding 40, as finding 30: a packer reconfig between the fast tilize init and execute sets the packer's Y and Z
+      strides back to the default program's, while the fast tilize packer reads DEST in strided mode
+      (llk_pack_fast_tilize.h:219-235).
+
+  - kind: between
+    where: '^reconfig_tile_shape_srca\.reconfigure \| fast_tilize$'
+    why: >-
+      Finding 40, as finding 36: a tile-shape reconfig of unpacker A between the fast tilize init and execute writes
+      Tile_x_dim and the face count back, which fast tilize uses as its row width (32) and row count (16)
+      (llk_unpack_fast_tilize.h:73-82).
