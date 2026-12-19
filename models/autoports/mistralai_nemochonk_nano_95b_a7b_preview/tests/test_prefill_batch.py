@@ -95,8 +95,27 @@ def main():
             ok &= kl < 1e-3 and int(la[r].argmax()) == int(lb[r].argmax())
         gdiff = max(float((ga[k][j] - gb[k][j]).abs().max()) for k in ga for j in (0, 1))
         print(f"RES GDP state (all slots, {len(ga)} blocks): max|d| {gdiff:.3g}", flush=True)
-        mdiff = max(float((x - y).abs().max()) for (xa, xb), (ya, yb) in zip(ma, mb) for x, y in ((xa, ya), (xb, yb)))
-        print(f"RES MQA caches ({len(ma)} layers): max|d| {mdiff:.3g}", flush=True)
+        # MQA caches on the positions the rows own only (the rest is uninitialised memory: NaN patterns there made the
+        # whole-cache max|d| print nan in pbatch_rowinv5); a non-finite value on an owned position is a defect
+        nd = len(ttnn.get_device_tensors(g.model.caches["mqa"][next(iter(g.model.caches["mqa"]))].kv))
+        kv_own = torch.zeros(nd, nb * 32, dtype=torch.bool)
+        idx_own = torch.zeros(nd, nb, 32, dtype=torch.bool)
+        for r in range(B):
+            p = torch.arange(lens[r])
+            blk = pt[r, p // bs].long()
+            ch = (p % bs) // 32
+            kv_own[ch, blk * 32 + p % 32] = True
+            idx_own[ch, blk, p % 32] = True
+        mdiff, bad = 0.0, [0, 0]
+        for (xa, xb), (ya, yb) in zip(ma, mb):
+            for x, y, own in ((xa, ya, kv_own), (xb, yb, idx_own)):
+                x, y = x.reshape(nd, *own.shape[1:], -1)[own], y.reshape(nd, *own.shape[1:], -1)[own]
+                bad[0] += int((~torch.isfinite(x)).sum())
+                bad[1] += int((~torch.isfinite(y)).sum())
+                mdiff = max(mdiff, float((x - y).abs().max()))
+        print(f"RES MQA caches ({len(ma)} layers, owned positions): max|d| {mdiff:.3g}; non-finite per-row "
+              f"{bad[0]}, batched {bad[1]}", flush=True)
+        ok &= bad == [0, 0]
         # blocks no row owns keep their contents (chip 0, every MQA layer, after both runs)
         kv_after = free_kv()
         nz = sum(int((a != b).sum()) for a, b in zip(kv_before, kv_after))
