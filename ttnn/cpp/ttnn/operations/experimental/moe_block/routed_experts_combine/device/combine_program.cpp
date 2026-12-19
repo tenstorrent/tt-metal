@@ -190,6 +190,11 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& in) {
     using namespace combine_program_detail;
     const auto& cfg = resources.config();
+    TT_FATAL(
+        !cfg.sp_traffic_only,
+        "routed_experts_combine: MoEBlockConfig.sp_traffic_only - the combine's ports exchange ring layouts and "
+        "credits "
+        "with every chip, across the TP axis too");
     const auto& mesh = resources.mesh_plan();
     auto plan = std::make_shared<CombinePlan>();
     plan->topo = mesh.topo;

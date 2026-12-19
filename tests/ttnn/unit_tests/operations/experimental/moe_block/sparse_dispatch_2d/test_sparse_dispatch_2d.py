@@ -10,10 +10,12 @@
 """
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -42,16 +44,18 @@ def _device_params(mesh_shape, payload):
     }
 
 
-def _resources(mesh_device, width):
+def _resources(mesh_device, width, sp_traffic_only=False):
     R, C = tuple(mesh_device.shape)
     # (only the experts a chip matters to the dispatch)
     dims = moe_block_utils.MoEModelDims(
         num_experts=8 * R * C, top_k=TOP_K, emb_dim=width, routed_expert_hidden_dim=2048
     )
-    return moe_block_utils.MoEBlockResources(mesh_device, dims, moe_block_utils.MoEBlockConfig(chunk_tokens=CHUNK))
+    config = moe_block_utils.MoEBlockConfig(chunk_tokens=CHUNK)
+    config.sp_traffic_only = sp_traffic_only
+    return moe_block_utils.MoEBlockResources(mesh_device, dims, config)
 
 
-def _inputs(mesh_device, resources, width, seed):
+def _inputs(mesh_device, resources, width, seed, column_only=False):
     R, C = tuple(mesh_device.shape)
     S = CHUNK // (R * C)
     topo = resources.topology
@@ -67,6 +71,7 @@ def _inputs(mesh_device, resources, width, seed):
         topo["wrap_y"],
         moe_block_utils.span_entry,
         gen,
+        column_only=column_only,
     )
     xbuf_in = inputs.xbuf_inputs(R, C, S, width, gen)
     per_chip = {ch: {"xbuf_in": xbuf_in[ch], "route": route[ch]} for ch in route}
@@ -135,3 +140,38 @@ def test_dispatch(mesh_device, width):
     _check(mesh_device, out, model)
     assert mesh_device.num_program_cache_entries() == entries, "the second call missed the program cache"
     resources.release()
+
+
+def _host_us(mesh_device, fn, calls=20):
+    fn()
+    ttnn.synchronize_device(mesh_device)
+    t0 = time.time()
+    for _ in range(calls):
+        fn()
+    ttnn.synchronize_device(mesh_device)
+    return (time.time() - t0) * 1e6 / calls
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, width",
+    [pytest.param(_MESH, _device_params(_MESH, inputs.fabric_payload(512)), 512, id=f"{_MESH[0]}x{_MESH[1]}-W512")],
+    indirect=["mesh_device", "device_params"],
+)
+def test_dispatch_sp_traffic_only(mesh_device, width):
+    us, y_ports = {}, None
+    for only in (False, True):
+        resources = _resources(mesh_device, width, sp_traffic_only=only)
+        S, per_chip, model = _inputs(mesh_device, resources, width, seed=7, column_only=True)
+        xbuf, route = _to_device(per_chip, mesh_device)
+        out = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources)
+        ttnn.synchronize_device(mesh_device)
+        _check(mesh_device, out, model)
+        plan = [(d, len(p["links"])) for chip in resources.mesh_plan.values() for d, p in chip.items()]
+        ports = sum(n for _, n in plan)
+        if only:
+            assert ports == y_ports, (ports, y_ports)  # the full plan's Y (SP axis) ports
+        else:
+            y_ports = sum(n for d, n in plan if d.startswith("Y"))
+        us[only] = _host_us(mesh_device, lambda: ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources))
+        logger.info(f"SP TRAFFIC ONLY {only}: {us[only]:.1f} us a dispatch (host-timed), {ports} ports on the mesh")
+        resources.release()

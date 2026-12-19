@@ -121,6 +121,7 @@ void bind_config(nb::module_& mod) {
         .def_rw("head_router_iterations", &MoEBlockConfig::head_router_iterations)
         .def_rw("num_links", &MoEBlockConfig::num_links)
         .def_rw("sp_axis", &MoEBlockConfig::sp_axis)
+        .def_rw("sp_traffic_only", &MoEBlockConfig::sp_traffic_only)
         .def_rw("chunk_tokens", &MoEBlockConfig::chunk_tokens)
         .def_rw("chunk_splits", &MoEBlockConfig::chunk_splits)
         .def_rw("force_head_row_blocks", &MoEBlockConfig::force_head_row_blocks)
@@ -174,6 +175,10 @@ void bind_resources(nb::module_& mod) {
             &MoEBlockResources::words_slab_used,
             "The persistent words slab's bytes a core taken so far (the furthest word set's end)")
         .def_prop_ro("words_slab_capacity", &MoEBlockResources::words_slab_capacity)
+        .def_prop_ro(
+            "mesh_plan",
+            [](const MoEBlockResources& r) { return plan_dict(r.mesh_plan()); },
+            "The block's ports: {(r, c): {dir: {peer, links}}} (no TP-axis directions with sp_traffic_only)")
         .def_prop_ro(
             "topology",
             [](const MoEBlockResources& r) {
