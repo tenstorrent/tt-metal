@@ -69,6 +69,10 @@ inline void untilize_rows(uint32_t out_cb, uint32_t rm_cb, uint32_t nsr) {
     cb_wait_front(out_cb, rows * W);
     if constexpr (FAST) {
         static_assert(W >= 2 && (SH == 1 || SW == W), "amm_rm: fast untilize takes contiguous tile rows of >= 2 tiles");
+        // the unpacker's and math's SrcA / SrcB formats as a standalone untilize program starts with them (its input's):
+        // fast_untilize_init does not reconfigure them, and after a matmul on a bf8 / bf4 weight or the fp32 partials'
+        // copy-out they hold those formats (Galaxy 295926: every bf16 fast untilize after a bf8 weight read garbage)
+        reconfig_data_format(out_cb, out_cb);
         fast_untilize_init_skip_remap<W>(out_cb, rm_cb);
         for (uint32_t r = 0; r < rows; ++r) {
             cb_reserve_back(rm_cb, W);

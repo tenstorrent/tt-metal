@@ -577,13 +577,15 @@ def test_rm_bias_act(device, case, act, bias):
     a_t = torch.randn(1, 1, M, K) * 0.5
     b_t = torch.randn(1, 1, 1, N) * 0.2 if bias else torch.zeros(1, 1, 1, N)
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
+    # (a bf8 weight: the unpacker holds its format when the untilize starts; Galaxy 295926)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
     kw = dict(bias=ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)) if bias else {}
     y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), activation=act, plan=plan, **kw)
     assert y.layout == ttnn.ROW_MAJOR_LAYOUT
     io = (amm.last_info(w) or {}).get("io") or []
     assert not any("to_layout" in s for s in io), io
-    ref = RM_ACT[act](a_t.float() @ w_t.float() + b_t.float())
+    wq = ttnn.to_torch(ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+    ref = RM_ACT[act](a_t.float() @ wq + b_t.float())
     p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
     assert p >= 0.999, (case, act, bias, p)
 
