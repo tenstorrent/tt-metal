@@ -3561,6 +3561,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         Inspector::program_compile_already_exists(this, device, build_env.build_key());
         return;
     }
+    this->validate_dataflow_buffer_noc_api_version();
     ScopedBusyClock compile_busy(kProgramCompileBusy);
     // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
     // last kernels and objects.
