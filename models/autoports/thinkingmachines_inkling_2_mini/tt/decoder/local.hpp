@@ -51,9 +51,14 @@ inline void product(uint32_t src, uint32_t k, bool init) {
         // The distributed pull reads high and low faces in adjacent
         // tiles. The replicated path uses two contiguous 72-tile banks.
         const unsigned high = Interleaved ? 2 * k : k;
-        matmul_block(0, 60, high, lane, k / 18, 0, 1, 1, 1);
+#ifdef INK_LANE_QKV
+        const unsigned group = lane % 4;
+#else
+        const unsigned group = k / 18;
+#endif
+        matmul_block(0, 60, high, lane, group, 0, 1, 1, 1);
         if constexpr (Wide) {
-            matmul_block(0, 60, high + (Interleaved ? 1 : 72), lane, 4 + k / 18, 0, 1, 1, 1);
+            matmul_block(0, 60, high + (Interleaved ? 1 : 72), lane, 4 + group, 0, 1, 1, 1);
         }
     }
     split.pop_front(8);

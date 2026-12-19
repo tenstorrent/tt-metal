@@ -31,6 +31,8 @@ VARIANTS = (
     "INK_LOCAL_QKV",
     "INK_HALF_QKV",
     "INK_SIX_QKV",
+    "INK_LANE_QKV",
+    "INK_FOLD_QKV",
     "INK_LOCAL_CTRL",
     "INK_CTRL_BLOCK",
     "INK_CTRL_UP_BLOCK",
@@ -203,7 +205,7 @@ def schedule(variant, rows):
         # rows is cheaper than expanding every weight in this case.
         skip.update(("INK_MOE_ROWSEND", "INK_MOE_WEIGHT_MASK", "INK_MOE_MASK_BATCH"))
     else:
-        skip.add("INK_PREFETCH_LOCAL")
+        skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV"))
         skip.update(
             (
                 "INK_PULL_STRIPES",
@@ -276,6 +278,8 @@ def visit_schedule(variant, visit):
         "INK_WO_MASK_WAVE",
         "INK_WO_MASK_PIPE",
         "INK_LOCAL_QKV",
+        "INK_LANE_QKV",
+        "INK_FOLD_QKV",
         "INK_FLOAT_ATTN",
         "INK_WIDE_FLOAT_PIPE",
         "INK_MOE_PLANES",

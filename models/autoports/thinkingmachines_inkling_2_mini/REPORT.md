@@ -1,4 +1,4 @@
-Current item: test matching expert arithmetic with sparse weight masks above one row | started 2026-12-19 00:08:56 UTC | next: compare signed and shorter-term projections on full prompts | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: compare two-pass single-row QKV with lane-grouped wide sums | started 2026-12-19 00:12:29 UTC | next: evaluate minimum-cost precision fixing the first SWE divergence | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2852,3 +2852,13 @@ The actual stored choices of ef449ab7507 and 80055fa6564, as unordered sets, div
 #### Expert masks on the weight side
 
 At b5f804934fe (.0176 device h) the two sides of fully masked multiplication gave identical narrow results at all five visits but large differences in throughput. Median B1 stage went from 139.72 to 242.65 µs. B16 went from 4572.93 to 1435.15 µs. Keep the activation masks on one row. Switch to weight masks at larger batches and on prefill. This is also an accuracy trial, as it masks the lower term at every shape, unlike earlier full-model runs. Compared with the prior partially masked B16 block at 3177 µs for 51 experts, 1635 µs for the same visit suggests a 74 ms saving over 48 visits before accounting for different expert populations. Estimate .04 h setup and .06 device h. No default change pending full validation.
+
+#### Split schedule result
+
+At 17392143b38 (.0353 device h) the first 24 high visits followed by the lower-cost arithmetic gave short 553 mean .001266, p95 .003823 and top-1 99.638%, with 446 changed expert sets starting exactly at visit 24. The 579-token prompt took .60237 s. Decode at 512 took 16.0207 / 85.7292 ms B1/B16 with B1 floor 5.0703 ms. On 1066 SWE positions there were 4755 changed sets starting at (9,300), mean .131105, p95 .451242 and top-1 92.120%. Prompt 1.01958 s and B1/B16 at 1024 16.1317 / 91.4713 ms, B1 floor 5.1439 ms. All independent branches, narrow and wide logits and routes matched. The first SWE change predates the precision boundary.
+
+#### Four-way row layout
+
+The eight-term isolated comparison is queued. Independently try a four-way alternative on the full graph. In the full schedule eight separate terms per high and low row would require 16 full-tile accumulators where there are only eight. Use four accumulators per term in wide and in B16 and intermediate batches. In B1, generate two complementary input matrices with one nonzero per group of eight in each of four rows on each face. Store one in the usual input, the other in the 72-tile bank that received activations. Expand the compact stripes in reverse order to preserve unread inputs and hold both reservations until their last use. Each original weight tile is used twice. Per worker, the matrix floor is now 144 × 64 cycles, 6.83 µs vs 27.31. The 20.16 µs weight bandwidth bound still dominates. The useful bound is the 2.61 ms gap from the integrated QKV clocks, without additional DRAM traffic or L1 storage. Estimate .10 h development and .05 device h. Test all logits against the wide lane grouping and measure the effect on expert sets and comparisons with FP32.
+
+All six offline device compilations passed with folding, paired attention, local WO, local control, binary16 operands and signed TP.

@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "local.hpp"
+#include "../kernels/residual.hpp"
+
+namespace ink::local {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+// Mask two of sixteen elements. The position repeats every eight K
+// lanes in both faces. Each value is moved once, with no casts.
+template <unsigned Lane>
+inline void masked_row(uint16_t* dst, vuint16m2_t src, vuint16m2_t col) {
+    auto zero = __riscv_vmv_v_x_u16m2(0, 16);
+    auto keep = __riscv_vmseq_vx_u16m2_b8(col, Lane, 16);
+    __riscv_vse16_v_u16m2(dst + (Lane % 4) * 16, __riscv_vmerge_vvm_u16m2(zero, src, keep, 16), 16);
+}
+inline void split_row(uint16_t* first, uint16_t* second, vuint16m2_t src, vuint16m2_t col) {
+    masked_row<0>(first, src, col);
+    masked_row<1>(first, src, col);
+    masked_row<2>(first, src, col);
+    masked_row<3>(first, src, col);
+    masked_row<4>(second, src, col);
+    masked_row<5>(second, src, col);
+    masked_row<6>(second, src, col);
+    masked_row<7>(second, src, col);
+}
+
+static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
+    auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+    // The 24 [96 high, 96 low] stripes occupy only the first
+    // 9216 bytes of CB2. Expand backwards so that the new second
+    // bank never overwrites unread inputs. Load all four faces
+    // before writing any of them, including on the last iteration.
+    for (unsigned k = 72; k != 0;) {
+        --k;
+        auto src = landing + (k / 3) * 192 + (k % 3) * 32;
+        auto a = __riscv_vle16_v_u16m2(src, 16);
+        auto b = __riscv_vle16_v_u16m2(src + 16, 16);
+        auto c = __riscv_vle16_v_u16m2(src + 96, 16);
+        auto d = __riscv_vle16_v_u16m2(src + 112, 16);
+        auto x = first + k * 1024;
+        auto y = landing + k * 1024;
+        split_row(x, y, a, col);
+        split_row(x + 256, y + 256, b, col);
+        split_row(x + 512, y + 512, c, col);
+        split_row(x + 768, y + 768, d, col);
+    }
+}
+
+inline rv::Vec reduce_rows(const float* bank) {
+    using namespace rv;
+    return add(add(read(bank), read(bank + 16)), add(read(bank + 32), read(bank + 48)));
+}
+#endif
+
+inline void folded_input() {
+    DataflowBuffer landing(2), x(0);
+    landing.wait_front(72);
+    x.reserve_back(72);
+    [[maybe_unused]] const auto input = landing.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    expand(reinterpret_cast<uint16_t*>(x.get_write_ptr() << 4), reinterpret_cast<uint16_t*>(input));
+#endif
+    // Both banks are ready when CB0 becomes visible. Retain the
+    // input reservation until UNPACK consumes both sets of rows.
+    x.push_back(72);
+}
+
+inline void folded_product() {
+    DataflowBuffer x(0), w(48);
+    x.wait_front(72);
+    reconfig_data_format<SrcOrder::Reverse>(0, 48);
+    matmul_block_init(0, 48);
+#ifdef INK_HALF_QKV
+    attn::half_inputs();
+#endif
+    tile_regs_acquire();
+    for (unsigned k = 0; k < 72; k += 24) {
+        w.wait_front(24);
+        for (unsigned j = 0; j < 24; ++j) {
+            matmul_block(0, 48, k + j, j, 0, 0, 1, 1, 1);
+            matmul_block(2, 48, k + j, j, 0, 0, 1, 1, 1);
+        }
+        w.pop_front(24);
+    }
+    x.pop_front(72);
+}
+}  // namespace ink::local

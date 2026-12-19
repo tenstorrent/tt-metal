@@ -245,6 +245,19 @@ def descriptor(
         early = {"INK_CTRL_STAGE", "INK_CTRL_BALANCE", "INK_CTRL_PRIORITY", "INK_CTRL_AHEAD"}
         compute_flags = [(k, v) for k, v in compute_flags if k not in early]
         compute_flags.append(controller_flag(w, variant))
+    if "INK_LANE_QKV" in variant and "INK_LOCAL_QKV" not in variant:
+        raise ValueError("Lane sums require local QKV")
+    if "INK_FOLD_QKV" in variant:
+        if batch != 1 or not {
+            "INK_LANE_QKV",
+            "INK_STRIPE_LINEAR",
+            "INK_PULL_STRIPES",
+            "INK_DIRECT",
+            "INK_RESIDENT",
+        }.issubset(variant):
+            raise ValueError("Folded inputs require single-row contiguous high and low stripes")
+        if {"INK_HALF_FACES", "INK_FACECAST"}.intersection(variant):
+            raise ValueError("Folded inputs require untiled stripe delivery")
     if "INK_SIX_QKV" in variant and "INK_HALF_QKV" not in variant:
         raise ValueError("Six-bit QKV leading terms need binary16 operands")
     if "INK_HALF_QKV" in variant or "half_qkv" in w:

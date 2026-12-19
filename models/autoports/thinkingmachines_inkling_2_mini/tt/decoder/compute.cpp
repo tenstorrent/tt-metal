@@ -14,6 +14,9 @@
 #include "args.hpp"
 #ifdef INK_LOCAL_QKV
 #include "local.hpp"
+#ifdef INK_FOLD_QKV
+#include "fold.hpp"
+#endif
 #endif
 #ifdef INK_STRIPE_ROWS
 #include "../stripe/partition.hpp"
@@ -87,6 +90,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     if (!tile) {
 #ifdef INK_STRIPE_LINEAR
         if (p.rows == 1 && split_input(mlp)) {
+#ifdef INK_FOLD_QKV
+            if (!mlp) {
+                local::folded_input();
+                return;
+            }
+#endif
             stripe::linear_input();
             return;
         }
@@ -113,6 +122,22 @@ inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
     for (unsigned j = 0; j < 2; ++j) {
         for (unsigned i = 0; i < rows; ++i) {
             unsigned off = j * 256 + i * 16;
+#ifdef INK_FOLD_QKV
+            if (qkv) {
+                auto high = local::reduce_rows(src + off);
+                auto low = local::reduce_rows(src + off + 512);
+#ifdef INK_HALF_QKV
+                high = mul(high, splat(0x1p-21f));
+#ifdef INK_SIX_QKV
+                low = mul(low, splat(0x1p-28f));
+#else
+                low = mul(low, splat(0x1p-31f));
+#endif
+#endif
+                save(dst + off, add(high, low));
+                continue;
+            }
+#endif
 #ifdef INK_HALF_QKV
             if (qkv) {
 #ifdef INK_SIX_QKV
@@ -152,7 +177,11 @@ void kernel_main() {
 #ifdef INK_LOW_QKV
         pack_reconfig_data_format(17);
 #ifdef INK_LOCAL_QKV
+#ifdef INK_FOLD_QKV
+        local::folded_product();
+#else
         local::streamed();
+#endif
         moe::store_tiles<17>();
 #elif defined(INK_QKV_PLANES)
         DataflowBuffer(0).wait_front(72);
@@ -181,6 +210,9 @@ void kernel_main() {
         x.wait_front(72);
         x.pop_front(72);
     }
+#ifdef INK_FOLD_QKV
+    DataflowBuffer(2).pop_front(72);
+#endif
     attn::prologue_compute(p.worker, p.rows, p.full, p.chunk);
     attn::sdpa_compute(p.worker, p.rows, p.full);
     reconfig_data_format<SrcOrder::Reverse>(3, 1);
