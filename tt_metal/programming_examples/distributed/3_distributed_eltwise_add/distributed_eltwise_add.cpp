@@ -7,8 +7,11 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -131,16 +134,35 @@ int main() {
         create_random_vector_of_bfloat16(distributed_buffer_size_bytes, 1 /* rand_max_float */, 0 /* seed */);
     std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(tile_size_bytes, val_to_add);
 
-    // Write its own tile of `a` to each device, in row-major order of the mesh, and the same tile of `b` to all of them
+    // Each tile above is a row-major 32x32 tile, packed two bfloat16 values per uint32_t. The device stores a tile as
+    // four 16x16 faces, so each tile is converted to that tiled layout before the upload, and each result tile is
+    // converted back to row-major after the read-back.
+    auto tilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(tilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+    auto untilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(untilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+
+    // Write its own tile of `a` to each device, in row-major order of the mesh, and the same tile of `b` to all of them.
+    // On a mesh that spans several processes, WriteShard skips a device another process owns, so only the tiles of this
+    // process's devices are converted and written; `offset` still steps over every device's tile.
     auto& cq = mesh_device->mesh_command_queue(0);
     const size_t words_per_device = tile_size_bytes / sizeof(uint32_t);
+    const MeshCoordinateRange local_range = mesh_device->get_view().get_local_mesh_coord_range();
     size_t offset = 0;
     for (const auto& coord : device_range) {
-        std::vector<uint32_t> a_tile(a_data.begin() + offset, a_data.begin() + offset + words_per_device);
-        WriteShard(cq, a, a_tile, coord, true /* blocking */);
+        if (local_range.contains(coord)) {
+            std::vector<uint32_t> a_tile =
+                tilize_tile(std::vector<uint32_t>(a_data.begin() + offset, a_data.begin() + offset + words_per_device));
+            WriteShard(cq, a, a_tile, coord, true /* blocking */);
+        }
         offset += words_per_device;
     }
-    EnqueueWriteMeshBuffer(cq, b, b_data, false /* blocking */);
+    std::vector<uint32_t> b_tile = tilize_tile(b_data);
+    EnqueueWriteMeshBuffer(cq, b, b_tile, false /* blocking */);
 
     // Create program for distributed computation
     auto program = CreateEltwiseAddProgram(*mesh_device, a, b, c, tile_size_bytes, num_tiles);
@@ -151,19 +173,29 @@ int main() {
     mesh_workload.add_program(device_range, std::move(program));
     EnqueueMeshWorkload(cq, mesh_workload, false /* blocking */);
 
-    // Read back each device's result tile, in the same order as the tiles of `a`
+    // Read back each device's result tile, and keep it in line with that device's tile of `a`. On a mesh that spans
+    // several processes, ReadShard leaves `c_shard` empty for a device another process owns, so only this process's
+    // tiles are converted and checked.
     std::vector<uint32_t> result_data;
+    std::vector<uint32_t> a_local;
     result_data.reserve(a_data.size());
+    a_local.reserve(a_data.size());
+    offset = 0;
     for (const auto& coord : device_range) {
         std::vector<uint32_t> c_shard;
         ReadShard(cq, c_shard, c, coord, true /* blocking */);
-        result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
+        if (!c_shard.empty()) {
+            c_shard = untilize_tile(c_shard);
+            result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
+            a_local.insert(a_local.end(), a_data.begin() + offset, a_data.begin() + offset + words_per_device);
+        }
+        offset += words_per_device;
     }
 
     // Verify results
     auto transform_to_golden = [](const bfloat16& a) { return bfloat16(static_cast<float>(a) + val_to_add); };
     std::vector<uint32_t> golden_data =
-        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_data, transform_to_golden));
+        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_local, transform_to_golden));
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
