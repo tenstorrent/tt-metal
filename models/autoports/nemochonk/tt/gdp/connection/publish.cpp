@@ -7,9 +7,16 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "../markers.hpp"
+#ifdef NEMO_MOE_SENDER_STALLS
+#include "../../moe/prompt/sender_stalls.hpp"
+#endif
 
 void kernel_main() {
+#ifdef NEMO_MOE_SENDER_STALLS
+    MoeSenderStalls stamps;
+#else
     Markers stamps;
+#endif
     stamps.clear_totals(0);
     stamps.mark(0);
 #ifdef MOE_PAYLOAD
@@ -52,6 +59,9 @@ void kernel_main() {
     uint64_t local[batch];
 #endif
     constexpr uint32_t burst = 32;
+#ifdef NEMO_MOE_SENDER_STALLS
+    static_assert(workers == 16 && links == 2 && payload_pages == 4 && NEMO_MOE_WINDOW == 128 && batch == 4);
+#endif
 #ifdef NEMO_HEARTBEAT_LEAD
     static_assert(workers == 32 && links == 2 && payload_pages == 3);
     static_assert(NEMO_HEARTBEAT_LEAD > 0 && NEMO_HEARTBEAT_LEAD < burst);
@@ -73,6 +83,9 @@ void kernel_main() {
         const uint32_t signal_row = i;
 #endif
         if (signal_row < rows && (signal_row / links) % burst == 0) {
+#ifdef NEMO_MOE_SENDER_STALLS
+            stamps.enter(signal_row);
+#endif
 #ifdef NEMO_GDP_CADENCE
             static_assert(links == 2 && workers == 32);
             stamps.wave(0, signal_row);
@@ -127,6 +140,9 @@ void kernel_main() {
 #ifdef NEMO_GDP_CADENCE
             stamps.wave(1, signal_row);
 #endif
+#ifdef NEMO_MOE_SENDER_STALLS
+            stamps.credit();
+#endif
 #ifdef NEMO_HEARTBEAT_LEAD
             const uint32_t barrier = (signal_row / links / burst) % 2 ? alternate : sync;
 #else
@@ -163,6 +179,9 @@ void kernel_main() {
             const bool last = epoch * burst * links + link >= rows;
 #endif
             noc_semaphore_wait_min(ready, arrived);
+#ifdef NEMO_MOE_SENDER_STALLS
+            stamps.heartbeat();
+#endif
             if (last) {
                 noc_semaphore_set(ready, 0);
             }
@@ -233,6 +252,11 @@ void kernel_main() {
                 noc_semaphore_inc(local[j], 1);
             }
             cb_pop_front(15, batch * payload_pages);
+#ifdef NEMO_MOE_SENDER_STALLS
+            if ((i / links + 1) % 64 == 0) {
+                stamps.end();
+            }
+#endif
         }
 #else
         stamps.accumulate(6, [&]() { noc_async_write_barrier(); });
@@ -248,6 +272,9 @@ void kernel_main() {
     noc_async_atomic_barrier();
     stamps.mark(2);
     fabric.close();
+#ifdef NEMO_MOE_SENDER_STALLS
+    stamps.flush(link);
+#endif
 #ifdef NEMO_PROFILE
     stamps.mark(3);
     stamps.write(TensorAccessorArgs<4>(), 80 + link);

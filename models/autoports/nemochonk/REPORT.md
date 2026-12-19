@@ -1,4 +1,4 @@
-Current item: Assign staged bytes to the programs that fetch them | Started 2026-12-19T02:32:46Z | Next: Update the standard timing and accuracy checkpoint | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
+Current item: Study T128 GDP latency and verify expert panel trials | Started 2026-12-19T02:36:05Z | Next: Verify six-block serving and GPQA | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2118,3 +2118,21 @@ at 4096, 7.86/6.15/5.82 at 511. All 12 cache checks passed.
 At depth 8 W2 math 9.25→4.80 µs and median normalized W1
 math 20.62→10.60 µs, but W1 completion 59.12→58.81.
 Check all 8 layers, estimated .058 ms saved at depth 8.
+
+02:37 UTC. T128 expert output, 1797647622 d1b8a33272
+25 s, exact on 26 comparisons. L5/27 full64_late2
+1688.920/1046.043 vs tail16-deep 1567.628/959.505 µs.
+Estimated 2.3 ms saved. At the same commit 1797647647
+143 s, total of 28 trace times 35.731→33.221 ms for
+tail16-deep, 33.160 for tail16-third with all 28 ahead.
+Try tail16-third in the next full release comparison.
+T128 GDP .40 h estimated. Of 361 µs for mixed (1797633297)
+W1 takes 99, another 42 until W2 starts. Two bank passes
+at peak 88.32 µs. Keeping all 384 low tiles, i.e. 417792 B
+in shared-format L1, saves 37.79 µs of bank time at peak
+but does not reduce the 72.8 µs math bound. Look for
+10–20 µs/layer including earlier prefetch across 64 rows.
+T4096 MoE sender diagnostics opt-in, .12 agent h to date
+including host tests, allow .04 h device. Measure which
+of heartbeat, credit and waiting for the next W2 rows can
+explain the gap before committing to scheduling changes.

@@ -32,6 +32,7 @@ class Prompt:
     stage_mix = 4  # overlap expanded and residual transfers at readout
     pipeline_input = None
     profile_stalls = False
+    profile_sender = False
     pair_tail = False
     normalize_half = False
     first_norm_rows = 64
@@ -1126,6 +1127,10 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_PAIR_TAIL", "1")]
         if timeline is not None:
             assert timeline.shape[-1] >= 64 * 64
+            if self.profile_sender:
+                assert self.profile_stalls and timeline.shape[-1] >= 128 * 64
+                assert self.rows == 4096 and window == 128 and self.publish_rows == 4 and self.links == 2
+                cbs.append(raw(ranges(self.senders), 29, 1024))
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.
             for cores in (self.up, self.down, self.helpers, [self.plan]):
@@ -1197,6 +1202,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if timeline is not None and self.profile_sender:
+                    sender.defines = [*sender.defines, ("NEMO_MOE_SENDER_STALLS", str(timeline.buffer_address()))]
                 if self.half_credit:
                     sender.defines = [*sender.defines, ("NEMO_HALF_CREDIT", "1")]
                 if self.publish_rows > 1:

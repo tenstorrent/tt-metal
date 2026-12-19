@@ -174,6 +174,17 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             assert (ticks[:, 4, 11] >= ticks[:, 4, 10] + 8192).all(), "shared output overlaps timestamp buffer"
             assert (ticks[:, 4, 15:24:4] == 0).all(), "shared timestamp guard modified"
         rank_times = (ticks - ticks[:, 0, 0][:, None, None]) / 1350
+        if prompt.profile_sender:
+            data = ticks[:, 112:128].reshape(len(ticks), 2, 32, 8)
+            start = data[..., 0] - ticks[:, 0, 0][:, None, None]
+            values = data[..., 1:]
+            assert (values >= 0).all() and (values[..., 1:3] > 0).all()
+            assert (values[..., :-1].sum(-1) <= values[..., -1]).all()
+            assert (start[..., 1:] >= start[..., :-1] + values[:, :, :-1, -1]).all()
+            for link in range(2):
+                samples = torch.cat((start[:, link, :, None], values[:, link]), dim=-1)
+                print("sender ns by rank", link, "start credit heartbeat0 heartbeat1 pull0 pull1 fence elapsed")
+                print((samples / 1.35).round().int().tolist(), flush=True)
         times = rank_times.median(0).values
         if prompt.side or prompt.paired_shared == 2:
             times[0, 1] = times[56, 1]
@@ -430,6 +441,7 @@ def main():
     p.add_argument("--publish-rows", type=int, nargs="+", choices=(1, 2, 4, 8), default=[Prompt.publish_rows])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--stalls", action="store_true")
+    p.add_argument("--sender-stalls", action="store_true", help="Profile both links during the T4096 pipeline sweep")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--guard-projection", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
@@ -454,6 +466,8 @@ def main():
         help="Compare packed split, latent tilization and local slot reuse on the all_late2 schedule",
     )
     a = p.parse_args()
+    if a.sender_stalls and not (a.expert_pipeline and a.profile and a.stalls):
+        p.error("--sender-stalls requires --expert-pipeline with --profile --stalls")
     if a.short_pipeline and not (
         a.dual
         and a.rows == [128]
@@ -874,7 +888,10 @@ def main():
                         for name in a.expert_pipeline:
                             options, pack, first = pipeline_cases.schedules()[name]
                             settings = dict(
-                                local_reads={**base, **options}, first_norm_rows=first, normalize_half=first < 128
+                                local_reads={**base, **options},
+                                first_norm_rows=first,
+                                normalize_half=first < 128,
+                                profile_sender=a.sender_stalls,
                             )
                             with patch.multiple(Prompt, **settings), patch.object(Pipeline, "pack_activation", pack):
                                 print("expert pipeline", name, Prompt.local_reads, pack, first, flush=True)
