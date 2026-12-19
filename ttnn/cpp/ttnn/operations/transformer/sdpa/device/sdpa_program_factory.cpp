@@ -277,6 +277,28 @@ bool legacy_sliding_narrow_enabled() {
     const char* v = sdpa_env("TTNN_SDPA_LEGACY_SLIDING_NARROW");
     return v != nullptr && std::string_view(v) == "1";
 }
+// TTNN_SDPA_LEGACY_FP32_ROW_SUM=1: the fp32-accumulating (legacy) kernel keeps its running softmax row sum exact. The
+// sum CBs are Float32 already, but the stock kernel rescales and adds them on the FPU every K chunk, which unpacks them
+// as tf32 (10-bit mantissa, truncated): the row sum loses up to 2^-10 of itself per K chunk and the output, divided by
+// it, comes out too large (output gain 1.045 at 32K keys against fp32, measured; 1.011 at 8K). With the switch the sum
+// CBs are unpacked to DEST in fp32 and the per-chunk update, the final row reduction and the final 1/sum scaling run on
+// the SFPU (the stack's online-state helpers). The running output and the max/rescale statistics keep their formats.
+// Unset: programs are built exactly as before.
+bool legacy_fp32_row_sum_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_FP32_ROW_SUM");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_LEGACY_FAST_EXP=1|2: score exponentiation of the fp32-accumulating (legacy) kernel without per-tile
+// re-inits (and without the multiply by a unit scale); 2 also uses the exp_21f body (about 3 fp32 ulp) in place of the
+// fp32-accurate one. 1 is bit-exact. Unset: programs are built exactly as before.
+uint32_t legacy_fast_exp_level() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_FAST_EXP");
+    if (v == nullptr) {
+        return 0;
+    }
+    const std::string_view s(v);
+    return s == "1" ? 1u : (s == "2" ? 2u : 0u);
+}
 // TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks, as unchunked calls do.
 bool chunked_kv_chains_all_q() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
@@ -1459,6 +1481,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
                                    flexible_chunked && !use_attention_sink && device->arch() == tt::ARCH::BLACKHOLE &&
                                    !return_stats && !use_provided_mask;
 
+    // Opt-in exact running row sum on the legacy kernel (see legacy_fp32_row_sum_enabled). Its SFPU helpers are the
+    // online-state ones, so the same arch and feature limits apply; the fp32 online state already includes it.
+    const bool legacy_fp32_row_sum = legacy_fp32_row_sum_enabled() && fp32_dest_acc_en && !use_streaming_compute &&
+                                     !fp32_online_state && !use_attention_sink && !return_stats &&
+                                     device->arch() == tt::ARCH::BLACKHOLE;
+
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // Opt-in K-loop narrowing of causal sliding-window chunked calls on the legacy kernel (see
     // legacy_sliding_narrow_enabled). No K/V chains here: sliding-window calls never build them.
@@ -1808,6 +1836,18 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     if (legacy_sliding_narrow) {
         defines_map["SDPA_LEGACY_SLIDING_NARROW"] = "1";
+    }
+    // Opt-in exp of the scores on the legacy kernel (see legacy_fast_exp_level); not with the fp32 score math.
+    if (const uint32_t fast_exp = legacy_fast_exp_level();
+        fast_exp != 0 && fp32_dest_acc_en && !use_streaming_compute && !exp_approx_mode && !fp32_online_state &&
+        device->arch() == tt::ARCH::BLACKHOLE) {
+        defines_map["SDPA_FAST_EXP"] = std::to_string(fast_exp);
+    }
+    if (legacy_fp32_row_sum) {
+        defines_map["SDPA_FP32_ROW_SUM"] = "1";
+        if (output_tensor.dtype() == DataType::BFLOAT16) {
+            defines_map["SDPA_FP32_ONLINE_BF16_OUTPUT"] = "1";
+        }
     }
     defines_map["STATS_GRANULARITY"] = std::to_string(stats_granularity);
     defines_map["SUB_EXP_GRANULARITY"] = std::to_string(sub_exp_granularity);
@@ -2184,6 +2224,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         // These buffers are consumed exclusively by the SFPU online-state helpers.
         // QK/max buffers retain their existing FPU intake; QK/PV matmuls are unchanged.
         for (const auto cb : {cb_ids.out_im_A, cb_ids.out_im_B, cb_ids.sum_A, cb_ids.sum_B, cb_ids.exp_max_diff}) {
+            online_unpack_modes[cb] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    } else if (legacy_fp32_row_sum) {
+        online_unpack_modes.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        // The row-sum CBs are read only by the SFPU helpers under SDPA_FP32_ROW_SUM (copy_tile into DEST).
+        for (const auto cb : {cb_ids.sum_A, cb_ids.sum_B}) {
             online_unpack_modes[cb] = UnpackToDestMode::UnpackToDestFp32;
         }
     }

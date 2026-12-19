@@ -13,7 +13,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#ifdef SDPA_FP32_ONLINE_STATE
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #endif
@@ -432,6 +432,36 @@ void recip_block_inplace(uint32_t in_cb, uint32_t num_tiles) {
     cb_in.push_back(num_tiles);
 }
 
+#ifdef SDPA_FAST_EXP
+// Opt-in score exponentiation of the legacy kernel (TTNN_SDPA_LEGACY_FAST_EXP). The init runs once per call of
+// sub_exp_block_bcast_cols_inplace instead of once per tile: nothing between two exps touches the SFPU state.
+// 1: the fp32-accurate exp as before (bit-exact; with a unit scale the per-tile multiply by 1.0 is skipped).
+// 2: the exp_21f body (about 3 fp32 ulp, 15 SFPU instructions per row of lanes against 24) with an fp32 result
+//    (no bf16 rounding); the scores' exp feeds P, which the PV matmul reads as tf32.
+ALWI void sdpa_fast_exp_init() {
+#if SDPA_FAST_EXP == 2
+    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();  // exp_21f constants, ADDR_MOD_6
+#else
+    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
+#endif
+}
+template <int iterations>
+ALWI void sdpa_fast_exp_tile(uint32_t idst, VectorMode vector_mode) {
+#if SDPA_FAST_EXP == 2
+    MATH((SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        true,
+        _sfpu_exp_21f_bf16_tti_,
+        (false, true, true, iterations),
+        idst,
+        vector_mode,
+        static_cast<uint16_t>(0x3F80))));
+#else
+    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(idst, vector_mode);
+#endif
+}
+#endif
+
 /**
  * in0_cb = exp((in0_cb - in1_cb) * scale_fp32)
  */
@@ -464,6 +494,11 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
         exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
     }
+#ifdef SDPA_FAST_EXP
+    if constexpr (!(EXP_APPROX_MODE || vector_mode != VectorMode::RC)) {
+        sdpa_fast_exp_init();
+    }
+#endif
     PACK((llk_pack_relu_config(ReluConfig::zero())));
 
     cb_in0.wait_front(rows * cols);
@@ -505,6 +540,14 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(
                         j, vector_mode_exp);
                 } else {
+#ifdef SDPA_FAST_EXP
+                    if constexpr (scale_fp32 != 0x3F800000u) {
+                        binop_with_scalar_tile_init();
+                        mul_unary_tile(j, scale_fp32);
+                        sdpa_fast_exp_init();
+                    }
+                    sdpa_fast_exp_tile<iterations>(j, vector_mode_exp);
+#else
                     // Apply the full FP32 attention scale once before accurate exponentiation.
                     // The init scale 0x3F800000 is the IEEE-754 encoding of 1.0f.
                     // Negative clamping protects masked/large-negative scores in accurate BF16 exp.
@@ -512,6 +555,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     mul_unary_tile(j, scale_fp32);
                     exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
                     exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);
+#endif
                 }
             }
             tile_regs_commit();
@@ -561,8 +605,8 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     PACK((llk_pack_relu_config(ReluConfig::none())));
 }
 
-#ifdef SDPA_FP32_ONLINE_STATE
-// FP32 online state with full-FP32 copies and SFPU multiply/add.
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+// FP32 online state with full-FP32 copies and SFPU multiply/add (SDPA_FP32_ROW_SUM: the row sum only).
 // Accumulating output CBs have exactly rows*cols entries and are already full,
 // as in mul_block_bcast_cols's existing L1-accumulate path. Read each old output
 // before overwriting that slot; refresh its CB accounting only after all writes.
@@ -2280,7 +2324,7 @@ void sdpa_inner_loop(
                  * This is a bcast_cols since max_diff is a column vector and prev_sum is a partial
                  * reduction, containing the sum of tiles in dim=-1 of QK.
                  */
-#ifdef SDPA_FP32_ONLINE_STATE
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
                 online_mul_add_fp32<Sq_chunk_t, 1, true, false>(alias_prev_sum, cb_exp_max_diff, alias_cur_sum);
 #else
                 mul_tiles_bcast_cols_inplace(alias_prev_sum, cb_exp_max_diff, Sq_chunk_t);
@@ -2313,7 +2357,7 @@ void sdpa_inner_loop(
         /**
          * Performs final row-reduction on the partial sum.
          */
-#ifdef SDPA_FP32_ONLINE_STATE
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
         online_reduce_sum_fp32(alias_prev_sum, Sq_chunk_t);
 #else
         matmul_reduce<Sq_chunk_t>(cb_col_identity, alias_prev_sum);
@@ -2445,7 +2489,7 @@ void sdpa_inner_loop(
 
             /* cb_out_accumulate_im *= cb_cur_sum */
             pack_reconfig_data_format(cb_out);
-#ifdef SDPA_FP32_ONLINE_STATE
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
             online_mul_add_fp32<Sq_chunk_t, vDHt, false, true, true>(alias_mm2_prev_out, alias_prev_sum, cb_out);
 #else
             mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);
