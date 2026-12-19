@@ -1,4 +1,4 @@
-Current item: Release attention queries independently and interleave late projection reads | Started 2026-12-19T10:17:13Z | Next: Validate long attention PACK scheduling across windows | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Combine verified prompt and decode changes in both conversation pools | Started 2026-12-19T10:20:15Z | Next: Compare captured attention costs and compact GDP rounding | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2352,3 +2352,11 @@ Two idle cores can update separate residual pages after each GDP rank sum. 17976
 1797662349 last W1 37.5 vs 37.3 µs while start of score moved from 41.42 to 61.43 under overlap. Permit query/key fanout ahead of nonessential W1 and split W2 into early and delayed packets. At 405.35 GB/s, 27 µs key stream and 5.07 µs histogram overhead, estimated 64/46 µs gain across eight layers for early 0/32 tiles. At 375 GB/s +3/−15 µs. CPU verified 1.57M ordered ID comparisons, 144 paired descriptors plus 39 invalid, 34 corruptions rejected, 256 semaphore and 17 bank states. Integrated the independent schedule lists by including both new experiments. Estimate .04 h integration and .19 h first device comparisons.
 
 A separate trial aims to improve transmitted shared and dense partial sums without increasing wire size. Estimate 1–3 agent h. The local precision data suggest that after widening the shared activation, ten-bit partials could lower relative residual RMS from .06885% to .04034%.
+
+#### 10:20 UTC • Conversation candidate for 128K and 240K
+
+2167ff81575 passed 394 + 8 checks. DSA query release CPU work .450 agent h, 18 normal kernel object files identical, 1380 synthetic complete B1 histories. Estimate 2–4 agent h for a T128 expert study targeting another 1.5 ms.
+
+1797675328 (.0608 h). PACK blend exact at every partial row count and every cache in the seven-prefix test but slower at all seven points (losses 247/54/279/297/246/1928/2122 µs per layer). Linear interpolation projects a loss of 2.1847 s from 32K to 1M despite gains on resident microbenchmarks. Do not enable this schedule.
+
+Combine dot-five-all, front_peer, retained attention weights, tiled and joined W1, dense pipeline 18, sparse48 + stagger50, tall batch projections, early routing and priming, return 15 and inline snapshots. Based on isolated savings, estimate ~.035 s less per 4K prompt (.021 s MoE, .004 s output, .007 s tiled input and .001–.003 s joined projection and dense). Aim .10 ms and .40 ms off sampled B1/16 steps. Estimates from independent changes can double-count. Verify original three fixed sessions at full lengths through the adapter on both 983040-token profiles before conversation HTTP. Require exact logits vs accepted 1797653163 as well as cold restoration and memory audits. Keep the 240K scan change separate. Estimate .11 h for both jobs, .02 h launcher preparation.
