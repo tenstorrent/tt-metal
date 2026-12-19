@@ -34,7 +34,7 @@ def compare(fn, *args, **kwargs):
     return result
 
 
-def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing):
+def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing, ninth_bit):
     short = torch.load(directory / "short" / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     decode = dict(
         **{k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")},
@@ -44,8 +44,9 @@ def validate(mesh, checkpoint, directory, visit, options, extra, failures, timin
         dual=True,
         grouped_prologue=True,
         extra=BASE + extra,
+        ninth_bit=ninth_bit,
     )
-    prefill = dict(**CONTROL, float_options=options, precise_tau=True)
+    prefill = dict(**CONTROL, float_options=options, precise_tau=True, ninth_bit=ninth_bit)
     args = mesh, checkpoint, directory / "short", visit
     inputs = mesh, checkpoint, short, visit
 
@@ -97,6 +98,7 @@ def main():
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--cross", action="store_true")
     parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--ninth-bit", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -111,7 +113,7 @@ def main():
         options = OPTIONS + (("tile", "bias", "fold", "cross") if args.cross else ())
         extra = ("INK_HEAD_PLANES", "INK_TINY_HEADS") if args.tiny else ALIGNED
         for visit in (5, 0):
-            validate(mesh, checkpoint, directory, visit, options, extra, failures, args.timing)
+            validate(mesh, checkpoint, directory, visit, options, extra, failures, args.timing, args.ninth_bit)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

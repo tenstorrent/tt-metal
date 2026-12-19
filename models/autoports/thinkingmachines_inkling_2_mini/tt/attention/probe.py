@@ -171,12 +171,17 @@ def check(
     float_attn=False,
     byte_kv=False,
     byte_reference=False,
+    ninth_bit=False,
     cache_capture=None,
 ):
+    if ninth_bit and not (byte_kv or byte_reference):
+        raise ValueError("The ninth bit requires a byte cache or its expanded reference")
     if byte_kv or byte_reference:
         if not float_attn or (byte_kv and byte_reference) or paired_physical:
             raise ValueError("The compact cache and its expanded control require the paired precision kernel")
         extra = (*extra, "INK_BYTE_KV" if byte_kv else "INK_BYTE_REFERENCE")
+    if ninth_bit:
+        extra = (*extra, "INK_NINTH_BIT")
     if float_attn:
         if not all((fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo, poly_exp)):
             raise ValueError("Precision control requires paired scaled half inputs, full history and all low terms")
@@ -274,6 +279,7 @@ def check(
                 float_attn=float_attn,
                 byte_kv=byte_kv,
                 byte_reference=byte_reference,
+                ninth_bit=ninth_bit,
             )
             for r in range(4)
         ],
@@ -323,9 +329,23 @@ def check(
     if paired_physical:
         spread.transfer(kv, compact, n_pages, n_pages, paired=True)
     if byte_kv:
+        # Compare the packed high words before stripping their metadata
+        # for the numeric checks and comparison with the expanded control.
+        if ninth_bit:
+            for rank, tensor in enumerate(ttnn.get_device_tensors(compact)):
+                physical_cache = ttnn.to_torch(tensor).contiguous().view(n_pages, 6, 128, 128)
+                for u, p in zip(rows, tokens, strict=True):
+                    page = int(pages[0 if contiguous else u, p // 128])
+                    packed = physical_cache[page, :4, p % 128].view(torch.int16)
+                    raw_words = values[rank, 12:16, u].bfloat16().view(torch.int16)
+                    torch.testing.assert_close(raw_words, packed, atol=0, rtol=0)
+                    values[rank, 12:16, u] = (raw_words & -2).view(torch.bfloat16).float()
         # Preserve every code bit, including BF16 NaN payloads.
         cached = torch.stack(
-            [packing.decompress(ttnn.to_torch(a).contiguous()) for a in ttnn.get_device_tensors(compact)]
+            [
+                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit)
+                for a in ttnn.get_device_tensors(compact)
+            ]
         ).float()
     else:
         cached = host(compact).view(4, n_pages, 8 if paired else 4, 128, 128)

@@ -60,10 +60,34 @@ def test_pages():
         assert torch.equal(decompress(packed).flatten(0, 1).view(torch.int16), reference.view(torch.int16))
 
 
+def test_ninth_bit():
+    high = (torch.arange(31, dtype=torch.int16)[:, None] << 10).expand(-1, 512)
+    codes = torch.arange(-256, 256, dtype=torch.int16).expand_as(high).contiguous()
+    payload = (codes >> 1).to(torch.int8)
+    word = high | (codes & 1)
+    recovered = payload.short() * 2 + (word & 1)
+    assert torch.equal(recovered, codes)
+    bits = recovered.float().view(torch.int32)
+    raw = (bits >> 13) & 65535
+    magnitude = (raw + (word.int() & 0x7C00) - (17 << 10)).short()
+    low = torch.where((magnitude < 1024) | (recovered == 0), 0, magnitude | (recovered & -32768))
+    expected = byte_low(high.contiguous().view(torch.float16), codes, ninth_bit=True)
+    assert torch.equal(low, expected.view(torch.int16))
+    gen = torch.Generator().manual_seed(210)
+    golden = {name: torch.randn(257, 8, 128, generator=gen) for name in ("k", "v")}
+    pages = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    args = golden, 3, [257], pages, 3
+    opts = dict(paired=True, fp16_kv=True, float_attn=True, ninth_bit=True)
+    packed = paged_kv(*args, **opts, byte_kv=True)
+    reference = paged_kv(*args, **opts, byte_reference=True)
+    assert torch.equal(decompress(packed, ninth_bit=True).flatten(0, 1).view(torch.int16), reference.view(torch.int16))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     test_all_codes()
     test_corrections()
     test_layout()
     test_pages()
+    test_ninth_bit()
     print("All cache byte checks passed")

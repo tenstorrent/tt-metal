@@ -113,14 +113,16 @@ def byte_unit(high):
     return ((exp + 127 - 41) << 23).view(torch.float)
 
 
-def byte_code(x, high):
+def byte_code(x, high, *, ninth_bit=False):
     """Signed nearest-even error, with the upper endpoint clipped by one unit."""
     base = high.float() / 512
+    if ninth_bit:
+        return torch.round((x - base) * 2 / byte_unit(high)).masked_fill_(base == 0, 0).clamp_(-256, 255).short()
     return torch.round((x - base) / byte_unit(high)).masked_fill_(base == 0, 0).clamp_(-128, 127).to(torch.int8)
 
 
-def byte_low(high, code):
-    return half_rhs(code.float() * byte_unit(high))
+def byte_low(high, code, *, ninth_bit=False):
+    return half_rhs(code.float() * byte_unit(high) * (0.5 if ninth_bit else 1.0))
 
 
 def _faces(x):
@@ -141,7 +143,7 @@ def unpack_codes(storage):
     return _matrices(_faces(storage).view(torch.int8)).view(-1, 4, 128, 128)
 
 
-def decompress(storage):
+def decompress(storage, *, ninth_bit=False):
     """Expose a six-matrix page as high and low halves for the ordinary checks."""
     pages = storage.view(-1, 6, 128, 128)
     high = pages[:, :4].contiguous()
@@ -149,7 +151,11 @@ def decompress(storage):
     unused = high.isnan()
     if (codes[unused] != 85).any():
         raise AssertionError("Correction payload changed on a poisoned cache row")
-    low = byte_low(high.view(torch.float16), codes).view(torch.bfloat16)
+    if ninth_bit:
+        words = high.view(torch.int16)
+        codes = codes.short() * 2 + (words & 1)
+        high = torch.where(unused, words, words & -2).view(torch.bfloat16)
+    low = byte_low(high.view(torch.float16), codes, ninth_bit=ninth_bit).view(torch.bfloat16)
     low[unused] = torch.nan
     return torch.cat((high, low), dim=1)
 
@@ -166,8 +172,11 @@ def paged_kv(
     float_attn=False,
     byte_kv=False,
     byte_reference=False,
+    ninth_bit=False,
 ):
     # Poison unallocated rows to detect leakage past the causal boundary.
+    if ninth_bit and not (byte_kv or byte_reference):
+        raise ValueError("A ninth bit requires byte corrections")
     if byte_kv or byte_reference:
         assert float_attn and paired and fp16_kv and not (byte_kv and byte_reference)
     kv = torch.full((n_pages, 8 if paired and not byte_kv else 4, 128, 128), torch.nan, dtype=torch.bfloat16)
@@ -182,6 +191,18 @@ def paged_kv(
                 if float_attn:
                     assert paired and fp16_kv
                     high = half_rhs(x)
+                    if ninth_bit:
+                        code = byte_code(x, high, ninth_bit=True)
+                        if byte_kv:
+                            packed = high.view(torch.int16) | (code & 1)
+                            kv[physical, group : group + 2, : end - start] = packed.view(torch.bfloat16)
+                            corrections[physical, group : group + 2, : end - start] = (code >> 1).to(torch.int8)
+                        else:
+                            assert byte_reference
+                            low = byte_low(high, code, ninth_bit=True)
+                            kv[physical, group : group + 2, : end - start] = high.view(torch.bfloat16)
+                            kv[physical, group + 4 : group + 6, : end - start] = low.view(torch.bfloat16)
+                        continue
                     kv[physical, group : group + 2, : end - start] = high.view(torch.bfloat16)
                     if byte_kv:
                         corrections[physical, group : group + 2, : end - start] = byte_code(x, high)

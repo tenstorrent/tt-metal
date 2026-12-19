@@ -12,6 +12,9 @@
 #endif
 #endif
 
+#if defined(INK_NINTH_BIT) && !defined(INK_BYTE_KV) && !defined(INK_BYTE_REFERENCE)
+#error "The ninth correction bit needs the signed byte cache or the expanded control"
+#endif
 #if defined(INK_BYTE_KV) || defined(INK_BYTE_REFERENCE)
 #ifndef INK_FLOAT_ATTN
 #error "Byte corrections require paired scaled half control"

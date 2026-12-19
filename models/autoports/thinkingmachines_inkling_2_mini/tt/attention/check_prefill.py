@@ -85,6 +85,7 @@ def check(
     precise_tau=False,
     byte_kv=False,
     byte_reference=False,
+    ninth_bit=False,
     byte_options=(),
     cache_capture=None,
 ):
@@ -155,6 +156,7 @@ def check(
                 float_attn=float_attn,
                 byte_kv=byte_kv,
                 byte_reference=byte_reference,
+                ninth_bit=ninth_bit,
             )
             for r in range(4)
         ],
@@ -204,6 +206,7 @@ def check(
             precise_tau=precise_tau,
             byte_kv=byte_kv,
             byte_reference=byte_reference,
+            ninth_bit=ninth_bit,
             byte_options=byte_options,
             precise_history=precise_history,
             dense=dense,
@@ -304,7 +307,10 @@ def check(
         spread.transfer(kv, compact, n_pages, n_pages)
     if byte_kv:
         cached = torch.stack(
-            [packing.decompress(ttnn.to_torch(a).contiguous()) for a in ttnn.get_device_tensors(compact)]
+            [
+                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit)
+                for a in ttnn.get_device_tensors(compact)
+            ]
         ).float()
     else:
         cached = host(compact).reshape(4, n_pages, 8 if paired else 4, 128, 128)
