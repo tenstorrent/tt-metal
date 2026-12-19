@@ -81,6 +81,9 @@ DB_SCHEMA = [
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
+    # tile_cnt counts tiles, not pack calls: pack_test.cpp issues one _llk_pack_ per tile on WH/BH, while
+    # Quasar packs a whole block per call. Per-tile timings divide by tile_cnt on both, but the
+    # per-call fixed cost is spread over a block on Quasar, so compare per-call overheads with care.
     Column("tile_cnt", "int64", True, "key"),
     # configuration
     Column("acc_to_dest", "bool", True, "configuration"),
