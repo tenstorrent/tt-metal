@@ -38,4 +38,13 @@ constexpr uint32_t stripe_start(uint32_t count, uint32_t id) { return ((count + 
 constexpr uint32_t stripe_tiles(uint32_t count, uint32_t id) {
     return (stripe_start(count, id + 1) - stripe_start(count, id)) / 32;
 }
+struct HistoryStripe {
+    uint32_t first, tiles;
+};
+
+constexpr HistoryStripe history_stripe(uint32_t count, uint32_t rank, uint32_t id) {
+    const uint32_t start = boundary(count, rank);
+    const uint32_t span = boundary(count, rank + 1) - start;
+    return {start + stripe_start(span, id), stripe_tiles(span, id)};
+}
 }  // namespace dsa

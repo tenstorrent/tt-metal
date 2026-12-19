@@ -2272,3 +2272,10 @@ new best won all 28 comparisons, saving 135 µs/layer vs lag.
 Paired channel hook .008 h. Tagged T4096 setup .06 h incl 122880
 ordered input turns, ASan/UBSan on eight projection loops and
 190 unchanged controls. See tt/moe/prompt/pipeline.md for bounds.
+
+01:13 UTC. Four-rank key lookahead implementation .023 h. Limit
+to the padded TP bitmap path, grow CB39 from 2 pages to 4–16.
+At 16 the modeled DSA static size is below the T4096 maximum.
+C++ with ASan/UBSan verified 94,471,168 cases with the actual
+stripe function for all table sizes from 2048 through 32800 pages
+and 1/17/32 valid keys on the last page. All 271+7 CPU tests pass.

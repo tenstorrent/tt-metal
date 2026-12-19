@@ -12,6 +12,7 @@ from .batch.mixed import TRIALS
 
 MODES = (
     "keys",
+    "tp_history",
     "scan",
     "batch",
     "single",
@@ -39,6 +40,10 @@ def plan(mode, batch, contexts):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")
         return [("control", {}), *((f"scan{bits}", {"*.scan_trial": bits}) for bits in (1, 3, 7))]
+    if mode == "tp_history":
+        if batch != 1 or max(contexts) != 1048576:
+            raise ValueError("TP history requires a single million-token sequence")
+        return [("control", {}), *((f"warm{n}", {"*.tp_history": n}) for n in (4, 8, 12, 16))]
     if mode == "keys":
         if batch != 1 or contexts != [1048576]:
             raise ValueError("Key network comparisons require only B1 C1048576")

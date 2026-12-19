@@ -234,9 +234,17 @@ void kernel_main() {
         static_assert(batch == 16 && N == 16 && GROUPS == 4 && block == 32);
 #endif
         uint32_t early_pages = 0;
+#ifdef NEMO_TP_HISTORY
+        // A long scan owns a quarter of the page table on this rank.
+        // The final logical page may still be receiving its newest key.
+        if (count >= TP_MINIMUM) {
+            const auto stripe = history_stripe(count, rank, id);
+            const uint32_t first = stripe.first, tiles = stripe.tiles;
+#else
         if (count > TOPK) {
             const uint32_t first = stripe_start(count, id);
             const uint32_t tiles = stripe_tiles(count, id);
+#endif
             const auto base = get_write_ptr(IK_RM);
             while (early_pages < NEMO_PREFETCH_KEYS && early_pages < tiles &&
                    first + 32 * (early_pages + 1) <= absolute) {

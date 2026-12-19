@@ -52,6 +52,7 @@ def bind(
     key_vc=None,
     key_network=0,
     prefetch_keys=0,
+    tp_history=0,
     key_burst=1,
     key_wave=1,
     log_key_vc=False,
@@ -185,7 +186,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, max(4 * prefetch_keys, 16 if tagged or stream else 8 * key_wave)),
+        cb(39, max(4 * prefetch_keys, 4 * tp_history, 16 if tagged or stream else 8 * key_wave)),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -218,6 +219,16 @@ def bind(
         assert not (cache.TILED_INDEX or prefetch_keys or key_vc is not None)
         assert ik_cache.shape[-2] % block_size == 0
         cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
+    if tp_history:
+        assert requested_index_mode == "tp_bitmap_pad" and padded_bitmap and bitmap and tp_digits
+        assert index_mode == "tp_shared" and dual and digits and query_group == 8
+        assert batch == groups == 1 and block_size == 32 and not cache.TILED_INDEX
+        assert not (prefetch_keys or stream or tagged or scan_trial)
+        assert tp_history in (4, 8, 12, 16) and key_wave == key_burst == 1
+        assert ik_cache.shape[-2] % 32 == 0
+        cache_options.extend(
+            [("NEMO_TP_HISTORY", "1"), ("NEMO_SINGLE_HISTORY", "1"), ("NEMO_PREFETCH_KEYS", str(tp_history))]
+        )
     if prefetch_keys:
         if batch == 1:
             assert requested_index_mode == "all_digits" and not (stream or tp_digits or tagged)
