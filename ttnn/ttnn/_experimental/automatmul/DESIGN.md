@@ -14467,6 +14467,65 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
+### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
+(§2.55): on a Galaxy line (FABRIC_1D: 8 dies on axis 0, 4 on axis 1) automatmul's fused all-gather + matmul ran over
+tt-metal's (g3l8: x bf8 S 1024, K 5120, N 1024 per die: fused 213 vs tt 193 us, 295155). [D] = from source, [K] =
+counted, [M] = measured, [H] = a hardware constant measured in isolation (§2.48).
+
+**Mechanism [D].** The store-and-forward gather's die r forward worker sends r + 1 segments (its own slice, then each
+upstream slice it received), so on a line of n the longest worker sends n - 1 = 7 segments, each packet read from DRAM
+and shipped by the worker's loops (~0.2-0.3 us per packet at 1.35 GHz, §2.55), against n / 2 = 4 (3.5 packets'
+worth) on a ring. tt-metal's line all-gather multicasts: each worker sends its own slice once with a multicast range
+and the routers write it on every die in range and forward it. Every link carries the same slices either way (the
+link r -> r + 1 carries slices 0..r); only the per-packet cost of the forwarding moves from the worker's loops to the
+router.
+
+**Fix: the multicast gather (XAG_MC) for a weight in its natural K order (XAG_NAT).** GCL's multicast gather wrote an
+absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under the CCL_MC hook. Now:
+- **Address map.** Under XAG_MC + XAG_NAT a packet's G pages are the natural G's (Cur::gn of the source rank, the same
+  pages on every die: `xag_common.h` mc_page); the local copy goes to the same pages. The in0 sender reads the natural
+  G through XAG_NAT's map (XAG_ORD = the die's ring order, the in1 K map unchanged); its gates are the general
+  gather's (block_table / NSR per direction: a multicast worker's sources by distance are the store-and-forward
+  worker's received segments, the event order kb x NSR + distance - 1 is the same). The program builder adds XAG_MC
+  to the in0 sender only for a prepared weight (absolute G), and XAG_RANK once.
+- **4-tile packets under multicast.** A bf8_b / bf4_b x keeps GCL3's 4-tile packets (plain 4-chunk scatter, the slot's
+  header built once per slot with the multicast range); the arrival increment, when due (every CH = 8 packets, each
+  segment's last, and on a ring the range change), is its own multicast atomic increment (fabric_multicast_noc_unicast_
+  atomic_inc, flush on) to this rank's counter on every die of the data packet's range, sent right behind it on the
+  same channel (each router on the path processes the channel in order and flushes its writes before the increment,
+  as for the fused header). The reader puts the range in bits 16..23 of the increment word. A ring's two ranges are set
+  per packet. fp32 x (1-tile packets) stays store-and-forward.
+- **The choice (price_ag).** gather_kinds: on a general group's line both gathers are priced and FusedAG runs the
+  cheaper (store-and-forward on a tie); a ring keeps store-and-forward (GCL-1: measured slower there on compute-bound
+  shapes, not re-measured); QB2's ring of 4 is unchanged. CCL_MC=0 / 1 (A / B) restrict / force (1: rings too).
+- **Price.** A multicast source's packet waits for the busiest link of its path, which carries every stream crossing
+  it (line: n - 1, ring: n / 2 - 0.5): per counted packet max(the worker's loop, spl x the link's time per packet),
+  the link's time per packet max(its bytes on the wire at 52 GB/s, the router's per-packet forwarding cost at the
+  call's AICLK (FAB_FWD_CYC [H])). The worker sends one slice (na packets per link) instead of the longest
+  store-and-forward sequence.
+- **fp32 x:** the ttnn.all_gather route under the CCL_MC hook is gone (an fp32 x is gathered store-and-forward in
+  1-tile packets whatever the gather kinds); only a 2D fabric config takes tt-metal's all_gather.
+
+**Ring vs line: no planner choice [D].** The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's
+fabric connects the group's ends, FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted
+and ignored (§2.52). Where the fabric is a ring the ring dominates for either gather: every ring link carries at most
+n / 2 - 0.5 slices against the line's n - 1 on its end link, and a ring worker's sequence is at most n / 2 segments, so
+a line schedule on a ring fabric never prices lower; on a FABRIC_1D mesh only the line exists. The planner therefore
+picks the gather kind, not the topology. Open for the coordinator: whether an explicit topology=Linear on a ring
+fabric should run the line schedule (tt-metal's semantics) although the ring computes the same result faster.
+
+**Offline checks (8cff764d9d2).**
+- Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
+  plan time <= 79 ms; krn audit fabric off / on: 830 runs, 857 programs, doors clean, 0 exposed, programs identical.
+- Collective audit (krn_audit_tern with the VC-map check, fabric bit on): 174 cases (cclall, gcl2, gcl3, c_all3, the
+  40 line cases), 2159 programs: doors clean under both tables, 0 lock exposures, fence clean, no AMM_IN1_VCMAP in a
+  collective program, the 11 known refusals. Programs differ from the base only in the 45 line cases (35 lines of 8,
+  10 of 4), every one now the multicast FusedAG; every ring and QB2 program identical.
+- Every multicast gather kernel config of the line cases (natural bf16 2-tile, natural bf8 4-tile, prepared 2-tile)
+  and of a forced ring (two ranges, 4-tile) compiles with the JIT's flags (riscv-tt-elf-g++, 0 warnings).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

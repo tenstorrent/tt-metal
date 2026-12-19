@@ -46,14 +46,16 @@ inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
 // GCL: one 4 KB fabric packet's wire time on a 400 Gb/s Ethernet port (~52 GB/s measured line rate, X1) [A: the
 // router's own loop at the call's AICLK is not priced]
 inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
-// GCL7 (DESIGN.md 2.83): the Ethernet port's line rate in bytes per us (X1's 52 GB/s), a packet's wire time its bytes
-// (header + payload) over it; and the router's per-packet cost when it forwards a multicast packet (receiver channel:
-// local write + hand-off to the next hop's sender channel), in AICLK cycles [H: test_tt_fabric, one sender, Linear,
-// hops 1 / n - 1, small payloads where the per-packet cost alone binds]
-inline constexpr double ETH_B_PER_US = 52.0e3;
-double fab_fwd_cyc();
-// the busiest link's time per packet of a multicast stream crossing it at AICLK f GHz: max(wire, router)
-double mc_link_us(uint32_t pkt_bytes, double f_ghz);
+// GCL7 (DESIGN.md 2.83): a fabric link's time per packet, AICLK cycles [H: tt-metal's test_tt_fabric, Linear, one
+// sender, one link, 20011 packets per point, Galaxy a09u20 at 1337-1350 MHz (job 295539); the NoC and most of the
+// Ethernet tile run on AICLK]: a multicast hop forwards one packet per FAB_FWD_CYC (multicast over 7 hops at 256 /
+// 1024 / 2048 B payloads: 149.2 / 149.5 / 150.0 cycles, against 117 unicast), and a link moves FAB_LINK_C0 +
+// FAB_LINK_CPB x payload bytes per packet (4096 / 4352 B payloads: 232.7 / 246.4 cycles, unicast and multicast alike);
+// seven multicast streams merged on one link (all_to_all on the line) move 230.8 cycles per 4 KiB packet: no further
+// arbitration cost
+inline constexpr double FAB_FWD_CYC = 150.0, FAB_LINK_C0 = 12.8, FAB_LINK_CPB = 13.743 / 256.0;
+// the busiest link's time per packet of a multicast stream crossing it at AICLK f GHz (payload bytes)
+double mc_link_us(uint32_t payload_bytes, double f_ghz);
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};

@@ -158,14 +158,9 @@ GatherKinds gather_kinds(const RingGeo& g, uint32_t tb) {
     return k;
 }
 
-// GCL7 (DESIGN.md 2.83): the router's per-packet forwarding cost [H], AICLK cycles
-namespace {
-constexpr double FAB_FWD_CYC = 0.0;  // PENDING the test_tt_fabric measurement (GCL7 Galaxy job): wire-rate until then
-}
-double fab_fwd_cyc() { return FAB_FWD_CYC; }
-
-double mc_link_us(uint32_t pkt_bytes, double f_ghz) {
-    return pmax(double(pkt_bytes) / ETH_B_PER_US, fab_fwd_cyc() / (f_ghz * 1e3));
+double mc_link_us(uint32_t payload_bytes, double f_ghz) {
+    // GCL7 (DESIGN.md 2.83): the slower of the hop's forwarding and the link's bytes, AICLK cycles at f [H]
+    return pmax(FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * double(payload_bytes)) / (f_ghz * 1e3);
 }
 
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
@@ -830,8 +825,8 @@ AgPrice price_ag(
         // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream
         // crossing it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
         const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
-        // GCL7 (DESIGN.md 2.83): a packet's bytes on the wire (header + tpp tiles)
-        const uint32_t pkt_b = FAB_HDR_B + tpp_f * tb;
+        // GCL7 (DESIGN.md 2.83): a packet's payload (tpp tiles)
+        const uint32_t pkt_b = tpp_f * tb;
         // the fused call at AICLK f: the matmul chunks re-priced at f (chunk_at), the gather's loops at F_LOOP_GHZ / f
         struct FDet {
             double t_red = 0, g = 0, stall = 0;
@@ -848,8 +843,8 @@ AgPrice price_ag(
                 }
             }
             double stall = 0.0;
-            // us per counted packet at f; GCL7: the multicast's busiest link at its packets' wire time or the router's
-            // forwarding cost at f, the slower
+            // us per counted packet at f; GCL7: a multicast source's packet at the slower of its worker's loops and
+            // the busiest link's spl packets (each the slower of the hop's forwarding and the link's bytes, at f)
             const double tpe = mc ? pmax(tp * sc, spl * mc_link_us(pkt_b, f)) : tp * sc;
             if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
                 for (uint32_t r = 0; r < ring->n; ++r) {
