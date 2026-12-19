@@ -25,6 +25,7 @@ import ttnn
 
 from ....layers.module import Module, Parameter, release_device_cache
 from ....utils import tensor
+from ....utils.matmul import FusedMMRSConfig, register_fused_mmrs_configs
 from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, rope_apply, row_sumsq
 
 TILE = 32
@@ -76,6 +77,13 @@ MM_TAIL_CFG: dict[tuple, tuple] = {
 MM_A2A_CFG: dict[tuple, tuple] = {(96, 96): (*_MM_GRID, 16, 8, 4, 1, 4)}
 # All-to-all + full-K matmul for row-parallel linears up to this many K tiles per device (the attention projection)
 A2A_MAX_K = 24
+
+# The MoE sum's fused matmul + row reduce-scatter (MeshLayout.matmul_reduce_scatter, dim 2) at the full-size t2v
+# preview's rows, swept on the 4x8 Blackhole Galaxy (test_mmrs_rows_sweep.py): M blocks of 8 over the rules' 6,
+# 1.188 / 1.147 ms against 1.241 / 1.155 ms (bf16 / bf8 weight).
+register_fused_mmrs_configs(
+    {ttnn.CoreCoord(12, 10): {(14592, 2048, 3072): FusedMMRSConfig(ttnn.CoreCoord(12, 8), 8, 4, 8, 2, 2, None, 1, 5)}}
+)
 
 
 def _bf16_key(k: int, n: int, x, w, out) -> tuple | None:
