@@ -203,6 +203,19 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags0[:-1] + selected)
 
+    def test_routed_precision(self):
+        from . import launch
+
+        base = ["--dual", "--gate-fraction", "3"]
+        self.assertEqual(launch.weight_environment(options(base))["NEMO_ROUTED_PRECISION"], "0")
+        for mode in (1, 2, 3):
+            extra = ["--routed-precision", str(mode)]
+            cfg = options(flags(options(base + extra)))
+            self.assertEqual(cfg.routed_precision, mode)
+            self.assertEqual(launch.weight_environment(cfg)["NEMO_ROUTED_PRECISION"], str(mode))
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(["--dual", *extra])
+
     def test_expert_read(self):
         from ..tt.read_channels import available
 

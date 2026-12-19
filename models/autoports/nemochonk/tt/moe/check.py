@@ -59,6 +59,50 @@ def verify_expert_storage(layer, ckpt, index):
                 print("exact weight", index, expert, matrix, ref.numel(), flush=True)
 
 
+def check_projection(layer, bind, gold, pos, ckpt, index):
+    """Keep the actual router live in both runs. Compare before scratch is reused."""
+    from copy import copy
+
+    reference = gold["shortcut"][pos].reshape(-1, 3072)
+    batch = len(reference)
+    target = reference @ ckpt(f"layers.{index}.routed_expert_down_proj.weight").T
+
+    def capture(model):
+        op, view = bind(model)
+        op()
+
+        def read(name, pages=1):
+            rows = []
+            for tensor in ttnn.get_device_tensors(view[name]):
+                raw = ring.tile_rows_to_flat(ttnn.to_torch(tensor), batch * pages * 1024)
+                rows.append(raw.reshape(batch, -1).clone())
+            assert len(rows) == 4
+            return torch.stack(rows)
+
+        scores = read("scores").view(torch.int32)
+        selection = read("selected").view(torch.int32)
+        route = torch.cat((scores, selection[..., :10], selection[..., 16:26]), -1)
+        raw = read("latent", model.latent_pages)
+        value = raw.view(torch.float32) if model.latent_pages == 2 else raw.float()
+        value = value[..., :768]
+        assert torch.isfinite(value).all()
+        if model.latent_pages == 2:
+            assert not (value.view(torch.int32) & 0x1FFF).any(), "Expected ten-bit fraction"
+        assert torch.equal(value, value[0].expand_as(value)), "Latent differs across TP replicas"
+        error = (value[0] - target).norm() / target.norm()
+        assert error < 0.01, (index, batch, error)
+        return op, view, route, error.item()
+
+    control = copy(layer)
+    control.routed_precision = 0
+    _, _, before, base = capture(control)
+    op, view, after, trial = capture(layer)
+    assert torch.equal(before, after), "Gate scores, expert IDs or mixture weights changed"
+    assert torch.equal(after, after[0].expand_as(after)), "Gate differs across TP replicas"
+    print(f"paired L{index} B{batch} mode {layer.routed_precision} gate exact latent rel {base:.8g} -> {trial:.8g}")
+    return op, view
+
+
 def validate(view, gold, pos, ckpt, index):
     selected = unpack(view["selected"])
     ids = selected.view(torch.int32)[:10].long()
@@ -67,7 +111,10 @@ def validate(view, gold, pos, ckpt, index):
     print("ids", ids.tolist(), "reference", expected.tolist())
     print("weights", weights.tolist(), "reference", gold["expert_weights"][pos].tolist())
     print("scores", unpack(view["scores"]).view(torch.float32)[:10].tolist())
-    print("latent", unpack(view["latent"])[:10].tolist(), "normalized", unpack(view["normalized"])[:10].tolist())
+    latent = unpack(view["latent"])
+    if MoE.routed_precision & 2:
+        latent = latent.view(torch.float32)
+    print("latent", latent[:10].tolist(), "normalized", unpack(view["normalized"])[:10].tolist())
     good = torch.equal(ids.sort().values, expected.sort().values)
     x = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 3072).float()
     bias = ckpt(f"layers.{index}.router_biases")
@@ -218,9 +265,14 @@ def main():
                     old = flat(mesh, 9, gold["input"][pos], dtype=dtype)
                     res = flat(mesh, 9, gold["post_attention"][pos], dtype=dtype)
                     out = flat(mesh, 9, dtype=dtype)
-                    op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
                     print("layer", index, "position", pos)
-                    op()
+                    if layer.routed_precision:
+                        op, view = check_projection(
+                            layer, lambda m: m.bind(b, 0, old, res, out, profile=a.profile), gold, pos, ckpt, index
+                        )
+                    else:
+                        op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
+                        op()
                     actual = ttnn.to_torch(ttnn.get_device_tensors(view["output"])[0]).clone()
                     selected = unpack(view["selected"]).view(torch.int32)
                     for key, value in (("output", actual), ("expert_ids", selected[:10]), ("mixture", selected[16:26])):

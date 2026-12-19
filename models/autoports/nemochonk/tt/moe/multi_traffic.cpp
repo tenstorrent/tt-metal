@@ -17,9 +17,10 @@ void wait(uint32_t id, uint32_t n) {
 void signal(uint32_t xy, uint32_t sem) { noc_semaphore_inc(addr(xy, get_semaphore(sem)), 1); }
 template <uint32_t cb, uint32_t kt>
 void gather(uint32_t src) {
+    constexpr uint32_t bytes = routed && cb == 2 ? latent_bytes : 64;
     cb_reserve_back(cb, kt * batch);
     for (uint32_t u = 0; u < batch; ++u) {
-        noc_async_read(row(u, src), get_write_ptr(cb) + kt * 64 * u, kt * 64);
+        noc_async_read(row(u, src), get_write_ptr(cb) + kt * bytes * u, kt * bytes);
     }
     noc_async_read_barrier();
     cb_push_back(cb, kt * batch);
@@ -35,7 +36,7 @@ void scatter(uint32_t dst) {
 }
 
 #if NEMO_MOE_STRIPE
-// Each core gathers 6 (gate) or 4 (latent) of the 96 columns and
+// Each core gathers its share of the shortcut columns and
 // transposes the 16-element faces into a contiguous M-row block.
 void stripe_inputs(uint32_t src, uint32_t slot) {
     constexpr uint32_t peers = role == gate ? 16 : 24;
@@ -135,7 +136,7 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
 }
 
 void stripe_results(uint32_t dst) {
-    constexpr uint32_t face = role == gate ? 64 : 32;
+    constexpr uint32_t face = role == gate ? 64 : latent_bytes / 2;
     cb_wait_front(16, groups);
     for (uint32_t u = 0; u < batch; ++u) {
         const uint32_t p = get_read_ptr(16) + (u / m * 2 * m + u % m) * face;
@@ -387,11 +388,11 @@ void kernel_main() {
     }
     if constexpr (role == latent || role == gate) {
 #if NEMO_MOE_STRIPE
-        stripe_results(role == gate ? scores + (slot / 4 * 2 + slot % 4) * 128 : latent_addr + slot * 64);
+        stripe_results(role == gate ? scores + (slot / 4 * 2 + slot % 4) * 128 : latent_addr + slot * latent_bytes);
         tape.mark(2);
 #else
         if constexpr (role == latent) {
-            scatter<16>(latent_addr + slot * 64);
+            scatter<16, latent_bytes>(latent_addr + slot * latent_bytes);
             tape.mark(2);
         } else {
             scatter<16, 128>(scores + (slot / 4 * 2 + slot % 4) * 128);

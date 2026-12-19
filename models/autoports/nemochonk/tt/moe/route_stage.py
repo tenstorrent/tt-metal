@@ -68,7 +68,8 @@ class RouteStage:
             kernel_source=str(HERE / "route_stage.cpp"),
             core_ranges=self.cores,
             compile_time_args=ttnn.TensorAccessorArgs(layer.router.gamma).get_compile_time_args(),
-            defines=[("NEMO_ROUTE_STAGE", str(self.mode))],
+            defines=[("NEMO_ROUTE_STAGE", str(self.mode))]
+            + ([("NEMO_ROUTED_PRECISION", str(layer.routed_precision))] if layer.routed_precision & 1 else []),
             runtime_args=rd,
             config=ttnn.ReaderConfigDescriptor(),
         )

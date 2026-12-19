@@ -53,6 +53,8 @@ class Group:
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
         up = role in (GATE, EXPERT)
+        pair = role == LATENT and bool(layer.routed_precision & 1)
+        wide = bool(layer.routed_precision & 2)
         rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         row_xy = b.rows[:rows]
         parallel = self.shortcut is not None
@@ -117,7 +119,7 @@ class Group:
             wt[core.x][core.y] = [
                 bank * (3 if role == LATENT else 4) + r,
                 (b.x if role == SHARED else shortcut).buffer_address()
-                + (6144 if role == GATE and layer.gate_fraction else 0),
+                + (6144 if (role == GATE or pair) and layer.gate_fraction else 0),
                 b.partial.buffer_address(),
                 scores.buffer_address(),
                 selected.buffer_address(),
@@ -143,7 +145,7 @@ class Group:
             assert route_input in (1, 2, 3, 5, 6, 7)
             route_input = 0 if role == LATENT and route_input & 4 else route_input & 3
         correction = layer.correction and role == GATE
-        columns = 192 if correction else 96
+        columns = 192 if correction or pair else 96
 
         credits = layer.credits[0 if up else 1] if rows == 16 else 3
         cache_level = layer.cache_level
@@ -265,6 +267,11 @@ class Group:
                     if split and (tile_out and name != "weight" or role == LATENT and name == "traffic")
                     else []
                 )
+                + (
+                    [("NEMO_ROUTED_PRECISION", str(layer.routed_precision))]
+                    if layer.routed_precision and role != SHARED and name != "weight"
+                    else []
+                )
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
                 + ([("NEMO_GATE_FRACTION", str(layer.gate_fraction))] if parallel and layer.gate_fraction else [])
                 + (
@@ -313,7 +320,7 @@ class Group:
         if striped:
             m = min(rows, 8)
             groups = rows // m
-            f32 = role == GATE
+            f32 = role == GATE or wide
             if capture is not None:
                 cbs.append(cb(30, ttnn.float32, 128 * m, groups, tiny=True, rows=m))
             activation = cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m)
@@ -322,14 +329,18 @@ class Group:
             cbs.extend(
                 [
                     cb(16, ttnn.float32 if f32 else BF16, (128 if f32 else 64) * m, groups, tiny=True, rows=m),
-                    cb(10, BF16, 2048, 6 if correction else 3 if f32 else 2),
+                    cb(10, BF16, 2048, 6 if correction else 4 if pair else 3 if role == GATE else 2),
                 ]
             )
         elif role != EXPERT:
             cbs.extend(
                 [
                     vec(0, rows * columns),
-                    cb(16, ttnn.float32, 128, rows, tiny=True) if role == GATE else vec(16, rows),
+                    (
+                        cb(16, ttnn.float32, 128, rows, tiny=True)
+                        if role == GATE or (role == LATENT and wide)
+                        else vec(16, rows)
+                    ),
                 ]
             )
         if role == SHARED:
@@ -415,7 +426,11 @@ class Group:
                 cbs.append(cb(3, layout.BFP, 1088, columns_size))
             cbs.extend(
                 [
-                    vec(2, rows * 24 if up else (640 if pipeline else 320)),
+                    (
+                        cb(2, ttnn.float32, 128, rows * 24, tiny=True)
+                        if up and wide
+                        else vec(2, rows * 24 if up else (640 if pipeline else 320))
+                    ),
                     vec(17, (8 if pipeline else 1) if up else rows),
                     cb(6, BF16, 2048, 1),
                 ]
@@ -543,7 +558,7 @@ def bind_moe(
         b.scratch(k, p)
         for k, p in zip(
             ("shortcut", "scores", "selection", "latent", "acts"),
-            (9 if layer.gate_fraction else 6 if layer.correction else 3, 1, selection_pages, 1, 10),
+            (9 if layer.gate_fraction else 6 if layer.correction else 3, 1, selection_pages, layer.latent_pages, 10),
         )
     ]
 

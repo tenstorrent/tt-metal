@@ -3,6 +3,20 @@
 
 #include "api/compute/matmul.h"
 
+#if NEMO_ROUTED_PRECISION & 2
+#define NEMO_ROUND_SOURCES 1
+#include "../gdp/round_source.hpp"
+#endif
+
+inline void round_latent() {
+#if NEMO_ROUTED_PRECISION & 2
+    if constexpr (role == latent) {
+        // Upper faces hold every live row (M <= 8) of this projection.
+        round_source<8>(0, true);
+    }
+#endif
+}
+
 #ifdef NEMO_STRIPE_UNPACK
 #include "api/compute/experimental/custom_mm.h"
 static_assert(NEMO_EXPERT_PHASES == 2);

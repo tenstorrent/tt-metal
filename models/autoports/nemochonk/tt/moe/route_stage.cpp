@@ -45,7 +45,11 @@ void kernel_main() {
 #if NEMO_ROUTE_STAGE == 2
         const auto row = get_arg_val<uint32_t>(0);
         distribute<16, 768, 6>(row, i, src + 6144, dst);
+#if NEMO_ROUTED_PRECISION & 1
+        distribute<24, 512, 22>(row, i, src + 6144, dst);
+#else
         distribute<24, 256, 22>(row, i, src, dst);
+#endif
 #else
         noc_async_write(src, peer(4 + i, dst), 18432);
 #endif

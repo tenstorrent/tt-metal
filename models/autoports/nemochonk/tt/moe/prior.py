@@ -18,7 +18,7 @@ class Prior:
         assert moe.schedule == (129040391 | (1 << 31)) and not moe.profile_workers
         self.b, self.old, self.moe, self.mesh = b, old, moe, moe.mesh
         _, self.x, _, _, self.scores, self.decision, self.latent = b.scratch(
-            3, 9 if moe.gate_fraction else 6, 3, 3, 1, 1, 1
+            3, 9 if moe.gate_fraction else 6, 3, 3, 1, 1, moe.latent_pages
         )
         self.tensors = [
             self.x,
@@ -63,17 +63,19 @@ class Prior:
         for group, target, delay in zip(groups, (self.scores, self.latent), moe.prior, strict=True):
             role = group.role
             gate = role == GATE
+            pair = gate or (moe.routed_precision & 1)
+            wide = gate or (moe.routed_precision & 2)
             active = active.merge(group.cores)
             cb = group._cb
             cbs.extend(
                 [
-                    cb(0, BF16, 64, 192 if gate else 96, tiny=True),
+                    cb(0, BF16, 64, 192 if pair else 96, tiny=True),
                     cb(1, BF16, 2048, 96),
-                    cb(16, ttnn.float32 if gate else BF16, 128 if gate else 64, 1, tiny=True),
+                    cb(16, ttnn.float32 if wide else BF16, 128 if wide else 64, 1, tiny=True),
                 ]
             )
             rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-            x = self.x.buffer_address() + (6144 if gate and moe.gate_fraction else 0)
+            x = self.x.buffer_address() + (6144 if pair and moe.gate_fraction else 0)
             for i, c in enumerate(group.workers):
                 rd[c.x][c.y] = [*divmod(i, READERS[role]), moe.dense[role].buffer_address(), delay]
                 wr[c.x][c.y] = [*self.b.noc_xy, i, x, target.buffer_address(), router.xy]
@@ -82,6 +84,8 @@ class Prior:
                 ("prior.cpp", ttnn.WriterConfigDescriptor(), wr, []),
                 ("worker.cpp", compute(), [], [("NEMO_PRIOR_OUTPUT", "1"), ("NEMO_GATE_CORRECTION", "1")]),
             ):
+                if not gate and moe.routed_precision:
+                    flags = [*flags, ("NEMO_ROUTED_PRECISION", str(moe.routed_precision))]
                 kernels.append(
                     ttnn.KernelDescriptor(
                         kernel_source=str(HERE / name),

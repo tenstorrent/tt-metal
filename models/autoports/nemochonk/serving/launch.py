@@ -110,6 +110,12 @@ def interleave_options(parser):
         help="Retain the three residual streams locally through the final update at physical batch 16",
     )
     parser.add_argument(
+        "--routed-precision",
+        type=int,
+        choices=range(4),
+        help="Decode latent precision bits, 1 for a second input plane and 2 for ten mantissa bits at expert W1",
+    )
+    parser.add_argument(
         "--gate-fraction",
         type=int,
         choices=(2, 3, 4, 7),
@@ -416,6 +422,8 @@ def options(argv=None):
         parser.error("--reuse-mixed requires a 16-user server and --dual")
     if args.retain_batch and not (args.dual and args.users == 16 and args.overlap_decode):
         parser.error("--retain-batch needs 16 users with --dual and --overlap-decode")
+    if args.routed_precision and (not args.dual or args.gate_fraction != 3):
+        parser.error("--routed-precision needs --dual and --gate-fraction 3")
     if args.gate_fraction and not args.dual:
         parser.error("--gate-fraction needs --dual")
     if args.deep_experts and not (args.users == 16 and args.batch_unpack):
@@ -628,6 +636,7 @@ def weight_environment(args):
         ),
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
+        NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
         NEMO_BATCH_STARTUP=str(getattr(args, "batch_startup", None) or 0),

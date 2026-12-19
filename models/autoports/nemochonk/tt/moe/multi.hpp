@@ -15,8 +15,4 @@ static_assert(batch % m == 0 && (role == gate || role == latent));
 #endif
 constexpr bool routed = role == gate || role == expert;
 
-#ifdef NEMO_GATE_CORRECTION
-constexpr uint32_t reader_tiles = role == gate ? 192 : 96;
-#else
-constexpr uint32_t reader_tiles = 96;
-#endif
+#include "decode_projection.hpp"

@@ -477,19 +477,28 @@ def main():
                         MoE.tail_tiles = bool(tail)
                         print("tail_tiles", tail, flush=True)
                         print("depth", depth, "pipeline", pipeline, "reuse", reuse, "striped", striped, flush=True)
-                        op, view = bind_moe(
-                            model,
-                            b,
-                            0,
-                            *args,
-                            depth=depth,
-                            pipeline=pipeline,
-                            profile=a.profile,
-                            positions=positions,
-                            reuse=reuse,
-                            striped=striped,
-                        )
-                        op()
+
+                        def bind(m):
+                            return bind_moe(
+                                m,
+                                b,
+                                0,
+                                *args,
+                                depth=depth,
+                                pipeline=pipeline,
+                                profile=a.profile,
+                                positions=positions,
+                                reuse=reuse,
+                                striped=striped,
+                            )
+
+                        if model.routed_precision:
+                            from .check import check_projection
+
+                            op, view = check_projection(model, bind, gold, pos[:batch], ckpt, index)
+                        else:
+                            op, view = bind(model)
+                            op()
                         if model.gate_accumulators != 1 or model.gate_fraction:
                             # Check all 512 raw gate scores bitwise on every rank
                             # and all overlapping rows of the requested buckets.

@@ -15,6 +15,7 @@
 constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
 
+#include "decode_projection.hpp"
 #include "activation.hpp"
 #include "expert_math.hpp"
 #include "gate_math.hpp"
@@ -30,7 +31,7 @@ void dot() {
         }
     }
 #ifdef NEMO_GATE_CORRECTION
-    if constexpr (role == gate) {
+    if constexpr (split_projection && x == 0) {
         for (uint32_t k = 0; k < kt; ++k) {
             matmul_tiles(x, w, k + kt, k, gate_dst(k + kt));
         }
@@ -86,11 +87,7 @@ void kernel_main() {
     } else {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
         matmul_init(0, 1);
-#ifdef NEMO_GATE_CORRECTION
-        constexpr uint32_t cols = role == gate ? 192 : 96;
-#else
-        constexpr uint32_t cols = 96;
-#endif
+        constexpr uint32_t cols = reader_tiles;
 #ifdef NEMO_PRIOR_INPUT
         if constexpr (role != latent) {
 #endif
@@ -108,7 +105,7 @@ void kernel_main() {
                 matmul_tiles(0, 1, k, k - prefix, gate_dst(k));
             }
 #ifdef NEMO_GATE_CORRECTION
-            if constexpr (role == gate) {
+            if constexpr (split_projection) {
                 for (uint32_t k = 0; k < prefix; ++k) {
                     matmul_tiles(0, 8, k + 96, k, gate_dst(k + 96));
                 }
@@ -128,6 +125,7 @@ void kernel_main() {
             if constexpr (role == gate) {
                 gate_sigmoid();
             }
+            round_latent();
             emit<16>();
             cb_pop_front(0, cols);
 #ifdef NEMO_PRIOR_INPUT
@@ -157,6 +155,10 @@ void kernel_main() {
             cb_pop_front(4, 24);
         }
         if constexpr (role == latent) {
+            // W2 and TP partials remain BF16, including when W1 reads TF32.
+            if constexpr (latent_bytes == 128) {
+                pack_reconfig_data_format(17);
+            }
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
             expert_init(2, 3, NEMO_INPUT_GROUPS);
             tile_regs_acquire();

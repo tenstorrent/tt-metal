@@ -79,6 +79,7 @@ def flags(args):
         result.extend(["--expert-read", args.expert_read])
     for name in (
         "route_input",
+        "routed_precision",
         "early_tp",
         "split_expansion",
         "stage_input",
@@ -388,6 +389,7 @@ def run(base, args, stats, ids):
                 "batch_route",
                 "extended_route",
                 "gate_fraction",
+                "routed_precision",
                 "prompt_precision",
                 "rms_scale",
                 "batch_projection",

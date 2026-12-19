@@ -112,6 +112,7 @@ class Model:
                     (4, 1): b.mixed,
                 }
             )
+            latent_pages = 2 if MoE.routed_precision & 2 else 1
             values = [
                 b.x,
                 b.scratch("shortcut", shortcut_pages),
@@ -119,14 +120,13 @@ class Model:
                 b.update,
                 b.scratch("scores", 1),
                 b.scratch("selection", 1),
-                b.scratch("latent", 1),
+                b.scratch("latent", latent_pages),
                 b.normed,
                 b.scratch("acts", 10),
                 b.partial,
             ]
-            self.moe_exchange._buffers.update(
-                {(i, n): buf for i, (n, buf) in enumerate(zip((3, shortcut_pages, 3, 3, 1, 1, 1, 1, 10, -4), values))}
-            )
+            pages = (3, shortcut_pages, 3, 3, 1, 1, latent_pages, 1, 10, -4)
+            self.moe_exchange._buffers.update({(i, n): buf for i, (n, buf) in enumerate(zip(pages, values))})
         if self.wide_fp32:
             # One CQ, so the leader shard can hold the B1 path too.
             self.residuals = (

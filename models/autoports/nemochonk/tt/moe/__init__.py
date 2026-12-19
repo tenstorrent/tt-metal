@@ -87,6 +87,7 @@ class Workers:
         dual=False,
         short_w1=None,
         staged=None,
+        routed_precision=0,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -145,14 +146,18 @@ class Workers:
         def source(index, count):
             return cb(index, ttnn.bfloat4_b, 576, count) if dual else cb(index, layout.BFP, 1088, count)
 
+        split = correction and (role == GATE or (role == LATENT and routed_precision & 1))
+        wide_input = role == EXPERT and routed_precision & 2
+        wide_output = role == GATE or (role == LATENT and routed_precision & 2)
+        inputs = 24 if role == EXPERT else 192 if split else 96
         cbs = [
-            cb(0, BF16, 64, 24 if role == EXPERT else 192 if role == GATE and correction else 96, tiny=True),
+            cb(0, ttnn.float32, 128, inputs, tiny=True) if wide_input else cb(0, BF16, 64, inputs, tiny=True),
             source(1, 240)
             if role == EXPERT
             else cb(1, layout.BFP, 1088, 96)
             if short_w1 is not None
             else cb(1, BF16, 2048, 96),
-            cb(16, ttnn.float32, 128, 1, tiny=True) if role == GATE else cb(16, BF16, 64, 1, tiny=True),
+            cb(16, ttnn.float32, 128, 1, tiny=True) if wide_output else cb(16, BF16, 64, 1, tiny=True),
         ]
         if role == SHARED:
             cbs.extend(
@@ -388,6 +393,20 @@ class MoE:
     correction = True
     gate_accumulators = 1
     gate_fraction = 0
+    # Decode only. Bit 0 reads both existing gate planes for the latent
+    # projection. Bit 1 rounds the result to nearest TF32 for expert W1.
+    routed_precision = int(os.getenv("NEMO_ROUTED_PRECISION", "0"))
+    if routed_precision not in range(4):
+        raise ValueError("NEMO_ROUTED_PRECISION must be 0, 1, 2 or 3")
+
+    @property
+    def latent_pages(self):
+        if self.routed_precision & 1 and not (self.precise and self.correction):
+            raise ValueError("Paired latent projection needs the corrected shortcut")
+        # Physical 2048-byte pages per row. The W1 reader sees either
+        # 24 BF16 tiles or 24 FP32 tiles through its own tiny CB.
+        return 2 if self.routed_precision & 2 else 1
+
     pipeline = True
     parallel_shortcut = True
     skip_inactive = os.environ.get("NEMO_SKIP_INACTIVE", "1") == "1"
@@ -420,7 +439,7 @@ class MoE:
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
-            3, 9 if self.gate_fraction else 6 if self.correction else 3, 3, 3, 1, 1, 1, 1, 10, -4
+            3, 9 if self.gate_fraction else 6 if self.correction else 3, 3, 3, 1, 1, self.latent_pages, 1, 10, -4
         )
         precomputed = getattr(ahead, "precomputed", False)
         if precomputed:
@@ -498,6 +517,7 @@ class MoE:
                     self.dual,
                     self.short_w1 if worker is shared else None,
                     staged if worker is shared else None,
+                    self.routed_precision,
                 )
                 if ahead is not None and worker.role in ahead.roles:
                     ahead.consumer(worker, fragment[0])
@@ -553,6 +573,12 @@ class MoE:
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_ROW_ACTIVATION", "1")]
+                if (
+                    self.routed_precision
+                    and Path(kernel.kernel_source).name in ("worker.cpp", "traffic.cpp")
+                    and kernel.compile_time_args[0] in (LATENT, EXPERT)
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_ROUTED_PRECISION", str(self.routed_precision))]
                 if self.correction and Path(kernel.kernel_source).name in {
                     "route.cpp",
                     "readout.cpp",

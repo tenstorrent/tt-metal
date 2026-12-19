@@ -97,6 +97,9 @@ void reused() {
         if constexpr (role == gate && x == 0) {
             gate_sigmoid();
         }
+        if constexpr (x == 0) {
+            round_latent();
+        }
         emit<out>();
     }
     cb_pop_front(w, kt);
@@ -150,6 +153,7 @@ void kernel_main() {
             if constexpr (role == gate) {
                 gate_sigmoid();
             }
+            round_latent();
             emit<16>();
         }
         cb_pop_front(1, 96 - prefix);

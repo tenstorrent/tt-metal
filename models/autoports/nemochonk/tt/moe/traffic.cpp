@@ -8,6 +8,7 @@
 
 constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
+#include "decode_projection.hpp"
 constexpr uint32_t bx_arg = 0, by_arg = 1, slot_arg = 2;
 void wait_for(uint32_t id, uint32_t n) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)), n);
@@ -15,9 +16,12 @@ void wait_for(uint32_t id, uint32_t n) {
 void signal(uint32_t xy, uint32_t sem) { noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1); }
 template <uint32_t cb, uint32_t n>
 void get(uint32_t src) {
+    constexpr uint32_t tilebytes = role == expert && cb == 0 ? latent_bytes : 64;
     cb_reserve_back(cb, n);
     noc_async_read(
-        get_noc_addr(get_arg_val<uint32_t>(bx_arg), get_arg_val<uint32_t>(by_arg), src), get_write_ptr(cb), 64 * n);
+        get_noc_addr(get_arg_val<uint32_t>(bx_arg), get_arg_val<uint32_t>(by_arg), src),
+        get_write_ptr(cb),
+        tilebytes * n);
     noc_async_read_barrier();
     cb_push_back(cb, n);
 }
@@ -47,13 +51,9 @@ void kernel_main() {
 #else
     if constexpr (role != expert) {
 #endif
-#ifdef NEMO_GATE_CORRECTION
-        constexpr uint32_t tiles = role == gate ? 192 : 96;
-#else
-        constexpr uint32_t tiles = 96;
-#endif
+        constexpr uint32_t tiles = reader_tiles;
 #ifdef NEMO_GATE_FRACTION
-        constexpr uint32_t gate_offset = role == gate ? 6144 : 0;
+        constexpr uint32_t gate_offset = split_projection ? 6144 : 0;
 #else
         constexpr uint32_t gate_offset = 0;
 #endif
@@ -137,7 +137,7 @@ void kernel_main() {
     }
     if constexpr (role == latent) {
 #ifndef NEMO_PRIOR_INPUT
-        put<16, 1>(get_arg_val<uint32_t>(7) + slot * 64);
+        put<16, 1, latent_bytes>(get_arg_val<uint32_t>(7) + slot * latent_bytes);
         tape.mark(2);
         signal(shortcut, early_gate ? 4 : 2);
         noc_async_atomic_barrier();
