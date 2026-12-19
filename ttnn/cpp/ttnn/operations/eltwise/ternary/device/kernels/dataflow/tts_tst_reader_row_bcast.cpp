@@ -33,6 +33,8 @@ void kernel_main() {
     const uint32_t C = get_arg(args::C);
     const uint32_t Ht = get_arg(args::Ht);
     const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t src_a_row_stride = get_arg(args::Wt_a);
+    const uint32_t src_b_row_stride = get_arg(args::Wt_b);
     const uint32_t cND = get_arg(args::cND);                      // collapsed dims > 5
     const uint32_t src_b_nD_stride = get_arg(args::nD_stride_b);  // TTS: true strides, TST: false strides
     const uint32_t src_b_d_stride = get_arg(args::d_stride_b);
@@ -73,9 +75,9 @@ void kernel_main() {
     // this is the INPUT tile offset for predicate
     uint32_t tile_offset = start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride;
 #if !SRC_BCAST_A
-    tile_offset += start_th * Wt;
+    tile_offset += start_th * src_a_row_stride;
 #endif
-    uint32_t next_c_shift = c_stride - HtWt;
+    uint32_t next_c_shift = c_stride - Ht * src_a_row_stride;
     uint32_t next_n_shift = n_stride - c_stride * C;
     uint32_t next_d_shift = d_stride - n_stride * N;
     uint32_t next_nd_shift = nD_stride - d_stride * D;
@@ -84,9 +86,9 @@ void kernel_main() {
     uint32_t tile_offset_b =
         start_nd * src_b_nD_stride + start_d * src_b_d_stride + start_n * src_b_n_stride + start_c * src_b_c_stride;
 #if !SRC_BCAST_B
-    tile_offset_b += start_th * Wt;
+    tile_offset_b += start_th * src_b_row_stride;
 #endif
-    uint32_t next_c_shift_b = src_b_c_stride - HtWt;
+    uint32_t next_c_shift_b = src_b_c_stride - Ht * src_b_row_stride;
     uint32_t next_n_shift_b = src_b_n_stride - src_b_c_stride * C;
     uint32_t next_d_shift_b = src_b_d_stride - src_b_n_stride * N;
     uint32_t next_nd_shift_b = src_b_nD_stride - src_b_d_stride * D;
@@ -97,7 +99,7 @@ void kernel_main() {
         for (uint32_t d = start_d; d < D && num_tiles_read < dst_num_tiles; ++d, start_n = 0) {
             for (uint32_t n = start_n; n < N && num_tiles_read < dst_num_tiles; ++n, start_c = 0) {
                 for (uint32_t c = start_c; c < C && num_tiles_read < dst_num_tiles; ++c, start_th = 0) {
-                    for (uint32_t th = start_th; th < Ht && num_tiles_read < dst_num_tiles; ++th, start_tw = 0) {
+                    for (uint32_t th = start_th; th < Ht && num_tiles_read < dst_num_tiles; ++th) {
                         for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < dst_num_tiles;
                              ++tw, ++num_tiles_read) {
 #if !SRC_SHARDED_A
@@ -136,10 +138,10 @@ void kernel_main() {
                             start_tw = 0;
                         }
 #if !SRC_BCAST_A
-                        tile_offset += Wt;
+                        tile_offset += src_a_row_stride;
 #endif
 #if !SRC_BCAST_B
-                        tile_offset_b += Wt;
+                        tile_offset_b += src_b_row_stride;
 #endif
                     }
 #if !SRC_SHARDED_A
