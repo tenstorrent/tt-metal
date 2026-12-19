@@ -182,7 +182,16 @@ def check(mesh, ckpt, args):
             print("adjacent projection pairs", run.overlaps, flush=True)
         return src, dst, cache, run, (update, normalized)
 
-    variants = [setup(piece, True), setup(rows, False)]
+    pair_probe = None
+    if args.time_pair:
+        from . import adjacent
+        from .time_pair import TimingPair
+
+        pair_probe = TimingPair()
+        with patch.object(adjacent, "bind", pair_probe.observe):
+            variants = [setup(piece, True), setup(rows, False)]
+    else:
+        variants = [setup(piece, True), setup(rows, False)]
     if args.paired_scatter:
         assert DSA.four_scatter and DSA.fast_scatter and not args.parts
         with patch.object(DSA, "four_scatter", False):
@@ -312,6 +321,8 @@ def check(mesh, ckpt, args):
     finally:
         for trace in traces:
             rt.release(trace)
+    if pair_probe is not None:
+        pair_probe.measure(rt)
 
 
 def main():
@@ -329,7 +340,26 @@ def main():
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--prefix", type=int, nargs="+", default=[2027, 30720])
     p.add_argument("--parts", action="store_true", help="time individual programs on one 384-row window")
+    p.add_argument(
+        "--time-pair",
+        action="store_true",
+        help="After validation, measure non-scoring work omissions in a 384-row adjacent projection",
+    )
     args = p.parse_args()
+    if args.time_pair and (
+        args.parts
+        or args.six_core
+        or args.paired_scatter
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.windows384
+        or not DSA.overlap_projections
+        or DSA.retain_down
+        or DSA.stash_up
+        or DSA.long_shards
+    ):
+        p.error("--time-pair requires the standard T4096 adjacent projections")
     if args.gate_six and not args.six_core:
         p.error("--gate-six requires --six-core")
     if args.parts and (args.rows != 384 or args.piece != 128 or not DSA.windows384 or DSA.long_shards):

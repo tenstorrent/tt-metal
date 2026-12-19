@@ -53,7 +53,13 @@ void kernel_main() {
                 matmul_block_k<true>(2, 1, k, off, 0, 0, 1, m, kt, chunk, 1);
 #else
                 cb_wait_front(1, chunk);
-                matmul_block_k<true>(2, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
+#ifdef DSA_DIAGNOSTIC_SHORT_K
+                // Probe only. Retain the first K chunk and all CB credits.
+                if (k == 0)
+#endif
+                {
+                    matmul_block_k<true>(2, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
+                }
                 cb_pop_front(1, chunk);
 #endif
             }

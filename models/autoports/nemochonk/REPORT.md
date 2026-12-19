@@ -1,4 +1,4 @@
-Current item: Monitor GPQA-10 and sweep bidirectional prefetch delays on the CPU | Started 2026-12-19T01:40:17Z | Next: Inspect completion flags and start SWE-short verifier after serving | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Bound DSA projection savings with isolated work omissions during GPQA-10 | Started 2026-12-19T01:43:30Z | Next: Time exact attention alternatives and audit both short evals | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1496,3 +1496,21 @@ opportunity for deeper transfers by moving the expert read ahead
 ms extra on B1. Allow .035 h design, .04 h board. Recheck control
 without instrumentation. 1797644400 GPQA-10 on the wave64 release
 at 183e0deff3 budget .13 h based on the prior 457 s.
+
+01:43 UTC. Estimate .12 h for a DSA timing probe, .025 h
+device. At T32768 DSA 921.6 ms vs 55.1 ms peak. Each of 576
+adjacent pairs uses 384 rows. W1 BF16, 2304 output columns
+on 24 workers, is 164 µs at HiFi4. Six reads of 14.16 MB cost
+166 µs at 512 GB/s. Retaining the weights would save at most
+138 µs per pair or 79.6 ms total. Remote staging of 192 tiles
+cost 3.460 vs 3.380 µs/token at P12288 and 4.547 vs 4.479 at
+P28672 (1797620520 vs 1797620232). Before further work, time
+independent omissions of weight reads, matrix work and input
+transfers in the actual pair with its concurrent W2. Exclude
+all altered outputs and restore the correct program and verify it.
+
+01:45 UTC. DSA projection diagnostic .029 h implementation.
+Test all four credit slots on both BF16 stripes in 384 and 512
+rows. The 384-row device trial restores unaltered projection,
+update and residual tensors after the diagnostic. All modified
+computations are isolated after the normal correctness suite.

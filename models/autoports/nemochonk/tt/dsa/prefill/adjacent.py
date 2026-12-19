@@ -26,7 +26,7 @@ def sequence(sizes, windows):
     return ops
 
 
-def bind(pair, args, wide, offset):
+def bind(pair, args, wide, offset, *, diagnostic=None):
     """Return one traceable generic_op. No KV or attention data is recomputed."""
     exchange, res, update, out = wide
     x, projected, mixed, partial, rows = args
@@ -89,6 +89,8 @@ def bind(pair, args, wide, offset):
     ]
     if stage.stash_up:
         cache_stripes(pair, norm, rows, parts[1], stage.stash_up)
+    if diagnostic is not None:
+        diagnostic(parts[1][0], parts[2][0])
     return edge.bind(parts, [mixed, projected])
 
 

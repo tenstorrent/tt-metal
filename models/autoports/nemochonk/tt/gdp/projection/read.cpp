@@ -25,6 +25,24 @@ void kernel_main() {
     noc_async_read_one_packet_set_state<true>(base, packet, get_arg_val<uint32_t>(4));
     uint32_t buf = get_write_ptr(1), write = buf, previous = 0, next = 1;
 #endif
+#ifdef DSA_DIAGNOSTIC_HOT
+    // Probe only. Fill each slot with real BF16 weights once. Later
+    // panels reuse invalid columns, preserving the credit sequence.
+    static_assert(stop == first + 1 && m == 2 && up == 3 && k_down == 32 && down == 4 && depth == 4);
+    const uint32_t entries = first ? down * k_down : up * 96;
+    for (uint32_t start = 0; start < get_arg_val<uint32_t>(3); start += m * 32) {
+        for (uint32_t t = 0; t < entries; t += chunk) {
+            cb_reserve_back(1, chunk);
+            if (!start && t < depth * chunk) {
+                const uint32_t tile = (first ? up * 96 : 0) + t;
+                noc_async_read(base + get_arg_val<uint32_t>(2) + tile * 2048, get_write_ptr(1), chunk * 2048);
+                noc_async_read_barrier();
+            }
+            cb_push_back(1, chunk);
+        }
+    }
+    return;
+#endif
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t tiles = pass ? down * k_down : up * 96;
         const uint32_t offset = get_arg_val<uint32_t>(2) + (pass ? up * 96 * 2048 : 0);

@@ -68,6 +68,15 @@ void kernel_main() {
             }
         }
         cb_reserve_back(activation, kt);
+#ifdef DSA_DIAGNOSTIC_ROWS
+        // Only the first 32-row slot has valid input. No published
+        // activation in this diagnostic is used for correctness.
+        static_assert(m == 2);
+        if (begin) {
+            cb_push_back(activation, kt);
+            return;
+        }
+#endif
         for (uint32_t j = 0; j < 32; ++j) {
             const uint32_t t = (worker + j) % 32;
             const uint32_t row = begin + t;
