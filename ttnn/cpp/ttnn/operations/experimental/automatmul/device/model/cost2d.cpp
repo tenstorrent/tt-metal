@@ -6731,9 +6731,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // SPM2: with the multicast the sender's block also costs its loop and the row multicast (data
                     // reservation + flag, then per linked 16 KB packet: MC_COL_A / MC_COL_PKT, measured), overlapped
                     // with the next block's read (three slots)
+                    // SPM8 (DESIGN 2.80 SPM8 (b)): the packet term at the block's bytes, MC_COL_PKT per 16 KB as the column
+                    // multicast's own price (mc_col_us: nbytes / 16384); a 2 KB block is not a full 16 KB packet (SPM2
+                    // charged ceil(): 735 cycles a block at ibw 1, Mt 1)
                     const double mc_us = mc ? (C::C_LOOP0 + C::MC_COL_A +
-                                               C::MC_COL_PKT * std::ceil(double(Mt * ibw) * atb / 16384.0)) / fk
+                                               C::MC_COL_PKT * double(Mt * ibw) * atb / 16384.0) / fk
                                             : 0.0;
+                    // SPM8 (DESIGN 2.80 SPM8 (a), (c)): an activation page's NoC1 door read (GDDR D: door_read_cycles) and
+                    // its response flits
+                    const double a_dt1 = noc::door_read_cycles(atb, fk / 1e3, 1);
+                    const double a_fl = double(noc::flits(atb));
                     const double in0_us = std::max(in0_rd_us, mc_us);
                     const double cyc =
                         th == 32 ? internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb, kw.tw)  // CMO
@@ -6778,11 +6785,30 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
                         // SPM7: the core's posted output pages per K block at its busiest bank (zeros included)
                         const double wpb = io.dout && qv > 0 ? double((qv + zqv) * Mt * pcn) * sp.out_share / double(qv * nb) : 0.0;
-                        const In1 i1 = in1_at(Av, xb / double(nb), wpb);
-                        const double blk = std::max({i1.blk, in0_us, comp_us});
+                        // SPM8 (a): a DRAM activation block is read by every part that reads it (mc: the group's sender
+                        // only), each page one NoC1 door read (GDDR D: door_read_cycles). rd_all readers read their blocks
+                        // at once (the parts of the groups that have an item); consecutive blocks rotate over the 8 banks
+                        // and the readers drift apart, so the doors share the reads evenly: a block period is at least
+                        // rd_all x Mt ibw / 8 door reads. rd_blk: the readers of the same rows (b-sparse / indexed items of
+                        // one activation row block over several groups), for the first wave below
+                        const int64_t a_one = mc ? 1 : s;
+                        const int64_t a_shr = sp.in0_rows ? std::min<int64_t>(G, std::max<int64_t>(1, Av / std::max<int64_t>(1, std::min<int64_t>(int64_t(sp.in0_rows), Av)))) : 1;
+                        const double rd_blk = double(a_one * a_shr), rd_all = double(a_one * std::min<int64_t>(G, Av));
+                        const double door1_blk = io.din ? rd_all * double(Mt * ibw) / 8.0 * a_dt1 / fk : 0.0;
+                        const double in0_av = std::max(in0_us, door1_blk);
+                        const double own_av = std::max(own_c, in0_av * fk), xb_av = std::max(0.0, chain - own_av);
+                        // SPM8 (c): the first wave. The rd_blk readers of the same rows start together and each takes the
+                        // first block's Mt ibw pages at once; a page's server (its L1 bank or DRAM door) sends to one
+                        // reader at a time, and that response shares the reader's ejection port with its other pages
+                        // (one flit per cycle), so the last reader has its first block after rd_blk x Mt ibw x the page's
+                        // flits (Galaxy 295533 zones: gpt_gate 1:1:15 L1, 90 readers: 39.3 k cycles vs 44.6 k; gpt_gu_d
+                        // 1:1:15 DRAM, 23 readers: 10.1 k vs 11.4 k). Its weight reader holds s1 - 1 blocks meanwhile.
+                        const double wave = rd_blk > 1.0 ? (rd_blk - 1.0) * double(Mt * ibw) * a_fl / fk : 0.0;
+                        const In1 i1 = in1_at(Av, xb_av / double(nb), wpb);
+                        const double blk = std::max({i1.blk, in0_av, comp_us});
                         const double blk_rep = std::max(i1.blk, comp_us);  // a replayed activation block: no read
                         // SPM7: an item at its door-bound blocks or its own path (nb normal blocks + the boundary x)
-                        const double item = std::max(double(nb) * blk, (double(nb) * own_c + xb) / fk);
+                        const double item = std::max(double(nb) * blk, (double(nb) * own_av + xb_av) / fk);
                         const double item_rep = std::max(double(nb) * blk_rep, (double(nb) * own_rep_c + xb_rep) / fk);
                         const int64_t rv = res ? std::min<int64_t>(qv, sp.in0_rows) : qv;
                         const double wtiles = double((qv + zqv) * Mt * pcn);
@@ -6790,10 +6816,24 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                                ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
                                                : 0.0;
                         // (SPM5: plus the first block's landing, once per core: the reader's pipeline fill)
-                        const double core = std::max({lat0 + double(rv) * item + double(qv - rv) * item_rep +
+                        // SPM8 (d): the last round of items. Av items over G groups: rounds 0 .. qv - 2 have every group
+                        // reading, the last only Av - (qv - 1) G of them, so its doors serve fewer readers (the MVA at
+                        // that concurrency). A group with qv items runs its last one at the last round's period.
+                        const int64_t a_last = Av - (qv - 1) * G;
+                        double d_last = 0.0, d_last_iss = 0.0;  // the last item's time less a full round's
+                        if (qv > 0 && a_last < G && !kw.l1b) {
+                            const In1 iL = in1_at(a_last, xb_av / double(nb), wpb);
+                            const bool lrep = qv > rv;  // (the last item replays its activation)
+                            const double bL = lrep ? std::max(iL.blk, comp_us) : std::max({iL.blk, in0_av, comp_us});
+                            const double itL = lrep ? std::max(double(nb) * bL, (double(nb) * own_rep_c + xb_rep) / fk)
+                                                    : std::max(double(nb) * bL, (double(nb) * own_av + xb_av) / fk);
+                            d_last = itL - (lrep ? item_rep : item);
+                            d_last_iss = double(nb) * (iL.iss - i1.iss);
+                        }
+                        const double core = std::max({lat0 + double(rv) * item + double(qv - rv) * item_rep + d_last +
                                                           double(qv) * (act_us + bias_us),
-                                                      lat0 + double(qv + zqv) * out_us + double(qv * nb) * i1.iss}) +
-                                            (qv > 0 ? i1.first : 0.0) + fen;
+                                                      lat0 + double(qv + zqv) * out_us + double(qv * nb) * i1.iss + d_last_iss}) +
+                                            (qv > 0 ? i1.first + wave : 0.0) + fen;
                         // the activation rows read: every item's on each of the s column parts, or (resident) each
                         // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
                         const double in0_reads = res ? double(std::min<int64_t>(G, Av)) * double(rv) : double(Av);
@@ -6814,7 +6854,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         // an L1 output: 227.4 us measured, the door's 228 priced, the channel's 225).
                         const double door_us = (wbank * std::max(sp_dt, i1.dt) + out_b / ocb * sp.out_share * sp_wdt) / fk;
                         const double chan_us = (wbank * double(w_tb) + (dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
-                        const double dram_us = std::max(door_us, chan_us);
+                        // SPM8 (a): the activation's NoC1 doors: every page read is one door read, spread over the 8 banks
+                        const double door1_us = io.din ? in0_reads * double(Mt * Kt * (mc ? 1 : s)) / 8.0 * a_dt1 / fk : 0.0;
+                        const double dram_us = std::max({door_us, chan_us, door1_us});
                         // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us); SPM2:
                         // sharded over cores, the busiest shard core's active experts' tiles
                         const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk;

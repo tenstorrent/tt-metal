@@ -14706,6 +14706,34 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
     +0.78 -> +0.88, glm_dn +0.82 -> +0.83, the rest unchanged; QB2 293262 gpt_down_dec -0.27 -> +0.52, gpt_gate_dec
     +0.19 -> +0.78, g4_dn_dec +0.66 -> +0.88, g4q_idx_dn +0.70 -> +0.80, q36_dn_b1 +0.78 -> +0.87, q36_gu_b8_t8 +0.13 ->
     +0.09 (its pick 1.075 -> 1.054 of the measured best). No cell's best-priced plan got worse.
+- **SPM8 round 2 (2026-12-19): four unpriced mechanisms, from Galaxy 295533** (26 SPM5-7 moves, ABBA new / head / tt,
+  plus zones of the deep-ibw plans; 13 of the 26 moves were 0.6-11.7 % over the head's pick, all under tt).
+  - (a) The activation's NoC1 DRAM door. Each activation page a part reads is one NoC1 door read (GDDR D:
+    door_read_cycles at the page's bytes); without the multicast every part of a group reads every page. Only the
+    channel bytes were priced. Now a block's period is at least rd_all x Mt ibw / 8 door reads, where rd_all is the
+    readers reading at once ((mc ? 1 : s) x the groups that have an item). Consecutive blocks rotate over the 8 banks
+    and the readers drift apart, so the doors share the reads. The whole call is bounded the same way (door1_us in
+    dram_us: every activation page read over the 8 NoC1 doors). A per-block form at the block's busiest bank with
+    every reader at once was tried and rejected: q36_gu_d8 8:28:1 was priced 1.73x the head against 1.006 measured.
+  - (b) The multicast's packet term at the block's bytes (MC_COL_PKT per 16 KB, as mc_col_us). SPM2 charged a whole
+    16 KB packet per block: 735 cycles a block for a 2 KB block.
+  - (c) The first wave. The parts (and the groups) that read the same activation rows start together. Each takes the
+    first block's Mt ibw pages at once. A page's server (its L1 bank or DRAM door) sends to one reader at a time, and
+    that response shares the reader's ejection port with the block's other pages (one flit a cycle). So the last
+    reader has its first block after rd_blk x Mt ibw x flits(page) cycles, while its weight reader holds s1 - 1
+    blocks. Zones (295533): gpt_gate_dec 1:1:15 (L1, 90 readers) first block 39.3 k cycles against 44.6 k;
+    mv_gpt_gu_d 1:1:15 (DRAM, 23 readers) 10.1 k against 11.4 k. Priced once per core, at the call's start.
+  - (d) The last round of items. Av items over G groups: every round but the last has all groups reading. The last
+    has Av - (qv - 1) G groups, so its doors serve fewer readers; its item is priced with the MVA at that
+    concurrency. sp2_th8_a's head 8:6:2 (8 items, 6 groups) was priced 63.6 us against 37.3 measured; now 47.0.
+  - Offline on 295533's 26 measured pairs, at each case's expected active count (is new < head, priced against
+    measured): 15 of 26 agree under SPM7's pricing, 13 of 26 under this round's. The losers' price ratios moved toward
+    the device (kol_idx_gu 0.981 -> 1.015 against 1.085, sp3_small_a 0.992 -> 1.063 against 1.067, sp2_ttr_a 0.609
+    -> 1.062 against 1.058, sp2_th8_a 0.692 -> 0.950 against 1.009). But gpt_gu_d / sp2_ttr (1:1:15 measured 0.93-0.95
+    of the head) are now priced 1.04-1.05, q36_dn_p512 0.86 -> 1.03 against 0.96, and q36_gu_d8 / q36_gu_dnone stay
+    within ±4 % on the wrong side. The sparse model is not yet accurate enough to rank these pairs (§4 SPM8-1). On the
+    sweeps (ev6) gpt_down_dec's pick moves to the measured best, 2:2:3 (§4 SPM7-2: 1:1:3 was 1.18 of it), and
+    gpt_gate_dec's to 2:1:3 (1.009 / 1.000).
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
