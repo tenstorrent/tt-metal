@@ -77,7 +77,7 @@ PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 # qkv global 0.925 -> 0.793, o 0.365 -> 0.320 / 0.608 -> 0.564, GeGLU 2.710 -> 2.455, down 1.049 -> 1.034. The op's
 # default is 8 x 8 x 8 with 2 x 2 subblocks for every shape. Independent of M, so a row's sums keep their order in any
 # chunk length.
-PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "1") == "1"
+PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "0") == "1"  # off: no in-model gain (see REPORT)
 MM_BLOCKS = {
     (3840, 4096): (4, 4, 16, 1, 4),
     (3840, 5120): (4, 8, 16, 4, 1),
