@@ -80,3 +80,27 @@ class BurstWindow:
                 return True
         self.deadline = None
         return False
+
+
+def finish_limit(running, default, issued):
+    """Bound one insertion by all credits due before the next prompt completes.
+
+    The launcher's fixed 4096-token chunk gives a lower bound on the
+    number of remaining prefill steps. Only borrow when one response can
+    finish within this budget. At 6.4 ms/step 96 steps cost about 615 ms.
+    """
+    if len(running) != 2:
+        return default
+    prompt, decode = running
+    if decode.is_prefill_chunk:
+        prompt, decode = decode, prompt
+    if not prompt.is_prefill_chunk or decode.is_prefill_chunk:
+        return default
+    if prompt.num_computed_tokens <= 0:
+        return default
+    pending = prompt.num_prompt_tokens - prompt.num_computed_tokens
+    available = min(96, ((pending + 4095) // 4096) * default)
+    left = decode.max_tokens - decode.num_output_tokens - decode.num_output_placeholders
+    if left <= 0 or issued + left > available:
+        return default
+    return max(default, issued + left)

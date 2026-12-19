@@ -210,6 +210,12 @@ def interleave_options(parser):
         "room for a complete batch, otherwise 0. Set 0 to disable.",
     )
 
+    parser.add_argument(
+        "--finish-burst",
+        action=argparse.BooleanOptionalAction,
+        help="Let one response finish using its budget across remaining chunks of an in-progress prompt",
+    )
+
     def steps(raw):
         value = int(raw)
         if value < 1:
@@ -383,6 +389,10 @@ def options(argv=None):
         parser.error("--coalesce-ms must be in [0,20]")
     if args.coalesce_ms and (not args.pack_prefill or args.chunk < args.pack_prefill * 128):
         parser.error("--coalesce-ms needs short prompt packing and room for a complete packed batch")
+    if args.finish_burst and not (
+        args.coalesce_ms and args.chunk == 4096 and args.interleave and args.interleave[0] == 1
+    ):
+        parser.error("--finish-burst requires coalescing, --chunk 4096 and one prefill step per burst")
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens < args.context:
@@ -599,7 +609,8 @@ def command(args, directory):
         env.update(NEMO_BURST_HINT=str(hint), NEMO_COALESCE_MS=str(args.coalesce_ms))
         argv += [
             "--scheduler-cls",
-            "models.autoports.nemochonk.serving.burst_scheduler.BurstScheduler",
+            "models.autoports.nemochonk.serving.burst_scheduler."
+            + ("FinishScheduler" if args.finish_burst else "BurstScheduler"),
             "--middleware",
             "models.autoports.nemochonk.serving.burst.PendingReplies",
         ]

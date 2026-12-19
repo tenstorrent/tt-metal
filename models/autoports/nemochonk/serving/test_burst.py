@@ -130,6 +130,61 @@ class BurstTests(unittest.TestCase):
                 scheduler.schedule()
             self.assertEqual(scheduler._forced_mode, Mode.DEFAULT)
 
+    def test_finish_limit(self):
+        from .burst import finish_limit
+
+        pref = SimpleNamespace(is_prefill_chunk=True, num_prompt_tokens=32768, num_computed_tokens=4096)
+        dec = SimpleNamespace(is_prefill_chunk=False, max_tokens=128, num_output_tokens=30, num_output_placeholders=2)
+        self.assertEqual(finish_limit([pref, dec], 16, 0), 96)
+        self.assertEqual(finish_limit([dec, pref], 16, 1), 16)
+        for running in ([], [pref], [pref, pref], [dec, dec], [pref, dec, dec]):
+            self.assertEqual(finish_limit(running, 16, 0), 16)
+        for consumed in (0, 8193, 16384, 20480, 32768):
+            pref.num_computed_tokens = consumed
+            expected = 96 if consumed == 8193 else 16
+            self.assertEqual(finish_limit([pref, dec], 16, 0), expected)
+        pref.num_computed_tokens = 8192
+        for i in range(96):
+            dec.num_output_tokens = 30 + i
+            self.assertEqual(finish_limit([dec, pref], 16, i), 96)
+        dec.num_output_tokens = 126
+        self.assertEqual(finish_limit([dec, pref], 16, 96), 16)
+
+    def test_finish_extension(self):
+        fake = SimpleNamespace(TTScheduler=Base, TTSchedulingMode=Mode)
+        spec = spec_from_file_location(__package__ + "._probe", Path(__file__).with_name("burst_scheduler.py"))
+        module = module_from_spec(spec)
+        with patch.dict(sys.modules, {"vllm_tt_plugin.scheduler": fake}):
+            spec.loader.exec_module(module)
+        scheduler = module.FinishScheduler()
+        policy = scheduler._decode_interleave = SimpleNamespace(_decode_steps=16, _decode_run=4)
+        scheduler.running = [
+            SimpleNamespace(is_prefill_chunk=True, num_prompt_tokens=16384, num_computed_tokens=4096),
+            SimpleNamespace(is_prefill_chunk=False, max_tokens=100, num_output_tokens=58, num_output_placeholders=2),
+        ]
+        with scheduler.hint, patch.object(
+            Base, "_schedule_default_mode", create=True, side_effect=lambda *a: policy._decode_steps
+        ) as default:
+            self.assertEqual(scheduler._schedule_default_mode(True, True), 44)
+            self.assertEqual(policy._decode_steps, 16)
+            self.assertEqual(scheduler._schedule_default_mode(False, True), 16)
+            default.side_effect = RuntimeError
+            with self.assertRaises(RuntimeError):
+                scheduler._schedule_default_mode(True, True)
+            self.assertEqual(policy._decode_steps, 16)
+
+    def test_finish_sweep(self):
+        from . import spec_sweep
+
+        with patch.object(
+            sys,
+            "argv",
+            ["spec_sweep", str(self.root), "--dry-run", "--chunk", "4096", "--interleave", "1", "16", "--finish-burst"],
+        ), redirect_stdout(io.StringIO()) as handle:
+            spec_sweep.main()
+        options = launch.options(json.loads(handle.getvalue())["flags"])
+        self.assertTrue(options.finish_burst)
+
     def test_defaults(self):
         for flags, ms in (
             ([], 8),

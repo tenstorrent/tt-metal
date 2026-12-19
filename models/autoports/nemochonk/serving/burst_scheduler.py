@@ -6,7 +6,7 @@ import time
 
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 
-from .burst import BurstWindow, counter
+from .burst import BurstWindow, counter, finish_limit
 
 
 class BurstScheduler(TTScheduler):
@@ -34,3 +34,18 @@ class BurstScheduler(TTScheduler):
             finally:
                 self.set_forced_mode(TTSchedulingMode.DEFAULT)
         return super().schedule(throttle_prefills)
+
+
+class FinishScheduler(BurstScheduler):
+    """Keep the plugin's phase selection, async handoff and progress tracking."""
+
+    def _schedule_default_mode(self, has_pending_prefill, has_running_decode):
+        if not has_pending_prefill or not has_running_decode:
+            return super()._schedule_default_mode(has_pending_prefill, has_running_decode)
+        policy = self._decode_interleave
+        original = policy._decode_steps
+        policy._decode_steps = finish_limit(self.running, original, policy._decode_run)
+        try:
+            return super()._schedule_default_mode(has_pending_prefill, has_running_decode)
+        finally:
+            policy._decode_steps = original

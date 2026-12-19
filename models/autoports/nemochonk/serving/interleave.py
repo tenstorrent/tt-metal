@@ -25,7 +25,7 @@ def observe(directory):
     return prompt, {k: median(v) for k, v in times.items()}
 
 
-def simulate(requests, prefill, decode, runtime):
+def simulate(requests, prefill, decode, runtime, *, finish_burst=False):
     """Model requests given as (arrival_s, chunks, cold_s, output_tokens) in arrival order."""
     if not requests or prefill < 1 or decode < 1:
         raise ValueError("Empty burst or invalid phase length")
@@ -53,9 +53,17 @@ def simulate(requests, prefill, decode, runtime):
                 index += 1
                 completed = 0
             continue
+        allowance = decode
+        if finish_burst and pending and completed and len(active) == 1:
+            if prefill != 1:
+                raise ValueError("A finish burst requires a single prefill per interval")
+            budget = min(96, (requests[index][1] - completed) * decode)
+            left = next(iter(active.values()))[2]
+            if left + decodes <= budget:
+                allowance = max(decode, left + decodes)
         if not pending:
             prompts = decodes = 0
-        elif decodes + 1 == decode:
+        elif decodes + 1 >= allowance:
             prompts = decodes = 0
         else:
             decodes += 1
@@ -86,6 +94,7 @@ def main():
     parser.add_argument("job", type=Path)
     parser.add_argument("--outputs", type=int, nargs="+", default=[128, 512, 2048])
     parser.add_argument("--spacing", type=float, default=0.0, help="Delay between arriving requests in seconds")
+    parser.add_argument("--finish-burst", action="store_true", help="Model lone-response advancement at 1:16")
     args = parser.parse_args()
     if min(args.outputs) < 2:
         parser.error("Need at least one token after prefill")
@@ -98,6 +107,11 @@ def main():
                 (i * args.spacing, length // 4096, solo[length], output or args.outputs[i % len(args.outputs)])
                 for i in range(16)
             ]
+            if args.finish_burst:
+                for finish in (False, True):
+                    times = simulate(requests, 1, 16, runtime, finish_burst=finish).values()
+                    print(length, output or "mixed", "finish" if finish else "base", *(round(v, 2) for v in times))
+                continue
             for p, d in [(2, 1), (1, 4), (1, 8), (1, 12), (1, 16), (1, 24), (1, 32)]:
                 times = simulate(requests, p, d, runtime).values()
                 print(length, output or "mixed", f"{p}:{d}", *(round(v, 2) for v in times))

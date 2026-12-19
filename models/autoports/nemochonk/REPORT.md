@@ -1,4 +1,4 @@
-Current item: Study T128 GDP latency and verify expert panel trials | Started 2026-12-19T02:36:05Z | Next: Verify six-block serving and GPQA | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
+Current item: Advance an active response within its remaining decode allowance | Started 2026-12-19T02:40:58Z | Next: Check the HTTP sweep, DSA windows and GPQA launch | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2146,3 +2146,31 @@ absorb savings on W1. Expect up to 5 µs preparation gain given
 the prior 90.68 vs 96.51 µs scan window. Corrected bank saving
 to 3 × 384 × 1088 / 64000 = 19.58 µs. Implementation and
 analysis about .038 agent h, allow .05 h for the paired job.
+
+02:42 UTC. B1 32768 timing offsets 1797647790 6f14f0dc96
+120 s, exact all. Control/repeat 6.4585/6.4664 ms, (100,54)
+6.3660. At 100/52–46 measured 6.3910/6.6254/6.6695/6.6778.
+98/54–50 6.3646/6.3946/6.6187, 96/52–50 6.4038/6.6265 and
+102/52 6.4057. Keep 100/54. Accuracy 1797647910 6b9712ce20
+53 s, all four saved arrays identical to 1797646136. Short
+and suffix, long and agent p95 .005041/.004124/.006021/.006983.
+
+Model-only admission trial. Estimate .08 h design plus .09 h
+HTTP. At 1797646281 the active reply pauses through seven
+later prompt chunks at B16 32768 with 128 outputs. Median B1
+step 6.401 ms. For an already started partial prompt the
+remaining token count divided by 4096 rounded up gives a
+lower bound on remaining prompt iterations. Multiply by 16
+to bound the decode work ahead of prompt completion. When
+a lone response has that many or fewer tokens left and fits
+in 96 steps (about 615 ms), give it those steps together.
+Count already issued work against the allowance, deduct
+async placeholders and preserve plugin handoff and progress
+on empty steps. The existing scheduler subclass selection
+allows this in the model without changing the plugin.
+serving/interleave.py --finish-burst predicts 33.24→75.95
+tokens/s/user, 41.08→38.93 s mean completion, 37.26 s TTFT
+and 71.67 s total unchanged. Same throughput at 512 and
+2048 outputs and at 4096 inputs. By contrast a fixed 32
+steps extends mean T4096/128 TTFT 5.19→6.29 s. CPU time
+.055 h including forecasts, 292+7 checks passed. Opt-in only.

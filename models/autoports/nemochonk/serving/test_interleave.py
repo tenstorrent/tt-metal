@@ -27,6 +27,18 @@ class Interleave(unittest.TestCase):
         stats = simulate([(7, 4, 2, 2), (12, 2, 1, 3)], 1, 4, {1: 1})
         self.assertEqual(stats, dict(ttft_s=1.5, user_tps=1, elapsed_s=8, worst_gap_s=1, completion_s=3))
 
+    def test_finish_uses_only_earned_time(self):
+        for chunks in (1, 2, 3, 8):
+            for tokens in (2, 16, 53, 96, 128, 256, 512):
+                q = [(0, chunks, chunks, tokens)] * 4
+                baseline = simulate(q, 1, 16, {1: 1, 2: 1.5, 4: 1.8})
+                finish = simulate(q, 1, 16, {1: 1, 2: 1.5, 4: 1.8}, finish_burst=True)
+                self.assertEqual(baseline["ttft_s"], finish["ttft_s"])
+                self.assertEqual(baseline["elapsed_s"], finish["elapsed_s"])
+                self.assertLessEqual(finish["completion_s"], baseline["completion_s"])
+                if chunks == 8 and tokens == 128:
+                    self.assertGreater(finish["user_tps"], baseline["user_tps"])
+
     def test_validation(self):
         for burst in [[], [(0, 0, 1, 2)], [(0, 1, 1, 1)], [(1, 1, 1, 2), (0, 1, 1, 2)]]:
             with self.assertRaises(ValueError):
