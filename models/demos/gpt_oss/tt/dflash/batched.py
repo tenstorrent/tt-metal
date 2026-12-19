@@ -161,12 +161,7 @@ class _TPAllReduce:
     # the CB capped, was 0.14 ms per round faster on a Galaxy, but at 128 users on QuietBox 2 with the release settings
     # the drafter's gate / up matmul CBs then clashed with an L1 buffer, most likely this larger persistent scratch:
     # All Model Tests run 46102423647.)
-    # width-shard cores per row count (rows per call), DFLASH_AR_CORES="32:18,64:30" (default: 90 at every row count):
-    # at 32 / 64 rows the 90-core all_reduce_async is latency-bound (2 links: 32 rows 19.2 us on 90 cores, 9.7 on 18;
-    # 64 rows 20.3 on 90, 14.2 on 30; tt-model-manager tests/bench_ar32.py)
-    CORES_BY_ROWS = {
-        int(k): int(v) for k, v in (p.split(":") for p in os.environ.get("DFLASH_AR_CORES", "").split(",") if p)
-    }
+    CORES_BY_ROWS = {}  # width-shard cores per row count (rows per call) other than CORES
     PART = 256
     _instances = {}
 
@@ -440,56 +435,30 @@ class _ResNorm:
         return [res2] + [t for t in (out, out8, logits) if t is not None]
 
 
-# DFLASH_AR_RN=1: the lane passes' TP all-reduces fused into the residual add + RMSNorm programs (_TPAllReduceResNorm);
-# default off (then this file runs exactly the _TPAllReduce + _ResNorm programs as before)
-AR_RN = os.environ.get("DFLASH_AR_RN", "1") == "1"
-
-
-def _arrn_knobs():
-    """_TPAllReduceResNorm's transport knobs (read per instance, so a test can sweep them in one process). Every knob
-    moves bytes only: the 4-device sum keeps its ring order (resnorm_compute.cpp), so outputs are bit-identical to the
-    defaults. Defaults (unset / empty) = the behavior before these knobs existed.
-      DFLASH_ARRN_LINKS  fabric links (routing planes) used, one sender core each (default min(2, _TPAllReduce.LINKS))
-      DFLASH_ARRN_TP     BF8 tiles per fabric packet (default: as many as the max payload holds, capped at NB = 9)
-      DFLASH_ARRN_HOPS   21: every core's partial forward multicast over 2 hops + backward 1 hop (default);
-                         bal: alternate cores of each link mirrored (forward 1 + backward 2): both directions of a link
-                         carry 1.5 partial-halves instead of 2 forward / 1 backward; 12: every core mirrored
-      DFLASH_ARRN_SNOC   NOCs of the forward / backward sender RISCs, two digits (default 01: NOC_0 / NOC_1)
-      DFLASH_ARRN_SND    sender cores "x,y;x,y" (logical, one per link, outside the resnorm grid; default (GX, link))
-    Resnorm-side knobs (kernels arrn_*.cpp, resnorm_writer.cpp; unset = the default kernels, unchanged):
-      DFLASH_ARRN_RN_PROG  1: progressive CB waits between the compute's phases (each phase starts on the previous
-                           phase's first packed block) + unpacker reconfigs only on a format change + the writer hands
-                           cb_own back before its sender increment. Same ops in the same order: bit-exact
-      DFLASH_ARRN_RN_P1    init: the 4-device sum's FPU / SFPU add inits once instead of per DST round (bit-exact);
-                           acc: the sum as two FPU adds, the second accumulating into DST (no SFPU add; same order,
-                           FPU rounding of the last add: BITS UNVERIFIED, diagnostic)
-      DFLASH_ARRN_RN_XCH   faces: the row's square-sum partials exchanged as faces 0 and 2 only (2 KB, not 4 KB, per
-                           peer; the receivers zero faces 1 and 3: the same tiles); mcast: those faces multicast once
-                           to the row (loopback) instead of GX unicasts. Bit-exact
-      DFLASH_ARRN_RN_F32B  1: the FP32-residual add (drafter) two tiles per DST round, fewer reconfigs / inits. Bit-exact
-      DFLASH_ARRN_RN_LSUM  1: the router logits' partial sum (core 0) with batched copy / SFPU inits. Bit-exact"""
-    # defaults: the tuned values (bal hops, program-built RMS norm, init P1, faces exchange, F32B, LSUM)
-    _d = {"DFLASH_ARRN_RN_PROG": "1", "DFLASH_ARRN_RN_P1": "init", "DFLASH_ARRN_RN_XCH": "faces",
-          "DFLASH_ARRN_RN_F32B": "1", "DFLASH_ARRN_RN_LSUM": "1"}
-    e = lambda k: os.environ.get(k, _d.get(k, "")).strip()
-    hops = e("DFLASH_ARRN_HOPS") or "bal"
-    snoc = e("DFLASH_ARRN_SNOC") or "01"
-    assert hops in ("21", "bal", "12"), hops
-    assert len(snoc) == 2 and set(snoc) <= {"0", "1"}, snoc
-    rn_p1, rn_xch = e("DFLASH_ARRN_RN_P1"), e("DFLASH_ARRN_RN_XCH")
-    assert rn_p1 in ("", "init", "acc"), rn_p1
-    assert rn_xch in ("", "faces", "mcast"), rn_xch
-    flag = lambda k: {"": False, "0": False, "1": True}[e(k)]
-    snd = [tuple(int(v) for v in c.split(",")) for c in e("DFLASH_ARRN_SND").split(";") if c]
-    return dict(links=int(e("DFLASH_ARRN_LINKS") or 0), tp=int(e("DFLASH_ARRN_TP") or 0),
-                mirror={"21": 0, "bal": 1, "12": 2}[hops], snoc=snoc, snd=snd,
-                rn_prog=flag("DFLASH_ARRN_RN_PROG"), rn_p1=rn_p1, rn_xch=rn_xch, rn_f32b=flag("DFLASH_ARRN_RN_F32B"),
-                rn_lsum=flag("DFLASH_ARRN_RN_LSUM"))  # fmt: skip
+# the lane passes' TP all-reduces fused into the residual add + RMSNorm programs (_TPAllReduceResNorm); off: the
+# _TPAllReduce + _ResNorm programs
+AR_RN = True
+# _TPAllReduceResNorm's transport and resnorm settings (tuned). They move bytes only: the 4-device sum keeps its ring
+# order (resnorm_compute.cpp), so outputs are bit-identical to the plain fused kernels.
+#   links      fabric links (routing planes) used, one sender core each: min(2, _TPAllReduce.LINKS)
+#   tp         BF8 tiles per fabric packet: as many as the max payload holds, capped at NB = 9
+#   mirror     1: alternate cores of each link mirrored (forward 1 + backward 2 hops), so both directions of a link carry
+#              1.5 partial-halves instead of 2 forward / 1 backward
+#   snoc       NOCs of the forward / backward sender RISCs (NOC_0 / NOC_1)
+#   sender cores: (GX, link), outside the resnorm grid
+#   rn_prog    progressive CB waits between the compute's phases + unpacker reconfigs only on a format change
+#   rn_p1      the 4-device sum's FPU / SFPU add inits once instead of per DST round
+#   rn_xch     the row's square-sum partials exchanged as faces 0 and 2 only (2 KB, not 4 KB, per peer)
+#   rn_f32b    the FP32-residual add (drafter) two tiles per DST round
+#   rn_lsum    the router logits' partial sum (core 0) with batched copy / SFPU inits
+ARRN_MIRROR = 1
+ARRN_SNOC = "01"
+ARRN_MAX_ROWS = 256  # passes above this keep the unfused path
 
 
 class _TPAllReduceResNorm(_ResNorm):
     """The TP all-reduce of a [rows, hidden] partial sum, the residual add and the RMSNorm in ONE program per boundary
-    (DFLASH_AR_RN=1; replaces _TPAllReduce + _ResNorm in the lane passes, rows 32 .. 256, ring of 4 devices).
+    (AR_RN; replaces _TPAllReduce + _ResNorm in the lane passes, rows 32 .. 256, ring of 4 devices).
 
     Per device, on _ResNorm's GX x rows / 32 resnorm cores (core (x, y): row tile y, column tiles x NB .. x NB + NB - 1)
     plus one sender core per fabric link:
@@ -522,15 +491,15 @@ class _TPAllReduceResNorm(_ResNorm):
     @classmethod
     def make(cls, mesh, rows, hidden, res_mc, rn):
         """The fused boundary for a pass of `rows` rows sharing `rn`'s (its _ResNorm) weight tiles, or None (the
-        unfused path) when DFLASH_AR_RN is off or the pass is not a 1 x 4 ring lane pass of 32 .. 256 rows."""
+        unfused path) when AR_RN is off or the pass is not a 1 x 4 ring lane pass of 32 .. 256 rows."""
         if not AR_RN:
             return None
-        if rows > int(os.environ.get("DFLASH_AR_RN_MAXROWS", "256")):  # (rows above the cap keep the unfused path)
+        if rows > ARRN_MAX_ROWS:
             return None
         ok = (tuple(mesh.shape) == (1, 4) and rows % TILE == 0 and TILE <= rows <= 256 and hidden % (TILE * cls.GX) == 0
               and os.environ.get("GPT_OSS_LINE", "0") != "1")  # fmt: skip
         if not ok:
-            logger.warning(f"gpt-oss batched DFlash: DFLASH_AR_RN off for rows {rows} mesh {tuple(mesh.shape)}")
+            logger.warning(f"gpt-oss batched DFlash: AR_RN off for rows {rows} mesh {tuple(mesh.shape)}")
             return None
         return cls(mesh, rows, hidden, res_mc, rn)
 
@@ -538,7 +507,7 @@ class _TPAllReduceResNorm(_ResNorm):
     def reset(cls):
         """Start every pass on receive buffer 0 (see the class doc: an odd count would let two consecutive calls share
         a buffer)."""
-        assert cls.calls % 2 == 0, f"DFLASH_AR_RN: a pass made an odd number of fused boundaries ({cls.calls})"
+        assert cls.calls % 2 == 0, f"AR_RN: a pass made an odd number of fused boundaries ({cls.calls})"
         cls.calls = 0
 
     def __init__(self, mesh, rows, hidden, res_mc, rn):
@@ -551,23 +520,15 @@ class _TPAllReduceResNorm(_ResNorm):
         self.D = mesh.shape[1]
         NB, T8 = self.nb, self.TILE8
         self.slot_bytes = NB * T8
-        self.knobs = kn = _arrn_knobs()
-        self.links = kn["links"] or max(1, min(_TPAllReduce.LINKS, 2))
+        self.links = max(1, min(_TPAllReduce.LINKS, 2))
         assert 1 <= self.links <= 4, self.links
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.tp = min(NB, max_payload // T8)  # BF8 tiles per fabric packet
-        if kn["tp"]:
-            assert 1 <= kn["tp"] <= self.tp, (kn["tp"], self.tp)
-            self.tp = kn["tp"]
         assert self.tp >= 1, max_payload
-        self.mirror = kn["mirror"]  # (0: every core forward 2 hops / backward 1; 1: alternate cores mirrored; 2: all)
+        self.mirror = ARRN_MIRROR  # (0: every core forward 2 hops / backward 1; 1: alternate cores mirrored; 2: all)
         grid = mesh.compute_with_storage_grid_size()
         # sender cores: outside the resnorm grid (x >= GX, else rows >= gy)
-        if kn["snd"]:
-            assert len(kn["snd"]) == self.links, (kn["snd"], self.links)
-            snd = [ttnn.CoreCoord(x, y) for x, y in kn["snd"]]
-            assert all(c.x >= self.GX or c.y >= self.gy for c in snd) and len(set(kn["snd"])) == self.links, kn["snd"]
-        elif grid.x > self.GX:
+        if grid.x > self.GX:
             snd = [ttnn.CoreCoord(self.GX, i) for i in range(self.links)]
         else:
             assert grid.y > self.gy and grid.x >= self.links, grid
@@ -592,7 +553,7 @@ class _TPAllReduceResNorm(_ResNorm):
 
     def is_mirror(self, i):
         """Resnorm core i (row-major) mirrored: its partial goes forward 1 hop (slot 2) and backward 2 hops (slot d % 2)
-        instead of forward 2 (slot d % 2) / backward 1 (slot 2) (DFLASH_ARRN_HOPS; kernels: the same rule on the
+        instead of forward 2 (slot d % 2) / backward 1 (slot 2) (ARRN_MIRROR; kernels: the same rule on the
         core's index q = i // links in its link's list)."""
         return self.mirror == 2 or (self.mirror == 1 and (i // self.links) % 2 == 1)
 
@@ -645,7 +606,7 @@ class _TPAllReduceResNorm(_ResNorm):
             sems = [ttnn.create_global_semaphore(self.mesh, grid, 0) for _ in range(2)]
             _TPAllReduceResNorm._bufs[key] = (bufs, sems)
             logger.info(f"gpt-oss batched DFlash: fused all-reduce + resnorm receive buffers {self._shard_bytes()} B per "
-                        f"core x 2 (DFLASH_AR_RN)")  # fmt: skip
+                        f"core x 2 (AR_RN)")  # fmt: skip
         return _TPAllReduceResNorm._bufs[key]
 
     def _sender(self, coord, program, link, fwd, recv, sem_addr, cb_snd, cb_stg):
@@ -656,11 +617,11 @@ class _TPAllReduceResNorm(_ResNorm):
         rt = ttnn.RuntimeArgs()
         base = [recv.buffer_address() + slot * self.slot_bytes, sem_addr]
         defines = []
-        if self.mirror:  # (DFLASH_ARRN_HOPS: + the mirrored cores' slot, (d % 2 forward, 2 backward) swapped)
+        if self.mirror:  # (+ the mirrored cores' slot, (d % 2 forward, 2 backward) swapped)
             base.append(recv.buffer_address() + (2 if fwd else d % 2) * self.slot_bytes)
             defines.append(("ARRN_MIRROR", str(self.mirror)))
         rt[core.x][core.y] = base + self.assign_noc[link]
-        noc = ttnn.NOC.NOC_1 if self.knobs["snoc"][0 if fwd else 1] == "1" else ttnn.NOC.NOC_0
+        noc = ttnn.NOC.NOC_1 if ARRN_SNOC[0 if fwd else 1] == "1" else ttnn.NOC.NOC_0
         k = ttnn.KernelDescriptor(
             kernel_source=str(self._kdir / "arrn_sender.cpp"),
             core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
@@ -742,25 +703,16 @@ class _TPAllReduceResNorm(_ResNorm):
                                     ("ARRN_GX", str(self.GX)), ("ARRN_SEM", str(self.SEM_READY)),
                                     ("ARRN_LINKS", str(self.links)), ("ARRN_SNDR_ARG", str(len(writer_args)))]  # fmt: skip
         writer_args = writer_args + self.snd_noc
-        # (DFLASH_ARRN_HOPS: extra defines only off the defaults, so the default kernels are unchanged)
         reader_defines, compute_defines = list(defines), list(defines)
         if self.mirror:
             compute_defines += [("ARRN_MIRROR", str(self.mirror)), ("ARRN_LINKS", str(self.links))]
-        # (DFLASH_ARRN_RN_*: the same rule, extra defines only off the defaults)
-        kn = self.knobs
-        if kn["rn_prog"]:
-            compute_defines.append(("ARRN_RN_PROG", "1"))
-            writer_defines.append(("ARRN_RN_PROG", "1"))
-        if kn["rn_p1"]:
-            compute_defines.append(("ARRN_RN_P1", {"init": "1", "acc": "2"}[kn["rn_p1"]]))
-        if kn["rn_xch"]:
-            reader_defines.append(("ARRN_RN_XFACES", "1"))
-            writer_defines.append(("ARRN_RN_XFACES", "1"))
-            if kn["rn_xch"] == "mcast":
-                writer_defines.append(("ARRN_RN_XMCAST", "1"))
-        if kn["rn_f32b"] and f32_res:
+        # the tuned resnorm settings (rn_prog, rn_p1 init, rn_xch faces, rn_f32b, rn_lsum; see ARRN_MIRROR above)
+        compute_defines += [("ARRN_RN_PROG", "1"), ("ARRN_RN_P1", "1")]
+        writer_defines += [("ARRN_RN_PROG", "1"), ("ARRN_RN_XFACES", "1")]
+        reader_defines.append(("ARRN_RN_XFACES", "1"))
+        if f32_res:
             compute_defines.append(("ARRN_RN_F32B", "1"))
-        if kn["rn_lsum"] and router is not None:
+        if router is not None:
             compute_defines.append(("ARRN_RN_LSUM", "1"))
         compute_ct = [cb_y, cb_r, cb_g, cb_sc, cb_all, cb_r2, cb_sq, cb_part, cb_rs, cb_t, cb_n, self.nb, self.GX,
                       f32(1.0 / self.hidden), f32(eps), cb_n8, cb_nm, cb_w, cb_lp, cb_lall, cb_lb, cb_lo, cb_b,
@@ -1903,7 +1855,7 @@ class BatchedDraft:
         # outputs as the sharded norm's); the all-reduces' outputs stay in their width shards
         self.rn = _ResNorm(mesh, self.rows, self.hidden, self.res_mc,
                            width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.cores_for(self.rows), rows=self.rows))  # fmt: skip
-        # (DFLASH_AR_RN=1) each all-reduce + residual add + norm in one program instead (None: off)
+        # (AR_RN) each all-reduce + residual add + norm in one program instead (None: off)
         self.arrn = _TPAllReduceResNorm.make(mesh, self.rows, self.hidden, self.res_mc, self.rn)
         self.kv_write = BatchedKVWrite(mesh, users, self.block, nkv, hd, block_size)
         # (the context pass's 8-layer write: one core per (user, kv head))
@@ -2161,7 +2113,7 @@ class BatchedDraft:
             q_rows.deallocate(True)
             partial = self._linear(heads, L["o"])
             heads.deallocate(True)
-            if self.arrn is not None:  # (DFLASH_AR_RN: the all-reduce inside the residual add + norm program)
+            if self.arrn is not None:  # (AR_RN: the all-reduce inside the residual add + norm program)
                 h2, x = self.arrn(partial, h, L["ln2"], eps=self.eps, bias=L["o_b"], out_dtype=f32)
                 partial.deallocate(True)
                 h.deallocate(True)
@@ -2176,7 +2128,7 @@ class BatchedDraft:
             partial = self._linear(act, L["down"])
             act.deallocate(True)
             last = li + 1 == self.layers
-            if self.arrn is not None:  # (DFLASH_AR_RN)
+            if self.arrn is not None:  # (AR_RN)
                 if last:
                     h, x8 = self.arrn(partial, h2, self.norm, out_bf16=False, x8=True, eps=self.eps)
                 else:
@@ -2352,7 +2304,7 @@ class BatchedVerify:
             self.resnorm.gamma(l.post_attention_layernorm)
             self.resnorm.router_bias(l.mlp.router)
         self.resnorm.gamma(model.norm)
-        # (DFLASH_AR_RN=1) each all-reduce + residual add + norm in one program instead (None: off)
+        # (AR_RN) each all-reduce + residual add + norm in one program instead (None: off)
         self.arrn = _TPAllReduceResNorm.make(self.mesh, self.rows, self.hidden, self.residual_mc, self.resnorm)
         # the unpadded decode o_proj (batched_decode.BatchedOProj) is DRAM width-sharded: interleaved copies
         self.oproj_w = [
@@ -2463,7 +2415,7 @@ class BatchedVerify:
                         program_config=_mm_config_256(heads.shape[-1], self.oproj_w[li].shape[-1], self.rows),
                         dtype=ttnn.bfloat16, compute_kernel_config=self.qkv_ck, memory_config=amc)  # fmt: skip
         heads.deallocate(True)
-        if self.arrn is not None:  # (DFLASH_AR_RN: the partial; the fused boundary all-reduces it)
+        if self.arrn is not None:  # (AR_RN: the partial; the fused boundary all-reduces it)
             return o
         out = _all_reduce(o)
         o.deallocate(True)
@@ -2514,7 +2466,7 @@ class BatchedVerify:
             y = self._attention(li, layer, xin, pos, rot)  # (deallocates xin)
             # the MoE input in BFP8 and the router's logits from the same program; the routing + plan in one program
             # (GroupedMoE.route), the combine adds the down bias
-            if self.arrn is not None:  # (DFLASH_AR_RN: y is the attention's partial, all-reduced in this program)
+            if self.arrn is not None:  # (AR_RN: y is the attention's partial, all-reduced in this program)
                 res2, x8, logits = self.arrn(y, res, layer.post_attention_layernorm, out_bf16=False, x8=True,
                                              router=layer.mlp.router)  # fmt: skip
             else:
@@ -2527,7 +2479,7 @@ class BatchedVerify:
             down = self.grouped.from_x8(li, x8)
             x8.deallocate(True)
             nxt = model.layers[li + 1].input_layernorm if li + 1 < L else model.norm
-            if self.arrn is not None:  # (DFLASH_AR_RN)
+            if self.arrn is not None:  # (AR_RN)
                 res, xin = self.arrn(down, res2, nxt)
                 down.deallocate(True)
                 res2.deallocate(True)
