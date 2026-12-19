@@ -668,3 +668,43 @@ The cdbda1243d0 32768+512 local trace measured 1.343 million PACK ticks. Cache p
 * `cache_triples` divides a 32-row tile into six tasks per K/V head for short prompts up to 128 rows. For lengths ending in the final 64 rows of each 256-row group it uses three tasks, producing groups of 10, 11 and 11. Other lengths retain the previous groups of eight. All group boundaries respect the 128-row packed segments.
 
 Host enumeration verified stripe indexing and neutral denominators on 13,824 block shapes, transfer addresses on 39,424 cases across compact and expanded formats, and cache task counts for all widths from 1 through 16384. Offline reader, writer and three-TRISC builds covered ordinary, compact and scratch configurations. No RVV spills appeared. Estimate .17 h, actual .15 h including the independent host checks. Add `--finish` to the standalone controls with the selected float options to compare each phase against the original control. The same switch on `window_speed` runs these timings after packed and physical checks.
+
+### Prompt time and traffic for mixed cache schedules
+
+Run `python -m tt.attention.context_cost` from the model directory. These projections cover 2048-row TP4 chunks on one stream. They exclude host dispatch, serving, queueing and first-time compilation. All TB figures use decimal units, per chip. K/V reads include compact expansion and its scratch reads. The DRAM bound uses 512 GB/s, includes scratch writes and the other attention traffic and assumes one reader per three late query heads. The FPU bound counts all tiled products in the active schedule on 96 workers at 1.35 GHz. Each layer's lower bound is the larger of these two times. The table sums them over serialized visits. Marker, synchronization, NoC, SFPU and RVV time can all raise the observed time above this floor.
+
+| Schedule | Expanded global | Compact global | Late global | Expanded local | Compact local | Late local |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed12 | 2 | 4 | 2 | 10 | 20 | 10 |
+| mixed18 | 3 | 2 | 3 | 15 | 10 | 15 |
+
+The first two columns below come from `python -m tools.bank_report .local/1ba3bf043c-*.log --length 32768`. Each global mean averages 16 full chunks from the 32K mixed12 trace. Each local mean also averages five visits per bank. The physical suffixes read 8192 distinct pages with repeated immutable prefix contents. They are isolated stage measurements on 512 rows from cdbda1243d0 (WORD8) and a39e15b78f (resident). In particular, the shared unpaired suffix reads 17.177 GB per chip versus 51.530 GB for the independent reader. The corresponding outputs passed the exact comparison. The resident checks on 7890db3d4f took 18.307 ms per 32768+2048 global call and 3.486 ms locally.
+
+| Storage | Local 2048 ms | Global 2048 ms | Global 1048064+512 ms |
+|---|---:|---:|---:|
+| Expanded | 3.589018 | 24.354020 | 337.911976 |
+| Compact with 32 MiB global workspace | 4.922224 | 25.058444 | 350.358636 |
+| Late resident | 3.456548 | 11.141450 | 105.417162 |
+
+Interpolate global time as a linear function of the chunk midpoint. Use four times the physical suffix as the second anchor, since one 2048-row chunk has four 512-row waves. Hold local times constant. Hold all costs outside attention at 1299.037986 ms per chunk to isolate schedule differences. This includes 362.065397 ms of unassigned time over the full trace. In the 32K replay, attention took 5441.997722 ms out of 26226.605500 ms, so that row is a calibration point. The 4K replay measured 3.024 s. The longest integrated run used here is 32K.
+
+| Schedule | Tokens | KV TB | DRAM s | FPU s | Floor s | Attention s | Prompt s | Last 2K s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed12 | 4096 | 0.032 | 0.073 | 0.050 | 0.073 | 0.431 | 3.029 | 1.523 |
+| mixed12 | 32768 | 0.852 | 1.760 | 1.170 | 1.760 | 5.442 | 26.227 | 1.773 |
+| mixed12 | 131072 | 11.330 | 22.612 | 14.835 | 22.612 | 49.146 | 132.284 | 2.628 |
+| mixed12 | 262144 | 43.761 | 86.706 | 56.716 | 86.706 | 171.300 | 337.576 | 3.769 |
+| mixed12 | 524288 | 171.912 | 339.321 | 221.607 | 339.321 | 634.630 | 967.184 | 6.051 |
+| mixed12 | 1048576 | 681.376 | 1342.259 | 875.897 | 1342.259 | 2437.384 | 3102.491 | 10.614 |
+| mixed18 | 4096 | 0.029 | 0.068 | 0.042 | 0.068 | 0.402 | 3.000 | 1.508 |
+| mixed18 | 32768 | 0.751 | 1.558 | 0.998 | 1.558 | 4.984 | 25.769 | 1.729 |
+| mixed18 | 131072 | 9.854 | 19.661 | 12.654 | 19.661 | 44.221 | 127.359 | 2.488 |
+| mixed18 | 262144 | 37.956 | 75.099 | 48.377 | 75.099 | 153.199 | 319.475 | 3.500 |
+| mixed18 | 524288 | 148.895 | 293.289 | 189.021 | 293.289 | 565.427 | 897.980 | 5.523 |
+| mixed18 | 1048576 | 589.713 | 1158.926 | 747.095 | 1158.926 | 2166.971 | 2832.078 | 9.571 |
+
+The 1M estimate is 51.71 minutes for mixed12 and 47.20 minutes for mixed18. `--base-ms 1211.074349` models one additional late bank at 95.286 ms in place of a 183.249 ms middle bank, decreasing mixed18 by about 45 s at 1M. This sensitivity test assumes equal non-attention costs within each bank type. Total prefill times can change with routing, model schedule, host overhead and trace widths. Model estimate .10 h, actual .08 h including replay analysis.
+
+### Delayed value updates
+
+In 140a5929732, global accumulation of each new PV product into a previous FP32 stripe occupied 1.840 million of 11.414 million MATH ticks at 32768+512. The opt-in `vector_update` routes the four new FP32 tiles to the idle CB18 after the first 32 pages. PACK combines them in RVV during the next score pass. The final update runs before stripe reduction. Only the scale and the existing four-tile buffer remain live across the page boundary. This requires `defer cross store` and excludes `keep`. With `check_tau --update`, each visit tests the ordinary, unchanged-scale and vector update options with and without `coeff`. Use `--resumed --corners` to retain suffix checks. A host check validated all 4096 tile offsets and all 8192 stopping points of the delayed schedule. Offline builds passed for ordinary, compact and scratch storage on all three TRISCs without RVV spills. Hardware still needs to confirm exact FP32 arithmetic. Estimate .10 h, actual .07 h.

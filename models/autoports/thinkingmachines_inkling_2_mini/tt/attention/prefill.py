@@ -146,6 +146,10 @@ def run(
         )
         and ("edge4" not in float_options or "edge" in float_options)
         and ("mass" not in float_options or {"defer", "fold", "cross", "store"}.issubset(float_options))
+        and (
+            "vector_update" not in float_options
+            or ({"defer", "cross", "store"}.issubset(float_options) and "keep" not in float_options)
+        )
         and ("early_gate" not in float_options or "cross" in float_options)
         and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
         and not {"merge32", "merge64"}.issubset(float_options)
@@ -182,6 +186,7 @@ def run(
                 "three",
                 "edge",
                 "mass",
+                "vector_update",
                 "cache_rows",
                 "cache_triples",
                 "early_query",

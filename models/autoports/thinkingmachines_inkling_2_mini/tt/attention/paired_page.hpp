@@ -95,6 +95,23 @@ __attribute__((noinline)) inline void early_gate(unsigned address, unsigned base
     }
 }
 #endif
+#ifdef INK_VECTOR_UPDATE
+#if !defined(INK_STORE_PLANES) || !defined(INK_DEFER_STATS) || defined(INK_KEEP_STRIPE) || !defined(INK_CROSS_PAGES)
+#error "A delayed vector update requires ordered stores, all page tiles and separate statistics"
+#endif
+// In the tiled path CB18 is idle. Use it for the four previous PV tiles
+// while the next QK is pending. Only PACK reads the vectors and it is
+// also the next producer. The scale is live until delayed_statistics.
+inline void vector_update([[maybe_unused]] unsigned address, [[maybe_unused]] unsigned step) {
+    DataflowBuffer prior(acc_a);
+    prior.wait_front(4);
+    [[maybe_unused]] auto base = prior.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    dense_accumulate(*reinterpret_cast<Ordered*>(address), reinterpret_cast<const float*>(base), step % 32);
+#endif
+    prior.pop_front(4);
+}
+#endif
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
 inline unsigned paired_probabilities(
@@ -161,6 +178,11 @@ inline unsigned paired_probabilities(
     }
 #endif
     meter.stage(1);
+#ifdef INK_VECTOR_UPDATE
+    if (step > 32) {
+        vector_update(address, step - 1);
+    }
+#endif
     binop_with_scalar_tile_init();
 #ifdef INK_ROW_SCALE
     // Pages after the first 32 are outside the learned horizon.
@@ -332,6 +354,28 @@ inline void paired_values(
     delayed_statistics(step, address, crossing, page_base);
 #endif
     meter.stage(8);
+#ifdef INK_VECTOR_UPDATE
+    if (step >= 32) {
+        DataflowBuffer next(acc_a);
+        next.reserve_back(4);
+        meter.stage(9);
+        tile_regs_commit();
+        tile_regs_wait();
+        meter.stage(10);
+        for (unsigned j = 0; j < 4; ++j) {
+            pack_tile(j, acc_a);
+        }
+        tile_regs_release();
+        next.push_back(4);
+        DataflowBuffer(acc_b).pop_front(5);
+#ifdef INK_EDGE_PV
+        DataflowBuffer(27).pop_front(32);
+#endif
+        pr.pop_front(vector_tiles);
+        meter.stage(11);
+        return;
+    }
+#endif
     if (step >= 32) {
 #else
     if (step < 32) {

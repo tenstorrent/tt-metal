@@ -158,6 +158,7 @@ def main():
             "edge",
             "edge4",
             "mass",
+            "vector_update",
             "cache_rows",
             "cache_triples",
             "early_query",

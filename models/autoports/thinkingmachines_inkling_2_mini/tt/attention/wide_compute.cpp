@@ -501,6 +501,11 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         current.pop_front(4);
         meter.lap(8);
     }
+#ifdef INK_VECTOR_UPDATE
+    if (t.last - t.first >= 32) {
+        vector_update(storage.get_write_ptr() << 4, t.last - t.first);
+    }
+#endif
 #if defined(INKLING_SFPU_ACCUM) || defined(INK_STORE_PLANES)
     storage.push_back(ordered_pages);
     storage.wait_front(ordered_pages);

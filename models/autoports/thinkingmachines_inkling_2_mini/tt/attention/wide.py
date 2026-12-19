@@ -186,6 +186,8 @@ def launch(
             flags.append(("INK_WIDE_CACHE_ROWS", "1"))
         if "early_query" in float_options:
             flags.append(("INK_EARLY_QUERY", "1"))
+        if "vector_update" in float_options:
+            flags.append(("INK_VECTOR_UPDATE", "1"))
         if "mass" in float_options:
             flags.append(("INK_QUERY_MASS", "1"))
         if "early_gate" in float_options:
