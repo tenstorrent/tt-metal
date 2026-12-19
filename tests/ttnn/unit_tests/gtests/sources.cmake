@@ -59,6 +59,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_op_performance_model.cpp
     test_program_cache_l1.cpp
     test_reduction.cpp
+    test_repeat_and_interleave_eltwise_mul.cpp
     test_relational_int.cpp
     test_relational_uint.cpp
     test_rsub_int.cpp
