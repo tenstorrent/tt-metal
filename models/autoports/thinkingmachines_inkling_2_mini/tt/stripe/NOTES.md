@@ -1228,3 +1228,27 @@ of lane selection, output addressing and inactive rows, including
 random 16-bit payloads in the same bitwise operations. Forty
 offline RISC checks passed without whole-vector PACK spills. About
 0.05 agent h through the offline checks.
+
+## Fused WO pair reduction in prefill
+
+Estimate 0.07 agent h and 0.025 additional device h for
+tt.controller.wo_probe --fused. INK_WO_FUSE uses the eight FP32
+destinations for four high and four low partials from one input row.
+Interleave each high and low tile pair in the existing 24-way exchange.
+On SFPU, preserve both pairwise reductions and the final sum, including
+the exact power-of-two factors for signed half WO. Pack one result tile
+directly. This frees the eight FP32 pages from CB17 and admits two
+full activation waves with 1280 KiB of buffers, or 1304 KiB with the
+small allocations. The half schedule's INK_WO_MASK_PIPE guard remains
+unchanged. The new path is confined to the WO stage probe.
+
+At 2048 rows the removed intermediate pack writes, PACK reads and
+output writes total 64 KiB per wave before packing the fused output.
+At 16 bytes per cycle this costs 3.03 µs per wave or 48.5 µs across
+16 waves, less the fused output pack. The 192 activation tile transfers
+per wave need 9.1 µs at 43.2 GB/s. Target 0.15–0.30 ms against ordinary
+single-buffer execution, with the original FPU floor of 1.165 ms.
+The host test checked activation words and pair sums bitwise across
+eight lengths from 32 to 2048 rows, including partial waves and both
+scales. Fifty offline RISC builds passed without whole-vector PACK
+spills. About 0.035 agent h through these checks.

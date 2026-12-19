@@ -4,6 +4,36 @@
 #include "../kernels/gemm.hpp"
 #ifdef INK_LOCAL_WO
 #include "../controller/local.hpp"
+#ifdef INK_WO_FUSE
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// In the fused layout the first four tiles are high partials and
+// the next four are the corrections for the very same row.
+template <unsigned N>
+inline void merge_wo_terms() {
+#pragma GCC unroll 2
+    for (unsigned j = 0; j < N; ++j) {
+        sfpi::vFloat hi = (sfpi::vFloat(sfpi::dst_reg[0]) + sfpi::vFloat(sfpi::dst_reg[32])) +
+                          (sfpi::vFloat(sfpi::dst_reg[64]) + sfpi::vFloat(sfpi::dst_reg[96]));
+        sfpi::vFloat lo = (sfpi::vFloat(sfpi::dst_reg[128]) + sfpi::vFloat(sfpi::dst_reg[160])) +
+                          (sfpi::vFloat(sfpi::dst_reg[192]) + sfpi::vFloat(sfpi::dst_reg[224]));
+#ifdef INK_HALF_WO
+        sfpi::dst_reg[0] = hi * 0x1p-27f + lo * 0x1p-34f;
+#else
+        sfpi::dst_reg[0] = hi + lo;
+#endif
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+namespace ckernel {
+inline void merge_wo_tile() {
+    binop_with_scalar_tile_init();
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, merge_wo_terms, (8), 0, VectorMode::RC));
+}
+}  // namespace ckernel
+#endif
 #ifdef INK_WO_MASK_WAVE
 namespace ckernel {
 // One row uses all 24 weight tiles. Each provides two consecutive
@@ -60,7 +90,7 @@ void kernel_main() {
 #ifdef COMPILE_FOR_TRISC
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     DataflowBuffer x(0), w(1), out(16);
-#ifdef INKLING_LOW_WO
+#if defined(INKLING_LOW_WO) && !defined(INK_WO_FUSE)
     DataflowBuffer pair(17);
     pack_reconfig_data_format(17);
 #endif
@@ -98,10 +128,15 @@ void kernel_main() {
         x.wait_front(pitch * 24);
         out.reserve_back(wave);
 #ifdef INKLING_LOW_WO
+#ifdef INK_WO_FUSE
+        constexpr unsigned groups = 1, group_size = pitch;
+#else
         pair.reserve_back(pitch);
-        for (unsigned z = 0; z < 2; ++z) {
+        constexpr unsigned groups = 2, group_size = wave;
+#endif
+        for (unsigned z = 0; z < groups; ++z) {
 #ifdef INK_LOCAL_WO
-            for (unsigned first = 0; first < wave; first += 2) {
+            for (unsigned first = 0; first < group_size; first += 2) {
                 tile_regs_acquire();
 #ifdef INK_WO_MASK_WAVE
                 ckernel::wo_mask_row(z * wave + first, 0);
@@ -129,12 +164,19 @@ void kernel_main() {
 #endif
                 }
 #endif
+#ifdef INK_WO_FUSE
+                ckernel::merge_wo_tile();
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, 16);
+#else
                 ckernel::merge_dense_tile<0>();
                 ckernel::merge_dense_tile<4>();
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(0, 17);
                 pack_tile(4, 17);
+#endif
                 tile_regs_release();
             }
 #else
@@ -162,7 +204,9 @@ void kernel_main() {
             tile_regs_release();
 #endif
         }
+#ifndef INK_WO_FUSE
         ink::wide::combine(pair, out, wave);
+#endif
 #else
         unsigned rows = blocks - start < wave ? blocks - start : wave;
         for (unsigned base = 0; base < rows; base += 4) {
@@ -204,8 +248,13 @@ void kernel_main() {
         auto bottom = TensorAccessor(a, get_arg_val<uint32_t>(28));
         for (unsigned j = 0; j < wave; ++j) {
             unsigned row = (start + (j < n ? j : 0)) * 24 + local;
-            noc_async_read(tensor.get_noc_addr(row), temp.get_write_ptr() + j * 2048, 2048);
-            noc_async_read(bottom.get_noc_addr(row), temp.get_write_ptr() + (j + wave) * 2048, 2048);
+#ifdef INK_WO_FUSE
+            const unsigned hi = 2 * j, lo = hi + 1;
+#else
+            const unsigned hi = j, lo = j + wave;
+#endif
+            noc_async_read(tensor.get_noc_addr(row), temp.get_write_ptr() + hi * 2048, 2048);
+            noc_async_read(bottom.get_noc_addr(row), temp.get_write_ptr() + lo * 2048, 2048);
         }
         const unsigned count = pitch;
 #else

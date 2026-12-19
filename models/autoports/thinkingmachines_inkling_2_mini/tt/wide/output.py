@@ -18,6 +18,11 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
         flags.append(("INK_HALF_WO", "1"))
     modes = [k for k in MASK_MODES if k in variant]
     overlap = "INK_WO_MASK_PIPE" in variant
+    fused = "INK_WO_FUSE" in variant
+    if fused:
+        if not (local and extra) or overlap:
+            raise ValueError("Fused WO needs local masks, paired inputs and its own double buffer")
+        flags.append(("INK_WO_FUSE", "1"))
     if len(modes) > 1 or ((modes or overlap) and not local):
         raise ValueError("Select at most one grouped kernel and enable INK_LOCAL_WO for mask options")
     if local:
@@ -61,7 +66,8 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
     name = "../wide/output.cpp"
     # Trading eight FP32 output pages for another complete activation
     # wave leaves 1280 KiB of CBs with the resident mask bank.
-    one_wave = (local or planes == 8) and not overlap
+    # Combining both terms in DST also frees 32 KiB, from CB17.
+    one_wave = (local or planes == 8) and not (overlap or fused)
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel(name, cores, [x], ttnn.ReaderConfigDescriptor(), read, flags),
@@ -81,7 +87,7 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
             *([buffer(cores, 60, ttnn.bfloat16, 192)] if local else []),
             buffer(cores, 2, ttnn.bfloat16, 8),
             buffer(cores, 16, ttnn.float32, 8 if overlap else 16),
-            *([buffer(cores, 17, ttnn.float32, 8)] if extra else []),
+            *([buffer(cores, 17, ttnn.float32, 8)] if extra and not fused else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)],
     )

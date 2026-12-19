@@ -22,7 +22,7 @@ from .fold_probe import half_pair
 from .plane_probe import narrow_wo
 
 
-def wide_check(mesh, weights, rows, values, expected, narrow, *, half):
+def wide_check(mesh, weights, rows, values, expected, narrow, *, half, fused=False):
     samples = []
     for value in values:
         data = value.repeat(rows // 32, 1)
@@ -42,6 +42,8 @@ def wide_check(mesh, weights, rows, values, expected, narrow, *, half):
     baseline = []
     base = ("INK_HALF_WO",) if half else ()
     overlaps = ((),) if half else ((), ("INK_WO_MASK_PIPE",))
+    if fused:
+        overlaps += (("INK_WO_FUSE",),)
     for mode in ((), *((m,) for m in MASK_MODES)):
         for overlap in overlaps:
             flags = base + mode + overlap
@@ -66,7 +68,7 @@ def wide_check(mesh, weights, rows, values, expected, narrow, *, half):
             assert len(errors) == 4 and max(errors) < 1e-5
 
 
-def check(mesh, visits, sizes, *, half=False):
+def check(mesh, visits, sizes, *, half=False, fused=False):
     ckpt = Checkpoint(CHECKPOINT)
     golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
     for visit in visits:
@@ -88,7 +90,7 @@ def check(mesh, visits, sizes, *, half=False):
             torch.testing.assert_close(scalar, group, atol=0, rtol=0)
         print("decode exact", visit, flush=True)
         for rows in sizes:
-            wide_check(mesh, weights, rows, values, expected, narrow, half=half)
+            wide_check(mesh, weights, rows, values, expected, narrow, half=half, fused=fused)
 
 
 if __name__ == "__main__":
@@ -96,6 +98,7 @@ if __name__ == "__main__":
     parser.add_argument("--rows", type=int, choices=(128, 512, 2048), nargs="+", default=[128, 512, 2048])
     parser.add_argument("--visits", type=int, nargs="+", default=[18, 23, 0, 47])
     parser.add_argument("--half", action="store_true")
+    parser.add_argument("--fused", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(310)
@@ -104,10 +107,10 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1328 * 1024, trace_region_size=33554432
     )
     try:
-        check(device, args.visits, args.rows)
+        check(device, args.visits, args.rows, fused=args.fused)
         if args.half:
             torch.manual_seed(310)
-            check(device, args.visits, args.rows, half=True)
+            check(device, args.visits, args.rows, half=True, fused=args.fused)
     finally:
         ttnn.close_mesh_device(device)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
