@@ -44,7 +44,11 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
             raise ValueError("Balanced output projection requires interleaved high and low inputs")
         flags.append(("INK_WO_GRID", "1"))
     peers = 12 if grid else 24
-    coords, cores = workers(108 if grid else 72)
+    if grid:
+        coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(110) if i not in (99, 100)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[98]), ttnn.CoreRange(coords[99], coords[-1])])
+    else:
+        coords, cores = workers(72)
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
     b = rows // 32
     read, write, compute = [], [], []

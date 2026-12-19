@@ -1,4 +1,4 @@
-Current item: reconcile per-bank prefill times with the existing stage profiles | started 2026-12-19 03:54:44 UTC | next: check the 72-worker and 108-worker projections against the same fp32 fixture | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: fit the 108-worker projection to the physical worker grid | started 2026-12-19 03:58:57 UTC | next: group four QKV mask columns per issue | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2589,3 +2589,5 @@ The 12-visit prefix reduced mean KL 71.3% in the split case and 56.5% in the mix
 **Path harness defect.** 713dae6cc26 ended the separate narrow test before execution (.0093 device h). The optional extra control list was None after the fork diagnostics started constructing control plans eagerly. Supply an empty tuple when the option is omitted. The 16-branch, per-visit, all-logit and resume checks remain unconditional. The host parsed both omitted and explicit trial lists. Repeat the same flags on the corrected version. Estimate .025 agent h and .05 device h.
 
 **Per-bank reporting.** Estimate .03 h CPU, actual .015 h through local tests. Reconcile the 48 visits aggregated by bank with stage totals, including both attention types and each independent 128-token or 2048-token prefill. Tests cover the cold prompt and two consecutive chunks, truncated logs, repeated chunks and inconsistent times. Prompt totals keep the entry and projection cost separate. The eight six-visit banks are indexed by logical visit to make the repeated middle layers visible.
+
+d27c293580e, 43.8 s on device, passed 240 wide and 8 narrow checks. Fused waves took 1.365 ms vs 2.143 ms at 2048 BF16, 1.363 vs 2.135 ms in half, about 85% of the 72-worker arithmetic limit. Equivalent 32K saving ~0.6 s if used on all visits. 5c7c4b90edf failed in 11.3 s before launching the 108-way kernel. The 9-wide helper created a nonexistent eleventh row. Use 99 + 9 workers on the actual 11 by 10 layout, the same coordinates as distributed teams. Estimate 0.015 h of work and 0.018 h on device, same bound.
