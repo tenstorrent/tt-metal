@@ -222,8 +222,36 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
 // a - j are both representable, so the only rounding before the polynomial is one multiply by
 // ln 2 on |a - j| <= 1/2. Passing a * ln2 to the base-e form instead rounds the argument,
 // and that relative error grows into the result in proportion to |a| (tens of ULP near 2^-126).
-template <bool unsafe = false, bool base_two = false>
-sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
+//
+// The constants are typed arguments, so a row loop can keep them in registers: each costs two SFPLOADIs per row as a
+// literal. The polynomial's coefficients are named as on Blackhole: P0 = 1.37805939e-3f leads, then P1, C2, C3, C4.
+constexpr float EXP_FP32_LOG2E = 1.442695f;
+constexpr float EXP_FP32_NEG_LN2_HI = -6.93145752e-1f;
+constexpr float EXP_FP32_NEG_LN2_LO = -1.42860677e-6f;
+constexpr float EXP_FP32_P1 = 8.37312452e-3f;  // 0x1.125edcp-7
+constexpr float EXP_FP32_C2 = 4.16695364e-2f;  // 0x1.555b5ap-5
+constexpr float EXP_FP32_C3 = 1.66664720e-1f;  // 0x1.555450p-3
+constexpr float EXP_FP32_C4 = 4.99999851e-1f;  // 0x1.fffff6p-2
+
+template <
+    bool unsafe = false,
+    bool base_two = false,
+    typename K0 = float,
+    typename K1 = float,
+    typename K2 = float,
+    typename P1 = float,
+    typename C2 = float,
+    typename C3 = float,
+    typename C4 = float>
+sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
+    sfpi::vFloat a,
+    K0 k_log2e = EXP_FP32_LOG2E,
+    K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
+    K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO,
+    P1 p1 = EXP_FP32_P1,
+    C2 c2 = EXP_FP32_C2,
+    C3 c3 = EXP_FP32_C3,
+    C4 c4 = EXP_FP32_C4) {
     sfpi::vInt i;
     sfpi::vFloat f, r, j;
 
@@ -234,18 +262,18 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
         f = (a - j) * 6.93147182e-1f;
     } else {
         // j = round(a / ln2) (as a float) and i = the same value as an integer.
-        j = _sfpu_round_to_nearest_int32_(1.442695f * a, i);
+        j = _sfpu_round_to_nearest_int32_(k_log2e * a, i);
 
         // f = a - j*ln2 (two-part Cody-Waite).
-        f = j * -6.93145752e-1f + a;
-        f = j * -1.42860677e-6f + f;
+        f = j * k_neg_ln2_hi + a;
+        f = j * k_neg_ln2_lo + f;
     }
 
     // r = exp(f) on [-ln2/2, ln2/2] via a degree-6 minimax polynomial in Horner form.
-    r = r * f + 8.37312452e-3f;  // 0x1.125edcp-7
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    r = r * f + p1;
+    r = r * f + c2;
+    r = r * f + c3;
+    r = r * f + c4;
     r = r * f + 1.0f;
     r = r * f + 1.0f;
 
@@ -343,6 +371,34 @@ void calculate_exponential(
     SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
+// Accurate exp for inputs <= 0, -inf or NaN, such as x - max(x): equal to calculate_exponential<false, ...> on those
+// inputs. With a 32-bit DEST, log2(e), -ln2 and C3 come from the programmable constants exp_nonpositive_init sets, and
+// P1, C2 and C4 are loaded once per call, not on every row.
+template <bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
+void calculate_exponential_nonpositive() {
+    if constexpr (!EN_32BIT_DEST) {
+        calculate_exponential<false, false, false, ITERATIONS>();
+    } else {
+        const sfpi::vFloat p1 = EXP_FP32_P1;
+        const sfpi::vFloat c2 = EXP_FP32_C2;
+        const sfpi::vFloat c4 = EXP_FP32_C4;
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = _sfpu_exp_fp32_accurate_(
+                val,
+                sfpi::vConstFloatPrgm0,
+                sfpi::vConstFloatPrgm1,
+                sfpi::vConstFloatPrgm2,
+                p1,
+                c2,
+                sfpi::vConstFloatPrgm3,
+                c4);
+            sfpi::dst_reg++;
+        }
+    }
+}
+
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     [[maybe_unused]] std::uint32_t scale = 0x3F800000,
@@ -352,6 +408,18 @@ void exp_init() {
     static_assert(scale == 0x3F800000, "Non-default scale not supported in Quasar exp");
     static_assert(CLAMP_NEGATIVE == true, "Non-default CLAMP_NEGATIVE not supported in Quasar exp");
     llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>();
+}
+
+// exp_init for calculate_exponential_nonpositive: with a 32-bit DEST it also programs the constants that reads.
+template <bool EN_32BIT_DEST>
+void exp_nonpositive_init() {
+    exp_init<false, 0x3F800000, true, EN_32BIT_DEST>();
+    if constexpr (EN_32BIT_DEST) {
+        sfpi::vConstFloatPrgm0 = EXP_FP32_LOG2E;
+        sfpi::vConstFloatPrgm1 = EXP_FP32_NEG_LN2_HI;
+        sfpi::vConstFloatPrgm2 = EXP_FP32_NEG_LN2_LO;
+        sfpi::vConstFloatPrgm3 = EXP_FP32_C3;
+    }
 }
 
 #ifndef DISABLE_SFPLOADMACRO

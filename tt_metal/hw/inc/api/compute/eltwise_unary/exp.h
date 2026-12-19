@@ -131,6 +131,53 @@ ALWI void exp_tile(
         scale));
 }
 
+/**
+ * Init for exp_nonpositive_tile: exp_tile_init<false>, and on Quasar with an fp32 DEST also the constants
+ * exp_nonpositive_tile reads there.
+ */
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void exp_nonpositive_tile_init() {
+    MATH(SFPU_UNARY_INIT_FN(exponential, sfpu::exp_nonpositive_init, (is_fp32_dest_acc_en)));
+}
+
+// clang-format off
+/**
+ * exp_tile<false> for inputs that are <= 0, -inf or NaN, such as x - max(x) in softmax: for those inputs the result
+ * equals exp_tile<false>'s. Positive inputs are not supported and their result is undefined: on Wormhole with an fp32
+ * DEST the overflow fix-up is left out, so an input that overflows returns 0, not +inf.
+ *
+ * Call exp_nonpositive_tile_init<is_fp32_dest_acc_en>() first, with the same is_fp32_dest_acc_en, and again after
+ * any other SFPU init. With an fp32 DEST:
+ * - Wormhole: the polynomial coefficients are loaded once per call instead of on every row; it reads the same
+ *   programmable constants as exp_tile.
+ * - Quasar: log2(e), -ln2 and one coefficient come from vConstFloatPrgm0..3, which exp_nonpositive_tile_init
+ *   programs, and the other coefficients are loaded once per call.
+ * Otherwise (Blackhole, or a bf16 DEST) it is exp_tile<false>.
+ *
+ * Return value: None
+ *
+ * | Template Parameter  | Description                                                    | Type | Valid Range      | Default        |
+ * |---------------------|----------------------------------------------------------------|------|------------------|----------------|
+ * | iterations          | Number of iterations over 32-SFPU lanes to run                 | int  | Positive integer | 8              |
+ * | is_fp32_dest_acc_en | Whether DEST is fp32; must match the init call                 | bool | true, false      | DST_ACCUM_MODE |
+ *
+ * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
+ * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | idst        | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | vector_mode | Specifies the vector mode for computation (default: VectorMode::RC)        | VectorMode | Subject to specific hardware/kernel limits            | False    |
+ */
+// clang-format on
+template <int iterations = 8, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void exp_nonpositive_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_exponential_nonpositive,
+        (is_fp32_dest_acc_en, iterations),
+        idst,
+        vector_mode));
+}
+
 #ifndef ARCH_QUASAR
 
 /**
