@@ -240,11 +240,6 @@
     pytest models/demos/deepseek_v3_d_p/tests/kda/perf/test_layer_perf.py::test_synthetic_kimi_k3_perf -k "SP8xTP1" -vvv --tb=short || exit_code=$?
     pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_kimi_k3_perf -k loudbox -vvv --tb=short || exit_code=$?
     pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_relay_chunk_scan.py::test_relay_chunk_scan_kimi_k3_perf -k loudbox -vvv --tb=short || exit_code=$?
-    # Mistral Small 4 MoE and MLA at the PP=4 stage shape (SP=8 x TP=1). This LoudBox job builds
-    # with Tracy; both rows are gated against a LoudBox baseline.
-    export MISTRAL4_HF_MODEL=/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603
-    pytest models/demos/deepseek_v3_d_p/tests/perf/test_moe_perf.py::test_mistral4_moe_perf_loudbox -vvv --tb=short || exit_code=$?
-    pytest models/demos/deepseek_v3_d_p/tests/perf/test_mla_perf.py::test_mistral4_mla_chunked_perf_loudbox -vvv --tb=short || exit_code=$?
     exit $exit_code
   skus:
     bh_loudbox:

@@ -75,7 +75,7 @@ void FreeListOpt::init() {
 }
 
 std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bottom_up, DeviceAddr address_limit) {
-    DeviceAddr alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    DeviceAddr alloc_size = allocation_size(size_bytes);
 
     // Find the best free block by looking at the segregated free blocks, if we can find a block in it's size class
     // we can be confident that it's the best block to allocate from. Else, look at the next size class. However the
@@ -117,7 +117,7 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
 
 std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_start_address, DeviceAddr size_bytes) {
     // Nothing we can do but scan the free list
-    size_t alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    size_t alloc_size = allocation_size(size_bytes);
     std::optional<size_t> target_block_index;
     DeviceAddr start_address = absolute_start_address - offset_bytes_;
     for (size_t i = 0; i < block_address_.size(); i++) {
@@ -258,7 +258,7 @@ void FreeListOpt::deallocate(DeviceAddr absolute_address) {
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> FreeListOpt::available_addresses(DeviceAddr size_bytes) const {
-    size_t alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    size_t alloc_size = allocation_size(size_bytes);
     size_t size_segregated_index = size_classes_.class_of(alloc_size);
     std::vector<std::pair<DeviceAddr, DeviceAddr>> addresses;
 

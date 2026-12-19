@@ -88,8 +88,8 @@ public:
     void add_flow(const HostRdmaFlow& flow) { flows_.push_back(flow); }
     bool has_flows() const { return !flows_.empty(); }
 
-    // Starts the host_rdma service on every chip a flow sends from, each on a one-chip submesh of `mesh_device`. Call
-    // with the fabric up and before the test's programs are launched. Does nothing without flows.
+    // Starts one service per local chip of `mesh_device`. Does nothing without host RDMA flows.
+    // Call with the fabric up and before launching the test's programs.
     void start_services(tt_metal::distributed::MeshDevice& mesh_device);
 
     // Returns once every request of every flow has completed, then stops the services. Does nothing without flows.
@@ -100,7 +100,6 @@ public:
 
 private:
     struct Service {
-        std::shared_ptr<tt_metal::distributed::MeshDevice> submesh;
         std::shared_ptr<host_rdma::HostRdmaService> service;
     };
 
