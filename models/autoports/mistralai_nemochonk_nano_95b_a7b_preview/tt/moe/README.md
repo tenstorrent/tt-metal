@@ -379,8 +379,8 @@ In-step trace (b1t0 default vs b1t1 RED2 + NC1=12; medians over 28 programs x 4 
 start 4.9 -> 4.2 us (stats 2.8 -> 2.3, norm 1.5 -> 1.3). NC1=12 puts the combine 0.6 us later (combine BRISC done
 66.5 -> 67.1), which offsets most of it in that run. RED2 is bit-identical: the kt=24 K-block keeps the 24 kt=1
 calls' accumulation order, and rs in the norm passes gives the same fp32 values as the rs pack round trip. Its
-whole-step gain (-0.019 ms, -0.7 us/program) is at the low end of the -0.8..-1.5 expected, because the norm passes
-were not the RS pass's cost: the pass removed was ~0.2 us. A.2 by fewer combine cores fails: per-core combine work
+whole-step gain (-0.019 ms, -0.7 us/program) is at the low end of the -0.8..-1.5 expected, because the rs pass it
+removes cost only ~0.2 us and the single kt=24 matmul saves ~0.5 us of the stats. A.2 by fewer combine cores fails: per-core combine work
 grows faster than the send shrinks.
 
 Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = ~0.3 ms/step), bounded before building:
