@@ -1,4 +1,4 @@
-STATUS: current item: bit-identical speed work (P4 all-reduce over both links, GEMMA4_P4_2LINK) | started at: 2026-12-19T12:40Z | next item: final REPORT pass (hours, cost, versions, known limits) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: final REPORT pass (hours, cost, versions, README) | started at: 2026-12-19T14:30Z | next item: remaining budget: prefill GeGLU / all-reduce study if a bounded gain shows | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -280,6 +280,14 @@ port cannot close: the user simulator is the served 12B model with thinking off,
 needs the simulator to operate its phone tools, and the triage above finds it most often off its scenario there);
 and the NL-assertion / env-interface judges are the served model. Served speed during it: 8.9 requests running on
 average, 322 tok/s total, 38.6 tok/s per running request, 0 preemptions, 0 of 213,281 steps sampled on the host.
+
+Simulator effect (telecom only, 96b98b62468 = 5ddf6fcc40a's model code, thinking kept, the user simulator with thinking
+ON; `evals/results/tau2_20261219T132039.json`): 29.8% (34/114) [22.2, 38.8] vs 18.4% and 23.7% with the simulator's
+thinking off; card 54.4. A more capable simulator moves telecom by +6 to +11 points with the same agent, so the
+simulator is a large part of the telecom gap; the rest stays unexplained by this setup (tau2's own simulator, GPT-4.1,
+was not available). Failures still end on the user's phone state (74 of 80 by env assertions); 5 runs hit tau2's error
+limit; scan: 3 thinking loops at the 16384 cap, no garbled text. Served: 38.7 tok/s per running request, prefill 17.3%
+of the window (3632 calls, 2.3% with more than one row), 0 preemptions, 0 host-sampled steps.
 
 Where served time goes in an agentic eval (tau2 airline, 50 tasks, 96b98b62468 with the adapter's prefill counters;
 `logs/server_pfacc.log`, score 58.0% here, one sample): of 951 s, prefill calls take 133 s (14.0%; 887 calls, 740
