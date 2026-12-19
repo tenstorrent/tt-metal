@@ -208,6 +208,7 @@ Setup vs card and every known difference: `evals/README.md` (thinking on, t=1.0 
 | GPQA-10 (short, regression check) | 0c011a21318 | 70.0% (7/10) | [39.7, 89.2] | 78.8 | 647 s | | no cap hits or missing answers (`evals/results/gpqa10_20261218T183740.json`) |
 | GPQA-198 (Diamond) | 9be19eb4e36 | 69.7% (138/198) | [63.0, 75.7] | 78.8 | 4969 s (1.38 h) | 2.56 M out; median 11.7K, p90 21.7K per reply | 6 replies hit the 32768 cap without an answer (1 degenerate "re-re-re" loop, 5 unfinished reasoning); by domain: physics 89.5% (77/86), chemistry 52.7% (49/93), biology 63.2% (12/19) |
 
+| tau2 (base split, 3 domains, 278 tasks) | 6990f49266a | 45.9 (mean of domains) | [39.9, 51.9] | 69.0 | 5906 s (1.64 h) | 1.92 M out, 41.6 M prompt (90.2% from the prefix cache) | airline 64.0% (32/50) [50.1, 75.9] vs 75.0; retail 50.0% (57/114) [41.0, 59.0] vs 77.6; telecom 23.7% (27/114) [16.8, 32.3] vs 54.4; 0 infrastructure errors; 1 reply garbled by a serving defect (fixed in d4e7c61fb8f, below), 3 replies looping in thinking at the 16384 cap (telecom) |
 GPQA-198 is below the card outside its interval. Triage (accuracy skill: failures + controls, TT vs fp32 teacher-forced
 on the served replies; `reference/replay_ref.py` + `SA_REPLAY` in `tests/test_served_accuracy.py`, adapter path,
 256-row windows):
@@ -226,6 +227,37 @@ probability: the failures are the model's own (sampled at T=1), not the serving 
 the setup (prompt and choice order, 32768-token cap: counting all 6 capped replies as correct would give 72.7%, one
 sample per question; Google's harness is not published). Served speed during the eval: ~590 tok/s total at 16 running requests (server log), i.e. ~37 tok/s per user
 at contexts of ~5-20K.
+
+
+tau2 at 6990f49266a (`evals/results/tau2_20261219T071956.json`; user simulator and judges = the served model, thinking
+of earlier tool-call turns not sent back; `evals/README.md`): below the card in retail and telecom, outside the
+intervals; airline inside. Reading the replies:
+- `evals/scan.py`: 4377 agent and user replies; 4 flagged, all telecom: 3 loops inside thinking that hit the 16384 cap
+  ("I'll use the JSON. Actually, I'll use the text..."), and 1 garbled from its first token ("H-hey, I'm sorry ...
+  Let's'll work on ... I'e'll first identify ... I'm first first first ..."). That one is a serving defect. It is the
+  2nd telecom request: it had 6912 cached tokens while the 1st request's 7113-token prompt (two 4096-token chunks)
+  still had its 2nd chunk uncomputed. vLLM marks a chunk's blocks as prefix-cache hits when it schedules the chunk,
+  so both rows ran in one prefill call. The adapter ran rows in the plugin's batch-slot order, so the reader ran
+  before the writer and read stale KV for positions 4096-6912. It is the only one of 278 first agent replies with no
+  thinking. Airline's and retail's first prompts (3923 and 4476 tokens) were computed in one step, and their first
+  replies are clean. Fixed in d4e7c61fb8f: rows of one call run in ascending start position. A reader's start is
+  past every block it shares, so it is greater than the writer's start. `tests/test_adapter.py` 4c reproduces the
+  defect (slot order) and checks the fix (start order). The hazard needs two requests with the same uncomputed
+  prefix scheduled together: in these evals, the start of a tau2 domain. It cost at most 1 telecom task (0.9 points).
+- Failure triage by a fresh-context reader of 16 random failures (4 airline, 6 retail, 6 telecom; transcripts in
+  `logs/tau2_triage/`): user simulator off its scenario 7 (telecom 4 of 6: it narrates phone actions without calling
+  the phone tools, or reports a status it never checked); agent reasoning errors 5 (hallucinated completions,
+  miscounts, misread tool output); agent policy errors 4 (needless transfers, missing actions); grader 0; garbled 0.
+  Telecom also fails through the env assertions (86 of 87 failures: the user's phone state at the end), which depend
+  on the simulator using its tools.
+- 158 of 2030 telecom agent replies carry reasoning-like text in the content ("Wait, I should verify which line ...")
+  after a tool result. The thinking of earlier tool-call turns is not in the history, and the card keeps it. Since
+  fef5265782d the tau2 runner sends it back (`--preserve-thinking on`, the default). Checked: the served prompt then
+  has the `<|channel>thought` block for the tool-call turns of the current step (98 -> 110 tokens on a probe).
+Served speed during tau2 (`evals/accounting.py`): 8.7 requests running on average (max 10), 329 tok/s generated in
+total, 40.2 tok/s per running request, 90.2% of 41.6 M prompt tokens from the prefix cache, 0 preemptions, 231,588
+decode steps with 0 sampled on the host. tau2 keeps at most 10 requests in flight at concurrency 16: the user
+simulator's turn alternates with the agent's.
 
 P2 (tt/fused/attn.py, kernels tt/kernels/at_*): items (user, kv head, split), a fixed number of splits per layer kind
 (sliding 4, global 32) whose bounds depend only on the user's position, a flash partial per split (q rows as [16,32]
