@@ -1,0 +1,24 @@
+# Broadcast datacopy of a 16-bit operand with unpack_to_dest set. Only a 32-bit operand unpacks to Dst,
+# so this one takes the SrcB broadcast path and _llk_unpack_A_ must give its L1 address to unpacker B.
+supported_archs: ["wormhole", "blackhole"]
+dest_acc: false
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16_b}
+  - {name: col_out, dims: [32, 32], format: Float16_b}
+  - {name: row_out, dims: [32, 32], format: Float16_b}
+  - {name: scalar_out, dims: [32, 32], format: Float16_b}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, broadcast_type: COL, unpack_to_dest: true}
+    pack:
+      - {output: col_out, packer: Packer}
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, broadcast_type: ROW, unpack_to_dest: true}
+    pack:
+      - {output: row_out, packer: Packer}
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, broadcast_type: SCALAR, unpack_to_dest: true}
+    pack:
+      - {output: scalar_out, packer: Packer}
