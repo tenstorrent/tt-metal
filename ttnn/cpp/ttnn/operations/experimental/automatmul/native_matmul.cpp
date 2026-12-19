@@ -672,13 +672,13 @@ Tensor matmul(
             t1.get_height() != 32 || t1.get_width() != 32 || t2.get_height() != 32 || t2.get_width() != 32 ||
             sharded(a.memory_config()) || sharded(a2->memory_config()) ||
             a.memory_config().buffer_type() != a2->memory_config().buffer_type() || a.dtype() != a2->dtype() ||
-            shape[-1] % 32 != 0 || shape[-1] == 0 || s2[-1] == 0) {
+            shape[-1] == 0 || s2[-1] == 0) {
             refuse("a two-tensor input (concatenated over K) is read in place as two interleaved 32x32-tile tensors in "
-                   "one buffer type and dtype, with the same leading dims and rows, the first tensor's K a multiple of "
-                   "32; with one weight matrix, no transpose_a, in0_column_offset or fused addcmul");
+                   "one buffer type and dtype, with the same leading dims and rows (each on its own "
+                   "padded tiles); with one weight matrix, no transpose_a, in0_column_offset or fused addcmul");
         }
-        kspl = shape[-1] / 32;
-        a_K = shape[-1] + s2[-1];
+        kspl = (shape[-1] + 31) / 32;  // (each tensor on its own padded tiles, as tt-metal's fused concat)
+        a_K = kspl * 32 + (s2[-1] + 31) / 32 * 32;
         if (kspl >= layout->Kt) {
             refuse("a two-tensor input's first tensor spans the whole K (" + std::to_string(shape[-1]) + ")");
         }

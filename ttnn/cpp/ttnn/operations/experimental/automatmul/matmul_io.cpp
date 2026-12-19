@@ -319,18 +319,21 @@ Tensor io_impl(
             refuse("a two-tensor input (concatenated over K) is read in place as two interleaved (DRAM or L1) TILE "
                    "tensors in 32x32 tiles, in one buffer type and one float dtype, with the same leading dims and M");
         }
-        if (s1[-1] % 32 != 0 || s1[-1] == 0 || s2[-1] == 0) {
-            refuse("a two-tensor input's first tensor must end on a tile boundary (its K = " + std::to_string(s1[-1]) +
-                   " is not a multiple of 32), as the second tensor's K starts a new tile");
+        if (s1[-1] == 0 || s2[-1] == 0) {
+            refuse("a two-tensor input's tensors must both hold K columns");
         }
         if (transpose_a || coff.has_value() || tern.has_value() || layout->batch > 1 ||
             (activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)))) {
             refuse("a two-tensor input is not served with transpose_a, in0_column_offset, the fused addcmul, a batched "
                    "or sparse weight, or SwiGLU");
         }
-        if ((s1[-1] + s2[-1] + 31) / 32 * 32 != layout->K) {
-            refuse("a two-tensor input's K = " + std::to_string(s1[-1]) + " + " + std::to_string(s2[-1]) +
-                   " does not match weight K = " + std::to_string(layout->K));
+        // (as tt-metal's fused concat: each tensor on its own padded tiles, prefix_padded_K + suffix_padded_K = the
+        // weight's K, the weight padded per segment, prepare_weight_for_concatenated_input; a prefix K that is not a
+        // multiple of 32 reads its zero-padded last tile against the weight's zero rows)
+        if ((s1[-1] + 31) / 32 * 32 + (s2[-1] + 31) / 32 * 32 != layout->K) {
+            refuse("a two-tensor input's padded K = " + std::to_string((s1[-1] + 31) / 32 * 32) + " + " +
+                   std::to_string((s2[-1] + 31) / 32 * 32) + " does not match weight K = " + std::to_string(layout->K) +
+                   " (each tensor on its own tiles, the weight padded per segment, as tt-metal's fused concat)");
         }
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {

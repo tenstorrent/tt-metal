@@ -309,10 +309,39 @@ def test_rs_two_tensor(mesh_device, device_params, axis, S, Kp):
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("S", [256, 1024])
+def test_rs_two_tensor_unaligned(mesh_device, device_params, axis, S):
+    """a prefix K that is not whole tiles (400 + 624 of 1024), as tt-metal's fused concat takes it: each tensor on its
+    own padded tiles, the weight padded per segment (prepare_weight_for_concatenated_input's layout: [W[:400], 16 zero
+    rows, W[400:], 16 zero rows], K 1056); read in place by the 2D program, no concat"""
+    n = ngroups(axis)[1]
+    Kr, N, Kp = 1024, 4096, 400
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+
+    def seg(w):
+        return torch.cat([w[:Kp], torch.zeros(416 - Kp, N), w[Kp:], torch.zeros(640 - (Kr - Kp), N)], dim=0)
+    wt = ttnn_weight(mesh_device, axis, [seg(w) for w in Ws], "bf8")
+    Wp = {rank_of(axis, e): t.reshape(1056, N) for e, t in enumerate(device_rounded(wt))}
+    Wr = {r: torch.cat([w[:Kp], w[416:416 + Kr - Kp]], dim=0) for r, w in Wp.items()}  # the device's W, unpadded
+    xp, xps = group_x(mesh_device, axis, S, Kp, seed=1)
+    xq, xqs = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
+    xs = [torch.cat([xps[d], xqs[d]], dim=-1) for d in range(R * C)]
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async([xp, xq], wt, 3, None, ttnn.CoreCoord(0, 8),
+                                                               cluster_axis=axis)
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)], 0.998, "mm two-tensor unaligned")
+    check(rs, lambda d: rs_ref(axis, xs, Wr, d), 0.998, "rs two-tensor unaligned")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("case", ["unaligned", "sharded", "three"])
 def test_rs_two_tensor_refused(mesh_device, device_params, axis, case):
     """what the in-place two-tensor read does not take is refused (ValueError) before anything runs: a prefix whose K is
-    not whole tiles (the suffix's K starts a new tile), a sharded prefix, more than two tensors"""
+    not whole tiles against a weight not padded per segment (tt-metal refuses it too: prefix_padded_K +
+    suffix_padded_K must equal the weight's K), a height-sharded prefix, more than two tensors"""
     n = ngroups(axis)[1]
     S, Kr, N = 256, 1024, 4096
     torch.manual_seed(0)
