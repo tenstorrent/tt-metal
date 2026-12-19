@@ -12,6 +12,7 @@
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
 #include "ring_attention_all_gather_metadata.hpp"
+#include "ring_attention_input_page_sizes.hpp"
 #include "ring_attention_rank_mapping.hpp"
 #include "ring_attention_prefetch_utils.hpp"
 #include <algorithm>
@@ -27,7 +28,7 @@ enum CompileTimeArg : uint32_t {
     kMyTransportRank,
     kCbOutputId,
     kPacketSizeInPages,
-    kInputTensorPageSize,
+    kCbPageSize,
     kNumTargetsForwardDirection,
     kNumTargetsBackwardDirection,
     kTopology,
@@ -56,7 +57,8 @@ enum CompileTimeArg : uint32_t {
 uint32_t my_transport_rank;  // common arg 0
 constexpr uint32_t cb_output_id = get_compile_time_arg_val(kCbOutputId);
 constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(kPacketSizeInPages);
-constexpr uint32_t input_tensor_page_size = get_compile_time_arg_val(kInputTensorPageSize);
+// Largest input page size. Input i's own page size is compile-time arg kNumFixedCompileTimeArgs + i.
+constexpr uint32_t cb_page_size = get_compile_time_arg_val(kCbPageSize);
 uint32_t num_targets_forward_direction;   // common arg 1
 uint32_t num_targets_backward_direction;  // common arg 2
 constexpr Topology topology = static_cast<Topology>(get_compile_time_arg_val(kTopology));
@@ -90,8 +92,36 @@ static_assert(
 // CB depth must be >= 2 * prefetch_packets * packet_size_in_pages (see program_factory cb_num_pages).
 constexpr uint32_t prefetch_packets = get_compile_time_arg_val(kPrefetchPackets);
 
+template <typename Fn>
+FORCE_INLINE void with_input_page_size(uint32_t input_idx, Fn&& fn) {
+    ring_attention_all_gather::with_input_page_size<kNumFixedCompileTimeArgs, num_inputs>(input_idx, fn);
+}
+
+template <typename Accessor, typename PageIdFn>
+FORCE_INLINE void prefetch_input_tiles(
+    uint32_t input_idx,
+    const Noc& noc,
+    CircularBuffer& cb_output,
+    uint32_t& tiles_read,
+    uint32_t tiles_to_read,
+    uint32_t cb_fifo_limit,
+    uint32_t cb_fifo_size,
+    const Accessor& accessor,
+    PageIdFn&& next_page_id) {
+    with_input_page_size(input_idx, [&](auto page_size) {
+        prefetch_batch_read_tiles<
+            decltype(page_size)::value,
+            packet_size_in_pages,
+            prefetch_packets,
+            contig_pages_advanced,
+            cb_page_size>(
+            noc, cb_output, tiles_read, tiles_to_read, cb_fifo_limit, cb_fifo_size, accessor, next_page_id);
+    });
+}
+
 template <bool physically_contiguous, typename Accessor>
 FORCE_INLINE void prefetch_bank_owned_slices(
+    uint32_t input_idx,
     const Noc& noc,
     CircularBuffer& cb_output,
     uint32_t cb_fifo_limit,
@@ -109,23 +139,27 @@ FORCE_INLINE void prefetch_bank_owned_slices(
         schedule.next_packet(first_page_offset, pages_to_read);
         return accessor_page_base + first_page_offset;
     };
-    if constexpr (physically_contiguous) {
-        prefetch_batch_read_physically_contiguous_packets<
-            input_tensor_page_size,
-            packet_size_in_pages,
-            prefetch_packets>(
-            noc, cb_output, schedule.packets_remaining, cb_fifo_limit, cb_fifo_size, accessor, next_packet);
-    } else {
-        prefetch_batch_read_packets<input_tensor_page_size, packet_size_in_pages, prefetch_packets>(
-            noc,
-            cb_output,
-            schedule.packets_remaining,
-            cb_fifo_limit,
-            cb_fifo_size,
-            accessor,
-            next_packet,
-            [](uint32_t first_page_id, uint32_t page) { return first_page_id + page * num_dram_banks; });
-    }
+    with_input_page_size(input_idx, [&](auto page_size) {
+        constexpr uint32_t input_page_size = decltype(page_size)::value;
+        if constexpr (physically_contiguous) {
+            prefetch_batch_read_physically_contiguous_packets<
+                input_page_size,
+                packet_size_in_pages,
+                prefetch_packets,
+                cb_page_size>(
+                noc, cb_output, schedule.packets_remaining, cb_fifo_limit, cb_fifo_size, accessor, next_packet);
+        } else {
+            prefetch_batch_read_packets<input_page_size, packet_size_in_pages, prefetch_packets, cb_page_size>(
+                noc,
+                cb_output,
+                schedule.packets_remaining,
+                cb_fifo_limit,
+                cb_fifo_size,
+                accessor,
+                next_packet,
+                [](uint32_t first_page_id, uint32_t page) { return first_page_id + page * num_dram_banks; });
+        }
+    });
 }
 
 void kernel_main() {
@@ -269,6 +303,7 @@ void kernel_main() {
                     const uint32_t first_pages = ring_attention_all_gather::midpoint_prefix_pages(
                         input_valid_pages[input_idx], input_tensor_Wt[input_idx]);
                     prefetch_bank_owned_slices<false>(
+                        input_idx,
                         noc_obj,
                         cb_output,
                         cb_fifo_limit,
@@ -280,6 +315,7 @@ void kernel_main() {
                         worker_link[input_idx],
                         num_links);
                     prefetch_bank_owned_slices<false>(
+                        input_idx,
                         noc_obj,
                         cb_output,
                         cb_fifo_limit,
@@ -292,6 +328,7 @@ void kernel_main() {
                         num_links);
                 } else {
                     prefetch_bank_owned_slices<false>(
+                        input_idx,
                         noc_obj,
                         cb_output,
                         cb_fifo_limit,
@@ -310,11 +347,8 @@ void kernel_main() {
             uint32_t tiles_read = input_tile_id_start[input_idx];
             uint32_t tiles_to_read = input_tile_id_end[input_idx];
             for (uint32_t bh_idx = 0; bh_idx < input_batch_head_count[input_idx]; bh_idx++) {
-                prefetch_batch_read_tiles<
-                    input_tensor_page_size,
-                    packet_size_in_pages,
-                    prefetch_packets,
-                    contig_pages_advanced>(
+                prefetch_input_tiles(
+                    input_idx,
                     noc_obj,
                     cb_output,
                     tiles_read,
@@ -432,6 +466,7 @@ void kernel_main() {
                             const uint32_t first_pages = ring_attention_all_gather::midpoint_prefix_pages(
                                 input_valid_pages[input_idx], input_tensor_Wt[input_idx]);
                             prefetch_bank_owned_slices<true>(
+                                input_idx,
                                 noc_obj,
                                 cb_output,
                                 cb_fifo_limit,
@@ -443,6 +478,7 @@ void kernel_main() {
                                 first_bank,
                                 bank_stride);
                             prefetch_bank_owned_slices<true>(
+                                input_idx,
                                 noc_obj,
                                 cb_output,
                                 cb_fifo_limit,
@@ -455,6 +491,7 @@ void kernel_main() {
                                 bank_stride);
                         } else {
                             prefetch_bank_owned_slices<true>(
+                                input_idx,
                                 noc_obj,
                                 cb_output,
                                 cb_fifo_limit,
@@ -495,11 +532,8 @@ void kernel_main() {
                         output_tile_id_start = sender_tensor_rank * input_pages_per_batch_head;
                     }
                     for (uint32_t bh_idx = 0; bh_idx < input_batch_head_count[input_idx]; bh_idx++) {
-                        prefetch_batch_read_tiles<
-                            input_tensor_page_size,
-                            packet_size_in_pages,
-                            prefetch_packets,
-                            contig_pages_advanced>(
+                        prefetch_input_tiles(
+                            input_idx,
                             noc_obj,
                             cb_output,
                             tiles_read,
