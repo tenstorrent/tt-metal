@@ -120,6 +120,7 @@ class DSA:
     quick_pull = False
     score_ahead = 0
     short_packet = False
+    feed_ahead = False
     pack_blend = False
     fold_mask = False
     relay_prefetch = False
@@ -349,6 +350,7 @@ class DSA:
                     quick_pull=self.quick_pull,
                     score_ahead=self.score_ahead,
                     short_packet=self.short_packet,
+                    feed_ahead=self.feed_ahead,
                     pack_blend=self.pack_blend,
                     fold_mask=self.fold_mask,
                     relay_prefetch=self.relay_prefetch,

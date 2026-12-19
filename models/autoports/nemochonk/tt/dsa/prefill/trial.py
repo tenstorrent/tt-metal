@@ -109,6 +109,7 @@ def main():
         "twin_pack",
         "quick_pull",
         "short_packet",
+        "feed_ahead",
         "pack_blend",
         "fold_mask",
         "relay_prefetch",

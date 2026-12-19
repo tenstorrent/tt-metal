@@ -209,6 +209,7 @@ def bind(
     screen_rows=False,
     overlay=None,
     chain_relay=False,
+    feed_ahead=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -291,6 +292,9 @@ def bind(
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
+    if feed_ahead:
+        assert relay_ring and ring_pairs == 3 and shared_tiles
+        assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
     if quick_pull or short_packet or score_ahead or relay_depth != 1:
         assert relay_depth in (1, 3)
         assert mask_pairs and peer_signals and lookahead and prefetch_index
@@ -1196,6 +1200,8 @@ def bind(
             defines.append(("NEMO_SCORE_AHEAD", str(score_ahead)))
         if quick_pull and name == "read.cpp":
             defines.append(("NEMO_QUICK_PULL", "1"))
+        if feed_ahead and name == "shared_fetch.cpp":
+            defines.append(("NEMO_FEED_AHEAD", "1"))
         if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):
             defines.append(("NEMO_SHORT_PACKET", "1"))
         if fold_mask and name == "compute.cpp":

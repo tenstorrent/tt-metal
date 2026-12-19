@@ -2559,3 +2559,35 @@ Time seven T4096 prefixes through `check_windows --paired-chain`
 against three-block credits. Check rolling W1/W2 separately with
 `--roll-six 16`. The profiler's ring-group count now refers to six
 pages and broadcast time covers the first unicast only.
+
+## Pipelining loader reads
+
+`--feed-ahead` changes only shared_fetch.cpp. Split the existing
+48-tile SOURCE_RM into three four-page groups. Two tagged reads may
+overlap while TRISC tilizes the preceding four pages. Count the
+in-flight group against the free space and publish each group only
+after the tagged barrier. Drain the last group before the W2 handoff.
+The index cache uses 256-byte interleaved rows in eight DRAM banks.
+An aligned 32-row index advances each bank by index × 32 bytes.
+The eight bank routes can therefore be cached at kernel entry.
+The tilizer and peer transport keep the same BF16 data layout and
+the same ordering, including a final two-page group.
+
+In replay 1797671809 the mean non-credit cost on shard 2 was
+740 cycles/page, including broadcast and notification. A feeder
+bottleneck at that level would cap the chain model with PACK near
+5.1 µs/query. A feeder capable of 450 cycles/page gives a modeled
+4.20–4.55 µs/query. Actual DRAM stalls and the degree of overlap
+require device measurements. Use the same eight replay commands with
+`--feed-ahead` for either the three-block relay or the unicast chain.
+`check_windows --paired-feed` toggles only the feeder. Include the
+ordinary seven prefixes and a separate 7680-entry check with explicit
+`--refine` through prefix 241664. Keep rolling tests on the larger table.
+
+A CPU simulation with reordered tags covered all 480 aligned T512
+windows of the 240K pool on six shards and 192 additional cases. It
+verified 415324 batches, including 332017 with overlapping transfers.
+A further 1070 skewed cases at 32800 entries checked 268363 batches.
+Both NoCs compiled offline with 30720-byte and 131200-byte tables,
+including the W2 transition. The disabled feeder objects were
+byte-identical. Device accuracy, fit, liveness and timing remain open.

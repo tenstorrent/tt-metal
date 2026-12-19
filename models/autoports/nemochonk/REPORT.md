@@ -1,4 +1,4 @@
-Current item: Hold the FP32 prompt update in destination registers | Started 2026-12-19T09:49:32Z | Next: Check short expert streams and feeder overlap | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Overlap shared index reads with tiling and measure million-profile L1 | Started 2026-12-19T09:51:47Z | Next: Compare stripped single-user overlap schedules | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2265,3 +2265,11 @@ Six disjoint chains, 16 readers per loader. Send six pages per group along adjac
 9adaf878658, 385 + 8 CPU checks. 1797673408 (.0424 h) FP32 compute and cross-program residuals, extended pool. All 2770 cold/restored logits identical across the two admissions. Mean/p95 KL and top-1 for the complete 720-token tool reply .001923/.009767/98.61% pass vs .001965/.010138/98.33% control. However the 128-token tool continuation remains outside .003/.010 at .004714/.025123/98.44%. Truncated stagger .215582/.887531/90.86% still fails, and agent_33811 .002204/.010655/98.83% misses p95. Short .001399/.005161/99.44%, long .001732/.005366/98.13%. DRAM free 504043520 B, down 216 MiB. Worst L1 remaining 3456 B. No default change. Separate compute-only trial will isolate storage.
 
 Next reuse the four-tile destination across rank sum and all three gated residual writes. Saves a store/reload and register transfers, estimated 2–9 ms per 4096 under unchanged arithmetic. Exact comparison against 1797673408 required. Budget .04 h integration plus .10 h two device runs.
+
+#### 09:51 UTC • Index loader lookahead
+
+4c378c40df5, 385 + 8 checks. 1797673660 (.0339 h) T128 expert stack, 140 matching layer snapshots. Versus bracketing tail16-third, route-five-both wins 27/28, .955 ms saved. Dot-five wins 28/28, 1.015 ms. Dot-five-all wins 26/28, 1.086 ms. Warm control order fixed, await full-prompt comparison. 1797673783 (.0042 h) exact packets all four chips, two lengths. Scalar 692–697 cycles/page, twin PACK 411.53, K row 424.29, two-key 397.80 or 479.51 including transitions. Even with no overlap a 14-cycle difference saves at most .43 s per 1M, first test PACK with existing layout and live data. 1797673799 (.0153 h) T4096 GDP L2 direct8lead8/16/24/8 3750.0/3754.8/3769.1/3741.4 µs. No gain.
+
+Feeder estimate .70 h development, actual .09 h + .028 h memory audit. A loader with 740 cycles per page could limit the chain to about 5.1 µs per query, versus 4.20–4.55 with 450 cycles. Pipeline two tagged bank reads within the existing SOURCE_RM allocation, then fence before each publication. 415324 simulated batches. Budget .04 h integration plus .14 h first real comparison and capacity check. B16 has 783744 B available. Old path at depth one uses 739328 B, depth three at lead 24 PACK requires 915456 B and chain PACK 1030144 B. Measure single-user before considering them for integration.
+
+Parallel estimate 2–4 agent h to target .05–.15 ms/step inside single-user sparse attention at 32768.

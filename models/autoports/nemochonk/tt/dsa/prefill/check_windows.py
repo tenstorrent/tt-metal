@@ -134,6 +134,7 @@ def check(mesh, ckpt, args):
             pair.stage.quick_pull = False
             pair.stage.score_ahead = 0
             pair.stage.short_packet = False
+            pair.stage.feed_ahead = False
             pair.stage.pack_blend = False
             pair.stage.fold_mask = False
             pair.stage.relay_prefetch = False
@@ -262,6 +263,9 @@ def check(mesh, ckpt, args):
     if args.paired_depth:
         with patch.object(DSA, "relay_depth", 1):
             sibling.append(setup(rows, False))
+    if args.paired_feed:
+        with patch.object(DSA, "feed_ahead", False):
+            sibling.append(setup(rows, False))
     if args.paired_kv_phase:
         assert not kv_format.KV_PHASE
         with patch.object(kv_format, "KV_PHASE", True):
@@ -362,6 +366,7 @@ def check(mesh, ckpt, args):
                 or args.paired_bins
                 or args.paired_pilot
                 or args.paired_kv_phase
+                or args.paired_feed
                 or args.paired_depth
                 or args.paired_chain
                 or args.paired_fold
@@ -421,6 +426,7 @@ def check(mesh, ckpt, args):
                             or args.paired_bins
                             or args.paired_pilot
                             or args.paired_kv_phase
+                            or args.paired_feed
                             or args.paired_depth
                             or args.paired_chain
                             or args.paired_fold
@@ -478,6 +484,8 @@ def check(mesh, ckpt, args):
                 )
             elif args.paired_chain:
                 tests.append(("three-block relay", rows))
+            elif args.paired_feed:
+                tests.append(("ordinary loader", rows))
             elif args.paired_depth:
                 tests.append(("single-block credits", rows))
             elif args.paired_first:
@@ -604,7 +612,21 @@ def main():
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
     p.add_argument("--paired-chain", action="store_true", help="Time the three-block relay beside the chain")
+    p.add_argument("--paired-feed", action="store_true", help="Compare tagged feeder reads to the ordinary loader")
     args = p.parse_args()
+    if args.paired_feed and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.feed_ahead
+        or DSA.long_shards != 6
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_feed")
+    ):
+        p.error("--paired-feed requires --feed-ahead on six-shard BF16 T4096 without other probes")
     if DSA.chain_relay and args.paired_ahead:
         p.error("--chain-relay needs --score-ahead 24 on both sides")
     if args.paired_chain and (
