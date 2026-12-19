@@ -499,7 +499,8 @@ constexpr uint32_t kSdpaMmsDiag = SDPA_MMS_DIAG;
 #else
 constexpr uint32_t kSdpaMmsDiag = 0;
 #endif
-constexpr bool kSdpaFixedMaxPackSums = !kSdpaFixedMaxMatmulSums || kSdpaMmsDiag != 0;
+// 3 = the matmul sums one row at a time (rt_dim 1: the matmul reuses srcB, like P@V), no pack-thread sums.
+constexpr bool kSdpaFixedMaxPackSums = !kSdpaFixedMaxMatmulSums || kSdpaMmsDiag == 1 || kSdpaMmsDiag == 2;
 
 // SDPAProgramConfig::stream_scores (with interleave_pv): the score block is a FIFO of Q@K^T rows that each P@V row
 // group pops, so cb_qkt_im holds a few row groups instead of the whole Q chunk (host-sized, a multiple of both the
@@ -1320,8 +1321,29 @@ static void sdpa_inner_loop_step(
             // The row sums: P x the column of ones, accumulated over the K chunk in DEST, into the sum tiles at the
             // write pointer (column 0; the other columns are zero).
             CircularBuffer(cb_col_identity).wait_front(1);
-            sdpa_pv_mm_setup(cb_qkt_im, cb_col_identity, false, 1, fx_qktv_h, KT_stride);
-            if constexpr (kSdpaMmsDiag == 1) {
+            sdpa_pv_mm_setup(cb_qkt_im, cb_col_identity, false, 1, kSdpaMmsDiag == 3 ? 1 : fx_qktv_h, KT_stride);
+            if constexpr (kSdpaMmsDiag == 3) {
+                tile_regs_acquire();
+                for (uint32_t r = 0; r < fx_qktv_h; ++r) {
+                    for (uint32_t k = 0; k < active_Sk; ++k) {
+                        sdpa_matmul_block_no_mop(
+                            cb_qkt_im,
+                            cb_col_identity,
+                            (fx_stream ? 0 : g * fx_qktv_h * KT_stride) + r * KT_stride + k,
+                            0,
+                            r,
+                            false,
+                            1,
+                            1,
+                            KT_stride);
+                    }
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                configure_row_pack_width(cur.sum, 1);
+                pack_contiguous_rows_nocfg(cur.sum, 0, fx_qktv_h, 1, 0, 1);
+                tile_regs_release();
+            } else if constexpr (kSdpaMmsDiag == 1) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < active_Sk; ++k) {
                     sdpa_matmul_block_no_mop(

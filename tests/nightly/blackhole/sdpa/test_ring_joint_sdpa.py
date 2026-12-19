@@ -11425,7 +11425,7 @@ def test_mms_diag(fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q
     res = {}
     try:
         pack, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
-        for diag in ("0", "1", "2"):
+        for diag in os.environ.get("MMS_DIAGS", "0,3,1,2").split(","):
             for extra_name, extra in (("plain", {}), ("il", {"interleave_pv": True}),
                                       ("st", {"interleave_pv": True, "stream_scores": True})):  # fmt: skip
                 key = f"diag{diag}-{extra_name}"
