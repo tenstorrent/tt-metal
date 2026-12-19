@@ -197,7 +197,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             q.wait_front(vector_tiles);
             paired_probabilities(step, storage.get_write_ptr() << 4, crossing);
             meter.lap(6);
-            paired_values(step, storage.get_write_ptr() << 4);
+            paired_values(step, storage.get_write_ptr() << 4, crossing);
             meter.lap(7);
             continue;
         }

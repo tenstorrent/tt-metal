@@ -67,6 +67,41 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
     }
 #endif
 }
+#ifdef INK_SPLIT_PV
+// Separate the two FP16 fields written by SFPU exactly once. Publish
+// the independent high planes first, then the eight ordinary tiles for
+// the remaining three products.
+__attribute__((noinline)) inline void split_high_probability(
+    const uint32_t* __restrict__ src, uint16_t* __restrict__ pair, uint32_t* __restrict__ dst) {
+    constexpr unsigned vl = 8;
+    const auto columns = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
+    auto mask = [&](unsigned p) {
+        auto use = __riscv_vmseq_vx_u32m2_b16(columns, p / 2, vl);
+        return __riscv_vmerge_vxm_u32m2(__riscv_vmv_v_x_u32m2(0, vl), p % 2 ? 0xffff0000u : 65535u, use, vl);
+    };
+    const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
+    const auto e = mask(4), f = mask(5), g = mask(6), h = mask(7);
+#pragma GCC unroll 1
+    for (unsigned i = 0; i < 512; i += vl) {
+        auto bits = __riscv_vle32_v_u32m4(src + 2 * i, 2 * vl);
+        auto high = __riscv_vnsrl_wx_u16m2(bits, 16, 2 * vl);
+        __riscv_vse16_v_u16m2(pair + 2 * i, high, 2 * vl);
+        __riscv_vse16_v_u16m2(pair + 4096 + 2 * i, __riscv_vnsrl_wx_u16m2(bits, 0, 2 * vl), 2 * vl);
+        auto x = __riscv_vreinterpret_v_u16m2_u32m2(high);
+        auto put = [&](unsigned p, vuint32m2_t m) {
+            __riscv_vse32_v_u32m2(dst + i + p * 512, __riscv_vand_vv_u32m2(x, m, vl), vl);
+        };
+        put(0, a);
+        put(1, b);
+        put(2, c);
+        put(3, d);
+        put(4, e);
+        put(5, f);
+        put(6, g);
+        put(7, h);
+    }
+}
+#endif
 #ifdef INK_HEAD_PLANES
 // Narrow QK, relative and PV each consume at most three live rows,
 // in the top pair of faces. SDPA reads only those rows downstream.
@@ -200,11 +235,24 @@ inline void high_product(unsigned activation, unsigned weights) {
     }
 #endif
     DataflowBuffer planes(59);
-    [[maybe_unused]] auto source = DataflowBuffer(A).get_tile_address(activation);
+#ifdef INK_SPLIT_PV
+    constexpr unsigned input = A == 8 && !Transpose ? 19 : A;
+#else
+    constexpr unsigned input = A;
+#endif
+    [[maybe_unused]] auto source = DataflowBuffer(input).get_tile_address(activation);
     planes.reserve_back(8);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_SPLIT_PV
+    if constexpr (A == 8 && !Transpose) {
+        split_high_probability(
+            reinterpret_cast<const uint32_t*>(source),
+            reinterpret_cast<uint16_t*>(DataflowBuffer(A).get_write_ptr() << 4) + activation * 1024,
+            reinterpret_cast<uint32_t*>(planes.get_write_ptr() << 4));
+    } else
+#endif
 #ifdef INK_HEAD_PLANES
-    if constexpr (A == 18 || A == 25) {
+        if constexpr (A == 18 || A == 25) {
         split_heads_input(
             reinterpret_cast<const uint32_t*>(source), reinterpret_cast<uint32_t*>(planes.get_write_ptr() << 4));
     } else

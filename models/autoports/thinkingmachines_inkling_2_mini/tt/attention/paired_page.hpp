@@ -4,7 +4,36 @@
 #include "ordered_pv.hpp"
 #include "resident.hpp"
 
+#if (defined(INK_SPLIT_PV) || defined(INK_DEFER_STATS)) && (!defined(INK_CROSS_PAGES) || !defined(INK_FLOAT_CASTS))
+#error "Pipelined probability terms require all pages to use the tiled path"
+#endif
 namespace ink::attn::wide {
+#if defined(INK_DEFER_STATS) && defined(TRISC_PACK) && defined(__riscv_vector)
+__attribute__((noinline)) inline void delayed_statistics(unsigned step, unsigned address, unsigned crossing) {
+    auto& state = *reinterpret_cast<Ordered*>(address);
+    unsigned stripe = step % 32;
+    auto stats = reinterpret_cast<const uint32_t*>(DataflowBuffer(acc_b).get_tile_address(4));
+    for (unsigned i = 0; i < 32; ++i) {
+        auto peak = stats[tile_offset(i, 1)];
+        state.next[i] = peak;
+        state.peak[i][stripe] = peak;
+        auto mass = scalar_bits(query_sum(read(reinterpret_cast<const float*>(stats + tile_offset(i, 0)))));
+        if (step < 32) {
+            state.mass[i][stripe] = mass;
+        } else {
+            state.new_mass[i] = mass;
+        }
+    }
+    if (step >= 32) {
+        rescale_dense(state, stripe);
+        if (step == 32) {
+            for (unsigned i = 0; i < crossing; ++i) {
+                state.scale[i] = 0;
+            }
+        }
+    }
+}
+#endif
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
 inline void paired_probabilities(
@@ -104,11 +133,12 @@ inline void paired_probabilities(
     totals.wait_front(5);
     [[maybe_unused]] auto base = totals.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    auto output = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
-    auto raw = reinterpret_cast<const uint32_t*>(base);
-#ifdef INK_FLOAT_CASTS
+    [[maybe_unused]] auto output = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
+    [[maybe_unused]] auto raw = reinterpret_cast<const uint32_t*>(base);
+#if defined(INK_FLOAT_CASTS) && !defined(INK_SPLIT_PV)
     split_probability_words(raw, output);
 #endif
+#ifndef INK_DEFER_STATS
     auto stats = raw + 4096;
     for (unsigned i = 0; i < 32; ++i) {
         auto peak = stats[tile_offset(i, 1)];
@@ -137,18 +167,35 @@ inline void paired_probabilities(
 #endif
     }
 #endif
+#endif
+#ifndef INK_SPLIT_PV
     pr.push_back(vector_tiles);
+#endif
+#if !defined(INK_SPLIT_PV) && !defined(INK_DEFER_STATS)
     totals.pop_front(5);
+#endif
 }
 
-inline void paired_values(unsigned step, [[maybe_unused]] unsigned address) {
+inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing) {
     DataflowBuffer pr(masks), scales(max_a);
     const unsigned start = step % 32 * 4;
+#ifndef INK_SPLIT_PV
     pr.wait_front(vector_tiles);
+#endif
+#ifdef INK_DEFER_STATS
+    // Queue all PV terms. While MATH finishes the weighted values, PACK
+    // reduces the 32 page denominators and writes the rescaling column.
+    matmul_four<masks, values, 24, 4, false, true>();
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    delayed_statistics(step, address, crossing);
+#endif
+    if (step >= 32) {
+#else
     if (step < 32) {
         matmul_four<masks, values, 24, 4, false>(step);
     } else {
         matmul_four<masks, values, 24, 4, false, true>();
+#endif
         scales.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         auto& state = *reinterpret_cast<Ordered*>(address);
@@ -164,6 +211,10 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address) {
         scales.pop_front(1);
         update_stripe<0>(start);
         update_stripe<2>(start);
+#ifdef INK_DEFER_STATS
+    }
+    {
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (unsigned j = 0; j < 4; ++j) {
@@ -171,6 +222,9 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address) {
         }
         tile_regs_release();
     }
+#if defined(INK_SPLIT_PV) || defined(INK_DEFER_STATS)
+    DataflowBuffer(acc_b).pop_front(5);
+#endif
     pr.pop_front(vector_tiles);
 }
 }  // namespace ink::attn::wide

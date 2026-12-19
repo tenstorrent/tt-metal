@@ -56,7 +56,7 @@ def tau_compare(mesh, checkpoint, data):
             assert torch.isfinite(err).all() and err.max() < 0.04 and gain.abs() < 0.015
 
 
-def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False):
+def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False, stages=False):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
     args = mesh, checkpoint, data, visit, start, 512
@@ -64,7 +64,19 @@ def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inn
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    if inner:
+    if stages:
+        prefix = (*merged, "exp8", "cast", "mop", "double", "rel", "ahead", "tile", "bias", "fold", "cross")
+        row = (*prefix, "row")
+        cases = (
+            prefix,
+            row,
+            (*row, "native"),
+            (*row, "staged"),
+            (*row, "defer"),
+            (*row, "staged", "defer"),
+            (*row, "staged", "defer", "native"),
+        )
+    elif inner:
         prefix = (*merged, "exp8", "cast", "mop", "double", "rel", "ahead", "tile", "bias", "fold")
         cases = (
             prefix,
@@ -114,6 +126,7 @@ def main():
     parser.add_argument("--pipeline", nargs="*", choices=("exp8", "cast"))
     parser.add_argument("--tiles", nargs="+", choices=("cast", "double", "mop", "rel", "ahead"))
     parser.add_argument("--inner", action="store_true")
+    parser.add_argument("--stages", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -127,10 +140,26 @@ def main():
     try:
         for visit in (5, 0):
             data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
-            if visit == 5 and not args.short and args.pipeline is None and not args.tiles and not args.inner:
+            if (
+                visit == 5
+                and not args.short
+                and args.pipeline is None
+                and not args.tiles
+                and not args.inner
+                and not args.stages
+            ):
                 tau_compare(mesh, ckpt, data)
             compare(
-                mesh, ckpt, data, visit, 0 if args.short else 32768, failures, args.pipeline, args.tiles, args.inner
+                mesh,
+                ckpt,
+                data,
+                visit,
+                0 if args.short else 32768,
+                failures,
+                args.pipeline,
+                args.tiles,
+                args.inner,
+                args.stages,
             )
     finally:
         ttnn.close_mesh_device(mesh)

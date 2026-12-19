@@ -124,6 +124,13 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
 #endif
         }
     }
+#ifdef INK_SPLIT_PV
+    if constexpr (A == 8 && !Transpose && K == 4) {
+        DataflowBuffer pr(A);
+        pr.push_back(vector_tiles);
+        pr.wait_front(vector_tiles);
+    }
+#endif
 #ifdef INK_PAIRED_ATTN
     if constexpr (K == 4) {
 #ifdef INK_BURST_PAIR

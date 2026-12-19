@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--isolate", action="store_true")
     parser.add_argument("--corners", action="store_true")
     parser.add_argument("--rhs-lsb", action="store_true")
+    parser.add_argument("--stages", action="store_true")
     args = parser.parse_args()
     if args.corners and not args.resumed:
         parser.error("--corners requires --resumed")
@@ -150,10 +151,12 @@ def main():
                 failures.append((pages, str(exc)))
         if args.isolate:
             isolate(mesh, checkpoint, gold, failures)
-        if args.tiles or args.resumed:
+        if args.tiles or args.resumed or args.stages:
             long = directory.parent / "prefill_34816"
             for visit in (5, 0):
                 data = torch.load(long / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+                if args.stages:
+                    compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, None, stages=True)
                 if args.tiles:
                     compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, args.tiles)
                 if args.resumed:

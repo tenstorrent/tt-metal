@@ -49,11 +49,22 @@ sfpi_inline sfpi::vFloat ink_probability_word(sfpi::vFloat p) {
 #ifdef INK_FLOAT_CASTS
     // Preserve the signed residual in the low half of each packed
     // word. Splitting at a power of two commutes with the +14 scale.
+#ifdef INK_NATIVE_PAIR
+    // Bias both magnitudes to the range of positive normal BF16 words
+    // and align their three extra fraction bits before native RNE. The
+    // inverse bit shifts recover the rounded probability for subtraction.
+    vUInt high = as<vUInt>(convert<vFloat16b>(as<vFloat>((bits - bias) << 3), RoundMode::Nearest));
+    vUInt rounded = (high >> 3) + bias;
+    vFloat diff = p - as<vFloat>(rounded);
+    vUInt mag = as<vUInt>(sfpi::abs(diff));
+    vUInt low = as<vUInt>(convert<vFloat16b>(as<vFloat>((mag - bias) << 3), RoundMode::Nearest)) >> 16;
+#else
     vUInt rounded = (bits + 4095u + ((bits >> 13) & 1u)) & 0xffffe000u;
     vUInt high = (rounded - bias) << 3;
     vFloat diff = p - as<vFloat>(rounded);
     vUInt mag = as<vUInt>(sfpi::abs(diff));
     vUInt low = ((mag + (4095u - bias) + ((mag >> 13) & 1u)) >> 13);
+#endif
     v_if(sfpi::abs(diff) < 0x1p-28f) { low = 0u; }
     v_endif;
     low = low | ((as<vUInt>(diff) >> 16) & 0x8000u);

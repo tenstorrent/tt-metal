@@ -156,6 +156,12 @@ def launch(
             flags.append(("INK_MERGE32", "1"))
         if "merge64" in float_options:
             flags.append(("INK_MERGE64", "1"))
+        if "native" in float_options:
+            flags.append(("INK_NATIVE_PAIR", "1"))
+        if "staged" in float_options:
+            flags.append(("INK_SPLIT_PV", "1"))
+        if "defer" in float_options:
+            flags.append(("INK_DEFER_STATS", "1"))
         if "row" in float_options:
             flags.extend((("INK_CONTROL_ROW", "1"), ("INK_ROW_SOFTMAX", "1")))
         if "tile" in float_options:
