@@ -134,7 +134,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   HOURS.md.
 
 ## Changes outside the model folder
-- None (checked 23:30Z): no tt-metal file outside models/autoports/qwen_qwen4_35b_a3b and no plugin file was changed
+- None (checked 23:30Z and 07:20Z): no tt-metal file outside models/autoports/qwen_qwen4_35b_a3b and no plugin file was changed
   (`git diff --stat bringup-base..HEAD -- . ':!models/autoports/qwen_qwen4_35b_a3b'` shows only the setup commit).
 
 ## Running notes (folded into the sections above at the end)
