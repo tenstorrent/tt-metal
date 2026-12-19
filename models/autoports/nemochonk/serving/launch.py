@@ -55,6 +55,16 @@ def interleave_options(parser):
         help="Place B1 GDP projection readers in rows and split recurrent state responses by head and row pair",
     )
     parser.add_argument(
+        "--rms-scale",
+        choices=("decode", "prompt", "both"),
+        help="Use the full precision reciprocal in the selected wide residual reads",
+    )
+    parser.add_argument(
+        "--batch-projection",
+        choices=("row10", "row12", "row12_stripe"),
+        help="Select 16-user recurrent projection placement and read depth",
+    )
+    parser.add_argument(
         "--retain-batch",
         action=argparse.BooleanOptionalAction,
         help="Retain the three residual streams locally through the final update at physical batch 16",
@@ -255,6 +265,10 @@ def options(argv=None):
         parser.error("--overlap-decode requires --shadow-v")
     if args.row_decode and not args.overlap_decode:
         parser.error("--row-decode requires --overlap-decode")
+    if args.rms_scale and not (args.dual and args.shadow_v):
+        parser.error("--rms-scale needs --dual --shadow-v")
+    if args.batch_projection and not (args.dual and args.users == 16 and args.overlap_decode and args.shadow_v):
+        parser.error("--batch-projection needs 16 users, --dual --overlap-decode and --shadow-v")
     if args.retain_batch and not (args.dual and args.users == 16 and args.overlap_decode):
         parser.error("--retain-batch needs 16 users with --dual and --overlap-decode")
     if args.gate_fraction and not args.dual:
@@ -384,6 +398,8 @@ def weight_environment(args):
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_RETAIN_BATCH=str(int(bool(getattr(args, "retain_batch", False)))),
+        NEMO_RMS_SCALE=getattr(args, "rms_scale", None) or "",
+        NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),

@@ -401,6 +401,8 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
         if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
+            if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):
+                ks[2].defines = [*ks[2].defines, ("NEMO_RMS_SCALE", "1")]
             # CBs 25–28 hold the shared expert projection. CBs 3–11
             # implement the same precise shortcut read as on the helpers.
             staged = self.split_shared == 2 or self.packed_split
@@ -514,6 +516,8 @@ class Prompt:
         ]
         if read_fp32:
             ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1")]
+            if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):
+                ks[1].defines = [*ks[1].defines, ("NEMO_RMS_SCALE", "1")]
         if self.fused_mix:
             assert read_fp32 and not self.side
             ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", str(self.fused_mix))]

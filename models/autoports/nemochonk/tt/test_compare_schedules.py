@@ -110,6 +110,10 @@ class Compare(unittest.TestCase):
 
         model = SimpleNamespace(boundary=SimpleNamespace(mixed_w1="control"))
         plans = schedules.plan("mixed", 16, [32768])
+        rows = schedules.plan("row_depth", 16, [32768])
+        self.assertEqual([k for k, v in rows], ["control", "row10", "row12", "row12_stripe"])
+        for pair in rows:
+            self.assertIn(pair, plans)
         self.assertEqual([name for name, _ in plans], list(TRIALS))
         self.assertEqual(plans[0][0], "control")
         self.assertIsNone(TRIALS["control"])

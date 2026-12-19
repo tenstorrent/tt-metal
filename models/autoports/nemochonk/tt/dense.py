@@ -57,6 +57,7 @@ class Wide:
 
     precise = True
     accum_update = True
+    scalar_mode = None
     retain_mode = 1
     moe_retain_mode = 3
 
@@ -95,6 +96,7 @@ class Wide:
             "NEMO_FP32_IN": res.dtype == ttnn.float32,
             "NEMO_FP32_OUT": out.dtype == ttnn.float32,
             "EXACT_MIX": self.precise,
+            "NEMO_RMS_SCALE": self.precise and self.scalar_mode in ("decode", "both"),
             "NEMO_ACCUM_UPDATE": self.accum_update,
         }
         return [(key, "1") for key, enabled in flags.items() if enabled]

@@ -258,7 +258,7 @@ ALWI void normalize_residual() {
         // 4. x = y * rs (FPU scalar broadcast).
         cb_wait_front(cb_rs, 1);
         cb_wait_front(cb_y, tiles);
-#ifdef NEMO_GATE_FRACTION
+#if defined(NEMO_GATE_FRACTION) || defined(NEMO_RMS_SCALE)
         // The scalar broadcast path truncates the reciprocal to ten
         // fraction bits. Preserve the packed FP32 word through MATH.
         uint32_t scale = 0;
@@ -268,6 +268,8 @@ ALWI void normalize_residual() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, scale);
         }));
         MATH(scale = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId));
+#endif
+#ifdef NEMO_GATE_FRACTION
         cb_reserve_back(cb_x, 3 * tiles);
         compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
         for (uint32_t t = 0; t < tiles; ++t) {
@@ -299,9 +301,18 @@ ALWI void normalize_residual() {
             DeviceZoneScopedN("BND_C4_X");
             compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
             tile_regs_acquire();
-#ifdef EXACT_MIX
-            // Preserve the reciprocal and all three pre-scaled tiles in
-            // FP32 DST through multiplication, then round the result once.
+#ifdef NEMO_RMS_SCALE
+            copy_init(cb_y);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                copy_tile(cb_y, t, t);
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t t = 0; t < tiles; ++t) {
+                mul_unary_tile(t, scale);
+            }
+#elif defined(EXACT_MIX)
+            // Broadcast through the source registers. The reciprocal
+            // retains its exponent and ten leading fraction bits.
             unary_bcast_init<BroadcastType::SCALAR>(cb_rs);
             unary_bcast<BroadcastType::SCALAR>(cb_rs, 0, 3);
             copy_init(cb_y);

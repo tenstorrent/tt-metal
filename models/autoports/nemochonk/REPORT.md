@@ -1,4 +1,4 @@
-Current item: Preserve FP32 shortcut scale through scalar broadcast | Started 2026-12-19T00:04:44Z | Next: Compare calibrated gate splits and B1 overlap | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Test full-precision RMS scaling in recurrent and expert layers | Started 2026-12-19T00:07:34Z | Next: Check B16 row layouts end to end and compare served profiles | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1665,3 +1665,9 @@ B1 DSA trials in tt/dsa/scan.md. Sharing copies of the table has a 4.16 µs budg
 Earlier shared W1 probe. Expected .35–.85 ms per expert layer by consuming first 1024–2048 rows as panels arrive. Keeping normalized panels in helper L1 saves 142.6 MB/chip or .279 ms ideal. Estimate .25 h + .05 device. CPU work .17 h with 82026 modeled events across six variants, maximum 747648 bytes.
 
 B16 DSA unpack trial .04 h estimate, .024 h implementation. Normalized W1 math 20.62 µs vs 6.83 floor and W2 9.25 vs 3.03 on 1797629462. Estimate 8–14 µs gain per attention block. Host check matched 19968 tile pairs.
+
+00:07 UTC, 19 December. 1797638686 ea545749ba, 89 s, all 9 precomputed routes passed exact paired checks but lost. Control 6.4637 ms (72.253%), best 30k/56k launch 6.8732 ms. GDP 66.57→79.99 µs, expert 89.33→88.59. Releasing the whole expert weight request at once did not help enough to offset earlier contention and extra program work. Keep the gate and latent projection in the expert program. Retained scan pair microprobe 1797638775 f30406d57b, 9 s, exact across all ranks. 695.53→650.17 cycles/page, saving .273 µs/query in the compute-only bound at P811008, less than estimated, hold until exposed over selection.
+
+1797638784 4d3c08654b, 52 s, L70/36/7 B16, no cache collisions across 14 schedule changes. Control 113.677 µs. Default placement depths 8/10/12 113.451/115.511/117.467. Nearest BF16 113.938. Row placement depths 6/8/10/12 110.053/109.427/108.740/107.950. Stripe unpack 113.522 default, 115.621 depth10, 109.500/108.918/107.904 on row 8/10/12. Improvement 5.77 µs × 31 = .179 ms potential at B16. Compare the two deepest on real traces.
+
+For non-gate RMS normalization the same ten-bit truncation affects the scalar bcast once per layer, up to ~.1% before BF16 rounding. Try the FP32 scalar path for all exact wide reads with the same mean and epsilon. Replaces one scalar broadcast and three binary tiles with a single word mailbox transfer and three scalar multiplies. If this saves even 100 cycles per decode boundary, ~5 µs total, or reduces end-to-end drift, compare on the server. Estimate .085 h implementation + .1 h device. Probe decode, prompt and combined, including the independent shortcut change.

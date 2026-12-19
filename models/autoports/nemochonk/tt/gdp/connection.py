@@ -182,6 +182,8 @@ class Boundary:
             fp32 = (7, 8, 9, 11)
             config = compute_config([7, 8, 11])
             precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
+            if getattr(self.wide, "scalar_mode", None) in ("prompt", "both"):
+                precision.append(("NEMO_RMS_SCALE", "1"))
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
         if self.skip_diagnostics:
             assert self.streaming and self.helper_down and self.blocks and self.local_x is not None

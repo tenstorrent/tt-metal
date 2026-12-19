@@ -136,6 +136,22 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(["--dual", "--no-local-plans", "--expert-read", name])
 
+    def test_scale_and_mixed(self):
+        from . import sweep
+
+        flags = "--users 16 --shadow-v --dual --overlap-decode".split()
+        for item, scale in zip(("row10", "row12", "row12_stripe"), ("decode", "prompt", "both")):
+            args = [*flags, "--batch-projection", item, "--rms-scale", scale]
+            config = options(args)
+            decoded = options(sweep.flags(config))
+            self.assertEqual((decoded.batch_projection, decoded.rms_scale), (item, scale))
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_BATCH_PROJECTION"], item)
+            self.assertEqual(env["NEMO_RMS_SCALE"], scale)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*args, "--users", "1"])
+
     def test_retained_and_rebalanced(self):
         from . import sweep
 

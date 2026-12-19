@@ -20,6 +20,7 @@ MODES = (
     "networks",
     "mixer",
     "mixed",
+    "row_depth",
     "joint",
     "batched_ahead",
     "batch_residual",
@@ -81,6 +82,10 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Boundary retention requires B16")
         return [("control", {}), *((f"retain{m}", {"B.retain_decode": m}) for m in (1, 2, 3))]
+    if mode == "row_depth":
+        if batch != 16:
+            raise ValueError("Row depth requires B16")
+        return [(name, {"B.mixed_w1": name}) for name in ("control", "row10", "row12", "row12_stripe")]
     if mode == "mixed":
         if batch != 16:
             raise ValueError("Mixed GDP projections require B16")
@@ -238,7 +243,7 @@ def run(model, args, replay):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
-    if args.compare_schedules == "mixed":
+    if args.compare_schedules in ("mixed", "row_depth"):
         mixed = [
             layer for kind, layer in zip(model.pattern, model.layers, strict=True) if kind == "M" and layer.shadow_v
         ]

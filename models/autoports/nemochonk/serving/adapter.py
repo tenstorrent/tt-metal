@@ -116,6 +116,14 @@ def configure_weights():
             Prompt.local_reads = available()[read]
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
         MoE.gate_fraction = int(os.getenv("NEMO_GATE_FRACTION", "0"))
+        if scale := os.getenv("NEMO_RMS_SCALE"):
+            from ..tt.dense import Wide
+
+            Wide.scalar_mode = scale
+        if os.getenv("NEMO_BATCH_PROJECTION", "control") != "control":
+            from ..tt.batch.wide import Boundary
+
+            Boundary.mixed_w1 = os.environ["NEMO_BATCH_PROJECTION"]
         if os.getenv("NEMO_RETAIN_BATCH") == "1":
             from ..tt.batch.wide import Boundary
 
