@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 
+from .reference.score import score
 from .report_accuracy import load
 from .serving.session import compare, fixed
 
@@ -70,6 +71,54 @@ def within_bounds(start, total):
     )
 
 
+def common_tool_decisions(control, reply):
+    """Equal inputs through position 258 must have identical TT distributions."""
+    p, q = control["input_ids"], reply["input_ids"]
+    boundary = 259
+    if (
+        len(p) <= boundary
+        or len(q) <= boundary
+        or not torch.equal(p[:boundary], q[:boundary])
+        or p[boundary] == q[boundary]
+    ):
+        raise ValueError("Expected the two tool histories to first differ at input 259")
+    common = torch.arange(196, boundary)
+    for result in control, reply:
+        if not torch.equal(result["positions"][: len(common)], common):
+            raise ValueError("Wrong tool decision positions")
+    a, b = (result["logits"][: len(common)] for result in (control, reply))
+    if (
+        a.dtype != torch.float32
+        or b.dtype != torch.float32
+        or not torch.equal(a.view(torch.int32), b.view(torch.int32))
+    ):
+        raise ValueError("TT distributions changed across the common tool history")
+    return boundary
+
+
+def tool_diagnostic(root, job):
+    control, reply = (load(job / f"session_{key}.pt") for key in ("tool-control", "tool-reply"))
+    boundary = common_tool_decisions(control, reply)
+    print(
+        "Both tool trajectories have identical TT distributions for all 63 shared decisions. Separate FP32 comparisons follow.\n"
+    )
+    print("| Teacher | Decisions | Count | Mean KL | P95 KL | Top 1 |")
+    print("|---|---|---:|---:|---:|---:|")
+    for key, result in (("tool-control", control), ("tool-reply", reply)):
+        folder = root / key
+        case = fixed(key, load(folder / "tokens.pt"), load(folder / "logits.pt"), SPANS[key][1])
+        for start, stop in ((case.start, boundary), (boundary, len(case.inputs))):
+            positions = torch.arange(len(case.mask))
+            mask = case.mask & (positions >= start) & (positions < stop)
+            metrics = score(case.reference, result, mask)["all"]
+            if metrics["count"] != stop - start:
+                raise ValueError("Missing tool decisions")
+            print(
+                f"| {key} | {start}–{stop-1} | {metrics['count']} | {metrics['kl_mean']:.7f} | {metrics['kl_p95']:.7f} | {metrics['top1']:.3%} |"
+            )
+    print()
+
+
 def evaluate(root, job):
     print(f"### Fixed sessions {job.name}\n")
     print("| Teacher | Positions | Restored | Scored | Mean KL | P95 KL | Top 1 | Aggregate |")
@@ -92,6 +141,7 @@ def evaluate(root, job):
                 f"| {name} | {span} | {hit} | {m['count']} | {m['kl_mean']:.7f} | {m['kl_p95']:.7f} | {m['top1']:.3%} | {status} |"
             )
     print()
+    tool_diagnostic(root, job)
     return failed
 
 

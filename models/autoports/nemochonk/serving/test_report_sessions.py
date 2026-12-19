@@ -9,6 +9,26 @@ from .session import compare, fixed
 
 
 class CompleteSessions(unittest.TestCase):
+    def test_tool_causal_identity(self):
+        x = torch.arange(324)
+        y = torch.arange(916)
+        y[259] += 1
+        a = dict(input_ids=x, positions=x[196:], logits=torch.zeros(128, 3))
+        b = dict(input_ids=y, positions=torch.arange(196, 916), logits=torch.zeros(720, 3))
+        self.assertEqual(report.common_tool_decisions(a, b), 259)
+        for i in (258, 259):
+            z = y.clone()
+            z[i] += 1 if i == 258 else -1
+            with self.assertRaises(ValueError):
+                report.common_tool_decisions(a, dict(b, input_ids=z))
+        with self.assertRaises(ValueError):
+            report.common_tool_decisions(a, dict(b, positions=torch.arange(197, 917)))
+        b["logits"][63] = 1
+        self.assertEqual(report.common_tool_decisions(a, b), 259)
+        b["logits"][62, 1] = -0.0
+        with self.assertRaises(ValueError):
+            report.common_tool_decisions(a, b)
+
     def test_limits(self):
         total = dict(kl_mean=0.003, kl_p95=0.010, top1=0.97)
         self.assertTrue(report.within_bounds(196, total))
