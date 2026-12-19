@@ -241,7 +241,14 @@ class Gemma4Prefill:
         # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
-        self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "1024"))
+        # sliding SDPA K-loop narrowing (ttnn TTNN_SDPA_LEGACY_SLIDING_NARROW, off by default): the fp32-accumulating
+        # kernel starts each Q chunk's K loop at the first K chunk its window reaches, so one call per segment walks
+        # about one window per Q chunk; the skipped chunks are fully masked (outputs unchanged). With it, the segment
+        # is one SDPA call (no 1024-row q parts). ttnn reads the switch when it builds a program (not in the program
+        # hash: one setting per process).
+        self.sliding_narrow = os.environ.get("GEMMA4_PREFILL_SL_NARROW", "0") == "1"
+        os.environ["TTNN_SDPA_LEGACY_SLIDING_NARROW"] = "1" if self.sliding_narrow else "0"
+        self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "0" if self.sliding_narrow else "1024"))
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
         assert all(self.align % c == 0 for qk in self.sdpa_chunks.values() for c in qk)

@@ -19,7 +19,9 @@ TAG = os.environ.get("TAG", "ref")
 REF = os.environ.get("REF", "")
 REPS = int(os.environ.get("REPS", "5"))
 FLEX = os.environ.get("FLEX", "0") == "1"  # chunk start as a [1] device tensor
-NQ, NKV, HD, BS, KC, QMAX = int(os.environ.get("NQ", "16")), 1, 512, 128, 128, 128
+NQ, NKV, HD, BS = int(os.environ.get("NQ", "16")), 1, 512, 128
+KC, QMAX = int(os.environ.get("KC", "128")), int(os.environ.get("QMAX", "128"))
+EXP_APPROX = os.environ.get("EXP_APPROX", "0") == "1"  # diagnostic: share of the exp in a K step
 QC = int(os.environ.get("QC", "0"))  # fixed q chunk (0: prefill's rule)
 D = ttnn.DRAM_MEMORY_CONFIG
 os.makedirs(OUT, exist_ok=True)
@@ -69,7 +71,7 @@ for rows, c0 in cases:
     qt = 0.05 * torch.randn(1, NQ, rows, HD, generator=torch.Generator().manual_seed(rows * 7919 + c0))
     q = ttnn.from_torch(qt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
     pc = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=KC, exp_approx_mode=False
+        compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=KC, exp_approx_mode=EXP_APPROX
     )
     if FLEX:  # start read on the device (traced prefill passes)
         st = ttnn.from_torch(
