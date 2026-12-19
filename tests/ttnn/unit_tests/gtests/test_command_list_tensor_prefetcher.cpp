@@ -15,10 +15,12 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/command_list.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
@@ -33,13 +35,19 @@ namespace ttnn::test::command_list_tensor_prefetcher {
 namespace {
 
 namespace metal_exp = ::tt::tt_metal::experimental;
+using metal_exp::CmdListPrefetcherPipeArgInfo;
+using metal_exp::CmdListPrefetcherPipeArgName;
 using ::tt::constants::TILE_HEIGHT;
 using ::tt::constants::TILE_WIDTH;
 using ::tt::tt_metal::BufferType;
+using ::tt::tt_metal::CmdListArgPatch;
+using ::tt::tt_metal::CmdListParameters;
+using ::tt::tt_metal::CommandListBuilder;
 using ::tt::tt_metal::CoreCoord;
 using ::tt::tt_metal::CoreRange;
 using ::tt::tt_metal::CoreRangeSet;
 using ::tt::tt_metal::DataType;
+using ::tt::tt_metal::EnqueueCommandList;
 using ::tt::tt_metal::Layout;
 using ::tt::tt_metal::MemoryConfig;
 using ::tt::tt_metal::PageConfig;
@@ -147,18 +155,16 @@ TEST_F(CommandListTensorPrefetcherFixture, EveryReplayResendsTheRecordedRequest)
     PrefetchCase prefetch(device_);
     metal_exp::StartTensorPrefetcher(*device_, {});
     {
-        metal_exp::CommandListBuilder builder(*device_);
-        builder.add_tensor_prefetcher_request(prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+        CommandListBuilder builder(*device_);
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
         auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
             device_, prefetch.weight, /*num_layers=*/1, /*print_stride=*/0, prefetch.pipes, prefetch.bank_to_receivers);
-        builder.add(device_->mesh_command_queue(), validator);
-        auto command_list = builder.build(device_->mesh_command_queue());
-        builder.deallocate();
+        builder.add(device_->mesh_command_queue(0), validator);
+        auto command_list = builder.build(device_->mesh_command_queue(0));
 
         for (uint32_t i = 0; i < kReplayCount; ++i) {
-            metal_exp::EnqueueCommandList(device_->mesh_command_queue(), command_list, /*blocking=*/true);
+            EnqueueCommandList(device_->mesh_command_queue(0), command_list, /*blocking=*/true);
         }
-        command_list.deallocate();
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }
@@ -166,28 +172,26 @@ TEST_F(CommandListTensorPrefetcherFixture, EveryReplayResendsTheRecordedRequest)
 TEST_F(CommandListTensorPrefetcherFixture, RecordedRequestsDoNotOutliveThePrefetcherRun) {
     PrefetchCase prefetch(device_);
     metal_exp::StartTensorPrefetcher(*device_, {});
-    metal_exp::CommandListBuilder builder(*device_);
-    builder.add_tensor_prefetcher_request(prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+    CommandListBuilder builder(*device_);
+    metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
     auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
         device_, prefetch.weight, /*num_layers=*/1, /*print_stride=*/0, prefetch.pipes, prefetch.bank_to_receivers);
-    builder.add(device_->mesh_command_queue(), validator);
-    auto command_list = builder.build(device_->mesh_command_queue());
+    builder.add(device_->mesh_command_queue(0), validator);
+    auto command_list = builder.build(device_->mesh_command_queue(0));
     metal_exp::StopTensorPrefetcher(*device_);
 
     metal_exp::StartTensorPrefetcher(*device_, {});
     // The list's requests were serialized for the stopped run, so replay refuses before enqueueing anything.
-    EXPECT_ANY_THROW(metal_exp::EnqueueCommandList(device_->mesh_command_queue(), command_list, /*blocking=*/true));
+    EXPECT_ANY_THROW(EnqueueCommandList(device_->mesh_command_queue(0), command_list, /*blocking=*/true));
     // So does recording more next to them, until clear() drops them.
-    EXPECT_ANY_THROW(builder.add_tensor_prefetcher_request(prefetch.pipe_refs(), std::nullopt, prefetch.inputs()));
+    EXPECT_ANY_THROW(
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs()));
     builder.clear();
-    builder.add_tensor_prefetcher_request(prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
-    builder.add(device_->mesh_command_queue(), validator);
-    command_list.deallocate();
-    command_list = builder.build(device_->mesh_command_queue());
-    builder.deallocate();
+    metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+    builder.add(device_->mesh_command_queue(0), validator);
+    command_list = builder.build(device_->mesh_command_queue(0));
 
-    metal_exp::EnqueueCommandList(device_->mesh_command_queue(), command_list, /*blocking=*/true);
-    command_list.deallocate();
+    EnqueueCommandList(device_->mesh_command_queue(0), command_list, /*blocking=*/true);
     metal_exp::StopTensorPrefetcher(*device_);
 }
 
@@ -199,25 +203,80 @@ TEST_F(CommandListTensorPrefetcherFixture, ReplayUnderAnotherSubDeviceManagerSen
     const auto other_manager = device_->create_sub_device_manager({full_grid_sub_device}, 3200);
     metal_exp::StartTensorPrefetcher(*device_, {});
     {
-        metal_exp::CommandListBuilder builder(*device_);
-        builder.add_tensor_prefetcher_request(prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
-        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
-            device_, prefetch.weight, /*num_layers=*/1, /*print_stride=*/0, prefetch.pipes, prefetch.bank_to_receivers);
-        builder.add(device_->mesh_command_queue(), validator);
-        auto command_list = builder.build(device_->mesh_command_queue());
-        builder.deallocate();
+        // The builder must be destroyed before loading another sub-device manager.
+        auto command_list = [&] {
+            CommandListBuilder builder(*device_);
+            metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+            auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+                device_,
+                prefetch.weight,
+                /*num_layers=*/1,
+                /*print_stride=*/0,
+                prefetch.pipes,
+                prefetch.bank_to_receivers);
+            builder.add(device_->mesh_command_queue(0), validator);
+            return builder.build(device_->mesh_command_queue(0));
+        }();
 
         device_->load_sub_device_manager(other_manager);
-        EXPECT_ANY_THROW(metal_exp::EnqueueCommandList(device_->mesh_command_queue(), command_list, /*blocking=*/true));
+        EXPECT_ANY_THROW(EnqueueCommandList(device_->mesh_command_queue(0), command_list, /*blocking=*/true));
         device_->clear_loaded_sub_device_manager();
 
         // Had the rejected replay sent its request, this replay's consumer would read the stale copy, and the copy
         // it leaves behind would still be in the pipes at stop.
-        metal_exp::EnqueueCommandList(device_->mesh_command_queue(), command_list, /*blocking=*/true);
-        command_list.deallocate();
+        EnqueueCommandList(device_->mesh_command_queue(0), command_list, /*blocking=*/true);
     }
     metal_exp::StopTensorPrefetcher(*device_);
     device_->remove_sub_device_manager(other_manager);
+}
+
+// The validator's PrefetcherPipeParameter for pipe i.
+std::string validator_pipe_name(size_t i) { return "pipe_" + std::to_string(i); }
+
+TEST_F(CommandListTensorPrefetcherFixture, PatchedPipesCarryTheRecordedRequest) {
+    PrefetchCase prefetch(device_);
+    PrefetchCase moved(device_);
+    auto& cq = device_->mesh_command_queue();
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        CommandListBuilder builder(*device_);
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch.pipe_refs(), std::nullopt, prefetch.inputs());
+        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+            device_, prefetch.weight, /*num_layers=*/1, /*print_stride=*/0, prefetch.pipes, prefetch.bank_to_receivers);
+        const auto& program = validator.get_programs().begin()->second;
+        CmdListParameters parameters;
+        for (size_t i = 0; i < prefetch.pipes.size(); ++i) {
+            parameters.advanced_options.prefetcher_pipe_parameters.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                std::vector<CmdListPrefetcherPipeArgInfo>{
+                    {.program = program, .param_name = metal_exp::PrefetcherPipeParamName{validator_pipe_name(i)}}});
+        }
+        builder.add(cq, validator, parameters);
+        auto patched = builder.build(cq);
+        auto unpatched = builder.build(cq);
+        EnqueueCommandList(cq, patched, /*blocking=*/true);
+
+        // The pipes share their space's addresses, and the request targets all of them, so moving one is rejected.
+        CmdListArgPatch partial;
+        partial.advanced_options.prefetcher_pipe_args.emplace(
+            CmdListPrefetcherPipeArgName{validator_pipe_name(0)}, metal_exp::PrefetcherPipeArgument{*moved.pipes[0]});
+        EXPECT_ANY_THROW(patched.update_args(partial));
+
+        // The validator reads the pipes it was patched to, so a replay only finishes if the request followed them.
+        CmdListArgPatch patch;
+        for (size_t i = 0; i < moved.pipes.size(); ++i) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(
+                CmdListPrefetcherPipeArgName{validator_pipe_name(i)},
+                metal_exp::PrefetcherPipeArgument{*moved.pipes[i]});
+        }
+        patched.update_args(patch);
+        for (uint32_t i = 0; i < kReplayCount; ++i) {
+            EnqueueCommandList(cq, patched, /*blocking=*/true);
+        }
+        // A list built from the same recording keeps the old pipes and request.
+        EnqueueCommandList(cq, unpatched, /*blocking=*/true);
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
 }
 
 }  // namespace

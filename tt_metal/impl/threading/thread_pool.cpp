@@ -24,11 +24,13 @@
 #include <sys/resource.h>
 #include <numa.h>
 #include "impl/device/device_impl.hpp"
+#include <tt_stl/indestructible.hpp>
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/tt_pause.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/threading/thread_pool.hpp"
+#include "impl/threading/thread_binding.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 
 namespace tt::tt_metal {
@@ -68,7 +70,7 @@ std::vector<uint32_t> get_allowed_cpus() {
 // CPUs per NUMA node that worker threads may be pinned to, limited to the process's allowed CPUs so a process kept off
 // some CPUs (e.g. ones another process busy-polls) keeps its workers off them too. A node with no allowed CPU gets all
 // allowed CPUs; only if none can be determined does a node keep all of its own. A narrow binding (e.g. an MPI rank on
-// one core) therefore puts all of that process's workers on those few CPUs; get_cpu_core_for_physical_device warns.
+// one core) therefore puts all of that process's workers on those few CPUs; reserve_cpu_for_physical_device warns.
 std::unordered_map<int, std::vector<uint32_t>> get_cpu_cores_per_numa_node(const std::vector<uint32_t>& allowed) {
     std::unordered_map<int, std::vector<uint32_t>> cpu_cores_per_numa_node = {};
     if (numa_available() == -1) {
@@ -111,10 +113,61 @@ bool balanced_physical_device_numa(ContextId context_id) {
     return false;
 }
 
-uint32_t get_cpu_core_for_physical_device(ContextId context_id, uint32_t physical_device_id) {
-    // Serialize concurrent callers: the per-node round-robin counters below are shared mutable state.
-    static std::mutex mutex;
-    const std::lock_guard<std::mutex> lock(mutex);
+// Worker placement shared by all pools. Indestructible: pools may be destroyed during static destruction.
+struct CpuPlacement {
+    std::mutex mutex;
+    std::unordered_map<int, size_t> next_cpu_per_numa_node;
+    // Live workers per CPU: nodes with no allowed CPU share the allowed list, so picks prefer the least-used.
+    std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
+};
+
+CpuPlacement& cpu_placement() {
+    static ttsl::Indestructible<CpuPlacement> placement;
+    return placement.get();
+}
+
+uint32_t pick_cpu(
+    const std::vector<uint32_t>& node_cpus,
+    const std::vector<uint32_t>& pool_cpus,
+    std::unordered_map<uint32_t, uint32_t>& workers_per_cpu,
+    size_t& next) {
+    // CPUs outside the pool first, so its workers keep their spin window; then the least-used.
+    const auto rank = [&](uint32_t cpu) {
+        return std::pair{std::find(pool_cpus.begin(), pool_cpus.end(), cpu) != pool_cpus.end(), workers_per_cpu[cpu]};
+    };
+    auto best = rank(node_cpus.front());
+    for (const uint32_t cpu : node_cpus) {
+        best = std::min(best, rank(cpu));
+    }
+    for (size_t i = 0;; i++) {
+        const size_t index = (next + i) % node_cpus.size();
+        const uint32_t cpu = node_cpus[index];
+        if (rank(cpu) == best) {
+            next = index + 1;
+            workers_per_cpu[cpu]++;
+            return cpu;
+        }
+    }
+}
+
+void release_cpus(
+    const std::vector<uint32_t>& cpus,
+    std::unordered_map<uint32_t, uint32_t>& workers_per_cpu,
+    std::unordered_map<int, size_t>& next_per_node) {
+    for (const uint32_t cpu : cpus) {
+        workers_per_cpu[cpu]--;
+    }
+    if (std::all_of(
+            workers_per_cpu.begin(), workers_per_cpu.end(), [](const auto& entry) { return entry.second == 0; })) {
+        next_per_node.clear();
+    }
+}
+
+// Picks a CPU for the pool's next worker and counts it as taken; pool_cpus: the CPUs the pool holds so far.
+uint32_t reserve_cpu_for_physical_device(
+    ContextId context_id, uint32_t physical_device_id, const std::vector<uint32_t>& pool_cpus) {
+    auto& placement = cpu_placement();
+    const std::lock_guard<std::mutex> lock(placement.mutex);
     // One snapshot of the allowed CPUs, taken on first use, feeds both the NUMA map and the fallback.
     static const std::vector<uint32_t> allowed_cpus = get_allowed_cpus();
     static std::unordered_map<int, std::vector<uint32_t>> cpu_cores_per_numa_node =
@@ -131,7 +184,7 @@ uint32_t get_cpu_core_for_physical_device(ContextId context_id, uint32_t physica
                 num_devices);
         });
     }
-    static std::unordered_map<int, int> logical_cpu_id_per_numa_node = {};
+    auto& workers_per_cpu = placement.workers_per_cpu;
     // Initialize to an invalid value. Determine the NUMA Node based on the physical device id.
     // If a NUMA Node is not found, use a round robin policy.
     int numa_node = -1;
@@ -154,16 +207,37 @@ uint32_t get_cpu_core_for_physical_device(ContextId context_id, uint32_t physica
                         : physical_device_id % 2;
     }
     if (cpu_cores_per_numa_node.contains(numa_node)) {
-        auto& cpu_cores_on_node = cpu_cores_per_numa_node[numa_node];
-        return cpu_cores_on_node[(logical_cpu_id_per_numa_node[numa_node]++) % cpu_cores_on_node.size()];
+        return pick_cpu(
+            cpu_cores_per_numa_node[numa_node],
+            pool_cpus,
+            workers_per_cpu,
+            placement.next_cpu_per_numa_node[numa_node]);
     }
     if (!allowed_cpus.empty()) {
-        return allowed_cpus[physical_device_id % allowed_cpus.size()];
+        return pick_cpu(allowed_cpus, pool_cpus, workers_per_cpu, placement.next_cpu_per_numa_node[-1]);
     }
     uint32_t num_threads = std::thread::hardware_concurrency();
     TT_FATAL(num_threads, "Could not detect the number of CPU cores on host.");
-    return physical_device_id % num_threads;
+    const uint32_t cpu = physical_device_id % num_threads;
+    workers_per_cpu[cpu]++;
+    return cpu;
 }
+
+// A pool's worker CPUs, counted as taken in cpu_placement() until the pool is destroyed.
+struct CpuReservation {
+    std::vector<uint32_t> cpus;
+
+    CpuReservation() = default;
+    CpuReservation(const CpuReservation&) = delete;
+    CpuReservation& operator=(const CpuReservation&) = delete;
+    CpuReservation(CpuReservation&&) = delete;
+    CpuReservation& operator=(CpuReservation&&) = delete;
+    ~CpuReservation() {
+        auto& placement = cpu_placement();
+        const std::lock_guard<std::mutex> lock(placement.mutex);
+        release_cpus(cpus, placement.workers_per_cpu, placement.next_cpu_per_numa_node);
+    }
+};
 
 void bind_memory_to_numa_node(void* base, size_t bytes, int numa_node) {
     if (base == nullptr || bytes == 0 || numa_node < 0 || numa_available() == -1) {
@@ -418,6 +492,9 @@ public:
 
     uint32_t index() const { return index_; }
 
+    // Published word of the job this worker holds, or 0 when it holds none.
+    uint64_t held_job() const noexcept { return held_job_.load(std::memory_order_seq_cst); }
+
     // Returns the first exception thrown by a task since the last call, once the pool has joined.
     std::exception_ptr take_exception() { return std::exchange(stored_exception_, nullptr); }
 
@@ -464,6 +541,9 @@ private:
     const std::unique_ptr<ParallelJob>* const pool_jobs_;
     const std::chrono::nanoseconds spin_window_;
     uint64_t last_seen_job_ = 0;
+    // Written by this worker only, on a line of its own, so that taking part in a job is not an exchange on a line
+    // every worker writes.
+    alignas(64) std::atomic<uint64_t> held_job_ = 0;
     std::exception_ptr stored_exception_;
 };
 
@@ -477,8 +557,8 @@ public:
 
     using Participants = ttsl::SmallVector<NumaAwareExecutor*, 32>;  // 32: one per Galaxy device
 
-    static constexpr uint64_t pack(uint32_t generation, uint32_t slot_or_holders) {
-        return (static_cast<uint64_t>(generation) << GENERATION_SHIFT) | slot_or_holders;
+    static constexpr uint64_t pack(uint32_t generation, uint32_t slot_or_held) {
+        return (static_cast<uint64_t>(generation) << GENERATION_SHIFT) | slot_or_held;
     }
     static constexpr uint32_t generation_of(uint64_t word) { return static_cast<uint32_t>(word >> GENERATION_SHIFT); }
     static constexpr uint32_t slot_of(uint64_t published) { return static_cast<uint32_t>(published & LOW_HALF); }
@@ -493,30 +573,40 @@ public:
     ParallelJob& operator=(ParallelJob&&) = delete;
     ~ParallelJob() = default;
 
-    // Caller: takes the job if nobody holds it, starting its next generation in the same step.
-    bool try_acquire() noexcept {
+    // Caller: takes the job if no caller holds it, starting its next generation in the same step, then waits for
+    // any worker still holding its last use.
+    bool try_acquire(const std::vector<std::unique_ptr<NumaAwareExecutor>>& workers) noexcept {
         uint64_t state = state_.load(std::memory_order_relaxed);
         if ((state & LOW_HALF) != 0) {
             return false;
         }
-        const uint64_t next = pack(generation_of(state) + 1, 1);  // The caller becomes the only holder.
-        if (!state_.compare_exchange_strong(state, next, std::memory_order_acquire, std::memory_order_relaxed)) {
+        uint32_t generation = generation_of(state) + 1;
+        if (generation == 0) {
+            generation = 1;  // A published word is never 0, which held_job_ uses for no hold.
+        }
+        const uint64_t next = pack(generation, 1);  // 1: held by the caller.
+        // seq_cst pairs with a worker's hold: either it sees this next use and lets go, or the scan below sees it.
+        if (!state_.compare_exchange_strong(state, next, std::memory_order_seq_cst, std::memory_order_relaxed)) {
             return false;
+        }
+        for (const auto& worker : workers) {
+            uint64_t held = worker->held_job();
+            while (held != 0 && slot_of(held) == slot_) {
+                ttsl::pause();
+                held = worker->held_job();
+            }
         }
         generation_ = generation_of(next);
         use_++;
         return true;
     }
 
-    // Worker: holds the job if `generation` is still its current use; a held job is not reused.
-    bool hold(uint32_t generation) noexcept {
-        if (generation_of(state_.fetch_add(1, std::memory_order_acq_rel)) == generation) {
-            return true;
-        }
-        release();
-        return false;
+    // Worker, with its hold recorded: whether `generation` is still the job's current use.
+    bool is_current(uint32_t generation) const noexcept {
+        return generation_of(state_.load(std::memory_order_seq_cst)) == generation;
     }
 
+    // Caller: frees the job for its next use.
     void release() noexcept { state_.fetch_sub(1, std::memory_order_acq_rel); }
 
     // Caller: plans one call of fn per device id, each for the executor `executor_of` returns. A plan for the same
@@ -571,20 +661,22 @@ public:
     // What the pool publishes for this use of the job.
     uint64_t published() const { return pack(generation_, slot_); }
 
-    // Worker, holding the job: wakes its children, runs its calls and releases the job. A finished job is only
-    // released: its executors may be stopping.
+    // Worker, holding the job: wakes its children and runs its calls. A finished job is left alone: its executors may
+    // be stopping.
     void participate(NumaAwareExecutor* executor) noexcept {
         const uint32_t node = remaining_.finished() ? NO_INDEX : participant_of_worker_[executor->index()];
         if (node != NO_INDEX) {
             for_each_child(node, [this](size_t child) { wake_subtree(child); });
             run_if_unclaimed(node);
         }
-        release();
     }
 
     // Runs all calls of participant `node` in order, so that calls for one worker never overlap.
     void run_if_unclaimed(size_t node) noexcept {
-        if (claims_[node].use.exchange(use_, std::memory_order_acq_rel) == use_) {
+        // A read first: the caller's sweep would otherwise pay one serialized exchange per participant a worker
+        // already claimed.
+        if (claims_[node].use.load(std::memory_order_relaxed) == use_ ||
+            claims_[node].use.exchange(use_, std::memory_order_acq_rel) == use_) {
             return;
         }
         for (uint32_t call = first_call_[node]; call != NO_INDEX; call = next_call_[call]) {
@@ -635,9 +727,9 @@ private:
     static constexpr unsigned GENERATION_SHIFT = 32;
     static constexpr uint64_t LOW_HALF = (uint64_t{1} << GENERATION_SHIFT) - 1;
 
-    std::atomic<uint64_t> state_ = 0;  // (generation << 32) | holders: the acquiring caller and workers taking part.
-    uint32_t generation_ = 0;  // Of the current use, as published; set by the caller on acquire, read by holders.
-    uint64_t use_ = 0;         // Counts the job's uses, for claims; set by the caller on acquire, read by holders.
+    std::atomic<uint64_t> state_ = 0;  // (generation << 32) | 1 while the caller holds it; workers: held_job_.
+    uint32_t generation_ = 0;  // Of the current use, as published; set by the caller on acquire, read by workers.
+    uint64_t use_ = 0;         // Counts the job's uses, for claims; set by the caller on acquire, read by workers.
     const uint32_t slot_;
     // Valid until the caller returns, which happens only after every claimed call has finished.
     ttsl::move_only_function<void(size_t)>* fn_ = nullptr;
@@ -680,9 +772,12 @@ inline void NumaAwareExecutor::worker_loop() {
             published != last_seen_job_) {
             last_seen_job_ = published;
             auto* job = pool_jobs_[ParallelJob::slot_of(published)].get();
-            if (job->hold(ParallelJob::generation_of(published))) {
+            // seq_cst pairs with try_acquire(): either the caller sees this hold, or this sees the job's next use.
+            held_job_.store(published, std::memory_order_seq_cst);
+            if (job->is_current(ParallelJob::generation_of(published))) {
                 job->participate(this);
             }
+            held_job_.store(0, std::memory_order_release);
             continue;
         }
         if (shutdown_.load(std::memory_order_acquire)) {
@@ -749,15 +844,22 @@ public:
         std::chrono::nanoseconds spin_window = std::chrono::nanoseconds(0)) :
         num_workers_(physical_devices.size()) {
         allocate_jobs();
-        std::vector<uint32_t> cpu_cores(num_workers_);
+        cpu_reservation_.cpus.reserve(num_workers_);
         for (uint32_t i = 0; i < num_workers_; i++) {
-            cpu_cores[i] = thread_binding::get_cpu_core_for_physical_device(context_id, physical_devices[i]->id());
+            cpu_reservation_.cpus.push_back(thread_binding::reserve_cpu_for_physical_device(
+                context_id, physical_devices[i]->id(), cpu_reservation_.cpus));
         }
-        spin_window = spin_window_for(cpu_cores, spin_window);
+        spin_window = spin_window_for(cpu_reservation_.cpus, spin_window);
         workers_.reserve(num_workers_);
         for (uint32_t i = 0; i < num_workers_; i++) {
             workers_.emplace_back(std::make_unique<NumaAwareExecutor>(
-                cpu_cores[i], completion_, i, published_, spin_window_closed_at_, jobs_.data(), spin_window));
+                cpu_reservation_.cpus[i],
+                completion_,
+                i,
+                published_,
+                spin_window_closed_at_,
+                jobs_.data(),
+                spin_window));
             phys_device_to_thread_id_[physical_devices[i]->id()] = i;
             map_worker_to_device(i, physical_devices[i]->id());
         }
@@ -766,11 +868,14 @@ public:
     // core but they are not guaranteed to be "close" to any physical device.
     DeviceBoundThreadPool(ContextId context_id, uint32_t thread_count) : num_workers_(thread_count) {
         allocate_jobs();
+        cpu_reservation_.cpus.reserve(thread_count);
         workers_.reserve(thread_count);
 
         for (uint32_t i = 0; i < thread_count; i++) {
+            cpu_reservation_.cpus.push_back(
+                thread_binding::reserve_cpu_for_physical_device(context_id, i, cpu_reservation_.cpus));
             workers_.emplace_back(std::make_unique<NumaAwareExecutor>(
-                thread_binding::get_cpu_core_for_physical_device(context_id, i),
+                cpu_reservation_.cpus.back(),
                 completion_,
                 i,
                 published_,
@@ -901,7 +1006,7 @@ private:
         const auto size = static_cast<uint32_t>(jobs_.size());
         uint32_t slot = last_job_.load(std::memory_order_relaxed);
         for (uint32_t probe = 0; probe < size; probe++) {
-            if (jobs_[slot]->try_acquire()) {
+            if (jobs_[slot]->try_acquire(workers_)) {
                 last_job_.store(slot, std::memory_order_relaxed);
                 return jobs_[slot].get();
             }
@@ -938,6 +1043,8 @@ private:
     // Worker by physical device id; NO_WORKER for a device without one.
     static constexpr uint32_t NO_WORKER = UINT32_MAX;
     std::vector<uint32_t> worker_of_device_;
+    // The CPU each executor is pinned to; declared before the executors, so released after they stop.
+    thread_binding::CpuReservation cpu_reservation_;
     // Executors backing this pool.
     std::vector<std::unique_ptr<NumaAwareExecutor>> workers_;
     // Used to pick threads when device_idx is not specified in the enqueue API

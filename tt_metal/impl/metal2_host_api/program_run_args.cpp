@@ -14,14 +14,15 @@
 #include <variant>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/runtime_args_data.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -468,14 +469,153 @@ void ValidateGlobalSemaphoreArgs(
     }
 }
 
-uint32_t GlobalSemaphoreAddressWord(const GlobalSemaphoreParamName& param_name, const GlobalSemaphore& semaphore) {
-    const DeviceAddr address = semaphore.address();
+// The CRTA word that holds `address`, the address of the `kind` argument for parameter `param_name`.
+// Fails when the address does not fit in 32 bits.
+uint32_t CrtaAddressWord(std::string_view kind, std::string_view param_name, DeviceAddr address) {
     TT_FATAL(
         address <= std::numeric_limits<uint32_t>::max(),
-        "GlobalSemaphore argument for '{}' has address {}, which exceeds uint32_t max",
+        "{} argument for '{}' has address {}, which exceeds uint32_t max",
+        kind,
         param_name,
         address);
     return static_cast<uint32_t>(address);
+}
+
+uint32_t GlobalSemaphoreAddressWord(const GlobalSemaphoreParamName& param_name, const GlobalSemaphore& semaphore) {
+    return CrtaAddressWord("GlobalSemaphore", param_name.get(), semaphore.address());
+}
+
+using MeshSocketArgs = Table<experimental::MeshSocketParamName, experimental::MeshSocketArgument>;
+
+// The CRTA word that holds the config buffer address of `socket`, the argument for parameter `param_name`.
+uint32_t MeshSocketAddressWord(
+    const experimental::MeshSocketParamName& param_name, const distributed::MeshSocket& socket) {
+    return CrtaAddressWord("MeshSocket", param_name.get(), socket.get_config_buffer_address());
+}
+
+// Checks that `socket`, supplied for parameter `param_name`, has an endpoint core at every node of every kernel that
+// binds the parameter, on every device of the Program.
+void ValidateMeshSocketEndpointCores(
+    const detail::ProgramImpl& program_impl,
+    const experimental::MeshSocketParamName& param_name,
+    const distributed::MeshCoordinateRange& devices,
+    const distributed::MeshSocket& socket) {
+    const std::vector<distributed::MeshCoreCoord> endpoint_cores = socket.get_active_cores();
+    for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
+        std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        const bool binds_parameter =
+            std::ranges::any_of(kernel->mesh_socket_binding_handles(), [&](const MeshSocketBindingHandle& handle) {
+                return handle.mesh_socket_parameter_name == param_name.get();
+            });
+        if (!binds_parameter) {
+            continue;
+        }
+        for (const distributed::MeshCoordinate& device : devices) {
+            for (const CoreCoord& node : kernel->logical_cores()) {
+                TT_FATAL(
+                    std::ranges::find(endpoint_cores, distributed::MeshCoreCoord(device, node)) != endpoint_cores.end(),
+                    "Kernel '{}' binds MeshSocketParameter '{}', but node {} on device {} is not an endpoint core of "
+                    "the supplied MeshSocket.",
+                    kernel_name,
+                    param_name,
+                    node.str(),
+                    device);
+            }
+        }
+    }
+}
+
+// Validates a MeshSocketArgument list against the Program's MeshSocketParameters.
+void ValidateMeshSocketArgs(const Program& program, const MeshSocketArgs& mesh_socket_args, bool require_all) {
+    const detail::ProgramImpl& program_impl = program.impl();
+    for (const auto& [param_name, arg] : mesh_socket_args) {
+        const detail::ProgramImpl::RegisteredMeshSocketParameter* parameter =
+            program_impl.get_mesh_socket_parameter(param_name.get());
+        TT_FATAL(parameter != nullptr, "MeshSocketArgument references unknown MeshSocketParameter '{}'.", param_name);
+        const distributed::MeshSocket& socket = arg.get();
+        TT_FATAL(
+            socket.get_config_buffer() != nullptr,
+            "MeshSocketArgument for '{}' supplies a MeshSocket that was not allocated on this rank.",
+            param_name);
+        TT_FATAL(
+            socket.get_mesh_device() == parameter->device,
+            "MeshSocketArgument for '{}' supplies a MeshSocket created on a different MeshDevice than the one this "
+            "Program was built for.",
+            param_name);
+        ValidateMeshSocketEndpointCores(program_impl, param_name, parameter->devices, socket);
+    }
+    if (require_all) {
+        for (const std::string& declared : program_impl.get_registered_mesh_socket_parameter_names()) {
+            TT_FATAL(
+                mesh_socket_args.contains(experimental::MeshSocketParamName{declared}),
+                "MeshSocketParameter '{}' is declared in the Program but has no MeshSocketArgument entry.",
+                declared);
+        }
+    }
+}
+
+// Writes the config address of each SUPPLIED MeshSocket into the CRTA word of every binding of its parameter.
+// Bindings of omitted parameters keep their address.
+// Fails when a kernel that binds a supplied MeshSocket has no CRTA buffer yet (no Program::set_program_run_args
+// call so far).
+void PatchMeshSocketCrtas(const detail::ProgramImpl& program_impl, const MeshSocketArgs& mesh_socket_args) {
+    if (mesh_socket_args.empty()) {
+        return;
+    }
+    for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
+        std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        for (const auto& handle : kernel->mesh_socket_binding_handles()) {
+            const experimental::MeshSocketParamName param_name{handle.mesh_socket_parameter_name};
+            const auto arg = mesh_socket_args.get(param_name);
+            if (!arg.has_value()) {
+                continue;
+            }
+            TT_FATAL(
+                !kernel->common_runtime_args().empty(),
+                "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
+                "MeshSocket bindings. Call Program::set_program_run_args at least once before a partial update.",
+                kernel_name);
+            kernel->common_runtime_args_data()[handle.addr_crta_word] = MeshSocketAddressWord(param_name, arg->get());
+        }
+    }
+}
+
+// Whether `kernel` has dispatch-buffer sections that the framework fills from bindings (tensor addresses,
+// scratchpad addresses, GlobalSemaphore addresses, MeshSocket addresses, fabric connection words).
+bool HasFrameworkSuppliedArgs(const Kernel& kernel) {
+    return !kernel.tensor_binding_handles().empty() || !kernel.scratchpad_binding_handles().empty() ||
+           !kernel.global_semaphore_binding_handles().empty() || !kernel.mesh_socket_binding_handles().empty() ||
+           !kernel.fabric_connection_binding_handles().empty();
+}
+
+// Writes the address of each SUPPLIED GlobalSemaphore into the CRTA word of every binding of its parameter.
+// Bindings of omitted parameters keep their address.
+// Fails when a kernel that binds a supplied GlobalSemaphore has no CRTA buffer yet (no Program::set_program_run_args
+// call so far).
+void PatchGlobalSemaphoreCrtas(
+    const detail::ProgramImpl& program_impl,
+    const Table<GlobalSemaphoreParamName, ProgramRunArgs::GlobalSemaphoreArgument>& global_semaphore_args) {
+    if (global_semaphore_args.empty()) {
+        return;
+    }
+    for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
+        std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        for (const auto& handle : kernel->global_semaphore_binding_handles()) {
+            const GlobalSemaphoreParamName param_name{handle.global_semaphore_parameter_name};
+            const auto arg = global_semaphore_args.get(param_name);
+            if (!arg.has_value()) {
+                continue;
+            }
+            TT_FATAL(
+                !kernel->common_runtime_args().empty(),
+                "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
+                "GlobalSemaphore bindings. Call Program::set_program_run_args at least once before a partial "
+                "update.",
+                kernel_name);
+            kernel->common_runtime_args_data()[handle.addr_crta_word] =
+                GlobalSemaphoreAddressWord(param_name, arg->get());
+        }
+    }
 }
 
 // A PrefetcherPipe relay DFB is exactly the pipe ring (entry_size * num_entries == ring_size, entry
@@ -862,6 +1002,8 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
 
     ValidateGlobalSemaphoreArgs(program, params.global_semaphore_args, /*require_all=*/true);
 
+    ValidateMeshSocketArgs(program, params.advanced_options.mesh_socket_args, /*require_all=*/true);
+
     ValidateSRAMArenaArgs(program, params.advanced_options.sram_arena_args, /*require_all=*/true);
 
     // Validate PrefetcherPipe arguments (delegated to shared helper; full path requires all).
@@ -1101,6 +1243,27 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         }
     };
 
+    auto append_mesh_socket_crtas = [&params](const auto& mesh_socket_handles, std::vector<uint32_t>& out) {
+        for (const auto& handle : mesh_socket_handles) {
+            const experimental::MeshSocketParamName param_name{handle.mesh_socket_parameter_name};
+            const auto arg = params.advanced_options.mesh_socket_args.get(param_name);
+            TT_FATAL(
+                arg.has_value(),
+                "Internal error: MeshSocket binding '{}' has no MeshSocketArgument (validation should have caught "
+                "this).",
+                param_name);
+            out.push_back(MeshSocketAddressWord(param_name, arg->get()));
+        }
+    };
+
+    // Patch every per-node RTA section that the framework (not the user) fills: the per-node
+    // TensorBinding section, then the fabric connection section. Shared by the main kernel_run_args loop and the
+    // binding-only second pass.
+    auto patch_framework_rtas = [&tensor_by_param](Kernel& kernel, std::string_view kernel_name) {
+        PatchPerNodeBindingRtas(kernel, tensor_by_param, kernel_name, /*require_all=*/true);
+        kernel.write_fabric_connection_runtime_args();
+    };
+
     // Install a kernel's assembled CRTA buffer. set_common_runtime_args allocates storage but fatals
     // if called twice, so it can only be used the first time; on subsequent Program::set_program_run_args calls
     // (e.g. re-enqueue with new args) the already-allocated buffer is patched in place. Shared by the
@@ -1130,13 +1293,13 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
     //
     // Layout:
     //   RTA per-node:  [named_rta_0 ... named_rta_N-1, RTA arrays, per_node_ta_addr_0 ... per_node_ta_addr_P-1,
-    //                   vararg_0 ... vararg_M-1]
+    //                   fabric_connection_words, vararg_0 ... vararg_M-1]
     //   CRTA:          [named_crta_0 ... named_crta_K-1, CRTA arrays, ta_addr_0 ... ta_addr_B-1, scratch_addr_0 ...
     //   scratch_addr_S-1,
     //                   vararg_0 ... vararg_L-1]
     //
-    // RTA layout has three sections: named RTAs (scalars, then arrays), per-node TensorBinding addresses, and RTA
-    // varargs.
+    // RTA layout has four sections: named RTAs (scalars, then arrays), per-node TensorBinding addresses, fabric
+    // connection words, and RTA varargs.
     // CRTA layout has four sections: named CRTAs (scalars, then arrays), TensorBinding addresses, Scratchpad
     // addresses, and CRTA varargs.
     //
@@ -1154,7 +1317,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         const auto& array_slots_of = schema->runtime_array_arg_slots;
 
         // RTA layout per node: [named_rta_0 ... named_rta_{N-1}, RTA arrays, per-node TensorBinding
-        // addresses, vararg_0 ... vararg_{M-1}].
+        // addresses, fabric connection words, vararg_0 ... vararg_{M-1}].
         // Named RTAs (scalar and array) are scattered to their declaration slots via the schema's
         // name->slot indexes (one hash lookup per supplied arg, O(N)/node — matching how
         // Program::update_program_run_args serializes); varargs are positional and follow the named section.
@@ -1276,7 +1439,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
                 const size_t num_varargs = has_varargs ? vararg_it->second->size() : 0;
 
                 // Value-initialized to the exact combined width so the scatter can assign by slot.
-                // The per-node TensorBinding section is filled by PatchPerNodeBindingRtas below.
+                // The per-node TensorBinding and fabric connection sections are filled by patch_framework_rtas below.
                 std::vector<uint32_t> combined(rta_vararg_offset + num_varargs, 0u);
                 if (has_named) {
                     for (const auto& [slot, value] : named_it->second) {
@@ -1290,9 +1453,9 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
                 kernel->set_runtime_args(node, combined);
             }
         }
-        PatchPerNodeBindingRtas(*kernel, tensor_by_param, kernel_name.get(), /*require_all=*/true);
+        patch_framework_rtas(*kernel, kernel_name.get());
 
-        // Assemble the kernel's per-enqueue CRTA buffer in four structurally-separate sections:
+        // Assemble the kernel's per-enqueue CRTA buffer in six structurally-separate sections:
         //   1. User-named CRTAs: the scalars, in schema order, sourced from common_runtime_arg_values;
         //      then the arrays, at their schema slots, sourced from common_runtime_array_arg_values.
         //   2. TensorBinding section, in binding-handle order, sourced from TensorArgument via the
@@ -1302,7 +1465,8 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         //   3. Scratchpad section, in binding order, one word each (the allocated L1 base address,
         //      0 here until allocate_scratchpads patches it at program-compile time).
         //   4. GlobalSemaphore section, in binding order, one word each (the bound GlobalSemaphore's address).
-        //   5. Common runtime varargs, in caller-supplied order.
+        //   5. MeshSocket section, in binding order, one word each (the bound MeshSocket's config address).
+        //   6. Common runtime varargs, in caller-supplied order.
         const auto& binding_handles = kernel->tensor_binding_handles();
         std::vector<uint32_t> combined_crtas;
         combined_crtas.reserve(
@@ -1326,6 +1490,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         append_binding_crtas(binding_handles, combined_crtas);
         append_scratchpad_crtas(kernel->scratchpad_binding_handles(), combined_crtas);
         append_global_semaphore_crtas(kernel->global_semaphore_binding_handles(), combined_crtas);
+        append_mesh_socket_crtas(kernel->mesh_socket_binding_handles(), combined_crtas);
         combined_crtas.insert(
             combined_crtas.end(),
             kernel_common_runtime_varargs(kernel_params).begin(),
@@ -1334,12 +1499,12 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         install_crtas(kernel, combined_crtas, kernel_name.get());
     }
 
-    // Second pass: kernels that bind tensors, a scratchpad and/or a GlobalSemaphore but were omitted from
-    // kernel_run_args. A kernel whose only per-enqueue state is binding addresses (no named
-    // RTAs/CRTAs and no varargs — a scratchpad's address is framework-supplied, not user-supplied) is
-    // allowed to be absent from kernel_run_args (see ValidateProgramRunArgs). The loop above only visits
-    // kernels present in kernel_run_args, so such a kernel's binding + scratchpad CRTA sections would
-    // never be written. Fill them here. Kernels with neither need no CRTA buffer.
+    // Second pass: kernels that bind tensors, a scratchpad, a GlobalSemaphore, a MeshSocket and/or a fabric connection
+    // but were omitted from kernel_run_args. A kernel whose only per-enqueue state is binding addresses (no named
+    // RTAs/CRTAs and no varargs — a scratchpad's address and the fabric connection words are framework-supplied,
+    // not user-supplied) is allowed to be absent from kernel_run_args (see ValidateProgramRunArgs). The loop above
+    // only visits kernels present in kernel_run_args, so such a kernel's binding, scratchpad and fabric connection
+    // sections would never be written. Fill them here. Kernels with none of these need no RTA or CRTA buffer.
     std::unordered_set<std::string> kernels_in_run_args;
     kernels_in_run_args.reserve(params.kernel_run_args.size());
     for (const auto& kernel_params : params.kernel_run_args) {
@@ -1350,30 +1515,33 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
             continue;  // Already filled (and its CRTA buffer allocated) by the loop above.
         }
         std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        if (!HasFrameworkSuppliedArgs(*kernel)) {
+            continue;  // No bindings => nothing to supply; no CRTA dispatch buffer needed.
+        }
         const auto& binding_handles = kernel->tensor_binding_handles();
         const auto& scratchpad_handles = kernel->scratchpad_binding_handles();
         const auto& global_semaphore_handles = kernel->global_semaphore_binding_handles();
-        if (binding_handles.empty() && scratchpad_handles.empty() && global_semaphore_handles.empty()) {
-            continue;  // No bindings => nothing to supply; no CRTA dispatch buffer needed.
-        }
         // Binding-only kernel: its CRTA buffer is exactly the binding sections (it has
         // no named CRTAs or varargs, else validation would have required a kernel_run_args entry).
         // install_crtas allocates the buffer on the first Program::set_program_run_args call and patches it in place
         // on later ones (e.g. re-enqueue with a new tensor), mirroring the main loop.
-        // Likewise, each node's RTA buffer is exactly the per-node TensorBinding section.
-        if (const uint32_t per_node_words = kernel->get_rta_layout().binding_section_words; per_node_words > 0) {
+        // Likewise, each node's RTA buffer is exactly the per-node framework sections.
+        const KernelRtaLayout& rta_layout = kernel->get_rta_layout();
+        if (const uint32_t per_node_words = rta_layout.vararg_section_offset - rta_layout.num_named_words;
+            per_node_words > 0) {
             if (kernel->cores_with_runtime_args().empty()) {
                 const std::vector<uint32_t> zeros(per_node_words, 0u);
                 for (const auto& node : kernel->logical_cores()) {
                     kernel->set_runtime_args(node, zeros);
                 }
             }
-            PatchPerNodeBindingRtas(*kernel, tensor_by_param, kernel_name, /*require_all=*/true);
+            patch_framework_rtas(*kernel, kernel_name);
         }
         std::vector<uint32_t> combined_crtas;
         append_binding_crtas(binding_handles, combined_crtas);
         append_scratchpad_crtas(scratchpad_handles, combined_crtas);
         append_global_semaphore_crtas(global_semaphore_handles, combined_crtas);
+        append_mesh_socket_crtas(kernel->mesh_socket_binding_handles(), combined_crtas);
         install_crtas(kernel, combined_crtas, kernel_name);
     }
 
@@ -1702,6 +1870,9 @@ void ValidateUpdateProgramRunArgs(const Program& program, const ProgramRunArgs& 
     // GlobalSemaphore args: any may be omitted (its prior address is retained).
     ValidateGlobalSemaphoreArgs(program, params.global_semaphore_args, /*require_all=*/false);
 
+    // MeshSocket args: any may be omitted (its prior address is retained).
+    ValidateMeshSocketArgs(program, params.advanced_options.mesh_socket_args, /*require_all=*/false);
+
     ValidateSRAMArenaArgs(program, params.advanced_options.sram_arena_args, /*require_all=*/false);
 
     // PrefetcherPipe args: any may be omitted (the binding is sticky); a supplied one must name a
@@ -1908,26 +2079,10 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
     }
 
     // ---- GlobalSemaphore bindings: patch CRTA address slots for SUPPLIED GlobalSemaphores only ----
-    if (!params.global_semaphore_args.empty()) {
-        for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
-            std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
-            for (const auto& handle : kernel->global_semaphore_binding_handles()) {
-                const GlobalSemaphoreParamName param_name{handle.global_semaphore_parameter_name};
-                const auto arg = params.global_semaphore_args.get(param_name);
-                if (!arg.has_value()) {
-                    continue;
-                }
-                TT_FATAL(
-                    !kernel->common_runtime_args().empty(),
-                    "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
-                    "GlobalSemaphore bindings. Call Program::set_program_run_args at least once before a partial "
-                    "update.",
-                    kernel_name);
-                kernel->common_runtime_args_data()[handle.addr_crta_word] =
-                    GlobalSemaphoreAddressWord(param_name, arg->get());
-            }
-        }
-    }
+    PatchGlobalSemaphoreCrtas(program_impl, params.global_semaphore_args);
+
+    // ---- MeshSocket bindings: patch CRTA address slots for SUPPLIED MeshSockets only ----
+    PatchMeshSocketCrtas(program_impl, params.advanced_options.mesh_socket_args);
 
     // ---- PrefetcherPipe args: omitted parameters keep their bound pipe; a supplied one is bound
     //      (no-op when it is the already-bound object) ----
@@ -1977,6 +2132,18 @@ ProgramRunArgs MergeProgramRunArgs(
                     name);
             }
             base.global_semaphore_args.insert({name, arg});
+        }
+
+        // MeshSocket args: union by parameter name (disjoint). Same insert-not-[] reasoning as
+        // tensor_args: reference_wrapper is not default-constructible.
+        for (const auto& [name, arg] : other.advanced_options.mesh_socket_args) {
+            if (validation == ValidationMode::FULL) {
+                TT_FATAL(
+                    !base.advanced_options.mesh_socket_args.contains(name),
+                    "MergeProgramRunArgs: MeshSocketParameter '{}' is specified in more than one ProgramRunArgs.",
+                    name);
+            }
+            base.advanced_options.mesh_socket_args.insert({name, arg});
         }
 
         // PrefetcherPipe args: union by parameter name (disjoint). Same insert-not-[] reasoning as

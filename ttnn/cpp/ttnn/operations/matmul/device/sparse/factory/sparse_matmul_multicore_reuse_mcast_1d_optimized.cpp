@@ -13,9 +13,9 @@
 #include <array>
 #include <utility>
 
-#include "tt-metalium/work_split.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include "tt-metalium/utils/work_split.hpp"
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -111,12 +111,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // (0 = off), so no preprocessor defines and no compile-time arg layout changes are needed in the
     // shared reader kernels. Both readers are shared with the dense matmul factories, which pass
     // {"num_active", 0} for the same reason they already bind an unused sparsity slot.
-    const bool use_indices = operation_attributes.use_indices && !tensor_args.optional_input_tensors.empty() &&
-                             tensor_args.optional_input_tensors.at(0).has_value();
-    uint32_t num_active = 0;
-    if (use_indices) {
-        num_active = tensor_args.optional_input_tensors.at(0)->logical_volume();
-    }
+    const Tensor* indices = sparse_matmul_indices(operation_attributes, tensor_args);
+    const bool use_indices = indices != nullptr;
+    const uint32_t num_active = use_indices ? indices->logical_volume() : 0;
     // In indexed mode the readers never broadcast per-slot validity (every iterated batch is valid),
     // so get_batch_from_reader is forced false regardless of nnz.
     const bool get_batch_from_reader = use_indices ? false : !nnz.has_value();
@@ -139,6 +136,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     const auto output_data_format = tt_metal::datatype_to_dataformat_converter(out_mesh_tensor.dtype());
 
     auto* const device = a.device();
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
     // With get_batch_from_reader, the in0 kernel on each node (the sender or a receiver) tells the
     // compute kernel on that node, batch by batch, whether to skip the batch. WH/BH do that through the
@@ -148,11 +146,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
 
     const auto in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     const auto in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on Blackhole's
-    // 64B alignment) are padded to it in DRAM. in0/in1 are interleaved here, so the reader copies
-    // tiles at the padded stride; the buffers must hold entries at the aligned stride and the unpacker
-    // walks tiles at the same stride. No-op when already aligned. Replaces the staging-buffer workaround.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment = is_quasar ? 1u : device_props.dram_alignment();
     const uint32_t in0_aligned_tile_size = tt::align(in0_single_tile_size, dram_alignment);
     const uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
     const auto output_single_tile_size = output_tile.get_tile_size(output_data_format);
@@ -162,7 +158,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // mask there, so reusing the slot avoids adding an operand to a kernel shared with the dense
     // matmul factories. The in0 sender ignores its own slot entirely in this mode, so it keeps
     // pointing at the real sparsity tensor.
-    const Tensor& in1_sparsity_tensor = use_indices ? tensor_args.optional_input_tensors.at(0).value() : sparsity;
+    const Tensor& in1_sparsity_tensor = use_indices ? *indices : sparsity;
     const MeshTensor& in1_sparsity_mesh_tensor = in1_sparsity_tensor.mesh_tensor();
     // Per-group fused bias (indexed mode only, validated by the device op): optional_input_tensors[1] is a
     // TILE tensor whose tile row e holds group e's [1, N] bias. The shared in1 reader fetches tile row
@@ -241,10 +237,14 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    const auto interm0_data_format = packer_l1_acc_en
-                                         ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                         : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload or fused bias) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back = tt::tt_metal::is_mx(out_mesh_tensor.dtype()) && (num_blocks > 1 || use_bias);
+    const auto interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
     // interm0 entry size follows interm0_data_format, not the output dtype.
     const auto interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
@@ -509,7 +509,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
         // let an in0 kernel run up to two batches ahead of compute, for example past a skipped batch.
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = BATCH_VALID_DFB,
-            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .entry_size = device_props.node_local_mem_alignment(),
             .num_entries = 2,
             .data_format_metadata = tt::DataFormat::RawUInt16,
         });

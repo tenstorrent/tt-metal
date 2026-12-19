@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, or sqrt(softplus)) + bias, the
-// top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the dispatch prep's route words,
-// router_common.hpp route_words).
+// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, sqrt(softplus), or the
+// softmax's exp) + bias, the top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the
+// dispatch prep's route words, router_common.hpp route_words).
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/router_common.hpp"
 
@@ -20,10 +20,14 @@
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-// (ROUTER_SQRTSOFTPLUS stays a define: it selects the SFPU headers included, and goes with the LLK's INP_FLOAT32)
+// (ROUTER_SQRTSOFTPLUS and ROUTER_SOFTMAX stay defines: they select the SFPU headers included; the first goes with
+// the LLK's INP_FLOAT32)
 #ifdef ROUTER_SQRTSOFTPLUS
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/sqrt.h"
+#endif
+#ifdef ROUTER_SOFTMAX
+#include "api/compute/eltwise_unary/exp.h"
 #endif
 #include "api/debug/kernel_profiler.hpp"
 
@@ -258,13 +262,19 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus)), biased = scores + bias
-                   // (bias^T: per row)
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus); ROUTER_SOFTMAX: exp),
+                   // biased = scores + bias (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
+#elif defined(ROUTER_SOFTMAX)
+                   // (the softmax's numerator: the rows' weights, score / the picks' sum, are the softmax
+                    // renormalized over the picks, and the top-K the logits'. The fp32-accurate exp of an fp32 DEST,
+                    // unshifted: its range is RouterScoreFunc::Softmax's, moe_block_config.hpp)
+                    exp_tile_init();
+                    exp_tile(0);
 #else
                     sigmoid_tile_init();
                     sigmoid_tile(0);
@@ -361,13 +371,18 @@ void process_row_block(const RouterComputeArgs& args) {
                 tile_regs_release();
             }
             cb_push_back(cb_best, 1);
+            PACK(({  // (drain the packer: the row builders read the best page and the scores with plain loads)
+                TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK);
+                ckernel::tensix_sync();
+            }));
             const uint32_t done_words = args.done_words;
             PACK(({  // (the last best pair packed: the joint rows can go - BRISC and NCRISC told)
                 *reinterpret_cast<volatile uint32_t*>(done_words + router_done_words::kTopKDone) = 1;
                 *reinterpret_cast<volatile uint32_t*>(done_words + router_done_words::kNcriscTopKDone) = 1;
             }));
             {  // the joint rows' last two shares (tokens 16 .. 23 the MATH thread, 24 .. 31 the PACK thread; soft
-               // float): the cb_best page is in L1 once PACK passed its push - PACK tells MATH (math_sync_address)
+               // float): the cb_best page is in L1 once PACK has drained the packer (above) - PACK tells MATH
+               // (math_sync_address)
                 const uint32_t best_page_l1 = args.best_page_l1, rows_l1 = args.rows_l1;
                 // (my block of cb_logits: the scores)
                 const uint32_t scores_l1 = args.logits_l1 + router_tp_position * router_score_stride;

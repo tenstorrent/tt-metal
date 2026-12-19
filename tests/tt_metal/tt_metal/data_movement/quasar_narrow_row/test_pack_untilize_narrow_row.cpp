@@ -31,8 +31,8 @@
 #include <tt-logger/tt-logger.hpp>
 #include "device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "kernels/narrow_row_engine_mode.hpp"
 
@@ -168,7 +168,7 @@ struct RunConfig {
 // Returns true iff the narrow-row matrix is exactly right.
 bool run_narrow_row(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const Buffers& buffers, const RunConfig& cfg) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const NodeCoord node{0, 0};
 
     // Outgrowing the buffers is silent otherwise: the stimulus resize() below would TRUNCATE

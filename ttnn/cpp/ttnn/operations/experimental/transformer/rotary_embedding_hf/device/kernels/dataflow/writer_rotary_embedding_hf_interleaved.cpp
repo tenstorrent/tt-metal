@@ -5,24 +5,23 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     Noc noc;
 
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_tiles = get_arg_val<uint32_t>(1);
-    uint32_t start_id = get_arg_val<uint32_t>(2);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t start_id = get_arg(args::start_id);
 
-    constexpr uint32_t output_cb_id = get_compile_time_arg_val(0);
-    constexpr auto dst_args = TensorAccessorArgs<1>();
+    constexpr uint32_t output_cb_id = dfb::output;
 
-    const uint32_t output_tile_bytes = get_tile_size(output_cb_id);
-    const auto s = TensorAccessor(dst_args, dst_addr, output_tile_bytes);
+    DataflowBuffer cb_output(output_cb_id);
 
-    CircularBuffer cb_output(output_cb_id);
+    const uint32_t output_tile_bytes = cb_output.get_tile_size();
+    const auto s = TensorAccessor(tensor::output);
 
     uint32_t output_curr_id = start_id;
 

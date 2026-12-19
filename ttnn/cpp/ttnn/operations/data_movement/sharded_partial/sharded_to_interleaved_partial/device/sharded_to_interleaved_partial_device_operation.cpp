@@ -34,12 +34,36 @@ void ShardedToInterleavedPartialDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         (cache_tensor.physical_volume() / cache_tensor.padded_shape()[-1]) % args.num_slices == 0,
         "Total height of a tensor must be divisible by num_slices!");
+    // The slice is written at a multiple of its row count, so it must be whole tile rows and exactly one slice of
+    // the cache tensor: a slice of partial tile rows starts mid-tile, and a larger slice writes past the cache.
+    {
+        const uint32_t cache_rows = cache_tensor.physical_volume() / cache_tensor.padded_shape()[-1];
+        const uint32_t slice_rows = cache_rows / args.num_slices;
+        TT_FATAL(
+            slice_rows % tt::constants::TILE_HEIGHT == 0,
+            "Each slice must have a multiple of {} rows, but {} rows in {} slices give {} rows per slice",
+            tt::constants::TILE_HEIGHT,
+            cache_rows,
+            args.num_slices,
+            slice_rows);
+        // An empty input writes nothing (skip_launch), so it has no slice size to match.
+        TT_FATAL(
+            input_tensor.logical_volume() == 0 ||
+                (input_tensor.physical_volume() / input_tensor.padded_shape()[-1] == slice_rows &&
+                 input_tensor.padded_shape()[-1] == cache_tensor.padded_shape()[-1]),
+            "The slice must have the {} rows and the width {} of one slice of the cache tensor, but its padded shape "
+            "is {}",
+            slice_rows,
+            cache_tensor.padded_shape()[-1],
+            input_tensor.padded_shape());
+    }
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to shard need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
 
     TT_FATAL(input_tensor.memory_config().is_sharded(), "Input tensor must be sharded");
-    if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+    if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
+        input_tensor.logical_volume() != 0) {
         if (input_tensor.padded_shape()[-1] % shard_spec.shape[1] != 0 ||
             ((input_tensor.physical_volume() / input_tensor.padded_shape()[-1]) % shard_spec.shape[0]) != 0) {
             TT_FATAL(
@@ -53,6 +77,12 @@ void ShardedToInterleavedPartialDeviceOperation::validate_on_program_cache_miss(
             input_tensor.layout() == Layout::TILE,
             "Input tensor layout must be TILE but got {}",
             input_tensor.layout());
+        TT_FATAL(
+            ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(input_tensor.dtype(), args.output_dtype),
+            "sharded_to_interleaved_partial: datacopy cannot convert {} -> {} (reinterprets bits); use "
+            "ttnn.typecast.",
+            input_tensor.dtype(),
+            args.output_dtype);
     }
 }
 

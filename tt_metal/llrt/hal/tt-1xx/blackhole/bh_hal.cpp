@@ -175,9 +175,8 @@ public:
     std::vector<std::string> defines(const Params& params) const override {
         auto defines = HalJitBuildQueryBase::defines(params);
         defines.push_back("ARCH_BLACKHOLE");
-        // ttsim does not model every config register (PACK_GLOBAL_CFG_CTL). UMD picks ttsim over RTL emulation by
-        // the same .so test.
-        if (params.rtoptions.get_simulator_path().extension() == ".so") {
+        // ttsim does not model every config register (PACK_GLOBAL_CFG_CTL).
+        if (params.rtoptions.is_ttsim_simulator()) {
             defines.push_back("TT_METAL_TTSIM");
         }
         // Push back the physical erisc id
@@ -187,7 +186,8 @@ public:
             }
             defines.push_back(
                 "PHYSICAL_AERISC_ID=" + std::to_string(hal_.get_active_eth_physical_erisc(params.processor_id)));
-            if (enable_aerisc_ptp_trace_) {
+            // ttsim doesn't model the PTP timer (ETH_CTRL_A_PTP_TIMER_A_CFR_TIMER_LO) the trace stamps with.
+            if (enable_aerisc_ptp_trace_ && !params.rtoptions.is_ttsim_simulator()) {
                 defines.push_back("AERISC_PTP_TRACE_SUPPORTED");
             }
         }
@@ -241,11 +241,11 @@ public:
             enable_2_erisc_mode_) {
             cflags += "-Werror=stack-usage=1912 ";
         }
-        // We need to disable -mtt-fix-whbhebreak for asserts using ebreak.
+        // We need to disable -mtt-fix-ebreak for asserts using ebreak.
         // After asserts, we don't want to continue code execution, so we don't need 8 nops after ebreak (as it will
         // unnecessarily grow code size).
         if (params.rtoptions.get_lightweight_kernel_asserts() || params.rtoptions.get_llk_asserts()) {
-            cflags += "-mno-tt-fix-whbhebreak ";
+            cflags += "-mno-tt-fix-ebreak ";
         }
         return cflags;
     }
@@ -254,11 +254,6 @@ public:
         if (!hal_.get_supports_rvv(params.core_type, params.processor_class, params.processor_id)) {
             return {};
         }
-        // -march is the exact ISA string -mcpu=tt-bh-tensix resolves to (per
-        // `riscv-tt-elf-g++ -mcpu=tt-bh-tensix -v`), plus _zve32f. Passed after -mcpu (recipe
-        // cflags are appended after common_flags), so it overrides the arch while keeping the
-        // tt-bh-tensix tuning.
-        //
         // -fno-lto: emit a plain (non-LTO) object for this TU. With -flto the RVV builtins are
         // streamed as GIMPLE and re-expanded by the link-stage LTRANS units, which do not carry
         // the vector -march, breaking code generation at link time (observed with sfpi 7.70.0).
@@ -269,7 +264,7 @@ public:
         //
         // -Wno-error=array-bounds: RVV intrinsic loads/stores through casted L1 pointers trip
         // -Warray-bounds false positives at -O3 under -Werror.
-        return "-march=rv32im_zmmul_zaamo_zba_zbb_xtttensixbh_zve32f -fno-lto "
+        return "-mcpu=tt-bh-vector-tensix -fno-lto "
                "-fno-tree-vectorize -fno-tree-slp-vectorize -Wno-error=array-bounds ";
     }
 
@@ -491,6 +486,7 @@ void Hal::initialize_bh(
     this->noc_addr_local_bits_ = NOC_ADDR_LOCAL_BITS;
     this->noc_addr_node_id_bits_ = NOC_ADDR_NODE_ID_BITS;
     this->noc_max_burst_size_bytes_ = NOC_MAX_BURST_SIZE;
+    this->noc_max_bytes_in_packet_ = NOC_MAX_BURST_SIZE;  // no overlay packetization below the burst size
     this->noc_encoding_reg_ = COORDINATE_VIRTUALIZATION_ENABLED ? NOC_CFG(NOC_ID_LOGICAL) : NOC_NODE_ID;
     this->noc_coord_reg_offset_ = NOC_COORD_REG_OFFSET;
     this->noc_overlay_start_addr_ = NOC_OVERLAY_START_ADDR;

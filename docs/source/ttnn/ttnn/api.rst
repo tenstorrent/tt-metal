@@ -65,6 +65,18 @@ Trace
    ttnn.execute_trace
    ttnn.release_trace
 
+Command List
+************
+
+.. autosummary::
+   :toctree: api
+   :nosignatures:
+   :template: class.rst
+
+   ttnn.CommandListBuilder
+   ttnn.CommandList
+   ttnn.CmdListParam
+
 Memory Config
 *************
 
@@ -91,6 +103,7 @@ Core
    ttnn.copy_device_to_host_tensor
    ttnn.copy_host_to_device_tensor
    ttnn.copy_host_to_device_tensor_partial
+   ttnn.copy_host_to_device_tensor_regions
    ttnn.cpu_shards
    ttnn.deallocate
    ttnn.dump_tensor
@@ -642,6 +655,7 @@ Generic
    :template: function.rst
 
    ttnn.generic_op
+   ttnn.experimental.generic_op
 
 KV Cache
 ========

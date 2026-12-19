@@ -262,6 +262,7 @@ def _variant_kwargs(
         test_name="sources/topk_xl_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(1),
             DEST_SYNC(dest_sync),  # K=2048 uses Dest tiles 0-7 (fp32 with SyncFull).
             TOPK_XL(
                 k=K,
@@ -286,7 +287,6 @@ def _variant_kwargs(
             *extra_templates,
         ],
         runtimes=[
-            LOOP_FACTOR(1),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(

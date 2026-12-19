@@ -2338,6 +2338,25 @@ def test_bcast(input_shape_a, device, bcast_dim, math_op):
     assert comp_pass
 
 
+def test_bcast_rejects_non_float_b(device, expect_error):
+    torch.manual_seed(0)
+    a_shape = [1, 1, 32, 32]
+    b_shape = [1, 1, 1, 32]
+    a_pt = torch.rand(a_shape, dtype=torch.bfloat16)
+
+    b_pt = torch.rand(b_shape, dtype=torch.bfloat16)
+    a_tt = ttnn.from_torch(a_pt, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    b_tt = ttnn.from_torch(b_pt, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    output_tensor = ttnn.bcast(a_tt, b_tt, ttnn.BcastOpMath.ADD, ttnn.BcastOpDim.H)
+    golden_tensor = ttnn.get_golden_function(ttnn.bcast)(a_pt, b_pt, ttnn.BcastOpMath.ADD, ttnn.BcastOpDim.H)
+    assert compare_pcc([output_tensor], [golden_tensor], 0.9999)
+
+    b_int_pt = torch.randint(-100, 100, b_shape, dtype=torch.int32)
+    b_int_tt = ttnn.from_torch(b_int_pt, dtype=ttnn.int32, device=device, layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "Unsupported data format for input tensor B"):
+        ttnn.bcast(a_tt, b_int_tt, ttnn.BcastOpMath.ADD, ttnn.BcastOpDim.H)
+
+
 def test_yolov8_add_small(device):
     tor_a = torch.tensor(
         [
@@ -5061,6 +5080,39 @@ def test_binary_specless_sharded_output_zero_volume(device, shape, layout):
     assert result_mc.shard_spec is not None, "guard must produce a sharded spec, not fall back to interleaved"
     result_torch = ttnn.to_torch(result)
     assert result_torch.numel() == 0, f"Expected zero-volume result, got shape {result_torch.shape}"
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda a, b: ttnn.add(a, b),
+        lambda a, b: ttnn.add(
+            a, b, memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1)
+        ),
+        lambda a, b: ttnn.relu(a),
+        lambda a, b: ttnn.typecast(a, ttnn.float32),
+    ],
+    ids=["add", "add_height_sharded", "relu", "typecast"],
+)
+def test_zero_volume_op_skips_launch(device, op):
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    shape = (1, 1, 0, 64)
+    a = ttnn.from_torch(torch.empty(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch.empty(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    entries_before = device.num_program_cache_entries()
+    result = op(a, b)
+    assert device.num_program_cache_entries() == entries_before, "zero-volume op must not build or launch a program"
+    assert ttnn.to_torch(result).numel() == 0
+
+
+@pytest.mark.parametrize("out_shape", [(1, 1, 0, 32), (1, 1, 32, 0), (1, 0, 32, 32)])
+def test_zero_volume_output_tensor_still_validated(device, out_shape, expect_error):
+    a = ttnn.from_torch(torch.rand((1, 1, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch.rand((1, 1, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    c = ttnn.from_torch(torch.empty(out_shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "does not match the broadcasted output shape"):
+        ttnn.add(a, b, output_tensor=c)
 
 
 @pytest.mark.parametrize(
