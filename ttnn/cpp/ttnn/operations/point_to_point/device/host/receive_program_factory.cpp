@@ -47,7 +47,7 @@ ttnn::device_operation::ProgramArtifacts receive_program_factory(
     // figure out packets
     const auto [packet_size_bytes, num_pages_per_packet, num_page_segments, total_packets] =
         detail::compute_aligned_packet_dims(
-            output_tensor.dtype(), output_page_size_bytes, output_num_pages, l1_alignment);
+            *output_tensor.device(), output_tensor.dtype(), output_page_size_bytes, output_num_pages, l1_alignment);
     // distribute work
     const CoreCoord use_cores = {1, 1};
 
@@ -64,7 +64,7 @@ ttnn::device_operation::ProgramArtifacts receive_program_factory(
     // DFB for packet headers
     constexpr auto buffering_factor = 2;  // this is in other fabric kernels
     constexpr auto num_packet_headers_storable = 2;
-    const auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
+    const auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes(*mesh_device);
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = PACKET_HEADER,
         .entry_size = static_cast<uint32_t>(packet_header_size_bytes),

@@ -200,7 +200,7 @@ def _production_payload_cells():
 
 @pytest.mark.parametrize("mesh_shape,fabric_payload,inputs,axes", _production_payload_cells())
 def test_production_payload(mesh_shape, fabric_payload, inputs, axes, mesh_device):
-    assert ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes() == fabric_payload
+    assert ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes(mesh_device) == fabric_payload
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 
