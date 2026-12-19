@@ -1,4 +1,4 @@
-STATUS: current item: prefill: global-layer SDPA (1.35 of 5.08 s at 32K; op change: single Q chunks + K/V chains in chunked mode) | started at: 2026-12-19T03:00Z | next item: served validation of the prefill SDPA change, then the next prefill / decode gap | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
+STATUS: current item: served hang in P4 found by val22 (fixed: gather multicast back on one NoC; val23 validating 31a8c0ad66d) | started at: 2026-12-19T04:05Z | next item: prefill short-chunk and decode b16 gaps, then final served validation and long evals | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -255,6 +255,7 @@ measured -2.73 ms.
 | c2c050196d2 (28-block weight rings in P1 and P4, P4 preloads 8 blocks of the next P1's ring) | 21/22 (`serving/api_results/c2c050196d2_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g19.log`) | served accuracy identical on all five texts (`logs/v19_sa.log`); GPQA-10 70% (7/10) in 467 s, no cap hits or missing answers; bench (`logs/bench_g19.log`) 1x128 TTFT 57.2 ms, 15.67 ms/token; 16x128 664.8 tok/s |
 | ba572dbacc8 (+ P2 -> P4 ring preload at B <= 2) | 21/22 (`serving/api_results/ba572dbacc8_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g20.log`) | served accuracy identical on all five texts (`logs/v20_sa.log`); GPQA-10 70% (7/10) in 578 s, one reply at the 32768 cap without an answer (coherent unfinished reasoning on isotope sums, no loop); bench (`logs/bench_g20.log`) 1x128 TTFT 58.5 ms, 15.57 ms/token; 16x128 659.2 tok/s |
 | 6d7c75cce00 (+ P1 -> P4 preload, P4 ring 32, q/k/v and attention-output buffers off the P4 workers) | 21/22 (`serving/api_results/6d7c75cce00_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g21.log`; batched == solo with 10 users runs the B=16 bucket: stock KV-update programs on the moved cores) | served accuracy identical on all five texts (`logs/v21_sa.log`); GPQA-10 80% (8/10) in 397 s, all replies end with an answer, no cap; bench (`logs/bench_g21.log`) 1x128 TTFT 56.4 ms, 15.40 ms/token; 16x128 677.6 tok/s |
+| 6eb2a4b1476 (prefill chunked SDPA single Q + K/V chains) | incomplete: the server hung during the suite (15 tests passed, 5 requests decoding, last step 03:50:4x; `serving/api_results/6eb2a4b1476_*`) | not run | **served hang, decode P4.** tt-triage (`logs/triage_g22*.out`): chip 1's gather hub G, NCRISC, stuck in `noc_cmd_buf_ready` inside the NOC0 half of the x1 multicast to the worker rectangle (still there on a second sample 10 min later), so chip 1's workers wait for x1 (p4_writer:243), its reducer for round-2 partials and its F for staged rows; chip 0 waits in round 2 for chip 1's partials (p4_writer:271, p4_hub:91). No worker NoC counter mismatch. That NOC0 half exists since 5743e9847c0 (P4 x1/h multicasts split over both NoCs, 2026-12-18 19:13Z); it ran ~460K served steps (~22M P4 programs) before this hang; the decode kernels are unchanged since 6d7c75cce00, which passed the same suite. Root cause of the stall not found (the only NOC0 multicast of the stage; F's small NOC0 semaphore multicast had completed). Fix d16a85decbd: the split is opt-in (`GEMMA4_P4_GSPLIT=1`), G multicasts each buffer whole from its BRISC on NOC1 as before 5743e9847c0: +0.10 ms per step at b1 and b16 (15.88 -> 15.98, 21.01 -> 21.11 back to back), decode teacher-forced KL identical (0.0206 / 0.0452 / 0.9804). Chips reset by hand (the server job exited 0). |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -299,6 +300,7 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 
 ## Known limits
 - Denied actions (recorded, not retried): `TT_VISIBLE_DEVICES=0,1 tt-smi -r` after stopping the eval server g11 with SIGTERM (2026-12-18 ~12:00Z); the next device job opened the chips without it.
+- One served hang (val22, 2026-12-19 03:50Z) inside P4's NOC0 x1 multicast; root cause not found. The two-NoC split is off by default (`GEMMA4_P4_GSPLIT`); validation scripts now time out the API suite, check the server responds after each step and reset the card when it does not (the hang kept `/metrics` answering, so the job runner's log watchdog did not fire).
 - Text only: multimodal inputs are rejected.
 - Penalties and logprobs are sampled on the host (vLLM path), slower per step.
 - P4's weight ring (32 blocks) is sized to the vLLM server's persistent L1 footprint (lowest buffer 1322688 on every core,
@@ -332,7 +334,7 @@ FPU source registers. Without GELU_TANH (SwiGLU users) the op is unchanged. Need
 Third: chunked (paged) SDPA, two opt-ins read when a program is built (`ttnn/cpp/ttnn/operations/gemma4_opt_in.hpp`,
 `sdpa_program_factory.cpp`, `kernels/dataflow/reader_interleaved.cpp`; commits 0f27160d5a3, 2baf9c9fe13, ea7cf2fb9cc;
 ~+110 lines; `tt/prefill.py` sets both at import; unset, every program is built as before). For causal chunked calls
-without a sliding window (our global layers): `TTNN_GEMMA4_CHUNKED_SINGLE_Q=1` deals Q chunks to cores one at a time
+(both layer kinds since 0ade743edbd): `TTNN_GEMMA4_CHUNKED_SINGLE_Q=1` deals Q chunks to cores one at a time
 (zigzag order kept) instead of in zigzag pairs: past a prompt's first chunk every Q chunk reads about the same prefix,
 and 8 heads x 32 Q chunks in pairs on 110 cores put 4 chunks on the busiest core (3 singly).
 `TTNN_GEMMA4_CHUNKED_KV_CHAINS=1` turns on the op's causal K/V chains in chunked mode (they were non-paged only): a
@@ -340,8 +342,10 @@ paged forwarding read, every Q chunk's prefix shared (offset by the runtime chun
 heavy zigzag halves), from a 16K-token prefix (below, the relay costs more than it saves). Global SDPA, 4096 rows
 (`tests/probe_prefill_ops.py gbound`), ms at prefix 0 / 4K / 12K / 28K: 2.68 / 7.48 / 17.2 / 36.9 -> 2.62 / 6.48 /
 14.2 / 28.1; 61K / 127K (single only -> both): 61.4 / 125.5 -> 57.1 / 116.5; 256 rows at 1280: 0.84 -> 0.47. Output
-equal (same pcc vs fp32 in every case; model prefill logits bit-identical, chunked == one-shot exact). Needs the
+equal (same pcc vs fp32 in every case; model prefill logits bit-identical, chunked == one-shot exact). Sliding layers with single Q chunks (0ade743edbd), ms: 4096 rows at prefix 0 / 4K / 28K 1.16 -> 0.89-0.90; 256 rows at 1280 0.55 -> 0.30; 1024 rows at 1024 0.57 -> 0.32. K/V chains stay global-only (sliding calls keep the stock rule). Needs the
 _ttnncpp.so / _ttnn.so rebuild as above.
+
+Tried and reverted (no change left in the tree): `output_concat_heads` for chunked SDPA (8fdaf186759, reverted in 31a8c0ad66d): the writer already supports it for plain SDPA; with it prefill skips `nlp_concat_heads`, but the prefill time did not change (256 / 1024 / 4096 rows 0.080 / 0.143 / 0.482 s with, 0.079 / 0.147 / 0.482 s without).
 
 ## Versions
 tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.32.0; board firmware 19.8.1.0;
@@ -404,3 +408,6 @@ tt-inference-server test suite 560d03fc50f8.
 | prefill global SDPA: is it bound by K/V re-reads? (`probe_prefill_ops.py gbound`: q128 / q64 / q32 = 36.8 / 50.9 / 94.3 ms at a 28K prefix, i.e. ~14 ms reads + ~23 ms compute; expected 37 -> ~23 ms from sharing K/V across the 8 Q heads) | 3 | 1.5 | op change, K/V chains in chunked mode: only 37.0 -> 34.7 ms. The probe's arithmetic was wrong about the cause: the busiest core has 4 Q chunks (zigzag pairs: 128 pairs on 110 cores) against 2.33 on average, which with 4x30.7K vs 3x28.7K keys explains the 24.8 ms non-causal comparison point. Single Q chunks: 36.9 -> 29.6; both: 27.9 (61K: 61.4 -> 57.1 with chains). Kept (outside-folder change 3); 32K prefill 5.05-5.08 -> 4.81-4.86 s (clock 1.1-1.25 GHz in both); 4K unchanged (0.485) |
 | prefill global SDPA with fp32 DEST off (streaming kernel, 4x faster on sliding layers) | 0.2 | 0.3 | 32K 4.88 s vs 4.88-5.08 at throttled clocks: no clear gain on hd 512; dropped |
 | decode P2 reads in flight at B=16 (AT_RB 8 / 16 vs default) | 0.2 | 0.2 | sliding 105.3 / 106.3 / 111.6 us, global 1241 / 1227 / 1258 us: noise; unchanged |
+| decode P2 at B=1, global layers: splits x chunk (S:CK) 32:8 (current) / 32:4 / 64:4 / 64:2 / 16:8 | 0.3 | 0.3 | µs at 4K: 63.7 / 60.4 / 70.8 / 68.9 / 59.4; at 32K: 132.8 / 139.7 / 140.5 / 143.4 / 167.9: no setting better at both; kept 32:8 |
+| prefill: chunked SDPA writes heads side by side (`output_concat_heads`, no `nlp_concat_heads`; expected -6.6 ms per 256-row chunk from the profile's ~137 µs per layer) | 0.5 | 0.6 | logits bit-identical, chunked check unchanged; time unchanged (0.080 vs 0.079 s at 256 rows, 0.143 vs 0.147 at 1024, 0.482 both at 4096): reverted, op change removed |
+| served hang in P4 (val22): triage, stop, reset, cause isolated to the NOC0 half of G's multicast, split made opt-in, A/B timing | 0.5 | 0.8 | fixed by configuration (see served checks); +0.10 ms per step |
