@@ -89,6 +89,9 @@ for _name in (
         CASES[f"{_name}_order{_n}"] = (*CASES[_name], f"INK_ORDERED_EXPERTS_{_n}")
 
 
+for _kind, _flags in (("plain", ()), ("scaled", QKV), ("router", QKV + ("INK_ROUTE_SIGNS",))):
+    CASES[f"mixed6_{_kind}_first"] = (*CASES["mixed6"], *_flags, "INK_ORDERED_EXPERTS_6")
+
 for _end in (24, 30, 36):
     for _stages, _extra in (("base", ()), ("proj", ("INK_POST_CTRL", "INK_POST_WO"))):
         _cut = () if _end == 36 else (f"INK_PLAIN_EXPERTS_{_end}",)

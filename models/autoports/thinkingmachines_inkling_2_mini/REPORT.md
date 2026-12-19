@@ -1,4 +1,4 @@
-Current item: test narrow attention K loops and relative-page prefetch | started 2026-12-19 04:23:07 UTC | next: compare per-visit residuals on the ordered schedule | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: test one expanded bank and seven paired KV groups | started 2026-12-19 04:26:58 UTC | next: compare wide QKV throughput and late-bank routing | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2891,3 +2891,81 @@ Six schedules and both complete prompts, .0770 device h. Mean KL / p95 KL / top-
 For mixed12 the six ordered visits with scaling improve short top-1 on the full SWE exchange by one position relative to twelve, with all scored reasoning predictions equal. The unscaled version reached 99.53% and moved the first changed set from visit 25 to 36 on SWE but from 36 to 20 on the 553-position input. Require the long continuation and independent histories to resolve this. Estimate .015 h setup and .065 h on device to time six and twelve ordered visits using the original projection representation. Compare to the corresponding scaled sweep and check exact suffix re-entry. Both use the same 48-plane capacity. At B1 the independent fix to SFPU replay in 065a1c2da10 passed nine comparisons and 72 exact rank snapshots (.0129 device h). The staged timing and hybrid adapter passed ten CPU tests and a mock sequence of a two-token prefill, one full reload and one resident step. An initial mock returned three-dimensional logits to the host interface, fixed by giving it the generator's required two-dimensional shape.
 
 **Narrow attention.** At 1ba3bf043c8 the 32K B16 attention and WO stage took 50.598 ms vs a 14.889 ms DRAM floor. A mixed12 decode has 30 paired sliding visits and six paired global visits. The critical worker traverses up to 30×5 + 6×129 = 924 pages at B16 and 30×1 + 6×9 = 84 pages at B1. Six four-step low-term products per page issue 24 separate math calls. Use the same non-row-MOP K loop as the eight high masks. Saving ~30 cycles per omitted call predicts .37 ms per B16 step, .034 ms at B1. On relative pages, try preparing the next QK after releasing the score ring, before PV. At B16 the window visits alone have up to 120 extra overlaps worth ~.36 ms at 3 µs each. Require separate KV read engines. Estimate .06 h development and .05 h device, no additional L1 or format changes.
+
+### Ordered path and expanded worker grid
+
+At c9f395b1b29 (.0451 h device) all 579 reasoning and 1066 SWE input rows produced identical routes and logits with full-width prefill and narrow chunks. Every independent B1 branch matched B16. The 24 paired plus 24 ordinary schedule still has excessive arithmetic error. Both prompts have zero differing expert sets until visit 24. The median SWE output error increases from 4.488 ppm to 558.291 ppm at that visit. Narrow B1/B16 at 512 tokens were 12.303/56.272 ms and at 1024 were 12.416/58.691 ms. This is a diagnostic using the 24-visit cache transition.
+
+**Cache boundary at 42.** Test one expanded bank, six compact and one ordinary, with ordered experts in the first six visits only. Moving one more transition later costs about 1.8 s at 32K from the bank measurements and ~.8 ms at B1 32K. The step in residual error at the 24-visit switch and the 32K top-1 gap justify a higher-precision test. Keep the 48-plane capacity, check every bank against the physical cache and reject any ordered range that would cross into compact storage. Estimate .03 h preparation and .06 device h.
+
+<details><summary>All 48 visits against fp32 at c9f395b1b29</summary>
+
+Each row gives changed top-eight expert sets, median relative attention residual error, median relative
+layer output error and largest relative layer output error. Errors are parts per million against FP32.
+The reasoning and SWE prompts have 579 and 1066 input positions respectively. Visits start at zero.
+
+- short mean KL / p95 KL / top-1 percent 0.0010126 / 0.002235 / 100.00
+- agent_first mean KL / p95 KL / top-1 percent 0.041933 / 0.042886 / 97.00
+
+| Visit | Sets | Residual | Output | Peak | SWE sets | SWE residual | SWE output | SWE peak |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 1.607 | 2.077 | 11.3 | 0 | 1.649 | 2.243 | 8.9 |
+| 1 | 0 | 2.004 | 1.957 | 7.0 | 0 | 2.039 | 2.048 | 8.0 |
+| 2 | 0 | 1.807 | 1.851 | 5.1 | 0 | 1.852 | 1.903 | 5.3 |
+| 3 | 0 | 1.742 | 1.796 | 5.8 | 0 | 1.749 | 1.873 | 7.4 |
+| 4 | 0 | 1.682 | 1.705 | 4.8 | 0 | 1.718 | 1.751 | 10.4 |
+| 5 | 0 | 1.743 | 1.671 | 5.9 | 0 | 1.736 | 1.758 | 8.4 |
+| 6 | 0 | 1.407 | 1.565 | 3.5 | 0 | 1.469 | 1.653 | 4.2 |
+| 7 | 0 | 1.887 | 1.945 | 5.8 | 0 | 1.974 | 2.104 | 5.7 |
+| 8 | 0 | 2.183 | 2.346 | 6.8 | 0 | 2.199 | 2.398 | 6.1 |
+| 9 | 0 | 2.527 | 2.751 | 8.6 | 0 | 2.497 | 2.775 | 9.0 |
+| 10 | 0 | 2.786 | 2.755 | 9.5 | 0 | 2.663 | 2.696 | 8.9 |
+| 11 | 0 | 3.350 | 3.333 | 14.1 | 0 | 3.015 | 3.082 | 13.2 |
+| 12 | 0 | 3.843 | 4.069 | 17.7 | 0 | 3.747 | 4.139 | 18.1 |
+| 13 | 0 | 4.290 | 4.204 | 19.5 | 0 | 4.163 | 4.127 | 20.0 |
+| 14 | 0 | 4.272 | 4.123 | 21.8 | 0 | 4.063 | 4.106 | 25.1 |
+| 15 | 0 | 4.074 | 3.814 | 22.8 | 0 | 3.892 | 3.816 | 26.2 |
+| 16 | 0 | 3.463 | 3.194 | 18.6 | 0 | 3.385 | 3.251 | 23.3 |
+| 17 | 0 | 2.936 | 1.931 | 13.3 | 0 | 2.961 | 1.936 | 21.6 |
+| 18 | 0 | 1.841 | 2.099 | 16.7 | 0 | 1.976 | 2.271 | 49.1 |
+| 19 | 0 | 2.144 | 2.206 | 21.2 | 0 | 2.238 | 2.362 | 55.0 |
+| 20 | 0 | 2.406 | 2.574 | 29.9 | 0 | 2.477 | 2.649 | 53.0 |
+| 21 | 0 | 2.703 | 3.001 | 39.4 | 0 | 2.722 | 3.045 | 90.8 |
+| 22 | 0 | 3.205 | 3.315 | 46.1 | 0 | 3.082 | 3.422 | 91.5 |
+| 23 | 0 | 3.902 | 4.428 | 54.2 | 0 | 3.795 | 4.488 | 129.4 |
+| 24 | 1 | 642.750 | 577.735 | 83524.4 | 2 | 589.651 | 558.291 | 202076.0 |
+| 25 | 1 | 592.228 | 551.154 | 145829.2 | 4 | 575.747 | 551.684 | 208648.5 |
+| 26 | 4 | 661.004 | 614.977 | 140754.6 | 8 | 661.662 | 653.208 | 155985.1 |
+| 27 | 4 | 595.720 | 541.453 | 131433.1 | 8 | 661.136 | 621.168 | 122739.8 |
+| 28 | 2 | 503.559 | 468.380 | 97162.0 | 8 | 590.633 | 562.700 | 95772.0 |
+| 29 | 0 | 480.284 | 383.827 | 53854.7 | 6 | 558.796 | 442.880 | 76696.7 |
+| 30 | 5 | 355.506 | 316.879 | 93220.4 | 21 | 449.413 | 417.449 | 85519.5 |
+| 31 | 5 | 382.218 | 381.485 | 64862.5 | 16 | 537.241 | 539.016 | 73721.6 |
+| 32 | 3 | 425.544 | 431.309 | 71656.1 | 26 | 608.640 | 618.222 | 79532.1 |
+| 33 | 5 | 473.949 | 497.302 | 63833.8 | 26 | 747.497 | 814.964 | 116749.9 |
+| 34 | 6 | 602.749 | 603.368 | 88826.0 | 26 | 985.229 | 1058.009 | 124955.4 |
+| 35 | 6 | 977.384 | 1017.480 | 81818.0 | 37 | 1516.585 | 1647.648 | 206153.4 |
+| 36 | 11 | 1416.426 | 1419.466 | 177925.4 | 48 | 2339.488 | 2634.826 | 218981.1 |
+| 37 | 19 | 1984.715 | 1954.487 | 159378.7 | 55 | 3272.948 | 3354.150 | 251830.4 |
+| 38 | 24 | 3734.874 | 3531.141 | 167001.3 | 53 | 3993.137 | 3939.098 | 511060.7 |
+| 39 | 24 | 3746.740 | 3486.108 | 163428.3 | 65 | 3752.957 | 3559.705 | 752997.8 |
+| 40 | 19 | 4609.206 | 4130.835 | 290068.5 | 73 | 3840.913 | 3570.832 | 1175959.6 |
+| 41 | 28 | 4740.667 | 4063.278 | 197988.1 | 66 | 4201.511 | 3371.919 | 1220116.3 |
+| 42 | 22 | 3395.578 | 4325.308 | 187427.4 | 46 | 4038.455 | 5013.104 | 1091742.6 |
+| 43 | 28 | 4056.741 | 4494.128 | 215086.5 | 69 | 4916.650 | 5572.448 | 1048516.5 |
+| 44 | 23 | 4382.106 | 4505.304 | 417732.2 | 94 | 5176.804 | 5782.412 | 923268.3 |
+| 45 | 25 | 4670.043 | 5291.926 | 580818.1 | 102 | 5984.596 | 6792.108 | 921263.8 |
+| 46 | 29 | 6263.738 | 6083.448 | 540980.5 | 98 | 6848.338 | 6488.389 | 1076385.1 |
+| 47 | 30 | 6499.269 | 6156.422 | 485162.0 | 121 | 8129.039 | 8073.981 | 954897.7 |
+
+</details>
+
+**Balanced projection at 7d51fee3556.** In .0075 device h, all 140 wide and four narrow comparisons passed, worst relative error 4.568 ppm against fp32. Median µs over four visits. Each 108-worker result assigns the short last section of rows to 36 workers computing two columns each. Use fused wave issue with 108 workers at 512 and above, and fused waves at 72 workers on the short widths. The 108-worker saving on the 36 precise visits is ~.177 s at 32K vs 72 workers, or .637 s vs the original projection. At 2048 the minimum on the busiest worker is 11/16 of 1.1651 ms or .8010 ms. The measured wave result is 77% of that rate.
+
+| Rows | Original | Block 72 | Block 108 | Pair 72 | Pair 108 | Wave 72 | Wave 108 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 288 | 435.76 | 316.39 | 303.16 | 325.93 | 316.10 | 330.90 | 308.37 |
+| 512 | 571.42 | 403.44 | 335.24 | 410.46 | 342.33 | 398.36 | 335.00 |
+| 736 | 838.36 | 566.18 | 485.12 | 572.91 | 490.30 | 550.54 | 476.52 |
+| 1024 | 1090.29 | 715.79 | 598.96 | 741.00 | 595.79 | 717.57 | 582.87 |
+| 2048 | 2145.23 | 1355.88 | 1031.57 | 1402.28 | 1065.87 | 1348.24 | 1040.17 |

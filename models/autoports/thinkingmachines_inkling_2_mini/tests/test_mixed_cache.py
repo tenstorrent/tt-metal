@@ -54,6 +54,17 @@ class MixedCache(unittest.TestCase):
                 self.assertNotIn("INK_MOE_SEPARATE_LOW", single)
                 self.assertEqual("INK_MOE_CACHE" in single, i < 12)
 
+    def test_short_expansion(self):
+        base = (*self.base, "INK_MOE_FOLD", "INK_MOE_PLANES", "INK_PROMPT_SLOTS", "INK_PAIR_SEVEN")
+        flags = (*base, "INK_ORDERED_EXPERTS_6")
+        for i in range(48):
+            use = visit_schedule(flags, i)
+            self.assertEqual("INK_MOE_SEPARATE_LOW" in use, i < 6)
+            self.assertEqual("INK_MOE_FOLD" in use, 6 <= i < 42)
+            self.assertEqual(cache_planes(use, i), 8 if i < 6 else 6 if i < 42 else 4)
+            with self.assertRaises(ValueError):
+                visit_schedule((*base, "INK_ORDERED_EXPERTS_12"), i)
+
     def test_expert_suffix(self):
         flags = (
             *self.base,
