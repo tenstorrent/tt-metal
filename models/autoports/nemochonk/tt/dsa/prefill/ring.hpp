@@ -113,10 +113,19 @@ inline void publish(uint32_t pairs, Send send) {
     noc_semaphore_wait(words(get_semaphore(REGISTER)), 2 * READERS);
 }
 
+#if defined(NEMO_RELAY_WORKSPACE) && defined(NEMO_SCORE_AHEAD)
+// SUMS holds 32 short LOGITS pages. OUT is idle until attention,
+// except for one four-tile IQ at its base. The suffix table fits
+// immediately above IQ even with a block crossing at each end.
+static_assert(NEMO_SCORE_AHEAD == 24 && NEMO_RELAY_DEPTH == 3);
+static_assert(8192 + 4 * (TOKENS / 32 + 2) <= 8 * 2048);
+inline auto suffix() { return words(get_read_ptr(OUT) + 8192); }
+#else
 // IQ occupies the first 8 KiB of SUMS. On any ring reader,
 // the unused space above IQ holds addresses for the ragged suffix.
 // Any shift of the endpoint is bounded by TOKENS plus pair rounding.
 inline auto suffix() { return words(get_read_ptr(SUMS) + SUFFIX); }
+#endif
 inline void save_suffix(uint32_t pt, uint32_t end_shared, uint32_t hi) {
     const auto dst = suffix();
     const auto src = words(pt);

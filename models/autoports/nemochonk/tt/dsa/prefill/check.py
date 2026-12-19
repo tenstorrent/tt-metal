@@ -302,6 +302,7 @@ def run(
     screen_rows,
     regions,
     replay,
+    decode_workspace=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -465,6 +466,11 @@ def run(
         canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
+    relay_workspace = None
+    if decode_workspace:
+        from ...moe.ahead import workspace
+
+        relay_workspace = workspace(mesh)
     direct_workspace = None
     if wide_direct:
         from ...moe.ahead import workspace
@@ -549,6 +555,7 @@ def run(
         short_chain=short_chain,
         resident_four=resident_four,
         relay_depth=relay_depth,
+        relay_workspace=relay_workspace,
         score_ahead=score_ahead,
         short_packet=short_packet,
         feed_ahead=feed_ahead,
@@ -1193,6 +1200,7 @@ def check_case(mesh, args, ckpt, path):
                 a.screen_rows,
                 regions,
                 replay,
+                decode_workspace=a.decode_workspace,
             )
 
 
@@ -1259,6 +1267,7 @@ def main():
     )
     parser.add_argument("--four-consume", action="store_true")
     parser.add_argument("--wide-direct", action="store_true")
+    parser.add_argument("--decode-workspace", action="store_true", help="Use the served decode buffer for the relay")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--spare-kv", action="store_true")
@@ -1390,6 +1399,10 @@ def main():
     parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.decode_workspace:
+        if not (a.relay_depth == 3 and a.relay_ring) or a.compressed or a.wide_direct:
+            parser.error("--decode-workspace needs --relay-depth 3 and --relay-ring with BF16")
+        a.check_transport = True
     if a.replay_tail_384 and (not a.replay or a.compressed or a.expand_replay or a.pad_to or a.tokens is not None):
         parser.error("--replay-tail-384 needs a native BF16 --replay with its original length")
     if a.expand_replay and (a.compressed or not a.replay):

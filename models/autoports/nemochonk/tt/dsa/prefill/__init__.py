@@ -325,10 +325,14 @@ def bind(
     if feed_ahead:
         assert relay_ring and ring_pairs == 3 and shared_tiles
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
+    buffered_scores = relay_workspace is not None and bool(score_ahead)
     if relay_workspace is not None:
         assert relay_depth == 3 and relay_ring and ring_pairs == 3 and multicast_index
         assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
-        assert not (quick_pull or relay_pilot or pilot_burst or relay_prefetch or score_ahead)
+        assert not (quick_pull or relay_pilot or pilot_burst or relay_prefetch)
+        if buffered_scores:
+            assert score_ahead == 24 and short_packet
+            assert not (chain_relay or short_chain or resident_four or four_slots or half_attention)
     if quick_pull or short_packet or score_ahead or relay_depth != 1:
         assert relay_depth in (1, 3)
         assert mask_pairs and peer_signals and lookahead and prefetch_index
@@ -675,6 +679,18 @@ def bind(
         # tilized and the last relay transfer has drained. The
         # two raw slots and the subsequent W2 alias never overlap.
         aliases[20].append(44)
+    if buffered_scores:
+        # With the relay in decode staging, the 64 KiB of SUMS can hold
+        # 32 short LOGITS pages until IDS. Move the single IQ and the
+        # saved suffix to OUT. Keep normalization aliases 28 and 31 in
+        # their original, disjoint allocations.
+        assert reuse[3] == 20 and reuse[7] == 21 and reuse[11] == 20
+        aliases[20].remove(3)
+        aliases[21].append(3)
+        for index in (7, 34):
+            aliases[21].remove(index)
+            aliases[20].append(index)
+
     if resident_four:
         # After both private score readers drain, use the complete 144 KiB
         # table area and the inactive 32 KiB DATA area until the suffix.
@@ -724,7 +740,10 @@ def bind(
                 continue
             if short_packet and alias in (7, 34):
                 # Preserve the physical allocation of both LOGITS aliases.
-                assert index == 21 and tiles == out_tiles
+                if buffered_scores:
+                    assert index == 20 and tiles == 16 and fp
+                else:
+                    assert index == 21 and tiles == out_tiles
                 if score_ahead:
                     assert tiles * page == (score_ahead + 8) * 2048
                 else:
@@ -779,9 +798,9 @@ def bind(
     local_rows = (queries + shards - 1) // shards
     slots = local_rows if queries == 8 else queries
     # The grouped reader holds at most score_ahead + 7 scores.
-    # OUT uses this allocation in complete groups of eight BF16 tiles
-    # only after both LOGITS aliases have drained.
-    out_tiles = (score_ahead + 8) * (1 if short_packet else 2) if score_ahead else 8
+    # Unless buffered separately, OUT uses this allocation in complete
+    # groups of eight BF16 tiles after both LOGITS aliases have drained.
+    out_tiles = 8 if buffered_scores or not score_ahead else (score_ahead + 8) * (1 if short_packet else 2)
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
         cb(9, 4 * (slots + local_rows if own_queries else max(ranks, cluster // shards))),
