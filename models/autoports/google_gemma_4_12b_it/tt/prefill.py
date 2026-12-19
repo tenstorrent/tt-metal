@@ -1008,10 +1008,12 @@ class Gemma4Prefill:
 
     def warmup(self, kv, layout, capture_now=False):
         """Compile (capture_now: and capture) the traced passes (GEMMA4_PREFILL_TRACE=1), and with
-        GEMMA4_PREFILL_WARM_EAGER=1 the eager one-row passes (warmup_eager)."""
+        the eager one-row passes (warmup_eager; GEMMA4_PREFILL_WARM_EAGER=0 skips them). P29: 3 s at startup with a warm
+        JIT cache (about 240 s once on a cold one, compiles a served prefill would otherwise pay); served one-row
+        prefills of those shapes then never miss (miss_real: 0 of 6 resumes retried, 6 of 6 without it)."""
         if self.tracer is not None:
             self.tracer.warmup(kv, layout, capture_now=capture_now)
-        if os.environ.get("GEMMA4_PREFILL_WARM_EAGER", "0") == "1" and layout is not None:
+        if os.environ.get("GEMMA4_PREFILL_WARM_EAGER", "1") == "1" and layout is not None:
             self.warmup_eager(kv, layout)
 
     def warmup_eager(self, kv, layout):
