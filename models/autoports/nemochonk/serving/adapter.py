@@ -134,6 +134,10 @@ def configure_weights():
             from ..tt.batch.wide import Boundary
 
             Boundary.mixed_w1 = os.environ["NEMO_BATCH_PROJECTION"]
+        if depth := os.getenv("NEMO_BATCH_ATTENTION_DEPTH"):
+            from ..tt.attention import Attention
+
+            Attention.tall_projection = int(depth)
         if os.getenv("NEMO_RETAIN_BATCH") == "1":
             from ..tt.batch.wide import Boundary
 
@@ -168,6 +172,7 @@ def configure_weights():
                 # B1 with a 32-token block and TP bitmap search. Keep
                 # projection VCs intact and split index reads by X parity.
                 Attention.tp_history = int(os.getenv("NEMO_TP_HISTORY", "0"))
+                Attention.tp_packets = int(os.getenv("NEMO_TP_PACKETS", "0"))
                 Attention.key_network = 4
                 Attention.pull_exchange = True
             else:

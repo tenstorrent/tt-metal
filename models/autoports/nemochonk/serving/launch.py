@@ -60,8 +60,14 @@ def interleave_options(parser):
         help="Use the full precision reciprocal in the selected wide residual reads",
     )
     parser.add_argument(
+        "--batch-attention-depth",
+        choices=(4, 6, 8),
+        type=int,
+        help="Weight queue depth for 16-row attention projections",
+    )
+    parser.add_argument(
         "--batch-projection",
-        choices=("row10", "row12", "row12_stripe"),
+        choices=("row10", "row12", "row12_stripe", "row12_tall"),
         help="Select 16-user recurrent projection placement and read depth",
     )
     parser.add_argument(
@@ -176,6 +182,11 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--pack-head", action=argparse.BooleanOptionalAction, help="Project packed last-token states together"
+    )
+    parser.add_argument(
+        "--tp-packets",
+        action="store_true",
+        help="Assemble 16 KiB index candidate packets in place before TP exchange",
     )
     parser.add_argument(
         "--tp-history",
@@ -318,6 +329,8 @@ def options(argv=None):
         parser.error("--row-decode requires --overlap-decode")
     if args.rms_scale and not (args.dual and args.shadow_v):
         parser.error("--rms-scale needs --dual --shadow-v")
+    if args.batch_attention_depth and not (args.dual and args.users == 16 and args.overlap_decode):
+        parser.error("--batch-attention-depth needs 16 users with --dual and --overlap-decode")
     if args.batch_projection and not (args.dual and args.users == 16 and args.overlap_decode and args.shadow_v):
         parser.error("--batch-projection needs 16 users, --dual --overlap-decode and --shadow-v")
     if args.reuse_mixed and not (args.dual and args.users == 16):
@@ -370,6 +383,8 @@ def options(argv=None):
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
         parser.error("--pack-head and --pack-dsa require short prompt packing")
+    if args.tp_packets and args.tp_history != 8:
+        parser.error("--tp-packets requires --tp-history 8")
     if args.tp_history and not (args.bf16_million and args.stripe_decode and args.users == 1):
         parser.error("--tp-history requires --bf16-million --stripe-decode and one user")
     if args.million_scan and not args.bf16_million:
@@ -474,6 +489,11 @@ def weight_environment(args):
         NEMO_REUSE_MIXED=str(int(bool(getattr(args, "reuse_mixed", False)))),
         NEMO_RETAIN_BATCH=str(int(bool(getattr(args, "retain_batch", False)))),
         NEMO_RMS_SCALE=getattr(args, "rms_scale", None) or "",
+        **(
+            {"NEMO_BATCH_ATTENTION_DEPTH": str(args.batch_attention_depth)}
+            if getattr(args, "batch_attention_depth", None)
+            else {}
+        ),
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
@@ -486,6 +506,7 @@ def weight_environment(args):
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_CONVERSATION_POOL=str(int(bool(getattr(args, "conversation_pool", False)))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
+        **({"NEMO_TP_PACKETS": "1"} if getattr(args, "tp_packets", False) else {}),
         **({"NEMO_TP_HISTORY": str(args.tp_history)} if getattr(args, "tp_history", None) else {}),
         NEMO_MILLION_SCAN=getattr(args, "million_scan", None) or "striped",
     )
@@ -628,6 +649,8 @@ def command(args, directory):
 def worker_environment(environment):
     os.environ.pop("NEMO_PREFILL_CHUNK", None)
     os.environ.pop("NEMO_TP_HISTORY", None)
+    os.environ.pop("NEMO_TP_PACKETS", None)
+    os.environ.pop("NEMO_BATCH_ATTENTION_DEPTH", None)
     os.environ.pop("NEMO_SPLIT_EXPANSION", None)
     os.environ.update(environment)
     # The CLI defaults to spawn, but a fork inherits the launcher's

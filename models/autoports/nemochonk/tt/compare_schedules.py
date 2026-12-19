@@ -18,6 +18,7 @@ MODES = (
     "tp_unmarked",
     "scan",
     "dsa_tall",
+    "dsa_unmarked",
     "batch",
     "single",
     "ahead",
@@ -55,6 +56,15 @@ MODES = (
 def plan(mode, batch, contexts):
     if mode == "instrumentation":
         return [("unmarked", {}), ("profiled", {})]
+    if mode == "dsa_unmarked":
+        if batch != 16:
+            raise ValueError("Paired DSA projection depth requires B16")
+        return [
+            ("control", {}),
+            ("tall4", {"*.tall_projection": 4}),
+            ("tall6", {"*.tall_projection": 6}),
+            ("repeat", {}),
+        ]
     if mode == "dsa_tall":
         if batch != 16:
             raise ValueError("Tall DSA projections require B16")
@@ -506,9 +516,13 @@ def run(model, args, replay):
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
             case = copy(args)
-            if args.compare_schedules in ("tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked") or (
-                args.compare_schedules == "instrumentation" and name == "unmarked"
-            ):
+            if args.compare_schedules in (
+                "tp_unmarked",
+                "tail_delays",
+                "tail_early",
+                "sparse_unmarked",
+                "dsa_unmarked",
+            ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)
             verify.finish()

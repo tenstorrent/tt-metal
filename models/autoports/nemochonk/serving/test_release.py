@@ -102,6 +102,35 @@ class Release(unittest.TestCase):
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
 
+    def test_tall_projection(self):
+        for profile in (CONVERSATION, release.STANDARD):
+            opt = launch.options(
+                profile.server() + ["--batch-projection", "row12_tall", "--batch-attention-depth", "4"]
+            )
+            env = launch.weight_environment(opt)
+            self.assertEqual(env["NEMO_BATCH_PROJECTION"], "row12_tall")
+            self.assertEqual(env["NEMO_BATCH_ATTENTION_DEPTH"], "4")
+            argv = flags(opt) + feature_flags(opt)
+            if profile.snapshots:
+                argv += ["--prefix-slots", str(profile.snapshots)]
+            self.assertEqual(launch.options(argv).batch_attention_depth, 4)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
+
+    def test_tp_packets(self):
+        control = MILLION.server()
+        if "--tp-packets" in control:
+            control.remove("--tp-packets")
+        self.assertNotIn("NEMO_TP_PACKETS", launch.weight_environment(launch.options(control)))
+        opt = launch.options(control + ["--tp-packets"])
+        self.assertEqual(launch.weight_environment(opt)["NEMO_TP_PACKETS"], "1")
+        self.assertEqual(flags(opt).count("--tp-packets"), 1)
+        for profile in (CONVERSATION, release.STANDARD):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(profile.server() + ["--tp-packets"])
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(control + ["--tp-history", "12", "--tp-packets"])
+
     def test_swe_agent_limit(self):
         from . import evaluate
 

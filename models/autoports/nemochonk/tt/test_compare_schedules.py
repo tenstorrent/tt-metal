@@ -55,6 +55,7 @@ class Compare(unittest.TestCase):
             ("direct_ahead", 1, 32768),
             ("paired_direct", 1, 32768),
             ("sparse_unmarked", 1, 32768),
+            ("dsa_unmarked", 16, 32768),
         ]:
             stages = [
                 SimpleNamespace(
@@ -116,7 +117,7 @@ class Compare(unittest.TestCase):
 
             def replay(model, args, verify):
                 self.assertTrue(args.folder.is_absolute() and args.compare_routes.is_absolute())
-                if mode in ("tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked"):
+                if mode in ("tp_unmarked", "tail_delays", "tail_early", "sparse_unmarked", "dsa_unmarked"):
                     self.assertEqual(args.profile, 0)
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])
                 for k, value in variants[verify.index][1].items():

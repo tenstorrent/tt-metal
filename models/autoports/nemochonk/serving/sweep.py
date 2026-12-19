@@ -77,7 +77,7 @@ def flags(args):
         result.extend(["--protect-gdp", args.protect_gdp])
     if getattr(args, "expert_read", None):
         result.extend(["--expert-read", args.expert_read])
-    for name in ("route_input", "early_tp", "split_expansion", "stage_input"):
+    for name in ("route_input", "early_tp", "split_expansion", "stage_input", "batch_attention_depth"):
         if getattr(args, name, None):
             result.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
     for name in ("rms_scale", "batch_projection", "short_read", "gdp_transport"):
@@ -89,6 +89,8 @@ def flags(args):
         result.extend(["--batch-route", args.batch_route])
     if getattr(args, "tp_history", None) is not None:
         result.extend(["--tp-history", str(args.tp_history)])
+    if getattr(args, "tp_packets", False):
+        result.append("--tp-packets")
     if getattr(args, "million_scan", None) is not None:
         result.extend(["--million-scan", args.million_scan])
     if getattr(args, "device_prefill", None) is not None:
@@ -362,6 +364,7 @@ def run(base, args, stats, ids):
                 "gate_fraction",
                 "rms_scale",
                 "batch_projection",
+                "batch_attention_depth",
                 "row_decode",
                 "deep_experts",
                 "reuse_mixed",
@@ -374,6 +377,7 @@ def run(base, args, stats, ids):
                 "bf16_million",
                 "million_scan",
                 "tp_history",
+                "tp_packets",
                 "shadow_v",
             ):
                 if getattr(args, key, None) is not None:

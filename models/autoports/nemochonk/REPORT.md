@@ -1,4 +1,4 @@
-Current item: Generate an independent greedy FP32 continuation of stress request zero | Started 2026-12-19T04:32:05Z | Next: Compare perturbations and localize the first unstable layer | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Validate tall B16 GDP and DSA projection combination without timing markers | Started 2026-12-19T04:36:06Z | Next: Read T4096 sender stalls and remaining FP32 stress controls | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3360,3 +3360,32 @@ This case is very sensitive even without quantizing weights.
 Free greedy reconstruction with --greedy 40 uses only the
 original prompt and CPU recurrent state. Allow .25 h CPU.
 Script work .05 h, BF16/19-bit CPU .023/.031 h.
+
+04:34 UTC. The same unmodified CPU replay (control mode)
+recovered every layer exactly and KL 0 at all 514 positions.
+Independent free generation, row 0, first 40 tokens, about
+.074 h CPU. The reference begins with “ files, __init__.npy.npy”
+and goes on to repeat “odd_prompt_injection”. The first two
+tokens and the FP32-preferred token at position 2 agree
+between CPU free and forced runs. Both CPU and served generation
+show repetition and reference suspected injection when the tool
+content ends mid-header. This does not remove the need to check
+accuracy against FP32 on the adapter.
+
+04:34 UTC. Expose --tp-packets for the million-token profile
+with eight historical key pages. Off without the flag. Enabled
+only for trials at present. Implementation .015 h, tests
+include unsupported profile and depth rejection.
+
+1797654651-a9fe4e1113 (.074 h). At B16 32K, DSA average
+per-layer times 282.91 µs vs 273.79/274.95/276.45 for tall
+depths 4/6/8. First projection 62.02 vs 56.75/58.7/60.61.
+All directions and controls match output IDs, 4194304 logits
+and 107520 routes. Sampled step 20.5124 vs 20.5334/20.4377/
+20.4614. Depth 4 was best on forward at 17.3451 vs 17.4193.
+Time 4 and 6 again over seven groups of 16 steps without
+markers alongside row12_tall. Predicted savings .190 ms GDP
+and another .064–.073 ms DSA. Integration .023 h vs .04 h,
+308+7 CPU tests, budget .09 h for device. The round-trip
+launcher test needed the normal explicit prefix slot count
+on its conversation case. Added it and kept the check.
