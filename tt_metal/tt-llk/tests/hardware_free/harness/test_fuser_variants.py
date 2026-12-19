@@ -5,7 +5,10 @@
 from copy import deepcopy
 
 import pytest
+from fuser import sweep
+from fuser.config_parser import FuserConfigSchema
 from fuser.sweep import expand_fuser_configs, iter_variants
+from helpers.chip_architecture import ChipArchitecture
 
 BASE = {
     "operands": [
@@ -108,3 +111,92 @@ def test_invalid_variants_are_rejected(variants, message):
         ValueError, match=message
     ):
         list(iter_variants("case", _with_variants(variants)))
+
+
+# Float32 unpacked straight to a 16-bit Dest is rejected on every architecture.
+DATACOPY = {
+    "dest_acc": False,
+    "operands": [
+        {"name": "input_A", "dims": [32, 32], "format": "Float32"},
+        {"name": "out", "dims": [32, 32], "format": "Float32"},
+    ],
+    "operations": [
+        {
+            "math": [
+                {
+                    "type": "Fpu",
+                    "in0": "input_A",
+                    "operation": "Datacopy",
+                    "unpacker": "UnpackerA",
+                    "math_fidelity": "LoFi",
+                    "unpack_to_dest": False,
+                    "block_size": [32, 32],
+                }
+            ],
+            "pack": [{"output": "out", "packer": "Packer", "block_size": [32, 32]}],
+        }
+    ],
+}
+
+
+def _unpack_to_dest(value):
+    return {"operations": [{"math": [{"unpack_to_dest": value}]}]}
+
+
+def _validated(variants):
+    definition = {**deepcopy(DATACOPY), "variants": variants}
+    return [name for name, _ in sweep.validated_fuser_configs("case", definition)]
+
+
+@pytest.fixture
+def blackhole(monkeypatch):
+    monkeypatch.setattr(
+        sweep, "get_chip_architecture", lambda: ChipArchitecture.BLACKHOLE
+    )
+
+
+def test_variant_without_sweep_reraises(blackhole):
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        ValueError, match="Validation failed for case_bad"
+    ):
+        _validated({"good": {}, "bad": _unpack_to_dest(True)})
+
+
+def test_variant_with_sweep_filters_rejected_cases(blackhole):
+    assert _validated({"good": {}, "swept": _unpack_to_dest([False, True])}) == [
+        "case_good",
+        "case_swept__op1_math1_unpack_to_dest_False",
+    ]
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        _unpack_to_dest([True]),
+        {"operands": {"out": {"format": ["Float32"], "rtoll": 0.1}}},
+    ],
+    ids=["all_rejected", "overlay_typo"],
+)
+def test_empty_variant_raises_next_to_a_valid_sibling(blackhole, overlay):
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        ValueError, match=r"Fuser sweep 'case_bad' has no valid cases \(1 rejected\)"
+    ):
+        _validated({"good": {}, "bad": overlay})
+
+
+def test_duplicate_case_names_across_yamls_raise(monkeypatch, tmp_path, blackhole):
+    definitions = {
+        "foo": {**deepcopy(DATACOPY), "variants": {"bar": {}}},
+        "foo_bar": deepcopy(DATACOPY),
+    }
+    monkeypatch.setattr(sweep, "FUSER_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(sweep, "_log_fuser_to_file", lambda: None)
+    monkeypatch.setattr(
+        FuserConfigSchema, "load_definition", staticmethod(definitions.__getitem__)
+    )
+    paths = [tmp_path / f"{name}.yaml" for name in definitions]
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        ValueError, match="'foo_bar' from 'foo_bar' duplicates a case from 'foo'"
+    ):
+        sweep.collect_fuser_cases(paths)
+    assert list(sweep.collect_fuser_cases(paths[:1])) == ["foo_bar"]

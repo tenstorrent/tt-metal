@@ -389,19 +389,18 @@ def validated_fuser_configs(
         )
         return
 
-    valid_count = 0
-    rejected_count = 0
-    has_sweep = False
+    # Each variant must keep a valid case, as each per-dest file did before variants.
     for variant_name, variant in iter_variants(test_name, definition):
-        variant_has_sweep = any(_iter_axes(variant, SWEEP_PARAMETERS))
-        has_sweep |= variant_has_sweep
+        has_sweep = any(_iter_axes(variant, SWEEP_PARAMETERS))
+        valid_count = 0
+        rejected_count = 0
         for case_name, config_dict in _expand_variant(
             variant_name, variant, SWEEP_PARAMETERS
         ):
             try:
                 config = FuserConfigSchema.load(case_name, config_dict)
             except ValueError as error:
-                if not variant_has_sweep:
+                if not has_sweep:
                     raise
                 rejected_count += 1
                 logger.debug("REJECTED {}\n{}", case_name, error)
@@ -409,14 +408,17 @@ def validated_fuser_configs(
             valid_count += 1
             yield case_name, config
 
-    if has_sweep:
-        logger.debug(
-            "SWEEP {}: {} valid, {} rejected", test_name, valid_count, rejected_count
-        )
-    if not valid_count:
-        raise ValueError(
-            f"Fuser sweep '{test_name}' has no valid cases ({rejected_count} rejected)"
-        )
+        if has_sweep:
+            logger.debug(
+                "SWEEP {}: {} valid, {} rejected",
+                variant_name,
+                valid_count,
+                rejected_count,
+            )
+        if not valid_count:
+            raise ValueError(
+                f"Fuser sweep '{variant_name}' has no valid cases ({rejected_count} rejected)"
+            )
 
 
 FUSER_LOG_FILE = "fuser_{time:YYYY-MM-DD_HH-mm-ss}.log"
@@ -443,8 +445,17 @@ def _log_fuser_to_file():
 def collect_fuser_cases(yaml_files):
     _log_fuser_to_file()
     cases = {}
+    sources = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
         definition = FuserConfigSchema.load_definition(test_name)
-        cases.update(validated_fuser_configs(test_name, definition))
+        # Variant `bar` of foo.yaml and the file foo_bar.yaml name their cases alike.
+        for case_name, config in validated_fuser_configs(test_name, definition):
+            if case_name in cases:
+                raise ValueError(
+                    f"Fuser case '{case_name}' from '{test_name}' "
+                    f"duplicates a case from '{sources[case_name]}'"
+                )
+            cases[case_name] = config
+            sources[case_name] = test_name
     return cases
