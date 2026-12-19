@@ -14808,6 +14808,26 @@ open (its Jacobi map is antitone with gain > 1).
   - 8 readers per door: p1i32, p1i8, p2i16.
   The arms separate GDDR row locality from request-VC head-of-line blocking: TINY9's bank 6 at 0.876 of the channel
   rate.
+- Result (296207, bh-glx-110-a09u08, all arms PCC >= 0.999998; scratchpad/door2/d2_296207.txt, probe/d2door.py). The
+  numbers are cycles per 2 KiB request over a door's covered time.
+  - **Not request-VC head-of-line blocking.** N 2048 p1i32, VC A / A repeat / B / C:
+    - span 110.6 / 110.1 / 107.6 / 107.4 k;
+    - bank 6: 50.4 / 48.0 / 48.7 / 49.2;
+    - bank 1: 47.4 / 50.0 / 48.4 / 48.1.
+    The VC remaps sit inside the A-to-A run noise, and no loss moves with a VC partner.
+  - **Block depth sets the door rate.** p1i8 against p1i32 (both VC A):
+    - span 92.3 k against 110.4 k;
+    - single-NoC doors 39.5-43.0 cycles per request against 45.6-50.4.
+    B at p1i8 is the same within noise (95.3 k). The 43.7-cycle "channel rate" is not the ceiling: a door serves a
+    2 KiB read in about 40 cycles when the in-flight addresses are confined (8 streams x 8 pages = 64 consecutive bank
+    pages). With 32-deep blocks, the in-flight requests and the drift between the 8 streams spread over 4-8x more
+    GDDR rows. So the loss is DRAM-side row locality, a function of the window in pages per stream. Pricing it needs
+    a page-locality term for the door's service time; no fitted constant is allowed, so it must come from GDDR6 tRC /
+    tRRD / bank-group timing (Rambus docs, SOC Vendor Docs).
+  - One reader per door (N 256, p1i32): span 20.3 k for 256 requests per door, against 11.2 k at 43.7. A lone reader
+    with one block in flight leaves its door idle between blocks.
+  - p2i16, A against B: span 99.2 k against 100.4 k, unchanged.
+  - Consequence: per-bank static request VCs on the il path would not recover this loss. Keep the il reads on VC 1.
 
 ## 3. Rejected or removed: do not retry
 
