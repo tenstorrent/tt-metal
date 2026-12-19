@@ -270,10 +270,17 @@ def main():
                         if ps + 1 > G.I_TOPK and ps in sel:
                             d = sel[ps][:L_]
                             ov.append(float((d & g8[j]).sum()) / float(g8[j].sum()))
+                            if ov[-1] < 0.9 and len([o for o in ov if o < 0.9]) <= 6:
+                                dk = torch.nonzero(sel[ps]).flatten()
+                                print(f"LOWOV {tag} pos {ps}: overlap {ov[-1]:.4f}; device keeps {int(sel[ps].sum())} "
+                                      f"keys (of {sel[ps].numel()} columns; {int(d.sum())} below {L_}) range "
+                                      f"{int(dk.min()) if dk.numel() else -1}..{int(dk.max()) if dk.numel() else -1}; "
+                                      f"golden keeps {int(g8[j].sum())}", flush=True)
                 if ov:
                     ovt = torch.tensor(ov)
                     print(f"OVERLAP {tag}: device (stable) selection vs the fp8-indexer golden's, rows {len(ov)}: "
-                          f"mean {ovt.mean():.5f} min {ovt.min():.5f} p01 {ovt.quantile(0.01):.5f}", flush=True)
+                          f"mean {ovt.mean():.5f} min {ovt.min():.5f} p01 {ovt.quantile(0.01):.5f}; rows < 0.9: "
+                          f"{int((ovt < 0.9).sum())}", flush=True)
             c1 = cache_rows(p0 + n)
             y0, t0c = run(p0, n, "0")
             y0b, t0 = run(p0, n, "0")
