@@ -238,6 +238,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 03:0xZ l1ctx (device builds, build-time static-CB check vs top - 320 KB = 1220608): B=1 alone at 1M margin
+  158.5 KB; interim B=16 at 1M over by 25.9 KB without kring, margin 214 KB with kring (build + traced step PASS);
+  fused B=16 over by 27.9 KB at 256K and 3.9 KB at 1M with kring. RC decode: interim B=16 + kring (default after
+  mqa_kringt), buckets 1,16, max context 1M; fused B=16 waits for >= 16 KB margin with fp8idx + sel24.
+  mqa_kring: kring bit-identical to the baseline including forced and real DRAM spills. fp8idx cost (mqa_fp8t):
+  +19.5 us per MQA layer at b1/32K, +70 us at B=16/32K; prefill qdq ~4.7 ms per MQA layer at 8K (to be fused).
+  Prefill fp8 rounding bit-exact on device (fp8idx_t4).
 - 02:3xZ ar_l1s2 (a67cb07e919): the stock all_reduce leaves 256 B of L1 per bank per new shape (4 semaphores) on
   its ring reduce_scatter; the fixed one leaves 0. Bit-identical at T >= 128; at T = 32 not, because small inputs
   (<= 512 KB per device) take reduce_scatter's direct program, which use_l1_small_for_semaphores turns off -
