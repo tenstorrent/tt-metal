@@ -195,3 +195,23 @@ Run `python3 -I -B -S tt/moe/prompt/verify_hidden.py` for the host
 ordering test with each of the 32 participants as the slow reader and
 two induced overwrite cases. Use the T4096 job above with
 `--expert-pipeline all_late2 norm24 prefer4 prefer4-pack hidden hidden-pack hidden4 hidden4-pack`.
+
+Job 1797640844 reproduced all 16 snapshots, including identical routing
+and weight reuse counters between `prefer4-pack` and `hidden4-pack`.
+The latter reduced L5 and L27 from 8.510 and 8.495 ms to 8.161 and
+8.038 ms. The last TP receipts moved earlier by 495 and 505 µs.
+Shared W1 took 304 and 220 µs longer to finish, part of which delayed
+the first expansion.
+
+`reader4-pack` adds `hidden_reader=True` to `hidden4-pack`. On W2
+the weight reader can start loading CB26 during the shortcut. It then
+takes over all 16 × 128 × 16 reads of 4,096 B into CB27, moving
+134.2 MB per chip to the other NoC. The writer is free to stage W1.
+Recovering the W1 delay would advance W1 by up to 220–304 µs. No CB
+is resized. The reader receives the same ordered 16 peer addresses
+as the writer and observes the same ready counter without resetting it.
+CB30's final W2 output depends on every CB27 read in that panel,
+so the writer cannot signal reuse before the reader has drained.
+The host test exercises each reader as an independent slow participant.
+Use the T4096 payload with
+`--expert-pipeline all_late2 hidden4 hidden4-pack reader4 reader4-pack hidden-pack reader-pack`.

@@ -57,6 +57,7 @@ class Prompt:
     shared_prefix = 0
     norm_l1 = 0
     hidden_l1 = False
+    hidden_reader = False
     local_pack = False
     feed = 0
     packed_shared = None
@@ -135,6 +136,7 @@ class Prompt:
             "shared_prefix",
             "norm_l1",
             "hidden_l1",
+            "hidden_reader",
             "local_pack",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
@@ -282,6 +284,8 @@ class Prompt:
         if self.hidden_l1:
             assert self.compact_split and self.norm_l1 == 24 and not self.shared_prefix
             assert not (self.normalize_half or self.half_credit or self.steady_projection)
+        if self.hidden_reader:
+            assert self.hidden_l1
         if self.prefer_lane:
             assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
@@ -380,6 +384,7 @@ class Prompt:
                 *divmod(i * (2 if self.paired_shared else 1), 4),
                 *[0] * 8,
                 self.layer.dense[0].buffer_address(),
+                *(coords(self.mesh, self.shared) if down and self.hidden_reader else []),
             ]
             wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
             if side:
@@ -447,6 +452,10 @@ class Prompt:
         if self.hidden_l1:
             for k in ks[1:]:
                 k.defines = [*k.defines, ("NEMO_HIDDEN_L1", "1")]
+            if down and self.hidden_reader:
+                ks[0].defines = [*ks[0].defines, ("NEMO_HIDDEN_L1", "1")]
+                for k in ks[:2]:
+                    k.defines = [*k.defines, ("NEMO_HIDDEN_READER", "1")]
         if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):

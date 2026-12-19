@@ -1,4 +1,4 @@
-Current item: Check GDP heartbeat overlap and diagnose retained-pair replay | Started 2026-12-19T00:44:27Z | Next: Time release decode with standard rings | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Move shared expert reads onto the second NoC at T4096 | Started 2026-12-19T00:45:13Z | Next: Resolve retained replay, time release decode | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2020,3 +2020,10 @@ descriptors, 1,075,200 reordered notifications. Stale CB test over
 4.95/9.28 µs per wave before contention, W1 caps expected gain
 at 3.3 µs. Device estimate .03 h. All 32 local registrations,
 buffer ownership and heartbeat waits remain required.
+
+00:45 UTC. Shared W2 reader probe .10 h planned + .03 h board,
+.04 h prototype. Aim to recover .15–.35 ms per T4096 expert from
+the 220–304 µs W1 regression during overlap. Move 134 MB of hidden
+reads to the other processor while W1 gathers 402 MB. Layout
+747648 B. 372352 events per replay and two induced overwrite
+failures checked, ASan/UBSan, 16 workers × 27 runtime arguments.

@@ -52,6 +52,15 @@ def schedules():
             for suffix, pack in (("", 0), ("-pack", 2))
         },
         **{
+            f"reader{skew or ''}{suffix}": (
+                dict(local, prefer_lane=skew, hidden_l1=True, hidden_reader=True),
+                pack,
+                128,
+            )
+            for skew in (0, 4, 8)
+            for suffix, pack in (("", 0), ("-pack", 2))
+        },
+        **{
             f"prefer{skew}{suffix}": (dict(local, prefer_lane=skew), pack, 128)
             for skew in (2, 4, 8)
             for suffix, pack in (("", 0), ("-pack", 2))

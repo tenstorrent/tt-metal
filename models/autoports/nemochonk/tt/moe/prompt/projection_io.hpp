@@ -4,6 +4,9 @@
 #include "route_slice.hpp"
 #include "shared_width.hpp"
 #include "events.hpp"
+#if defined(NEMO_STREAM_SHARED) && NEMO_SPLIT_SHARED == 2
+#include "hidden_io.hpp"
+#endif
 namespace projection {
 inline uint32_t arg(uint32_t i) {
 #ifdef NEMO_PROJECTION_OFFSET
@@ -46,11 +49,6 @@ inline void stage_input(const Input& x, uint32_t first, uint32_t base, uint32_t 
     cb_wait_front(24, tiles);
     signal(shared, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
     cb_pop_front(24, tiles);
-}
-
-inline void wait_for_w1(uint32_t p) {
-    auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
-    noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - p % 4))));
 }
 #endif
 #if defined(NEMO_SHORTCUT_PANELS) || defined(NEMO_SHARED_PANELS)
@@ -488,20 +486,9 @@ void run() {
                 auto load_stripe = [&](uint32_t source) {
 #if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
                     if (pass == 1) {
-                        constexpr auto slots = hidden_l1::outputs * hidden_l1::stripes;
-                        auto address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
-                        noc_semaphore_wait_min(address, 1);
-                        const auto from = *address + source / 32 % slots * 4096;
-                        cb_reserve_back(27, 32);
-                        const auto dst = get_write_ptr(27);
-                        for (uint32_t j = 0; j < 16; ++j) {
-                            const auto lane = (j + index) % 16;
-                            const auto xy = arg(shared + lane);
-                            const auto src = get_noc_addr(xy >> 16, xy & 65535, from);
-                            noc_async_read_one_packet(src, dst + lane * 4096, 4096);
-                        }
-                        noc_async_read_barrier();
-                        cb_push_back(27, 32);
+#ifndef NEMO_HIDDEN_READER
+                        read_hidden(source, index, [](uint32_t lane) { return arg(shared + lane); });
+#endif
                         return;
                     }
 #endif
