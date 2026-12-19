@@ -234,23 +234,17 @@ namespace llk_pack_internal
 {
 static std::uint32_t configured_zero_output = 0;
 static bool configured_partial_face_bfp     = false;
-static bool zero_partial_face_bfp_last_face = false;
 
 /**
  * @brief Program the MOP that packs a partial-face BFP tile through packer 0, one PACR per face.
- *
- * When a reduce mask needs face 1 to be padding only, its PACR writes zeros instead of reading Dst. The
- * per-face edge-mask lookup cannot be used for this on Wormhole: its face index comes from a packer tile
- * counter that is never reset between kernels.
  */
 inline void program_partial_face_bfp_mop()
 {
-    constexpr std::uint32_t MEGAROW         = 1;
-    const std::uint32_t last_face_zero_flag = zero_partial_face_bfp_last_face ? p_pacr::P_ZERO_OUTPUT_ENABLED : configured_zero_output;
-    ckernel::ckernel_template tmp(1, 1, TT_OP_PACR(ADDR_MOD_1, last_face_zero_flag, PACK_SEL(1), 0, MEGAROW, 0, 1));
+    constexpr std::uint32_t MEGAROW = 1;
+    ckernel::ckernel_template tmp(1, 1, TT_OP_PACR(ADDR_MOD_1, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 1));
     tmp.set_start_op(TT_OP_PACR(ADDR_MOD_0, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 0)); // Don't close the tile, point to the next face
     tmp.set_loop_op0(TT_OP_INCADCXY(p_setadc::PAC, 0, 0, 1, 0));                                     // Inc ch0_y+=1 (addr_mod_0 will increment by 15)
-    tmp.set_loop_op1(TT_OP_PACR(ADDR_MOD_1, last_face_zero_flag, PACK_SEL(1), 0, MEGAROW, 0, 1));    // Close the tile
+    tmp.set_loop_op1(TT_OP_PACR(ADDR_MOD_1, configured_zero_output, PACK_SEL(1), 0, MEGAROW, 0, 1)); // Close the tile
     tmp.program();
 }
 } // namespace llk_pack_internal
@@ -266,8 +260,7 @@ inline void program_partial_face_bfp_mop()
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param tensor_shape: Output face dimensions and face grid.
  * @note Pairs with @ref _llk_math_reduce_ on the math thread, whose reduced output these masks gate.
- * @note For partial-face BFP outputs this also selects a zero-writing last-face PACR in the pack MOP, which
- *       @ref _llk_pack_init_ keeps when called afterwards.
+ * @note For partial-face BFP outputs, call @ref _llk_pack_init_ for the output before this function.
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
  */
 template <ReduceDim dim, PackMode pack_mode = PackMode::Default>
@@ -351,35 +344,42 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
         TT_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
     }
     TTI_SETDMAREG(0, LOWER_HALFWORD(edge_offset_sec1_mask), 0, LO_16(p_gpr_pack::TMP_LO));
-    TTI_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    // Partial faces pack BFP through packer 0 alone, one PACR per face. Counting both faces' rows in one XY plane
+    // puts face 1's rows after face 0's in the row table, so ROW and SCALAR leave them on the all-zero mask.
+    const bool single_packer_faces = pack_mode == PackMode::Default && dim != ReduceDim::REDUCE_COL && tensor_shape.face_r_dim < FACE_R_DIM &&
+                                     tensor_shape.num_faces_c_dim == 2 && llk_pack_internal::configured_partial_face_bfp;
+    const std::uint32_t reads_per_xy_plane =
+        single_packer_faces ? tensor_shape.num_faces_c_dim * tensor_shape.face_r_dim : tensor_shape.face_r_dim;
+    if constexpr (pack_mode == PackMode::Default && dim == ReduceDim::REDUCE_ROW)
+    {
+        if (single_packer_faces)
+        {
+            // Each row takes a ROW_SET_MAPPING_BITS-wide entry in TILE_ROW_SET_MAPPING; keep only face 0's rows.
+            constexpr std::uint32_t ROW_SET_MAPPING_BITS = 2;
+            row_set_mapping_1 &= (1u << (ROW_SET_MAPPING_BITS * tensor_shape.face_r_dim)) - 1;
+        }
+        TT_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
+        TT_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    }
+    else
+    {
+        TTI_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
+        TTI_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    }
 
     // Wait for packer to finish to avoid breaking its current configuration
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
 
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(tensor_shape.face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC1_pack_reads_per_xy_plane_RMW>(tensor_shape.face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC2_pack_reads_per_xy_plane_RMW>(tensor_shape.face_r_dim);
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC3_pack_reads_per_xy_plane_RMW>(tensor_shape.face_r_dim);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC1_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC2_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC3_pack_reads_per_xy_plane_RMW>(reads_per_xy_plane);
 
     // Configure packer
     TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);
-
-    // Partial faces pack BFP through packer 0 alone, so the per-packer selectors above apply the face-0 mask to
-    // face 1 too. ROW and SCALAR need face 1 to be padding only, so its PACR writes zeros.
-    const bool zero_last_face =
-        pack_mode == PackMode::Default && dim != ReduceDim::REDUCE_COL && tensor_shape.face_r_dim < FACE_R_DIM && tensor_shape.num_faces_c_dim == 2;
-    if (zero_last_face != llk_pack_internal::zero_partial_face_bfp_last_face)
-    {
-        llk_pack_internal::zero_partial_face_bfp_last_face = zero_last_face;
-        if (llk_pack_internal::configured_partial_face_bfp)
-        {
-            llk_pack_internal::program_partial_face_bfp_mop();
-        }
-    }
 
     TTI_NOP;
     TTI_NOP;
@@ -419,15 +419,6 @@ inline void _llk_pack_reduce_mask_clear_()
     // All mappings point to PCK_EDGE_OFFSET_SEC0_mask_ADDR32
     TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
     TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);
-
-    if (llk_pack_internal::zero_partial_face_bfp_last_face)
-    {
-        llk_pack_internal::zero_partial_face_bfp_last_face = false;
-        if (llk_pack_internal::configured_partial_face_bfp)
-        {
-            llk_pack_internal::program_partial_face_bfp_mop();
-        }
-    }
 
     TTI_NOP;
     TTI_NOP;
