@@ -158,6 +158,34 @@ def main():
         print(
             f"mixed eager+traced rows in one call: row 1 vs solo KL {kb[0].tolist()} top1 {kb[1].tolist()}", flush=True
         )
+        # 4c. a shared prefix being written in the same call (vLLM caches blocks at schedule time): row 0 (slot 3) reads
+        # positions [0, 512) from slot 2's blocks while row 1 (slot 2) writes [128, P) of them; slot 2's blocks first
+        # hold another text, so a reader that runs first sees stale KV. Both rows must match the at-once prefill.
+        from models.autoports.google_gemma_4_12b_it.tt import prefill as tpf
+
+        t2, t3 = tables([2]), tables([3])
+        shared = []
+        for i in range(cfg.n_layers):
+            blk = 64 if not cfg.is_global(i) else 256
+            t = t3[i].clone()
+            t[:, : 512 // blk] = t2[i][:, : 512 // blk]
+            shared.append(torch.cat([t, t2[i]]))
+        for order_by_start in (False, True):
+            tpf.ORDER_BY_START = order_by_start
+            M.prefill_forward(
+                torch.flip(tok, [1]), prompt_lens=[P], start_pos=[0], empty_slots=[2], page_tables_per_layer=t2, **pre
+            )  # stale content
+            M.prefill_forward(tok, prompt_lens=[128], start_pos=[0], empty_slots=[2], page_tables_per_layer=t2, **pre)
+            o = M.prefill_forward(
+                tk2, prompt_lens=[P, P], start_pos=[512, 128], empty_slots=[3, 2], page_tables_per_layer=shared, **pre
+            )
+            ks = acc.kl_top1(o[:, 0], full[:, 0].expand(2, -1))
+            print(
+                f"shared prefix written in the same call, rows by {'start' if order_by_start else 'slot'}: "
+                f"reader KL {ks[0][0].item():.5f} top1 {bool(ks[1][0])}, writer KL {ks[0][1].item():.5f}",
+                flush=True,
+            )
+        assert ks[0][0].item() < 0.01 and bool(ks[1][0]), "reader row of a shared prefix differs (rows by start)"
         # 5. time a 128-token prefill (device-sampled first token, as TTFT) and a 900-token suffix on a cached prefix
         for label, (s5, e5) in (("prefill 128", (0, 128)), ("suffix 128 at 448", (448, 576))):
             ts = []

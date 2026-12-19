@@ -79,6 +79,7 @@ PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 # chunk length.
 # prefill all-reduces in bfp8 for chunks of >= 512 rows (opt-in: see REPORT.md attempts)
 PREFILL_AR_BF8 = os.environ.get("GEMMA4_PREFILL_AR_BF8", "0") == "1"
+ORDER_BY_START = True  # rows of one prefill call run writers first (see prefill_forward); False only in a test
 PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "0") == "1"  # off: no in-model gain (see REPORT)
 MM_BLOCKS = {
     (3840, 4096): (4, 4, 16, 1, 4),
@@ -833,12 +834,19 @@ class PrefillModel:
         rep_layer = {}
         for i, (g, _) in enumerate(groups):
             rep_layer.setdefault(g, i)
-        outs = []
-        for r in range(B):
+        # Rows run in ascending start position, not in the order given. vLLM marks a chunk's blocks as prefix-cache hits
+        # when it SCHEDULES the chunk, so a row in this call may read blocks another row of the same call writes now
+        # (two requests with one uncomputed prefix: the second starts where the first's current chunk ends). The
+        # reader's start is past every block it shares, so it is greater than the writer's start: ascending start
+        # runs every writer first. The plugin passes rows in batch-slot order, which put a reader first in served
+        # tau2 (a reply garbled from its first token, 6912 cached tokens read while being written; REPORT).
+        order = sorted(range(B), key=lambda r: int(start_pos[r])) if ORDER_BY_START else list(range(B))
+        outs = [None] * B
+        for r in order:
             s, e = int(start_pos[r]), int(end_pos[r])
             tables = {g: torch.as_tensor(page_tables_per_layer[i][r]).to(torch.int32) for g, i in rep_layer.items()}
             ids = torch.as_tensor(tokens[r])
-            outs.append(self.prefill_row(ids, s, e, tables, cache))
+            outs[r] = self.prefill_row(ids, s, e, tables, cache)
         if host:
             rows = []
             for slab, r in outs:
