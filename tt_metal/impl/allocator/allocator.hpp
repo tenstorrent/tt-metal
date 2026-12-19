@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -158,6 +159,19 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(
         BankManager::AllocatorDependencies::AllocatorID allocator_id) const;
 
+    // An L1 allocation found where an allocation at a caller-given address was refused (addressed_allocation).
+    struct L1Occupant {
+        DeviceAddr begin = 0;
+        DeviceAddr end = 0;
+        std::string what;
+        // A lockstep allocation this allocator holds for a MeshBuffer, mirrored from the mesh allocator.
+        bool mirrored = false;
+    };
+    // The L1 allocations overlapping [begin, end), the lockstep ones and the per-core ones on `cores` (on every core
+    // when nullopt).
+    std::vector<L1Occupant> get_l1_occupants(
+        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
+
     // Mirror a lockstep allocation (from the mesh-level allocator) into this allocator's lockstep sub-allocator.
     // This marks the region as occupied so per-bank allocators avoid it.
     void mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size);
@@ -202,6 +216,22 @@ private:
     void retire_buffer_if_unreferenced(size_t buffer_unique_id);
     void clear_trace_allocation_state();
     bool in_corruptible_allocation_scope() const;
+
+    // Allocation at the buffer's requested addresses (BufferImpl::requested_address_ and
+    // requested_per_core_addresses_). Each places all of the buffer or none of it, and throws naming the occupants when
+    // a range is taken. Called with mutex_ held.
+    DeviceAddr allocate_lockstep_l1_at(
+        const Buffer& buffer,
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> additional_occupied_ranges,
+        const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators,
+        const std::optional<std::vector<CoreCoord>>& scoped_cores);
+    std::unordered_map<CoreCoord, DeviceAddr> allocate_per_core_l1_at(
+        const Buffer& buffer, const std::vector<CoreCoord>& cores, DeviceAddr size_per_core, DeviceAddr page_size);
+    // get_l1_occupants with mutex_ held, plus, on a mesh allocator, the occupants on its devices and co-owners.
+    std::vector<L1Occupant> l1_occupants(
+        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
+    std::string describe_l1_occupants(
+        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
 
     mutable std::mutex mutex_;
 

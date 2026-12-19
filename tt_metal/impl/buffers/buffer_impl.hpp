@@ -118,6 +118,11 @@ public:
     // Lockstep only across the cores this buffer occupies, rather than every core on the device.
     bool range_lockstep_allocation_ = false;
 
+    // Where the allocator puts the buffer instead of first fit (experimental/addressed_allocation/buffer.hpp): its
+    // address, or each core's for a per-core buffer.
+    std::optional<DeviceAddr> requested_address_;
+    std::unordered_map<CoreCoord, DeviceAddr> requested_per_core_addresses_;
+
     std::shared_ptr<Buffer> root_buffer_;
     DeviceAddr root_buffer_offset_ = 0;
 

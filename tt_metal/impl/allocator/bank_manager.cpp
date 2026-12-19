@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <algorithm>
+#include <limits>
 
 #include "allocator/algorithms/allocator_algorithm.hpp"
 #include <tt_stl/assert.hpp>
@@ -473,6 +474,67 @@ uint64_t BankManager::allocate_buffer(
     // Allocation in this allocator invalidates caches in allocators that depend on this allocator
     this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
     return address.value();
+}
+
+BankManager::Placement BankManager::allocate_buffer_at(
+    DeviceAddr address,
+    DeviceAddr size,
+    DeviceAddr page_size,
+    const CoreRangeSet& compute_grid,
+    std::optional<uint32_t> num_shards,
+    BankManager::AllocatorDependencies::AllocatorID allocator_id,
+    const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges,
+    const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators) {
+    auto* alloc = this->get_allocator_from_id(allocator_id);
+    TT_FATAL(alloc, "Allocator not initialized!");
+
+    const allocator::BankRequest request = allocator::compute_bank_request(
+        buffer_type_,
+        size,
+        page_size,
+        this->num_banks(),
+        alignment_bytes_,
+        interleaved_address_limit_,
+        compute_grid,
+        num_shards);
+    // First fit only picks such addresses, and DRAM <-> L1 transfers need the DRAM alignment.
+    TT_FATAL(
+        address % alignment_bytes_ == 0 && address % dram_alignment_bytes_ == 0,
+        "Address {:#x} is not a multiple of the {} allocator alignment {} B and the DRAM alignment {} B",
+        address,
+        enchantum::to_string(buffer_type_),
+        alignment_bytes_,
+        dram_alignment_bytes_);
+    const DeviceAddr reserved_size_per_bank = alloc->allocation_size(request.size_per_bank);
+    TT_FATAL(
+        address <= std::numeric_limits<DeviceAddr>::max() - reserved_size_per_bank,
+        "Address {:#x} plus {} B overflows",
+        address,
+        reserved_size_per_bank);
+    Placement placement{.begin = address, .end = address + reserved_size_per_bank};
+
+    const std::vector<std::pair<DeviceAddr, DeviceAddr>> available_ranges = this->compute_available_addresses(
+        allocator_id,
+        request.size_per_bank,
+        request.address_limit,
+        additional_occupied_ranges,
+        scoped_dependent_allocators);
+    const bool free = std::any_of(available_ranges.begin(), available_ranges.end(), [&](const auto& range) {
+        return range.first <= placement.begin && placement.end <= range.second;
+    });
+    if (!free) {
+        return placement;
+    }
+
+    const auto placed = alloc->allocate_at_address(address, request.size_per_bank);
+    TT_FATAL(placed.has_value(), "Allocator failed to place at free address {:#x}", address);
+    allocated_buffers_[allocator_id.get()].insert(placed.value());
+    if (tracking_high_water_mark_) {
+        allocation_high_water_mark_ = std::max(allocation_high_water_mark_, address + request.size_per_bank);
+    }
+    this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    placement.placed = true;
+    return placement;
 }
 
 void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDependencies::AllocatorID allocator_id) {

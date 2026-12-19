@@ -91,6 +91,21 @@ inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffe
     return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), bottom_up);
 }
 
+// create_kernel_config_buffer, with each core's shard at the address `addresses` gives it on its device
+// (experimental::CreateKernelConfigBuffer).
+inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
+    ttnn::MeshDevice& mesh_device,
+    CompiledProgram& compiled,
+    const tt::tt_metal::experimental::KernelConfigBufferAddresses& addresses) {
+    TT_FATAL(
+        mesh_device.id() == compiled.mesh_device_id(),
+        "\"{}\" was compiled for MeshDevice {}, not MeshDevice {}",
+        compiled.operation_name(),
+        compiled.mesh_device_id(),
+        mesh_device.id());
+    return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), addresses);
+}
+
 namespace detail {
 
 // Per-MeshDevice cache of compiled workloads, keyed by MeshDevice ID and program cache key, so

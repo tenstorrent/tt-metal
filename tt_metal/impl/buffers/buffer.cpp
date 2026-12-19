@@ -34,6 +34,7 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include "impl/buffers/generate_buffer_page_mapping.hpp"
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 
@@ -511,13 +512,29 @@ BufferImpl::BufferImpl(
     shard_spec_(sharding_args.shard_spec()),
     buffer_distribution_spec_(sharding_args.buffer_distribution_spec()),
     per_core_allocation_(experimental::per_core_allocation::is_per_core_allocation(sharding_args)),
-    range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)) {
+    range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)),
+    requested_address_(experimental::addressed_allocation::get_allocation_address(sharding_args)),
+    requested_per_core_addresses_(
+        experimental::addressed_allocation::get_per_core_allocation_addresses(sharding_args)) {
     TT_FATAL(this->device_ != nullptr, "Device needs to not be null.");
     // BufferShardingArgs does not know the buffer type; this is the first point where both are visible.
     TT_FATAL(
         !this->range_lockstep_allocation_ || buffer_type == BufferType::L1,
         "range_lockstep_allocation is only supported for L1 buffers, but this buffer is {}",
         enchantum::to_string(buffer_type));
+    if (this->requested_address_.has_value() || !this->requested_per_core_addresses_.empty()) {
+        TT_FATAL(
+            buffer_type == BufferType::L1,
+            "Allocation at a given address is only supported for L1 buffers, but this buffer is {}",
+            enchantum::to_string(buffer_type));
+        TT_FATAL(
+            this->per_core_allocation_ != this->requested_address_.has_value(),
+            "A per-core buffer takes an address per core (set_per_core_allocation_addresses), and a lockstep buffer "
+            "one "
+            "address (set_allocation_address)");
+        TT_FATAL(
+            size != 0 || !owns_data, "A buffer of size 0 takes no L1, so it cannot be allocated at a given address");
+    }
     if (this->sub_device_id_.has_value()) {
         validate_sub_device_id(this->sub_device_id_, this->device_, buffer_type, shard_spec_);
         this->sub_device_manager_id_ = this->device_->get_active_sub_device_manager_id();
@@ -637,6 +654,13 @@ std::shared_ptr<Buffer> BufferImpl::create(
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, false /* owns data */));
 
+    // Sharding args copied from a buffer allocated at a given address still carry it; a view at that address keeps it.
+    const auto& requested_address = buffer->impl().requested_address_;
+    TT_FATAL(
+        (!requested_address.has_value() || *requested_address == address) &&
+            buffer->impl().requested_per_core_addresses_.empty(),
+        "A buffer at {:#x} over memory it does not own is not allocated, so it cannot be allocated at a given address",
+        address);
     buffer->impl().address_ = address;
     buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;
 
@@ -714,6 +738,12 @@ Allocator* Buffer::allocator() const { return impl_->allocator_->view().get(); }
 
 void BufferImpl::allocate_impl(Buffer& self) {
     if (GraphTracker::instance().hook_allocate(&self)) {
+        if (requested_address_.has_value() || !requested_per_core_addresses_.empty()) {
+            GraphTracker::instance().hook_deallocate(&self);
+            TT_THROW(
+                "A graph capture hook skips allocation, so buffer {} cannot be allocated at a given address",
+                unique_id_);
+        }
         address_ = 0;
         hooked_allocation_ = true;
     } else {

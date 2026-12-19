@@ -42,9 +42,14 @@ HostTensor host_tensor_from_buffer_with_topology(
 MeshTensor mesh_tensor_from_buffer_with_topology(
     distributed::MeshBuffer mesh_buffer, TensorSpec spec, TensorTopology topology);
 
+// `address`: an L1 tensor at that address on every bank instead of where first fit puts it
+// (experimental/addressed_allocation/buffer.hpp).
 // NOLINTNEXTLINE(readability-redundant-declaration)
 MeshTensor allocate_mesh_tensor_on_device_with_topology(
-    distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology);
+    distributed::MeshDevice& mesh_device,
+    TensorSpec spec,
+    TensorTopology topology,
+    std::optional<DeviceAddr> address = std::nullopt);
 
 // ======================================================================================
 //                        Topology accessors

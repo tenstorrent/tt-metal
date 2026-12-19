@@ -15,6 +15,7 @@
 #include "impl/debug/inspector/inspector.hpp"
 #include "tt_metal/distributed/mesh_socket_serialization.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
@@ -407,6 +408,17 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
             "(set TT_METAL_ALLOCATOR_MODE_HYBRID=1 before opening the device).");
         experimental::per_core_allocation::set_per_core_allocation(sharding_args, true);
     }
+    const std::optional<DeviceAddr>& config_address =
+        is_sender ? socket_mem_config.sender_config_address : socket_mem_config.receiver_config_address;
+    if (config_address.has_value()) {
+        if (per_core) {
+            const MeshCoreCoord endpoint = *socket_endpoint_cores(config, socket_endpoint).begin();
+            experimental::addressed_allocation::set_per_core_allocation_addresses(
+                sharding_args, {{endpoint.core_coord, *config_address}});
+        } else {
+            experimental::addressed_allocation::set_allocation_address(sharding_args, *config_address);
+        }
+    }
 
     DeviceLocalBufferConfig buffer_specs = {
         .page_size = config_buffer_size,
@@ -483,6 +495,15 @@ std::shared_ptr<MeshBuffer> create_socket_data_buffer(
         TensorMemoryLayout::HEIGHT_SHARDED);
     if (per_core) {
         experimental::per_core_allocation::set_per_core_allocation(sharding_args, true);
+    }
+    if (socket_mem_config.fifo_address.has_value()) {
+        if (per_core) {
+            experimental::addressed_allocation::set_per_core_allocation_addresses(
+                sharding_args,
+                {{config.socket_connection_config.front().receiver_core.core_coord, *socket_mem_config.fifo_address}});
+        } else {
+            experimental::addressed_allocation::set_allocation_address(sharding_args, *socket_mem_config.fifo_address);
+        }
     }
     DeviceLocalBufferConfig socket_data_buffer_specs = {
         .page_size = socket_mem_config.fifo_size,

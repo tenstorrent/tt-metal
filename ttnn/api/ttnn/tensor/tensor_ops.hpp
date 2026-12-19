@@ -30,10 +30,13 @@ namespace ttnn {
 // Uses `mesh_device` to allocate sufficient number of host buffers for each multi-device shard.
 Tensor allocate_tensor_on_host(
     const tt::tt_metal::TensorSpec& tensor_spec, tt::tt_metal::distributed::MeshDevice* mesh_device);
+// `address`: an L1 tensor at that address on every bank instead of where first fit puts it
+// (tt-metalium/experimental/addressed_allocation/buffer.hpp).
 Tensor create_device_tensor(
     const tt::tt_metal::TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
-    std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt);
+    std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt,
+    std::optional<tt::tt_metal::DeviceAddr> address = std::nullopt);
 
 void copy_to_device(const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id = std::nullopt);
 

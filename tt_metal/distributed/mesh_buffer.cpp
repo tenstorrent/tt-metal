@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
@@ -265,9 +266,20 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
             }},
         mesh_buffer_config);
 
+    // A MeshBuffer at `address` wraps memory it does not allocate. Sharding args copied from a buffer allocated at a
+    // given address still carry it; a view at that address keeps it.
+    const std::optional<DeviceAddr> requested_address =
+        tt::tt_metal::experimental::addressed_allocation::get_allocation_address(device_local_config.sharding_args);
+    TT_FATAL(
+        !address.has_value() || !requested_address.has_value() || *address == *requested_address,
+        "A MeshBuffer at {:#x} over memory it does not own is not allocated, so it cannot be allocated at {:#x}",
+        address.value_or(0),
+        requested_address.value_or(0));
+
     if (mesh_device->get_device_ids().empty()) {
-        auto mesh_buffer = std::shared_ptr<MeshBuffer>(
-            new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
+        // No device here to allocate on; the address is the one the ranks that have devices allocate at.
+        auto mesh_buffer = std::shared_ptr<MeshBuffer>(new MeshBuffer(
+            mesh_buffer_config, device_local_config, requested_address.value_or(0), device_local_size, mesh_device));
         mesh_buffer->initialize_device_buffers();
         Inspector::mesh_buffer_allocated(mesh_buffer.get());
         return mesh_buffer;

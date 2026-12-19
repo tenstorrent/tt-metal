@@ -104,6 +104,26 @@ public:
         // on the path that does not go through a mesh allocator.
         const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators = std::nullopt);
 
+    // The per-bank range a request at a caller-given address takes: the size per bank rounded up as the allocator
+    // rounds it. `placed` is false when the range was not free, and then nothing changed.
+    struct Placement {
+        DeviceAddr begin = 0;
+        DeviceAddr end = 0;
+        bool placed = false;
+    };
+
+    // allocate_buffer at `address` instead of first fit. The range must be free in this allocator, in the allocators it
+    // depends on (or the scoped ones) and outside additional_occupied_ranges: the same ranges first fit avoids.
+    Placement allocate_buffer_at(
+        DeviceAddr address,
+        DeviceAddr size,
+        DeviceAddr page_size,
+        const CoreRangeSet& compute_grid,
+        std::optional<uint32_t> num_shards,
+        AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0},
+        const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges = {},
+        const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators = std::nullopt);
+
     void deallocate_buffer(
         DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0});
     void deallocate_all();
