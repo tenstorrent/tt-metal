@@ -1,5 +1,6 @@
 """fp8idx.qdq_rows_tt (device) bit-exact vs fp8idx.qdq_rows (torch, reference fp8_qdq_groups), plus the e4m3 rounding
 of fp8idx.e4m3_round_tt (ttnn's FP8_E4M3 dtype is ROW_MAJOR only) vs torch float8_e4m3fn (RNE, subnormal step 2^-9), plus time per call.
+NEMOCHONK_MQA_FP8QDQ_FUSED=1: the same checks on the one-program qdq_rows_fused.
 Run (LANE=card snapjob): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.test_fp8idx
 """
 import time
@@ -161,18 +162,20 @@ def main():
         if int(bad_ex.sum()):
             fails.append(f"boundary rows vs exact-ceil qdq: {int(bad_ex.sum())}")
         # (3) time per call (warm): kI of an 8K chunk, qI of an 8K chunk
-        for shape in ([1, 1, 8192, 128], [1, 4, 8192, 128]):
-            xt = up(mesh, torch.randn(shape).bfloat16(), ttnn.bfloat16)
+        for shape, dt in (([1, 1, 8192, 128], ttnn.bfloat16), ([1, 4, 8192, 128], ttnn.bfloat16),
+                          ([1, 4, 8192, 128], ttnn.float32), ([1, 4, 1024, 128], ttnn.float32)):
+            xt = up(mesh, torch.randn(shape) if dt == ttnn.float32 else torch.randn(shape).bfloat16(), dt)
             ttnn.deallocate(F.qdq_rows_tt(xt))
             ttnn.synchronize_device(mesh)
             t = time.perf_counter()
             for _ in range(5):
                 ttnn.deallocate(F.qdq_rows_tt(xt))
             ttnn.synchronize_device(mesh)
-            print(f"TIME qdq_rows_tt {shape}: {(time.perf_counter() - t) / 5 * 1e3:.2f} ms", flush=True)
+            print(f"TIME qdq_rows_tt {shape} {dt} fused={int(F.fused_enabled())}: "
+                  f"{(time.perf_counter() - t) / 5 * 1e3:.2f} ms", flush=True)
     finally:
         CM.close_mesh(mesh)
-    print("FAILS", fails, flush=True)
+    print(f"FAILS (fused={int(F.fused_enabled())})", fails, flush=True)
 
 
 if __name__ == "__main__":

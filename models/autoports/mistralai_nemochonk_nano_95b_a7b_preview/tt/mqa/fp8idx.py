@@ -81,10 +81,49 @@ def e4m3_round_tt(y):
 
 def qdq_rows_tt(x, out_dtype=ttnn.bfloat16, cast=None):
     """x TILE [..., N, 128] (bf16 or fp32) -> fp8 e4m3 quant-dequant per row of 128 (= qdq_rows).
-    cast: the e4m3 rounding of y (|y| <= 448) fp32 -> fp32; default e4m3_round_tt."""
+    cast: the e4m3 rounding of y (|y| <= 448) fp32 -> fp32; default e4m3_round_tt.
+    NEMOCHONK_MQA_FP8QDQ_FUSED=1 (bf16 out, default cast): the one-program qdq_rows_fused instead."""
+    if fused_enabled() and out_dtype == ttnn.bfloat16 and cast is None and len(x.shape) == 4 and int(x.shape[0]) == 1:
+        return qdq_rows_fused(x)
     xf = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
     amax = ttnn.max(ttnn.abs(xf), dim=-1, keepdim=True)
     s, inv = scales_tt(amax)
     y = ttnn.clamp(ttnn.multiply(xf, inv), -E4M3_MAX, E4M3_MAX)
     q = (cast or e4m3_round_tt)(y)
     return ttnn.multiply(q, s, dtype=out_dtype)
+
+
+def fused_enabled() -> bool:
+    """NEMOCHONK_MQA_FP8QDQ_FUSED=1 (opt-in): qdq_rows_tt as one data-movement program (qdq_rows_fused)."""
+    return os.environ.get("NEMOCHONK_MQA_FP8QDQ_FUSED", "0") != "0"
+
+
+def qdq_rows_fused(x):
+    """x TILE [1, H, T, 128] (bf16 or fp32, DRAM interleaved), T % 32 == 0 -> bf16 TILE, = qdq_rows (bit-exact): one
+    program, sparse_prefill/kernels/fp8_qdq.cpp (the decode stage's integer qdq, kernels/mqa_fp8.h), a tile row
+    (32 rows x 128) per work item on BRISC / NCRISC of every core."""
+    from ..fused.program import FusedProgram, Role, Variant
+
+    mesh = x.device()
+    shp = [int(d) for d in x.shape]
+    assert len(shp) == 4 and shp[0] == 1 and shp[3] == GROUP and shp[2] % 32 == 0, shp
+    assert x.dtype in (ttnn.float32, ttnn.bfloat16) and x.layout == ttnn.TILE_LAYOUT
+    es = 4 if x.dtype == ttnn.float32 else 2
+    items = shp[1] * shp[2] // 32
+    g = mesh.compute_with_storage_grid_size()
+    cores = [ttnn.CoreCoord(cx, cy) for cy in range(g.y) for cx in range(g.x)]
+    per = -(-items // len(cores))
+    rows = {(c.x, c.y): [min(items, i * per), max(0, min(items, (i + 1) * per) - min(items, i * per))]
+            for i, c in enumerate(cores)}
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(shp), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                         ttnn.DRAM_MEMORY_CONFIG)
+    half = 4 * 1024 * es + 4 * 2048  # kernels/fp8_qdq.cpp HALF
+    P = FusedProgram(mesh, "fp8_qdq")
+    cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=2 * half))
+    common = [x.buffer_address(), out.buffer_address()]
+    pc = lambda chip, c: rows[(c.x, c.y)]  # noqa: E731
+    kdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sparse_prefill", "kernels")
+    P.add_role(Role(name="fp8_qdq", source=f"{kdir}/fp8_qdq.cpp", named=dict(ES=es, **cb), variants=[Variant(cores)],
+                    common={"brisc": common, "ncrisc": common}, per_core={"brisc": pc, "ncrisc": pc}))
+    P.run(extra_tensors=[x, out])
+    return out
