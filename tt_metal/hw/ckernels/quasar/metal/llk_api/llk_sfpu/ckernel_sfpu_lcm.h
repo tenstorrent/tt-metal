@@ -145,13 +145,13 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     int MAX_INPUT_BITS = LCM_MAX_INPUT_BITS,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_lcm(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
         MAX_INPUT_BITS > 0 && MAX_INPUT_BITS <= LCM_MAX_INPUT_BITS, "lcm operands must fit a 15-bit magnitude budget");
 
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
     const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;

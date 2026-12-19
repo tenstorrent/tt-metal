@@ -106,17 +106,6 @@ static std::uint16_t dest_register_offset = 0;
 extern thread_local std::uint16_t dest_register_offset;
 #endif
 
-// Tile-shape index (log2 Dest rows per tile) recorded by the last math init (_set_tile_shape_idx_gpr_) and read by the
-// per-tile Dest addressing (_set_dst_write_addr_by_rows_, get_dest_max_tiles, _llk_math_matmul_block_). Kept in TRISC
-// local memory because a RISC-V read of the TILE_SHAPE_IDX GPR stalls the math thread on every tile. Per TRISC like
-// dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build defines it in
-// tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
-#ifdef ENV_LLK_INFRA
-static std::uint16_t dest_tile_shape_idx = 0;
-#else
-extern thread_local std::uint16_t dest_tile_shape_idx;
-#endif
-
 static_assert(
     DEST_REGISTER_FULL_SIZE <= std::numeric_limits<std::uint16_t>::max(),
     "every dest_register_offset value (0, DEST_REGISTER_HALF_SIZE >> 1 or DEST_REGISTER_HALF_SIZE) must fit in 16 bits");
@@ -144,6 +133,8 @@ inline bool _divisible_by_pow_two_(const std::uint32_t value, const std::uint32_
 
 enum class DstTileShape : std::uint8_t
 {
+    // No compile-time shape: the tile stride the last math init recorded (dest_tile_shape_idx), read at run time.
+    Recorded  = 0,
     Tile32x1  = 1,
     Tile32x2  = 2,
     Tile32x4  = 3,
@@ -152,10 +143,48 @@ enum class DstTileShape : std::uint8_t
     Tile32x32 = 6
 };
 
+// Tile-shape index (log2 Dest rows per tile) recorded by the last math init (_set_tile_shape_idx_gpr_) and read by the
+// per-tile Dest addressing (_set_dst_write_addr_by_rows_, get_dest_max_tiles, _llk_math_matmul_block_, and the SFPU ops
+// through DstTileShape::Recorded). Starts at the 32x32 stride, so Dest is laid out in 32x32 slots until an init records
+// another shape. Kept in TRISC local memory because a RISC-V read of the TILE_SHAPE_IDX GPR stalls the math thread on
+// every tile. Per TRISC like dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build
+// defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc and resets it before every kernel launch.
+#ifdef ENV_LLK_INFRA
+static std::uint16_t dest_tile_shape_idx = ckernel::to_underlying(DstTileShape::Tile32x32);
+#else
+extern thread_local std::uint16_t dest_tile_shape_idx;
+#endif
+
+/**
+ * @brief log2 of the Dest rows from one tile to the next: the shift that turns a tile index into a Dest row offset.
+ *
+ * Shapes below 32x8 take the 16-row minimum footprint.
+ *
+ * @param tile_shape: Destination tile shape
+ * @return log2 of the Dest rows per tile.
+ * @note DstTileShape::Recorded reads dest_tile_shape_idx, so the result is a constant expression for every other shape
+ *       only.
+ */
 constexpr std::uint32_t get_dest_tile_size_log2(const DstTileShape tile_shape)
 {
+    if (tile_shape == DstTileShape::Recorded)
+    {
+        return dest_tile_shape_idx;
+    }
     return ckernel::to_underlying(tile_shape) < ckernel::to_underlying(DstTileShape::Tile32x8) ? ckernel::to_underlying(DstTileShape::Tile32x8)
                                                                                                : ckernel::to_underlying(tile_shape);
+}
+
+/**
+ * @brief Stride between consecutive Dest tiles in SFP rows, the unit sfpi::dst_reg indexes in (two Dest rows each).
+ *
+ * @tparam TILE_SHAPE: Destination tile shape; DstTileShape::Recorded gives the stride the last math init recorded.
+ * @return SFP rows per Dest tile: 32 for a 32x32 tile, 16 for a 16x32 tile.
+ */
+template <DstTileShape TILE_SHAPE = DstTileShape::Recorded>
+constexpr std::uint32_t get_dest_tile_size_sfp_rows()
+{
+    return 1U << (get_dest_tile_size_log2(TILE_SHAPE) - 1);
 }
 
 /**
@@ -166,7 +195,7 @@ constexpr std::uint32_t get_dest_tile_size_log2(const DstTileShape tile_shape)
  *
  * @tparam SYNC_MODE: Destination synchronization mode, values = <SyncHalf/SyncFull>
  * @tparam EN_32BIT_DEST: Whether the Dest register is in 32-bit mode
- * @tparam TILE_SHAPE: Destination tile shape
+ * @tparam TILE_SHAPE: Destination tile shape; DstTileShape::Recorded counts at the stride the last math init recorded
  * @return Maximum number of destination tiles.
  */
 template <ckernel::DstSync SYNC_MODE, bool EN_32BIT_DEST, DstTileShape TILE_SHAPE>

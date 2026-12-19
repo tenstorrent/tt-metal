@@ -6,14 +6,15 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
 
 namespace ckernel::sfpu {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_div_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

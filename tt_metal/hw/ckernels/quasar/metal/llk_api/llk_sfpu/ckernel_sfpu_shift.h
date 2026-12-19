@@ -9,6 +9,7 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -29,10 +30,6 @@ inline constexpr sfpi::DataLayout shift_layout() {
 template <sfpi::DataLayout LAYOUT>
 using shift_vtype = std::conditional_t<LAYOUT == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
 
-// sfpi walks Dest in units of SFP_DESTREG_STRIDE, so a tile is 32 rows here rather than the 64
-// rows a raw TT_SFPLOAD dest-row immediate counts.
-constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
 // A shift amount is in range exactly when it has no bit set outside [0, 32), which covers the
 // negative amounts too. Testing the mask costs one SFPAND against a loop-invariant register,
 // where `shift < 0 || shift >= 32` costs an SFPSETCC/SFPIADD/SFPCOMPC triple.
@@ -51,6 +48,7 @@ inline void calculate_binary_left_shift(
 
     const sfpi::vInt out_of_range = shift_out_of_range_mask;
 
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
@@ -82,6 +80,7 @@ inline void calculate_binary_right_shift(
 
     const sfpi::vInt out_of_range = shift_out_of_range_mask;
 
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
@@ -117,6 +116,7 @@ inline void calculate_logical_right_shift(
 
     const sfpi::vInt out_of_range = shift_out_of_range_mask;
 
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
@@ -147,6 +147,7 @@ inline void calculate_clamped_logical_right_shift(
 
     const sfpi::vInt out_of_range = shift_out_of_range_mask;
 
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];

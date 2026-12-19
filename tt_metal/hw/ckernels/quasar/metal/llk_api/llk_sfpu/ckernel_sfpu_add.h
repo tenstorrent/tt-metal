@@ -75,7 +75,7 @@ template <
     DataFormat FMT = DataFormat::Int32,
     [[maybe_unused]] int INSTRUCTION_MODE = 0,
     bool SIGN_MAGNITUDE_FORMAT = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_add_int(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(FMT == DataFormat::Int32, "Only Int32 currently supported for SFPU integer add on Quasar");
@@ -84,7 +84,7 @@ inline void calculate_add_int(
     // int ADD: L1_TO_L1 97.6 vs 89.8, MATH_ISOLATE 97.0 vs 86.7). SFPI emits 5 RISC instructions per runtime-indexed
     // Dest access vs 3 hand-written: a per-instruction opcode placeholder GCC cannot CSE, plus a 10-bit address mask.
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     calculate_operands<AddIntMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
         Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},

@@ -46,7 +46,7 @@ inline void calculate_sfpu_binary_two_row(
     static_assert(
         use_two_row_binary<BINOP, false /*bf16_rounding*/, ITERATIONS>,
         "two rows per iteration: ADD/SUB/MUL over an even row count");
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
     const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;
     const std::uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
@@ -100,7 +100,7 @@ template <
     int ITERATIONS,
     bool is_fp32_dest_acc_en,
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
@@ -124,7 +124,7 @@ inline void calculate_sfpu_binary(
         calculate_sfpu_binary_two_row<BINOP, ITERATIONS, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -189,14 +189,14 @@ template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     int ITERATIONS,
     SfpuType OP,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_binary_comp_fp32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
         OP == SfpuType::eq || OP == SfpuType::ne || OP == SfpuType::lt || OP == SfpuType::gt || OP == SfpuType::le ||
             OP == SfpuType::ge,
         "calculate_binary_comp_fp32 supports eq, ne, lt, gt, le and ge");
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     // gt/ge are lt/le with the operands swapped.
     constexpr bool swap_operands = OP == SfpuType::gt || OP == SfpuType::ge;
     const std::uint32_t idx_a = (swap_operands ? dst_index_in1 : dst_index_in0) * dst_tile_size_sfpi;
@@ -252,7 +252,7 @@ template <
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_sfpu_binary_mul(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(BINOP == BinaryOp::MUL, "calculate_sfpu_binary_mul computes MUL only");
@@ -278,7 +278,7 @@ template <
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_sfpu_binary_div(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(BINOP == BinaryOp::DIV, "calculate_sfpu_binary_div computes DIV only");

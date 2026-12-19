@@ -116,7 +116,7 @@ namespace trisc {
 thread_local std::uint16_t dest_register_offset __attribute__((used)) = 0;
 // Tile-shape index (log2 Dest rows per tile) of the last math init; read on the per-tile Dest addressing path
 // instead of the TILE_SHAPE_IDX GPR. thread_local per TRISC (tt-llk#1678). Declared extern thread_local in
-// ckernel_trisc_common.h.
+// ckernel_trisc_common.h. The math TRISC sets it to the 32x32 stride before every kernel launch.
 thread_local std::uint16_t dest_tile_shape_idx __attribute__((used)) = 0;
 // Replay window of the last no-MOP matmul init, read by every no-MOP matmul block call. thread_local per TRISC
 // (tt-llk#1678). Declared extern thread_local in ckernel_trisc_common.h.
@@ -402,6 +402,12 @@ extern "C" std::uint32_t _start1() {
 
             my_relative_x_ = my_logical_x_ - launch_msg->kernel_config.sub_device_origin_x;
             my_relative_y_ = my_logical_y_ - launch_msg->kernel_config.sub_device_origin_y;
+
+#if defined(UCK_CHLKC_MATH)
+            // A kernel lays Dest out in 32x32 slots until one of its math inits records another tile shape, whatever
+            // the kernel before it left behind.
+            ckernel::trisc::dest_tile_shape_idx = ckernel::to_underlying(ckernel::trisc::DstTileShape::Tile32x32);
+#endif
 
             WAYPOINT("R");
             uintptr_t kernel_lma =

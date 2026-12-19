@@ -11,10 +11,13 @@
 #include "llk_math_eltwise_unary_sfpu.h"
 
 // Quasar keeps the same macro surface as BH/WH.
+//
+// The forms that name no tile shape use DstTileShape::Recorded: a Dest index is sized by the stride the last math init
+// recorded, so it names the tile that copy_tile or an FPU op put there, and RC covers that tile's faces.
 
 namespace ckernel {
 
-template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline __attribute__((always_inline)) void _sfpu_check_(std::uint32_t dst_index, VectorMode vector_mode) {
     LLK_ASSERT(
         (dst_index < trisc::get_dest_max_tiles<DST_SYNC, DST_ACCUM, TILE_SHAPE>()), "dst_index exceeds max dest tiles");
@@ -37,7 +40,7 @@ inline __attribute__((always_inline)) void _sfpu_check_(std::uint32_t dst_index,
      _llk_math_eltwise_unary_sfpu_params_(                                             \
          ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
 
-// Templated functor in `ckernel::sfpu` operating on a non-default Dest tile shape.
+// Templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time, whatever the math inits recorded.
 #define SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
     (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IDX, VECTOR_MODE),                         \
      _llk_math_eltwise_unary_sfpu_params_<TILE_SHAPE>(                                                       \

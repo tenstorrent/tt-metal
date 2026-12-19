@@ -44,13 +44,27 @@ inline void _sfpu_configure_addrmod_()
 }
 
 /**
+ * @brief Number of 16-row faces in one Dest tile slot: 4 for a 32x32 tile, 2 for 16x32 or 32x16, 1 for a 16-row slot.
+ *
+ * @tparam TILE_SHAPE: Destination tile shape; DstTileShape::Recorded reads the stride the last math init recorded.
+ * @return Faces the SFPU walks to cover the slot.
+ */
+template <trisc::DstTileShape TILE_SHAPE>
+constexpr std::uint32_t _sfpu_dst_tile_faces_()
+{
+    return (1U << trisc::get_dest_tile_size_log2(TILE_SHAPE)) / FACE_R_DIM;
+}
+
+/**
  * @brief Sets up starting index of SFPU, Stalls till all FPU operations are done
- * @tparam TILE_SHAPE: Destination tile shape used to calculate the write address
+ * @tparam TILE_SHAPE: Destination tile shape used to calculate the write address. The default, DstTileShape::Recorded,
+ *         is the stride the last math init recorded, so the index names the tile a datacopy or FPU op put there.
  * @param tile_index: Use to index to a tile in Destination register
  */
-template <trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+template <trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void _llk_math_sfpu_start_(const std::uint32_t tile_index)
 {
+    LLK_ASSERT(_sfpu_dst_tile_faces_<TILE_SHAPE>() != 0, "the SFPU walks 16-row faces: a Dest tile slot shorter than one face is not supported");
     _set_dst_write_addr_<TILE_SHAPE>(tile_index);
     TTI_STALLWAIT(p_stall::STALL_SFPU, 0, 0, p_stall::MATH);
 }

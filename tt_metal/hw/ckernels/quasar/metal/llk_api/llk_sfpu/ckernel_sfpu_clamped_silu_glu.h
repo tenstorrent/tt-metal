@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_sigmoid.h"
 
@@ -41,7 +42,7 @@ struct ClampedSiluGluConfigDsV4 {
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8, class Config = ClampedSiluGluConfigDsV4>
 inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
     constexpr float limit = Config::limit;
-    constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    const uint dst_tile_size = trisc::get_dest_tile_size_sfp_rows();
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];

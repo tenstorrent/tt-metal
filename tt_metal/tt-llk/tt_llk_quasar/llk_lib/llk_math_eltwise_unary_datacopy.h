@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "llk_math_common.h"
+#include "tensor_shape.h"
 using namespace ckernel;
 using namespace ckernel::trisc;
 using namespace ckernel::math;
@@ -120,6 +121,20 @@ inline void _llk_math_eltwise_unary_datacopy_init_(const std::uint32_t num_rows_
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
+}
+
+/**
+ * @brief Math-thread init of a datacopy whose operand the unpacker writes straight to Dest.
+ *
+ * The unpacker places the tiles, so math programs no MOP. It records the Dest tile stride the unpacker and the packer
+ * use for the shape, so the math ops that follow find the tile at the index the unpacker put it.
+ *
+ * @param tensor_shape: Tile shape of the operand
+ * @note On the unpack thread, pair with @ref _llk_unpack_unary_operand_to_dest_init_ (T0).
+ */
+inline void _llk_math_eltwise_unary_datacopy_unpack_to_dest_init_(const TensorShape& tensor_shape)
+{
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 }
 
 /**

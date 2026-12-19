@@ -43,7 +43,8 @@ constexpr std::uint32_t WHERE_REPLAY_LEN   = 6;
  *         setup is owned by @c _llk_math_eltwise_ternary_sfpu_params_; the
  *         faces are walked here, so the body is recorded once per call.
  * @tparam TILE_SHAPE         Destination tile shape used to calculate operand
- *         offsets.
+ *         offsets and the faces of a tile; the default is the stride the last
+ *         math init recorded.
  *
  * @param dst_index_in0 DEST tile index holding the condition operand.
  * @param dst_index_in1 DEST tile index holding the true-branch operand.
@@ -55,7 +56,7 @@ template <
     DataFormat FMT,
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_where(
     const std::uint32_t dst_index_in0,
     const std::uint32_t dst_index_in1,
@@ -72,7 +73,7 @@ inline void calculate_where(
 
     // Raw SFPU row addressing (Dest rows), as in calculate_binary_max_min: the per-group stride comes from
     // ADDR_MOD_6 (dest.incr = 2) on the SFPSTORE, programmed by _llk_math_eltwise_ternary_sfpu_init_.
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t off_cond = dst_index_in0 * tile_stride;
     const std::uint32_t off_true = dst_index_in1 * tile_stride;
     const std::uint32_t off_false = dst_index_in2 * tile_stride;
@@ -88,7 +89,7 @@ inline void calculate_where(
     TTI_SFPENCC(0 /* imm12 */, 0 /* mod1: clear CC */);
     TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_6, 0 /* done */, off_out);
 
-    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, WHERE_REPLAY_START, WHERE_REPLAY_LEN>(vector_mode);
+    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, WHERE_REPLAY_START, WHERE_REPLAY_LEN, TILE_SHAPE>(vector_mode);
 }
 
 }  // namespace sfpu

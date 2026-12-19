@@ -8,6 +8,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 
 #include "sfpi.h"
@@ -61,8 +62,8 @@ inline void calculate_lgamma_adjusted(
     const uint dst_index_in1,  // log|sin(pi * frac(x))| with integer adjustments
     const uint dst_index_in2,  // input x
     const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     constexpr float ln_pi = 1.1447298858f;
 
     for (int d = 0; d < ITERATIONS; d++) {
@@ -100,7 +101,7 @@ inline void calculate_lgamma_stirling_fp32(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
     constexpr float LOG_SQRT_PI = 0.57236494f;  // lgamma(0.5) = ln(sqrt(pi))
-    constexpr uint dst_tile_size_sfpi = 32;
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 
     // Minimal coefficients for 0-3 ULP
     constexpr float r0 = 0.0833333333f;   // 1/12

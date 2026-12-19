@@ -137,7 +137,7 @@ struct DestLoop<2, MATH, LAYOUT, ITERATIONS, TILE_SHAPE> {
         using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
         // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
         // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
-        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+        const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
         constexpr bool two_rows = ITERATIONS % 2 == 0 && is_single_instruction_math<MATH>;
         if constexpr (two_rows) {
             // The second row's offset is formed before the cast to int: with an unsigned offset GCC reuses the
@@ -187,7 +187,7 @@ template <
     typename MATH,
     sfpi::DataLayout LAYOUT,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 struct SfpuDestOp : SfpuDestOpBase<SfpuDestOp<MATH, LAYOUT, ITERATIONS, TILE_SHAPE>, math_arity<MATH>>,
                     detail::DestLoop<math_arity<MATH>, MATH, LAYOUT, ITERATIONS, TILE_SHAPE> {
     static_assert(
@@ -210,7 +210,7 @@ template <
     typename OP,
     sfpi::DataLayout LAYOUT,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 using dest_op_t = SfpuDestOp<
     math_for_t<OP, LAYOUT>,
     LAYOUT == sfpi::DataLayout::SM32 ? sfpi::DataLayout::I32 : LAYOUT,

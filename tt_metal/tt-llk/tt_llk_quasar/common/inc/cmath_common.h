@@ -271,6 +271,8 @@ inline void _inc_dst_addr_()
 
 /**
  * @brief Sets destination register base address depending on tile idx
+ * @tparam TILE_SHAPE: Destination tile shape that sizes one tile index; DstTileShape::Recorded uses the stride the last
+ *         math init recorded, as @ref _set_dst_write_addr_by_rows_ does.
  * @param tile_idx: Tile index in the dest reg
  * 16bit dest reg data format -> tile_idx = 0 - 7
  * 32bit dest reg data format -> tile_idx = 0 - 3
@@ -278,7 +280,7 @@ inline void _inc_dst_addr_()
 template <ckernel::trisc::DstTileShape TILE_SHAPE>
 inline void _set_dst_write_addr_(const std::uint32_t tile_index)
 {
-    constexpr std::uint32_t tile_shape_idx = ckernel::trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t tile_shape_idx     = ckernel::trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t dst_index          = (tile_index << tile_shape_idx) + ckernel::trisc::_get_dest_buffer_base_();
     ckernel::trisc::_set_dest_section_base_<TRISC_ID>(dst_index);
 }
