@@ -434,10 +434,11 @@ BLOCK_US = {
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 145.7, 2432.6, 219.0),
     "kimi_k3_1-xy4-2560": (373.1, 78.8, 2308.5, 126.4),
     # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
+    # Mistral Large 4 tail: median of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
     # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 58.1),
+    "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 41.2),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
