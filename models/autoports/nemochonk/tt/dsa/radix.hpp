@@ -340,7 +340,9 @@ inline void distribute(
             // on the largest TP4 stripe, with no CB size change.
             // Neither the packed nor the BF16 reader can publish KV_RM
             // until the global merge has produced the selected IDs.
-#ifdef TP_BITMAP_PAD
+#ifdef NEMO_TP_BALANCE
+            constexpr uint32_t capacity = history_capacity();
+#elif defined(TP_BITMAP_PAD)
             constexpr uint32_t capacity = 4128;
             static_assert(stripe_tiles(262400, N - 1) * 32 == capacity);
 #else

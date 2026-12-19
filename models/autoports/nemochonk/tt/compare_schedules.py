@@ -14,6 +14,7 @@ MODES = (
     "keys",
     "tp_history",
     "tp_packets",
+    "tp_balance",
     "tp_unmarked",
     "scan",
     "dsa_tall",
@@ -55,6 +56,15 @@ def plan(mode, batch, contexts):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Single-user attention trials require the standard context")
         return [("control", {}), *((f"scan{bits}", {"*.scan_trial": bits}) for bits in (1, 3, 7))]
+    if mode == "tp_balance":
+        if batch != 1 or max(contexts) != 1048576:
+            raise ValueError("Weighted history requires a single million-token sequence")
+        return [
+            ("control", {}),
+            ("partial", {"*.tp_balance": 3}),
+            ("full", {"*.tp_balance": 4}),
+            ("repeat", {}),
+        ]
     if mode == "tp_packets":
         if batch != 1 or max(contexts) != 1048576:
             raise ValueError("Shortlist assembly requires a single million-token sequence")

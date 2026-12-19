@@ -33,8 +33,52 @@ constexpr uint32_t boundary(uint32_t count, uint32_t rank) {
     return rank == 4 ? count : ((count + 31) / 32 * rank / 4) * 32;
 }
 
+#ifdef NEMO_TP_BALANCE
+// Relative page counts at 8192 pages per rank. The 1M warm8 profile
+// separates NoC0 VC1 (114), NoC1 VC1 (142), and NoC0 VC0/2 (149).
+// The late query groups get shorter stripes (123 and 133).
+static_assert(N == 64 && (NEMO_TP_BALANCE == 3 || NEMO_TP_BALANCE == 4));
+struct HistoryCuts {
+    uint16_t pages[N + 1] = {};
+    constexpr HistoryCuts() {
+        constexpr uint8_t weights[N] = {142, 114, 142, 114, 142, 114, 142, 114, 142, 114, 142, 149, 114, 142, 114, 149,
+                                        142, 114, 142, 114, 142, 149, 142, 114, 142, 114, 114, 149, 142, 114, 142, 114,
+                                        142, 114, 142, 114, 149, 114, 142, 114, 114, 123, 114, 123, 114, 123, 133, 123,
+                                        114, 123, 114, 123, 114, 123, 114, 114, 142, 114, 149, 142, 114, 123, 149, 142};
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < N; ++i) {
+            sum += weights[i] * NEMO_TP_BALANCE + 128 * (4 - NEMO_TP_BALANCE);
+            pages[i + 1] = (sum + 2) / 4;
+        }
+    }
+};
+constexpr HistoryCuts history_cuts;
+static_assert(history_cuts.pages[N] == 8192);
+constexpr uint32_t history_capacity() {
+    uint32_t largest = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t delta = history_cuts.pages[i + 1] - history_cuts.pages[i];
+        if (delta > largest) {
+            largest = delta;
+        }
+    }
+    // A padded rank can have 8200 pages. Rounding the endpoints of a
+    // contiguous interval down increases its length by less than one page.
+    return ((largest * 8200 + 8191) / 8192) * 32;
+}
+#endif
+
 // Split only on 32-token boundaries. Ties are ordered by worker, then by position.
-constexpr uint32_t stripe_start(uint32_t count, uint32_t id) { return ((count + 31) / 32 * id / N) * 32; }
+constexpr uint32_t stripe_start(uint32_t count, uint32_t id) {
+#ifdef NEMO_TP_BALANCE
+    // Each TP rank sees its own count. Leave short replicated and
+    // sharded scans and the final 8192-entry merge unchanged.
+    if (count >= 131072) {
+        return ((count + 31) / 32 * history_cuts.pages[id] / 8192) * 32;
+    }
+#endif
+    return ((count + 31) / 32 * id / N) * 32;
+}
 constexpr uint32_t stripe_tiles(uint32_t count, uint32_t id) {
     return (stripe_start(count, id + 1) - stripe_start(count, id)) / 32;
 }

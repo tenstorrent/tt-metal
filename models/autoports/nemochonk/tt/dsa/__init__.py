@@ -55,6 +55,7 @@ def bind(
     prefetch_keys=0,
     tp_history=0,
     tp_packets=0,
+    tp_balance=0,
     key_burst=1,
     key_wave=1,
     log_key_vc=False,
@@ -221,6 +222,11 @@ def bind(
         assert not (cache.TILED_INDEX or prefetch_keys or key_vc is not None)
         assert ik_cache.shape[-2] % block_size == 0
         cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
+    if tp_balance:
+        # Tuned for the X-parity layout with eight historical pages per worker.
+        # The TP history checks below also enforce bitmap, tag and table bounds.
+        assert tp_balance in (3, 4) and tp_history == 8 and key_network == 4 and key_vc is None
+        cache_options.append(("NEMO_TP_BALANCE", str(tp_balance)))
     if tp_packets:
         assert requested_index_mode == "tp_bitmap_pad" and padded_bitmap and bitmap and tp_digits and prefix
         assert batch == groups == 1 and tp_packets in (1, 2)
@@ -364,7 +370,7 @@ def bind(
 
     def group(core):
         # Keep the two dedicated data movers on complementary networks.
-        # No worker changes projection, peer order or stripe boundaries.
+        # The network split keeps projection and peer order fixed.
         x, y = core.x, core.y
         if key_network == 1:
             return 0

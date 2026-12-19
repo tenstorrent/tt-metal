@@ -14,11 +14,19 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_weighted_history(self):
+        for batch, contexts in ((1, [32768]), (16, [1048576])):
+            with self.assertRaises(ValueError):
+                schedules.plan("tp_balance", batch, contexts)
+        changes = [fields.get("*.tp_balance", 0) for _, fields in schedules.plan("tp_balance", 1, [1048576])]
+        self.assertEqual(changes, [0, 3, 4, 0])
+
     def test_matrices(self):
         for mode, n, c in [
             ("keys", 1, 1048576),
             ("tp_history", 1, 1048576),
             ("tp_packets", 1, 1048576),
+            ("tp_balance", 1, 1048576),
             ("tp_unmarked", 1, 1048576),
             ("scan", 1, 32768),
             ("dsa_tall", 16, 32768),
@@ -46,6 +54,7 @@ class Compare(unittest.TestCase):
                     key_network=0,
                     tp_history=0,
                     tp_packets=0,
+                    tp_balance=0,
                     pull_exchange=None,
                     projection_vc=0,
                     histogram=0,

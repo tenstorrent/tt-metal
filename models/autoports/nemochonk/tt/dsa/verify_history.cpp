@@ -22,6 +22,17 @@ int main() {
                 for (uint32_t id = 0; id < N; ++id) {
                     auto stripe = history_stripe(count, rank, id);
                     assert(stripe.first == 32 * expected);
+#ifdef NEMO_TP_BALANCE
+                    assert(stripe.tiles * 32 <= history_capacity());
+                    if (size < 131072) {
+                        assert(stripe.first == start + (((size + 31) / 32 * id) / N) * 32);
+                    }
+                    if (count == 1048576) {
+                        assert(stripe.first == start + history_cuts.pages[id] * 32);
+                    }
+#else
+                    assert(stripe.tiles <= 129);
+#endif
                     const uint32_t last = start + stripe_start(size, id + 1);
                     expected += stripe.tiles;
                     assert(last == 32 * expected && expected <= pages);

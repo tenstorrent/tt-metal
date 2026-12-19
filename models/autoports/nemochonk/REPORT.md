@@ -1,4 +1,4 @@
-Current item: Audit the W2 scatter and TP credit schedule before GPQA finishes | Started 2026-12-19T02:57:18Z | Next: Balance million-token attention stripes | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Balance million-token attention stripes on the measured NoC schedule | Started 2026-12-19T02:58:27Z | Next: Study the remaining DSA prefill gap during GPQA | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2310,3 +2310,21 @@ initialization touched only the persistent word. Both
 links and four ranks passed the three sender chunk sizes
 in the C++ harness. 593 group counts × 24 worker slots
 checked under each scatter policy. 293+7 unit tests pass.
+
+### Long decode stripe balance, 02:58 UTC
+
+The real 1M warm8 scan spread was 36.73 µs. Five measured
+classes separate worker start time and NoC/VC cost. Replay
+of the second eight samples and warm4/warm12 jobs after
+fitting the first eight predicts a 212.91→199.75 µs latest
+finish, up to .105 ms per step. Compare 75% and 100% of
+the page shift with matched control and repeat. The order
+of keys is preserved and each rank with fewer than 131072
+keys retains the old split. Largest bitmap fits the existing
+32 KiB KV staging. Host verification checked 94,471,168
+stripe-depth combinations per schedule and replayed
+46,520,327 scores, 516,096 local pairs and 129,024 merged
+indices per mode including ties, concentrated winners and
+partial pages. 294+7 unit checks pass. CPU investigation
+.18 h against .55 planned including short contexts, another
+.01 h for integration against .025 h, board estimate .02 h.
