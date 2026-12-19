@@ -108,7 +108,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < 16; ++k) {
             out[k] = 0;
         }
-        const uint32_t oaddr = og.get_noc_addr(tr, fr);
+        const uint64_t oaddr = og.get_noc_addr(tr, fr);  // 64-bit: a uint32 dropped the NOC coordinates (sel32_t1..t3: no row written)
         if (ub == 0xFF800000u) {  // tau_b = -inf: fewer than 2048 causal keys, keep them all
             out[0] = ub;
             out[3] = 1;
