@@ -61,7 +61,7 @@ import ttnn
 
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.weights_minimax_h3 import resolve_weights_dir
-from .common import MESH_4X8_RING_WH
+from .common import MESH_4X8_RING_WH, galaxy_rows
 from .common_av import weights_dir
 
 MOCK_CLUSTER_DESC = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH", "")
@@ -70,15 +70,10 @@ pytestmark = pytest.mark.skipif(
     reason="mock-device-only test: set TT_METAL_MOCK_CLUSTER_DESC_PATH to a Wormhole 6U cluster descriptor",
 )
 
-# Same L1_SMALL the ref2va gates open with (test_pipeline_ref2va_minimax_h3.MESHES, test_performance_minimax_h3
-# `_REF2VA_L1_SMALL`): ref2va's taps=3 video encoder clashes with a larger pool. The mock reproduces that clash
-# too: at 65536 the vision tower's windowed SDPA fails its static circular-buffer check 23 s after the mesh opens.
-_L1_SMALL = 16384
-MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _L1_SMALL}, id=param.id, marks=param.marks)
-    for param in [MESH_4X8_RING_WH]
-    for shape, params in [param.values]
-]
+# Same ref2va L1_SMALL the ref2va gates open with: ref2va's taps=3 video encoder clashes with a larger pool. The mock
+# reproduces that clash too: at 65536 the vision tower's windowed SDPA fails its static circular-buffer check 23 s
+# after the mesh opens.
+MESHES = [galaxy_rows("ref2va")["4x8_WH"]]
 
 
 # The t2va gate (test_pipeline_minimax_h3.GALAXY_MESHES) opens the ring row as is.
@@ -113,7 +108,7 @@ def _dram_line(mesh_device: ttnn.MeshDevice, label: str) -> str:
     )
 
 
-def _warm_task_on_mock(mesh_device: ttnn.MeshDevice, task: str) -> None:
+def _warm_task_on_mock(mesh_device: ttnn.MeshDevice, pipeline_config, task: str) -> None:
     """Run the task's full init warmup exactly as serving does; any OOM, L1 clash or oversized program fails it
     at once."""
     assert ttnn.get_arch_name() == "wormhole_b0", f"this check targets Wormhole; descriptor {MOCK_CLUSTER_DESC}"
@@ -122,8 +117,8 @@ def _warm_task_on_mock(mesh_device: ttnn.MeshDevice, task: str) -> None:
     # Serving's constructor arguments: the default yuv420 output keeps the VAE decode warm in the walk.
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={**pipeline_config, "task": task},
         weights_dir=_weights_dir(task),
-        task=task,
         warmup=False,
     )
     logger.info(_dram_line(mesh_device, "after construction"))
@@ -142,13 +137,17 @@ def _warm_task_on_mock(mesh_device: ttnn.MeshDevice, task: str) -> None:
 # A cold kernel cache compiles every H3 program: ~55 min on a galaxy host, ~56 min of the 1 h 10 min cached run on
 # a T3K cloud VM (2 h 34 min when TT_DIT_CACHE_DIR is unset: the rest is weight conversion); warm: ~10 min on the galaxy.
 @pytest.mark.timeout(7200)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_ref2va_warmup_fits_on_mock(mesh_device):
-    _warm_task_on_mock(mesh_device, "ref2va")
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_ref2va_warmup_fits_on_mock(mesh_device, pipeline_config):
+    _warm_task_on_mock(mesh_device, pipeline_config, "ref2va")
 
 
 # Runs after the ref2va test, so the programs both tasks share come out of the job's kernel cache.
 @pytest.mark.timeout(7200)
-@pytest.mark.parametrize(("mesh_device", "device_params"), T2VA_MESHES, indirect=["mesh_device", "device_params"])
-def test_t2va_warmup_fits_on_mock(mesh_device):
-    _warm_task_on_mock(mesh_device, "t2va")
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), T2VA_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_t2va_warmup_fits_on_mock(mesh_device, pipeline_config):
+    _warm_task_on_mock(mesh_device, pipeline_config, "t2va")

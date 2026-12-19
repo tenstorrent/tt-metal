@@ -26,9 +26,9 @@ from ....pipelines.minimax_h3.packing_ref2va import (
     decode_reference_audio,
     reference_from_video_file,
 )
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_REF2VA_L1_SMALL_SIZE, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
-from .common import GALAXY_MESHES, create_fractal_image, create_fractal_video
+from .common import GALAXY_MESHES, create_fractal_image, create_fractal_video, galaxy_meshes
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -63,8 +63,10 @@ SWEEP = [
 
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(("aspect_ratio", "duration_s"), SWEEP)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_t2va_performance(mesh_device, pipeline_config, reset_seeds, aspect_ratio, duration_s):
     pretest_user_repl()
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     prompt = PROMPT
@@ -82,6 +84,7 @@ def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights,
         vae_output_type="yuv420",
     )
@@ -143,19 +146,15 @@ REF2VA_DURATION_S = REF2VA_DURATIONS_S[0]  # the REPL's default duration
 # Wormhole runs untraced and unbucketed.
 # - The Wormhole preset is non-coresident, so the pipeline drops tracing anyway.
 # - Bucketing binds the whole ladder up front; the largest bucket OOMs on Wormhole's 12 GB chips. TODO: Fix
-REF2VA_SERVING_FLAGS = dict(trace_denoise=True, bucket_denoise=True) if is_blackhole() else {}
+# Blackhole serves ref2va on the traced bucketed path.
+REF2VA_SERVING_FLAGS = dict(dynamic_length=False, trace_denoise=True, bucket_denoise=True) if is_blackhole() else {}
 REF2VA_REFERENCE_SETS = ["image", "video_with_sound", "mixed"]
 
 # A real clip for the video reference sets; unset, they use a synthetic fractal clip.
 REFERENCE_PATH = os.environ.get("REFERENCE_PATH")
 
-# ref2va's taps=3 video encoder clashes with the default L1 pool, so it runs a smaller L1_SMALL.
-_REF2VA_L1_SMALL = 16384
-REF2VA_MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _REF2VA_L1_SMALL}, id=param.id, marks=param.marks)
-    for param in GALAXY_MESHES
-    for shape, params in [param.values]
-]
+_REF2VA_L1_SMALL = MINIMAX_H3_REF2VA_L1_SMALL_SIZE
+REF2VA_MESHES = galaxy_meshes(task="ref2va")
 
 
 def _reference_video(width: int, height: int, duration_s: float) -> MiniMaxH3Reference:
@@ -213,8 +212,10 @@ def read_user_input(
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize("ref_set", REF2VA_REFERENCE_SETS, ids=REF2VA_REFERENCE_SETS)
 @pytest.mark.parametrize("duration_s", REF2VA_DURATIONS_S, ids=[f"{s}s" for s in REF2VA_DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), REF2VA_MESHES, indirect=["mesh_device", "device_params"])
-def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), REF2VA_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_ref2va_performance(mesh_device, pipeline_config, reset_seeds, duration_s, ref_set):
     pretest_user_repl()
     weights = weights_dir("transformer_ref", "text_encoder", "vae", "audio_vae")
     prompt = PROMPT
@@ -236,11 +237,9 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={**pipeline_config, "is_fsdp": True, **REF2VA_SERVING_FLAGS},
         weights_dir=weights,
-        task="ref2va",
-        dit_fsdp=True,
         vae_output_type="yuv420",
-        **REF2VA_SERVING_FLAGS,
     )
 
     benchmark_profiler = BenchmarkProfiler()

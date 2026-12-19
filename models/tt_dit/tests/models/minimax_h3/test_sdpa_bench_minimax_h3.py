@@ -35,32 +35,28 @@ from models.common.utility_functions import comp_pcc
 from ....models.transformers.minimax_h3.attention_minimax_h3 import DYNAMIC_RING_SDPA_CHUNKS, MiniMaxH3Attention
 from ....models.transformers.minimax_h3.length_classes import length_class
 from ....parallel.manager import CCLManager
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Residency, _resolve_denoise_path, resolve_mesh_preset
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import resolve_mesh_preset
 from ....utils.device_constants import compute_grid_key
-from .common import GALAXY_MESHES, REAL_BLOCK_CONFIG, fabric_topology
+from .common import GALAXY_MESHES, REAL_BLOCK_CONFIG, device_rows, fabric_topology
 
 HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), device_rows(GALAXY_MESHES), indirect=["mesh_device", "device_params"]
+)
 def test_h3_ring_sdpa_bench(mesh_device):
     rows = int(os.environ.get("H3_SDPA_ROWS", 13664))
     repeats = int(os.environ.get("H3_SDPA_REPEATS", 5))
     check = os.environ.get("H3_SDPA_CHECK", "1" if rows <= 2048 else "0") == "1"
     preset = resolve_mesh_preset(tuple(mesh_device.shape))
-    tp_axis, sp_axis = preset["tp_axis"], preset["sp_axis"]
-    # The pipeline's rule: the open fabric wins over the preset on a line.
+    tp_axis, sp_axis = preset["tp"][1], preset["sp"][1]
+    # A row that opens a line fabric runs Linear.
     topology = ttnn.Topology.Linear if fabric_topology(mesh_device) == ttnn.Topology.Linear else preset["topology"]
-    dynamic = _resolve_denoise_path(
-        preset,
-        trace_denoise=None,
-        bucket_denoise=None,
-        bucket_ladder=None,
-        dynamic_length=None,
-        coresident="t2va" in preset.get("residency", MiniMaxH3Residency()).coresident_tasks,
-    ).dynamic_length
+    # The pipeline's path: the config's dynamic_length (MINIMAX_H3_DYNAMIC_LENGTH is already in it).
+    dynamic = bool(preset.get("dynamic_length", False))
     tp, sp = mesh_device.shape[tp_axis], mesh_device.shape[sp_axis]
     local_heads = HEADS // tp
     seq = rows * sp

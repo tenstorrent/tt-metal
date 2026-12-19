@@ -25,9 +25,10 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 from ....utils.video import Audio, export_video_audio_yuv
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import create_fractal_image, galaxy_meshes
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
+    SOL_ATTN_CONFIG,
     artifact_dir,
     check_audio_sanity,
     is_host,
@@ -49,12 +50,16 @@ NUM_INFERENCE_STEPS = NUM_FORWARDS + 1
 
 TASK = os.environ.get("MINIMAX_H3_FLASH_TASK", "fl2va")
 TASKS = ("fl2va", "t2va", "ref2va")
+# Rows for the task the pipeline runs (fl2va is served by the t2va pipeline).
+MESHES = galaxy_meshes(task="ref2va" if TASK == "ref2va" else "t2va")
 
 
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_flash_end_to_end(mesh_device, reset_seeds, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_flash_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s):
     if TASK not in TASKS:
         raise ValueError(f"MINIMAX_H3_FLASH_TASK must be one of {TASKS}, got {TASK!r}")
     is_ref2va = TASK == "ref2va"
@@ -79,10 +84,13 @@ def test_flash_end_to_end(mesh_device, reset_seeds, duration_s):
     sol_kwargs = sol_kwargs_from_env()
     pipeline = MiniMaxH3FlashPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={
+            **pipeline_config,
+            **({} if is_ref2va else {"is_fsdp": False}),
+            **(SOL_ATTN_CONFIG if sol_kwargs else {}),
+        },
         weights_dir=weights,
         flash_path=flash_dir,
-        task=pipeline_task,
-        dit_fsdp=None if is_ref2va else False,
         vae_output_type="yuv420",
         **sol_kwargs,
     )

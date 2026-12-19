@@ -190,7 +190,7 @@ def flash_digest(directory: Path) -> str:
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
-        task = kwargs.get("task", "t2va")
+        task = self._config_task(kwargs.get("pipeline_config"))
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
         self.flash_subfolder = FLASH_SUBFOLDERS[task]

@@ -375,26 +375,25 @@ alignment (256 rows), and the DiT ops that used to key a program on the padded l
 `all_gather_async`, `embedding` and its `untilize`) take the per-device row count as a runtime word
 instead; the norms' worker split (`row_capacity`) is sized once at `max_sequence_length / 8` rows per device
 and the ring attention's K/V gather pair, which holds the whole gathered sequence on every device, at
-`max_sequence_length` rows. Eager only: a trace freezes the length, so a dynamic request takes the quad preset
-off its trace (see *On the quad* below), and the Wormhole 4x8 preset stays bucketed (dynamic length is unmeasured
-there).
+`max_sequence_length` rows. Eager only: a trace freezes the length, so a dynamic config must not trace the
+denoise (see *On the quad* below).
 A line topology (a `FABRIC_1D` fabric or `MINIMAX_H3_TOPOLOGY=linear`) takes the dynamic path too: there the
 projections run unfused (all-gather + matmul, matmul + reduce-scatter). The reduce-scatter keys its program
 without the row count when its worker and chunk counts are pinned (`CCLManager` pins both), the all-gathers key
 without it on their default path (the op's byte-derived worker count is 4 at every served length), and the gated
 residual's `addcmul` keys on its width alone.
-No stage of a dynamic-length pipeline is traced: the preset's `trace_audio` is ignored on that path (an
-explicit `trace_audio=True` raises), so the audio decoder runs eagerly too (about 0.3 s per request).
-A dynamic-length `task="ref2va"` pipeline also defaults to `dit_fsdp=True` when its preset has no `dit_fsdp`
+No stage of a dynamic-length pipeline is traced: the config's `trace_audio` tunes the bucketed path only and is
+ignored on this one, so the audio decoder runs eagerly too (about 0.3 s per request).
+A dynamic-length `task="ref2va"` pipeline also defaults to `is_fsdp=True` when its config has no `is_fsdp`
 key (the Blackhole 4x8): that gather pair is sized at the ref2va cap (326656 rows against t2va's 120320), two
 bf16 `[1, 14, 326656, 128]` buffers per device, 2.34 GB together (862 MB at the t2va cap), and beside unsharded
-resident weights it does not fit at construction, while bucketed ref2va and dynamic t2va stay unsharded; `dit_fsdp=False` or `MINIMAX_H3_DIT_FSDP=0` turns it off. The measured ref2va
-numbers were taken with FSDP on (`test_performance_minimax_h3.py` passes `dit_fsdp=True`), and the construction
-log records the choice (`dit_fsdp: on (dynamic ref2va)`).
+resident weights it does not fit at construction, while bucketed ref2va and dynamic t2va stay unsharded; a config
+with `is_fsdp=False` (or `MINIMAX_H3_DIT_FSDP=0`) turns it off. The measured ref2va numbers were taken with FSDP on
+(`test_performance_minimax_h3.py` sets `is_fsdp=True` in its config), and the construction log records the choice
+(`dit_fsdp: on (dynamic ref2va)`).
 
-**On the quad.** The 4x32 preset stays bucketed and traced by default; dynamic length is opt-in there, with
-`MINIMAX_H3_DYNAMIC_LENGTH=1` or `create_pipeline(..., dynamic_length=True)`. The opt-in runs the denoise eagerly
-(an explicit `trace_denoise=True` beside it raises).
+**On the quad.** The 4x32 config stays bucketed and traced by default; dynamic length is opt-in there, with
+`get_pipeline_config((4, 32), dynamic_length=True, trace_denoise=False)` (a dynamic config that still traces raises).
 
 **Prompt encoder.** On the Blackhole 4x8 (ring or line) and 4x32 the text encoder takes its row count at run time
 too (`encoder_dynamic_length`, on with `dynamic_length` there; off for ref2va and Wormhole).
@@ -402,23 +401,21 @@ One program set serves every prompt length above 128 rows per chip. Up to 128 ro
 matmul and the attention a chunk of the prompt's rows, which are faster there, at four matmul programs per length
 plus one attention program below 128 rows (the K rotation has its own program up to 64 rows per chip). The warm-up
 encodes each keyframe layout once, plus those lengths and the longest prompt.
-`create_pipeline(..., encoder_dynamic_length=False)` keeps one program set per length.
+A config with `encoder_dynamic_length=False` keeps one program set per length.
 
-**Backup.** The 4x8 ladder path is kept behind a flag for a few weeks and then removed. It is selected by
-`create_pipeline(..., dynamic_length=False)`, by `MINIMAX_H3_DYNAMIC_LENGTH=0` in the environment, or by
-pinning any of its own kwargs (`trace_denoise=True`, `bucket_denoise=True`, `bucket_ladder=`), which the
-preset's dynamic default yields to. Precedence for `dynamic_length` is kwarg > env > preset: an explicit
-kwarg cannot be flipped by the shell, so a test that pins a path stays pinned (the audio T-shard factor
-follows the same order; `MINIMAX_H3_DIT_FSDP` is the odd one out). The env takes `0` or `1` and nothing
-else; on the quad `=1` takes the preset off its trace (see *On the quad*), and `dynamic_length=True` beside an
-explicit `trace_denoise=True` or `bucket_denoise=True` raises. A `bucket_ladder=` beside a dynamic request is
-allowed: it only supplies the default `max_sequence_length` and the ref2va warm-up's full-duration point.
+**Backup.** The 4x8 ladder path is kept behind a flag for a few weeks and then removed. It is selected by a
+config with `dynamic_length=False`, or by `MINIMAX_H3_DYNAMIC_LENGTH=0` in the environment; `trace_denoise`,
+`bucket_denoise` and `bucket_ladder` only tune it. `get_pipeline_config` layers the config as base -> table ->
+`MINIMAX_H3_*` switches -> the caller's overrides, so a caller always wins over the shell, and the device params read
+the same config. The env takes `0` or `1` and nothing else; a dynamic config beside `trace_denoise=True` or
+`bucket_denoise=True` raises. A `bucket_ladder` beside a dynamic config is allowed: it only supplies the default
+`max_sequence_length` and the ref2va warm-up's full-duration point.
 The construction log says which path was taken (`denoise path: dynamic length` / `bucketed`).
 
 **Removal plan** (a follow-up PR once the dynamic default has run without complaint): delete the 4x8
 ladders (`MINIMAX_H3_*_BUCKET_LADDER_4X8`), the `bucket_denoise` and `bucket_ladder` keys of both 4x8
-presets (which then carry `max_sequence_length`, 120320 t2va / 326656 ref2va, instead), the env switch and
-the yielding rule in `_resolve_denoise_path`, so that `bucket_denoise` collapses to `trace_denoise`.
+presets (which then carry `max_sequence_length`, 120320 t2va / 326656 ref2va, instead) and the env switch, so
+that `bucket_denoise` collapses to `trace_denoise`.
 `_select_bucket`, `_warm_denoise_buckets`, `_capture_denoise`, `validate_bucket_ladder` and the quad
 ladders stay: the quad's default path is still bucketed and traced (*On the quad*) until its dynamic path is the
 faster one. The encoder-side
@@ -469,8 +466,8 @@ pipeline-level hashes.
   shared-K chain is host-built per length. Grouped GQA (the prompt encoder) builds no K/V chain there, and
   causal attention is served unbalanced.
 - Eager only. Runtime arguments are frozen in a captured trace, so a replay serves the captured length
-  whatever the buffers hold. Five guards: the pipeline refuses `dynamic_length` with `trace_denoise` or
-  `trace_audio` (and ignores the preset's audio trace), the transformer's and the text encoder's `forward` raise
+  whatever the buffers hold. The guards: the pipeline refuses a config with `dynamic_length` and `trace_denoise`
+  (and ignores its `trace_audio` on that path), the transformer's and the text encoder's `forward` raise
   while a trace capture is active, and the `Tracer` rejects a replay input whose shape differs from the captured
   one.
 - Device state. Sized once and written in place, true rows leading: the assembly source table, the ring

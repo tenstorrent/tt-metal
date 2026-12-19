@@ -23,17 +23,18 @@ from loguru import logger
 import ttnn
 
 from ....models.transformers.minimax_h3.length_classes import length_class
+from ....pipelines.minimax_h3 import pipeline_minimax_h3
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
+    _AUDIO_T_FACTOR_ENV,
     _DIT_FSDP_ENV,
     _DYNAMIC_LENGTH_ENV,
     _PRESETS_BH,
     _PRESETS_WH,
+    MINIMAX_H3_TRACE_REGION_BYTES,
     MiniMaxH3Pipeline,
-    MiniMaxH3Residency,
+    _check_tp_sp,
     _DenoisePath,
-    _requested_audio_t_factor,
-    _requested_dynamic_length,
     _resolve_audio_t_shard,
     _resolve_denoise_path,
     _resolve_dit_fsdp,
@@ -41,7 +42,10 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     _resolve_max_sequence_length,
     validate_bucket_ladder,
 )
+from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
+from ....pipelines.pipeline_api import MissingPresetError
+from ....utils.test import preset_row
 from ..wan2_2.common import check_output_sanity
 from .common import GALAXY_MESHES, MESH_4X8_LINE, MESH_4X8_RING, MESH_4X32_RING
 from .common_av import (
@@ -116,80 +120,163 @@ def test_resolve_audio_t_shard(requested, mesh_shape, tp_axis, sp_axis, expected
     assert _resolve_audio_t_shard(requested, mesh_shape, tp_axis, sp_axis) == expected
 
 
-def test_requested_audio_t_factor_precedence(monkeypatch, expect_error):
-    # explicit kwarg wins over the env var
-    monkeypatch.setenv("MINIMAX_H3_AUDIO_T_FACTOR", "32")
-    assert _requested_audio_t_factor(4) == (4, False)
-    # env var fills the default when the kwarg is None
-    assert _requested_audio_t_factor(None) == (32, True)
-    # no kwarg, no env -> default 8
-    monkeypatch.delenv("MINIMAX_H3_AUDIO_T_FACTOR", raising=False)
-    assert _requested_audio_t_factor(None) == (8, False)
-    # a non-integer env value is a clear error, not a silent fallback
-    monkeypatch.setenv("MINIMAX_H3_AUDIO_T_FACTOR", "thirty-two")
-    with expect_error(ValueError, "MINIMAX_H3_AUDIO_T_FACTOR"):
-        _requested_audio_t_factor(None)
+def test_check_tp_sp(expect_error):
+    _check_tp_sp((4, 0), (8, 1), (4, 8))
+    with expect_error(ValueError, "different mesh axes"):
+        _check_tp_sp((4, 0), (4, 0), (4, 8))
+    with expect_error(ValueError, "must each span"):
+        _check_tp_sp((4, 0), (4, 1), (4, 8))
 
 
-def test_requested_dynamic_length_precedence(monkeypatch, expect_error):
-    monkeypatch.delenv(_DYNAMIC_LENGTH_ENV, raising=False)
-    # no kwarg, no env -> the given default
-    assert _requested_dynamic_length(None, True) == (True, False)
-    assert _requested_dynamic_length(None, False) == (False, False)
-    # the env fills a None kwarg either way
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "0")
-    assert _requested_dynamic_length(None, True) == (False, True)
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "1")
-    assert _requested_dynamic_length(None, False) == (True, True)
-    # explicit kwarg wins over the env
-    assert _requested_dynamic_length(False, True) == (False, False)
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "0")
-    assert _requested_dynamic_length(True, False) == (True, False)
-    # anything but '0'/'1' is a clear error
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "yes")
-    with expect_error(ValueError, _DYNAMIC_LENGTH_ENV):
-        _requested_dynamic_length(None, True)
+# Pure (no-device) coverage of the pipeline config: the MINIMAX_H3_* layer, the device params read from it, and the
+# shapes and chips without a preset.
+_ENV_SWITCHES = (
+    "MINIMAX_H3_TOPOLOGY",
+    _DYNAMIC_LENGTH_ENV,
+    _DIT_FSDP_ENV,
+    _AUDIO_T_FACTOR_ENV,
+    "MINIMAX_H3_AUDIO_T_SHARD",
+)
 
 
-# Pure (no-device) coverage of which denoise path the constructor kwargs select on each preset.
-def _denoise_path(preset, *, coresident=None, **kwargs):
-    """(trace_denoise, bucket_denoise, dynamic_length) for the kwargs given; the rest default to None."""
-    kwargs = dict(trace_denoise=None, bucket_denoise=None, bucket_ladder=None, dynamic_length=None) | kwargs
-    if coresident is None:
-        coresident = "t2va" in preset.get("residency", MiniMaxH3Residency()).coresident_tasks
-    path = _resolve_denoise_path(preset, coresident=coresident, **kwargs)
+@pytest.fixture
+def chip(monkeypatch):
+    """`chip(True)`: Blackhole, `False`: Wormhole, `None`: neither; no MINIMAX_H3_* switch set."""
+    for name in _ENV_SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+
+    def set_chip(blackhole):
+        monkeypatch.setattr(pipeline_minimax_h3, "is_blackhole", lambda: blackhole is True)
+        monkeypatch.setattr(pipeline_minimax_h3, "is_wormhole_b0", lambda: blackhole is False)
+        monkeypatch.setattr(ttnn.device, "is_blackhole", lambda: blackhole is True)
+        monkeypatch.setattr(ttnn, "get_arch_name", lambda: "quasar")
+
+    return set_chip
+
+
+def test_env_switches_sit_between_the_table_and_the_caller(chip, monkeypatch, expect_error):
+    chip(True)
+    config = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert (config["task"], config["topology"], config["dynamic_length"]) == ("t2va", ttnn.Topology.Ring, True)
+    assert "is_fsdp" not in config and "audio_t_factor" not in config
+    for name, value in zip(_ENV_SWITCHES, ("linear", "0", "1", "32", "1")):
+        monkeypatch.setenv(name, value)
+    config = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert config["topology"] == ttnn.Topology.Linear and config["dynamic_length"] is False
+    assert config["is_fsdp"] is True and config["audio_t_factor"] == 32 and config["audio_t_shard"] is True
+    # the caller wins over every switch
+    config = MiniMaxH3Pipeline.get_pipeline_config(
+        (4, 8), topology=ttnn.Topology.Ring, dynamic_length=True, is_fsdp=False, audio_t_factor=8
+    )
+    assert config["topology"] == ttnn.Topology.Ring and config["dynamic_length"] is True
+    assert config["is_fsdp"] is False and config["audio_t_factor"] == 8
+    # the device params read the same config
+    linear = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert MiniMaxH3Pipeline.get_device_params((4, 8), linear)["fabric_config"] == ttnn.FabricConfig.FABRIC_1D
+    for name, bad in (("MINIMAX_H3_TOPOLOGY", "mesh"), (_DYNAMIC_LENGTH_ENV, "yes"), (_DIT_FSDP_ENV, "yes")):
+        monkeypatch.setenv(name, bad)
+        with expect_error(ValueError, name):
+            MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+        monkeypatch.delenv(name)
+    monkeypatch.setenv(_AUDIO_T_FACTOR_ENV, "thirty-two")
+    with expect_error(ValueError, _AUDIO_T_FACTOR_ENV):
+        MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+
+
+def test_device_params_follow_the_config(chip):
+    chip(True)
+    params = MiniMaxH3Pipeline.get_device_params((4, 8))
+    assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_1D_RING and params["l1_small_size"] == 65536
+    assert params["trace_region_size"] == 0
+    ref2va = MiniMaxH3Pipeline.get_pipeline_config((4, 8), task="ref2va")
+    assert MiniMaxH3Pipeline.get_device_params((4, 8), ref2va)["l1_small_size"] == 16384
+    line = MiniMaxH3Pipeline.get_pipeline_config((4, 8), topology=ttnn.Topology.Linear)
+    assert MiniMaxH3Pipeline.get_device_params((4, 8), line)["fabric_config"] == ttnn.FabricConfig.FABRIC_1D
+    # the quad traces its denoise, so it reserves the trace region
+    assert MiniMaxH3Pipeline.get_device_params((4, 32))["trace_region_size"] == MINIMAX_H3_TRACE_REGION_BYTES
+    chip(False)
+    params = MiniMaxH3Pipeline.get_device_params((4, 8))
+    assert params["l1_small_size"] == 32768 and params["fabric_router_config"].max_packet_payload_size_bytes == 4096
+
+
+def test_shapes_and_chips_without_a_preset(chip, expect_error):
+    chip(False)
+    with expect_error(MissingPresetError, "4, 32"):
+        MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    chip(None)
+    with expect_error(MissingPresetError, "Blackhole and Wormhole B0 only"):
+        MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    # a row on such a chip skips, so the test module still collects
+    row = preset_row(MiniMaxH3Pipeline, (4, 8), config={"task": "t2va"}, id="4x8")
+    assert any(mark.name == "skip" for mark in row.marks)
+
+
+def test_pdd_configs_default_to_ref2va(chip):
+    chip(True)
+    assert MiniMaxH3Pipeline.get_pipeline_config((4, 8))["task"] == "t2va"
+    assert MiniMaxH3PDDPipeline.get_pipeline_config((4, 8))["task"] == "ref2va"
+    assert MiniMaxH3PDDPipeline.get_device_params((4, 8))["l1_small_size"] == 16384
+    assert MiniMaxH3PDDPipeline._config_task(None) == "ref2va"
+    assert MiniMaxH3Pipeline._config_task({"task": "ref2va"}) == "ref2va"
+
+
+# Pure (no-device) coverage of which denoise path each config selects.
+def _denoise_path(config, *, coresident=True):
+    path = _resolve_denoise_path(config, coresident=coresident)
     return path.trace_denoise, path.bucket_denoise, path.dynamic_length
 
 
-def test_resolve_denoise_path_bh_4x8(monkeypatch, expect_error):
-    monkeypatch.delenv(_DYNAMIC_LENGTH_ENV, raising=False)
-    preset = _PRESETS_BH[(4, 8)]
-    dynamic, bucketed, traced = (False, False, True), (False, True, False), (True, True, False)
-    unbucketed = (False, False, False)
-    # the default is dynamic, and any bucketed kwarg keeps the backup path
-    assert _denoise_path(preset) == dynamic
-    assert _denoise_path(preset, trace_denoise=True) == traced
-    assert _denoise_path(preset, bucket_denoise=True) == bucketed
-    assert _denoise_path(preset, bucket_ladder=preset["bucket_ladder"]["t2va"]) == bucketed
-    assert _denoise_path(preset, trace_denoise=False) == bucketed
-    assert _denoise_path(preset, bucket_denoise=False) == unbucketed
-    assert _denoise_path(preset, dynamic_length=False) == bucketed
-    # an explicit dynamic request: a ladder only supplies the cap, tracing or bucketing contradicts it
-    assert _denoise_path(preset, dynamic_length=True, bucket_ladder=preset["bucket_ladder"]["t2va"]) == dynamic
+DYNAMIC, BUCKETED, TRACED, UNBUCKETED = (False, False, True), (False, True, False), (True, True, False), (False,) * 3
+
+
+def test_resolve_denoise_path_bh_4x8(chip, monkeypatch, expect_error):
+    chip(True)
+    bh = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert _denoise_path(bh) == DYNAMIC
+    # dynamic_length chooses the path; the bucketed settings only tune that path
+    assert _denoise_path({**bh, "dynamic_length": False}) == BUCKETED
+    assert _denoise_path({**bh, "dynamic_length": False, "trace_denoise": True}) == TRACED
+    assert _denoise_path({**bh, "dynamic_length": False, "bucket_denoise": False}) == UNBUCKETED
+    assert _denoise_path({**bh, "trace_denoise": False}) == DYNAMIC
+    # a dynamic config that also asks to trace or bucket the denoise is contradictory
     with expect_error(ValueError, "eager-only"):
-        _denoise_path(preset, dynamic_length=True, trace_denoise=True)
+        _denoise_path({**bh, "trace_denoise": True})
     with expect_error(ValueError, "both denoise paths"):
-        _denoise_path(preset, dynamic_length=True, bucket_denoise=True)
-    # env: below the kwarg, above the preset
+        _denoise_path({**bh, "bucket_denoise": True})
+    # MINIMAX_H3_DYNAMIC_LENGTH: below the caller, above the table
     monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "0")
-    assert _denoise_path(preset) == bucketed
-    assert _denoise_path(preset, bucket_denoise=True) == bucketed
-    assert _denoise_path(preset, dynamic_length=True) == dynamic
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8))) == BUCKETED
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8), dynamic_length=True)) == DYNAMIC
     monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "1")
-    assert _denoise_path(preset) == dynamic
-    assert _denoise_path(preset, dynamic_length=False) == bucketed
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8))) == DYNAMIC
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8), dynamic_length=False)) == BUCKETED
     with expect_error(ValueError, "eager-only"):
-        _denoise_path(preset, trace_denoise=True)
+        _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8), trace_denoise=True))
+
+
+def test_resolve_denoise_path_quad_and_wormhole(chip, monkeypatch, expect_error):
+    chip(True)
+    quad = MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    # the quad stays bucketed, through its trace, which evicting stages drops
+    assert _denoise_path(quad) == TRACED
+    assert _denoise_path(quad, coresident=False) == UNBUCKETED
+    # a dynamic quad config must give up the table's trace
+    with expect_error(ValueError, "eager-only"):
+        _denoise_path({**quad, "dynamic_length": True})
+    assert _denoise_path({**quad, "dynamic_length": True, "trace_denoise": False}) == DYNAMIC
+    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "1")
+    with expect_error(ValueError, "eager-only"):
+        _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 32)))
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 32), trace_denoise=False)) == DYNAMIC
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 32), dynamic_length=False)) == TRACED
+    # the Wormhole 4x8 is dynamic
+    monkeypatch.delenv(_DYNAMIC_LENGTH_ENV)
+    chip(False)
+    wormhole = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert _denoise_path(wormhole) == DYNAMIC
+    assert _denoise_path({**wormhole, "dynamic_length": False}) == BUCKETED
+    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "0")
+    assert _denoise_path(MiniMaxH3Pipeline.get_pipeline_config((4, 8))) == BUCKETED
 
 
 def test_resolve_max_sequence_length(expect_error):
@@ -207,69 +294,35 @@ def test_resolve_max_sequence_length(expect_error):
         _resolve_max_sequence_length(ladder, 37889, bucket_denoise=False, dynamic_length=True, **kw)
 
 
-def test_resolve_denoise_path_quad_and_wormhole(monkeypatch, expect_error):
-    monkeypatch.delenv(_DYNAMIC_LENGTH_ENV, raising=False)
-    quad, wormhole = _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
-    # the quad stays bucketed, through its trace, which evicting stages drops; the Wormhole 4x8 is dynamic
-    assert _denoise_path(quad) == (True, True, False)
-    assert _denoise_path(quad, coresident=False) == (False, False, False)
-    assert _denoise_path(wormhole) == (False, False, True)
-    assert _denoise_path(quad, dynamic_length=False) == (True, True, False)
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "0")
-    assert _denoise_path(quad) == (True, True, False)
-    assert _denoise_path(wormhole) == (False, True, False)
-    # a dynamic request takes the quad off its trace; only an explicit trace beside it contradicts
-    dynamic = (False, False, True)
-    assert _denoise_path(quad, dynamic_length=True) == dynamic
-    with expect_error(ValueError, "eager-only"):
-        _denoise_path(quad, dynamic_length=True, trace_denoise=True)
-    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "1")
-    assert _denoise_path(quad) == dynamic
-    assert _denoise_path(quad, dynamic_length=False) == (True, True, False)
-    with expect_error(ValueError, "eager-only"):
-        _denoise_path(quad, trace_denoise=True)
-    assert _denoise_path(wormhole) == dynamic
-
-
-def test_resolve_dit_fsdp(monkeypatch, expect_error):
-    monkeypatch.delenv(_DIT_FSDP_ENV, raising=False)
-    bh, quad, wormhole = _PRESETS_BH[(4, 8)], _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
-    assert "dit_fsdp" not in bh and quad["dit_fsdp"] is False  # the quad pins it off on both paths
-    env = f"from {_DIT_FSDP_ENV}"
+def test_resolve_dit_fsdp(chip):
+    chip(True)
+    bh, quad = MiniMaxH3Pipeline.get_pipeline_config((4, 8)), MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    chip(False)
+    wormhole = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    assert "is_fsdp" not in bh and quad["is_fsdp"] is False  # the quad pins it off on both paths
     # dynamic ref2va shards the DiT; bucketed ref2va and dynamic t2va stay unsharded
-    assert _resolve_dit_fsdp(bh, dit_fsdp=None, task="ref2va", dynamic_length=True) == (True, "dynamic ref2va")
-    assert _resolve_dit_fsdp(bh, dit_fsdp=None, task="ref2va", dynamic_length=False) == (False, "default")
-    assert _resolve_dit_fsdp(bh, dit_fsdp=None, task="t2va", dynamic_length=True) == (False, "default")
-    assert _resolve_dit_fsdp(quad, dit_fsdp=None, task="ref2va", dynamic_length=False) == (False, "preset")
-    assert _resolve_dit_fsdp(quad, dit_fsdp=None, task="ref2va", dynamic_length=True) == (False, "preset")
-    # the kwarg and a preset key both win over the rule
-    assert _resolve_dit_fsdp(bh, dit_fsdp=False, task="ref2va", dynamic_length=True) == (False, "kwarg")
-    assert _resolve_dit_fsdp(bh, dit_fsdp=True, task="t2va", dynamic_length=False) == (True, "kwarg")
-    assert _resolve_dit_fsdp(wormhole, dit_fsdp=None, task="t2va", dynamic_length=False) == (True, "preset")
-    # the env overrides all of them
-    monkeypatch.setenv(_DIT_FSDP_ENV, "0")
-    assert _resolve_dit_fsdp(bh, dit_fsdp=None, task="ref2va", dynamic_length=True) == (False, env)
-    assert _resolve_dit_fsdp(wormhole, dit_fsdp=True, task="ref2va", dynamic_length=False) == (False, env)
-    monkeypatch.setenv(_DIT_FSDP_ENV, "1")
-    assert _resolve_dit_fsdp(bh, dit_fsdp=False, task="t2va", dynamic_length=False) == (True, env)
-    monkeypatch.setenv(_DIT_FSDP_ENV, "yes")
-    with expect_error(ValueError, _DIT_FSDP_ENV):
-        _resolve_dit_fsdp(bh, dit_fsdp=None, task="t2va", dynamic_length=False)
+    assert _resolve_dit_fsdp(bh, task="ref2va", dynamic_length=True) == (True, "dynamic ref2va")
+    assert _resolve_dit_fsdp(bh, task="ref2va", dynamic_length=False) == (False, "default")
+    assert _resolve_dit_fsdp(bh, task="t2va", dynamic_length=True) == (False, "default")
+    # a config that sets it wins over the rule
+    assert _resolve_dit_fsdp(quad, task="ref2va", dynamic_length=True) == (False, "config")
+    assert _resolve_dit_fsdp({**bh, "is_fsdp": False}, task="ref2va", dynamic_length=True) == (False, "config")
+    assert _resolve_dit_fsdp(wormhole, task="t2va", dynamic_length=False) == (True, "config")
 
 
-def test_resolve_encoder_dynamic_length():
-    bh, quad, wormhole = _PRESETS_BH[(4, 8)], _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
-    # on with `dynamic_length` on both Blackhole presets, for the t2va task (which serves fl2va too) only
-    for preset in (bh, quad):
-        assert _resolve_encoder_dynamic_length(None, preset, dynamic_length=True, task="t2va")
-        assert not _resolve_encoder_dynamic_length(None, preset, dynamic_length=False, task="t2va")
-        assert not _resolve_encoder_dynamic_length(None, preset, dynamic_length=True, task="ref2va")
-    # off where the preset does not enable it
-    for preset in (wormhole, {}):
-        assert not _resolve_encoder_dynamic_length(None, preset, dynamic_length=True, task="t2va")
-    # an explicit value always wins
-    assert _resolve_encoder_dynamic_length(True, wormhole, dynamic_length=False, task="ref2va")
-    assert not _resolve_encoder_dynamic_length(False, bh, dynamic_length=True, task="t2va")
+def test_resolve_encoder_dynamic_length(chip):
+    chip(True)
+    bh, quad = MiniMaxH3Pipeline.get_pipeline_config((4, 8)), MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    chip(False)
+    wormhole = MiniMaxH3Pipeline.get_pipeline_config((4, 8))
+    # on with `dynamic_length` on both Blackhole configs, for the t2va task (which serves fl2va too) only
+    for config in (bh, quad):
+        assert _resolve_encoder_dynamic_length(config, dynamic_length=True, task="t2va")
+        assert not _resolve_encoder_dynamic_length(config, dynamic_length=False, task="t2va")
+        assert not _resolve_encoder_dynamic_length(config, dynamic_length=True, task="ref2va")
+    # off where the config does not enable it
+    for config in (wormhole, {}, {**bh, "encoder_dynamic_length": False}):
+        assert not _resolve_encoder_dynamic_length(config, dynamic_length=True, task="t2va")
 
 
 # Pure (no-device) coverage for the per-mesh bucket ladders.
@@ -277,8 +330,9 @@ def test_resolve_encoder_dynamic_length():
 def test_preset_bucket_ladder_is_aligned(task):
     preset = _PRESETS_BH[(4, 8)]
     validate_bucket_ladder(preset["bucket_ladder"][task], 8 * ttnn.TILE_SIZE)
-    # dynamic by default; the ladder stays valid as the backup path and supplies the admission cap
-    assert preset["dynamic_length"] and preset["bucket_denoise"] and not preset.get("trace_denoise")
+    # dynamic by default; the ladder stays valid as the backup path (bucketed unless the config says otherwise) and
+    # supplies the admission cap
+    assert preset["dynamic_length"] and "bucket_denoise" not in preset and not preset.get("trace_denoise")
 
 
 @pytest.mark.parametrize("task", ["t2va", "ref2va"])
@@ -296,10 +350,10 @@ def test_presets_never_trace_a_dynamic_length():
 
 def test_denoise_path_name():
     """The construction log's name for each path."""
-    assert _DenoisePath(False, False, True, False).name == "dynamic length"
-    assert _DenoisePath(True, True, False, False).name == "bucketed, traced"
-    assert _DenoisePath(False, True, False, False).name == "bucketed"
-    assert _DenoisePath(False, False, False, False).name == "unbucketed"
+    assert _DenoisePath(False, False, True).name == "dynamic length"
+    assert _DenoisePath(True, True, False).name == "bucketed, traced"
+    assert _DenoisePath(False, True, False).name == "bucketed"
+    assert _DenoisePath(False, False, False).name == "unbucketed"
 
 
 # Pure (no-device) coverage of the dynamic-length padding and admission rule.
@@ -341,22 +395,26 @@ def _assert_no_denoise_misses(pipeline, warm_s: int, measured_s: int) -> None:
 @pytest.mark.skipif(os.environ.get(DYNAMIC_GATE_ENV) != "1", reason=f"set {DYNAMIC_GATE_ENV}=1 to run")
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("encoder_dynamic_length", [None, False], ids=["encoder_default", "encoder_per_length"])
-def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, reset_seeds, encoder_dynamic_length):
+def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, pipeline_config, reset_seeds, encoder_dynamic_length):
     """The reduced prompt-encoder warm-up compiles everything the full layout x length product does, with the
     `dynamic_length` encoder and with one program set per length."""
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={
+            **pipeline_config,
+            "dynamic_length": True,
+            "trace_denoise": False,
+            "trace_audio": False,
+            **({} if encoder_dynamic_length is None else {"encoder_dynamic_length": encoder_dynamic_length}),
+        },
         weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
         vae_output_type="yuv420",
-        dynamic_length=True,
-        encoder_dynamic_length=encoder_dynamic_length,
         warmup=False,
-        trace_audio=False,
     )
     assert pipeline._reduced_prompt_warm
     pipeline._warm_prompt_encoder_envelope()
@@ -370,11 +428,11 @@ def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, reset_seeds, en
 @pytest.mark.skipif(os.environ.get(DYNAMIC_GATE_ENV) == "0", reason=f"{DYNAMIC_GATE_ENV}=0 opts out of the gate")
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING],
     indirect=["mesh_device", "device_params"],
 )
-def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
+def test_t2va_dynamic_length_zero_misses(mesh_device, pipeline_config, reset_seeds):
     """Per length class: one quiet request, then a measured one at a new padded length in the same class, which
     must add no denoise program. No init warm-up, so the class's first request is its only compile; audio is
     untraced because the tracer captures on its first call."""
@@ -382,11 +440,10 @@ def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
     height, width = resolve_canvas_size(16, 9)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={**pipeline_config, "dynamic_length": True, "trace_denoise": False, "trace_audio": False},
         weights_dir=weights,
         vae_output_type="yuv420",
-        dynamic_length=True,
         warmup=False,
-        trace_audio=False,
     )
     assert pipeline.dynamic_length and not pipeline.bucket_denoise
     for warm_s, measured_s in DYNAMIC_GATE_CLASS_POINTS_S:
@@ -416,15 +473,20 @@ def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
 )
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [MESH_4X8_RING, MESH_4X8_LINE], indirect=["mesh_device", "device_params"]
+    ("mesh_device", "device_params", "pipeline_config"),
+    [MESH_4X8_RING, MESH_4X8_LINE],
+    indirect=["mesh_device", "device_params"],
 )
-def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
+def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, pipeline_config, reset_seeds):
     """The served configuration: the init warm-up, a quiet 5 s request, then a measured 10 s one across the class
     boundary, which must add no denoise program."""
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     height, width = resolve_canvas_size(16, 9)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", dynamic_length=True
+        mesh_device=mesh_device,
+        pipeline_config={**pipeline_config, "dynamic_length": True, "trace_denoise": False},
+        weights_dir=weights,
+        vae_output_type="yuv420",
     )
     assert pipeline.dynamic_length and not pipeline.bucket_denoise
     with pipeline.quiet():
@@ -439,8 +501,10 @@ def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
 
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(("aspect_ratio", "duration_s"), SWEEP)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_t2va_end_to_end(mesh_device, pipeline_config, reset_seeds, aspect_ratio, duration_s):
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     artifacts = artifact_dir("h3_t2va_artifacts")
     prompt = PROMPT
@@ -464,6 +528,7 @@ def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights,
         vae_output_type="float",
     )

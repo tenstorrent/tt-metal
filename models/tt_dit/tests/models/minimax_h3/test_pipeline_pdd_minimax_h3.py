@@ -67,8 +67,12 @@ def _reference() -> MiniMaxH3Reference:
     ],
 )
 @pytest.mark.parametrize("attention", ["vsa", "dense"])
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device, reset_seeds, monkeypatch):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_pdd_ref2va_end_to_end(
+    attention, num_frames, height, width, mesh_device, pipeline_config, reset_seeds, monkeypatch
+):
     """`vsa` is the export's trained attention; `dense` drops the trained gates and runs every block, as a baseline."""
     export = _export_dir()
     if attention == "dense":
@@ -81,8 +85,8 @@ def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device
         warmup=False,
         vae_output_type="float",
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task="ref2va",
         pdd_export_dir=export,
     )
     steps = pipeline.pdd.num_forwards + 1

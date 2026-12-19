@@ -6,8 +6,8 @@
 Env: MINIMAX_H3_FAST_LORA_PATH (required; the vsa-datafree adapter, the only one carrying VSA gates).
 Quality is recorded, not gated.
 
-Both tests run the denoise path given by the `dynamic` / `ladder` parameter (the `dynamic_length` kwarg, which beats
-MINIMAX_H3_DYNAMIC_LENGTH and the preset). On the dynamic path a second request of another length in the same
+Both tests run the denoise path given by the `dynamic` / `ladder` parameter (the config's `dynamic_length`, which
+beats MINIMAX_H3_DYNAMIC_LENGTH and the preset). On the dynamic path a second request of another length in the same
 length class follows the measured one and must compile nothing.
 """
 
@@ -92,8 +92,10 @@ def assert_warm_at_another_length(pipeline, prompt: str, request: dict, num_fram
 @pytest.mark.timeout(10800)
 @DENOISE_PATHS
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fast_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s, dynamic_length):
     pretest_user_repl()
     lora_path = os.environ.get("MINIMAX_H3_FAST_LORA_PATH")
     if not lora_path:
@@ -105,11 +107,16 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
 
     pipeline = MiniMaxH3FastPipeline.create_pipeline(
         mesh_device=mesh_device,
+        # The denoise path comes from the `dynamic` / `ladder` parameter; a dynamic run takes no trace.
+        pipeline_config={
+            **pipeline_config,
+            "is_fsdp": False,
+            "dynamic_length": dynamic_length,
+            **({"trace_denoise": False} if dynamic_length else {}),
+        },
         weights_dir=weights,
-        dit_fsdp=False,
         vae_output_type="yuv420",
         lora_path=lora_path,
-        dynamic_length=dynamic_length,
     )
 
     # A cache hit merged nothing this run; its entry is keyed on this adapter's digest and strength.
@@ -188,8 +195,10 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
 @DENOISE_PATHS
 @pytest.mark.parametrize("ref_set", REF2VA_REFERENCE_SETS, ids=REF2VA_REFERENCE_SETS)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), REF2VA_MESHES, indirect=["mesh_device", "device_params"])
-def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dynamic_length):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), REF2VA_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fast_omni_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s, ref_set, dynamic_length):
     """FastH3-Omni (the OmniRef PDD export) ref2va under the export's trained VSA, then the ref2va REPL."""
     pretest_user_repl()
     export = _export_dir()
@@ -200,12 +209,16 @@ def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dyn
 
     pipeline = MiniMaxH3PDDPipeline.create_pipeline(
         mesh_device=mesh_device,
+        # The denoise path comes from the `dynamic` / `ladder` parameter; a dynamic run takes no trace.
+        pipeline_config={
+            **pipeline_config,
+            "is_fsdp": True,
+            "dynamic_length": dynamic_length,
+            **({"trace_denoise": False} if dynamic_length else {}),
+        },
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task="ref2va",
-        dit_fsdp=True,
         vae_output_type="yuv420",
         pdd_export_dir=export,
-        dynamic_length=dynamic_length,
     )
     steps = pipeline.pdd.num_forwards + 1
     request = dict(references=references, num_frames=num_frames, height=height, width=width, seed=SEED)
