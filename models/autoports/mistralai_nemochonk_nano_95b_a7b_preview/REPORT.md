@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served3 (gpqa198, swe100 at B=16, WORKERS=16) at 2458279b3ff + EPB16=2 (= bringup default since 9f798fb7e57) | started 2026-12-19T10:36Z | next: fused B=16 restore check mqaf16_e3; EPB16=4 hang replay; sel32_model1; key-chunked long prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served3 (swe100 now; gpqa198 done: 89.9% [84.9, 93.4]; B=16, WORKERS=16) at 2458279b3ff + EPB16=2 (= bringup default since 9f798fb7e57) | started 2026-12-19T10:36Z | next: fused B=16 restore check mqaf16_e3; EPB16=4 hang replay; sel32_model1; key-chunked long prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -342,6 +342,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   includes the other rows' prefills, which run serially between decode steps. gpqa198 is running. The two hangs so
   far point to EPB16=4 (not proven: a device replay at EPB16=4 alone is queued after the RC), plus a transient chip-1
   stall at served_hang_bis.
+- 12:31Z GPQA Diamond (198, served, rc_served3: 2458279b3ff + EPB16=2, B=16 server, 16 concurrent): **89.9% (178/198),
+  95% Wilson CI [84.9, 93.4]**, against the closest third-party score of 91.9 (effort max, unreviewed; evals/REFERENCE_SCORES.md),
+  inside the interval. Physics 94.2% (81/86), Chemistry 88.2% (82/93), Biology 78.9% (15/19). Setup: reasoning effort
+  max, T 1.0, top_p 1.0, min_p 0.005, max_tokens 131072. 1 reply hit the 131072 cap (length; no answer), 0 errors.
+  Completion tokens: 3.01M, median 6503. Wall 1.64 h, aggregate 510 tok/s. Decode steps sampled on the host during
+  GPQA: 0 of 234,400 (0%). No hang over 234K B=16 steps. Run dir evaldata/runs/gpqa198-20261219T1052Z-2458279b3ff-served.
+  swe100 started 12:31Z.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
