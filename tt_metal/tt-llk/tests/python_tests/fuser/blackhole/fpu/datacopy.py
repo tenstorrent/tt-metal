@@ -38,10 +38,11 @@ class DatacopyFpu(Fpu):
         data_copy_type = compute_unit.data_copy_type.cpp_enum_value
         tensor_shape = cpp_tensor_shape(operation.tile_shape)
         is_int_fpu_en = compute_unit.int_fpu_en
+        acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
 
         return (
             f"    // Operation {stage}: Datacopy FPU\n"
-            f"    _llk_math_eltwise_unary_datacopy_init_<{data_copy_type}, {dest_acc}, {broadcast_type}, {is_int_fpu_en}, {pack_mode}>(\n"
+            f"    _llk_math_eltwise_unary_datacopy_init_<{data_copy_type}, {dest_acc}, {broadcast_type}, {is_int_fpu_en}, {pack_mode}, {acc_to_dest}>(\n"
             f"        {tensor_shape}, {compute_unit.unpack_A_dst.cpp_underlying_value}\n"
             f"    );\n"
         )
@@ -61,9 +62,10 @@ class DatacopyFpu(Fpu):
         tensor_shape = cpp_tensor_shape(operation.tile_shape)
         src_format = compute_unit.unpack_A_src.cpp_underlying_value
         dst_format = compute_unit.unpack_A_dst.cpp_underlying_value
+        acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
 
         return (
-            f"    _llk_math_eltwise_unary_datacopy_<{data_copy_type}, {dest_sync}, {dest_acc}, {broadcast_type}, {unpack_to_dest}>(\n"
+            f"    _llk_math_eltwise_unary_datacopy_<{data_copy_type}, {dest_sync}, {dest_acc}, {broadcast_type}, {unpack_to_dest}, {acc_to_dest}>(\n"
             f"        {block.tile_id_dest}, {src_format}, {dst_format}, {tensor_shape}\n"
             f"    );\n"
         )

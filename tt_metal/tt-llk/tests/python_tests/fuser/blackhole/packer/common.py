@@ -4,6 +4,7 @@
 
 from typing import TYPE_CHECKING
 
+from fuser.golden.pack.common import relu_threshold_format
 from fuser.wormhole.packer.common import (  # noqa: F401
     l1_accumulation_config,
     pack_reduce_mask_clear,
@@ -11,14 +12,23 @@ from fuser.wormhole.packer.common import (  # noqa: F401
     packer_dest_section_done,
     packer_sync_with_unpacker,
     packer_wait_for_math,
-    relu_config,
     untilize_l1_address,
 )
+from helpers.golden_generators import PackGolden
 
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
     from fuser.l1_operation import L1Operation
     from fuser.pack_node import PackNode
+
+
+def relu_config(
+    config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
+) -> str:
+    relu_config_val = PackGolden.generate_relu_config(
+        node.pack_relu, node.relu_threshold, relu_threshold_format(config, node)
+    )
+    return f"_llk_pack_relu_config_(ReluConfig::from_packed({relu_config_val}));\n"
 
 
 def pack_dest_init(
