@@ -171,19 +171,20 @@ inline void calculate_comp_uint16() {
     static_assert((COMP_MODE == SfpuType::equal_zero) or (COMP_MODE == SfpuType::not_equal_zero));
     // UInt16 values live in the low 16 bits of the dest word; DataLayout::U16 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT16), matching the InstrModLoadStore::UINT16 path.
+    // Default stored first, taken arm stored under the predicate.
+    const vUInt zero = 0;
+    const vUInt one = 1;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vUInt v = dst_reg[0].mode<sfpi::DataLayout::U16>();
+        const vUInt v = dst_reg[0].mode<sfpi::DataLayout::U16>();
         if constexpr (COMP_MODE == SfpuType::equal_zero) {
-            vUInt r = 0;
-            v_if(v == 0) { r = 1; }
+            dst_reg[0].mode<sfpi::DataLayout::U16>() = zero;
+            v_if(v == 0) { dst_reg[0].mode<sfpi::DataLayout::U16>() = one; }
             v_endif;
-            dst_reg[0].mode<sfpi::DataLayout::U16>() = r;
         } else {
-            vUInt r = 1;
-            v_if(v == 0) { r = 0; }
+            dst_reg[0].mode<sfpi::DataLayout::U16>() = one;
+            v_if(v == 0) { dst_reg[0].mode<sfpi::DataLayout::U16>() = zero; }
             v_endif;
-            dst_reg[0].mode<sfpi::DataLayout::U16>() = r;
         }
         dst_reg++;
     }
@@ -194,26 +195,29 @@ inline void calculate_eqz_uint32() {
     // UInt32 values occupy the full dest word; DataLayout::U32 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT32). eqz/nez are representation-agnostic
     // (only a compare against the all-zero word), so a plain unsigned compare works.
+    // Default stored first, taken arm stored under the predicate.
+    const vUInt zero = 0;
+    const vUInt one = 1;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vUInt v = dst_reg[0].mode<sfpi::DataLayout::U32>();
-        vUInt r = 0;
-        v_if(v == 0) { r = 1; }
+        const vUInt v = dst_reg[0].mode<sfpi::DataLayout::U32>();
+        dst_reg[0].mode<sfpi::DataLayout::U32>() = zero;
+        v_if(v == 0) { dst_reg[0].mode<sfpi::DataLayout::U32>() = one; }
         v_endif;
-        dst_reg[0].mode<sfpi::DataLayout::U32>() = r;
         dst_reg++;
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_nez_uint32() {
+    const vUInt zero = 0;
+    const vUInt one = 1;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vUInt v = dst_reg[0].mode<sfpi::DataLayout::U32>();
-        vUInt r = 0;
-        v_if(v != 0) { r = 1; }
+        const vUInt v = dst_reg[0].mode<sfpi::DataLayout::U32>();
+        dst_reg[0].mode<sfpi::DataLayout::U32>() = one;
+        v_if(v == 0) { dst_reg[0].mode<sfpi::DataLayout::U32>() = zero; }
         v_endif;
-        dst_reg[0].mode<sfpi::DataLayout::U32>() = r;
         dst_reg++;
     }
 }
