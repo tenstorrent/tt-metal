@@ -38,6 +38,7 @@ class WorkerTiming(unittest.TestCase):
     def test_summary(self):
         data = report(events(self.path), self.curves, (0, 128), (2, 256))
         self.assertEqual(data["bucket_steps"], {2: 2})
+        self.assertEqual(data["bucket_position_ranges"], {2: (128, 129)})
         self.assertEqual(data["prefill_tokens"], 128)
         self.assertEqual(data["active_decode_rows"], 4)
         self.assertEqual(data["resident_intervals"], 1)
@@ -48,6 +49,13 @@ class WorkerTiming(unittest.TestCase):
         self.assertEqual(report(events(self.path), self.curves)["resident_intervals"], 1)
         self.assertEqual(estimate(self.curves[2], 0), 10)
         self.assertEqual(estimate(self.curves[2], (4096 + 32768) // 2), 35)
+
+    def test_intermediate_calibration(self):
+        curve = ([128, 4096, 32768, 65536, 131072, 262144, 1048448], [10, 20, 50, 80, 120, 180, 600])
+        self.assertEqual(estimate(curve, 65536), 80)
+        self.assertEqual(estimate(curve, 98304), 100)
+        self.assertEqual(estimate(curve, 196608), 150)
+        self.assertEqual(estimate(curve, 1048448), 600)
 
     def test_incomplete(self):
         with self.assertRaises(ValueError):

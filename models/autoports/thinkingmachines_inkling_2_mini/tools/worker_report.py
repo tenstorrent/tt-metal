@@ -53,6 +53,7 @@ def report(records, curves, start=(0, 0), end=None):
     previous = None
     seen = (0, 0)
     counts = Counter()
+    ranges = {}
     prefills = 0
     total_rows = 0
     intervals = 0
@@ -69,6 +70,8 @@ def report(records, curves, start=(0, 0), end=None):
         last = event.end
         if event.bucket:
             counts[event.bucket] += 1
+            lo, hi = ranges.get(event.bucket, (event.position, event.position))
+            ranges[event.bucket] = min(lo, event.position), max(hi, event.position)
             total_rows += event.active
             extrapolated += event.position > curves[event.bucket][0][-1]
             duration = estimate(curves[event.bucket], event.position)
@@ -96,6 +99,7 @@ def report(records, curves, start=(0, 0), end=None):
         "calibrated_decode_s": decode / 1000,
         "prefill_share": prefill / (prefill + decode),
         "bucket_steps": dict(sorted(counts.items())),
+        "bucket_position_ranges": dict(sorted(ranges.items())),
         "active_decode_rows": total_rows,
         "extrapolated_steps": extrapolated,
         "resident_intervals": intervals,

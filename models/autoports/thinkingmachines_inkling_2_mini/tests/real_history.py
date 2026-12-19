@@ -303,6 +303,16 @@ def run(mesh, options):
             torch.testing.assert_close(batched, outputs[hi - start], rtol=0, atol=0)
             print("suffix page exact", hi, flush=True)
 
+    def shared_decode(pos):
+        tokens = text[(torch.arange(16) + pos) % len(text)]
+        table = fork(pos)
+        results = []
+        for b, (normal, profile) in plans.items():
+            results.append(measure(profile, normal, tokens[:b], pos, table[:b], pool))
+        for small in results[:-1]:
+            torch.testing.assert_close(small, results[-1][: len(small)], rtol=0, atol=0)
+        print("shared row exact", pos, flush=True)
+
     def point(n, duration):
         fpu = fpu_s(prefill_macs(n).total(), 1350, 4)
         print(
@@ -312,14 +322,7 @@ def run(mesh, options):
         # Fork immediately before it so none of that page is visible to
         # the queries. All earlier sliding-window inputs remain resident.
         pos = min(n, context - BLOCK)
-        tokens = text[(torch.arange(16) + pos) % len(text)]
-        table = fork(pos)
-        results = []
-        for b, (normal, profile) in plans.items():
-            results.append(measure(profile, normal, tokens[:b], pos, table[:b], pool))
-        for small in results[:-1]:
-            torch.testing.assert_close(small, results[-1][: len(small)], rtol=0, atol=0)
-        print("shared row exact", pos, flush=True)
+        shared_decode(pos)
         if not options.last_row:
             return
         last = net.tail.to_host(out).clone()
@@ -383,6 +386,10 @@ def run(mesh, options):
             elapsed += prompt(start, CHUNK)
             if start + CHUNK in (4096, 32768, options.length, context):
                 point(start + CHUNK, elapsed)
+            elif options.calibrate and start + CHUNK in (65536, 131072, 262144):
+                # Write only the private branch pages. The next prompt
+                # chunk still sees the original history at this boundary.
+                shared_decode(start + CHUNK)
         if options.score_suffix:
             score_suffix()
         if options.length < context:
@@ -399,6 +406,9 @@ def run(mesh, options):
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all-buckets", action="store_true")
+    parser.add_argument(
+        "--calibrate", action="store_true", help="Add intermediate decode measurements for long agent sessions"
+    )
     parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--chunk-trace", action="store_true")
     parser.add_argument("--score-suffix", action="store_true", help="Score the 32K teacher suffix on the timed plans")
