@@ -65,6 +65,9 @@ void kernel_main() {
     experimental::CB cbx(cb_x), cbw(cb_w);
 
     DeviceZoneScopedN("FR_ALL");
+    // per-id outstanding counters may hold counts left by earlier programs on this core: clear them before relying on
+    // per-id barriers (no other RISC of this core uses this NoC)
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     cbx.reserve_back(NGMAX * TPJ);
     cbw.reserve_back(4 * TPJ);
     const uint32_t xb = cbx.get_write_ptr();

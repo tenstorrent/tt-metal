@@ -54,7 +54,12 @@ void kernel_main() {
     experimental::CB cbo(cb_ones), cbs(cb_sel), cbp(cb_p), cbq(cb_q);
 
     DeviceZoneScopedN("FW_ALL");
+    constexpr uint32_t ZTRID = 15;
     if constexpr (XS != 0) {
+        // the per-id outstanding counters of this NoC may hold counts left by earlier programs on this core (id 0 is
+        // everyone's default tag): clear them before relying on per-id barriers (no other RISC of this core uses this
+        // NoC)
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
         const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), TILE);
         const uint32_t xb = get_write_ptr(cb_x);  // this RISC never moves cb_x: its pointer is the CB base
         for (uint32_t gl = 0; gl < ngl; ++gl) {
@@ -75,7 +80,7 @@ void kernel_main() {
                 }
             }
         }
-        noc_async_read_set_trid(0);
+        noc_async_read_set_trid(ZTRID);
     }
     cbo.reserve_back(1);
     cbs.reserve_back(5);
@@ -97,8 +102,9 @@ void kernel_main() {
                 }
             }
         }
-        // the zero fill is a loopback read tagged with transaction id 0: wait for it alone, not for the x reads
-        noc_async_read_barrier_with_trid(0);
+        // the zero fill is a loopback read tagged ZTRID: wait for it alone, not for the x reads
+        noc_async_read_barrier_with_trid(ZTRID);
+        noc_async_read_set_trid(0);
     } else {
         noc.write_zeros_l1_barrier();
     }
