@@ -272,6 +272,16 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   0.120 (snapshot c466286, before s_ch2/qfast/klnx) did not reproduce. The worst positions are the same under every
   perturbation (slot 5 pos 4106 ~5e-2): sensitive positions, not one faulty layer. rc_decode3 (decode vs prefill at
   2800-7000, 1M buckets and build) still running; rc_served stops if it fails.
+- 07:50Z rc_decode3 (5cf97df = RC + tests), rc=1. 1M: decode_build_ctx 16 1M build + traced step PASS (bucket 16 static-CB
+  margin 30.6 KB, bucket 1 200.4 KB); buckets 1,16 at 1M with row 0 at 32K PASS (KL mean 1.1e-4, top-1 54/54; 5.957 /
+  16.246 ms/step). B=16 rows 21 + 2800..7000, decode vs prefill path, 16 steps: default KL mean 0.0015 max 0.094, top-1
+  249/256 (interim 0.0015 / 0.070, 248/256); default repeat and nokring bit-identical to default. FAILED CHECK (open, not
+  loosened): the inactive phase (odd rows at -1 for one step, then resume, 24 row-steps) requires KL max < 0.05; default
+  0.114 at one position (row 14, step 18), sel24 fused 0.112, sel24 interim 0.294 (row 1); interim passes (0.009). The
+  variants free-run, so after the first greedy split they compare at different tokens. rc_served goes ahead because the
+  teacher-forced whole-model check (mqa_sel24m3) puts fused vs interim within bounds and the failure also hits interim
+  with sel24; a teacher-forced A/B with a row-independence check (active rows with and without inactive rows) is queued
+  to decide whether this is a served-path defect. B=16 speed at these lengths: fused 16.66 vs interim 19.60 ms/step.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
