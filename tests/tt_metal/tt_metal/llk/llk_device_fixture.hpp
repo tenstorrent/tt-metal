@@ -78,6 +78,10 @@ inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
     {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",
      "tensix_cfg_wr32 reg=80/82: the PRNG is out of scope"},
+    {"StochasticRoundingCompute/StochasticRoundingSingleCardFixture.*",
+     "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
+    {"StochasticRoundingDistribution/StochasticRoundingDistributionFixture.*",
+     "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     // ttsim exits the process (UnimplementedFunctionality / UnsupportedFunctionality) on v1.18.0.
     {"SingleCoreSfpuTypecast/SingleCoreSingleMeshDeviceSfpuTypecastFixture.TensixSfpuTypecast/Int32_to_Int8",
      "tensix_sfp_stoch_rnd: instr_mod1=13"},

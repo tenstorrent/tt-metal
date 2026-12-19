@@ -12,7 +12,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
-#include "command_queue_fixture.hpp"
+#include "llk_device_fixture.hpp"
 #include "single_node_dfb_program.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -266,7 +266,7 @@ StochasticRoundingResult run_stochastic_rounding(
 
 using namespace unit_tests::compute::stochastic_rounding;
 
-class StochasticRoundingSingleCardFixture : public UnitMeshCQFixture,
+class StochasticRoundingSingleCardFixture : public LLKMeshDeviceFixture,
                                             public testing::WithParamInterface<StochasticRoundingConfig> {};
 
 TEST_P(StochasticRoundingSingleCardFixture, TensixStochasticRoundingCorrectness) {
@@ -297,7 +297,7 @@ INSTANTIATE_TEST_SUITE_P(
             .num_tiles = 128U, .seed = 55555U, .base_value = 256.0f},  // Next representable value in BF16 is 258.0
         StochasticRoundingConfig{.num_tiles = 128U, .seed = 555U, .base_value = -0.5f}));
 
-class StochasticRoundingDistributionFixture : public UnitMeshCQFixture,
+class StochasticRoundingDistributionFixture : public LLKMeshDeviceFixture,
                                               public testing::WithParamInterface<StochasticRoundingConfig> {};
 
 TEST_P(StochasticRoundingDistributionFixture, TensixStochasticRoundingDistribution) {
