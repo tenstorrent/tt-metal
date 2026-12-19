@@ -20,12 +20,13 @@ TT_METAL=$(cd "$MODEL_DIR/../../.." && pwd)
 WORK=/home/ttuser/bringup-gemma4-12b-p150/work
 PY=$TT_METAL/python_env/bin/python
 CMD=${1:-}; shift || true
-NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0; SNAP=; STALL=
+NAME=main; STANDIN=0; MAX_SEQS=16; MAX_BATCHED=${MAX_BATCHED:-2048}; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0; SNAP=; STALL=
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=1 ;;
     --name) NAME=$2; shift ;;
     --max-num-seqs) MAX_SEQS=$2; shift ;;
+    --max-num-batched-tokens) MAX_BATCHED=$2; shift ;;
     --max-model-len) MAX_LEN=$2; shift ;;
     --timeout) TIMEOUT=$2; shift ;;
     --no-thinking) THINK=off ;;
@@ -110,6 +111,7 @@ ARGS=(
   --host 127.0.0.1 --port "$VPORT"
   --hf-overrides "{\"architectures\": [\"$ARCH\"]}"
   --max-model-len "$MAX_LEN" --max-num-seqs "$MAX_SEQS" --block-size 32
+  --max-num-batched-tokens "$MAX_BATCHED"  # prefill chunk per scheduler step (vLLM default 2048)
   --enable-prefix-caching --async-scheduling --enable-prompt-tokens-details
   --reasoning-parser gemma4 --tool-call-parser gemma4 --enable-auto-tool-choice
   --additional-config "$TT_CFG"
