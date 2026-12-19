@@ -70,6 +70,32 @@ void kernel_main() {
     idx_cb.reserve_back(1);
     const uint32_t idx_l1 = idx_cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+#ifdef S2_KC
+    // DSV41_FZ_SDPA_KC (tt/fz_sdpa_kc.py): page tok * KC_NCH + c - 1 of the cache holds the K_IN tiles of chunk c >= 1
+    // of this row (KC_TILE_BYTES) and the chunk's 128 index entries. One chunk per core (n_active <= NSPLIT), so it is
+    // chunk split_g and its tiles sit at the K_IN fifo base. Role 2 reads the page now (before the index row exists)
+    // into K_IN, the entries into K_RM.
+    constexpr auto kc_args = TensorAccessorArgs<KC_CTA, KC_CRTA>();
+    const auto kcb = TensorAccessor(kc_args, get_common_arg_val<uint32_t>(KC_ADDR), KC_PAGE);
+    experimental::CB kin_cb(KC_CB_KIN);
+    const uint32_t kin_l1 = kin_cb.get_write_ptr();
+    constexpr uint32_t KC_PIECE = 8192;
+#if S2_KC == 2
+    const uint32_t kc_ids_l1 = k_cb.get_write_ptr();
+    const bool kc_try = split_g >= 1 && split_g <= KC_NCH;
+    if (kc_try) {
+        DeviceZoneScopedN("S2_KC_RISSUE");
+        const uint32_t pg = tok * KC_NCH + split_g - 1;
+        experimental::set_read_trid(noc, 5);
+        for (uint32_t o = 0; o < KC_TILE_BYTES; o += KC_PIECE) {
+            const uint32_t n = KC_TILE_BYTES - o < KC_PIECE ? KC_TILE_BYTES - o : KC_PIECE;
+            noc_async_read(kcb.get_noc_addr(pg, o), kin_l1 + o, n);
+        }
+        noc_async_read(kcb.get_noc_addr(pg, KC_TILE_BYTES), kc_ids_l1, KC_PAGE - KC_TILE_BYTES);
+        experimental::set_read_trid(noc, 0);
+    }
+#endif
+#endif
 #ifdef S2_QKS
     // DSV41_KF_ATTN_QKS (tt/kf_attn_qks.py): q_rot, the index rows and the pool's new rows are written by the qk_heads
     // + KV-step cores of this same program. The index row is read once the QKS_KVSPLIT KV cores of this row have
@@ -148,6 +174,30 @@ void kernel_main() {
     const uint32_t c0 = split_g * c_base + (split_g < c_extra ? split_g : c_extra);
     const uint32_t n_used = n_active < NSPLIT ? n_active : NSPLIT;
     const uint32_t n_remote = n_used - 1;
+#ifdef S2_KC
+    bool kc_hit = false;
+#if S2_KC == 2
+    if (kc_try) {
+        DeviceZoneScopedN("S2_KC_RCHECK");
+        experimental::async_read_barrier_with_trid(noc, 5);
+#ifdef S2_QKS
+        const bool kc_ok = my_cnt == 1 && c0 == split_g && !hz_lat;  // (a latent written by this program: gather)
+#else
+        const bool kc_ok = my_cnt == 1 && c0 == split_g;
+#endif
+        if (kc_ok) {
+            volatile tt_l1_ptr uint32_t* stored = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kc_ids_l1);
+            kc_hit = true;
+            for (uint32_t i = 0; i < k_chunk; ++i) {
+                if (stored[i] != idx_ptr[c0 * k_chunk + i]) {
+                    kc_hit = false;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+#endif
     ctrl_cb.reserve_back(1);
     {
         volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
@@ -158,6 +208,9 @@ void kernel_main() {
         cp[ssplit::control_message::N_REMOTE] = n_remote;
         cp[5] = n_used;
         cp[6] = split_g;
+#ifdef S2_KC
+        cp[7] = kc_hit ? 1u : 0u;
+#endif
     }
     ctrl_cb.push_back(1);
     kreq_cb.reserve_back(1);
@@ -167,6 +220,9 @@ void kernel_main() {
         request[RQ_SPLIT] = n_remote;
         request[RQ_LAST] = split_g;
         request[RQ_DST] = n_used;
+#ifdef S2_KC
+        request[RQ_ROWS] = kc_hit ? 0u : 1u;  // (0: no slab requests follow, the writer gathers nothing)
+#endif
     }
     kreq_cb.push_back(1);
 
@@ -191,6 +247,32 @@ void kernel_main() {
         DeviceZoneScopedN("S2_R_CHUNK");
         const uint32_t base = chunk * k_chunk;
         const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;
+#ifdef S2_KC
+        if (kc_hit) {
+            // the chunk's tiles are in K_IN already (read at program start, entries checked above): no gather, no
+            // tilize
+            kin_cb.reserve_back(Skt * (k_dim / 32));
+            if (q_state == 0) {
+#ifdef S2_QKS
+                noc_semaphore_wait(sem_q, QKS_NQSIG);
+#endif
+                issue_q();
+            }
+            kin_cb.push_back(Skt * (k_dim / 32));
+            if (chunk == n_active - 1 && (valid % 32) != 0) {
+                mask_part_cb.reserve_back(1);
+                const uint32_t first_masked_col = valid % 32;
+                volatile tt_l1_ptr uint16_t* mask_tile =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mask_part_cb.get_write_ptr());
+                for (uint32_t col = 0; col < 32; ++col) {
+                    const uint32_t elem_off = (col < 16) ? col : (256 + col - 16);
+                    mask_tile[elem_off] = (col >= first_masked_col) ? 0xFF80u : (uint16_t)0;
+                }
+                mask_part_cb.push_back(1);
+            }
+            continue;
+        }
+#endif
         k_cb.reserve_back(k_chunk);
         const uint32_t k_wr = k_cb.get_write_ptr();
         const bool last_chunk = (chunk == c0 + my_cnt - 1);
@@ -347,5 +429,24 @@ void kernel_main() {
             cbr.push_back(2);
         }
     }
+#endif
+#ifdef S2_KC
+#if S2_KC == 1
+    // role 1: once compute has packed this core's K_IN tiles (token), the tiles and the chunk's 128 index entries go to
+    // the page
+    if (my_cnt == 1 && c0 >= 1 && c0 <= KC_NCH) {
+        DeviceZoneScopedN("S2_KC_WRITE");
+        experimental::CB tok_cb(KC_CB_TOK);
+        tok_cb.wait_front(1);
+        const uint32_t pg = tok * KC_NCH + c0 - 1;
+        for (uint32_t o = 0; o < KC_TILE_BYTES; o += KC_PIECE) {
+            const uint32_t n = KC_TILE_BYTES - o < KC_PIECE ? KC_TILE_BYTES - o : KC_PIECE;
+            noc_async_write(kin_l1 + o, kcb.get_noc_addr(pg, o), n);
+        }
+        noc_async_write(idx_l1 + c0 * k_chunk * 4, kcb.get_noc_addr(pg, KC_TILE_BYTES), KC_PAGE - KC_TILE_BYTES);
+        noc_async_write_barrier();
+        tok_cb.pop_front(1);
+    }
+#endif
 #endif
 }

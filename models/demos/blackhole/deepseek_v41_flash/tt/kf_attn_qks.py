@@ -182,7 +182,7 @@ def cb_bytes(layout, T, topk_out, maxp, post, fp8=True):
     }
 
 
-def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, post):
+def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, post, kc=None):
     """qkh_kv_step(d, ...) + sparse_sdpa_v2(q_rot, pool, idx, ...) as one program -> (q_rot, idx, sdpa output), or None (not covered:
     the caller runs the stock programs)."""
     import ttnn
@@ -242,6 +242,7 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
             sem_pool=lay["sem_pool"],
             nqsig=NQSIG,
         ),
+        kc=kc,
     )
     assert b["cores"] == lay["s2"] and b["G"] == G, "sdpa2 layout differs from kf_attn_qks.s2_cores"
     prog = ttnn.ProgramDescriptor(
@@ -270,6 +271,7 @@ def attend_layer(layer, d, lat, st, ids, kvs):
     (same deallocations, same return values). None when not covered (the caller runs the stock path)."""
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt import attn_fused as AF
+    from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as _FZKC
     from models.demos.blackhole.deepseek_v41_flash.tt import sdpa2 as S2
     from models.demos.blackhole.deepseek_v41_flash.tt.attention import NH
 
@@ -308,6 +310,7 @@ def attend_layer(layer, d, lat, st, ids, kvs):
         ckc=ckc,
         sink=layer.sp_sink,
         post=post,
+        kc=_FZKC.kc_arg(layer),
     )
     if r is None:
         return None
