@@ -5,6 +5,7 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -55,6 +56,11 @@ def parse_args():
     parser.add_argument("--server-config", type=Path, help="JSON launch manifest with no credentials.")
     parser.add_argument("--context-window", type=int, default=131072, help="Actual served context, used by Pi.")
     parser.add_argument("--parallel", type=int, default=1)
+    parser.add_argument(
+        "--swe10-workers",
+        type=int,
+        help="Start SWE-100 at this concurrency. Use --parallel for the last 90 if projected time exceeds --budget-hours.",
+    )
     parser.add_argument("--decode-tps", type=float, default=90, help="Aggregate served output tokens/s.")
     parser.add_argument("--prefill-tps", type=float, default=1000, help="Aggregate new prefill tokens/s.")
     parser.add_argument("--budget-hours", type=float)
@@ -92,6 +98,16 @@ def parse_args():
         parser.error("Pass the transient proxy's Docker-reachable interface with --proxy-host.")
     if args.mode == "run" and not args.suite.startswith("gpqa") and args.proxy_bind.startswith("127."):
         parser.error("Bind the reply logger to a Docker-reachable host interface for agent jobs.")
+    if args.swe10_workers is not None and (
+        args.suite != "swe100"
+        or not 1 <= args.swe10_workers <= min(args.parallel, 10)
+        or args.budget_hours is None
+        or not math.isfinite(args.budget_hours)
+        or args.budget_hours <= 0
+    ):
+        parser.error(
+            "--swe10-workers needs SWE-100, positive --budget-hours and 1 to min(10, --parallel) initial workers"
+        )
     if args.suite == "swe-short" and args.parallel != 1:
         parser.error("The easy and hard SWE smoke tasks run serially.")
     return args
@@ -221,6 +237,9 @@ def plan_for(args):
             "within_budget_before_harness_overhead": args.budget_hours is None or model_hours <= args.budget_hours,
         },
     }
+    if args.swe10_workers is not None:
+        plan["swe10_workers"] = args.swe10_workers
+        plan["swe10_time_margin"] = 1.2
     if family == "gpqa" and args.dataset_path:
         plan["dataset_sha256"] = hashlib.sha256(args.dataset_path.read_bytes()).hexdigest()
     return plan, selected
@@ -430,6 +449,18 @@ def swe_checkpoint(root, tasks, elapsed):
     print("SWE-10 before audit", json.dumps(summary), flush=True)
 
 
+def group_concurrency(plan, first_ten_seconds=None):
+    """Fix the remaining SWE concurrency once, based only on first-group wall time."""
+    maximum = plan["concurrency"]
+    if "swe10_workers" not in plan:
+        return maximum
+    initial = plan["swe10_workers"]
+    if first_ten_seconds is None:
+        return initial
+    projected = first_ten_seconds * 10 * plan["swe10_time_margin"]
+    return maximum if projected > plan["estimate"]["budget_hours"] * 3600 else initial
+
+
 def harbor_run(args, plan, tasks, address, token):
     version = subprocess.check_output([args.harbor, "--version"], text=True).strip()
     if not re.search(rf"(?<!\d){re.escape(plan['harbor_version'])}(?![\d.])", version):
@@ -453,13 +484,19 @@ def harbor_run(args, plan, tasks, address, token):
     env["INKLING_EVAL_PROXY_KEY"] = token
     env["PYTHONPATH"] = str(HERE) + os.pathsep + env.get("PYTHONPATH", "")
     started = time.monotonic()
+    first_ten_seconds = None
     for part, group in enumerate(groups, 1):
-        command = harbor_command(args, plan, address, group)
+        workers = group_concurrency(plan, first_ten_seconds)
+        if "swe10_workers" in plan:
+            plan.setdefault("group_workers", []).append(workers)
+            write_json(args.output / "plan.json", plan)
+        command = harbor_command(args, dict(plan, concurrency=workers), address, group)
         command.extend(("--job-name", f"{args.suite}-{part:02d}"))
         log_line(args.output / "events.jsonl", {"command": command})
         subprocess.run(command, env=env, check=True)
         if args.suite == "swe100" and part == 1:
-            swe_checkpoint(args.output, group, time.monotonic() - started)
+            first_ten_seconds = time.monotonic() - started
+            swe_checkpoint(args.output, group, first_ten_seconds)
 
 
 def main():

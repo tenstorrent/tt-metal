@@ -40,6 +40,8 @@ python3.12 run.py run swe-short --output /path/to/attempts/swe-short   --proxy-b
 python3.12 run.py run terminal-bench-2.1-subset --output /path/to/attempts/tb-subset   --proxy-bind 172.17.0.1 --proxy-host 172.17.0.1 --docker-storage /var/lib/docker   --server-config /path/to/server.json --context-window 131072 --parallel 4
 ```
 
+For SWE-100 the optional `--swe10-workers 2 --parallel 4 --budget-hours 22` starts two concurrent trials. If ten times the first group's elapsed time plus 20% exceeds 22 hours, the remaining 90 use four workers. Otherwise they continue with two. This choice uses elapsed time only. The trial caps and the 100 distinct tasks stay fixed. The plan records the maximum concurrency and the worker count used for each group.
+
 ## Read an attempt
 
 `summary.json` has Wilson 95% intervals overall and by difficulty. The planned tasks are the denominator. Missing or invalid verifier results are listed alongside that score. `replies.jsonl` records model-written content, reasoning, tool-call data, response IDs and usage, including capped replies. Harbor trial names link agent calls with session IDs. The scan flags transport or usage gaps, output caps, repeated text, likely script changes, and leaked control tokens. Confirm a loop or garbling from the actual reply. Service accounting uses request-level cached usage and before/after vLLM metrics. Streaming per-user decode excludes first-token time. Aggregate throughput includes evaluation wall time. Device prefill share, exact recomputed prompt tokens and host gap remain null without device logs or profiling counters. The request prefill time share is measured from request-level engine timers.

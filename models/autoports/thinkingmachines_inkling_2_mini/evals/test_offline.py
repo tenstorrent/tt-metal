@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from reply_log import Reply, pin_request
 from report import generate, iter_rows, read_json, read_rows, score, write_json
-from run import HERE, gpqa_question, harbor_groups, swe_checkpoint
+from run import HERE, gpqa_question, group_concurrency, harbor_groups, swe_checkpoint
 
 
 class CaptureIDs(unittest.TestCase):
@@ -146,6 +146,13 @@ def write_gpqa_fixture(path):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_swe100_wall_budget(self):
+        self.assertEqual(group_concurrency({"concurrency": 4}, 1800), 4)
+        plan = {"concurrency": 4, "swe10_workers": 2, "swe10_time_margin": 1.2, "estimate": {"budget_hours": 22}}
+        self.assertEqual(group_concurrency(plan), 2)
+        self.assertEqual(group_concurrency(plan, 6600), 2)
+        self.assertEqual(group_concurrency(plan, 6601), 4)
+
     def test_swe100_checkpoint(self):
         swe = read_json(HERE / "tasks.json")["swe"]
         first, rest = harbor_groups("swe100", swe["swe100"])
