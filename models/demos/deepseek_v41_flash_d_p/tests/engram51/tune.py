@@ -203,6 +203,11 @@ def tune(name, patch):
     flags = set(name.split("+"))
     assert flags <= {
         "flow",
+        "single",
+        "early",
+        "map",
+        "window",
+        "wide",
         "inline",
         "state",
         "credit",
@@ -225,3 +230,39 @@ def tune(name, patch):
     if "inline" in flags:
         assert "state" in flags
         contiguous(patch)
+
+    if "single" in flags:
+        key = "#if PIPELINE\n    uint64_t bases"
+        patch.setattr(ed, "_SEND", patch_once(ed._SEND, key, "#if PIPELINE && !SPLIT\n    uint64_t bases"))
+    if "early" in flags:
+        h = ed._HASH
+        i = h.index("    const uint32_t done = get_semaphore(done_sem);")
+        j = h.index("    noc_async_atomic_barrier();", i)
+        notify = h[i:j]
+        h = h[:i] + h[j:]
+        key = "    if (ok && (lo < end"
+        h = patch_once(h, key, "    auto notify = [&](){\n" + notify + "    };\n" + key)
+        h = patch_once(h, "        const uint32_t hist_end", "        notify();\n        const uint32_t hist_end")
+        h = patch_once(h, "    }\n#if !DIRECT\n    it[0]", "    } else { notify(); }\n#if !DIRECT\n    it[0]")
+        patch.setattr(ed, "_HASH", h)
+    if "map" in flags:
+        key = "                for (uint32_t i = 0; i < nb; ++i)"
+        assert ed._HASH.count(key) == 2
+        patch.setattr(ed, "_HASH", ed._HASH.replace(key, "                #pragma GCC unroll 4\n" + key))
+    if "window" in flags:
+        h = ed._HASH
+        i = h.index("                for (uint32_t t = lo; t < end; ++t)")
+        j = h.index("                    const bool stop0", i)
+        h = (
+            h[:i]
+            + """                uint32_t c0=comp[2],c1=comp[1],c2=comp[0];
+                for (uint32_t t = lo; t < end; ++t) {
+                    const uint32_t c3=c2;
+                    c2=c1; c1=c0; c0=comp[t-lo+3];
+"""
+            + h[j:]
+        )
+        patch.setattr(ed, "_HASH", h)
+    if "wide" in flags:
+        key = "                for (uint32_t k = 0; k < 8; ++k)"
+        patch.setattr(ed, "_CONV", ed._CONV.replace(key, "                #pragma GCC unroll 4\n" + key, 1))
