@@ -262,6 +262,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 05:30Z l1ctx3 (33f8077baea): fused MQA at B=16, 1M max context, fp8idx + kring + sel24: highest static CB end
+  1199552 (mqa_mixer.p1 core (0,0)), margin 20.6 KB under the L1 line (host estimate 20.6 KB); bucket 1 margin
+  174.4 KB; build + traced step PASS. Fused B=16 is back in the RC plan after the kring default. qfast default
+  (8899d0a2de0): b1/32K 122.3 -> 115.9 us per MQA layer, B=16/32K 380.4 -> 375.0. mqa_l1t: no hangs on any case
+  list (dense / radix / mixed / inactive rows, all flag sets).
 - 05:3xZ fp8 indexer DEFAULT (19de57a4792, decode + prefill, the checkpoint's indexer quantization). Prefill
   (ovl_off/ovl_on): flag on is at least as close to the fp8 golden on every case past 2048 (selection overlap mean
   0.993/0.988/0.984/0.977 on vs 0.989/0.981/0.975/0.963 off; gains 0.996/0.992/0.993/0.998 vs
