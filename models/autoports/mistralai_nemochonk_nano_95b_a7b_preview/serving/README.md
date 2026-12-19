@@ -462,6 +462,55 @@ So the served step equals the device step; the remaining 1.9 ms over the generat
 plus the per-prefill re-capture and reload (about 0.7). The 2 ms that came off since served_b16 is mostly the run's
 newer model and sampler (stock sampler 432 us vs about 100 us now).
 
+**Served warm-up** (job `served_warm`, `9a7f8b040a6`, lead request after the l1ctx finding; flags
+NEMOCHONK_PREFILL_BUCKETS=1 NEMOCHONK_PREFILL_P0_BUCKETS=1 NEMOCHONK_SNAP_RTCOPY=1 NEMO_MQA_EXP=kring, decode buckets 1,16,
+MAX_MODEL_LEN 1M as served, MAX_NUM_SEQS 16; data runs/nemochonk-claude/served_warm_0403; rc=1 because the API suite
+fails 10). Target: 0 compiles and 0 re-captures after warm-up. **Not met.**
+* Warm-up wall time, start to /v1/models: **cold JIT cache 1421 s** (eager prefill warm-up 1224 s, 4072 programs; decode
+  59 s; traced prefill pass 34 s), **warm JIT cache 190 s** (prefill pass 20.7 s, the P0 shape T0 8192 alone 11.9 s).
+* Bench, cold-cache server: B=1 128/128 **5.46 ms/token** (steady 5.44 ms, TTFT 103 ms); B=16 128/128 **24.19 / 23.00 /
+  24.89 ms/token** (steady median 22.3 / 20.9 / 21.6 ms; TTFT mean about 1.43 s = 15 rows of 128 prefilled one by one at
+  about 91 ms per row).
+* Mixed pass (24 requests, staggered, prompts 100-6000, 6 continuations, 3200 cached tokens): TTFT mean 566 ms, max
+  1719 ms (5599-token prompt); ms/token mean 41.2, max 150.5 (rows that decode through other users' prefills).
+* After warm-up, cold-cache run: **91 new programs, 89 re-captures** (b1 7/1, b16 38/4, mixed 31/24, API 14/59, end
+  1/1). Warm-cache run (B=16 only): 47 / 4. Classes, from served_warmcheck (start, end) rows:
+  1. The first B=16 decode after a 15-row prefill compiles **37 programs** in every server (1.43 s decode_forward,
+     every process; the JIT cache does not help, the program cache is per process). Not a prefill shape: decode-side
+     eager work with 16 live rows that the warm-up (all slots inactive) never runs.
+  2. Prefill **tails**: the adapter splits a final chunk at its last 128-block boundary (prefix snapshot), so the
+     piece gen.prefill runs starts at a block multiple and is shorter than 128: (1536, 1631), (512, 597), (128, 136),
+     (4480, 4508), (3840, 3846), ... 1-3 programs each, also for a repeated start with another length ((128, 136) 2,
+     (128, 191) 3, (128, 210) 1). Warm-up runs start 0 per bucket and P0 starts with full chunks only.
+  3. **Short fresh prompts** (0, 21), (0, 24), (0, 25), (0, 26), (0, 43), (0, 2): 1-2 programs on first sight of the
+     length, and (0, 24) compiled again in multi-row calls (slots [1, 2], [3, 4, 5], [6, 7, 8], [9..14], [15]); so a key
+     beyond (start, length) (row count or slot) enters some program.
+  4. **Re-captures without new programs** (59 in the API phase against 14 programs): one per decode after almost every
+     prefill call, and one at decodes with no prefill where the active row count drops (5 -> 4 -> 3 -> 2: a request
+     finished while others decode). The tracker reports a live post-capture buffer at those points; which op allocates
+     it is what job served_diag names (below). Each costs 80-160 ms.
+  B=1 waves 2-4 (same slot, same shape) re-capture 0 times, so a prefill as such does not force one.
+* Prefill-admission cost at B=16 (1.06 ms/token in served_prof3): vLLM scheduling knobs, same stack. Expected: decode
+  interleave off changes nothing (all 16 arrive at once, so no decode runs between the prefill calls either way);
+  max_num_batched_tokens 2048 changes nothing (15 x 128 = 1920 fits one step). Measured: interleave off 24.15 / 22.87 /
+  24.84 ms/token, TTFT 1.43-1.45 s; max_num_batched_tokens 2048 24.16 / 22.89 / 24.88, TTFT 1.43-1.46 s; default
+  24.19 / 23.00 / 24.89. **No scheduling knob moves it**: the cost is prefill time (rows run one by one, about 91 ms per
+  128-token row) that the bench charges to users who are already decoding. What moves it is batched-row prefill
+  (NEMOCHONK_PREFILL_BATCH=1, opt-in in the model; prefill_bound: 16 x 128 from about 1.33 s to about 0.55 s bound, i.e.
+  about -0.6 ms/token and TTFT about 1.4 -> 0.6 s), a model change and not measured served.
+
+**API parameter tests, real model** (tt-inference-server 560d03f, 22 tests; per-test report in each run's api/).
+| job, commit | setup | pass | fail | failures |
+|---|---|---|---|---|
+| served_fused2, `86ee98cab45` | default reasoning (high) | 11 | 11 | stop[seq0], verbatim_echo, non_uniform_seeding, 8 penalties: all empty or missing content |
+| served_fused3, `cdb9d847a8d` | reasoning_effort low injected (probe) | 14 | 8 | stop[seq0], non_uniform_seeding, 6 penalties: empty content |
+| served_warm, `9a7f8b040a6` | default reasoning, served_warm flags | 12 | 10 | stop[seq0], verbatim_echo, non_uniform_seeding (content None); 7 penalties (empty reply, baseline or penalized) |
+
+served_warm's 10 are served_fused2's class, the same as REPORT.md classifies ("the test asks more than the API promises":
+the model always reasons and the test's max_tokens or stop string ends inside the reasoning). No new class: every
+failure message is content None or "empty reply (no non-whitespace text)", and the set is served_fused2's minus
+repetition_penalty-natural_repetition, which passed here (temperature 0.1, seed-dependent reasoning length).
+
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in
 sampler_fast.py but missing. It exists because `e8ee3307138` put a profiler zone in topk_compute.cpp without

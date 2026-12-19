@@ -81,3 +81,5 @@ penalties note 0.3 h.
 | `faa0e6f190b` served B=16 gap instrumentation (step log, rows-out, served_timeline) | tt-metal | 00:45 | 01:05 | 1 h | served_prof cancelled (serve.sh at HEAD dies on the buckets L1 clash); served_prof2 queued with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536 |
 | (README) served sampling re-run | tt-metal | - | - | - | job smoke_sampling4 02:25 at a011858848a: all PASS, card host share 0.0 |
 | `9fb3ce75b93` served_prof.sh arg-order fix (served_prof2 failed on it: my defect) | tt-metal | 02:05 | 02:08 | - | served_prof3 03:07: B=16 23.09 ms/token, steady 21.2 ms = device step |
+| `9a7f8b040a6` served_warm (warm-up holes, admission knobs; tools served_mixed, served_warmcheck, serve.sh TT_EXTRA) | tt-metal | 03:10 | 04:48 | 1.5 h | rc=1 (API 12/22, same empty-content class); warm-up cold 1421 s / warm 190 s; after warm-up 91 programs, 89 re-captures (target 0: not met); knobs: interleave off and MNBT 2048 both unchanged (expected unchanged) |
+| `35ac68e50eb` served_diag (per-op compile and re-capture-cause records in step_log) | tt-metal | 04:50 | 05:00 | - | queued 05:00 |
