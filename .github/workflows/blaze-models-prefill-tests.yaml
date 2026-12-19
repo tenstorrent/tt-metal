@@ -79,10 +79,6 @@ on:
         type: boolean
         default: false
         description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
-      moe_gate:
-        type: boolean
-        default: false
-        description: "Cross-model: moe_gate"
       dflash:
         type: boolean
         default: false
