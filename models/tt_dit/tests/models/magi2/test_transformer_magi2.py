@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -840,6 +841,57 @@ def test_mhc_mix_norm(mesh_device):
                                        tm.MIX_NORM_SK_CORES, norm._weight_bcast(), mm, inv_dim=1.0 / c,
                                        norm_eps=norm.eps)  # fmt: skip
             _bitwise((got, h_res2), (ref, h_res))
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_mhc_speed(mesh_device):
+    """Device time per call of the mHC boundary ops at the full-size row-split shape (3,648 rows per device), 20 calls
+    queued back to back (logged, MHC SPEED lines)."""
+    gen = torch.Generator().manual_seed(44)
+    n, c, t, w = tm.MHC_STREAMS, tm.HIDDEN, 3648, 24
+    put = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
+    xs, ys = put(torch.randn(t, n * c, generator=gen)), put(torch.randn(t, c, generator=gen))
+    res, hps = put(torch.rand(t, n * n, generator=gen)), put(torch.rand(t, w, generator=gen) * 2)
+    phi = put(torch.randn(n * c, w, generator=gen) / 100, ttnn.float32)
+    scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
+    scale[:8], factor[4:8] = 0.01, 2.0
+    sk = MHCSinkhorn(mesh_device, 0.7, torch.randn(n * n, generator=gen), 1.0 / math.sqrt(n * c))
+    consts = coef_consts(lambda a: put(a, ttnn.float32), 1.0 / (n * c), 1e-6, scale, bias, factor, sk.scale,
+                         sk.bias_host, off=2 * n)  # fmt: skip
+    hr_h = torch.zeros(t, 32)
+    hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
+    hr = put(hr_h, ttnn.float32)
+    norm = lm.MultiModalityRMSNorm(c, num_modality=1, mesh_device=mesh_device)
+    norm.load_torch_state_dict({"weight": torch.randn(c, generator=gen) * 0.3})
+    mix = ttnn.slice(xs, [0, 0, 0, 0], [1, 1, t, c])
+
+    def post():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        return [out, *mhc_fincoef(pend, consts)]
+
+    cases = {
+        "post_stats+fincoef": post,
+        "mix_sk": lambda: mhc_mix_sk(xs, hps, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                     tm.SINKHORN_CORES),
+        "norm_exact": lambda: [norm.exact(mix, dtype=ttnn.bfloat16)],
+    }
+    for skc in (6, 10, 16, 22, 29):
+        cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
+            xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
+            inv_dim=1.0 / c, norm_eps=norm.eps)
+    grid = mesh_device.compute_with_storage_grid_size()
+    for name, fn in cases.items():
+        for _ in range(2):
+            outs = fn()
+        ttnn.synchronize_device(mesh_device)
+        del outs
+        t0 = time.perf_counter()
+        for _ in range(20):
+            outs = fn()
+            del outs
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"MHC SPEED {name}: {(time.perf_counter() - t0) / 20 * 1e6:.1f} us per call (grid {grid.x}x{grid.y})")
 
 
 @GALAXY

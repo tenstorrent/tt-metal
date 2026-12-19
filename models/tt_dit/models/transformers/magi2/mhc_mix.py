@@ -116,6 +116,7 @@ _PROGRAMS: dict[tuple, tuple] = {}
 
 F32_TILE_BYTES = TILE * TILE * 4
 SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT = 0, 1, 2, 3, 4, 16
+SK_BATCH = 4  # Sinkhorn units through the steps together
 
 
 def _cores_range(off: int, count: int, grid) -> ttnn.CoreRangeSet:
@@ -144,7 +145,7 @@ def _split_defines(units: int, ncores: int, off: int, grid) -> tuple[ttnn.CoreRa
 
 def _sk_build(device, T, io, iters, eps, split, row_max=False):
     """The Sinkhorn kernels of mhc_mix_sk on `split` = (ncores, first core), cached. Work units are half token-tiles
-    (16 rows, SFPU ops on one face). row_max: the reader makes the row maxima (io's mx slot is unused)."""
+    (16 rows, SFPU ops on one face), SK_BATCH of them per pass through the steps. row_max: the reader makes the row maxima (io's mx slot is unused)."""
     m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
     key = (
         ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + tuple(split)
@@ -162,14 +163,16 @@ def _sk_build(device, T, io, iters, eps, split, row_max=False):
                                      format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype,
                                                                                  page_size=page)])  # fmt: skip
 
-        cbs = [cb(SK_IN_MM, 2), cb(SK_IN_CP, 2), cb(SK_K, 2), cb(SK_A_MM, 2), cb(SK_A_CP, 2),
-               cb(SK_OUT, 2, ttnn.bfloat16, BF16_TILE_BYTES)]  # fmt: skip
+        na = max(2, SK_BATCH)
+        cbs = [cb(SK_IN_MM, 2), cb(SK_IN_CP, 2), cb(SK_K, 2), cb(SK_A_MM, na), cb(SK_A_CP, na),
+               cb(SK_OUT, 2 * SK_BATCH, ttnn.bfloat16, BF16_TILE_BYTES)]  # fmt: skip
         reader_ct = [SK_IN_MM, SK_IN_CP, SK_K]
         for t in (m, col_sum, row_sum):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [SK_OUT] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        compute_ct = [SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT, 2 * iters, f32_bits(eps)]
+        compute_ct = [SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT, 2 * iters, f32_bits(eps), SK_BATCH]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        compute_cfg.dst_full_sync_en = True  # 2 fp32 dest tiles per unit of a batch
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for index in (SK_IN_CP, SK_A_CP, SK_IN_MM):
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32

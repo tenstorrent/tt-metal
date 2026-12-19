@@ -8,7 +8,8 @@
 //     m = m / (s + eps)      (fp32 SFPU add and divide, m copied to dest exactly, as ttnn.add / ttnn.divide)
 // m lives in two fp32 CBs written together: *_MM feeds the matmul, *_CP the unpack-to-dest copy (fp32 exact).
 // The reader's CBs (IN_*: logits and row maxima) feed logits_to_m, which writes this kernel's own CBs (A_*) for the
-// steps; the last step packs to OUT.
+// steps; the last step packs to OUT. BATCH units go through the steps together (one dest acquire and one pack per
+// step for all of them: 2 dest tiles per unit, full sync); the per-tile ops are unchanged.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -39,6 +40,8 @@ constexpr uint32_t CB_A_CP = get_compile_time_arg_val(4);
 constexpr uint32_t CB_OUT = get_compile_time_arg_val(5);
 constexpr uint32_t STEPS = get_compile_time_arg_val(6);  // 2 * iterations
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(7);
+constexpr uint32_t BATCH = get_compile_time_arg_val(8);
+static_assert(BATCH >= 1 && 2 * BATCH <= 8, "2 dest tiles per unit");
 
 constexpr uint32_t D_M = 0, D_S = 1;
 
@@ -60,35 +63,57 @@ FORCE_INLINE void div_vm(uint32_t a, uint32_t b, uint32_t o) {
         SK_VM)));
 }
 
-FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t out_a, uint32_t out_b) {
-    CircularBuffer cbmm(in_mm), cbcp(in_cp), cba(out_a), cbb(out_b);
-    cbmm.wait_front(1);
-    cbcp.wait_front(1);
+// one step for the nb units at the CB fronts: unit b in dest 2b (m) / 2b + 1 (sums)
+FORCE_INLINE void step(uint32_t nb, uint32_t k_tile, bool last) {
+    CircularBuffer cbmm(CB_A_MM), cbcp(CB_A_CP), cbo(CB_OUT);
+    cbmm.wait_front(nb);
+    cbcp.wait_front(nb);
     tile_regs_acquire();
-    matmul_init(in_mm, CB_K);
-    matmul_tiles(in_mm, CB_K, 0, k_tile, D_S);
-    copy_init(in_cp);
-    copy_tile(in_cp, 0, D_M);
+    matmul_init(CB_A_MM, CB_K);
+    for (uint32_t b = 0; b < nb; ++b) {
+        matmul_tiles(CB_A_MM, CB_K, b, k_tile, 2 * b + D_S);
+    }
+    copy_init(CB_A_CP);
+    for (uint32_t b = 0; b < nb; ++b) {
+        copy_tile(CB_A_CP, b, 2 * b + D_M);
+    }
     binop_with_scalar_tile_init();
-    add_unary_tile(D_S, EPS_BITS, SK_VM);
+    for (uint32_t b = 0; b < nb; ++b) {
+        add_unary_tile(2 * b + D_S, EPS_BITS, SK_VM);
+    }
     div_binary_tile_init();
-    div_vm(D_M, D_S, D_M);
-    if (out_a == CB_OUT) {  // the last step: rounded to bf16 in dest (as ttnn.typecast), packed to the bf16 output
+    for (uint32_t b = 0; b < nb; ++b) {
+        div_vm(2 * b + D_M, 2 * b + D_S, 2 * b + D_M);
+    }
+    if (last) {  // the last step: rounded to bf16 in dest (as ttnn.typecast), packed to the bf16 output
         typecast_tile_init<F32, BF16>();
-        typecast_tile<F32, BF16>(D_M);
+        for (uint32_t b = 0; b < nb; ++b) {
+            typecast_tile<F32, BF16>(2 * b + D_M);
+        }
     }
     tile_regs_commit();
-    cbmm.pop_front(1);
-    cbcp.pop_front(1);
+    cbmm.pop_front(nb);
+    cbcp.pop_front(nb);
     tile_regs_wait();
-    cba.reserve_back(1);
-    pack_reconfig_data_format(out_a);
-    pack_tile(D_M, out_a);
-    cba.push_back(1);
-    if (out_b != out_a) {
-        cbb.reserve_back(1);
-        pack_tile(D_M, out_b);
-        cbb.push_back(1);
+    if (last) {
+        cbo.reserve_back(nb);
+        pack_reconfig_data_format(CB_OUT);
+        for (uint32_t b = 0; b < nb; ++b) {
+            pack_tile(2 * b + D_M, CB_OUT);
+        }
+        cbo.push_back(nb);
+    } else {
+        cbmm.reserve_back(nb);
+        cbcp.reserve_back(nb);
+        pack_reconfig_data_format(CB_A_MM);
+        for (uint32_t b = 0; b < nb; ++b) {
+            pack_tile(2 * b + D_M, CB_A_MM);
+        }
+        for (uint32_t b = 0; b < nb; ++b) {
+            pack_tile(2 * b + D_M, CB_A_CP);
+        }
+        cbmm.push_back(nb);
+        cbcp.push_back(nb);
     }
     tile_regs_release();
 }
@@ -137,14 +162,13 @@ void kernel_main() {
     const uint32_t count = core_work().count;
     CircularBuffer cbk(CB_K);
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
-    for (uint32_t t = 0; t < count; ++t) {
-        logits_to_m();
+    for (uint32_t t = 0; t < count; t += BATCH) {
+        const uint32_t nb = count - t < BATCH ? count - t : BATCH;
+        for (uint32_t b = 0; b < nb; ++b) {
+            logits_to_m();
+        }
         for (uint32_t k = 0; k < STEPS; ++k) {
-            if (k + 1 == STEPS) {
-                step(CB_A_MM, CB_A_CP, k & 1, CB_OUT, CB_OUT);
-            } else {
-                step(CB_A_MM, CB_A_CP, k & 1, CB_A_MM, CB_A_CP);
-            }
+            step(nb, k & 1, k + 1 == STEPS);
         }
     }
     cbk.pop_front(2);
