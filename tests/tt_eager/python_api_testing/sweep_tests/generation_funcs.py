@@ -784,7 +784,7 @@ def gen_reshape_args(
             break
 
 
-def gen_split_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True):
+def gen_split_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True, coregrid=[]):
     for input_info in gen_dtype_layout_device(
         input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=do_sanitize_args
     ):
@@ -949,7 +949,8 @@ def gen_unpad_args(
             if input_info["layout"][0] == ttnn.ROW_MAJOR_LAYOUT:
                 output_tensor_start = [0, 0, 0, 0]
                 output_tensor_end = [
-                    random.randrange(output_tensor_start[i] + 1, input_shapes[0][i], 1) for i in range(4)
+                    random.randrange(output_tensor_start[i] + 1, max(input_shapes[0][i], output_tensor_start[i] + 2))
+                    for i in range(4)
                 ]
                 if output_tensor_end[-1] % 2 != 0:
                     output_tensor_end[-1] += 1
@@ -962,7 +963,8 @@ def gen_unpad_args(
             elif input_info["layout"][0] == ttnn.TILE_LAYOUT:
                 output_tensor_start = [0, 0, 0, 0]
                 output_tensor_end = [
-                    random.randrange(output_tensor_start[i] + 1, input_shapes[0][i], 1) for i in range(4)
+                    random.randrange(output_tensor_start[i] + 1, max(input_shapes[0][i], output_tensor_start[i] + 2))
+                    for i in range(4)
                 ]
                 output_tensor_end[-2] = max(nearest_32(output_tensor_end[-2]), 32)
                 output_tensor_end[-1] = max(nearest_32(output_tensor_end[-1]), 32)
@@ -1690,7 +1692,7 @@ def gen_repeat_interleave_args(
         yield input_info
 
 
-def gen_glu_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True):
+def gen_glu_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True, coregrid=[]):
     for input_info in gen_dtype_layout_device(
         input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=do_sanitize_args
     ):
@@ -1702,7 +1704,7 @@ def gen_glu_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=Tr
             yield input_info
 
 
-def gen_dim_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True):
+def gen_dim_args(input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=True, coregrid=[]):
     for input_info in gen_dtype_layout_device(
         input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=do_sanitize_args
     ):
@@ -1913,7 +1915,15 @@ def gen_dim_args(
 
 
 def gen_repeat_args(
-    input_shapes, dtypes, layouts, mem_configs, low=-100, high=100, dtype=torch.bfloat16, do_sanitize_args=False
+    input_shapes,
+    dtypes,
+    layouts,
+    mem_configs,
+    low=-100,
+    high=100,
+    dtype=torch.bfloat16,
+    do_sanitize_args=False,
+    coregrid=[],
 ):
     for input_info in gen_scalar_args(
         input_shapes,
@@ -1945,6 +1955,7 @@ def gen_sharded_args(
     high=10,
     dtype=torch.int,
     do_sanitize_args=False,
+    coregrid=[],
 ):
     for input_info in gen_scalar_args(
         input_shapes, dtypes, layouts, mem_configs, "num_slices", 2, 10, dtype, do_sanitize_args=do_sanitize_args
@@ -1968,6 +1979,7 @@ def gen_three_scalar_args(
     high2=100,
     dtype=torch.bfloat16,
     do_sanitize_args=True,
+    coregrid=[],
 ):
     for input_info in gen_dtype_layout_device(
         input_shapes, dtypes, layouts, mem_configs, do_sanitize_args=do_sanitize_args
