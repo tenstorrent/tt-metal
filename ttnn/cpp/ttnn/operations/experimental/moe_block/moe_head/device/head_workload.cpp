@@ -284,9 +284,10 @@ void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_des
              {"x0", owners(sizing.family0_columns)},
              {"x1", owners(sizing.family1_columns)},
              {"h", kernel_lib_host::McastRotatingSenderConfig{}}}) {
+        // Not enough free semaphore ids for a signal source per channel.
         kernel_lib_host::Mcast mcast(
             *model.mesh,
-            kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true},
+            kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true, .rotating_signal_source = false},
             engine_rectangle,
             sizing.engine_columns,
             sender_config);

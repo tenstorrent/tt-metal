@@ -27,7 +27,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 FORCE_INLINE SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -36,10 +37,12 @@ FORCE_INLINE SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::SenderPipeImpl(const Noc& noc, const SenderRuntimeArgumentsFor<MAX_RECTS>& runtime_args) :
+    MAX_RECTS,
+    SignalSourceBinding>::SenderPipeImpl(const Noc& noc, const SenderRuntimeArgumentsFor<MAX_RECTS>& runtime_args) :
     noc_(noc),
     data_ready_(detail::make_mcast_semaphore<DataReadyBinding{}>()),
     consumer_ready_(detail::make_mcast_semaphore<ConsumerReadyBinding{}>()),
+    signal_source_(detail::make_mcast_semaphore<SignalSourceBinding{}>()),
     args_(runtime_args) {
     ASSERT(noc_.get_noc_id() == NOC_ID);
     ASSERT(args_.num_rectangles >= 1 && args_.num_rectangles <= MAX_RECTS);
@@ -62,7 +65,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -72,7 +76,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
+    MAX_RECTS,
+    SignalSourceBinding>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     ASSERT(value >= VALID);
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         ASSERT(value == VALID);
@@ -112,7 +117,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 template <SenderMcastMode RECTANGLE_MCAST_MODE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -122,7 +128,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SignalSourceBinding>::
     send_rectangle_(
         const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     if constexpr (RECTANGLE_MCAST_MODE == SenderMcastMode::Unknown) {
@@ -158,7 +165,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -168,7 +176,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send_signal(uint32_t value) {
+    MAX_RECTS,
+    SignalSourceBinding>::send_signal(uint32_t value) {
     if constexpr (PRE_HANDSHAKE) {
         consumer_ready_.wait(args_.ack_count);
         consumer_ready_.set(0);
@@ -216,7 +225,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -225,7 +235,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SignalSourceBinding>::
     send_data_(
         const RectangleRuntimeArguments& rectangle,
         bool loopback,
@@ -261,7 +272,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -270,11 +282,23 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SignalSourceBinding>::
     signal_ready_(const RectangleRuntimeArguments& rectangle, bool loopback, uint32_t mcast_dests, uint32_t value) {
     const auto& r = rectangle.bounds;  // Already in routing order, prepared by the host.
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         data_ready_.inc_multicast(noc_, r.sx, r.sy, r.ex, r.ey, /*value=*/1, rectangle.remote_count);  // monotone +1
+    } else if constexpr (ROTATING_SENDER && !std::is_null_pointer_v<decltype(signal_source_)>) {
+        // Stays set: the next send waits for all receivers of this round before writing it again.
+        signal_source_.set(value);
+        value_landed(signal_source_.value());
+        if (loopback) {
+            signal_source_.template relay_multicast<NocOptions::MCAST_INCL_SRC>(
+                noc_, data_ready_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
+        } else {
+            signal_source_.template relay_multicast<NocOptions::DEFAULT>(
+                noc_, data_ready_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
+        }
     } else {
         // set_multicast broadcasts this core's own cell as the source, so write this round's value
         // first. A core that also receives on this cell leaves it INVALID after a receive, and a
@@ -300,7 +324,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -309,7 +334,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::settle_own_flag_(uint32_t value) {
+    MAX_RECTS,
+    SignalSourceBinding>::settle_own_flag_(uint32_t value) {
     if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
         data_ready_.set(INVALID);
     } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
@@ -325,7 +351,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -335,7 +362,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::fence_(bool loopback) {
+    MAX_RECTS,
+    SignalSourceBinding>::fence_(bool loopback) {
     // Loopback and local unicast copies require ACKED completion to protect the locally published
     // destination as well as the source lifetime, independent of SOURCE_GUARD.
     if (loopback) {
@@ -363,7 +391,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    typename SignalSourceBinding>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -372,7 +401,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    MAX_RECTS,
+    SignalSourceBinding>::local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
     // PRECONDITION: src_l1 != dst_l1 (send() owns that test, so it can pair the copy with its fence).
     // Issued on the write channel so it settles under the caller's / the pipe's own write accounting;
     // the completion wait belongs to send().

@@ -59,6 +59,7 @@ namespace detail {
 //   * ConsumerReadyBinding      — receiver-to-sender readiness semaphore id; required with PRE_HANDSHAKE.
 //   * DATA_READY_SIGNAL          — Flag (default) or Counter.
 //   * ROTATING_SENDER            — whether this core sends on some rounds and receives on others.
+//   * SignalSourceBinding       — optional flag source semaphore of a rotating Flag sender.
 // Semaphore arguments accept either legacy numeric IDs or native SemaphoreBindingToken values.
 // An unused readiness role accepts nullptr; no Semaphore is constructed for that role.
 template <
@@ -69,7 +70,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL = DataReadySignal::Flag,
     bool ROTATING_SENDER = false,
     SenderMcastMode SENDER_MCAST_MODE = SenderMcastMode::Unknown,
-    uint32_t MAX_RECTS = 1>
+    uint32_t MAX_RECTS = 1,
+    typename SignalSourceBinding = std::nullptr_t>
 class SenderPipeImpl {
     static_assert(MAX_RECTS >= 1 && MAX_RECTS <= MAX_MCAST_RECTANGLES, "Multicast supports one to three rectangles");
     static_assert(
@@ -121,6 +123,8 @@ private:
     Noc noc_;
     decltype(detail::make_mcast_semaphore<DataReadyBinding{}>()) data_ready_;
     decltype(detail::make_mcast_semaphore<ConsumerReadyBinding{}>()) consumer_ready_;
+    // Flag source of a rotating Flag sender. Never reset, so a late NoC read still sees the flag.
+    decltype(detail::make_mcast_semaphore<SignalSourceBinding{}>()) signal_source_;
     SenderRuntimeArgumentsFor<MAX_RECTS> args_;
     // Sender membership selects the payload fence even when src == dst skips a local write.
     bool loopback_ = false;
@@ -195,7 +199,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL = DataReadySignal::Flag,
     bool ROTATING_SENDER = false,
     SenderMcastMode SENDER_MCAST_MODE = SenderMcastMode::Unknown,
-    uint32_t MAX_RECTS = 1>
+    uint32_t MAX_RECTS = 1,
+    McastSemaphoreBinding SIGNAL_SOURCE_SEM_ID = UNUSED_SEM_ID>
 using SenderPipe = detail::SenderPipeImpl<
     NOC_ID,
     detail::McastSemaphoreToken<DATA_READY_SEM_ID>,
@@ -204,7 +209,8 @@ using SenderPipe = detail::SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>;
+    MAX_RECTS,
+    detail::McastSemaphoreToken<SIGNAL_SOURCE_SEM_ID>>;
 
 template <
     McastSemaphoreBinding DATA_READY_SEM_ID,

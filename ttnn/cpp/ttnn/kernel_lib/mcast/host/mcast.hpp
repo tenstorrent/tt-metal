@@ -102,6 +102,9 @@ struct McastConfig {
     std::optional<tt::tt_metal::CoreRangeSet> handshake_cores = std::nullopt;
     dataflow_kernel_lib::DataReadySignal data_ready = dataflow_kernel_lib::DataReadySignal::Flag;
     dataflow_kernel_lib::TransferMode irregular_receiver_set_mode = dataflow_kernel_lib::TransferMode::Multicast;
+    // Rotating Flag senders multicast the flag from a dedicated semaphore instead of data_ready, which the
+    // sender resets right after. Costs one semaphore id; set false if the program has none to spare.
+    bool rotating_signal_source = true;
 };
 
 // One in-group sender per receiver group, optionally staggered across groups.

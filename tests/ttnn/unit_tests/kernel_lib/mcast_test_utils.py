@@ -128,7 +128,7 @@ def inspect_mcast_ct(kernel, prefix="mcast"):
     fields["data_ready"] = take()
     if fields["flags"] & 1:
         fields["consumer_ready"] = take()
-    if (fields["flags"] >> 3) & 3:
+    if (fields["flags"] >> 3) & 3 or control & (1 << 22):
         fields["signal_source"] = take()
     if control & (1 << 18):
         fields["remote"] = take()

@@ -151,7 +151,7 @@ inline DecodedCompileTime decode_emitted_ct(const std::vector<uint32_t>& ct, uin
         if (m.mcast.flags & 1u) {
             result.semaphores[1] = next();
         }
-        if ((m.mcast.flags >> 3) & 3u) {
+        if (((m.mcast.flags >> 3) & 3u) || ((control >> 22) & 1u)) {
             result.semaphores[2] = next();
         }
     }
