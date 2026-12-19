@@ -2383,3 +2383,61 @@ IDs. In the 1797640911 T4096 setup add `--relay-skew --rank-window
 --team-refine --idle-bins` before the check name and `--paired-bins`
 after it for a matched bitwise output and cache comparison. A separate
 `--roll-six 16` check covers staggered adjacent projections.
+
+### Amortize relay credits across three blocks
+
+The estimate was 0.20 agent h plus 0.03 board h. The CPU model,
+implementation and checks took another 0.09 agent h from 07:18 to
+07:23 UTC on December 19. There are no board results for this option.
+
+At P811008 the longest shared stream has 266 blocks of 16 pages.
+With `--relay-depth 3` the loader can advance by up to fifteen blocks
+and needs only 89 acknowledgments per reader. Each existing slot
+counter now covers three consecutive blocks. The reader still receives
+the original one-block notifications, and all 16 readers vote after
+their last local read of every 48-page interval. One vote also covers
+a partial final interval. Reuse of its first block requires all
+sixteen prior votes, which cannot include a future vote because
+that block has yet to be published. The final release waits for
+the last interval just as it did for the last block.
+
+Before the next overwrite the four other intervals span 192 pages
+instead of 64. This covers 15 pages of skew at the checkpoints and
+the outstanding six-page reads. The 240 common pilot pages occupy
+five complete intervals. The fast-pull address table's original
+240-page period also covers all fifteen physical blocks and the
+same six-page rotation. Payload, score and threshold order are
+unchanged.
+
+SUMS starts at its original address. It grows from 16 to 48 FP32
+tiles on 96 readers and six loaders. The extra 128 KiB covers ten
+more 8192-byte slots while keeping both eight-tile sums and 32-tile
+BF16 input groups for the following projection aligned. Peak mocked
+CB bytes were 870400 with ordinary score buffering and 980992 with
+lead 24. At lead 96 the upper bound was 1275904 before code and
+runtime reservations. Prefer lead 24 for the combined trial.
+
+With five counters in both cases, the P811008 event model projected
+an incremental saving of 0.09 µs/query at 695 cycles/page and 0.22
+at 504. On top of lead 24 and background histograms, it projected
+0.07 and 0.23 respectively. The combined projected savings over
+the baseline for each modeled speed were 0.66 and 0.64. A higher
+relay latency, NoC congestion or a different memory layout can
+change the result. The alternative remains opt-in.
+
+Nine UBSan sweeps with mock DMA, randomized interleaving, reordered
+transactions and the actual relay code processed 9198 schedules,
+155284032 deliveries and 3460320 credits including registration.
+They checked the reads at every reuse, partial intervals, final
+release and restored tables. Variants covered 32, 64 and 128-key
+blocks, pilot sharing, skew and fast pulls. Six additional progress
+sweeps exercised lead 24, 48 and 96. Descriptor comparisons covered
+3456 rank programs and 288 rolling projection cases. Twenty synthetic
+Blackhole builds checked reader and loader combinations. Six more
+checked the combined histogram and deeper relay.
+
+Add `--relay-depth 3` to the 1797652907 expanded replay and require
+exact heads and IDs. In the 1797640911 T4096 setup add `--relay-skew
+--rank-window --team-refine --relay-depth 3` before the check name
+and `--paired-depth` after it. Compare output and cache bytes.
+Also run a separate `--roll-six 16` to exercise the W2 input alias.

@@ -166,6 +166,7 @@ def bind(
     flow_ring=False,
     dual_ring=False,
     relay_ring=False,
+    relay_depth=1,
     peer_signals=False,
     twin_score=False,
     twin_pack=False,
@@ -278,7 +279,8 @@ def bind(
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
-    if quick_pull or short_packet or score_ahead:
+    if quick_pull or short_packet or score_ahead or relay_depth != 1:
+        assert relay_depth in (1, 3)
         assert mask_pairs and peer_signals and lookahead and prefetch_index
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert not (relay_pilot or retained_pairs or share_startup or paired)
@@ -603,7 +605,8 @@ def bind(
         assert not (dual_ring or relay_pilot)
     if has_down:
         # Fresh FIFO counters for W2 on retired loaders. Storage is
-        # unchanged. In order: 32 input, 48 weight, 192 tiled, 16 output.
+        # shared with these allocations. In order: 32 or 96 input,
+        # 48 weight, 192 tiled, 16 output.
         for src, alias in ((20, 48), (39, 49), (40, 50), (9, 51)):
             aliases.setdefault(src, []).append(alias)
 
@@ -678,7 +681,9 @@ def bind(
         # Keep the ID exchange CB first, with one common base address.
         cb(9, 4 * (slots + local_rows if own_queries else max(ranks, cluster // shards))),
         # The multicast sources and destinations use identical L1 offsets.
-        *([cb(20, 16, True)] if multicast_index else []),
+        # A credit may cover three adjacent blocks. Keep SUMS a
+        # multiple of 16 FP32 tiles for the 32-tile BF16 W2 alias.
+        *([cb(20, 16 * relay_depth, True)] if multicast_index else []),
         cb(0, 1),
         cb(1, temp_tiles),
         cb(2, 4),
@@ -1137,6 +1142,8 @@ def bind(
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":
             defines.append(("NEMO_TWIN_PACK", "1"))
+        if relay_depth != 1 and name in ("read.cpp", "multicast.cpp"):
+            defines.append(("NEMO_RELAY_DEPTH", str(relay_depth)))
         if score_ahead and name == "read.cpp":
             defines.append(("NEMO_SCORE_AHEAD", str(score_ahead)))
         if quick_pull and name == "read.cpp":

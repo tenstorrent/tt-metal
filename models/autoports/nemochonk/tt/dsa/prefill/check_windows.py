@@ -124,6 +124,7 @@ def check(mesh, ckpt, args):
             pair.stage.flow_ring = False
             pair.stage.dual_ring = False
             pair.stage.relay_ring = False
+            pair.stage.relay_depth = 1
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -228,6 +229,9 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False)]
+    if args.paired_depth:
+        with patch.object(DSA, "relay_depth", 1):
+            sibling.append(setup(rows, False))
     if args.paired_kv_phase:
         assert not kv_format.KV_PHASE
         with patch.object(kv_format, "KV_PHASE", True):
@@ -319,6 +323,7 @@ def check(mesh, ckpt, args):
                 or args.paired_ahead
                 or args.paired_bins
                 or args.paired_kv_phase
+                or args.paired_depth
                 or args.paired_fold
             ):
                 assert len(values) == 4 and all(
@@ -370,6 +375,7 @@ def check(mesh, ckpt, args):
                             or args.paired_ahead
                             or args.paired_bins
                             or args.paired_kv_phase
+                            or args.paired_depth
                             or args.paired_fold
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
@@ -421,6 +427,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_depth:
+                tests.append(("single-block credits", rows))
             elif args.paired_kv_phase:
                 tests.append(("KV phase", rows))
             elif args.paired_ahead:
@@ -529,7 +537,22 @@ def main():
     p.add_argument("--paired-ahead", action="store_true", help="Time the reader with and without --score-ahead")
     p.add_argument("--paired-kv-phase", action="store_true", help="Compare ordinary and page-dependent BF16 KV banks")
     p.add_argument("--paired-bins", action="store_true", help="Time the cutoff with and without --idle-bins")
+    p.add_argument("--paired-depth", action="store_true", help="Time three-block credits beside single-block credits")
     args = p.parse_args()
+    if args.paired_depth and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.mask_pairs
+        or DSA.long_shards != 6
+        or DSA.relay_depth != 3
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_depth")
+    ):
+        p.error("--paired-depth requires --relay-depth 3 on six-shard BF16 T4096 without other probes")
     if args.paired_kv_phase and (
         args.compressed
         or args.parts

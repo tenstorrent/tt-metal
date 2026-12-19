@@ -109,6 +109,7 @@ class DSA:
     flow_ring = False
     dual_ring = False
     relay_ring = False
+    relay_depth = 1
     peer_signals = False
     twin_score = False
     twin_pack = False
@@ -327,6 +328,7 @@ class DSA:
                     flow_ring=self.flow_ring,
                     dual_ring=self.dual_ring,
                     relay_ring=self.relay_ring,
+                    relay_depth=self.relay_depth,
                     peer_signals=self.peer_signals,
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,

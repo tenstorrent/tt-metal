@@ -10,14 +10,26 @@ namespace pf::relay {
 // key page in every generation. All readers keep their own RING_INPUT.
 constexpr uint32_t PAGE = 8192, OFFSET = 3 * PAGE, SLOTS = 5;
 static_assert(RING_PAIRS == 3 && READERS == 16 && SHARDS == 6);
+#ifdef NEMO_RELAY_DEPTH
+constexpr uint32_t BLOCKS_PER_CREDIT = NEMO_RELAY_DEPTH;
+static_assert(BLOCKS_PER_CREDIT == 3);
+#else
+constexpr uint32_t BLOCKS_PER_CREDIT = 1;
+#endif
+// Keep one generation counter per group of consecutive blocks.
+// The payload remains one 8192-byte page on each of 16 readers.
+constexpr uint32_t CAPACITY = SLOTS * BLOCKS_PER_CREDIT;
+constexpr uint32_t INTERVAL = READERS * BLOCKS_PER_CREDIT;
 static_assert(OFFSET + SLOTS * PAGE == 16 * 4096);
+static_assert(OFFSET + CAPACITY * PAGE == (BLOCKS_PER_CREDIT == 1 ? 8 : 18) * PAGE);
+static_assert(OFFSET + CAPACITY * PAGE <= 16 * 4096 * BLOCKS_PER_CREDIT);
 static_assert(ring::SUFFIX + (TOKENS / ring::BLOCK + 4) * 4 <= OFFSET);
 // A six-page read can cross one watermark, by at most four pages
 // because both extents are even. The 64-page lead covers this skew,
 // 15 pages between query groups and two pages of score lookahead.
 static_assert((SLOTS - 1) * READERS >= 15 + 2 + 2 * ring::PAGES);
-constexpr uint32_t slot(uint32_t block) { return block % SLOTS; }
-constexpr uint32_t credit(uint32_t block) { return ARRIVED - SLOTS + slot(block); }
+constexpr uint32_t slot(uint32_t block) { return block % CAPACITY; }
+constexpr uint32_t credit(uint32_t block) { return ARRIVED - SLOTS + slot(block) / BLOCKS_PER_CREDIT; }
 constexpr uint32_t blocks(uint32_t pages) { return (pages + READERS - 1) / READERS; }
 static_assert(credit(0) > METADATA_READY && ARRIVED < REGISTER);
 inline uint32_t staging(uint32_t block) { return get_read_ptr(SUMS) + OFFSET + PAGE * slot(block); }
@@ -53,8 +65,10 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
 #ifdef SCAN_EVENTS
         const auto have = ring::now();
 #endif
-        if (block >= SLOTS) {
-            noc_semaphore_wait(words(get_semaphore(credit(block))), block / SLOTS * READERS);
+        if (block >= CAPACITY && !(block % BLOCKS_PER_CREDIT)) {
+            // One vote per reader proves all reads of every block
+            // sharing this counter completed in the prior generation.
+            noc_semaphore_wait(words(get_semaphore(credit(block))), block / CAPACITY * READERS);
         }
 #ifdef SCAN_EVENTS
         const auto released = ring::now();
@@ -97,7 +111,7 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
     // including the partial block. Release SUMS independently of table
     // restoration. No reader needs this signal to finish its scan.
     const auto last = groups - 1;
-    noc_semaphore_wait(words(get_semaphore(credit(last))), (last / SLOTS + 1) * READERS);
+    noc_semaphore_wait(words(get_semaphore(credit(last))), (last / CAPACITY + 1) * READERS);
     notify(groups + 1);
     noc_async_write_barrier();
     noc_semaphore_wait(words(get_semaphore(REGISTER)), 2 * READERS);
@@ -113,8 +127,8 @@ constexpr uint32_t tag(uint32_t page) { return 1 + (page / ring::PAGES) % 2; }
 
 #ifdef NEMO_QUICK_PULL
 namespace quick {
-// The placement repeats after 16 readers x five generations. Restore
-// the request rotation as well: lcm(80, 6) = 240. The source route
+// The placement repeats every 80 or 240 pages. Restore the
+// six-page request rotation as well in 240 pages. The source route
 // remains a full NoC address for the reader's configured network.
 constexpr uint32_t START = 20 * 1024;
 constexpr uint32_t PERIOD = 240;
@@ -122,6 +136,7 @@ constexpr uint32_t WIDTH = 3;
 constexpr uint32_t MINIMUM = 4 * PERIOD;
 static_assert(ring::PAGES == 6 && READERS == 16 && SLOTS == 5);
 static_assert(PERIOD % (READERS * SLOTS) == 0 && PERIOD % ring::PAGES == 0);
+static_assert(PERIOD % (READERS * CAPACITY) == 0 && PERIOD % ring::PAGES == 0);
 static_assert(ring::SUFFIX + (TOKENS / ring::BLOCK + 4) * 4 <= START);
 static_assert(START + PERIOD * WIDTH * sizeof(uint32_t) <= OFFSET);
 static_assert(PAGE <= NOC_MAX_BURST_SIZE);
@@ -223,6 +238,7 @@ constexpr uint32_t GROUP = 8;
 static_assert(GROUP * 2 == READERS && SLOTS == 5 && PAGE <= NOC_MAX_BURST_SIZE);
 static_assert(2 * GROUP * PAGE == 64 * 2048 && TOKENS == EPOCH);
 static_assert((8192 - TOKENS) % (32 * READERS) == 0 && SAMPLE_THRESHOLD == 4);
+static_assert((8192 - TOKENS) % (32 * INTERVAL) == 0 && SAMPLE_THRESHOLD == 4);
 
 template <class Fetch, class Credit>
 inline void feed(uint32_t id, SharedStream stream, uint32_t k, bool publish, Fetch& fetch, Credit& acknowledge) {
@@ -246,7 +262,7 @@ inline void feed(uint32_t id, SharedStream stream, uint32_t k, bool publish, Fet
     if (publish) {
         noc_async_read_barrier();
         cb_push_back(PILOT_RING, GROUP * 4);
-        if ((first + GROUP) % READERS == 0) {
+        if ((first + GROUP) % INTERVAL == 0) {
             acknowledge(credit(block));
         }
         return;
@@ -316,14 +332,14 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
 #endif
     cb_push_back(RING_INPUT, 4 * n);
     const auto next = page + n;
-    const auto block = page / READERS;
-    if (next / READERS != block || next == total) {
-        acknowledge(credit(block));
+    const auto epoch = page / INTERVAL;
+    if (next / INTERVAL != epoch || next == total) {
+        acknowledge(credit(epoch * BLOCKS_PER_CREDIT));
     }
     if (next == total) {
-        // The final six-page read may finish two blocks.
-        if ((next - 1) / READERS != block) {
-            acknowledge(credit(block + 1));
+        // A final read straddling a credit boundary retires both.
+        if ((next - 1) / INTERVAL != epoch) {
+            acknowledge(credit((epoch + 1) * BLOCKS_PER_CREDIT));
         }
     }
 #ifdef RELAY_PREFETCH
