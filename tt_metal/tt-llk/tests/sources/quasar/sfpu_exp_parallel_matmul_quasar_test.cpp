@@ -115,6 +115,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks   = RT_DIM / rt_block;
     const std::uint32_t num_sections = LOOP_FACTOR * num_blocks;
 
+    // The math thread keeps main's init order: the Dest dvalid setup (harness code, not startup work) runs before the hw configure.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+    {
+        set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
+    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
@@ -122,10 +127,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-            set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
-        }
 
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
             static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), CT_DIM, rt_block);
