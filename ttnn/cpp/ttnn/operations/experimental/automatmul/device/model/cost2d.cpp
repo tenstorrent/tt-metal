@@ -6671,7 +6671,6 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     struct In1 {
                         double iss = 0.0, blk = 0.0, first = 0.0;  // us: the reader's period, with the link, the first block
                         double dt = 0.0;                           // cycles: the slowest door's page time (SPM6)
-                        bool sat = false;  // DOOR5: a door backlogged (its blocks in flight past the MVA knee)
                     };
                     auto in1_at = [&](int64_t Av, double zx, double wpb) {
                         In1 r;
@@ -6692,13 +6691,6 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                 const double S = pat.parts[size_t(b)] * double(conc);
                                 const double dt = sp_dt / sp_door_share(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0);
                                 iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1, wpb * sp_wdt, zx));
-                                // DOOR5: the door's closed cycle (sp_door_period: N = S a blocks, service D, delay Z) is
-                                // past its knee N* = (Z + D) / D: requests queue at the door
-                                {
-                                    const double Dd = pat.blk[size_t(b)] * dt + wpb * sp_wdt;
-                                    const double Zd = std::max(0.0, sp_rt - dt) + loop1 + zx;
-                                    r.sat = r.sat || double(std::max<int64_t>(1, int64_t(std::llround(S * ahead)))) * Dd >= Zd + Dd;
-                                }
                                 first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * S * dt);
                                 r.dt = std::max(r.dt, dt);
                             }
@@ -6757,15 +6749,14 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // read per bank written
                     // DOOR5 (DESIGN 2.90): the row-balanced ranks. A DRAM reader's share of a backlogged door falls with its
                     // row's rank below the grid's top row (sparse_row_rate), so with uniform ranks the low rows' groups
-                    // finish last at their own pace with the doors under-used. The balanced program gives each group
-                    // ranks in proportion to its row's rate (sparse_rank_masks): every group then drains with the doors,
-                    // the door-shared work at the mean items a group A / G, each group's own path at its own items (the
-                    // most a group gets). The uniform price below has no such tail (each core at the doors' fair share),
-                    // so it is the uniform program's lower bound: the balanced program is taken when its price is no
-                    // higher at every priced count (it moves no work onto a binding own path), the groups span rows
-                    // (at most 32 groups), the weight is in DRAM, a core has more than one block, and a door is
-                    // backlogged at A (In1::sat: the gradient needs a queue). SP_FORCE's bal overrides the rule.
-                    const SparseRankMasks bmask = (!kw.l1b && spf.bal != 0 && nb * q > 1)
+                    // finish last. The balanced program gives each group ranks in proportion to its row's rate
+                    // (sparse_rank_masks), priced as the door-shared work at the mean items a group A / G and each
+                    // group's own path at the most items a group gets. NOT a default (Galaxy 296779, DESIGN 2.90): the
+                    // rows then end together, but the call gains only 2-3 % where the doors bind (the doors' aggregate,
+                    // not the low rows' tail, sets the time) and loses up to 8 % elsewhere; only SP_FORCE's bal = 1
+                    // plans it (A / B), where the groups span rows (<= 32 groups), the weight is in DRAM and a core has
+                    // more than one block.
+                    const SparseRankMasks bmask = (!kw.l1b && spf.bal == 1 && nb * q > 1)
                                                       ? sparse_rank_masks(sparse_group_rates(uint32_t(s), uint32_t(G), grid.first, mc != 0))
                                                       : SparseRankMasks{};
                     auto items_max = [&](int64_t Av) {
@@ -6780,7 +6771,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
                         return io.dout && qv > 0 ? double((qv + zqv) * Mt * pcn) * sp.out_share / double(qv * nb) : 0.0;
                     };
-                    const bool bal_ok = bmask.P > 0 && (spf.bal == 1 || in1_at(A, xb / double(nb), wpb_at(A)).sat);
+                    const bool bal_ok = bmask.P > 0;
                     // the price at Av active items (the rest zero-filled when the output is expanded)
                     auto price = [&](int64_t Av, bool bal) {
                         const int64_t Zv = sp.zero_fill ? T - Av : 0;
@@ -6868,17 +6859,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         pv.push_back(price(Av, false));
                     }
                     bool bal = false;
-                    if (bal_ok) {  // DOOR5: the balanced program where it costs nothing (or forced)
+                    if (bal_ok) {  // DOOR5: the balanced program (forced)
                         std::vector<double> pb;
-                        bool le = true;
                         for (size_t i = 0; i < Avs.size(); ++i) {
                             pb.push_back(price(Avs[i], true));
-                            le = le && pb.back() <= pv[i];
                         }
-                        if (le || spf.bal == 1) {
-                            bal = true;
-                            pv = std::move(pb);
-                        }
+                        bal = true;
+                        pv = std::move(pb);
                     }
                     const double t = pv.back();  // the price at A (every item when nnz is unknown)
                     {

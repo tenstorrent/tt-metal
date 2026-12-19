@@ -14494,19 +14494,34 @@ Branch `tcheda/automatmul-door5` (cut from tcheda/automatmul-int-j 721c3c33cab).
   placement, sparse_core). sparse_rank_masks: 32 positions apportioned by rate (largest remainder, at least one each),
   laid out in smooth weighted round-robin order, so any prefix of a period is near proportional (a small active count
   goes to the fast rows first). Uniform when the groups sit on one row or G > 32.
-- **Pricing and the pick (plan_sparse).** The balanced program's time is the doors' total work at their aggregate rate
-  (the sum of the row rates is the doors' capacity when they are backlogged): the door-shared terms at the mean items a
-  group (A / G), each group's own path (its loop, compute, item boundary, output) at the most items a group gets. The
-  uniform price has no tail (every core at the doors' fair share), so it is the uniform program's lower bound; the
-  balanced program is taken when its price is no higher at every priced count, the groups span rows, the weight is in
-  DRAM, a core has more than one block, and a door is past its MVA knee at A (N D >= Z + D, In1::sat). Debug hook
-  SP_FORCE's 8th field bal (0 / 1) forces it.
-- **Offline gates (vs int-j).** Dense 0 / 332 and 0 / 498 moved, deterministic, 551 accuracy identical, krn audit
-  0 / 830 exposed fabric off and on, sparse krn audit 0 / 72 fabric off and on; plan + build + audit <= 0.086 s a sparse
-  case (int-j 0.058). Sparse picks: 39 of 78 audit cases balanced, 28 of them with a moved (pcn, G, ibw, res, mc) (the
-  mean-items door term rewards a G that does not divide A); the reported price 0.961-1.006 of int-j's pick's (a
-  higher one: the nnz=None minimax-regret rule's choice).
-- **Device (Galaxy job, pending).** See §4 DOOR5-1.
+- **Pricing (plan_sparse).** The balanced program's time is the doors' total work at their aggregate rate (the sum of
+  the row rates is the doors' capacity when they are backlogged): the door-shared terms at the mean items a group
+  (A / G), each group's own path (its loop, compute, item boundary, output) at the most items a group gets. Debug hook
+  SP_FORCE's 8th field bal = 1 plans it (where the groups span rows, G <= 32, the weight is in DRAM, a core has more
+  than one block); otherwise the uniform ranks, priced and picked exactly as int-j (all 78 audit picks and prices
+  identical).
+- **Device (Galaxy 296779, bh-glx-110-a09u20, tree 00f1411899a with the balanced program as the planner's default
+  where its price was no higher: 39 / 78 audit cases).** sparse tests 150 passed / 1 skipped plain and FABRIC_BIT=1 (one
+  process each); race 6 cases x 100 k producer calls, both consumer NoCs, comparator check 1, 0 bad, plain and FAB
+  (sp_b / sp_a / sp_idx / sp_cap planned balanced, sp_cap the compact output's rank_of). ABBA balanced / uniform on the
+  same pick (bal / unb): dshn (int-j's 4:8:2:1:1) 288.1 / 294.4 us (0.979), door5's sp2_dsh 4:6:2 0.969, sp2_dsh_a
+  0.976, sp2_ttr_a 15:7:1 0.883 (67.5 vs int-j's 15:11:1 68.3), sp3_small_a / t16 0.974 / 0.979; but sp2_th16 / th16_bf8
+  / th1 / th4_idx / q36_gu_dnone / gpt_dn_d / glx_th16 1.03-1.08 and rowp rpc 1.063, rpa 1.008. Zones (dshn, kernel end
+  per row, k cycles, mean): uniform y2 379 ... y5 313, y6 272, y7 245, y8 210, y9 171, max 403; balanced y2 364, y3 371,
+  y4 339, y5 254, y6 336, y7 333, y8 360, y9 352, max 392. The rows now end together, yet the call gains 3 %: the
+  doors' aggregate (131 k pages in ~390 k cycles, 0.335 pages / cycle, 0.82 of the priced 8 / 19.4) sets the time, not
+  the low rows' tail. The gradient is how a saturated aggregate is shared, not lost capacity (DOOR4's "410 k vs a 308 k
+  median, up to ~20 %" read the median as the bound). Where the doors do not bind (pcn 2, ibw 1 plans) the top rows'
+  extra items lengthen their own path: up to +8 %.
+- **Decision.** The balanced program stays as a forced A / B variant (SP_FORCE bal = 1), not a default; the planner's
+  picks are int-j's. int-j's moved picks against the head's on this die (ABBA, same job): kol_idx_gu 1.084,
+  sp2_glx_dsh 1.117, sp3_small_b / glx_small 1.095 / 1.094, sp3_small_a 1.063, sp2_ttr_a 1.056, sp2_dsh 1.032,
+  th4_idx 1.025, th8_a 1.021, q36_gu_dnone 1.020; sp2_dsh_a 0.852, gpt_dn_d 0.737, g4_dn_d 0.927, glx_th16 0.746, th1
+  0.907 (all under tt, 0.21-0.83). Open: §4 DOOR5-1.
+- **Offline gates (vs int-j, the opt-in version).** Dense 0 / 332 and 0 / 498 moved, deterministic, 551 accuracy
+  identical, krn audit 0 / 830 exposed fabric off and on, sparse krn audit 0 / 72 fabric off and on, sparse picks and
+  prices 78 / 78 identical; plan + build + audit <= 0.09 s a sparse case. The default version (00f1411899a) balanced
+  39 / 78 audit picks, 28 with a moved (pcn, G, ibw, res, mc).
 
 ### 2.87 sparse_matmul with experts in 32x16 tiles, natively (SPM7-T16, 2026-12-18)
 
@@ -14918,6 +14933,13 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   Galaxy); measured 89.3 / 75.8 us (293319). Same cores, blocks and tiles per block a core; 1:1:3 has 4 items a group
   (2:2:3 2). SPM6's pick of 2:2:3 came from its per-item tail, which SPM7 replaced by the boundary; zones 293561
   prof_pd113 / prof_pd223 are captured, not analysed.
+- **DOOR5-1 (2026-12-19, §2.90): int-j's moved sparse picks lose 2-12 % to the head's on Galaxy, and it is not the
+  row tail.** Balancing the items by row (Galaxy 296779) ends the rows together but gains <= 3 % on door-bound plans:
+  the doors' delivered aggregate under the plan (dshn 0.335 pages / cycle, 0.82 of the priced 8 doors / 19.4 cycles) is
+  the time, and it differs by plan (the head's 4:4:8 mc on 4 rows 285 us against int-j's 4:8:2 mc on 8 rows 294 us,
+  same pages). Missing mechanism: the aggregate door rate as a function of the readers' placement (rows, mc, pages in
+  flight per door); probe: per-plan aggregate pages / cycle over the 295762 / 296779 zones. Small cells (sp3_small_*,
+  6-9 us) lose on a fixed per-call part, not the doors.
 - **SPM7-3 (2026-12-18, §2.86): three SPM5 / SPM6 moves lose 2-3 % to the head's pick in ABBA.** g4_gu_dec 2:2:4 (Galaxy),
   g4q_idx_dn 4:4:1, q36_gu_p512 4:8:1:1:1 (the table above). Zones (293561 prof_iq441 / iq222 / gd224 / gd124): the
   slowest cores are on rows 2-3 in every config (SP_RD, the landing wait), the configs differ by 2-6 % in kernel time.
