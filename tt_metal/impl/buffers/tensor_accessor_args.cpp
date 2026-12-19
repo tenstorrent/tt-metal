@@ -25,6 +25,7 @@ void append_sharded_args(
     const auto& shard_shape = buffer_distribution_spec.shard_shape_in_pages();
     const auto& bank_coords = buffer_distribution_spec.cores();
 
+    auto add_layout_flags = is_runtime && args_config.test(tensor_accessor::ArgConfig::RuntimeIsDram);
     auto add_rank = args_config.test(tensor_accessor::ArgConfig::RuntimeRank) == is_runtime;
     auto add_num_banks = args_config.test(tensor_accessor::ArgConfig::RuntimeNumBanks) == is_runtime;
     auto add_tensor_shape = args_config.test(tensor_accessor::ArgConfig::RuntimeTensorShape) == is_runtime;
@@ -35,8 +36,8 @@ void append_sharded_args(
     size_t n_banks = bank_coords.size();
     TT_FATAL(rank <= kMaxNumDimensions, "Rank must be less than or equal to {}", kMaxNumDimensions);
 
-    size_t n_args =
-        add_rank + add_num_banks + (rank * add_tensor_shape) + (rank * add_shard_shape) + (n_banks * add_bank_coords);
+    size_t n_args = add_layout_flags + add_rank + add_num_banks + (rank * add_tensor_shape) +
+                    (rank * add_shard_shape) + (n_banks * add_bank_coords);
     if (!is_runtime) {
         n_args += 2;  // +1 for args_config, +1 for aligned_page_size
     }
@@ -51,6 +52,8 @@ void append_sharded_args(
             aligned_page_size,
             std::numeric_limits<uint32_t>::max());
         args.push_back(static_cast<uint32_t>(aligned_page_size));
+    } else if (add_layout_flags) {
+        args.push_back(tensor_accessor::pack_runtime_layout_flags(/*is_sharded=*/true, buffer.is_dram()));
     }
 
     if (add_rank) {
@@ -108,6 +111,9 @@ void append_interleaved_args(
     const Buffer* buffer, tensor_accessor::ArgsConfig args_config, std::vector<uint32_t>& args, bool is_runtime) {
     if (!is_runtime) {
         args.push_back(args_config.raw());
+    } else if (args_config.test(tensor_accessor::ArgConfig::RuntimeIsDram)) {
+        args.push_back(
+            tensor_accessor::pack_runtime_layout_flags(/*is_sharded=*/false, buffer ? buffer->is_dram() : false));
     }
     // The aligned page size goes to exactly one of the two vectors: the compile-time args, or the common runtime args
     // under RuntimePageSize.
@@ -187,10 +193,13 @@ void TensorAccessorArgs::update_args_config() {
             !args_config_.test(tensor_accessor::ArgConfig::RuntimePageSize),
             "RuntimePageSize is not supported for a sharded buffer");
     } else {
-        // An interleaved buffer can take only its page size at runtime.
-        args_config_ = args_config_ & tensor_accessor::ArgConfig::RuntimePageSize;
+        // An interleaved buffer can take only its page size and/or DRAM/L1 flag at runtime.
+        args_config_ = (args_config_ & tensor_accessor::ArgConfig::RuntimePageSize) |
+                       (args_config_ & tensor_accessor::ArgConfig::RuntimeIsDram);
     }
-    args_config_.set(tensor_accessor::ArgConfig::IsDram, buffer_->is_dram());
+    if (!args_config_.test(tensor_accessor::ArgConfig::RuntimeIsDram)) {
+        args_config_.set(tensor_accessor::ArgConfig::IsDram, buffer_->is_dram());
+    }
 
     if (args_config_.test(tensor_accessor::ArgConfig::RuntimeRank)) {
         TT_FATAL(

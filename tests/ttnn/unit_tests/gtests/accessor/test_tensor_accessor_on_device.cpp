@@ -1447,3 +1447,79 @@ TEST_F(TensorAccessorArgsConstructorTests, MeshTensorConstructorEquivalentToMesh
     EXPECT_EQ(args_from_mesh_tensor.get_compile_time_args(), args_from_mesh_buffer.get_compile_time_args());
     EXPECT_EQ(args_from_mesh_tensor.get_common_runtime_args(), args_from_mesh_buffer.get_common_runtime_args());
 }
+
+TEST_F(TensorAccessorArgsConstructorTests, RuntimeIsDramInterleavedIdenticalCTAs) {
+    const tt::tt_metal::TensorSpec dram_spec(
+        tt::tt_metal::Shape{64, 64},
+        tt::tt_metal::TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)));
+    const tt::tt_metal::TensorSpec l1_spec(
+        tt::tt_metal::Shape{64, 64},
+        tt::tt_metal::TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)));
+
+    auto dram_tensor = MeshTensor::allocate_on_device(*mesh_device_, dram_spec);
+    auto l1_tensor = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+
+    // Legacy compile-time IsDram: CTAs differ, CRTAs empty.
+    const auto dram_static = TensorAccessorArgs(dram_tensor);
+    const auto l1_static = TensorAccessorArgs(l1_tensor);
+    EXPECT_NE(dram_static.get_compile_time_args(), l1_static.get_compile_time_args());
+    EXPECT_TRUE(dram_static.get_common_runtime_args().empty());
+    EXPECT_TRUE(l1_static.get_common_runtime_args().empty());
+
+    // Opt-in RuntimeIsDram: CTAs are identical (1 shared ELF), CRTAs carry DRAM vs L1 bit.
+    const auto dram_rt = TensorAccessorArgs(dram_tensor, tensor_accessor::ArgConfig::RuntimeIsDram);
+    const auto l1_rt = TensorAccessorArgs(l1_tensor, tensor_accessor::ArgConfig::RuntimeIsDram);
+    EXPECT_EQ(dram_rt.get_compile_time_args(), l1_rt.get_compile_time_args());
+    ASSERT_EQ(dram_rt.get_common_runtime_args().size(), 1u);
+    ASSERT_EQ(l1_rt.get_common_runtime_args().size(), 1u);
+    EXPECT_TRUE(tensor_accessor::unpack_runtime_is_dram(dram_rt.get_common_runtime_args()[0]));
+    EXPECT_FALSE(tensor_accessor::unpack_runtime_is_dram(l1_rt.get_common_runtime_args()[0]));
+}
+
+TEST_F(TensorAccessorArgsConstructorTests, StaticIsDramInterleavedEndToEnd) {
+    for (auto [in_buf, out_buf] : std::vector<std::pair<BufferType, BufferType>>{
+             {BufferType::DRAM, BufferType::DRAM},
+             {BufferType::L1, BufferType::L1},
+             {BufferType::DRAM, BufferType::L1},
+             {BufferType::L1, BufferType::DRAM}}) {
+        test_single_core_reshard<uint16_t>(
+            InputOutputBufferParams{
+                .tensor_shape = tt::tt_metal::Shape{64, 64},
+                .layout = Layout::TILE,
+                .dtype = DataType::UINT16,
+                .input_buffer_type = in_buf,
+                .output_buffer_type = out_buf,
+                .input_shard_spec = std::nullopt,
+                .output_shard_spec = std::nullopt,
+                .crta_config = tensor_accessor::ArgConfig::None,
+            },
+            mesh_device_.get());
+    }
+}
+
+TEST_F(TensorAccessorArgsConstructorTests, RuntimeIsDramInterleavedEndToEnd) {
+    for (auto [in_buf, out_buf] : std::vector<std::pair<BufferType, BufferType>>{
+             {BufferType::DRAM, BufferType::DRAM},
+             {BufferType::L1, BufferType::L1},
+             {BufferType::DRAM, BufferType::L1},
+             {BufferType::L1, BufferType::DRAM}}) {
+        test_single_core_reshard<uint16_t>(
+            InputOutputBufferParams{
+                .tensor_shape = tt::tt_metal::Shape{64, 64},
+                .layout = Layout::TILE,
+                .dtype = DataType::UINT16,
+                .input_buffer_type = in_buf,
+                .output_buffer_type = out_buf,
+                .input_shard_spec = std::nullopt,
+                .output_shard_spec = std::nullopt,
+                .crta_config = tensor_accessor::ArgConfig::RuntimeIsDram,
+            },
+            mesh_device_.get());
+    }
+}

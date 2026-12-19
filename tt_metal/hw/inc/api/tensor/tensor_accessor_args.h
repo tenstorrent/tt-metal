@@ -24,6 +24,7 @@ struct TensorAccessorArgs {
 
     static constexpr bool is_sharded = args_config.test(tensor_accessor::ArgConfig::Sharded);
     static constexpr bool is_dram = args_config.test(tensor_accessor::ArgConfig::IsDram);
+    static constexpr bool is_dram_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeIsDram);
     static constexpr bool rank_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeRank);
     static constexpr bool num_banks_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeNumBanks);
     static constexpr bool tensor_shape_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeTensorShape);
@@ -127,21 +128,28 @@ public:
         }
     }
 
+    constexpr bool resolve_is_dram() const {
+        if constexpr (!is_dram_is_crta) {
+            return is_dram;
+        } else {
+            return tensor_accessor::unpack_runtime_is_dram(get_common_arg_val<uint32_t>(crta_offset()));
+        }
+    }
+
     // Getter for aligned page size
     // The aligned page size can come from one of two places, depending on the configuration:
     // - static case:  AlignedPageSize (previously retrieved CTA value)
-    // - dynamic case: Read the TensorAccessorArgs' first CRTA word (at runtime)
+    // - dynamic case: Read the TensorAccessorArgs' CRTA word (at runtime, after optional layout_flags)
     constexpr uint32_t get_aligned_page_size() const {
         if constexpr (!page_size_is_crta) {
             return AlignedPageSize;
         } else {
-            // In the dynamic case, the aligned page size lives in the first args CRTA slot
-            return get_common_arg_val<uint32_t>(crta_offset());
+            return get_common_arg_val<uint32_t>(crta_offset() + (is_dram_is_crta ? 1 : 0));
         }
     }
 
-    constexpr uint32_t rank_crta_offset() const { return crta_offset(); }
-    constexpr uint32_t num_banks_crta_offset() const { return crta_offset() + rank_is_crta; }
+    constexpr uint32_t rank_crta_offset() const { return crta_offset() + (is_dram_is_crta ? 1 : 0); }
+    constexpr uint32_t num_banks_crta_offset() const { return rank_crta_offset() + rank_is_crta; }
 
     constexpr uint32_t get_rank() const {
         if constexpr (!rank_is_crta) {
@@ -205,9 +213,8 @@ public:
      */
     constexpr uint32_t num_common_runtime_args() const {
         if constexpr (!is_sharded) {
-            // Interleaved carries one common runtime arg only under the RuntimePageSize relaxation
-            // (the page-size word); otherwise none.
-            return page_size_is_crta ? 1 : 0;
+            // Interleaved carries one CRTA word for RuntimeIsDram and/or one for RuntimePageSize.
+            return (is_dram_is_crta ? 1 : 0) + (page_size_is_crta ? 1 : 0);
         }
         return bank_coords_crta_offset() + (bank_coords_is_crta ? get_physical_num_banks() : 0) - crta_offset();
     }

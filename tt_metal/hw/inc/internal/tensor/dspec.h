@@ -52,9 +52,12 @@ template <
     // byte offset), threaded in by the TensorAccessor deduction guide so it survives to the NoC call site.
     // Purely a type tag -- no runtime state, no effect on distribution behavior. NO_BINDING_ID when the
     // accessor was not built from a Metal 2.0 binding token.
-    uint32_t BindingId = NO_BINDING_ID>
+    uint32_t BindingId = NO_BINDING_ID,
+    bool IsDramDynamic = false>
 struct DistributionSpec {
     static constexpr uint32_t binding_id = BindingId;
+    static constexpr bool is_dram_dynamic = IsDramDynamic;
+    static constexpr bool has_static_is_dram = !IsDramDynamic;
     static constexpr bool has_static_rank = RankCT != 0;
     static constexpr bool has_static_num_banks = NumBanksCT != 0;
     static constexpr bool tensor_shape_static = has_static_rank && TensorShapeWrapper::is_static;

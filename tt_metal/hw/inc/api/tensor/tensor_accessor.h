@@ -519,7 +519,8 @@ template <
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
     bool IsDram,
-    uint32_t BindingId>
+    uint32_t BindingId,
+    bool IsDramDynamic>
 struct TensorAccessor<tensor_accessor::DistributionSpec<
     RankCT,
     NumBanksCT,
@@ -529,7 +530,9 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     /* IsInterleaved */ true,
     IsDram,
     /* IsShardContiguous */ false,
-    BindingId>> : public InterleavedAddrGen<IsDram> {
+    BindingId,
+    IsDramDynamic>> : public std::conditional_t<IsDramDynamic, InterleavedAddrGenRuntime, InterleavedAddrGen<IsDram>> {
+    using AddrGen = std::conditional_t<IsDramDynamic, InterleavedAddrGenRuntime, InterleavedAddrGen<IsDram>>;
     using DSpec = tensor_accessor::DistributionSpec<
         RankCT,
         NumBanksCT,
@@ -539,7 +542,20 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         /* IsInterleaved */ true,
         IsDram,
         /* IsShardContiguous */ false,
-        BindingId>;
+        BindingId,
+        IsDramDynamic>;
+
+    template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
+    static FORCE_INLINE AddrGen make_addr_gen(
+        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
+        const uint32_t bank_base_address_in,
+        const uint32_t page_size_in) {
+        if constexpr (IsDramDynamic) {
+            return InterleavedAddrGenRuntime(args.resolve_is_dram(), bank_base_address_in, page_size_in);
+        } else {
+            return InterleavedAddrGen<IsDram>{.bank_base_address = bank_base_address_in, .page_size = page_size_in};
+        }
+    }
 
     // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
     // common runtime arg offset at runtime, which a default-constructed one doesn't know.
@@ -549,11 +565,10 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
-        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& /*args*/,
+        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
         const uint32_t bank_base_address_in,
         const uint32_t page_size_in) :
-        InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
+        AddrGen(make_addr_gen(args, bank_base_address_in, page_size_in)),
         aligned_page_size(page_size_in) {}
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
@@ -570,11 +585,12 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
             ADDR_CRTA_OFFSET % sizeof(uint32_t) == 0, "TensorBindingToken: ADDR_CRTA_OFFSET must be 4-byte aligned");
     }
 
-    template <typename DSpec_ = DSpec, std::enable_if_t<std::is_same_v<std::decay_t<DSpec_>, DSpec>, int> = 0>
+    template <
+        typename DSpec_ = DSpec,
+        std::enable_if_t<std::is_same_v<std::decay_t<DSpec_>, DSpec> && !IsDramDynamic, int> = 0>
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
-        InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
+        AddrGen({.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
         aligned_page_size(page_size_in) {}
 
     FORCE_INLINE
@@ -595,15 +611,21 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     // Contiguity APIs
     // Pages round-robin across banks, so within a bank every num_banks'th page id is contiguous.
     FORCE_INLINE
-    uint32_t contiguous_page_stride() const { return IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS; }
+    uint32_t contiguous_page_stride() const {
+        if constexpr (IsDramDynamic) {
+            return this->is_dram ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+        } else {
+            return IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+        }
+    }
 
     // As for the sharded accessor, but end_page_id is required and is the only run bound.
-    // Bank pages sit InterleavedAddrGen::aligned_page_size apart; if the ctor's page size is not
+    // Bank pages sit AddrGen::aligned_page_size apart; if the ctor's page size is not
     // aligned, they are not get_aligned_page_size() apart, so every run is 1 page.
     FORCE_INLINE
     uint32_t num_contiguous_pages(uint32_t page_id, uint32_t end_page_id) const {
         ASSERT(page_id < end_page_id);
-        if (aligned_page_size != InterleavedAddrGen<IsDram>::aligned_page_size) {
+        if (aligned_page_size != AddrGen::aligned_page_size) {
             return 1;
         }
         const uint32_t stride = contiguous_page_stride();
@@ -685,7 +707,7 @@ private:
     // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
     FORCE_INLINE
     std::uint64_t transfer_noc_addr(const uint32_t id, const uint32_t offset, uint8_t noc) const {
-        return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+        return AddrGen::get_noc_addr(id, offset, noc);
     }
 
     friend struct tensor_accessor::detail::TransferAccess;
@@ -714,7 +736,9 @@ TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t)
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::NumBanksCT>::type,
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_sharded,
         /* IsDram */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram,
-        /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous>>;
+        /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous,
+        /* BindingId */ tensor_accessor::NO_BINDING_ID,
+        /* IsDramDynamic */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram_is_crta>>;
 
 // CTAD deduction guide for the Metal 2.0 binding-token ctor.
 // Mirrors the (args, size_t) guide above. The token's ADDR_CRTA_OFFSET marks the
@@ -748,7 +772,9 @@ TensorAccessor(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>
            binding's base-address word in the CRTA -- identifies the binding, threaded into the type so it
            survives to the NoC call site (see api/dataflow/buf_rw_note.h). The host resolves it straight to
            the bound buffer: the runtime wrote that buffer's address into this very CRTA word at enqueue. */
-        ADDR_CRTA_OFFSET>>;
+        ADDR_CRTA_OFFSET,
+        /* IsDramDynamic */
+        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_dram_is_crta>>;
 
 TensorAccessor(const tensor_accessor::NullTensorBindingToken&) -> TensorAccessor<tensor_accessor::NullDSpec>;
 
@@ -780,7 +806,9 @@ TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t, 
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::NumBanksCT>::type,
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_sharded,
         /* IsDram */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram,
-        /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous>>;
+        /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous,
+        /* BindingId */ tensor_accessor::NO_BINDING_ID,
+        /* IsDramDynamic */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram_is_crta>>;
 
 template <
     uint32_t RankCT,
