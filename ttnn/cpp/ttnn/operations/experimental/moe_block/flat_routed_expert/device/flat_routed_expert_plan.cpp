@@ -1222,6 +1222,9 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
             try {
                 auto p = make_plan(mesh_device, cfg, budget, mt, hbuf);
                 if (p.arena_tiles * kArenaUnitBytes <= budget) {
+                    if (!tried.empty()) {  // (LAB: why the larger blocks did not fit)
+                        log_info(tt::LogOp, "flat_routed_expert plan: {} rows {} h buffers in {} B, after: {}", p.row_tiles_per_sub_block * TILE_HEIGHT, p.down_h_buffers, budget, tried);
+                    }
                     return p;
                 }
                 tried += fmt::format(
