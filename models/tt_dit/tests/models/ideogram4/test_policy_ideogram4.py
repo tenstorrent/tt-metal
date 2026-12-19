@@ -7,12 +7,17 @@ import sys
 
 import pytest
 
+import ttnn
+
 from ....pipelines.ideogram4 import pipeline_ideogram4, policy
 
 
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Ideogram4 has Blackhole presets only")
 def test_config_default_takes_the_served_resolutions():
     for mesh_shape in pipeline_ideogram4._PRESETS:
-        config = pipeline_ideogram4.Ideogram4PipelineConfig.default(mesh_shape=mesh_shape)
+        config = pipeline_ideogram4.Ideogram4PipelineConfig.default(
+            mesh_shape=mesh_shape, **pipeline_ideogram4.Ideogram4Pipeline.get_pipeline_config(mesh_shape)
+        )
         assert config.resolutions == policy.served_resolutions(mesh_shape), mesh_shape
 
 

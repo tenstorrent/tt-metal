@@ -32,16 +32,14 @@ from loguru import logger
 import ttnn
 
 from ....pipelines.events import SectionTimer
-from ....pipelines.ideogram4.pipeline_ideogram4 import MAX_TEXT_TOKENS, Ideogram4Pipeline, required_trace_region_size
+from ....pipelines.ideogram4.pipeline_ideogram4 import MAX_TEXT_TOKENS, Ideogram4Pipeline
 from ....pipelines.ideogram4.sampler import PRESETS
-from ....utils.test import ring_params
+from ....utils.test import preset_row
 from ....utils.tracing import Tracer
 
 _NEEDS_WEIGHTS = pytest.mark.skipif(
     not os.environ.get("IDEOGRAM4_WEIGHTS"), reason="IDEOGRAM4_WEIGHTS not set (gated fp8 checkpoint)"
 )
-# The trace region the pipeline publishes for its four 2K serving sizes; the test reports the measured use.
-_SERVE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": required_trace_region_size((4, 8))}
 
 DEFAULT_SIZES = "2048x2048,2048x1152,1152x2048,1360x2048"
 SEED = 123
@@ -83,9 +81,12 @@ def _psnr(a, b) -> float:
 
 @_NEEDS_WEIGHTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _SERVE_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"),
+    # The trace region the pipeline publishes for its four 2K serving sizes; the test reports the measured use.
+    [preset_row(Ideogram4Pipeline, (4, 8), id="bh_galaxy_sp8tp4")],
+    indirect=["mesh_device", "device_params"],
 )
-def test_serving(*, mesh_device, expect_error) -> None:
+def test_serving(*, mesh_device, device_params, pipeline_config, expect_error) -> None:
     sizes = [
         tuple(int(v) for v in s.split("x")) for s in os.environ.get("IDEOGRAM_SERVE_SIZES", DEFAULT_SIZES).split(",")
     ]
@@ -95,7 +96,11 @@ def test_serving(*, mesh_device, expect_error) -> None:
 
     # Warmed below, by hand, to time it and to measure DRAM before it.
     pipe = Ideogram4Pipeline.create_pipeline(
-        mesh_device=mesh_device, width=sizes[0][0], height=sizes[0][1], run_warmup=False
+        mesh_device=mesh_device,
+        width=sizes[0][0],
+        height=sizes[0][1],
+        pipeline_config=pipeline_config,
+        run_warmup=False,
     )
     dev = pipe.mesh_device  # sync the pipeline's submesh, never the parent mesh
     prompts = {"short": SHORT_PROMPT, "longest": _longest_prompt(pipe)}
@@ -120,7 +125,7 @@ def test_serving(*, mesh_device, expect_error) -> None:
         "dram_banks": ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).num_banks,
         "trace_region_used_per_bank": ttnn.get_memory_view(dev, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank,
         "trace_region_banks": ttnn.get_memory_view(dev, ttnn.BufferType.TRACE).num_banks,
-        "trace_region_size": _SERVE_PIPE["trace_region_size"],
+        "trace_region_size": device_params["trace_region_size"],
         "requests": [],
     }
     logger.info(f"SERVE warmup {json.dumps({k: v for k, v in report.items() if k != 'requests'})}")
