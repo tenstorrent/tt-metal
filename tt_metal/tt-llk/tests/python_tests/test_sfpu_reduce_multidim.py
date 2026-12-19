@@ -8,12 +8,10 @@ pass under a SINGLE shared ``init_reduce`` (see ``sources/sfpu_reduce_multidim_t
 mirrors how a multi-axis reduce (e.g. ``ttir.max`` ``dim=[1,2]``) is lowered to two ``sfpu_reduce``
 calls sharing one ``sfpu_reduce_init``.
 
-This configuration is what exposed an Int32 MAX/MIN regression: the column Int32 path ran first and
-left the SFPSWAP-direction config bit inverted, then the row path ran trusting state established by the
-shared init. Because the row stage inherited the column stage's inverted comparator direction, it
-misordered values and returned wrong results once negatives/extremes were present. Every MAX/MIN
-calculate now sets the direction on entry. The single-axis ``test_sfpu_reduce`` suite only
-exercises one path per init (with its matching init) and therefore could not catch it.
+This configuration checks that a column stage leaves no SFPSWAP-direction state that the row stage
+trusts: every MAX/MIN calculate sets the comparator direction on entry (the Int32 / UInt32 column
+path included). The single-axis ``test_sfpu_reduce`` suite exercises one path per init (with its
+matching init) and therefore could not catch it.
 
 Pool coverage is MAX, SUM, MIN (all formats) and AVG (float formats only): the kernel's ``REDUCE_ROW``
 path supports SUM/MAX/MIN for all formats and AVG for float formats, so each is expressible as a
@@ -28,7 +26,7 @@ count, divided exactly only by the float reciprocal-multiply).
 MAX/MIN additionally run row-then-column and column-row-column under the same single init (``REDUCE_ORDER``,
 ``ReduceOrder``), so a column reduce that follows a row reduce is covered too. That order breaks if the row
 path writes the replay slots holding the column path's window, or if a column path trusts the SFPSWAP
-direction its init wrote: the manual column paths (UInt16, signed Int32, every format under
+direction its init wrote: the manual column paths (UInt16, every format under
 ``DISABLE_SFPLOADMACRO``) read the opposite SFPSWAP operand from the row path and so need the opposite
 direction for the same pool type.
 """
@@ -101,7 +99,7 @@ def get_multidim_reduce_orders(pool_type: ReducePool) -> list[ReduceOrder]:
     MAX/MIN only -- there every order leaves the tile extreme at [0][0] -- and put a column reduce after
     a row reduce, which is what breaks if the row path writes the replay slots holding the column path's
     LOADMACRO window (float) or if a column path trusts the SFPSWAP direction its init wrote: the
-    manual column paths (signed Int32, and every non-Int32 format under DISABLE_SFPLOADMACRO, which
+    manual column paths (every non-Int32 format under DISABLE_SFPLOADMACRO, which
     routes them through the UInt16 column reducer) need the opposite direction from the row path for the
     same pool type.
     """
@@ -120,8 +118,8 @@ def get_multidim_input_bounds(formats: InputOutputFormat) -> list[tuple[int, int
 
 
 def use_int32_twos_complement(formats: InputOutputFormat) -> bool:
-    """The column MAX/MIN path expects two's-complement operands in DEST (it casts 2sC -> sign-
-    magnitude around the SFPSWAP and back), which is how ttnn feeds the device. SUM also reaches a
+    """The column MAX/MIN path expects two's-complement operands in DEST (it ranks the raw words in
+    sign-magnitude order and selects by sign bit), which is how ttnn feeds the device. SUM also reaches a
     two's-complement adder. So Int32 multi-dim stimuli/results use two's-complement encoding.
     """
     return formats.input_format == DataFormat.Int32

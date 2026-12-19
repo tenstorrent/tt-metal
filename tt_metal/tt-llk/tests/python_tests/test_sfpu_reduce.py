@@ -776,8 +776,8 @@ def _run_integer_reduce(
     return golden_tensor[:, 0], res_tensor[:, 0]
 
 
-# Int32 MAX/MIN maps operands through the swap-order map (int32_to_swap_order) before a plain SFPSWAP,
-# so the full Int32 range orders correctly, including INT32_MIN.
+# Int32 MAX/MIN orders the full Int32 range correctly, including INT32_MIN: rows map operands through the
+# swap-order map (int32_to_swap_order) before a plain SFPSWAP, columns rank raw words and select by sign bit.
 #
 @pytest.mark.parametrize(
     "mathop", [MathOperation.ReduceColumn, MathOperation.ReduceRow]
@@ -897,10 +897,10 @@ class SignBoundaryRow:
     others: tuple[int, ...]
 
 
-# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN reduce, rows and
-# columns on both arches, remaps negative values so that SFPSWAP orders them correctly (see
-# int32_to_swap_order); that turns -1 into -0, which only works if -0 is ranked just below 0. Random data
-# almost never tests it.
+# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN row reduce
+# remaps negative values so that SFPSWAP orders them correctly (see int32_to_swap_order); that turns -1
+# into -0, which only works if -0 is ranked just below 0. Column reduces pick by sign bit, so these rows also
+# cover the sign boundary there. Random data almost never tests it.
 SIGN_BOUNDARY_ROWS = [
     SignBoundaryRow(fill=-1, others=(0,)),  # max 0, min -1
     SignBoundaryRow(fill=0, others=(-1,)),  # max 0, min -1
@@ -975,6 +975,45 @@ def test_uint32_reduce_max_min_bit31(block, pool_type):
     values[28, 16] = INT32_MAX
 
     _check_max_min(block, pool_type, values, DataFormat.UInt32)
+
+
+# The column MAX/MIN keeps the sign-magnitude max and min of each column and picks one by the sign
+# bit, per lane. Each line mixes columns that take either pick, and puts the deciding value in the
+# upper or the lower face, so every column register sees every case.
+SIGN_SPLIT_COLUMNS = {
+    DataFormat.Int32: [
+        (-(2**31) + 7, -1),  # all negative: MAX from the min
+        (0, INT32_MAX),  # all non-negative: MAX from the max
+        (INT32_MIN, INT32_MAX),  # mixed: MAX from the max, MIN from the min
+        (-1, 0),  # -1 vs 0
+    ],
+    DataFormat.UInt32: [
+        (UINT32_BIT31, UINT32_MAX),  # all with bit 31 set
+        (0, INT32_MAX),  # all with bit 31 clear
+        (0, UINT32_MAX),  # mixed
+        (INT32_MAX, UINT32_BIT31),  # 2^31 - 1 vs 2^31
+    ],
+}
+
+
+@pytest.mark.parametrize("input_format", [DataFormat.Int32, DataFormat.UInt32])
+@pytest.mark.parametrize("pool_type", MAX_MIN_POOLS)
+def test_int_reduce_column_max_min_sign_split(input_format, pool_type):
+    torch.manual_seed(0)
+    values = torch.empty(TILE_DIM, TILE_DIM, dtype=torch.int64)
+    for col in range(TILE_DIM):
+        low, high = SIGN_SPLIT_COLUMNS[input_format][(col // 2) % 4]
+        values[:, col] = torch.randint(low, high + 1, (TILE_DIM,), dtype=torch.int64)
+        # The deciding values sit in the upper face for some columns and the lower face for others.
+        row = (5 * col + 3) % 16 + (16 if col % 3 else 0)
+        values[row, col] = low
+        values[(row + 9) % TILE_DIM, col] = high
+    _check_max_min(
+        IntegerReduceBlock(MathOperation.ReduceColumn, tile_rows=1, tile_cols=1),
+        pool_type,
+        values,
+        input_format,
+    )
 
 
 # =============================================================================
