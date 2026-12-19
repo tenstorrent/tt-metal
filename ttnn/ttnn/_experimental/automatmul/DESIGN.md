@@ -14660,6 +14660,26 @@ Change:
 Offline: mock JIT (P150) 0 failures over every family x (none, relu, silu, exp) x bias x bf16 / fp32 x DRAM / L1, raw
 strips, ragged, K split, spill, P2, ROWS, the probe's BANDS W 4 / 12 / 30, output_tensor; sandbox -Werror 0 warnings;
 the row-major door audit (krn rm=1) 821 OK fabric off and on (48 refused at build, as NAT17: never sent row-major).
+Device (Galaxy 296146, 4ec0580da91, bh-glx-110-a09u08): 107 row-major tests pass; races 100 k (rm_d2, rm_d1, rm_d2_raw,
+rm_bands, rm_bands_ks2, rm_rows) bad 0 on both NoCs; io 631 pass. ABBA new / old (tiled + to_layout), new / best tt +
+to_layout: rm_m32 0.993 / 0.722, rm_m256 0.990 / 0.939, rm_m2048 1.041 / 0.837, rm_m1000_n1000 0.775 / 0.664,
+rm_q27_qkvg_p128 1.009 / 0.707, rm_notra_m32 0.992 / 0.749, rm_dt_up_m1024 1.167 / 0.934, rm_il_head_m32 0.976 / 0.775,
+rm_il_head_m32_prep 0.972 / 0.731; the bank rotation is worth 1-3 % in 2D (RM_ROT=0: m2048 583 -> 578, dt_up 240 -> 233).
+Zones (cycles): fast untilize 152 per tile + ~1000 per call (BANDS W 4 / 12 / 30: 1622 / 2845 / 5544 per row; 1D per
+subblock row W 2: 1366); copy + pack_untilize_dest (fp32) ~174 per tile; the writer's tile row (32 segments + 8 bank
+states) 2374 / 3086 / 11642 at 256 / 768 / 1920 B segments, 4510 at 128 B (q27), 3506 (2D m1024, 832 B), 11993 (2D
+m2048, 768 B): the DRAM doors' per-packet cost (noc.hpp WR_DOOR_PKT + WR_DOOR_FLIT x flits) on segments of 1 / nbx of a
+row; the 2D large outputs' writes do not fit the last K block and form a tail (m1024: writer end 11.8 k after compute,
+tiled 3.5 k).
+**Row assembly (NAT19, 2D; amm_rm.h block_gather, coordinator 2026-12-19).** to_layout writes whole rows (8 KB
+segments); a 2D core owns 1 / nbx of each row. Each block row assembles whole rows: per tile row every core writes its
+segment of row d into the L1 slot of the row's owner (core d % nbx; posted L1 writes on a static VC, the posted flush,
+then one semaphore increment per owner on the same VC, so it lands after the data), each owner waits for its nbx
+increments and writes its rows whole to DRAM (one request per row, posted + fence, the same doors / VCs), flushes and
+frees the slot at every core of the row; two slots of ceil(32 / nbx) rows, at most 64 KB (cost2d::rm_gather_cb; the
+planner's 2D L1 check and the builder count it and the one-subblock-row CB 4: rm_l1_extra). No reads. Debug hooks
+RM_GATHER=0 (A / B), RM_GPLANT=1 (owners do not wait: the race test's plant). Offline (6d483796ae9): mock 0 bad (default,
+plant, off), lint ok, row-major door audit 829 OK off / on. Device: Galaxy job 5 (NAT19_GATHER_DEVICE).
 Price: NAT19_PRICE. Device: NAT19_DEVICE.
 
 ## 3. Rejected or removed: do not retry
