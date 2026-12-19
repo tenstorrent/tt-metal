@@ -14,11 +14,16 @@
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/experimental/program_preparation.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
+#include "impl/buffers/circular_buffer.hpp"
+#include "impl/context/metal_context.hpp"
+#include "impl/program/program_impl.hpp"
+#include "llrt/hal.hpp"
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 
 namespace tt::tt_metal {
@@ -173,6 +178,63 @@ TEST_F(CustomKernelConfigBufferTest, NeedsAnAddressForEveryCoreWithKernelsAndNoO
         error_of_create(device, workload, {{kDevice, {{kBlockedCore, 0}, {kFreeCore, 0}, {idle_core, 0}}}})
             .find("which has no kernels"),
         std::string::npos);
+}
+
+// The layout and the circular buffer ends the experimental queries report are the program's own.
+TEST_F(CustomKernelConfigBufferTest, ReportsTheProgramsKernelConfigLayoutAndCircularBufferEnds) {
+    auto& device = *this->devices_[0];
+    const CoreRange cores(kBlockedCore, kFreeCore);
+    constexpr uint32_t kCbSize = 2048;
+    Program program = CreateProgram();
+    const KernelHandle kernel = CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        cores,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    SetRuntimeArgs(program, kernel, cores, {1, 2, 3});
+    SetCommonRuntimeArgs(program, kernel, {4, 5});
+    CreateSemaphore(program, cores, 0);
+    CreateCircularBuffer(
+        program, cores, CircularBufferConfig(kCbSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kCbSize / 2));
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(device.shape()), std::move(program));
+    experimental::program_preparation::compile(device, workload);
+
+    detail::ProgramImpl& program_impl = workload.get_programs().begin()->second.impl();
+    const uint32_t tensix =
+        MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    const ProgramConfig& config = program_impl.get_program_config(tensix);
+    const experimental::KernelConfigLayout layout = experimental::GetKernelConfigLayout(workload, kDevice);
+    EXPECT_EQ(layout.size, program_impl.get_program_config_sizes()[tensix]);
+    EXPECT_EQ(layout.rta_offset, config.rta_offset);
+    EXPECT_EQ(layout.crta_offset, program_impl.get_kernel_groups(tensix).front()->crta_offsets.front());
+    EXPECT_EQ(layout.sem_offset, config.sem_offset);
+    EXPECT_EQ(layout.sem_size, config.sem_size);
+    EXPECT_EQ(layout.cb_offset, config.cb_offset);
+    EXPECT_EQ(layout.cb_size, config.cb_size);
+    EXPECT_EQ(layout.dfb_offset, config.dfb_offset);
+    EXPECT_EQ(layout.dfb_size, config.dfb_size);
+    EXPECT_EQ(layout.kernel_text_offset, config.kernel_text_offset);
+    EXPECT_EQ(layout.kernel_text_size, config.kernel_text_size);
+    // Each part the program has takes room: three unique and two common runtime args, a semaphore, a CB.
+    EXPECT_GE(layout.crta_offset - layout.rta_offset, 3 * sizeof(uint32_t));
+    EXPECT_GE(layout.sem_offset - layout.crta_offset, 2 * sizeof(uint32_t));
+    EXPECT_GT(layout.sem_size, 0u);
+    EXPECT_GT(layout.cb_size, 0u);
+    EXPECT_GT(layout.kernel_text_size, 0u);
+
+    // Before launch places the CB, where it will place it; after, where it did. Done here as launch does it, since the
+    // fixture's device may not run programs.
+    const auto predicted = experimental::GetStaticCircularBufferEnds(device, workload, kDevice);
+    program_impl.prepare_ephemeral_allocation(&device);
+    program_impl.allocate_circular_buffers(&device);
+    const auto placed = experimental::GetStaticCircularBufferEnds(device, workload, kDevice);
+    EXPECT_EQ(predicted, placed);
+    const auto& circular_buffer = program_impl.circular_buffers().front();
+    ASSERT_EQ(placed.size(), 2u);
+    for (const CoreCoord& core : {kBlockedCore, kFreeCore}) {
+        EXPECT_EQ(placed.at(core), circular_buffer->address() + kCbSize);
+    }
 }
 
 }  // namespace tt::tt_metal

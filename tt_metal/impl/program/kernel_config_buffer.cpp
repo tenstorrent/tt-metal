@@ -12,6 +12,7 @@
 #include <optional>
 #include <utility>
 
+#include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -27,6 +28,7 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "distributed/mesh_workload_impl.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
@@ -264,6 +266,68 @@ KernelConfigBuffer CreateKernelConfigBuffer(
     distributed::MeshWorkload& workload,
     const KernelConfigBufferAddresses& addresses) {
     return create_kernel_config_buffer(device, workload, /*bottom_up=*/false, &addresses);
+}
+
+namespace {
+
+// The program `workload` runs on the device at `device_coord`.
+Program& program_on(distributed::MeshWorkload& workload, const distributed::MeshCoordinate& device_coord) {
+    for (auto& [device_range, program] : workload.get_programs()) {
+        if (device_range.contains(device_coord)) {
+            return program;
+        }
+    }
+    TT_THROW("The workload runs no program on the device at {}", device_coord);
+}
+
+}  // namespace
+
+KernelConfigLayout GetKernelConfigLayout(
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord,
+    HalProgrammableCoreType core_type) {
+    auto& program = program_on(workload, device_coord).impl();
+    // Slow dispatch lays out each program on its own; fast dispatch lays out the workload's programs together.
+    TT_FATAL(
+        program.is_finalized() || workload.impl().is_finalized(),
+        "The program on the device at {} is not laid out: compile the workload first",
+        device_coord);
+    const auto& hal = MetalContext::instance(program.get_context_id()).hal();
+    const uint32_t index = hal.get_programmable_core_type_index(core_type);
+    TT_FATAL(
+        index < hal.get_programmable_core_type_count(),
+        "This architecture has no {} cores",
+        enchantum::to_string(core_type));
+    const ProgramConfig& config = program.get_program_config(index);
+    const auto& kernel_groups = program.get_kernel_groups(index);
+    return {
+        .size = program.get_program_config_sizes()[index],
+        .rta_offset = config.rta_offset,
+        // Every kernel group's common runtime args start at the same offset, after the largest group's unique ones.
+        .crta_offset = kernel_groups.empty() ? config.sem_offset : kernel_groups.front()->crta_offsets.front(),
+        .sem_offset = config.sem_offset,
+        .sem_size = config.sem_size,
+        .cb_offset = config.cb_offset,
+        .cb_size = config.cb_size,
+        .dfb_offset = config.dfb_offset,
+        .dfb_size = config.dfb_size,
+        .kernel_text_offset = config.kernel_text_offset,
+        .kernel_text_size = config.kernel_text_size};
+}
+
+std::unordered_map<CoreCoord, DeviceAddr> GetStaticCircularBufferEnds(
+    distributed::MeshDevice& mesh_device,
+    distributed::MeshWorkload& workload,
+    const distributed::MeshCoordinate& device_coord) {
+    // The device launch places them against: slow dispatch's ConfigureDeviceWithProgram takes the device's own
+    // MeshDevice, fast dispatch the one the workload is enqueued on.
+    const IDevice* placing_device = &mesh_device;
+    if (!MetalContext::instance(mesh_device.impl().get_context_id()).rtoptions().get_fast_dispatch()) {
+        IDevice* device = mesh_device.impl().get_device(device_coord);
+        const std::shared_ptr<distributed::MeshDevice> device_mesh = device->get_mesh_device();
+        placing_device = device_mesh ? device_mesh.get() : device;
+    }
+    return program_on(workload, device_coord).impl().static_circular_buffer_ends(placing_device);
 }
 
 void EnqueueMeshWorkload(

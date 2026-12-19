@@ -164,6 +164,33 @@ def test_run_rejects_a_different_program(device, expect_error):
         ttnn.experimental.run_compiled_program(compiled, io_tensors, different)
 
 
+def test_kernel_config_layout_and_static_circular_buffer_ends(device):
+    data, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
+    compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
+    coord = ttnn.MeshCoordinate(0, 0)
+
+    # A reader and a writer with three runtime args each, no semaphores and one CB.
+    layout = compiled.kernel_config_layout(coord)
+    assert layout.crta_offset - layout.rta_offset >= 2 * 3 * 4
+    assert layout.crta_offset <= layout.sem_offset
+    assert layout.sem_size == 0
+    assert layout.cb_size > 0
+    assert layout.kernel_text_size > 0
+    assert layout.kernel_text_offset + layout.kernel_text_size == layout.size
+
+    # Nothing persistent sits in L1, so the CB starts where the allocator's L1 does and ends its size above that.
+    cb_end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + 2 * TILE_BYTES
+    ends = compiled.static_circular_buffer_ends(device, coord)
+    assert ends == {ttnn.CoreCoord(0, 0): cb_end, ttnn.CoreCoord(1, 0): cb_end}
+
+    # Running it places the CB where the query said.
+    ttnn.experimental.run_compiled_program(compiled, io_tensors, descriptor)
+    assert torch.equal(output_of(device, output_tensor), data)
+    assert compiled.static_circular_buffer_ends(device, coord) == ends
+
+
 @needs_kernel_config_buffer
 @pytest.mark.parametrize("bottom_up", [False, True])
 def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
