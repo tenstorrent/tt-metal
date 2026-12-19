@@ -489,6 +489,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     dview = dr.view_users(Ub)
                     rset = {}
                     lt_ks = [int(x) for x in os.environ.get("DSV41_LOAD_TRACE_KS", "").split(",") if x]
+                    # DSV41_QW292_LT_KS="1:3;2:3,5" (default off): the k's per bucket, overriding DSV41_LOAD_TRACE_KS for the buckets
+                    # it names (each runner costs DRAM and trace region, so the budget is spent where the bucket runs most)
+                    for part_ in [p for p in os.environ.get("DSV41_QW292_LT_KS", "").split(";") if p.strip()]:
+                        ub_, _, ks_ = part_.partition(":")
+                        if int(ub_) == Ub:
+                            lt_ks = [int(x) for x in ks_.split(",") if x.strip()]
                     for k_ in [
                         q for q in sp.ks if not lt_ks or q in lt_ks
                     ]:  # DSV41_LOAD_TRACE_KS: the k's of the bucket runners (default all: DRAM ~14 MiB/bank per runner)
@@ -2719,6 +2725,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         st = self._sstat_dict()
         st["n"] += 1
         st["t"] += t1 - t0
+        if os.environ.get("DSV41_QW292_STATS", "0") == "1":
+            # per-trace round time and live rows (diagnostics): key (users per mesh row of the trace, k)
+            bk_ = st.setdefault("qw", {}).setdefault((Ub, kv), [0, 0.0, 0])
+            bk_[0] += 1
+            bk_[1] += t1 - t0
+            bk_[2] += len(rows)
         st["pre"] += t0 - t_enter
         if st["p1"] is not None and t_enter - st["p1"] < 2.0:
             st["pv"] += t_enter - st["p1"]
@@ -2742,6 +2754,15 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     f"DSV4.1 feed prefetch (cumulative): submitted {pfs['submit']}, hit {pfs['hit']}, miss {pfs['miss']}, stale {pfs['stale']}, skipped {pfs['skipped']}, errors {pfs['err']}; "
                     f"helper {pfs['job_ms'] / max(pfs['submit'], 1):.2f} ms per job, round thread waited {pfs['wait_ms'] / max(pfs['submit'], 1):.3f} ms per job"
                 )
+            if st.get("qw"):
+                logger.info(
+                    "DSV4.1 qw292 rounds per trace (Ub, k): "
+                    + "; ".join(
+                        f"{u_},{k_}: {n_} rounds {1e3 * t_ / n_:.2f} ms {r_ / n_:.2f} live rows"
+                        for (u_, k_), (n_, t_, r_) in sorted(st["qw"].items())
+                    )
+                )
+                st["qw"] = {}
             st.update(n=0, t=0.0, g=0.0, pre=0.0, post=0.0, prop=0.0, rp=0.0, pv=0.0)
             if ss.get("masked_rounds"):
                 ms = [getattr(r.dec, "mask_stats", None) for r in self._spec_runners() + self._bucket_runners()]

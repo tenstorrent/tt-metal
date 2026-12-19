@@ -1302,11 +1302,22 @@ def hold_users(gen, now=None):
     return set(pp.released_at)
 
 
+def _bucket_key(gen, U):
+    """DSV41_QW292_PLACE=1 (default off) with load-based decode traces: the placement key 'decode bucket after the admission' (SlotTable.bucket_after),
+    ranked right after the held users, so that a new request does not raise the in-row index of the live set while a lower free user exists
+    (a round runs the smallest trace that covers the highest in-row index of any live user). None otherwise."""
+    sets = getattr(gen, "spec_bucket_sets", None)
+    if not U or not sets or os.environ.get("DSV41_QW292_PLACE", "0") != "1":
+        return None
+    return gen.slots.bucket_after(U, sorted(sets) + [U])
+
+
 def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
     """a free user for a new request: the rel7 adapter's choice (lowest in-row index when decode / slot buckets are on, else balanced over the rows when the rows have few prefill slots, else
     the slot's own user), minus the users reserved for APC hits; DSV41_PONE_PLACEMENT=ctx: the least-context row (``placement``)
     """
     U = getattr(gen, "U", None)
+    ukey = _bucket_key(gen, U)
     if U and ctx is not None:
         rows = {}
         for q, n in ctx.items():
@@ -1316,7 +1327,7 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
         free = apc_free_pages(gen)
         held = hold_users(gen)
         p = gen.slots.claim_least_context(
-            slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free, hold_users=held
+            slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free, hold_users=held, ukey=ukey
         )
         gen_log(
             f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}; held users {sorted(held)}"
@@ -1330,7 +1341,7 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
         return gen.slots.claim_packed(slot, load, U, avoid)
     Up = getattr(m, "Up", None)
     if U and Up and Up < U:
-        return gen.slots.claim_balanced(slot, load, U, avoid)
+        return gen.slots.claim_balanced(slot, load, U, avoid, ukey=ukey)
     return gen.slots.claim([slot], avoid)[0]
 
 
