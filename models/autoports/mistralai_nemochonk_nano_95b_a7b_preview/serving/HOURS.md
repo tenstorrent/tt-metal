@@ -79,3 +79,4 @@ penalties note 0.3 h.
 | `fdeb0114e2a` grammar fold default (lead) | tt-metal | 01:46 | 01:47 | - | job fold 01:39: PASS, grammar step 120.1 → 106.5 us (expected -20, measured -13.6 us; dense-mask reader cost 97 vs 11.5 us) |
 | `a011858848a` one all-gather default (lead) | tt-metal | 01:47 | 01:48 | - | job ag1 01:40: PASS, step 99.3 → 93.0 us (expected -6, measured -6.3 us) |
 | `faa0e6f190b` served B=16 gap instrumentation (step log, rows-out, served_timeline) | tt-metal | 00:45 | 01:05 | 1 h | served_prof cancelled (serve.sh at HEAD dies on the buckets L1 clash); served_prof2 queued with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536 |
+| (README) served sampling re-run | tt-metal | - | - | - | job smoke_sampling4 02:25 at a011858848a: all PASS, card host share 0.0 |

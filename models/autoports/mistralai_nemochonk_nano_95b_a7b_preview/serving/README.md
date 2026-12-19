@@ -431,6 +431,13 @@ chips; test_sampler_card PASS alone and with the fold; test_draw PASS. Profile w
 all-gather 7.2 us, candidates + draw 24.8 us), 0.9 us of gaps. `AG=two` keeps two all-gathers.
 Sampler step at these defaults: about 93 us without grammar and about 106 us with an llguidance-like mask (both
 traced, test_topk32 / test_draw; the target was <= 200 us).
+**Served re-run at these defaults** (job `smoke_sampling4`, `a011858848a`, `serving/smoke_real.sh sampling`, LANE=all,
+traced product decode, run with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536 because serve.sh at the buckets default
+dies in warm-up on an L1 clash, assigned to the framework and MQA decode agents; results
+runs/nemochonk-claude/sampling/real_0225). test_sampler_card PASS. temp0, topk, card_k32 and card PASS with every decode
+and prefill step on the device. Card recipe (temperature 1, top_p 1, min_p 0.005, top_k unset): 67 decode steps, 66
+of them with the device grammar mask, 7 prefills, **host share 0.0**, 308 watched draws, bound may-bite 0, repeats
+identical. nominp stays on the host as required (54/54). gpqa_minp PASS (2269 watched device draws, may-bite 10).
 
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in
