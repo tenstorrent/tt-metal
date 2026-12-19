@@ -5,8 +5,8 @@ decode block crossings, with the GDN state in vLLM KV cache blocks (tt/gdn_block
 
 The adapter is driven as vllm-tt-plugin drives it, with the block ids that vLLM would hand out chosen by the test, on a
 truncated model: 8 layers, attention at 3 and 7, so 2 layer slots and 3 GDN groups of 2 layers. Every restored state is
-compared with a cold prefill of the same tokens. ``kv_bf8`` runs bfloat8_b K and V (QWEN_SDPA_BF8=1, the default; the bf16 case sets QWEN_SDPA_BF8=0): at TP=8 the
-blocks then hold 1024 tokens and even and odd blocks start their float32 state pages at different offsets, so the
+compared with a cold prefill of the same tokens. ``kv_bf8`` runs bfloat8_b K and V (QWEN_SDPA_BF8=1, the default; the bf16 case sets QWEN_SDPA_BF8=0): at TP=8 on 8
+DRAM banks the blocks then hold 1024 tokens and even and odd blocks start their float32 state pages at different offsets, so the
 tests place start, checkpoint and destination blocks on both parities.
 
     MESH_DEVICE=P150x8 HF_MODEL=<Qwen3.8-27B dir> pytest models/demos/blackhole/qwen36/tests/test_gdn_prefix_restore.py
@@ -22,6 +22,7 @@ from models.demos.blackhole.qwen36.tests.gdn_block_helpers import PluginLayout
 from models.demos.blackhole.qwen36.tests.test_factory import compute_pcc
 from models.demos.blackhole.qwen36.tests.test_gdn_block_state import (
     BMAX,
+    CTX,
     _build,
     _compare_state,
     _decode_flags,
@@ -227,7 +228,9 @@ def test_decode_crossing_keeps_the_start_block(mesh_device, kv_bf8, monkeypatch,
     the boundary."""
     run = Run(mesh_device, monkeypatch, kv_bf8)
     bs = run.bs
-    T = 2 * bs - 1  # the first decode step ends at 2 * bs tokens, the second crosses into column 2
+    # The first decode step ends on a block boundary and the second crosses into column 2, or into column 1 when the
+    # steps would pass the model's CTX positions (2048-token blocks).
+    T = 2 * bs - 1 if 2 * bs + 2 <= CTX else bs - 1
     prompt = _prompts(1, T, seed=41)
     cols = 4
     pages = [run.blocks(cols) for _ in range(3)]

@@ -56,7 +56,9 @@ from models.demos.blackhole.qwen36.tests.test_gdn_block_state import (
     _gdn_layers,
     _parametrize,
     _prompts,
+    state_heads,
 )
+from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnLayoutError
 from models.demos.blackhole.qwen36.tt.model import Qwen36Model
 from models.demos.blackhole.qwen36.tt.spec_engine import verify_write_table
 from models.demos.blackhole.qwen36.tt.spec_sample import sampling_plan
@@ -104,7 +106,10 @@ class Pair:
         self.ref_model = build(False) if (n_layers, bmax) != (N_LAYERS, BMAX) else _build(mesh_device)
         self.spec = Qwen36MTPContractForCausalLM([self.spec_model], [self.spec_model.args], mesh_device)
         self.ref = Qwen36ForCausalLM([self.ref_model], [self.ref_model.args], mesh_device)
-        probe = PluginLayout.for_model(self.spec_model, num_blocks=1, block_size=block_size)
+        try:
+            probe = PluginLayout.for_model(self.spec_model, num_blocks=1, block_size=block_size)
+        except GdnLayoutError as e:
+            pytest.skip(f"{block_size}-token KV cache blocks do not hold the GDN state on this device: {e}")
         self.bs = probe.block_size
         self.bpu = -(-(CTX + 2 * (K + 1)) // self.bs)  # attention blocks per row
         state_blocks = probe.num_groups * (CTX // self.bs + 2 * (K + 1)) * pool_rows
@@ -364,9 +369,9 @@ def block_state(model, layer, block):
     vs = _device_tensors(v) if v is not None else [None] * len(ks)
     out = []
     for kd, vd, hd in zip(ks, vs, hs):
-        rec = kd.reshape(-1, a.gdn_dk, a.gdn_dv)
+        rec = state_heads(kd, a.gdn_dk, a.gdn_dv)
         if vd is not None:
-            rec = torch.cat([rec, vd.reshape(-1, a.gdn_dk, a.gdn_dv)])
+            rec = torch.cat([rec, state_heads(vd, a.gdn_dk, a.gdn_dv)])
         out.append((rec, hd.reshape(a.gdn_nv_tp, 4, 32, 32)))
     return out
 
