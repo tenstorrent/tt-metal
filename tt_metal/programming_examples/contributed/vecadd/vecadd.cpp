@@ -136,6 +136,12 @@ int main(int argc, char** argv) {
     // one tile wide and n_tiles tiles high, and convert both to the tiled layout before the upload.
     const uint32_t n_rows = n_tiles * TILE_HEIGHT;
     const uint32_t n_cols = TILE_WIDTH;
+    // The tiled-layout check at the end compares the sum at row-major offset 16 with the tiled result at offset 256.
+    // Give offsets 16 and 256 sums of 7 and 1.5, so that check fails without the layout conversions, whatever the seed.
+    a_data[16] = bfloat16(3.0f);
+    b_data[16] = bfloat16(4.0f);
+    a_data[256] = bfloat16(1.0f);
+    b_data[256] = bfloat16(0.5f);
     std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
     std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
 
