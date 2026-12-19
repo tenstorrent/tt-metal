@@ -39,6 +39,7 @@ VARIANTS = (
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
     "INK_MOE_FOLD",
+    "INK_WIDE_FOLD_DOWN",
     "INK_MOE_ALL_ACT",
     "INK_MOE_FINE_A",
     "INK_MOE_MASK_LOW",
@@ -255,6 +256,8 @@ def signed_scaled_front(variant):
 def expert_schedule(variant):
     """Folded expert groups occupy the sparse product scratch and supply both terms."""
     if "INK_MOE_FOLD" not in variant:
+        if "INK_WIDE_FOLD_DOWN" in variant:
+            raise ValueError("Sharing expanded W2 tiles requires folded expert products")
         return variant
     required = {
         "INK_MOE_PLANES",
@@ -498,6 +501,7 @@ EXPERT_MASKS = frozenset(
     {
         "INK_MOE_PLANES",
         "INK_MOE_FOLD",
+        "INK_WIDE_FOLD_DOWN",
         "INK_MOE_ALL_ACT",
         "INK_MOE_CACHE",
         "INK_MOE_AHEAD",

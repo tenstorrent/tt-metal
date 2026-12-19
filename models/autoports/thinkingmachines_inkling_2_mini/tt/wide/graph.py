@@ -286,6 +286,11 @@ class Workspace:
             router_short="INK_ROUTER_SHORT" in self.variant and "INK_MOE_PLANES" in self.variant,
             router_block="INK_ROUTER_BLOCK" in self.variant and "INK_MOE_PLANES" in self.variant,
             **({"fold": True} if "INK_MOE_FOLD" in self.variant else {}),
+            **(
+                {"fold_issue": True, "fold_local": True, "fold_teams": True}
+                if "INK_WIDE_FOLD_DOWN" in self.variant
+                else {}
+            ),
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant

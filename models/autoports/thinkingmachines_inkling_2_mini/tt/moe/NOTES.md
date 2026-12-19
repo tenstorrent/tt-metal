@@ -142,6 +142,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:55 | Broadcast expanded W13 stripes over worker-only rectangles | 0.12 | 0.119 | Host emulation passed 432,432 mappings across two NoCs and two transfer modes. Four alias layouts and native builds passed. All five disabled instruction streams matched. |
 | 03:01 | Split private W13 row expansion among PACK and both data movers | 0.10 | 0.073 | Four CB layouts passed. Host emulation checked 20,307,456 coefficient pairs, 1–3 producer builds passed and the control matched all five native instruction streams. |
 | 03:06 | Adjacent W2 partials and two triples per activation read | 0.085 | 0.060 | Host emulation verified 1,114,112 coefficient pairs and balanced FP32 reductions in 7,680 slots. Native builds passed with both modes and the control matched all five instruction streams. |
+| 03:07 | 2c22ddcfa7, full folded prefill schedule sweep with signed TP | 0.065 | 0.0524 | All 320 prefill comparisons and 528 grouped decoder calls passed. Sharing W2 reduced median 2048-row time to 21.608 ms from 27.959 ms with private pipelined operands. |
+| 03:10 | Integrate optional INK_WIDE_FOLD_DOWN | 0.035 | 0.019 | Graph and launcher signatures passed host validation. All 3,360 visit schedules passed including late and compact expert drops. |
 
 ### Device results on 8f3296e606b
 
@@ -898,3 +900,17 @@ The scalar path does 288 loads and stores per complete triple and input tile. Fo
 The down projection's `--fold-w2 1` mode stores the eight high K classes in matrix rows 0, 2, 4, 6, 1, 3, 5, 7. RVV loads two adjacent rows at a time. It forms the same four pairwise sums, two quartet sums and final FP32 sum as before. At 2118 products the 12 face reductions per triple can each avoid four explicit address calculations and four vector loads. The total byte count remains the same.
 
 In `--fold-w2 2`, one remote read of two adjacent activation tiles supplies six tokens. UNPACK issues both rows of the two-by-two block for each of the nine weight tiles in order. The two output pairs are captured in separate two-page rings using the pipelined protocol. The second pair is ignored for blocks whose final group has three or fewer real tokens. Processing 16 rows requires three such groups at the same 1.81 ms W2 matrix floor for 2118 products, plus any padding incurred on shorter groups. The target is 4.3 ms, compared with 5.02 ms using separate 2 KiB activation reads. Both diagnostics are restricted to the shared W2 groups.
+
+### Shared W2 integration
+
+Probe 2c22ddcfa7 included the 16-worker decoder router, one prefill router bank, short-prompt columns and grouped issue. Visits 0 and 5 used real 2048-token prefix states with and without alternating TP signs. All 160 direct and 160 instrumented prefill outputs matched the decoder on all four TP partials with zero padding. All route records matched and there were no expert set changes against FP32. Relative FP32 errors on the full prefix were 2.469 and 2.313 ppm. The table shows median direct launch times in ms across visits and signs.
+
+| Mode | 1 | 17 | 64 | 128 | 256 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Private triples with stream | 0.190 | 0.901 | 1.618 | 2.818 | 4.813 | 8.200 | 14.739 | 27.959 |
+| Private quads | 0.192 | 0.918 | 1.609 | 2.801 | 4.738 | 7.890 | 13.706 | 25.530 |
+| Shared inputs and stream | 0.194 | 0.776 | 1.370 | 2.258 | 3.729 | 6.610 | 12.670 | 24.486 |
+| Shared W2 and stream | 0.187 | 0.810 | 1.405 | 2.231 | 3.873 | 6.426 | 11.476 | 21.616 |
+| Shared W2 | 0.190 | 0.813 | 1.394 | 2.226 | 3.885 | 6.409 | 11.472 | 21.608 |
+
+The pipelined handoff alone was near the measurement spread at 2048 rows. Shared W2 spent 1.484 ms on routing, 0.289 on dispatch, 14.605 on W13 and 5.025 on W2. The independent matrix floor for the two projections remains 5.65 ms on visit 0. Adding `INK_WIDE_FOLD_DOWN` to `INK_MOE_FOLD` enables only W2 sharing and grouped scalar issue. Compact or late visits that discard folded projection masks also drop this option. No default or decoder arithmetic changes.
