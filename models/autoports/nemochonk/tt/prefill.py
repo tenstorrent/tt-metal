@@ -108,14 +108,15 @@ class Prefill:
         storage = LongExchange if rows == 4096 and model.max_seq_len >= 262144 else Exchange
         self.exchange = storage(model.mesh, links=2).reserve(rows)
         precision = os.getenv("NEMO_PROMPT_PRECISION", "standard")
-        if precision not in ("standard", "compute", "fp32"):
-            raise ValueError("NEMO_PROMPT_PRECISION must be standard, compute or fp32")
+        if precision not in ("standard", "compute", "fp32", "fp32-direct"):
+            raise ValueError("NEMO_PROMPT_PRECISION must be standard, compute, fp32 or fp32-direct")
         if precision != "standard":
             # Keep the exact normalization and TP update in both trials.
-            # Only fp32 also preserves the three streams across programs.
+            # Each fp32 variant also preserves the three streams across programs.
             self.exchange.precise = True
             print("Prompt residual precision", precision, flush=True)
-        dtype = ttnn.float32 if precision == "fp32" else ttnn.bfloat16
+        self.exchange.direct_update = precision == "fp32-direct"
+        dtype = ttnn.float32 if precision in ("fp32", "fp32-direct") else ttnn.bfloat16
         self.residuals = [allocate(model.mesh, 3 * rows, 3072, dtype=dtype) for _ in range(3)]
         self.bindings = {n: self.bind(model, cache, n) for n in self.sizes}
         self.traces = {}

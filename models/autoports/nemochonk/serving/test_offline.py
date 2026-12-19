@@ -10,7 +10,7 @@ from . import launch, offline
 
 class Offline(unittest.TestCase):
     def test_prompt_precision(self):
-        for mode in (None, "standard", "compute", "fp32"):
+        for mode in (None, "standard", "compute", "fp32", "fp32-direct"):
             args = ["--prompt-precision", mode] if mode else []
             opt, cmd = offline.resolve(["accuracy", *args, "--", "data"])
             self.assertEqual(launch.weight_environment(opt)["NEMO_PROMPT_PRECISION"], mode or "standard")

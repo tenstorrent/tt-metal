@@ -1077,6 +1077,8 @@ class Prompt:
             # Their private CB18 and CB19 remain in place.
             assert self.overlap_sum and self.stream_tail and not shortcut
             sizes = [(i, count) for i, count in sizes if i not in (18, 19)]
+        if self.fp32_residual and b.direct_update:
+            ks[1].defines = [*ks[1].defines, ("NEMO_DIRECT_UPDATE", "1")]
         if self.combine_gains or self.short_tail >= 3:
             ks[1].defines = [*ks[1].defines, ("NEMO_PROMPT_GAINS", "1")]
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]

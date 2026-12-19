@@ -56,8 +56,8 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--prompt-precision",
-        choices=("standard", "compute", "fp32"),
-        help="Use precise prompt mixing and TP sums (compute), plus FP32 residual storage and readout (fp32)",
+        choices=("standard", "compute", "fp32", "fp32-direct"),
+        help="Keep prompt sums in FP32 (compute), widen storage (fp32), or also retain sums in DST (fp32-direct)",
     )
     parser.add_argument(
         "--rms-scale",

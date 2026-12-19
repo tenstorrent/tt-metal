@@ -1,4 +1,4 @@
-Current item: Select expert reads independently for 1024- and 2048-row traces | Started 2026-12-19T09:44:08Z | Next: Check full-width prompt residuals and short expert streams | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Hold the FP32 prompt update in destination registers | Started 2026-12-19T09:49:32Z | Next: Check short expert streams and feeder overlap | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2259,3 +2259,9 @@ Six disjoint chains, 16 readers per loader. Send six pages per group along adjac
 7b4bb41fb4f, 384 + 8 CPU checks. 1797673260 (.0410 h) all eight P811008 replay outputs and IDs exact. Fused final ranking vs 1797663368 reduced scan 7.454→7.348 µs on 8/8 layers and index 8.949→8.746 on 5/8. Complete instrumented interval −.202 µs, host +.759 µs. Source order 1797666717 reduces the instrumented interval another .240. Wait for paired timings.
 
 1797655417 spans 395 calls of 513–1024 tokens, 688 of 1025–2048. B16 × 128 also calls the fused T2048 path. Separate schedules can exploit the 816 and 1136 group limits independently of T4096. Estimate .04 h to wire this to the launcher and propagate it to the sweep and the worker, opt-in until measured.
+
+#### 09:49 UTC • Prompt precision across six teachers
+
+9adaf878658, 385 + 8 CPU checks. 1797673408 (.0424 h) FP32 compute and cross-program residuals, extended pool. All 2770 cold/restored logits identical across the two admissions. Mean/p95 KL and top-1 for the complete 720-token tool reply .001923/.009767/98.61% pass vs .001965/.010138/98.33% control. However the 128-token tool continuation remains outside .003/.010 at .004714/.025123/98.44%. Truncated stagger .215582/.887531/90.86% still fails, and agent_33811 .002204/.010655/98.83% misses p95. Short .001399/.005161/99.44%, long .001732/.005366/98.13%. DRAM free 504043520 B, down 216 MiB. Worst L1 remaining 3456 B. No default change. Separate compute-only trial will isolate storage.
+
+Next reuse the four-tile destination across rank sum and all three gated residual writes. Saves a store/reload and register transfers, estimated 2–9 ms per 4096 under unchanged arithmetic. Exact comparison against 1797673408 required. Budget .04 h integration plus .10 h two device runs.

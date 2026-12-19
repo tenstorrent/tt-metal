@@ -2,7 +2,7 @@
 // Row-parallel variant of tt/kernels/wide_compute.cpp.
 #pragma once
 #include "../prefill/common.hpp"
-#ifdef NEMO_PROMPT_GAINS
+#if defined(NEMO_DIRECT_UPDATE) || defined(NEMO_PROMPT_GAINS)
 #include "../../kernels/four_sum.hpp"
 #include "../../kernels/residual_gains.hpp"
 #endif
@@ -121,6 +121,12 @@ ALWI void mix() {
 #endif
 }
 
+#ifdef NEMO_DIRECT_UPDATE
+#if !defined(NEMO_FP32_IN) || !defined(NEMO_ACCUM_UPDATE)
+#error "Direct updates require FP32 residuals and sums"
+#endif
+#include "direct_update.hpp"
+#else
 template <bool routed = false>
 ALWI void combine() {
     constexpr uint32_t stride = routed ? 4 : 3;
@@ -241,4 +247,5 @@ ALWI void combine() {
     cb_pop_front(full, 3);
 #endif
 }
+#endif
 }  // namespace

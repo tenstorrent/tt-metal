@@ -27,6 +27,7 @@ class Exchange:
     """One instance per mesh. Reuse on sequential launches and within traces."""
 
     precise = False
+    direct_update = False
 
     def __init__(self, mesh, links=1):
         assert links in (1, 2)
@@ -209,6 +210,8 @@ class Boundary:
         if wide:
             fp32 += (3, 12)
             precision.append(("NEMO_FP32_IN", "1"))
+            if b.direct_update and self.exit:
+                precision.append(("NEMO_DIRECT_UPDATE", "1"))
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
         if self.skip_diagnostics:
             assert self.streaming and self.helper_down and self.blocks and self.local_x is not None
