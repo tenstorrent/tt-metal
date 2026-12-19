@@ -761,3 +761,12 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   test_non_uniform_seeding passes. In parallel (CPU only), a feasibility check of the card's other text benchmarks
   (Terminal Bench 4.1, NL2Repo, FrontierCode-AA, AutomationBench-AA, APEX Agents, HealthBench Professional) for a
   subset that fits the ~4 h left after that.
+- 19:00Z other card benchmarks checked (CPU only, nothing sent to the model): only Terminal-Bench 4.1 (card 21.2,
+  cited from Artificial Analysis; public tag v4.1.0, Harbor + mini-swe-agent, programmatic verifier) and NL2Repo
+  (51.7; ~200 turns per task, harness settings unstated) are public and judge-free. HealthBench Professional and
+  APEX-Agents need LLM judges; FrontierCode-AA, AutomationBench-AA and AA-Briefcase are private; Work360 is internal;
+  ChartoGraphy / VideoIndex are multimodal. Terminal-Bench 4.1 on its 63 CPU tasks would take ~13–25 h at our served
+  speed for a ±10-point interval: **not run** (the remaining device time goes to completing deepswe113 and the API
+  tests). A launcher (evals/tb41_run.py, pinned task order evals/tb41_tasks.json, oracle dry-run 2/2) is ready for a
+  later run. Note: Harbor sends anonymous usage telemetry by default; a few `--help`/oracle calls ran before the
+  launcher forced HARBOR_TELEMETRY=0 (no user or project data).
