@@ -6755,7 +6755,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
                     // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
                     // read per bank written
-                    // DOOR5 (DESIGN 2.89): the row-balanced ranks. A DRAM reader's share of a backlogged door falls with its
+                    // DOOR5 (DESIGN 2.90): the row-balanced ranks. A DRAM reader's share of a backlogged door falls with its
                     // row's rank below the grid's top row (sparse_row_rate), so with uniform ranks the low rows' groups
                     // finish last at their own pace with the doors under-used. The balanced program gives each group
                     // ranks in proportion to its row's rate (sparse_rank_masks): every group then drains with the doors,

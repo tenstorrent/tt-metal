@@ -168,9 +168,10 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
-  SP_FORCE=pcn:G:ibw:res:mc:s1:vc  C++: sparse_matmul's plan_sparse keeps only the candidates matching each given
-                      field ("*" or empty: any): column parts' width, groups, K block, resident activation, activation
-                      multicast, weight read-ahead slots, static VC bank & 3 for the weight reads (SPM2 / SPM4 sweeps)
+  SP_FORCE=pcn:G:ibw:res:mc:s1:vc:bal  C++: sparse_matmul's plan_sparse keeps only the candidates matching each
+                      given field ("*" or empty: any): column parts' width, groups, K block, resident activation, activation
+                      multicast, weight read-ahead slots, static VC bank & 3 for the weight reads (SPM2 / SPM4 sweeps);
+                      bal (DOOR5) 0 the uniform item ranks, 1 the row-balanced ranks wherever the groups span rows
   SP_DOOR=1           C++: plan_sparse adds the per-(source, door) read term (SPM4; A / B until validated)
   SP_FASTRD=1         C++: sparse_matmul's weight reads grouped by bank, stateful (amm_sp_in1rw AMM_SP_FASTRD; A / B)
   GCB_SWAP=1          C++ (GCB, DESIGN.md 2.64): the global_cb program's RISCs swapped (activation gather on NoC0, the

@@ -14454,6 +14454,60 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.90 sparse_matmul's row-balanced item ranks: the DRAM read gradient by row rank, the kernel split by it (DOOR5, 2026-12-19)
+
+Branch `tcheda/automatmul-door5` (cut from tcheda/automatmul-int-j 721c3c33cab). Numbered 2.90: 2.89 is GCL9's. Tools:
+`scratchpad/door5/` (`aud/` the sparse pick audit, `g/` the offline gates, `ktest/` the host test of the rank masks,
+`job/` the Galaxy job, `tools/picks.py`).
+- **The measurement (DOOR4, Galaxy 296515; SPM8 295762).** When the doors are backlogged, a sparse DRAM reader's pace
+  falls with its row's rank below the top active row of the program's grid (NoC0 Y+ order), the same at every door and
+  with per-bank request VCs (4 VC arms: per-core pace vc 0 vs 1 corr 0.98-1.00): rowp rpa (rows 2-9, one bank a core)
+  y9 1.05-1.17 blocks / kcycle, y8 .84-.89, y7 .49-.53, y6 .39-.45, y5 .26-.30, y4 .19-.20, y3 .18-.29, y2 .21-.36;
+  rpc (rows 2-7) y7 1.30-1.35, y6 1.25-1.33, y5 .77-.81, y4 .36-.39, y3 .22-.24, y2 .27-.31; dshn (int-j's sp2_dsh pick
+  4:8:2:1:1, all banks a core) y9 1.11-1.20 ... y3 .19-.21, y2 .22-.26; dshh (the head's 4:4:8, rows 2-5) .56 / .36 /
+  .20 / .26. It is not a function of the hop distance from the door (DOOR4 grad.py: the pace relative to its door's
+  mean by (door_y - y) mod 12 is flat-noisy). A lightly loaded program (idn, no door backlog) is flat (0.73-1.35).
+  With uniform ranks (rank r to group r mod G) the low rows' groups finish last: dshn kernel max 410 k cycles against
+  a median of 308 k and a door-saturated bound of ~320 k (A x Kt Nt pages over 8 doors at 19.4 cycles).
+- **Mechanism (hypothesis, not probed).** NoC0 requests run X+ along the reader's row, then Y+ down the door's column
+  (x 0 or 9). With the doors backlogged, requests back up into the two door columns; the router input buffers share one
+  pool across VCs (64 entries: 1 per VC + 48 shared, DOOR2's NOC notes), so a request stalled for one door holds the
+  column for the others (why per-bank VCs change nothing). Each reader row joins the column at its own router, where
+  round robin gives the joining row one share against all the through traffic from the rows above it: a parking lot.
+  Counting (reader row, door) request paths per column link, the busiest links of both door columns lie at or just
+  past the top active row (rows 2-9: column 0 link 8->9 23 paths, column 9 links 5->6 / 7->8 / 9->10 18; rows 2-7:
+  column 0 7->8 / 8->9 19, column 9 7->8 17; rows 2-5: column 0 4->8 11, column 9 5->6 14): every request from below
+  passes the top rows' merges before the congested region, so the top row gets the largest share and each row below
+  about the share of what passes it, the same at every door; with no backlog there is no parking lot (idn). The probe
+  that would settle it: rowp on rows 4-9 or with one door column idle (the busiest link moves with the top row and
+  with the column's door set).
+- **The kernel (amm_sparse.h, the three sparse kernels).** A named arg sp_P: 0 the uniform ranks (unchanged
+  semantics), else P = 32 positions and the group's runtime argument is a 32-bit rank mask: group g takes the ranks r
+  whose position r mod P is set in its mask (mask_items' active and zero-fill ranks, index_items, cap_items; a compact
+  output's slot is the rank, Own::rank_of). The host's masks partition [0, P), so every item still has exactly one
+  group (host test scratchpad/door5/ktest: random masks / index rows / caps, uniform and balanced, every item exactly
+  once, ranks in order, rank_of consistent). No new DRAM access: the same reads and writes, only which core does which
+  item; krn audit clean fabric off and on (78 sparse cases, 830 dense).
+- **The masks (automatmul_program_config.hpp).** sparse_row_rate(rank below the top row): the measured rates above,
+  normalised to the top row and averaged over rpa / dshn / rpc / dshh: 1.00, 0.84, 0.56, 0.46, 0.29, 0.21, then 0.20
+  [M]. A group's rate is its lowest core row's (its cores all take its items; sparse_group_rates on the program's
+  placement, sparse_core). sparse_rank_masks: 32 positions apportioned by rate (largest remainder, at least one each),
+  laid out in smooth weighted round-robin order, so any prefix of a period is near proportional (a small active count
+  goes to the fast rows first). Uniform when the groups sit on one row or G > 32.
+- **Pricing and the pick (plan_sparse).** The balanced program's time is the doors' total work at their aggregate rate
+  (the sum of the row rates is the doors' capacity when they are backlogged): the door-shared terms at the mean items a
+  group (A / G), each group's own path (its loop, compute, item boundary, output) at the most items a group gets. The
+  uniform price has no tail (every core at the doors' fair share), so it is the uniform program's lower bound; the
+  balanced program is taken when its price is no higher at every priced count, the groups span rows, the weight is in
+  DRAM, a core has more than one block, and a door is past its MVA knee at A (N D >= Z + D, In1::sat). Debug hook
+  SP_FORCE's 8th field bal (0 / 1) forces it.
+- **Offline gates (vs int-j).** Dense 0 / 332 and 0 / 498 moved, deterministic, 551 accuracy identical, krn audit
+  0 / 830 exposed fabric off and on, sparse krn audit 0 / 72 fabric off and on; plan + build + audit <= 0.086 s a sparse
+  case (int-j 0.058). Sparse picks: 39 of 78 audit cases balanced, 28 of them with a moved (pcn, G, ibw, res, mc) (the
+  mean-items door term rewards a G that does not divide A); the reported price 0.961-1.006 of int-j's pick's (a
+  higher one: the nnz=None minimax-regret rule's choice).
+- **Device (Galaxy job, pending).** See §4 DOOR5-1.
+
 ### 2.87 sparse_matmul with experts in 32x16 tiles, natively (SPM7-T16, 2026-12-18)
 
 Branch `tcheda/automatmul-spm7t16` (base tcheda/automatmul-spm5 61ec0fb8a99). Closes SUPPORT_MATRIX's "sparse_matmul

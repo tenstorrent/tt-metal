@@ -391,7 +391,7 @@ static Mm2dProgram build_sparse_program(
         (!mc || i % s == 0 ? snd_cores : rcv_cores).push_back(cores[i]);
     }
     const CoreRangeSet all = hw::rects_crs(cores);
-    // DOOR5 (DESIGN 2.89): the row-balanced ranks (sp.bal): each group's rank mask over P positions, from its row's
+    // DOOR5 (DESIGN 2.90): the row-balanced ranks (sp.bal): each group's rank mask over P positions, from its row's
     // measured read rate (sparse_rank_masks; plan_sparse prices the same masks); the group's runtime argument is then its
     // mask. P = 0: rank r to group r mod G (the runtime argument g).
     const SparseRankMasks rmask = sp.bal ? sparse_rank_masks(sparse_group_rates(s, G, w.gx, mc)) : SparseRankMasks{};

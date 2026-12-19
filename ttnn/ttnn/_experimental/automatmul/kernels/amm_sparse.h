@@ -21,7 +21,7 @@
 // Distribution: core group g of G takes the active items of rank r = g (mod G), in order: ceil(nnz / G) items whatever
 // the mask (cost2d::plan_sparse prices exactly that). With zero fill (an expanded output, ttnn's zero_fill_on_matmul_cores
 // semantics) the inactive items are ranked the same way and group g writes zeros to its share of them.
-// DOOR5 (DESIGN 2.89): the row-balanced distribution (named arg sp_P = P > 0, P <= 32): the group's runtime argument is
+// DOOR5 (DESIGN 2.90): the row-balanced distribution (named arg sp_P = P > 0, P <= 32): the group's runtime argument is
 // a P-bit mask instead of g, and group g takes the ranks r whose position r mod P has its bit set. The host's masks
 // (sparse_rank_masks, automatmul_program_config.hpp) partition [0, P) over the G groups, so every rank still has
 // exactly one group; a group's share is its popcount / P, in proportion to its row's measured DRAM read rate.

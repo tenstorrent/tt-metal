@@ -76,7 +76,7 @@ struct AutomatmulSparse {
                                      bal);
     }
 };
-// DOOR5 (DESIGN 2.89): the row-balanced sparse distribution. When the doors are backlogged, a DRAM reader's share of
+// DOOR5 (DESIGN 2.90): the row-balanced sparse distribution. When the doors are backlogged, a DRAM reader's share of
 // them falls with its row's rank below the top row of the program's grid (NoC0 Y+ order: physical y = logical row + 2,
 // the top active row the highest), the same at every door and with per-bank VCs (Galaxy 296515: rowp rpa / rpc, one
 // bank per core, and sparse dshn, all banks per core, 4 VC arms each). Measured blocks per kcycle per row, normalised to
