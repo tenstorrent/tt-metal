@@ -35,6 +35,7 @@ class PatchMerger(LightweightModule):
             weight_cache_path=None if args.dummy_weights else weight_cache_path,
             weight_dtype=ttnn.bfloat16,
             eps=1e-6,  # Qwen3_VLPatchMerger hard-codes this
+            fp32_dest_acc_en=args.vision_layernorm_fp32_acc,
         )
 
         torch_weight = lambda name: torch.transpose(self.state_dict[f"{state_dict_prefix}.{name}.weight"], -2, -1)

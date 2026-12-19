@@ -20,10 +20,22 @@ class LayerNorm(LightweightModule):
         weight_dtype=ttnn.bfloat8_b,
         model_config=None,
         eps: float = 1e-05,
+        fp32_dest_acc_en: bool = False,
     ):
         super().__init__()
         self.device = device
         self.eps = eps
+        # fp32_dest_acc_en: accumulate in fp32 (HiFi4, no approximations) on both the sharded and interleaved paths
+        self.fp32_kernel_config = (
+            ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            if fp32_dest_acc_en
+            else None
+        )
 
         torch_weight = (
             state_dict[f"{state_dict_prefix}.weight"].unsqueeze(0).view(1, 1, dim).expand([1, SHARD_HEIGHT, dim])
@@ -91,7 +103,8 @@ class LayerNorm(LightweightModule):
                 bias=self.bias,
                 program_config=self.sharded_program_config,
                 memory_config=self.sharded_output_config,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
+                compute_kernel_config=self.fp32_kernel_config
+                or ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
             if out_sharded:
                 return x
@@ -105,7 +118,8 @@ class LayerNorm(LightweightModule):
                 weight=self.weight,
                 bias=self.bias,
                 epsilon=self.eps,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+                compute_kernel_config=self.fp32_kernel_config
+                or ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
                     math_approx_mode=False,
                     fp32_dest_acc_en=False,

@@ -46,17 +46,18 @@ class MLP(LightweightModule):
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            cache_file_name=cache_name(name),
+            # its own file: a BF16 weight (vision_precision="full") would otherwise share the bias's cache file
+            cache_file_name=cache_name(f"{name}.bias"),
         )
 
         self.four_bit_mlp = args.optimizations.bfp4_mlp
 
         # Create weights with appropriate precision
         self.linear_fc1_weight = as_weight_tensor(
-            "linear_fc1", (-1, -2), ttnn.bfloat4_b if self.four_bit_mlp else ttnn.bfloat8_b
+            "linear_fc1", (-1, -2), args.vision_bfp4_dtype if self.four_bit_mlp else args.vision_bfp8_dtype
         )
         # self.linear_fc1_weight.shape = [4304, 1152] each device of N300 sharded on dim=0
-        self.linear_fc2_weight = as_weight_tensor("linear_fc2", (-2, -1), ttnn.bfloat8_b)
+        self.linear_fc2_weight = as_weight_tensor("linear_fc2", (-2, -1), args.vision_bfp8_dtype)
         # self.linear_fc2_weight.shape = [1152, 4304] each device of N300 sharded on dim=1
 
         # Create bias
@@ -77,9 +78,11 @@ class MLP(LightweightModule):
             self.linear_fc1_weight,
             bias=self.linear_fc1_bias,
             activation="gelu",
-            compute_kernel_config=self.args.compute_kernel_config_lofi
-            if self.four_bit_mlp
-            else self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=(
+                self.args.compute_kernel_config_lofi
+                if self.four_bit_mlp
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
@@ -87,9 +90,11 @@ class MLP(LightweightModule):
             w1_out,
             self.linear_fc2_weight,
             bias=self.linear_fc2_bias,
-            compute_kernel_config=self.args.compute_kernel_config_lofi
-            if self.four_bit_mlp
-            else self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=(
+                self.args.compute_kernel_config_lofi
+                if self.four_bit_mlp
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(w1_out)
