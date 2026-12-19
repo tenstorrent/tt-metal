@@ -106,6 +106,7 @@ def configure_weights():
         from ..tt.moe.prompt.grouped import Pipeline
 
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+        Model.reuse_mixed = os.getenv("NEMO_REUSE_MIXED") == "1"
         Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
         Prompt.local_plans = os.getenv("NEMO_LOCAL_PLANS") == "1"
         Prompt.short_reads = None

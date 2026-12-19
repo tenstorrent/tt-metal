@@ -31,6 +31,7 @@ class Model:
     conversation_pool = False
     head_precision = HEAD_PRECISION
     wide_fp32 = True
+    reuse_mixed = False
 
     def __init__(self, mesh, ckpt, capacity, max_seq_len, *, cache_dir=None):
         assert tuple(mesh.shape) == (1, 4) and 1 <= capacity <= 16
@@ -89,7 +90,13 @@ class Model:
             # All buckets use one CQ. The leader's sharded pages also back B1.
             # DSA and GDP use 3 and 5 projection pages respectively. B1
             # occupies the first row of the same flat tiles as batched decode.
-            b.mixed = flat(mesh, b.capacity)
+            shortcut_pages = 9 if MoE.gate_fraction else 6 if MoE.correction else 3
+            if self.reuse_mixed:
+                from .batch.arena import reserve_mixed
+
+                reserve_mixed(b, shortcut_pages)
+            else:
+                b.mixed = flat(mesh, b.capacity)
             self.exchange._buffers.update(
                 {
                     (0, 3): b.x,
@@ -100,7 +107,6 @@ class Model:
                     (4, 1): b.mixed,
                 }
             )
-            shortcut_pages = 9 if MoE.gate_fraction else 6 if MoE.correction else 3
             values = [
                 b.x,
                 b.scratch("shortcut", shortcut_pages),

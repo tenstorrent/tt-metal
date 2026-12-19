@@ -169,6 +169,19 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*flags, "3", *extra.split()])
 
+    def test_scratch(self):
+        from . import sweep
+
+        base = "--users 16 --dual --reuse-mixed".split()
+        config = options(sweep.flags(options(base)))
+        self.assertTrue(config.reuse_mixed)
+        with TemporaryDirectory() as tmp:
+            env, _ = command(config, tmp)
+        self.assertEqual(env["NEMO_REUSE_MIXED"], "1")
+        for extra in ("--users 8", "--no-dual"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, *extra.split()])
+
     def test_scatter(self):
         from . import sweep
 

@@ -65,6 +65,11 @@ def interleave_options(parser):
         help="Select 16-user recurrent projection placement and read depth",
     )
     parser.add_argument(
+        "--reuse-mixed",
+        action=argparse.BooleanOptionalAction,
+        help="Share scratch across mixer and expert programs on the 16-user server",
+    )
+    parser.add_argument(
         "--retain-batch",
         action=argparse.BooleanOptionalAction,
         help="Retain the three residual streams locally through the final update at physical batch 16",
@@ -286,6 +291,8 @@ def options(argv=None):
         parser.error("--rms-scale needs --dual --shadow-v")
     if args.batch_projection and not (args.dual and args.users == 16 and args.overlap_decode and args.shadow_v):
         parser.error("--batch-projection needs 16 users, --dual --overlap-decode and --shadow-v")
+    if args.reuse_mixed and not (args.dual and args.users == 16):
+        parser.error("--reuse-mixed requires a 16-user server and --dual")
     if args.retain_batch and not (args.dual and args.users == 16 and args.overlap_decode):
         parser.error("--retain-batch needs 16 users with --dual and --overlap-decode")
     if args.gate_fraction and not args.dual:
@@ -421,6 +428,7 @@ def weight_environment(args):
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
+        NEMO_REUSE_MIXED=str(int(bool(getattr(args, "reuse_mixed", False)))),
         NEMO_RETAIN_BATCH=str(int(bool(getattr(args, "retain_batch", False)))),
         NEMO_RMS_SCALE=getattr(args, "rms_scale", None) or "",
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",

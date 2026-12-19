@@ -1,4 +1,4 @@
-Current item: Connect exact short prompt and split B16 schedules to the launcher | Started 2026-12-19T00:49:53Z | Next: Evaluate 128-row overlap and ring capacity | B1 32768 decode DRAM utilization: 70.652% forward, 70.400% sampled (1797641306 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Recover 26 KiB of L1 for dispatch from nonoverlapping decode buffers | Started 2026-12-19T00:52:25Z | Next: Check live headroom and exactness, compare larger rings | B1 32768 decode DRAM utilization: 70.652% forward, 70.400% sampled (1797641306 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2080,3 +2080,33 @@ gate releases at 56 rows, T128 (.10 h, target 75–105 µs).
 00:50 UTC. Short read and pipelined route selectors .025 h. 267+7
 CPU checks passed including combinations through sweep flags,
 adapter and worker initialization. None enabled until verification.
+
+00:52 UTC. 1797641360 c2232017a6 B16 took 114 s. 4096
+forward/feedback 17.5648/21.3837 ms, 48.04/62.93%. 32768
+18.3222/22.1871 ms, 49.05/63.10%. The 32K feedback union
+124.67 experts/layer vs 58.07 on the fixed position trace. DRAM
+floor 14.001 ms, exposed gaps 3.824 ms MoE, 2.362 GDP, 1.291
+DSA, .175 dense, .183 head, .014 embedding, .187 sampling, .151
+unassigned. Markers added .0075 ms at 32K. All routes exact.
+
+B1 32768 1797641306 117 KiB GDP last event 61.12 µs, next program
+at 71.28. In 1797637038 at 149 KiB last event 60.96 next 66.58.
+B16 at 117 KiB last event 89.51 of 122.69. Additional dispatch
+room may recover .15 ms at B1 and .32–.50 ms at B16. To make
+space, overlay the 10-page expert activation buffer with the
+16-page mixer output, and the 3-page attention normalization
+scratch with the 9-page expert shortcut. These are accessed via
+raw addresses on the same boundary workers by separate layers
+of a serialized command queue. Both B1 and B16 use those arenas.
+The global B1 index buffer stays separate. Never reuse TP landing
+pads, residuals or the output of a weight prefetch. Save 26624 B
+per bank. Estimate .08 h and .06 h of validation.
+
+00:53 UTC. 1797641474 at c1d47e40fd 61 s standard cold prefill,
+T128/4096/32768 0.054247/0.443161/3.866080 s and 4.51/17.97/
+16.72% FPU utilization. At T32768 GDP/DSA/MoE synchronized
+.98547/.91360/1.88173 s vs .21726/.05515/.34165 floors.
+1797641535 c1d47e40fd, 54 s, repeated standard gates exactly
+reproducing the 1797640612 table. Scratch sharing prototype .023 h,
+270+7 CPU tests passed. Verify 1920 concurrent rows exactly and
+measure headroom against the earlier configuration at 117 KiB.
