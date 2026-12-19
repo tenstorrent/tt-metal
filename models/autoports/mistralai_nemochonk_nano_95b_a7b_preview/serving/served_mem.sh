@@ -39,8 +39,37 @@ if [ $ready = 1 ]; then
   kill -INT $SPID 2>/dev/null; wait $SPID 2>/dev/null; SPID=
 else
   echo "[served_mem] RES FAIL: server not ready (died or timed out after $(( $(date +%s) - t0 )) s)"
-  grep -aE "Out of Memory|TT_FATAL|TT_THROW" $OUT/server.log | head -5 | cut -c1-400
+  grep -aE "Out of Memory|TT_FATAL|TT_THROW|does not fit" $OUT/server.log | head -5 | cut -c1-600
   rc=1
+fi
+# the startup reserve check raised: one measurement pass with the lead's lever (32 GDP snapshots, -0.21 GiB), the
+# reserve itself unchanged, so the slot still yields the warm-up peaks (the default stays the lead's decision)
+if [ $ready = 0 ] && grep -aq "KV pool does not fit" $OUT/server.log && [ -z "${NEMOCHONK_SNAPSHOTS:-}" ]; then
+  echo "[served_mem] DRAM accounting of the failed start:"
+  grep -aE "^\[nemochonk\] (mem|allocate caches|prefix caching|KV pool|DRAM free)|does not fit" $OUT/server.log | cut -c1-600
+  echo "[served_mem] RES retry with NEMOCHONK_SNAPSHOTS=32 (measurement only)"
+  SPID=; sleep 30
+  export NEMOCHONK_SNAPSHOTS=32
+  mv $OUT/server.log $OUT/server_snap64.log
+  t0=$(date +%s)
+  bash $M/serving/serve.sh > $OUT/server.log 2>&1 &
+  SPID=$!
+  for i in $(seq 1 540); do
+    curl -s -m 5 http://127.0.0.1:$PORT/v1/models | grep -q NemoChonk && { ready=1; break; }
+    kill -0 $SPID 2>/dev/null || break
+    [ $((i % 6)) = 0 ] && echo "[served_mem] waiting $((i*10)) s: $(grep -aE '^\[nemochonk\]|^warm_p0' $OUT/server.log | tail -1 | cut -c1-160)"
+    sleep 10
+  done
+  if [ $ready = 1 ]; then
+    echo "[served_mem] RES (snapshots 32) server ready after $(( $(date +%s) - t0 )) s"
+    python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model $MODEL --rows-out $OUT/rows.jsonl \
+      sweep --batch 1 --prompt 128 --out 128 --warmup 0 --repeats 1 2>&1 | tail -3
+    sleep 2
+    kill -INT $SPID 2>/dev/null; wait $SPID 2>/dev/null; SPID=
+  else
+    echo "[served_mem] RES FAIL (snapshots 32): server not ready"
+    grep -aE "Out of Memory|TT_FATAL|TT_THROW|does not fit" $OUT/server.log | head -5 | cut -c1-600
+  fi
 fi
 echo "[served_mem] DRAM accounting (per bank; 8 banks per chip):"
 grep -aE "^\[nemochonk\] (mem|allocate caches|prefix caching|KV pool|DRAM free)|Getting max_tokens_all_users|num_gpu_blocks|does not fit" $OUT/server.log | cut -c1-420
