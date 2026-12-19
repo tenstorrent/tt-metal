@@ -14612,6 +14612,43 @@ on that one case under the harness's 8-way parallel load is host-load-induced (t
 Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
 activation, output_tensor) builds. Device: NAT17_DEVICE.
 
+**The untilize fused into the pack; banked row writers (NAT19, 2026-12-19).** QB2 293494 measured the NAT12b / NAT17
+kernels at 0.85-1.29 x the tiled plan + ttnn.to_layout (rm_q27_qkvg_p128 1.294, rm_dt_up_m1024 1.113, rm_notra_m32 1.104,
+rm_m2048 1.078; coordinator: to_layout after our op breaks the native-I/O bar, so the kernels must win, not the route
+choice). Two mechanisms the tiled output has not got: (1) the serial untilize pass after the last pack (copy_tile back
+and pack_untilize_dest, a full Dst acquire / commit / wait / release per <= 4 tiles) with the writer idle until it
+starts, where the tiled writer drains subblocks as they are packed; (2) every core writing its rows in the same order:
+row r is page r, in bank r % 8, so at any moment every output core writes the same bank (a convoy on one door of eight).
+Change:
+- Compute: the final Dst tiles are packed untilized straight into the row-major CB (amm_rm.h pack_init / pack_sub:
+  pack_untilize_dest<SW, W>), in place of their tile pack. mm2d_compute (1D / 2D): each final subblock of the last K
+  block at its columns of its subblock row's SH tile rows (reserved at the row's first subblock, pushed after its last),
+  so the writer takes a subblock row while the next one computes; with a fused bias the packer goes back to tile packs
+  for the next subblock's sum (pack_untilize_uninit) and to untilize mode per final subblock. compute.cpp (BANDS / ROWS):
+  the copy-out pass the tiled output runs anyway (fp32 partials, + bias, epilogue: rm_copy_out) packs each tile row in
+  W / UB pieces (UB the largest divisor of W within the pass's 8 Dst tiles); SPILL 0 without a bias packs the Dst block
+  tile row by tile row. pack_untilize_dest reads Dst with a 16-row stride, which needs the BH Dst remap (remap_addrs +
+  swizzle_32b): set once (amm_rm::remap_on, math thread, no Dst tile live: the LLK waits for the pending packs) before
+  the last K block (1D / 2D), the Dst accumulation (SPILL 0) or the copy-out, and left on, as in the BH LLK's canonical
+  state and tt-metal's deepseek kernels, which run matmuls, SFPU ops and tile packs under it (it is transparent to every
+  Dst client). The pack-thread activations (amm_act::epi_apply: epi_pack without its packs), the math-thread UNARY op and
+  the packer's ReLU apply as before. The row-major CB holds the core's whole block and is never refilled (no L1 source
+  is reused before the fence); the tiled out CB keeps one tile (its format): L1 as the tiled plan (+ one tile; shape5 /
+  rows::shape count it).
+- Writers (amm_rm::block): per tile row, bank by bank (its rows d = b, b + 8, b + 16, b + 24; row0 is a multiple of 32),
+  the bank's door and static VC set once (noc_async_write_set_state on the writer's NoC, the bank-id address as before:
+  the same doors) and each row segment issued with its addresses and size only (noc_async_write_with_state, posted under
+  AMM_OUT_POSTED; the fence's last-block per bank, AmmOwFence::note_rm); the bank order rotated per block (rot = the
+  block's column index + its first tile row), so the cores writing the same rows spread over the eight banks (debug hook
+  RM_ROT=0: no rotation, the probe's A / B). A segment is the largest request the layout allows: consecutive row pages
+  are in different banks and the rows of one bank (d, d + 8, ...) are not contiguous in the CB, so a core owning whole
+  rows (ROWS) writes one request per row; an L1 output and a block with more than 16 column runs keep one write per run
+  and row.
+Offline: mock JIT (P150) 0 failures over every family x (none, relu, silu, exp) x bias x bf16 / fp32 x DRAM / L1, raw
+strips, ragged, K split, spill, P2, ROWS, the probe's BANDS W 4 / 12 / 30, output_tensor; sandbox -Werror 0 warnings;
+the row-major door audit (krn rm=1) 821 OK fabric off and on (48 refused at build, as NAT17: never sent row-major).
+Price: NAT19_PRICE. Device: NAT19_DEVICE.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -17056,10 +17093,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NAT17-1 (2026-12-18, §2.81 "Two routes"): Galaxy mish_m128 picks fused 1D (71.3 us) over BANDS + unary_chain (67.2 us).**
   Priced the other way round on the Galaxy 75 W die (QB2 picks the route after, 51.32 vs 51.33). Still <= tt (0.865). Missing
   mechanism in the fused 1D epilogue's math-thread share or in unary_after_us at the Galaxy clock; to measure (zones of the 1D
-  final subblocks with mish, and the unary_chain op alone, on Galaxy).
+  final subblocks with mish, and the unary_chain op alone, on Galaxy). NAT19: unary_after_us now prices the chain's SFPU at
+  the call's own solved clock (call_path plan_clock: the plan it follows; the DVFS loop runs at 1 ms) instead of F_MAX
+  (coordinator, 2026-12-19). Offline (pharn, glx) that alone does not move the pick: fused 1D 68.9 us against BANDS 60.2 +
+  the chain (higher at the lower clock), measured 71.3 / 67.2. The parts are measured in Galaxy 295753 (f1d, u1d, ubands,
+  chain, profiled f1d / u1d / ubands / old_chain): NAT19_NAT171.
 - **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
   serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
-  8-way load is host-load-induced.
+  8-way load is host-load-induced. NAT19: the native walk first (unbounded), then the tiled route bounded by its price less
+  the to_layout (plan_call_one's bound: Planner::bound0, exact below it; unbounded where the planner's kept rule can
+  override a BANDS pick, and for a UNARY activation's two routes). Over the 332 set with every call row-major: 0 picks
+  changed, serial max 0.094 -> 0.084 s (glx q27_inproj_p128 prep; the native walk itself is most of it).
 - **NAT13-1 (2026-12-18, §2.81 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
   kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
