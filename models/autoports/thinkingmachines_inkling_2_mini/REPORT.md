@@ -1,4 +1,4 @@
-Current item: check arithmetic, memory and trace sizing for the release candidate | started 2026-12-19 05:12:35 UTC | next: analyze signed BF16 and paired-tile controls at 32K | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: check the 42-visit replay and choose wide attention options | started 2026-12-19 05:15:43 UTC | next: compare independent signed router projections on the full graph | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3447,3 +3447,9 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 </details>
 
 **Constructor check.** The previous 4b7a2a12817 engine allocated exactly 9232 GPU blocks at 1048576 configured tokens. The physical 12/24/12, 6/36/6 and 18/12/18 layouts all use 48 FP16 planes per page ID across grouped banks, with 19058393088 B payload per rank including convolution rings. The constructor should compute these same values, force no extra weight copies and support every decode bucket. Estimate .055 h for independent CPU metadata and trace schedule checks across the remaining configurations.
+
+**Production allocation dry run.** Simulated allocation and warmup in the proposed Python constructor, with the hardware-facing classes mocked. Ordered ranges 12/6/6/6, KV planes per group 88666644, 86666664, 88866444 and 88666644 with the signed router on the latter three. All 16 batch limits and both uniform and hybrid layouts matched the expected counts, page sharing, all per-visit kernel and sign selections, backbone wiring, eager and captured plan calls. Total .038 h setup and testing. The four-chip check is separate.
+
+**Page bound.** Check that both long served points fit when all active rows need an independent global page table, each local group has a 1024-token history, the scheduler has 2048 input rows in total and the physical allocator reserves page zero. Estimate .04 h for enumeration, a tight disjoint allocation witness and rejection of a missing live lease. This is independent of vLLM's management of evictable cached prefixes.
+
+**Independent page capacity.** Enumerated all 262144 combinations of chunk length and page alignment. For n rows the sliding window can touch at most floor((n + 1277)/128) pages per local group. Summing and bounding the floors for R active rows subject to 2048 new tokens in total gives at most floor((2048 + 1277 R)/128). All five sliding groups together need up to 125 pages with one user and 875 with sixteen. Reserving 8192 independent global IDs and null page 0 yields **8318/9232** pages for 1048448+128 and **9068/9232** for 16 × (65408+128). Both bounds have concrete misaligned witnesses. The page checker accepted both and rejected nulling the first live sliding page. This bounds live tokens. Cached prefixes may still need eviction and server metrics are checked separately. The 16-user shape evenly divides the nominal pool, leaving 164 spare physical pages. Estimated .04 h, actual .012 h through first test execution.
