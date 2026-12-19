@@ -201,7 +201,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     bool kv_chains,
     const std::optional<ttnn::Tensor>& side_q,
     const std::optional<ttnn::Tensor>& side_out,
-    const std::optional<ttnn::Tensor>& side_stats) {
+    const std::optional<ttnn::Tensor>& side_stats,
+    bool union_walk) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -232,7 +233,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         kv_chains,
         side_q,
         side_out,
-        side_stats);
+        side_stats,
+        union_walk);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -980,6 +982,10 @@ void bind_sdpa(nb::module_& mod) {
                 true sum, a factor every partial shares). A block keeping nothing: zeros. Partials s merge as
                 sum_s w_s O_s / sum_s w_s, w_s = l_s exp(scale (m_s - M)) with M the max m_s over the partials with
                 l_s > 0; empty partials (l_s = 0) get weight 0, and a row with no nonempty partial is zeros.
+            union_walk (bool): compute finds each ring iteration's streamed pieces from the set bits of their union
+                words instead of scanning every piece of the shard (same steps in the same order, so the same
+                output). Faster per iteration; at the MAGI-2 refiner's shape it gains in low precision (bf8 K / V,
+                LoFi) and loses in lossless (bf16 K / V), where it changes the cores' DRAM timing. Defaults to False.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -1014,7 +1020,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("kv_chains") = true,
         nb::arg("side_q").noconvert() = nb::none(),
         nb::arg("side_out").noconvert() = nb::none(),
-        nb::arg("side_stats").noconvert() = nb::none());
+        nb::arg("side_stats").noconvert() = nb::none(),
+        nb::arg("union_walk") = false);
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.

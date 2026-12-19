@@ -71,7 +71,8 @@ class RefinerWindowLayout:
     `text_blocks` (default: the text's) text blocks are kept, the ones past the text empty: every text length up to
     `text_blocks` blocks gives the same rows, mask shape and side queries."""
 
-    def __init__(self, geometry: RefinerWindowGeometry, sp: int, parts: int, text_blocks: int | None = None):
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int, parts: int, text_blocks: int | None = None,
+                 cores: int | None = None, q_heads: int = 1, gqa_group: int = 1, run: int = 2):  # fmt: skip
         self.geometry, self.sp = geometry, sp
         g = geometry
         B = BLOCK
@@ -119,6 +120,8 @@ class RefinerWindowLayout:
         self.tail_local = sorted({local[i // parts] for i in range(k)})
         if sp > 1:
             self._balance_shards(g, sp, start, count, window_of_block)
+        if cores:
+            self._balance_cores(g, sp, start, count, window_of_block, k, cores, q_heads, gqa_group, run)
 
         offs = torch.arange(B)
         token = start[:, None] + offs[None, :]
@@ -197,6 +200,39 @@ class RefinerWindowLayout:
                 t[b : b + run] = tmp
             moved[hi, ah[0]] = moved[lo, al[0]] = True
 
+    def _balance_cores(self, g, sp: int, start, count, window_of_block, n_side: int, cores: int, q_heads: int,
+                       group: int, run: int) -> None:  # fmt: skip
+        """Permute each shard's window blocks (in place) so the attention's cores get about the same work. The op deals
+        its `cores` cores equal runs of units (K/V head, Q block, q head; text side queries spread among them), so a
+        core holding windows with many neighbours, or a side query (the shard's every block), would otherwise take
+        the longest. A unit's work: the score tiles of its kept blocks. Swaps of aligned runs of `run` window blocks
+        (neighbours stay neighbours: a pass's K/V union stays small), the text blocks in place. Memoized: the same
+        shapes give the same permutation."""
+        bps = self.bps
+        key = (tuple(g.grid), tuple(g.radius), sp, bps, n_side, cores, q_heads, group, run,
+               tuple(window_of_block.tolist()), tuple(count.tolist()))  # fmt: skip
+        perms = _CORE_PERMS.get(key)
+        if perms is None:
+            units = sparse_core_units(bps, n_side, q_heads, group, cores).double()  # [cores, bps]
+            side = sparse_core_side_units(bps, n_side, q_heads, group, cores).double()  # [cores]
+            tiles = (count + TILE - 1) // TILE
+            text_tiles = float(tiles[(window_of_block < 0) & (count > 0)].sum())
+            wtiles = (g.block_len + TILE - 1) // TILE
+            wcost = torch.tensor([float(wtiles[torch.tensor(g.neighbours(w))].sum()) for w in range(g.n_windows)])
+            perms = []
+            for s in range(sp):
+                sl = slice(s * bps, (s + 1) * bps)
+                wob, cnt = window_of_block[sl], count[sl]
+                movable = wob >= 0
+                cost = torch.where(movable, wcost[wob.clamp(min=0)] + text_tiles, (cnt > 0).double() * text_tiles)
+                side_cost = float(tiles[sl][cnt > 0].sum())
+                perms.append(_balance_slots(units, side * side_cost, cost.double(), movable, run))
+            _CORE_PERMS[key] = perms
+        for s, perm in enumerate(perms):
+            sl = slice(s * bps, (s + 1) * bps)
+            for t in (start, count, window_of_block):
+                t[sl] = t[sl][perm]
+
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:
         """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""
         out = torch.zeros(x.shape[0], self.padded_len, x.shape[-1], dtype=x.dtype)
@@ -222,6 +258,93 @@ class RefinerWindowLayout:
                                                                   dims=dims))  # fmt: skip
         counts = replicated(self.counts, mesh_device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         return WindowRouting(mask, counts, self.padded_len, list(self.side_local), self.side_shard)
+
+
+_CORE_PERMS: dict = {}  # RefinerWindowLayout._balance_cores' permutations by shape
+
+
+def _side_spread(idx: int, nqc: int, nqh: int, side_first: int, group: int) -> tuple[int, int]:
+    """sparse_ring_sdpa's GQA unit order with side queries (sparse_balance::gqa_side_spread): unit -> (q head, Q block);
+    Q blocks from side_first are the side queries, spread evenly over each K/V head's units."""
+    r = idx % (nqh * nqc)
+    n = group * nqc
+    rg = r % n
+    head0 = (r // n) * group
+    ns = group * (nqc - side_first)
+    before = 0
+    for j in range(ns):
+        p = ((2 * j + 1) * n) // (2 * ns)
+        if p == rg:
+            return head0 + j % group, side_first + j // group
+        before += 1 if p < rg else 0
+    t = rg - before
+    return head0 + t % group, t // group
+
+
+def _core_runs(units: int, cores: int) -> list[int]:
+    """The op's flat split: core c holds units [b[c], b[c + 1]) (the first units % cores cores one more)."""
+    base, rem = divmod(units, cores)
+    b = [0]
+    for c in range(cores):
+        b.append(b[-1] + base + (1 if c < rem else 0))
+    return b
+
+
+def sparse_core_units(bps: int, n_side: int, q_heads: int, group: int, cores: int) -> torch.Tensor:
+    """[cores, bps]: how many of local Q block b's units (one per q head) sparse_ring_sdpa deals to core c."""
+    nqc = bps + n_side
+    b = _core_runs(q_heads * nqc, cores)
+    out = torch.zeros(cores, bps, dtype=torch.int64)
+    for c in range(cores):
+        for u in range(b[c], b[c + 1]):
+            _, qc = _side_spread(u, nqc, q_heads, bps, group)
+            if qc < bps:
+                out[c, qc] += 1
+    return out
+
+
+def sparse_core_side_units(bps: int, n_side: int, q_heads: int, group: int, cores: int) -> torch.Tensor:
+    """[cores]: side-query units per core."""
+    nqc = bps + n_side
+    b = _core_runs(q_heads * nqc, cores)
+    return torch.tensor([sum(1 for u in range(b[c], b[c + 1]) if _side_spread(u, nqc, q_heads, bps, group)[1] >= bps)
+                         for c in range(cores)])  # fmt: skip
+
+
+def _balance_slots(units: torch.Tensor, fixed: torch.Tensor, cost: torch.Tensor, movable: torch.Tensor, run: int,
+                   max_swaps: int = 4000) -> torch.Tensor:  # fmt: skip
+    """A permutation of the slots (perm[new slot] = old slot) lowering sum_c work_c^2, work = fixed + units @ cost:
+    swaps of aligned runs of `run` slots (the run's order kept, so neighbouring windows stay neighbours), repeatedly
+    the best swap of a run of one of the busiest cores with any run."""
+    n = cost.numel()
+    nr = n // run
+    perm = torch.arange(n)
+    cost = cost.clone()
+    ok = movable[: nr * run].view(nr, run).all(1)
+    runs = torch.nonzero(ok).flatten()
+    ur = units[:, : nr * run].view(units.shape[0], nr, run)  # [cores, runs, run]
+    work = fixed + units @ cost
+    sq = work.pow(2).sum()
+    for _ in range(max_swaps):
+        cr = cost[: nr * run].view(nr, run)
+        busy = torch.argsort(work, descending=True)[:4]
+        cand = torch.nonzero((ur[busy].sum(2) > 0).any(0) & ok).flatten()  # runs of the busiest cores
+        if cand.numel() == 0 or runs.numel() == 0:
+            break
+        d = cr[runs][None, :, :] - cr[cand][:, None, :]  # [A, m, run]: run a's slot j takes run b's slot j's cost
+        du = ur[:, cand, None, :] - ur[:, None, runs, :]  # [cores, A, m, run]
+        new = work[:, None, None] + (du * d[None]).sum(-1)  # [cores, A, m]
+        gain = sq - new.pow(2).sum(0)
+        i = int(torch.argmax(gain))
+        if float(gain.flatten()[i]) <= 1e-6:
+            break
+        a, b = int(cand[i // runs.numel()]), int(runs[i % runs.numel()])
+        sa, sb = slice(a * run, (a + 1) * run), slice(b * run, (b + 1) * run)
+        work = work + ((units[:, sa] - units[:, sb]) * (cost[sb] - cost[sa])[None]).sum(1)
+        cost[sa], cost[sb] = cost[sb].clone(), cost[sa].clone()
+        perm[sa], perm[sb] = perm[sb].clone(), perm[sa].clone()
+        sq = work.pow(2).sum()
+    return perm
 
 
 def _side_out(ccl_manager, heads: int, rows: int, dim: int) -> ttnn.Tensor:
@@ -282,9 +405,10 @@ def refiner_window_attention(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    union_walk: bool = False,
 ) -> ttnn.Tensor:
     """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] (GQA, Hq a multiple of Hkv) in `RefinerWindowLayout` rows ->
-    [1, Hq, rows, D] bf16, the text rows included."""
+    [1, Hq, rows, D] bf16, the text rows included. union_walk: the op's union_walk (same output)."""
     buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis)
     side_q = _side_q(q, routing, ccl_manager, sp_axis)
     side_out = _side_out(ccl_manager, q.shape[1], side_q.shape[2], q.shape[3])
@@ -312,6 +436,7 @@ def refiner_window_attention(
         kv_chains=False,
         side_q=side_q,
         side_out=side_out,
+        union_walk=union_walk,
     )
     ttnn.deallocate(side_q)
     g = all_gather(ccl_manager, side_out, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D + 64]

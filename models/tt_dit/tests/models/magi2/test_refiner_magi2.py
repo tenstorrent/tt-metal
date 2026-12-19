@@ -21,14 +21,13 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
-from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
-from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
+from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat, norm_apply, row_sumsq
+from models.tt_dit.models.transformers.magi2.layer_kernels import gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, reduce_scatter, sdpa_setup
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge, sum_parts
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
     MAX_K_PIECES,
-    RefinerWindowLayout,
     refiner_window_attention,
     window_k_chunk,
 )
@@ -77,7 +76,7 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
     scale = HEAD_DIM**-0.5
     name = f"{latent}+{n_text},{inputs}"
     geometry = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
-    layout = RefinerWindowLayout(geometry, sp, parts=4)
+    layout = tr.window_layout(geometry, sp, 4)
     k_chunk = window_k_chunk(layout.rows_per_shard, tr.K_CHUNK)
     logger.info(f"{geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows {geometry.grid}, "
                 f"{layout.rows_per_shard} rows per device (K chunk {k_chunk}), text blocks {layout.side_local} on "
@@ -122,7 +121,7 @@ def test_window_k_chunk():
     """Full size: 256-row K chunks at every prompt length (past 2,048 text tokens a shard takes 260 pieces)."""
     for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 256), (2525, 256), (7000, 256)):
         g = ref.RefinerWindowGeometry((63, 68, 120), tr.BLOCK_SIZES, tr.RADIUS, n_text)
-        lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
+        lay = tr.window_layout(g, 8, 4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
         got = window_k_chunk(lay.rows_per_shard, tr.K_CHUNK)
         assert got == k_chunk and lay.rows_per_shard // got <= MAX_K_PIECES, (n_text, lay.rows_per_shard, got)
 
@@ -131,7 +130,7 @@ def test_window_layout():
     sp, parts = 8, 4
     for latent, n_text in ((LATENT, N_TEXT), (LATENT, 429), ((8, 16, 24), 18)):
         g = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
-        lay = RefinerWindowLayout(g, sp, parts=parts)
+        lay = tr.window_layout(g, sp, parts)
         tor = lay.token_of_row
         assert torch.equal(tor[tor >= 0].sort().values, torch.arange(g.n_tokens))
         m = lay.bps // parts
@@ -203,6 +202,21 @@ def _layers(mesh_device, layer_idx: int, seed: int):
     return torch_layer, layer, Reference(layout), gen
 
 
+def _bitwise(a, b) -> None:
+    """Device 0's shards of a and b (tensors or equal-length tuples) bit-identical."""
+    pairs = list(zip(a, b)) if isinstance(a, (tuple, list)) else [(a, b)]
+    for i, (x, y) in enumerate(pairs):
+        x, y = device0(x).contiguous(), device0(y).contiguous()
+        assert list(x.shape) == list(y.shape) and x.dtype == y.dtype, (i, x.shape, y.shape, x.dtype, y.dtype)
+        view = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
+        assert int((x.view(view) != y.view(view)).sum()) == 0, f"output {i} differs"
+
+
+def _whole(t):
+    """A sublayer's output as one tensor (one-modality layers give their row parts)."""
+    return tr._cat_rows(t) if isinstance(t, list) else t
+
+
 @GALAXY
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm"), pytest.param(2, id="single")])
@@ -210,7 +224,7 @@ def test_refiner_attention(mesh_device, layer_idx):
     torch_layer, layer, rf, gen = _layers(mesh_device, layer_idx, 60 + layer_idx)
     x = structured_hidden(rf.n, tr.HIDDEN, gen)  # fp32 residual (layers >= 1)
     expected = rf(torch_layer.attention, x)
-    out = rf.seq.download(layer.attention_out(rf.seq.upload(x), None, rf.seq))
+    out = rf.seq.download(_whole(layer.attention_out(rf.seq.upload(x), None, rf.seq)))
     nv = rf.seq.n_video
     for label, rows in (("video rows", slice(0, nv)), ("text rows", slice(nv, rf.n))):
         check(f"refiner_attention[{layer_idx}] {label}", out[rows], expected[rows], pcc=FLOOR_PCC, rmse=FLOOR_RMSE,
@@ -225,7 +239,7 @@ def test_refiner_mlp(mesh_device, layer_idx):
     torch_layer, layer, rf, gen = _layers(mesh_device, layer_idx, 70 + layer_idx)
     x = torch.randn(rf.n, tr.HIDDEN, generator=gen)
     expected = rf(torch_layer.mlp, x)
-    out = rf.seq.download(layer.mlp_out(rf.seq.upload(x), None, rf.seq))
+    out = rf.seq.download(_whole(layer.mlp_out(rf.seq.upload(x), None, rf.seq)))
     check(f"refiner_mlp[{layer_idx}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=rf.n)
 
 
@@ -286,6 +300,43 @@ def test_add_sumsq(mesh_device):
     expected = want.double().pow(2).sum(-1)
     got = device0(ss).double()[..., 0]
     assert ((got - expected).abs() / expected).max() < 1e-4
+
+
+@GALAXY
+@pytest.mark.timeout(600)
+def test_row_parts(mesh_device):
+    """The kernels' row parts (eltwise_kernel.split_pages) against the same kernels on whole tensors: bit-identical."""
+    gen = torch.Generator().manual_seed(47)
+    rows, c, d, hq, hk = 2048, 1024, 128, 8, 2
+    dev = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
+    halves = lambda t: [ttnn.slice(t, [0, 0, a, 0], [1, 1, a + rows // 2, t.shape[-1]]) for a in (0, rows // 2)]  # noqa: E731
+
+    x = dev(torch.randn(rows, c, generator=gen) * 3, ttnn.float32)
+    w = dev((1 + torch.randn(c, generator=gen) * 0.2).view(1, c).expand(32, c).contiguous(), ttnn.float32)
+    ss = row_sumsq(x)
+    whole = norm_apply(x, ss, w, None, inv_dim=1.0 / c, eps=1e-6)
+    _bitwise(norm_apply(x, ss, w, None, inv_dim=1.0 / c, eps=1e-6, parts=2), halves(whole))
+
+    dd = dev(torch.randn(rows, c, generator=gen))
+    _bitwise(add_sumsq(x, halves(dd)), add_sumsq(x, dd))
+
+    oh = dev(torch.randn(1, hq, rows, d, generator=gen))
+    g = torch.zeros(rows, 32)
+    g[:, :hq] = torch.randn(rows, hq, generator=gen) * 3
+    g = dev(g)
+    whole = gate_mul_gseg([oh], g, d // 32)
+    _bitwise(gate_mul_gseg([oh], halves(g), d // 32, parts=2), halves(whole))
+    _bitwise(gate_mul_gseg([oh], g, d // 32, parts=2), halves(whole))
+
+    qkv = dev(torch.randn(rows, (hq + 2 * hk) * d, generator=gen) * 2)
+    wq, wk = (dev((1 + torch.randn(d, generator=gen) * 0.2).view(1, d).expand(32, d).contiguous(), ttnn.float32)
+              for _ in range(2))  # fmt: skip
+    ang = torch.rand(rows, 48, generator=gen) * 6.28
+    cos = dev(torch.cat([ang.cos(), ang.cos(), torch.ones(rows, d - 96)], dim=-1), ttnn.float32)
+    sin_s = dev(torch.cat([-ang.sin(), ang.sin(), torch.zeros(rows, d - 96)], dim=-1), ttnn.float32)
+    args = (hq, rows, wq, wk, cos, sin_s)
+    _bitwise(qkv_heads_norm_rope(halves(qkv), *args, eps=1e-6, half=48, kv_heads=hk),
+             qkv_heads_norm_rope(qkv, *args, eps=1e-6, half=48, kv_heads=hk))  # fmt: skip
 
 
 @GALAXY

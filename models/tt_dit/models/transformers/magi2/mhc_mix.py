@@ -117,6 +117,7 @@ _PROGRAMS: dict[tuple, tuple] = {}
 F32_TILE_BYTES = TILE * TILE * 4
 SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT = 0, 1, 2, 3, 4, 16
 SK_BATCH = 4  # Sinkhorn units through the steps together
+SK_CMP = 5  # the writer's compact-tile scratch (mhc_boundary.mhc_sinkhorn)
 
 
 def _cores_range(off: int, count: int, grid) -> ttnn.CoreRangeSet:
@@ -143,7 +144,7 @@ def _split_defines(units: int, ncores: int, off: int, grid) -> tuple[ttnn.CoreRa
                                           ("MHC_GRID_Y", str(grid.y)), ("MHC_CORE_OFF", str(off))]  # fmt: skip
 
 
-def _sk_build(device, T, io, iters, eps, split, row_max=False):
+def _sk_build(device, T, io, iters, eps, split, row_max=False, compact=None):
     """The Sinkhorn kernels of mhc_mix_sk on `split` = (ncores, first core), cached. Work units are half token-tiles
     (16 rows, SFPU ops on one face), SK_BATCH of them per pass through the steps. row_max: the reader makes the row maxima (io's mx slot is unused)."""
     m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
@@ -152,6 +153,8 @@ def _sk_build(device, T, io, iters, eps, split, row_max=False):
     )
     if row_max:
         key += ("row_max",)
+    if compact is not None:
+        key += ("compact", compact.memory_config().buffer_type)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -170,6 +173,11 @@ def _sk_build(device, T, io, iters, eps, split, row_max=False):
         for t in (m, col_sum, row_sum):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [SK_OUT] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        wwd = wd
+        if compact is not None:  # the compact h_res tiles too (writer_mhc_sinkhorn.cpp SK_COMPACT)
+            writer_ct += ttnn.TensorAccessorArgs(compact).get_compile_time_args() + [SK_CMP]
+            cbs.append(cb(SK_CMP, 4, ttnn.bfloat16, BF16_TILE_BYTES))
+            wwd = wd + [("SK_COMPACT", "1")]
         compute_ct = [SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT, 2 * iters, f32_bits(eps), SK_BATCH]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         compute_cfg.dst_full_sync_en = True  # 2 fp32 dest tiles per unit of a batch
@@ -183,7 +191,8 @@ def _sk_build(device, T, io, iters, eps, split, row_max=False):
                                   common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=rwd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_sinkhorn.cpp"),
                                   core_ranges=cores, compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (2 if compact is not None else 1),
+                                  config=ttnn.WriterConfigDescriptor(), defines=wwd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_sinkhorn.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                                   defines=wd),
