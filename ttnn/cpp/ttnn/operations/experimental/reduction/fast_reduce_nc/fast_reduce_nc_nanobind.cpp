@@ -60,6 +60,7 @@ void bind_fast_reduce_nc(nb::module_& mod) {
         mod,
         R"doc(
               Performs optimized reduction operation on dim 0, 1, or [0,1]. Returns an output tensor.
+              Without compute_kernel_config, every input dtype accumulates in fp32 (fp32_dest_acc_en).
               FLOAT32 input sums at full precision when fp32_dest_acc_en is set; fast_and_approximate_mode=True
               uses the faster FPU path, which truncates FLOAT32 to tf32.
         )doc",
