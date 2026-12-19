@@ -125,6 +125,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     }
     if (!tile) {
 #ifdef INK_BATCH_STRIPES
+#ifdef INK_FOLD_COMPACT
+        if (!mlp) {
+            local::folded_input();
+            return;
+        }
+#endif
         compact_input();
         return;
 #endif
@@ -219,7 +225,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     const decoder::Plan p;
     decoder::prepare(p, false);
-#ifdef INK_FOLD_BATCH
+#if defined(INK_FOLD_BATCH) && !defined(INK_FOLD_COMPACT)
     local::fold_tiled();
 #endif
     if (p.worker < 70) {

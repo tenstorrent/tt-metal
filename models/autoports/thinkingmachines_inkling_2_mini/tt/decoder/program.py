@@ -244,6 +244,8 @@ def descriptor(
     if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
         raise ValueError("The row exchange and expert planes need the same workspace")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    if "INK_FOLD_COMPACT" in variant and not {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant):
+        raise ValueError("Direct folding requires contiguous stripes and the two-bank projection")
     if "INK_BATCH_READ" in variant and "INK_BATCH_STRIPES" not in variant:
         raise ValueError("Batch reads need contiguous multirow stripes")
     if "INK_BATCH_STRIPES" in variant:

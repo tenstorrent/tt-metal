@@ -55,6 +55,7 @@ VARIANTS = (
     "INK_LANE_QKV",
     "INK_FOLD_QKV",
     "INK_FOLD_BATCH",
+    "INK_FOLD_COMPACT",
     "INK_EXPAND_LOOP",
     "INK_EXPAND_MASK",
     "INK_EXPAND_UNROLL",
@@ -283,7 +284,7 @@ def schedule(variant, rows):
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
     skip = set() if rows == 1 else expansion
     if rows not in (2, 4):
-        skip.update(("INK_FOLD_BATCH", "INK_BATCH_STRIPES", "INK_BATCH_READ"))
+        skip.update(("INK_FOLD_BATCH", "INK_FOLD_COMPACT", "INK_BATCH_STRIPES", "INK_BATCH_READ"))
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
@@ -496,6 +497,7 @@ def visit_schedule(variant, visit):
                 "INK_LANE_QKV",
                 "INK_FOLD_QKV",
                 "INK_FOLD_BATCH",
+                "INK_FOLD_COMPACT",
                 "INK_EXPAND_LOOP",
                 "INK_EXPAND_MASK",
                 "INK_EXPAND_UNROLL",

@@ -1,4 +1,4 @@
-Current item: parallelize masked router projections and selection for short prefill | started 2026-12-19 02:00:25 UTC | next: measure transition points on both corpora and choose long sweep cases | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: fold two and four short rows directly from contiguous stripe transfers | started 2026-12-19 02:03:07 UTC | next: compare compact histories then measure the best combined schedules | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3474,3 +3474,7 @@ At fb750a17304 the separate-low integration passed (.0307 device h). All expert 
 The host enumeration of all 512 lengths verified complete coverage of active tokens without cross-row writes, plus every dispatch notification count and score group. Separate areas of CB42 hold the current 1024-byte score row, 32 returned records and up to eight outgoing records. Semaphore IDs 0 and 1 are retired before dispatch on all active workers. CB44 retains the scores until all recipients deliver their selections, even if the local reader retires earlier. No extra static L1.
 
 At f81989a9111 (.0116 h), both compact activation variants passed all 20 comparisons at B2/4. The push schedule saved 35.02/21.00 µs per visit, receiver pulls saved 39.34/32.06. Project B2/B4 step gains of 1.89/1.54 ms for receiver pulls over the original. Folding and compact rows have alternative consumer layouts, so do not add their measured savings.
+
+**Eliminate an intermediate activation copy.** The receiver-pull and folded variants have distinct input layouts. At B2/B4 the combined graph can consume 18432/36864 bytes per worker directly from the landing buffer and skip retile-to-CB0 followed by a new pass over CB0. The 36864/73728 bytes removed per worker cost at least .85/1.71 µs at 32 bytes/cycle, plus instructions and synchronization. Estimate .07 h implementation and .016 h board time, target 3/5 µs per visit incremental, in addition to the larger savings from using both existing schedules together. For the first tile only, a temporary in CB0 keeps the original activation rows valid. Verify every source and destination on CPU and require exact decoder outputs.
+
+The CPU index replay recovered all 9216/18432 contiguous words and verified the source was still intact at every vector read. With four live rows per group, the last input word of group zero is 767, below the start of destination tile one at 1024. Tile zero alone needs staging. Compare against direct row pulls with and without a separate fold.

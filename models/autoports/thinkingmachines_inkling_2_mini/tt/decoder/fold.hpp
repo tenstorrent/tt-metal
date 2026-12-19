@@ -43,7 +43,29 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
     const auto m6 = mask(6);
     const auto m7 = mask(7);
 
-#ifdef INK_FOLD_BATCH
+#ifdef INK_FOLD_COMPACT
+    static_assert(INK_FOLD_ROWS == INK_COMPACT_ROWS && INK_FOLD_ROWS <= 4);
+    // Copy only column zero's four face fragments into the first
+    // output tile. For all other tiles, descending order keeps the
+    // second bank above every unread compact fragment in CB2.
+    for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned r = 0; r < INK_FOLD_ROWS; ++r) {
+            auto src = landing + r * 192 + (j / 2) * 96 + (j % 2) * 16;
+            __riscv_vse16_v_u16m2(first + j * 256 + r * 16, __riscv_vle16_v_u16m2(src, 16), 16);
+        }
+    }
+    for (unsigned face = 72 * 4; face != 0;) {
+        --face;
+        const unsigned k = face / 4;
+        const unsigned j = face % 4;
+        const auto src = landing + (k / 3) * 192 * INK_FOLD_ROWS + (k % 3) * 32 + (j / 2) * 96 + (j % 2) * 16;
+#pragma GCC unroll 4
+        for (int row = INK_FOLD_ROWS - 1; row >= 0; --row) {
+            auto input = k == 0 ? first + face * 256 + row * 16 : src + row * 192;
+            auto v = __riscv_vle16_v_u16m2(input, 16);
+            auto x = first + face * 256 + row * 64;
+            auto y = landing + face * 256 + row * 64;
+#elif defined(INK_FOLD_BATCH)
     // Each input face already contains one high or low component.
     // Expand the last row first to keep the remaining sources intact.
     for (unsigned face = 0; face < 72 * 4; ++face) {
