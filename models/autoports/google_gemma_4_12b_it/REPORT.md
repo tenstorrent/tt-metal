@@ -92,22 +92,27 @@ sliding SDPA 94, binary eltwise 80, RMSNorm 62, full SDPA 49, RoPE 30, typecasts
 Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 0.545 s (util 0.54), norms/eltwise
 0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
 
-### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py; commit 83f6a47edd0, bf16 KV)
-Fresh random token prompts (no prefix-cache hits), ignore_eos, greedy on the device sampler (host-sampled share 0%).
-Per-user tok/s = 1000 / mean ms per token after the first; "steady" = the window in which every request decodes.
+### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py; final commit dcf77205c21, bf16 KV)
+Fresh random token prompts (no prefix-cache hits), ignore_eos, greedy on the device sampler (host-sampled share 0%);
+each case waits for an idle server first. Per-user tok/s = 1000 / mean ms per token after the first; "steady" = the
+window in which every request decodes. work/final/dcf77205c21/bench/served_bench.json (01:15Z on 12-19).
 
 | case | TTFT (s) | tok/s per user | tok/s total (steady) |
 |---|---|---|---|
-| 128 in / 128 out, 1 user, warm (3 runs) | 0.080 | 33.5 (29.9 ms/token) | 33.8 |
-| 4096 in / 256 out, 1 user | 1.11 | 31.1 | 31.3 |
-| 32768 in / 256 out, 1 user | 11.76 | 30.0 | 30.1 |
-| 4096 in / 512 out, 16 users (arriving together) | 9.37 mean (prefill queue) | 19.2 steady (14.8 incl. waits behind others' prefill) | 306 steady |
+| 128 in / 128 out, 1 user, warm (3 runs) | **0.071** | **34.9** (28.6 ms/token) | 35.2 |
+| 4096 in / 256 out, 1 user | 1.03 | 32.5 | 32.6 |
+| 32768 in / 256 out, 1 user | 10.16 | 31.3 | 31.5 |
+| 4096 in / 512 out, 16 users (arriving together) | 8.77 mean, 16.7 max (prefill queue) | 20.6 steady (15.8 incl. waits behind others' prefill) | **330** steady (198 over the whole wall) |
+
+Served per-user decode is within 3% of the traced generator step at b1 (28.6 vs 27.8 ms at 4K; host gap ~0.3 ms
+per step plus the sampler); at 16 users the served steady step (48.5 ms) is 3.5 ms above the traced 45.0 ms because
+the users sit at mixed contexts and one prefill chunk interleaves now and then.
 
 128/128 floors: TTFT floor = 128-token prefill floor (weights 24.7 ms) + one decode step (24.8 ms) = 49.5 ms ->
-share 0.62; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.83.
+share 0.70; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.87.
 Tier (tt-inference-server convention): ceiling step = 11.9 G params × 2 B / 560 GB/s = 42.5 ms -> decode ceiling
-23.5 tok/s, TTFT ceiling 85 ms. Measured 33.5 tok/s = 1.43× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 80 ms =
-0.94× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
+23.5 tok/s, TTFT ceiling 85 ms. Measured 34.9 tok/s = 1.49× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 71 ms =
+0.84× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
 
 Served-path defects found and fixed on the way: page tables were rebuilt and checked at full 8192-column width every
 step (b1 loop 33.7 -> 29.7 ms, 16c5cafde0e); the plugin clamped sliding-window tables to the pool size, which cut
