@@ -401,6 +401,11 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // Fused GLU / MoE-gate kernels with a Blackhole kernel only (clamped_silu_glu.h, situ_glu.h,
+    // moe_gate_sqrt_softplus.h): the harness dispatches them on Blackhole.
+    CLAMPED_SILU_GLU                = 65,
+    SITU_GLU                        = 66,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS = 67,
 };
 
 enum class PackMode : std::uint8_t
