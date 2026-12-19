@@ -1,4 +1,4 @@
-STATUS: current item: long evals on the release build 027c884b645 (GPQA-198, tau2 thinking kept) | started at: 2026-12-19T17:30Z | next item: final REPORT pass with their scores (eval table, served accounting) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: long evals on the release build 027c884b645 (GPQA-198, tau2); queued: API suite 22/22 with seeded requests on the host sampler (SEEDED_POLICY=host), P2 reader-count test | started at: 2026-12-19T17:30Z | next item: card-scored evals MMLU-Pro (subset), AIME 2026, MRCR 8-needle ~128K (harnesses being built) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
