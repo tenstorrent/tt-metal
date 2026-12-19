@@ -57,9 +57,11 @@ void kernel_main() {
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
 #ifdef ATTN_WEIGHTS
-        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
+        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)),
+        get_compile_time_arg_val(CT_TAPER));
 #else
-        nullptr);
+        nullptr,
+        get_compile_time_arg_val(CT_TAPER));
 #endif
 
     constexpr uint32_t RB = get_compile_time_arg_val(CT_RB);

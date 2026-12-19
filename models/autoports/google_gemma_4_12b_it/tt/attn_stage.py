@@ -99,6 +99,33 @@ BMAXU = 16  # users per batch (plan tables)
 # position (batch invariance); a reducer combines a user's pieces in the user's own 32-slot stack blocks
 NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "90"))}
 PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "4"))}  # fewest chunks per piece
+
+
+def max_pieces(npu, psmin, taper, nch_max):
+    """Most pieces of one segment over nch = 1..nch_max (kernels/attn_plan.hpp Plan::init)."""
+    best = 0
+    for nch in range(1, nch_max + 1):
+        ps = max(psmin, -(-nch // npu))
+        npc = -(-nch // ps)
+        if taper:
+            pss = max(1, ps // (taper >> 8))
+            nbig = (nch - nch * (taper & 0xFF) // 16) // ps
+            npc = nbig + -(-(nch - nbig * ps) // pss)
+        best = max(best, npc)
+    return best
+
+
+def taper_arg(full):
+    """CT_TAPER (kernels/attn_plan.hpp) from ATTN_TAPER_FULL / ATTN_TAPER_SLIDING = "F,T": the last ~T/16 of each
+    segment's chunks in pieces of max(1, ps/F) chunks (off when unset). Returns (arg, F, T)."""
+    v = os.environ.get("ATTN_TAPER_FULL" if full else "ATTN_TAPER_SLIDING", "")
+    if not v:
+        return 0, 0, 0
+    f, t = (int(x) for x in v.split(","))
+    assert f >= 1 and 1 <= t <= 16, v
+    return (f << 8) | t, f, t
+
+
 # persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores).
 # Common to all roles: stamps, the q rows multicast by the hub. Then per role: H cores their head buffers, reducers
 # their partial stack; the rest of each core's arena holds its K/V chunk buffers (as deep as fits, up to KVD).
@@ -300,6 +327,12 @@ class AttnStage:
             )
 
     # ---------------- geometry ----------------
+    def kv_depth(self, role, ct_tiles, kvdt):
+        """K/V chunk buffers (each K and V, ct_tiles tiles) that fit a role's free arena range, at most ATTN_KVDEPTH."""
+        start = {"H": OFF_H_END, "R": OFF_R_END, "C": OFF_COMMON_END}[role]
+        kvd = int(os.environ.get("ATTN_KVDEPTH", "3"))
+        return min(kvd, (ARENA_BYTES - start) // (2 * ct_tiles * KV_TILE_BYTES[kvdt]))
+
     def geom(self, full):
         cfg = self.cfg
         hd = cfg.fa_head_dim if full else cfg.sl_head_dim
@@ -310,7 +343,7 @@ class AttnStage:
             HDT=hdt,
             G=G,
             NQ=cfg.n_heads // G,
-            KB=2 if full else 4,  # tile rows per chunk (32 K tiles per chunk either way)
+            KB=2 if full else int(os.environ.get("ATTN_KB_SLIDING", "4")),  # tile rows per chunk (default 32 K tiles)
             NRT=2 if full else 4,
             NKVH=1 if full else 2 * G,
             RPH=self.rph[full],  # reducers per q head
@@ -468,6 +501,13 @@ class AttnStage:
         assert (HDT // RPH + 2) * 32 * (4 if O_FP32 else 2) <= RB_MAX
         npu, psmin = NPU[full], PSMIN[full]
         assert 1 <= npu <= RING * 32
+        taper, tf, tt_ = taper_arg(full)
+        if taper:
+            # pieces per segment stay within the reducer stack ring; dealt (non-DYN) pieces would overflow MAXP
+            nch_max = -(-(1024 if not full else self.max_pos) // 32 // KB) + 1
+            assert max_pieces(npu, psmin, taper, nch_max) <= RING * 32, (npu, psmin, tf, tt_)
+            assert os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s"), "ATTN_TAPER needs ATTN_DYN"
+        cgrp = int(os.environ.get("ATTN_CGRP_FULL" if full else "ATTN_CGRP_SLIDING", "1"))
         pmax = PMAX
         qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
         # measured: full b1 4K 42 -> 38 us; sliding (2 q heads per core) 22.7 -> 23.5 us, so full layers only
@@ -573,6 +613,8 @@ class AttnStage:
             * int(
                 os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s")
             ),  # 1 all, s sliding, f full; FAKE: static pieces through the DYN hand-over (test)
+            taper,
+            cgrp,  # per role below: at most the role's K/V depth - 1 (the reader keeps a chunk in flight)
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -591,6 +633,7 @@ class AttnStage:
             if not idx:
                 continue
             rcrs = rect_crs([self.cores[i] for i in idx])
+            ct_r = ct[:-1] + [max(1, min(cgrp, self.kv_depth(r, KB * HDT, kvdt) - 1))]
             args = ttnn.RuntimeArgs()
             cargs = ttnn.RuntimeArgs()  # compute reads only RA_HKIND and RA_DBG
             for i in idx:
@@ -619,7 +662,7 @@ class AttnStage:
             common = dict(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=rcrs,
-                compile_time_args=ct,
+                compile_time_args=ct_r,
                 defines=defines,
             )
             rd_common = list(self.xy) + [self.claim_xy()] + (stop if stop_on else []) + (weights if w_on else [])
@@ -710,7 +753,7 @@ class AttnStage:
         for rr, rc, start in (("H", hcrs, OFF_H_END), ("R", rcrs, OFF_R_END), ("C", ccrs, OFF_COMMON_END)):
             if not any(role[i] == rr for i in range(self.N)):
                 continue
-            d = min(KVD, (ARENA_BYTES - start) // (2 * CT * KV_TILE))
+            d = self.kv_depth(rr, CT, kvdt)
             assert d >= 2, (rr, start, CT, KV_TILE)  # the reader keeps a chunk in flight while compute holds one
             self.kvd[rr] = d
             kvcbs += [
@@ -725,14 +768,14 @@ class AttnStage:
         nblk = pmax // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
-            _cb(CB_MASK, crs, KB),
+            _cb(CB_MASK, crs, cgrp * KB),
             _cb(CB_SCAL, crs, 1),
             _cb(CB_ZERO, crs, 1),
             _cb(CB_QRM, crs, HDT),
             _cb(CB_Q, crs, HDT),
-            _cb(CB_S, crs, KB, f32),
+            _cb(CB_S, crs, cgrp * KB, f32),
             _cb(
-                CB_P, crs, KB, f32 if os.environ.get("ATTN_P_FP32", "0") == "1" else ttnn.bfloat16
+                CB_P, crs, cgrp * KB, f32 if os.environ.get("ATTN_P_FP32", "0") == "1" else ttnn.bfloat16
             ),  # P = exp(S - m) for PV and l
             # ATTN_M_EXACT=1: m rounded to bf16 before any use, so the bf16 partial rows hold it exactly
             _cb(CB_MA, crs, 1, mdt),

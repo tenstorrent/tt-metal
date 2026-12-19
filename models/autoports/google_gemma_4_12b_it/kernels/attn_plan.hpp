@@ -6,9 +6,11 @@
 // chunk is padded and masked).
 //
 // Batch invariance: the chunks of a segment form npc = ceil(nch/ps) pieces of ps = max(PSMIN, ceil(nch/NPU)) chunks
-// (the last may be shorter). Each piece is one partial softmax (on one core, its chunks in order). A reducer
-// combines a user's pieces as consecutive rows of its stack of 32-row blocks. The reducer's matmul sums a block's
-// rows in aligned groups (8, then 16, then 32: tests/probe_mm_position.py), so a user with <= 16 pieces takes a
+// (the last may be shorter). Taper (CT_TAPER = F << 8 | T, 0 off): the segment's last ~T/16 of its chunks go into
+// pieces of max(1, ps/F) chunks instead (nbig pieces of ps, then the small ones), so the pieces claimed last are
+// short; still a function of the position only. Each piece is one partial softmax (on one core, its chunks in order). A
+// reducer combines a user's pieces as consecutive rows of its stack of 32-row blocks. The reducer's matmul sums a
+// block's rows in aligned groups (8, then 16, then 32: tests/probe_mm_position.py), so a user with <= 16 pieces takes a
 // 16-row half block (rows 0..15 or 16..31 give the same sums) and a larger user starts at a block's row 0; rows of
 // other users add exact zeros. The blocks are summed in a fixed order into rows that never mix users. All of this
 // depends only on the user's position and the layer kind, never on the other users or on which core computes what.
@@ -29,12 +31,13 @@ constexpr uint32_t WMIN_UNITS = 5;  // weighted split only when there are >= WMI
 constexpr uint32_t MROUND = 128;    // pieces per dealing round
 
 struct Plan {
-    uint32_t B, G, N, KB, npu, psmin;
+    uint32_t B, G, N, KB, npu, psmin, taper;
     uint32_t ntot, M, nblk;       // pieces (all groups), round size, stack blocks (per group)
     const volatile uint32_t* cw;  // cumulative core weights (or nullptr: even split)
     bool sliding;
     int32_t pos[BMAX];
     uint32_t lo[BMAX], t0[BMAX], nt[BMAX], nch[BMAX], ps[BMAX], npc[BMAX];
+    uint32_t nbig[BMAX], pss[BMAX];  // pieces of ps chunks, then pieces of pss chunks (taper; else pss = ps)
     uint32_t nbase[BMAX + 1];  // first piece number of user b
     uint32_t hq[BMAX];         // first stack row of user b / 16 (half blocks; block hq / 2, ring slot block % RB)
 
@@ -47,7 +50,9 @@ struct Plan {
         bool sliding_,
         uint32_t npu_,
         uint32_t psmin_,
-        const volatile uint32_t* cw_ = nullptr) {
+        const volatile uint32_t* cw_ = nullptr,
+        uint32_t taper_ = 0) {
+        taper = taper_;
         B = B_;
         G = G_;
         N = N_;
@@ -63,7 +68,7 @@ struct Plan {
             int32_t pp_ = b < B ? p[b] : -1;
             pos[b] = pp_;
             if (pp_ < 0) {
-                lo[b] = t0[b] = nt[b] = nch[b] = ps[b] = npc[b] = 0;
+                lo[b] = t0[b] = nt[b] = nch[b] = ps[b] = npc[b] = nbig[b] = pss[b] = 0;
                 continue;
             }
             uint32_t pp = (uint32_t)pp_;
@@ -75,6 +80,15 @@ struct Plan {
             uint32_t s = (nch[b] + npu - 1) / npu;
             ps[b] = s > psmin ? s : psmin;
             npc[b] = (nch[b] + ps[b] - 1) / ps[b];
+            nbig[b] = npc[b];
+            pss[b] = ps[b];
+            if (taper != 0) {
+                const uint32_t f = taper >> 8, tl = nch[b] * (taper & 0xFF) / 16;
+                const uint32_t sp = ps[b] / f;
+                pss[b] = sp > 0 ? sp : 1;
+                nbig[b] = (nch[b] - tl) / ps[b];
+                npc[b] = nbig[b] + (nch[b] - nbig[b] * ps[b] + pss[b] - 1) / pss[b];
+            }
             ntot += G * npc[b];
             if (npc[b] <= 16) {
                 h += 1;
@@ -100,6 +114,12 @@ struct Plan {
         return (c * M) / N;
     }
     uint32_t npieces(uint32_t b) const { return npc[b]; }
+    // chunks [k0, k1) of piece i of segment b
+    void bounds(uint32_t b, uint32_t i, uint32_t& k0, uint32_t& k1) const {
+        const uint32_t s = i < nbig[b] ? ps[b] : pss[b];
+        k0 = i < nbig[b] ? i * ps[b] : nbig[b] * ps[b] + (i - nbig[b]) * pss[b];
+        k1 = k0 + s < nch[b] ? k0 + s : nch[b];
+    }
     uint32_t row(uint32_t b, uint32_t i) const { return hq[b] * 16 + i; }  // stack row of piece i of user b
     uint32_t first_block(uint32_t b) const { return hq[b] / 2; }
     uint32_t last_block(uint32_t b) const { return (hq[b] * 16 + npc[b] - 1) / 32; }  // active users only
@@ -136,8 +156,7 @@ inline Piece piece_of(const Plan& P, uint32_t n) {
     p.b = b;
     p.g = o / P.npc[b];
     p.i = o - p.g * P.npc[b];
-    p.k0 = p.i * P.ps[b];
-    p.k1 = p.k0 + P.ps[b] < P.nch[b] ? p.k0 + P.ps[b] : P.nch[b];
+    P.bounds(b, p.i, p.k0, p.k1);
     return p;
 }
 
@@ -164,8 +183,7 @@ inline uint32_t core_pieces(const Plan& P, uint32_t c, Piece* out, uint32_t maxp
             p.b = b;
             p.g = g;
             p.i = i;
-            p.k0 = i * P.ps[b];
-            p.k1 = p.k0 + P.ps[b] < P.nch[b] ? p.k0 + P.ps[b] : P.nch[b];
+            P.bounds(b, i, p.k0, p.k1);
         }
     }
     return n_;

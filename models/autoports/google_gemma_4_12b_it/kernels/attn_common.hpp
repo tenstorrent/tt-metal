@@ -35,6 +35,8 @@ constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
 constexpr uint32_t CT_KVBF = 16;    // K/V cache dtype: 1 bf16 (2048 B tiles), 0 bfp8_b (1088 B)
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
+constexpr uint32_t CT_TAPER = 21;   // piece taper F << 8 | T (attn_plan.hpp; 0 off)
+constexpr uint32_t CT_CGRP = 22;    // chunks per compute group (one online-softmax step over CGRP chunks; 1 off)
 constexpr uint32_t CT_DYN = 20;     // 1: pieces claimed at run time (fetch-add on the hub's SEM_FREE), not dealt
 constexpr uint32_t CT_SNAKE = 19;   // 1: odd dealing rounds run from the last core
 constexpr uint32_t CT_EAGER = 18;   // 1: reducers take every ready block at each piece boundary (tokens in CB_RTOK)

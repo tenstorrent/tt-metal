@@ -39,6 +39,8 @@ constexpr bool EXP_APPROX = true;  // P = exp(S - m) only; the reducer and corr 
 constexpr bool EXP_APPROX = false;
 #endif
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
+constexpr uint32_t CGRP = get_compile_time_arg_val(CT_CGRP);  // chunks per online-softmax step (S, P in one acquire)
+static_assert(CGRP >= 1 && CGRP * KB <= DG, "a group's S / P tiles fit one dest acquire");
 constexpr bool OF32 = get_compile_time_arg_val(CT_OF32) == 1;  // partial rows / stack in fp32
 
 static uint32_t g_dbg = 0;
@@ -254,60 +256,71 @@ void chunk_phase(uint32_t np) {
         }
         uint32_t m_cur = CB_MA, m_prev = CB_MB, l_cur = CB_LA, l_prev = CB_LB, o_cur = CB_OA, o_prev = CB_OB;
         bool fin_done = false;
-        for (uint32_t c = 0; c < nch; ++c) {
+        for (uint32_t c = 0; c < nch; c += CGRP) {
+            // a group of gs chunks is one online-softmax step: S, P over KBe = gs * KB tile rows (CTe K/V tiles; the
+            // chunks sit back to back in CB_K / CB_V, so tile j * HDT + dt of the group is that of a KBe-row chunk)
+            const uint32_t gs = nch - c < CGRP ? nch - c : CGRP;
+            const uint32_t KBe = gs * KB, CTe = gs * CT;
             const bool first = c == 0;
-            const bool last = c == nch - 1;
-            const bool masked = (first && mfirst) || (c == nch - 1 && mlast);
+            const bool last = c + gs == nch;
+            const bool mk0 = first && mfirst, mkl = last && mlast;  // mask of the group's first / last chunk
 #ifdef ATTN_ABLATE_MATH
             if (!first) {  // ablation (timing only): consume the chunk without computing it
-                cb_wait_front(CB_K, CT);
-                cb_pop_front(CB_K, CT);
-                cb_wait_front(CB_V, CT);
-                cb_pop_front(CB_V, CT);
-                if (masked) {
-                    cb_wait_front(CB_MASK, KB);
-                    cb_pop_front(CB_MASK, KB);
+                cb_wait_front(CB_K, CTe);
+                cb_pop_front(CB_K, CTe);
+                cb_wait_front(CB_V, CTe);
+                cb_pop_front(CB_V, CTe);
+                const uint32_t nm = (mk0 ? 1u : 0u) + (mkl && !(mk0 && gs == 1) ? 1u : 0u);
+                if (nm) {
+                    cb_wait_front(CB_MASK, nm * KB);
+                    cb_pop_front(CB_MASK, nm * KB);
                 }
                 continue;
             }
 #endif
             // S = Q K^T (+ mask)
-            cb_wait_front(CB_K, CT);
-            cb_reserve_back(CB_S, KB);
+            cb_wait_front(CB_K, CTe);
+            cb_reserve_back(CB_S, KBe);
             reconfig_data_format(CB_K, CB_Q);
             pack_reconfig_data_format(CB_S);
             matmul_init(CB_Q, CB_K, 1);
             acq();
-            for (uint32_t j = 0; j < KB; ++j) {
+            for (uint32_t j = 0; j < KBe; ++j) {
                 for (uint32_t dt = 0; dt < HDT; ++dt) {
                     matmul_tiles(CB_Q, CB_K, dt, j * HDT + dt, j);
                 }
             }
-            if (masked) {
-                cb_wait_front(CB_MASK, KB);
+            // masks in chunk order (the reader pushes one KB-tile mask after each masked chunk): the group's first
+            // chunk (S rows 0..KB-1), then its last chunk (rows KBe-KB..); one chunk both first and last has one mask
+            const uint32_t nmask = (mk0 ? 1u : 0u) + (mkl && !(mk0 && gs == 1) ? 1u : 0u);
+            if (nmask) {
+                cb_wait_front(CB_MASK, nmask * KB);
                 reconfig_data_format(CB_ZERO, CB_MASK);
                 add_init(CB_ZERO, CB_MASK, true);
-                for (uint32_t j = 0; j < KB; ++j) {
-                    add_tiles(CB_ZERO, CB_MASK, 0, j, j);
+                for (uint32_t m = 0; m < nmask; ++m) {
+                    const uint32_t s0 = (m == 0 && mk0) ? 0 : KBe - KB;
+                    for (uint32_t j = 0; j < KB; ++j) {
+                        add_tiles(CB_ZERO, CB_MASK, 0, m * KB + j, s0 + j);
+                    }
                 }
             }
-            rel_pack(KB, CB_S);
-            cb_push_back(CB_S, KB);
+            rel_pack(KBe, CB_S);
+            cb_push_back(CB_S, KBe);
             if (pi == 0 && c == 0) {
                 cstamp(19);
             }
-            cb_pop_front(CB_K, CT);
-            if (masked) {
-                cb_pop_front(CB_MASK, KB);
+            cb_pop_front(CB_K, CTe);
+            if (nmask) {
+                cb_pop_front(CB_MASK, nmask * KB);
             }
             // m_cur = max(rowmax(S), m_prev)
-            cb_wait_front(CB_S, KB);
+            cb_wait_front(CB_S, KBe);
             cb_reserve_back(m_cur, 1);
             reconfig_data_format(CB_S, CB_SCAL);
             pack_reconfig_data_format(m_cur);
             acq();
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(CB_S, CB_SCAL, m_cur);
-            for (uint32_t j = 0; j < KB; ++j) {
+            for (uint32_t j = 0; j < KBe; ++j) {
                 reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(CB_S, CB_SCAL, j, 0, 0);
             }
             reduce_uninit();
@@ -322,23 +335,23 @@ void chunk_phase(uint32_t np) {
             cb_push_back(m_cur, 1);
             cb_wait_front(m_cur, 1);
             // P = exp(S - m_cur)
-            cb_reserve_back(CB_P, KB);
+            cb_reserve_back(CB_P, KBe);
             reconfig_data_format(CB_S, m_cur);
             pack_reconfig_data_format(CB_P);
             sub_bcast_cols_init(CB_S, m_cur);
             exp_tile_init<EXP_APPROX>();
             acq();
-            for (uint32_t j = 0; j < KB; ++j) {
+            for (uint32_t j = 0; j < KBe; ++j) {
                 sub_tiles_bcast_cols(CB_S, m_cur, j, 0, j);
                 exp_tile<EXP_APPROX>(j, VectorMode::R);
             }
-            rel_pack(KB, CB_P);
-            cb_push_back(CB_P, KB);
+            rel_pack(KBe, CB_P);
+            cb_push_back(CB_P, KBe);
             if (pi == 0 && c == 0) {
                 cstamp(20);
             }
-            cb_pop_front(CB_S, KB);
-            cb_wait_front(CB_P, KB);
+            cb_pop_front(CB_S, KBe);
+            cb_wait_front(CB_P, KBe);
             // corr = exp(m_prev - m_cur)
             if (!first) {
                 cb_reserve_back(CB_CORR, 1);
@@ -359,7 +372,7 @@ void chunk_phase(uint32_t np) {
             pack_reconfig_data_format(l_cur);
             acq();
             reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_P, CB_SCAL, l_cur);
-            for (uint32_t j = 0; j < KB; ++j) {
+            for (uint32_t j = 0; j < KBe; ++j) {
                 reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_P, CB_SCAL, j, 0, 0);
             }
             reduce_uninit();
@@ -373,7 +386,7 @@ void chunk_phase(uint32_t np) {
             rel_pack(1, l_cur);
             cb_push_back(l_cur, 1);
             // O_cur = P V + O_prev * corr; the last chunk packs O straight into the partial rows (FIN)
-            cb_wait_front(CB_V, CT);
+            cb_wait_front(CB_V, CTe);
             static_assert(HDTR % DG == 0, "FIN direct pack: a dest group within one reducer part");
             if (last && OF32) {
                 cb_wait_front(l_cur, 1);
@@ -400,7 +413,7 @@ void chunk_phase(uint32_t np) {
                 reconfig_data_format(CB_V, CB_P);
                 matmul_init(CB_P, CB_V, 0);
                 for (uint32_t d = 0; d < DG; ++d) {
-                    for (uint32_t j = 0; j < KB; ++j) {
+                    for (uint32_t j = 0; j < KBe; ++j) {
                         matmul_tiles(CB_P, CB_V, j, j * HDT + d0 + d, d);
                     }
                 }
@@ -423,8 +436,8 @@ void chunk_phase(uint32_t np) {
                 }
             }
             if (last && OF32) {
-                cb_pop_front(CB_V, CT);
-                cb_pop_front(CB_P, KB);
+                cb_pop_front(CB_V, CTe);
+                cb_pop_front(CB_P, KBe);
                 cb_pop_front(l_cur, 1);
                 cb_pop_front(m_cur, 1);
                 if (!first) {
@@ -453,8 +466,8 @@ void chunk_phase(uint32_t np) {
                 }
                 tile_regs_release();
                 cb_push_back(CB_FIN, HDT + 2 * RPH);
-                cb_pop_front(CB_V, CT);
-                cb_pop_front(CB_P, KB);
+                cb_pop_front(CB_V, CTe);
+                cb_pop_front(CB_P, KBe);
                 cb_pop_front(l_cur, 1);
                 cb_pop_front(m_cur, 1);
                 if (!first) {
@@ -470,8 +483,8 @@ void chunk_phase(uint32_t np) {
             if (pi == 0 && c == 0) {
                 cstamp(21);
             }
-            cb_pop_front(CB_V, CT);
-            cb_pop_front(CB_P, KB);
+            cb_pop_front(CB_V, CTe);
+            cb_pop_front(CB_P, KBe);
             if (!first) {
                 cb_pop_front(o_prev, HDT);
                 cb_pop_front(m_prev, 1);
