@@ -214,6 +214,30 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - ttnn.all_reduce (linear, 1 link) [1,1,32,3072] bf16: 28.9 us; 9216 wide: 48.7 us -> one stock all-reduce per
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
+## Known limits (as of 03:2xZ; updated with the RC)
+- **DSA top-k ties**: where many indexer scores are exactly 0 (seen at b1 t=5000: 345 keys; b16 u15 t=9200: 747),
+  the device and the fp32 reference pick different, equally valid top-2048 sets; the layer output then differs
+  (gain 0.971 at b1 t=5000). Scored and printed in mqa_ties; not a defect of the port (the checkpoint does not
+  define the tie order).
+- **Indexer select precision**: decode selects on 16-bit radix keys (24-bit with sel24, opt-in pending device
+  checks), prefill's dense path on bf16 scores; 1-2 keys at a nonzero threshold can differ from the reference.
+- **fp8 indexer scale edge**: the reference computes the pow2 scale with an fp32 log2 that halves the scale just
+  above 1.75 x 2^e (192 of 480 boundary rows); the device uses the exact ceil. Output differs in 2 of 192 rows.
+- **Padded vs unpadded prefill** is rounding, not a leak: GDP padded state is never worse vs fp32; the MQA
+  difference comes from the SDPA k-chunk order (KL 4.4e-3 at 300+1500, greedy identical).
+- **B=16 decode MQA uses the interim mixer** at 1M max context until fused B=16 fits the L1 line with margin.
+- **Penalties** (presence / frequency / repetition) run on the host sampler.
+- **The model always reasons**: reasoning_effort accepts only low / high / max.
+- **fp32 reference**: CPU, layer-streamed; long-context references are limited by CPU time.
+
+## Not done (with estimates)
+- Decode bucket B=4 / B=8 (~4 h): batches between 1 and 16 run in the 16 bucket.
+- A resident arena shared by buckets (~6 h): would free L1 for larger rings at B=16.
+- Prefill MoE as one fused program (pf_moe, shelved): its bound did not pay at served chunk sizes.
+- A third radix round for exact 32-bit indexer select in decode (~3 h): sel24 closes all non-tie misses in
+  emulation.
+- GDP compute on idle cores at B=16 (~10-15 h, about -0.32 ms/step).
+
 ## Versions
 - Claude Code 2.1.353; model claude-opus-5-5 (lead and stage agents), sonnet for a few survey/support agents.
 - Stack as in run_spec.json (agentic-models@d1ec68c6b15c): tt-metal 37178622051a (+21 patches, base tag
