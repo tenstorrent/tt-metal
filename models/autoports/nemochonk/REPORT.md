@@ -1,4 +1,4 @@
-Current item: Compare 4096-row expert reads and TP history, then verify layers | Started 2026-12-19T01:24:40Z | Next: Collect release timings and FP32 gates | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Score standard FP32 logits and verify the launcher and plugin | Started 2026-12-19T01:28:52Z | Next: Measure uninstrumented B1 and B16 decode against the DRAM floor | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -96,6 +96,20 @@ SWE short used both tasks concurrently at 429cfca01f, 8 available slots, 131072 
 See [evaluation setup](eval/notes.md) and [server metrics and audits](serving/validation.md). At the checkpoint's output length and aggregate rate, 198 tasks extrapolate to 2.51 h before longer completions and the final underfilled wave. Reserve 6 h. SWE currently has 86 stock and 14 compatibility images. The manifest digest is 5740c0708b6cd60c9ba2b7c7c1e54be2522b0ecc75beddc0e6bfb79085114e14. List compatibility and strict results separately.
 
 ## Teacher-forced accuracy
+
+### Layer residuals at 1797643626-0772d752bc
+
+Each program receives its FP32 reference input rounded to the device format. Decode uses position zero on independent pages. Prefill uses contiguous rows. All four chips agreed exactly on every output. Layer indices start at zero.
+
+| Path | Passed | Min PCC | Max relative L2 | Layer at max L2 | Max absolute gain error |
+|---|---:|---:|---:|---|---:|
+| B1 | 72 | 0.9999634 | 0.85653% | DSA 30 | 0.06840% |
+| B2 | 72 | 0.9999636 | 0.85653% | DSA 30 | 0.06838% |
+| B4 | 72 | 0.9999632 | 0.85653% | DSA 30 | 0.06840% |
+| B8 | 72 | 0.9999626 | 0.85653% | DSA 30 | 0.06840% |
+| B16 | 72 | 0.9999666 | 0.85653% | DSA 30 | 0.06838% |
+| T128 | 72 | 0.9999035 | 1.41345% | MoE 67 | 0.13703% |
+| T4096 | 72 | 0.9998723 | 1.26275% | MoE 67 | 0.13525% |
 
 The first run used BF16 KV at 16 slots with a 73728 context limit. The second used the single-user compressed million-token pool. Both enter through the serving adapter. Rows marked pass cover complete windows, with the first 128 tokens admitted as a prompt in the second short run. Per-window limits are mean KL 0.003, p95 0.01 and agreement at least 97% short or 96% long. Smaller slices show local variation, including excursions above the window limits. Only tool output is excluded. Scores recomputed from saved logits by report_accuracy.py.
 
@@ -1301,3 +1315,23 @@ instrumented sampled 8.3546 → 8.3431/8.3383/8.3376/8.3399 ms at
 126.99 µs). The 17 µs net trails the expected 40–100 µs.
 Check uninstrumented 84 steps each, repeat control at end. Allow
 .02 h coding, .05 h board. Select only if clear of the control spread.
+
+01:27 UTC. 1797643490 c1df5e9c63, 135 s. At T4096, 28 layers,
+all responses exact. Existing schedule 213.604 ms. Untagged shortcut
+mix saved 0.131 ± 0.743 ms (16 wins, normal 95% across layers),
+shared lost 0.248 ms, both lost 0.533 ms. Tag 1 lost 1.385 ms
+with 6 wins. Deeper tags lost on every layer. Keep the current
+hidden4_reader_both_pack for 4096 rows. Unmarked TP history trial
+implementation .013 h, 274+7 CPU tests. Allow .08 h for release
+layer and teacher-forced tests, .15 h for decode and prompt checks,
+.13 h HTTP. Short evals .32 h and conversation replay .04 h.
+
+Allow .04 h to turn per-layer results into a reproducible CPU check
+of the exact paths, checkpoint symbol at every layer, four-chip
+agreement and extrema on each path. Keep the device thresholds.
+
+01:28 UTC. Standard 1797643626 at 0772d752bc took 88 s.
+504/504 passed with the selected launch parameters and plugin
+6b5d58cb06a. CPU report implementation .014 h. Its check rejected
+the in-progress log at 484/504. Both capacity profiles pass the unit
+test with malformed, missing and duplicate rows rejected.
