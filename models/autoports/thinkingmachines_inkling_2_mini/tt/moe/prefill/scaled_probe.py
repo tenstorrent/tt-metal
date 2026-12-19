@@ -506,7 +506,11 @@ def main():
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--separate-low", action="store_true")
-    ap.add_argument("--first-low", action="store_true")
+    ap.add_argument(
+        "--first-low",
+        action="store_true",
+        help="Use lane zero with the low product, or additionally compare it with --both-terms",
+    )
     ap.add_argument("--mask-batch", action="store_true")
     ap.add_argument("--wide-load", action="store_true")
     ap.add_argument("--mask-bench", action="store_true")
@@ -555,9 +559,14 @@ def main():
     try:
         extended = args.wide_grid or args.fast5 or any("T" in code for code in args.experiments)
         validate_grid(mesh, root, extended=extended)
-        for visit, masked in itertools.product(args.visits, (False, True) if args.both_terms else (False,)):
+        terms = [(False, args.first_low)]
+        if args.both_terms:
+            terms = [(False, False), (True, False)]
+            if args.first_low:
+                terms.append((False, True))
+        for visit, (masked, first) in itertools.product(args.visits, terms):
             if args.both_terms:
-                print("low product", "masked" if masked else "separate", flush=True)
+                print("low product", "masked" if masked else "first" if first else "separate", flush=True)
             check(
                 mesh,
                 root,
@@ -585,7 +594,7 @@ def main():
                 args.mask_low or masked,
                 args.weight_mask,
                 args.separate_low and not masked,
-                args.first_low and not masked,
+                first,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,

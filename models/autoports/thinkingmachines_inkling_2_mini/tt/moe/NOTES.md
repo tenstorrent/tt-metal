@@ -121,6 +121,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:04 | c08572b850, B1 and B16 sparse RHS batching and loads | 0.025 | 0.0183 | 100 schedule comparisons passed at five visits with direct and quartered W13. |
 | 01:06 | Validate narrow buckets against the same 2048-token prefill reference | 0.05 | 0.022 | Argument binding and Python compilation passed. |
 | 01:15 | Carry the first high lane in the low product | 0.07 | 0.037 | 6,000 ring slots and 1,024 integer partial sums passed. Narrow and paired prefill build with either dispatch. Disabled builds match ten native instruction streams. |
+| 01:26 | Include lane-zero prefill and decode comparisons in the same test | 0.01 | 0.006 | Validated argument binding and two- and three-schedule dispatch. |
 
 ### Device results on 8f3296e606b
 
