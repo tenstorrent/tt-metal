@@ -134,6 +134,18 @@ int main() {
         create_random_vector_of_bfloat16(distributed_buffer_size_bytes, 1 /* rand_max_float */, 0 /* seed */);
     std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(tile_size_bytes, val_to_add);
 
+    // Row 0, column 16 of each device's tile of `a` holds 2, well apart from the random values below 1, so the check of
+    // the tiled result after the read-back can tell whether the tile came back in the tiled layout.
+    constexpr float tiled_check_value = 2.0f;
+    {
+        std::vector<bfloat16> a_values = unpack_uint32_vec_into_bfloat16_vec(a_data);
+        const size_t values_per_device = tile_size_bytes / sizeof(bfloat16);
+        for (size_t device = 0; device < mesh_device->num_devices(); ++device) {
+            a_values[(device * values_per_device) + 16] = bfloat16(tiled_check_value);
+        }
+        a_data = pack_bfloat16_vec_into_uint32_vec(a_values);
+    }
+
     // Each tile above is a row-major 32x32 tile, packed two bfloat16 values per uint32_t. The device stores a tile as
     // four 16x16 faces, so each tile is converted to that tiled layout before the upload, and each result tile is
     // converted back to row-major after the read-back.
@@ -180,11 +192,18 @@ int main() {
     std::vector<uint32_t> a_local;
     result_data.reserve(a_data.size());
     a_local.reserve(a_data.size());
+    size_t num_layout_failures = 0;
     offset = 0;
     for (const auto& coord : device_range) {
         std::vector<uint32_t> c_shard;
         ReadShard(cq, c_shard, c, coord, true /* blocking */);
         if (!c_shard.empty()) {
+            // Addition gives the right sums even if the data never enters the tiled layout, so also check the tiled
+            // result: there, row 0, column 16 is value 256, the first value of the second 16x16 face.
+            const std::vector<bfloat16> c_tiled = unpack_uint32_vec_into_bfloat16_vec(c_shard);
+            if (!is_close(static_cast<float>(c_tiled[256]), tiled_check_value + val_to_add)) {
+                num_layout_failures++;
+            }
             c_shard = untilize_tile(c_shard);
             result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
             a_local.insert(a_local.end(), a_data.begin() + offset, a_data.begin() + offset + words_per_device);
@@ -213,8 +232,10 @@ int main() {
     std::cout << "Total values: " << total_values << "\n";
     std::cout << "Distributed elementwise add verification: " << (total_values - num_failures) << " / " << total_values
               << " passed\n";
-    if (num_failures > 0) {
-        std::cout << "Distributed elementwise add verification failed with " << num_failures << " failures\n";
+    std::cout << "Tiled result check: " << (num_layout_failures == 0 ? "passed" : "failed") << "\n";
+    if (num_failures > 0 || num_layout_failures > 0) {
+        std::cout << "Distributed elementwise add verification failed with " << num_failures << " failures, and "
+                  << num_layout_failures << " result tiles not in the tiled layout\n";
         throw std::runtime_error("Distributed elementwise add verification failed");
     }
 
