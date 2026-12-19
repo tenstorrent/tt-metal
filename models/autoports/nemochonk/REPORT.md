@@ -1,4 +1,4 @@
-Current item: Qualify 64-row GDP and the next-input B1 lead | Started 2026-12-19T01:18:53Z | Next: Time final T128 variants and test long sparse reads | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Select short late2, verify 4096-row reads and long attention history | Started 2026-12-19T01:21:30Z | Next: Integrate the winning full expert schedule and time the release | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1258,3 +1258,24 @@ slices 3787.154 and 3720.075. Best gain 111.42 µs vs 50–120
 projection. Estimate .04 h code + .015 h board for second paired
 transfer trial. Expected maximum .00357 s per T4096 if this holds
 on every layer. Check the actual state and total expert overlap.
+
+01:20 UTC. 1797643110 977a18d601, 67 s. Every variant exact.
+B1 32768 sampled control 6.4594 ms. At depth 6 and delay
+80/86/92/98k cycles 6.7349/6.7443/6.6809/6.5491, at depth 4
+92/98k 6.6120/6.5256. Reject these. Staging at 98k depth 4
+cost 1.66 µs on the expert and .34 µs on the GDP stage. W1
+reached the projection barrier .57 µs later. Hypothesis: all 32
+workers start with their peer reads, so the 3.29–4.94 MB moved to
+the local network serialize before DRAM. Stagger per bank, 0–8–16–
+24 chunk starts or pull the final chunks from the peers. At 43 GB/s
+the largest 156672 B L1 read takes 3.64 µs vs 9.65 µs removed at
+DRAM peak, and we have to cover the following layers' loads too.
+Try 100k cycles with a 59 or 64k next gate. Target 1–3 µs net at
+28 pairs after overlap. Budget .055 h CPU, .035 h board.
+
+01:21 UTC. 1797643178 b3ea973901, 88 s. Full64_late2 at 149 KiB
+35.599 ms beats full64_one 35.886 (24 of 28, 10.25 µs/layer vs
+8–26 expected), gate64_late2 36.095, gate64_one 36.329, lag
+39.178. Choose full64_late2. Staggered peer implementation .016 h,
+192 packet descriptor combinations and 274+7 CPU checks. The
+layer replay keeps the unchanged control on both measured paths.

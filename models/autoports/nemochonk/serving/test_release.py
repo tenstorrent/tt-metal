@@ -56,7 +56,7 @@ class Release(unittest.TestCase):
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
             self.assertEqual(opt.expert_read, "hidden4_reader_both_pack")
-            self.assertEqual(opt.short_read, "full64_one")
+            self.assertEqual(opt.short_read, "full64_late2")
             self.assertEqual(opt.route_input, 2 if profile.users == 16 else None)
             self.assertEqual(opt.early_tp, 4 if profile.users == 16 else None)
             self.assertEqual(opt.gdp_transport, "direct8lead8")

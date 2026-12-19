@@ -57,14 +57,13 @@ void stream() {
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
 #ifdef NEMO_STAGED
     static_assert(panels == 1 && chunk == 12 && up_tiles == 480);
-    constexpr uint32_t prefix = chunk * NEMO_STAGED * (protect ? 1 : 2);
+    constexpr uint32_t staged_count = chunk * NEMO_STAGED * (protect ? 1 : 2);
     constexpr uint32_t coord = protect ? 11 : 8;
     const uint32_t xy = get_arg_val<uint32_t>(coord);
     const auto peer = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(coord + 1));
-    noc_async_read_one_packet_set_state<true>(peer, packet, vc);
-#else
-    noc_async_read_one_packet_set_state<true>(up, packet, vc);
+    const uint32_t start = get_arg_val<uint32_t>(coord + 2);
 #endif
+    noc_async_read_one_packet_set_state<true>(up, packet, vc);
 #ifdef NEMO_GDP_INFLIGHT
     // A tag is also the destination slot plus one. Acknowledge in
     // issue order and include all unacknowledged slots in reserve_back.
@@ -120,6 +119,13 @@ void stream() {
 #else
             cb_reserve_back(cb, previous ? 2 * chunk : chunk);
 #endif
+#ifdef NEMO_STAGED
+            if (tile == start) {
+                noc_async_read_one_packet_set_state<true>(peer, packet, vc);
+            } else if (tile == start + staged_count) {
+                noc_async_read_one_packet_set_state<true>(up, packet, vc);
+            }
+#endif
             noc_async_read_set_trid(next);
             uint32_t position = tile;
 #ifdef NEMO_EARLY_GATE
@@ -155,11 +161,9 @@ void stream() {
             uint32_t src = (owner * stride + position) * tile_bytes;
             uint32_t addr = static_cast<uint32_t>(up);
 #ifdef NEMO_STAGED
-            if (tile < prefix) {
-                src = tile * tile_bytes;
+            if (tile - start < staged_count) {
+                src = (tile - start) * tile_bytes;
                 addr = static_cast<uint32_t>(peer);
-            } else if (tile == prefix) {
-                noc_async_read_one_packet_set_state<true>(up, packet, vc);
             }
 #endif
             for (uint32_t off = 0; off < bytes; off += packet) {

@@ -47,7 +47,7 @@ class Profile:
             "--expert-read",
             "hidden4_reader_both_pack",
             "--short-read",
-            "full64_one",
+            "full64_late2",
             "--ring-kib",
             "149",
             "--rolling-gdp",

@@ -213,7 +213,7 @@ void kernel_main() {
 #endif
     }
 #ifdef NEMO_NEXT_INPUT
-    // First 6 BF16 or 12 BFP8_B chunks stay here until the next
+    // Up to 6 BF16 or 12 BFP8_B chunks stay here until the next
     // program reads them. The delay only shapes DRAM traffic.
     const uint32_t dst = get_arg_val<uint32_t>(7);
     const auto stripe = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(8));

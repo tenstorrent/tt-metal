@@ -19,7 +19,8 @@ class NextInput:
     """
 
     def __init__(self, buf, shared, layer, policy):
-        self.delay, self.depth = policy
+        self.delay, self.depth, self.mode = policy
+        assert self.mode in ("front", "spread", "tail")
         self.buf, self.shared = buf, shared
         assert self.depth in (4, 6) and 0 <= self.delay <= 110000
         assert layer.shadow_v and not layer.rebalance and not layer.head_waves
@@ -31,14 +32,27 @@ class NextInput:
         self.tensors = [layer.projection_weights[0], layer.projection_weights[2]]
         self.sources = [layer.up_weight(*divmod(k, 4)) for k in range(32)]
 
+    def skip(self, stripe):
+        if self.mode == "spread":
+            return 8 * (stripe % 4)
+        if self.mode == "tail":
+            return 40 - self.depth * (1 if self.sources[stripe][2] else 2)
+        return 0
+
     def written(self, stripe):
         pointer, slot, high = self.sources[stripe]
         step = 12 * (2048 if high else 1088)
         chunks = self.depth if high else 2 * self.depth
         assert chunks * step <= 80 * 2048
-        return [self.buf.buffer_address(), pointer + slot * 40 * step, first_column(stripe) * 8, high, self.delay]
+        return [
+            self.buf.buffer_address(),
+            pointer + slot * 40 * step,
+            (first_column(stripe) * 8 + self.skip(stripe)) % 40,
+            high,
+            self.delay,
+        ]
 
     def read(self, stripe, source, tile):
         assert self.sources[stripe] == source
         assert tile == first_column(stripe) * 96
-        return [self.shared.peers[stripe], self.buf.buffer_address()]
+        return [self.shared.peers[stripe], self.buf.buffer_address(), self.skip(stripe) * 12]

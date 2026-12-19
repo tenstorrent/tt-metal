@@ -19,6 +19,7 @@ MODES = (
     "ahead",
     "prior",
     "next_input",
+    "stagger",
     "late",
     "networks",
     "route_input",
@@ -129,13 +130,25 @@ def plan(mode, batch, contexts):
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
         ]
+    if mode == "stagger":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Staggered GDP input reads require B1 standard")
+        return [
+            ("control", {}),
+            *(
+                (f"{kind}{depth}_{delay}", {"E.next_input": (100000, depth, kind), "E.ahead": (delay * 1000, 80, 2)})
+                for kind in ("spread", "tail")
+                for depth, delay in ((6, 64), (6, 59), (4, 64), (4, 59))
+            ),
+            ("lead59", {"E.ahead": (59000, 80, 2)}),
+        ]
     if mode == "next_input":
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("GDP staging requires B1 standard")
         return [
             ("control", {}),
             *(
-                (f"t{t}_d{d}", {"E.next_input": (t * 1000, d)})
+                (f"t{t}_d{d}", {"E.next_input": (t * 1000, d, "front")})
                 for t, d in ((80, 6), (86, 6), (92, 6), (98, 6), (92, 4), (98, 4))
             ),
         ]

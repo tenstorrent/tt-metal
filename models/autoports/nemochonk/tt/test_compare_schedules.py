@@ -30,6 +30,7 @@ class Compare(unittest.TestCase):
             ("joint", 1, 32768),
             ("prior", 1, 32768),
             ("next_input", 1, 32768),
+            ("stagger", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(

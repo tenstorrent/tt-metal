@@ -25,8 +25,8 @@ class NextInputTest(unittest.TestCase):
             up_weight=weight,
         )
         shared = NS(workers=[NS(x=j % 8 + 1, y=j // 8) for j in range(32)], peers=list(range(32)))
-        for depth in (4, 6):
-            handoff = NextInput(NS(buffer_address=lambda: 0xC0000), shared, layer, (86000, depth))
+        for depth, mode in ((d, m) for d in (4, 6) for m in ("front", "spread", "tail")):
+            handoff = NextInput(NS(buffer_address=lambda: 0xC0000), shared, layer, (86000, depth, mode))
             payload = 0
             for j in range(32):
                 base, slot, hi = source = weight(*divmod(j, 4))
@@ -34,7 +34,9 @@ class NextInputTest(unittest.TestCase):
                 self.assertEqual((hi, delay), (high, 86000))
                 # Ordered columns: begin with the column transmitting the gate pair.
                 gate = next((g // 32 % 5 for g in range(704, 6 * 784, 784) if g // 160 == j), 0)
-                self.assertEqual(handoff.read(j, source, 96 * gate), [j, dst])
+                skip = handoff.skip(j)
+                self.assertLessEqual(skip + depth * (2 - hi), 40)
+                self.assertEqual(handoff.read(j, source, 96 * gate), [j, dst, 12 * skip])
                 with self.assertRaises(AssertionError):
                     handoff.read(j, source, 96 * ((gate + 1) % 5))
                 length = 12 * (2048 if hi else 1088)
@@ -44,7 +46,7 @@ class NextInputTest(unittest.TestCase):
                 self.assertLessEqual(2 * depth * packet, 80 * 2048)
                 for i in range(2 * depth):
                     part = i % 2 if hi else 0
-                    expected = (gate * 8 + i // (hi + 1)) % 40
+                    expected = (gate * 8 + skip + i // (hi + 1)) % 40
                     self.assertEqual(
                         start + k * length + part * packet, base + (slot * 40 + expected) * length + part * packet
                     )
