@@ -1,4 +1,4 @@
-Current item: check the 42-visit cache boundary against two full FP32 prompts | started 2026-12-19 05:00:09 UTC | next: compare integrated 32K stage profiles and forecast SWE throughput | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: measure the integrated 32K history and test router signs on the 42-visit layout | started 2026-12-19 05:03:06 UTC | next: compare per-stage gaps, batch throughput and projected SWE time | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3170,3 +3170,18 @@ Multiplying the local timings by 10 expanded and 20 packed visits, and the globa
 | B16 32768 | 45429.20 | 113.58 | −8.12 | −117.04 |
 
 The predicted .37 ms B16 benefit did not materialize, and enabling both changes slowed B16. Keep the ordinary low-term loop for the pilot. The B1 relative-page result depends on a single 6 µs change in the compact local timing. Offset decoding has much more impact. In B16 at 32K, the four compact global visits spend 18.89 ms more than the corresponding expanded calls. Test the saturation change first. The compile and host check at 9e6325bdad0 took .026 h including hooks.
+
+#### Extending compact corrections to visit 41
+
+At ae24f213a50 (.05945 device h), six ordered visits with direct low products disabled, 6 expanded then 36 compact and 6 ordinary visits vs the 12/24/12 control. Mean KL / p95 KL / top-1 percent. The generated subset and matched reasoning use the same masks as above.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| mixed6_plain_first | 0.00019295 / 0.000141 / 100.00 | 0.00024354 / 0.00035887 / 100.00 | 218 at 20,485 | 0.1398 / 0.53881 / 90.53 | 0.00019549 / 0.00076884 / 100.00 | 6757 at 10,149 |
+| mixed6_scaled_first | 7.4295e-05 / 4.427e-05 / 100.00 | 9.2946e-05 / 9.0077e-05 / 100.00 | 141 at 20,485 | 0.0049829 / 0.0039602 / 99.25 | 1.6962e-06 / 5.2858e-06 / 100.00 | 295 at 25,712 |
+| mixed6_router_first | 5.7414e-06 / 9.962e-06 / 100.00 | 5.9577e-06 / 7.4975e-06 / 100.00 | 1 at 46,460 | 0.0051356 / 0.003882 / 99.16 | 1.6242e-06 / 3.5224e-06 / 100.00 | 298 at 25,712 |
+| mixed12_scaled_order6 | 0.00046033 / 0.00047508 / 100.00 | 0.00034039 / 0.00020776 / 100.00 | 84 at 36,8 | 0.0052848 / 0.0059383 / 99.34 | 1.1969e-06 / 5.1322e-06 / 100.00 | 343 at 25,712 |
+
+The unscaled version lost 8.72 points of agreement against the scaled run over the SWE input and replies despite matching the 67 generated positions. The signed router option dropped short mean KL from .0000743 to .00000574 with only one route difference at visit 46, position 460. The same sign option on the 18-expanded, 12-ordered layout gave 90.81% agreement on SWE and has been excluded there. At six expanded and six ordered, the signed router held 99.16% across 1066 and 100% across 67. This warrants checking the 32K input rather than carrying the exclusion across layouts. The sign compensation changes the static router weights and partial reductions, with the same tile counts. Include the exact direct ordered and three-head wide stages and the restored cache rows. The additional six compact visits should cost ~1.8 s of 32K prefill and ~.8 ms of B1 decode before the other improvements. Estimate .03 h setup, .15 device h.
+
+The PACK object for 9e6325bdad0 compiled with the target compiler in .00047 h. Each 64-value group contains two vector loads, mask, sign compare, unsigned saturating subtraction, masked addition, widening multiply-add and store. One vector instruction fewer as predicted.
