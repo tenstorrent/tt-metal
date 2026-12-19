@@ -25,7 +25,41 @@ void kernel_main() {
 #ifdef COMPILE_FOR_TRISC
     compute_kernel_hw_startup<SrcOrder::Reverse>(operand, single ? 1 : 2, 16);
     if constexpr (columns == 6) {
+#ifdef INK_CTRL_UP_INPUT
+        DataflowBuffer x(0), w(1), split(2), y(16);
+        x.wait_front(2);
+        split.reserve_back(36);
+        [[maybe_unused]] const auto src = x.get_tile_address(0);
+#ifdef TRISC_PACK
+        ink::control::mask_up_input(src, split.get_write_ptr() << 4, get_arg_val<uint32_t>(0));
+#endif
+        split.push_back(36);
+        split.wait_front(36);
+        x.pop_front(2);
+        w.wait_front(12);
+        reconfig_data_format<SrcOrder::Reverse>(2, 1);
+#ifdef INK_CTRL_UP_BLOCK
+        matmul_block_init<true>(2, 1, 0, 1, 1, 8);
+#else
+        matmul_block_init(2, 1);
+#endif
+        for (unsigned half = 0; half < 2; ++half) {
+            tile_regs_acquire();
+            ink::control::input_up_half<2, 1>(half);
+            tile_regs_commit();
+            y.reserve_back(3);
+            tile_regs_wait();
+            for (unsigned j = 0; j < 3; ++j) {
+                pack_tile(j, 16);
+            }
+            tile_regs_release();
+            y.push_back(3);
+        }
+        w.pop_front(12);
+        split.pop_front(36);
+#else
         ink::control::local_up<0, 1, 2, 16, local, single>();
+#endif
     } else if constexpr (single) {
         DataflowBuffer x(0), w(1), y(16);
         matmul_block_init(0, 1);

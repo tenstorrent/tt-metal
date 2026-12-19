@@ -56,13 +56,14 @@ namespace ckernel {
 // A single activation tile stays fixed through eight consecutive
 // weight masks. Run the eight updates into the original destination
 // without resetting the matrix engine between lane positions.
-template <unsigned X, unsigned S>
-ALWI void controller_up_product(unsigned input, unsigned dst, uint32_t call_line = __builtin_LINE()) {
+template <unsigned X, unsigned S, bool Input = false>
+ALWI void controller_up_product(
+    unsigned input, unsigned dst, unsigned weight = 0, uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
     state_configure(S, X, call_line);
     UNPACK(({
         for (unsigned lane = 0; lane < 8; ++lane) {
-            llk_unpack_AB_matmul(X, S, input, lane, 1, 1, 1);
+            llk_unpack_AB_matmul(X, S, Input ? input + lane : input, Input ? weight : lane, 1, 1, 1);
         }
     }));
     MATH((matmul_block_math_dynamic_throttle<true>(X, S, dst, 0, 1, 1, 8)));
@@ -170,6 +171,71 @@ inline void local_projection([[maybe_unused]] bool initialize = true, unsigned f
     tile_regs_release();
     y.push_back(Rows);
 }
+
+#ifdef INK_CTRL_UP_INPUT
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+// Place eight masks for each activation tile just above the two raw
+// tiles. Every mask is shared by all six output columns. Each face
+// retains both its original lane order and its active row count.
+static __attribute__((noinline)) void mask_up_input(unsigned src_address, unsigned dst_address, unsigned rows) {
+    const auto src = reinterpret_cast<const uint16_t*>(src_address);
+    auto dst = reinterpret_cast<uint16_t*>(dst_address) + 2048;
+#ifdef INK_CTRL_UP_VECTOR
+    const auto col = __riscv_vand_vx_u16m4(__riscv_vid_v_u16m4(32), 7, 32);
+#else
+    const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+    const auto zero = __riscv_vmv_v_x_u16m2(0, 16);
+    const auto mask = [&](unsigned i) {
+        return __riscv_vmerge_vxm_u16m2(zero, 65535, __riscv_vmseq_vx_u16m2_b8(col, i, 16), 16);
+    };
+    const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
+    const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
+#endif
+    for (unsigned f = 0; f < 8; ++f) {
+        auto x = src + f * 256;
+        auto y = dst + f / 4 * 8192 + f % 4 * 256;
+#ifdef INK_CTRL_UP_VECTOR
+        for (unsigned i = 0; i < rows * 16; i += 32) {
+            const unsigned n = __riscv_vsetvl_e16m4(rows * 16 - i < 32 ? rows * 16 - i : 32);
+            auto v = __riscv_vle16_v_u16m4(x + i, n);
+#pragma GCC unroll 8
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                auto skip = __riscv_vmsne_vx_u16m4_b4(col, lane, n);
+                __riscv_vse16_v_u16m4(y + i + 1024 * lane, __riscv_vmerge_vxm_u16m4(v, 0, skip, n), n);
+            }
+        }
+#else
+        for (unsigned i = 0; i < rows * 16; i += 16) {
+            auto v = __riscv_vle16_v_u16m2(x + i, 16);
+            __riscv_vse16_v_u16m2(y + i + 0 * 1024, __riscv_vand_vv_u16m2(v, m0, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 1 * 1024, __riscv_vand_vv_u16m2(v, m1, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 2 * 1024, __riscv_vand_vv_u16m2(v, m2, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 3 * 1024, __riscv_vand_vv_u16m2(v, m3, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 4 * 1024, __riscv_vand_vv_u16m2(v, m4, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 5 * 1024, __riscv_vand_vv_u16m2(v, m5, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 6 * 1024, __riscv_vand_vv_u16m2(v, m6, 16), 16);
+            __riscv_vse16_v_u16m2(y + i + 7 * 1024, __riscv_vand_vv_u16m2(v, m7, 16), 16);
+        }
+#endif
+    }
+}
+#endif
+
+template <unsigned X, unsigned W>
+inline void input_up_half(unsigned half) {
+    for (unsigned j = 0; j < 6; ++j) {
+        unsigned input = 2 + 8 * (j % 2);
+        unsigned weight = half * 6 + j;
+#ifdef INK_CTRL_UP_BLOCK
+        ckernel::controller_up_product<X, W, true>(input, j / 2, weight);
+#else
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            matmul_block(X, W, input + lane, weight, j / 2, 0, 1, 1, 1);
+        }
+#endif
+    }
+}
+#endif
 
 // Each up half uses the same two low-rank activation tiles, with three
 // pairs of weights. Leave DST0..2 live for the gate activation.

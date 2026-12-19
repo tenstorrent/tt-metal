@@ -53,6 +53,9 @@ def program(
     gather=False,
     half=False,
     expansion=None,
+    up_rows=None,
+    up_vector=False,
+    up_block=False,
 ):
     import ttnn
 
@@ -90,6 +93,17 @@ def program(
         assert decoder and depth == 24
         flags.append(("INK_HALF_WO", "1"))
     pages = (72 if depth == 24 else 24) if fold else (72 if decoder else 16)
+    arguments = []
+    if up_rows is not None:
+        assert (rows, depth, single, local, quad) == (1, 2, False, True, False)
+        assert 1 <= up_rows <= 16
+        flags.append(("INK_CTRL_UP_INPUT", "1"))
+        if up_vector:
+            flags.append(("INK_CTRL_UP_VECTOR", "1"))
+        if up_block:
+            flags.append(("INK_CTRL_UP_BLOCK", "1"))
+        pages = 36
+        arguments = [(c, [up_rows]) for c in coords]
     file = "../controller/local.cpp"
     return ttnn.ProgramDescriptor(
         kernels=[
@@ -109,7 +123,7 @@ def program(
                 [(c, [i, x.buffer_address(), out.buffer_address()]) for i, c in enumerate(coords)],
                 flags,
             ),
-            kernel(file, cores, [], compute, defines=flags),
+            kernel(file, cores, [], compute, arguments, flags),
         ],
         cbs=[
             buffer(cores, 3 if half else 0, ttnn.bfloat16, rows * depth),

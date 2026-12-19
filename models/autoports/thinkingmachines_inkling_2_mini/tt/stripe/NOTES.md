@@ -1252,3 +1252,30 @@ The host test checked activation words and pair sums bitwise across
 eight lengths from 32 to 2048 rows, including partial waves and both
 scales. Fifty offline RISC builds passed without whole-vector PACK
 spills. About 0.035 agent h through these checks.
+
+## Reuse masks across six up columns
+
+Estimate 0.10 agent h and 0.025 device h. The up projection consumes
+two activation tiles and twelve weight tiles. Mask each activation
+tile once and reuse all sixteen masked tiles for the six output
+columns, preserving contraction order. INK_CTRL_UP_INPUT changes the
+masked operand, INK_CTRL_UP_VECTOR writes two rows in each RVV store,
+and INK_CTRL_UP_BLOCK issues eight updates per math call. Keep these
+choices in tt.controller.up_probe until stage checks pass.
+
+The original PACK work moves 48 KiB for twelve scatters plus 32 or
+48 KiB at mask initialization. The proposed schedule moves 36 KiB
+at sixteen live rows and 2.25 KiB at one row. At 16 bytes per cycle
+the ideal times are 1.71 and 0.11 µs. The FPU still receives 96 tile
+products, a 4.55 µs floor at 1350 MHz. Target 5–9 µs at B1 and up
+to 4 µs at B16, or 0.24–0.43 ms and 0.19 ms over 48 calls. If used
+in a decoder, CB14 could share the full 36-page CB9 allocation after
+down projection. The isolated test has separate buffers.
+
+The initial four-row vector loop spilled LMUL8 registers. Two-row
+LMUL4 and single-row bit masks passed thirty offline RISC checks
+without whole-vector PACK spills. Host tests checked row addressing,
+mask words and untouched slots at every width and checked all six
+columns and K lanes on random matrices. About 0.07 agent h through
+these checks. The probe-local mask modes now use INK_MASK_FOLD_*
+to keep them independent of QKV's INK_FOLD_ROWS count.
