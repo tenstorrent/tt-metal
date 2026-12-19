@@ -182,6 +182,9 @@ constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
 // cb_s, the new key from cb_cout page 0), DRAM mode on each core's NCRISC (the staged bf16 rows). Key tiles go in KH
 // sub-pushes of KT tiles (bf16: 2 x 16, the kidx CB holding 32 pages)
 constexpr bool FP8IDX = NAMED("FP8IDX") != 0;
+// qfast (opt-in): the in-stage qdq with one pass of 32-bit loads (4 in flight) into local memory and word stores
+// (the two-pass 16-bit / volatile form cost ~27K ticks on the leader's BRISC at b1, mqa_fp8t)
+constexpr bool EXP_QFAST = NAMED("EXP_QFAST") != 0;
 constexpr uint32_t IDXB = NAMED("IDXB");
 constexpr uint32_t KH = FP8IDX ? 2 : 1;
 constexpr uint32_t KT = 32 / KH;
@@ -328,6 +331,37 @@ FORCE_INLINE uint32_t pti(uint32_t j) { return KRING ? j / G : j; }
 // fp8 qdq in place of one group of 128 bf16 values held in 8 runs of 16 (run i at run(i))
 template <typename F>
 FORCE_INLINE void qdq_bf16_group(F run) {
+    if constexpr (EXP_QFAST) {
+        // one pass of 32-bit loads (2 bf16 each, 4 in flight) into registers / local memory, word stores back (the L1
+        // loads cost 12-20 ticks each: the 16-bit two-pass form was ~2x slower)
+        static uint32_t v[64];  // local data memory
+        uint32_t amax = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(run(i));
+            for (uint32_t w = 0; w < 8; w += 4) {
+                const uint32_t a0 = p[w], a1 = p[w + 1], a2 = p[w + 2], a3 = p[w + 3];
+                v[i * 8 + w] = a0;
+                v[i * 8 + w + 1] = a1;
+                v[i * 8 + w + 2] = a2;
+                v[i * 8 + w + 3] = a3;
+            }
+        }
+        for (uint32_t n = 0; n < 64; ++n) {
+            const uint32_t lo = (v[n] & 0x7FFFu) << 16, hi = v[n] & 0x7FFF0000u;
+            amax = lo > amax ? lo : amax;
+            amax = hi > amax ? hi : amax;
+        }
+        const int32_t se = mqa_fp8::scale_exp(amax);
+        for (uint32_t i = 0; i < 8; ++i) {
+            uint32_t* p = reinterpret_cast<uint32_t*>(run(i));
+            for (uint32_t w = 0; w < 8; ++w) {
+                const uint32_t x = v[i * 8 + w];
+                p[w] = (mqa_fp8::qdq(x << 16, se) >> 16) | (mqa_fp8::qdq(x & 0xFFFF0000u, se) & 0xFFFF0000u);
+            }
+        }
+        asm volatile("fence" ::: "memory");
+        return;
+    }
     uint32_t amax = 0;
     for (uint32_t i = 0; i < 8; ++i) {
         volatile tt_l1_ptr uint16_t* p = L1H(run(i));
@@ -993,24 +1027,59 @@ void kernel_main() {
                     l1copy(co + k * 2048, zt, 2048);
                 }
                 noc_async_read_barrier();
-                for (uint32_t h = 0; h < 4; ++h) {
-                    uint32_t amax = 0;
-                    for (uint32_t k = 0; k < 4; ++k) {
-                        for (uint32_t c = 0; c < 32; c += 16) {
-                            volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
-                            for (uint32_t w = 0; w < 16; ++w) {
-                                const uint32_t a = sp[w] & 0x7FFFFFFFu;
-                                amax = a > amax ? a : amax;
+                if constexpr (EXP_QFAST) {
+                    for (uint32_t h = 0; h < 4; ++h) {  // one pass of loads (4 in flight) per head, word stores
+                        static uint32_t v[128];  // local data memory
+                        uint32_t amax = 0;
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            for (uint32_t c = 0; c < 32; c += 16) {
+                                const uint32_t* sp = reinterpret_cast<const uint32_t*>(qs + tofs(4 * k + h, c, 4));
+                                uint32_t* vv = v + k * 32 + c;
+                                for (uint32_t w = 0; w < 16; w += 4) {
+                                    const uint32_t a0 = sp[w], a1 = sp[w + 1], a2 = sp[w + 2], a3 = sp[w + 3];
+                                    vv[w] = a0;
+                                    vv[w + 1] = a1;
+                                    vv[w + 2] = a2;
+                                    vv[w + 3] = a3;
+                                }
+                            }
+                        }
+                        for (uint32_t n = 0; n < 128; ++n) {
+                            const uint32_t a = v[n] & 0x7FFFFFFFu;
+                            amax = a > amax ? a : amax;
+                        }
+                        const int32_t se = mqa_fp8::scale_exp(amax);
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            for (uint32_t c = 0; c < 32; c += 16) {
+                                uint32_t* d = reinterpret_cast<uint32_t*>(co + k * 2048 + tofs(h, c, 2));
+                                const uint32_t* vv = v + k * 32 + c;
+                                for (uint32_t w = 0; w < 8; ++w) {
+                                    d[w] = (mqa_fp8::qdq(vv[2 * w], se) >> 16) |
+                                           (mqa_fp8::qdq(vv[2 * w + 1], se) & 0xFFFF0000u);
+                                }
                             }
                         }
                     }
-                    const int32_t se = mqa_fp8::scale_exp(amax);
-                    for (uint32_t k = 0; k < 4; ++k) {
-                        for (uint32_t c = 0; c < 32; c += 16) {
-                            volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
-                            volatile tt_l1_ptr uint16_t* d = L1H(co + k * 2048 + tofs(h, c, 2));
-                            for (uint32_t w = 0; w < 16; ++w) {
-                                d[w] = (uint16_t)(mqa_fp8::qdq(sp[w], se) >> 16);
+                } else {
+                    for (uint32_t h = 0; h < 4; ++h) {
+                        uint32_t amax = 0;
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            for (uint32_t c = 0; c < 32; c += 16) {
+                                volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
+                                for (uint32_t w = 0; w < 16; ++w) {
+                                    const uint32_t a = sp[w] & 0x7FFFFFFFu;
+                                    amax = a > amax ? a : amax;
+                                }
+                            }
+                        }
+                        const int32_t se = mqa_fp8::scale_exp(amax);
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            for (uint32_t c = 0; c < 32; c += 16) {
+                                volatile tt_l1_ptr uint32_t* sp = L1W(qs + tofs(4 * k + h, c, 4));
+                                volatile tt_l1_ptr uint16_t* d = L1H(co + k * 2048 + tofs(h, c, 2));
+                                for (uint32_t w = 0; w < 16; ++w) {
+                                    d[w] = (uint16_t)(mqa_fp8::qdq(sp[w], se) >> 16);
+                                }
                             }
                         }
                     }
