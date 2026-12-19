@@ -3,7 +3,9 @@
   top-1), GDP state per slot (conv window, recurrent S) and the MQA caches (KV and indexer keys, every layer), with
   every block no row owns still zero (pad rows never reach a cache);
 - a continuation row (start > 0: a prefix prefilled first, the GDP state restored between the two runs);
-- speed: the same call per-row vs batched (steady state), and a 16 x 128-token burst.
+- speed: the same call per-row vs batched (steady state), and a 16 x 128-token burst;
+- model.RT_SLICE (range copies instead of ttnn.slice / ttnn.concat): the batched call with RT_SLICE on vs off,
+  bit-identical expected (same data moved); the batched runs above use the slice path, the burst runs both.
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_prefill_batch"""
 import sys
 import time
@@ -13,6 +15,7 @@ import torch
 import ttnn
 
 from ..tt import generator as G
+from ..tt import model as M
 from ..tt.common import close_mesh, heartbeat, open_mesh
 from ..tt.generator import NemoGenerator
 
@@ -70,6 +73,7 @@ def main():
             ttnn.synchronize_device(mesh)
             return time.perf_counter() - t0
 
+        M.RT_SLICE = False
         res = {}
         for batched in (False, True):
             run(batched)  # compile
@@ -99,21 +103,38 @@ def main():
         print(f"RES unowned KV blocks ({len(free)} of {nb}, chip 0, {len(kv_after)} layers): changed elements {nz}",
               flush=True)
         ok &= nz == 0
+        # RT_SLICE: the batched call again with the range copies, vs the slice path's batched result
+        M.RT_SLICE = True
+        run(True)  # compile
+        dt = run(True)
+        lr = g.read_logits_rows(slots)
+        gr = {k: (host(st.conv).reshape(-1), host(st.rec).reshape(-1)) for k, st in gst.items()}
+        mr = [(host(c.kv), host(c.idx)) for c in g.model.caches["mqa"].values()]
+        def bits(a, b):  # raw bits: uninitialised cache memory may hold NaN patterns
+            a, b = a.float().contiguous(), b.float().contiguous()
+            return a.shape == b.shape and torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+        same_l = all(bits(lb[r], lr[r]) for r in range(B))
+        same_g = all(bits(gb[k][j], gr[k][j]) for k in gb for j in (0, 1))
+        same_m = all(bits(x, y) for (xa, xb), (ya, yb) in zip(mb, mr) for x, y in ((xa, ya), (xb, yb)))
+        print(f"RES rt_slice vs slice (batched, {dt * 1e3:.1f} ms): logits bit-identical {same_l}, GDP state {same_g}, "
+              f"MQA caches {same_m}", flush=True)
+        ok &= same_l and same_g and same_m
         # burst: 16 rows x 128 tokens
         tok16 = torch.randint(1000, 100000, (16, 128), generator=gen)
         pt16 = torch.zeros(16, g.W, dtype=torch.int32)
         for r in range(16):
             pt16[r, 0] = r
-        for batched in (False, True):
-            G.PREFILL_BATCH = batched
+        for batched, rts in ((False, False), (True, False), (True, True)):
+            G.PREFILL_BATCH, M.RT_SLICE = batched, rts
             ts = []
             for _ in range(3):
                 t0 = time.perf_counter()
                 g.prefill(tok16, [0] * 16, [128] * 16, list(range(16)), pt16, [True] * 16)
                 ttnn.synchronize_device(mesh)
                 ts.append(time.perf_counter() - t0)
-            print(f"RES burst 16 x 128 {'batched' if batched else 'per-row'}: {[round(t * 1e3, 1) for t in ts]} ms",
-                  flush=True)
+            name = ("batched rt_slice" if rts else "batched") if batched else "per-row"
+            print(f"RES burst 16 x 128 {name}: {[round(t * 1e3, 1) for t in ts]} ms", flush=True)
         print(f"RES prefill batch {'PASS' if ok else 'FAIL'}", flush=True)
     finally:
         close_mesh(mesh)

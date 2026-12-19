@@ -8,6 +8,10 @@ runtime arg (generic_op's program hash leaves runtime values out).
       whose other dims match (pages per entry, page size): GdpState.conv [slots, 3, 4224] bf16 ROW_MAJOR (3 pages of
       8448 B per entry), GdpState.rec [slots, 6, 128, 64] fp32 TILE (48 tiles per entry), and pools of the same
       layouts. In place, on every chip of the mesh (same addresses per chip).
+  RangeCopy(mesh)(src, s0, dst, d0, count, wrap=0): dst pages [d0, d0 + count) <- src pages [s0, s0 + count) (wrap > 0:
+      src page s0 + p % wrap) for DRAM-interleaved tensors of one page size; the batched-row prefill's per-row segments
+      of TILE activations (tile_rows()) without a program per segment offset (ttnn.slice) or per row-shape set
+      (ttnn.concat).
   ConvTail(mesh)(proj, old, conv, slot, n_valid): conv[slot] <- the last 3 raw rows of [old (3 rows); proj rows
       0 .. n_valid - 1] (proj [1, 1, T, PROJ_W] bf16 TILE, columns 0..4223; old [1, 3, 4224] bf16 ROW_MAJOR).
 """
@@ -85,6 +89,48 @@ class EntryCopy:
         return dst
 
 
+def page_size(t):
+    """Bytes per page of a DRAM-interleaved tensor (a tile, or a row-major row)."""
+    if t.layout == ttnn.TILE_LAYOUT:
+        return _TSZ[t.dtype]
+    return list(t.padded_shape)[-1] * _ESZ[t.dtype]
+
+
+def total_pages(t):
+    per, _ = entry_pages(t)
+    return per * list(t.padded_shape)[0]
+
+
+def tile_rows(t):
+    """(tile rows, pages per tile row) of a TILE tensor [..., T, W] with every leading dim 1."""
+    s = list(t.padded_shape)
+    assert t.layout == ttnn.TILE_LAYOUT and math.prod(s[:-2]) == 1, s
+    return s[-2] // 32, s[-1] // 32
+
+
+class RangeCopy:
+    NCORES = 64
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.cores = _cores(mesh, self.NCORES)
+        self.rt = [(c, [k, len(self.cores)]) for k, c in enumerate(self.cores)]
+
+    def __call__(self, src, s0: int, dst, d0: int, count: int, wrap: int = 0):
+        psz = page_size(src)
+        assert psz == page_size(dst), "src and dst page sizes differ"
+        assert _dram_interleaved(src) and _dram_interleaved(dst)
+        assert psz <= MAX_PAGE and psz % 64 == 0, psz
+        ns, nd = total_pages(src), total_pages(dst)
+        assert count >= 1 and 0 <= d0 and d0 + count <= nd, (d0, count, nd)
+        assert 0 <= s0 and (s0 + (wrap if wrap else count)) <= ns, (s0, count, wrap, ns)
+        common = [src.buffer_address(), dst.buffer_address(), s0, d0, count, psz, MAX_PAGE, wrap]
+        desc = ttnn.ProgramDescriptor(kernels=[_kd("range_copy.cpp", self.cores, self.rt, common)], semaphores=[],
+                                      cbs=_cb(self.cores, 2 * MAX_PAGE))
+        ttnn.generic_op([src, dst], desc)
+        return dst
+
+
 class ConvTail:
     NCORES = 12
 
@@ -130,4 +176,11 @@ def conv_tail(mesh):
     key = ("tail", id(mesh))
     if key not in _INST:
         _INST[key] = ConvTail(mesh)
+    return _INST[key]
+
+
+def range_copy(mesh):
+    key = ("range", id(mesh))
+    if key not in _INST:
+        _INST[key] = RangeCopy(mesh)
     return _INST[key]

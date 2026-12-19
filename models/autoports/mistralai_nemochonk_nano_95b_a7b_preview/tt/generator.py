@@ -63,6 +63,33 @@ PREFILL_BATCH = os.environ.get("NEMOCHONK_PREFILL_BATCH", "0") != "0"
 PREFILL_BATCH_TOKENS = int(os.environ.get("NEMOCHONK_PREFILL_BATCH_TOKENS", "8192"))
 
 
+def batch_warm_specs(max_tokens: int, max_rows_tokens: int):
+    """Row lengths of the batched-row warm-up calls (generator.warm_prefill, PREFILL_BATCH): 3 rows of 21 tokens (a
+    pass of 96 padded to 128: the range copies and the zero tail), then per pass bucket Tt >= 4096 within max_tokens
+    the fewest equal rows whose padding puts > 15% inner pads in a pass of exactly Tt (model.prefill_rows' MoE
+    valid-mask variant). Host-only (no device)."""
+    from .model import PREFILL_BUCKETS, prefill_pad
+
+    out = [[21, 21, 21]]
+    for Tt in PREFILL_BUCKETS:
+        if Tt < 4096 or Tt > max_tokens:
+            continue
+        pick = None
+        for n in range(2, 17):
+            for j, Tp in enumerate(PREFILL_BUCKETS):
+                lo = PREFILL_BUCKETS[j - 1] + 1 if j else 1
+                if n * Tp > Tt or prefill_pad(n * Tp) != Tt or lo > max_rows_tokens:
+                    continue
+                if n * (Tp - lo) > 0.15 * Tt:
+                    pick = [lo] * n
+                    break
+            if pick:
+                break
+        if pick:
+            out.append(pick)
+    return out
+
+
 def decode_buckets(max_batch):
     got = {int(v) for v in DECODE_BUCKETS.replace(" ", "").split(",") if v} if DECODE_BUCKETS else set()
     return sorted({b for b in got if 1 <= b < max_batch} | {max_batch})
@@ -248,6 +275,22 @@ class NemoGenerator:
             ttnn.synchronize_device(self.mesh)
             done[f"{bs}+{b}"] = round(time.perf_counter() - t, 2)
             print(f"[nemochonk] warm prefill continuation {bs}+{b}: {done[f'{bs}+{b}']} s", flush=True)
+        if PREFILL_BATCH:
+            # batched rows: the programs only a batched pass runs (model.RT_SLICE's range copies and zero tail, the
+            # MoE valid-mask variant of each pass bucket >= 4096 with > 15% inner pads); the token-wise and per-row
+            # mixer shapes are the single-row buckets above. Every row into the dummy GDP slot and the first blocks.
+            for spec in batch_warm_specs(min(max_tokens, PREFILL_BATCH_TOKENS), num_kv_blocks * self.block_size):
+                t = time.perf_counter()
+                rws = [(torch.full((n,), 1000, dtype=torch.int64), 0, self.model.dummy_slot,
+                        torch.arange(0, math.ceil(n / self.block_size), dtype=torch.int32), i == 0) for i, n in
+                       enumerate(spec)]
+                hs = self.model.prefill_rows(rws)
+                if RT_LAST and hs[0] is not None:
+                    self.model.logits_rows({0: hs[0]}, SAMPLE_ROWS, out=self.logits)
+                ttnn.synchronize_device(self.mesh)
+                key = "batch " + "+".join(str(n) for n in spec)
+                done[key] = round(time.perf_counter() - t, 2)
+                print(f"[nemochonk] warm prefill {key}: {done[key]} s", flush=True)
         if os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "1") != "0":
             # the MQA shape-stable path's start-dependent programs (every chunk bucket x key bucket x alignment),
             # shared by all MQA layers; warmed on one layer with a scratch cache

@@ -43,6 +43,11 @@ PREFILL_BUCKETS = (32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560
 # another program). With RT_LAST the head read runs over all Tp rows (row-wise) and a runtime-indexed copy
 # (gdp/rtcopy.EntryCopy) picks row T - 1; the absent rows of logits_rows are distinct persistent zero rows.
 RT_LAST = os.environ.get("NEMOCHONK_PREFILL_RTLAST", "1") != "0"
+# NEMOCHONK_PREFILL_RTSLICE=1 (opt-in, batched rows only): prefill_rows cuts each row's segment out of the pass and
+# assembles the mixer outputs with gdp/rtcopy.RangeCopy (offsets and counts are runtime args, one program) instead of
+# ttnn.slice at offset o (a program per offset) and ttnn.concat (a program per set of row shapes); the pass's tail pad
+# is filled from one persistent zero tile row (wrap). Same data: a page-range copy of a TILE tensor's tile rows.
+RT_SLICE = os.environ.get("NEMOCHONK_PREFILL_RTSLICE", "0") != "0"
 
 
 def buckets_on() -> bool:
@@ -109,6 +114,7 @@ class NemoChonk:
         self.prof = {}  # NEMO_TRACE=2: seconds per prefill part (synchronized; for breakdowns only)
         self.caches = caches  # set by allocate_caches()
         self._tail_pad = {}  # prefill_rows: zero tail pads of the mixer output, per (rows, width, dtype)
+        self._zero_row = {}  # prefill_rows RT_SLICE: one zero tile row [1, 1, 32, W] per (width, dtype)
         self._zero_rows = []  # RT_LAST: logits_rows' absent rows, one distinct zero tensor per row
 
     # ---------------------------------------------------------------- caches / state
@@ -270,6 +276,8 @@ class NemoChonk:
             return [(gl.mix_read, gl.mix_norm)] + ([(gl.sc_read, gl.sc_norm)] if b.ffn == "moe" else [])
 
         def mixer(b, mw, h):
+            if RT_SLICE:
+                return self._mixer_rt(b, mw, h, rows, segs, Tt, off)
             ys = []
             for (ids, start, slot, pt, _wh), (o, T, Tp) in zip(rows, segs):
                 hi = ttnn.slice(h, (0, 0, o, 0), (1, 1, o + Tp, h.shape[-1]))
@@ -322,6 +330,46 @@ class NemoChonk:
         if vt is not None:  # valid_mask: None when no row is masked (bf12ffc)
             ttnn.deallocate(vt)
         return out
+
+    def _mixer_rt(self, b, mw, h, rows, segs, Tt, off):
+        """prefill_rows' mixer pass with runtime-indexed copies (RT_SLICE): row segment [o, o + Tp) of h -> the row's
+        mixer -> rows [o, o + Tp) of one [1, 1, Tt, W] output; rows [off, Tt) zero. h and the mixer outputs are
+        DRAM-interleaved TILE tensors (tile rows = page ranges)."""
+        from .gdp import rtcopy
+
+        rc = rtcopy.range_copy(self.mesh)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        assert rtcopy._dram_interleaved(h), "prefill_rows RT_SLICE: the mixer input must be DRAM interleaved"
+        _, hw = rtcopy.tile_rows(h)
+        gstate, mcache = self.caches["gdp"], self.caches["mqa"]
+        y = None
+        for (ids, start, slot, pt, _wh), (o, T, Tp) in zip(rows, segs):
+            hi = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Tp, int(h.shape[-1])]), h.dtype, ttnn.TILE_LAYOUT,
+                                                self.mesh, dram)
+            rc(h, (o // 32) * hw, hi, 0, (Tp // 32) * hw)
+            if b.mixer == "gdp":
+                yi = self.gdp.gdp_prefill(mw, hi, gstate[b.idx], slot, start, T)
+            else:
+                yi = self.mqa.mqa_prefill(mw, hi, mcache[b.idx], pt, start, T)
+            ttnn.deallocate(hi)
+            assert rtcopy._dram_interleaved(yi), "prefill_rows RT_SLICE: mixer outputs must be DRAM interleaved"
+            ytr, yw = rtcopy.tile_rows(yi)
+            assert ytr * 32 == Tp, (list(yi.padded_shape), Tp)
+            if y is None:
+                W = int(yi.shape[-1])
+                y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Tt, W]), yi.dtype, ttnn.TILE_LAYOUT, self.mesh,
+                                                   dram)
+            rc(yi, 0, y, (o // 32) * yw, ytr * yw)
+            ttnn.deallocate(yi)
+        if Tt > off:  # the pass's tail pad: zeros, from one persistent zero tile row
+            key = (int(y.shape[-1]), y.dtype)
+            if key not in self._zero_row:
+                self._zero_row[key] = ttnn.from_torch(
+                    torch.zeros(1, 1, 32, key[0]), dtype=key[1], layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                    memory_config=dram, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+            _, yw = rtcopy.tile_rows(y)
+            rc(self._zero_row[key], 0, y, (off // 32) * yw, ((Tt - off) // 32) * yw, wrap=yw)
+        return y
 
     def logits_rows(self, rows: dict, nrows: int, out=None):
         """rows: {row: normed hidden [1,1,1,D] bf16}. LM head over an [nrows, D] block (absent rows zero) ->
