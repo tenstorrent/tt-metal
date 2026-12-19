@@ -646,3 +646,12 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   0 preemptions; 0 host-sampled steps. Served decode per step by context: B=1 10.9 ms (0–16K) → 12.4 ms (96K); B=32
   16.8 → 23.6 ms (80K); host gap 4.0 ms. anko reached 122,006 tokens and its last call exceeded max-model-len (a real
   cap hit, though it had already submitted a passing fix) → long evals at 262144 with QSA_STREAM, being validated.
+- 01:10Z prefill round closed (agent 13.3 h). Default path T=128 / 4096 / 32768: 0.175 / 1.501 / 14.55 s →
+  **0.159 / 1.269 / 12.77 s** (floors 35.8 ms op-count, 71.6 ms FPU, 588 ms FPU; FPU util at 4096 ≈ 0.06);
+  test_prefill unchanged (KL 0.0510, top-1 0.942). Kept: GDN prologue as one program (bit-identical), prefill
+  all-reduce semaphores made at construction (bit-identical; stops +384 B L1 per compiled program), row-sliced
+  sparse mask, 122880 warm-up 0-compile probe passed. **Fused HC mix rejected by the pre-set gate**: with fp32 xn its
+  op error beats the chain (1.77e-3 vs 2.19e-3) and T=4096 drops to 1.043 s, but end-to-end KL is just outside the
+  null-perturbation spread on both texts (0.0626 vs ceiling 0.0589; 0.168 vs 0.166). Largest remaining 4096 gaps: HC
+  norm/Wu/prod/combine/Wd 591 ms, MoE expert kernel 151, router 97 (~−80 ms on more cores), expert-weight gather 63
+  (~−50 ms folded), QSA indexer 66. Unfused ops and reasons: docs/PREFILL.md.
