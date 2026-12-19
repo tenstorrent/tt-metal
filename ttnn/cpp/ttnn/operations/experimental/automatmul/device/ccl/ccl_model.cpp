@@ -142,7 +142,26 @@ McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d) {
 // made FusedAG 7-18 % slower than the store-and-forward one on every compute-bound Qwen TP8 shape (gdn_in / attn qkv
 // 1024-4096, MLP gate|up 512-4096) and faster only where the gather binds (gdn_out 4096: 811 vs 925 us); its packets
 // also arrive far later than the wire-rate price (gdn_out 1024: priced 130, measured 200 us). Mechanism open (§4 GCL-1).
-bool mc_ok(const RingGeo& g) { return gen(g) && debug::get_or("CCL_MC", "0") == "1"; }
+// GCL7 (DESIGN.md 2.83): the multicast gather is offered on a general group's line (no ring: see the note above, not
+// re-measured), for 2- / 4-tile packets; CCL_MC=0 / 1 (A / B) restrict / force it
+GatherKinds gather_kinds(const RingGeo& g, uint32_t tb) {
+    GatherKinds k;
+    const bool can = gen(g) && 2 * tb <= FAB_PAYLOAD_B;  // (an fp32 x: 1-tile packets, store-and-forward)
+    const auto h = debug::get_or("CCL_MC", "");
+    if (h == "0" || !can) {
+        return k;
+    }
+    if (h == "1") {
+        return GatherKinds{false, true};
+    }
+    k.mc = !g.ring;
+    return k;
+}
+
+double mc_link_us(uint32_t payload_bytes, double f_ghz) {
+    // GCL7 (DESIGN.md 2.83): the slower of the hop's forwarding and the link's bytes, AICLK cycles at f [H]
+    return pmax(FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * double(payload_bytes)) / (f_ghz * 1e3);
+}
 
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
     return g == nullptr ? GRID : std::pair<uint32_t, uint32_t>{g->fx, g->fy - 1};
@@ -361,7 +380,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
-    kw.bias = epi.bias && !hw::is_pair(epi.act);
+    kw.bias = epi.bias && (!hw::is_pair(epi.act) || debug::get_or("SWIGLU_BIAS", "") != "0");  // GCL4 F22b
     kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
     if (epi.tern) {  // GCL5 (C9): the fused addcmul in the 2D program (FusedAG)
         kw.tern = epi.tern;
@@ -427,7 +446,8 @@ uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<u
     if (2 * tb > FAB_PAYLOAD_B) {
         return 1;  // GCL3: a float32 x, one 4 KiB tile per packet (the multicast gather does not take it: the caller)
     }
-    if (mc || 4 * tb > FAB_PAYLOAD_B || debug::get_or("CCL_TPP", "") == "2" || kbw == 0 || Ktl % kbw) {
+    (void)mc;  // GCL7 (DESIGN.md 2.83): the multicast gather takes 4-tile packets too (a separate multicast increment)
+    if (4 * tb > FAB_PAYLOAD_B || debug::get_or("CCL_TPP", "") == "2" || kbw == 0 || Ktl % kbw) {
         return 2;
     }
     uint32_t prev = 0;
@@ -731,7 +751,8 @@ AgPrice price_ag(
     } catch (const std::exception&) {
         t_full = INF;
     }
-    const bool mc = gn && mc_ok(*ring);
+    // GCL7 (DESIGN.md 2.83): the gathers the fused path may run (store-and-forward, multicast on a line)
+    const GatherKinds kinds = gn ? gather_kinds(*ring, hw::dt_tile_bytes(epi.idt, 32)) : GatherKinds{};
     // GCL3: the packet sizes. The split's standalone gather: one row chunk, store-and-forward; the fused gather: the
     // plan's row chunks as plan_fused_ag sets them (contiguous M chunks, else one)
     const uint32_t tb = hw::dt_tile_bytes(epi.idt, 32);
@@ -766,7 +787,7 @@ AgPrice price_ag(
     }
     out.planned = true;
     out.amm_full = t_full;
-    auto fused_of = [&](const Plan2D& pl, AgPrice& o) {
+    auto fused_of = [&](const Plan2D& pl, AgPrice& o, bool mc) {
         const auto& chunks = pl.chunks;
         std::vector<uint32_t> ends;
         uint32_t at = 0;
@@ -804,6 +825,8 @@ AgPrice price_ag(
         // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream
         // crossing it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
         const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
+        // GCL7 (DESIGN.md 2.83): a packet's payload (tpp tiles)
+        const uint32_t pkt_b = tpp_f * tb;
         // the fused call at AICLK f: the matmul chunks re-priced at f (chunk_at), the gather's loops at F_LOOP_GHZ / f
         struct FDet {
             double t_red = 0, g = 0, stall = 0;
@@ -820,7 +843,9 @@ AgPrice price_ag(
                 }
             }
             double stall = 0.0;
-            const double tpe = mc ? pmax(tp * sc, spl * T_WIRE_US) : tp * sc;  // us per counted packet at f
+            // us per counted packet at f; GCL7: a multicast source's packet at the slower of its worker's loops and
+            // the busiest link's spl packets (each the slower of the hop's forwarding and the link's bytes, at f)
+            const double tpe = mc ? pmax(tp * sc, spl * mc_link_us(pkt_b, f)) : tp * sc;
             if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
                 for (uint32_t r = 0; r < ring->n; ++r) {
                     const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f).arr;
@@ -850,13 +875,26 @@ AgPrice price_ag(
         o.clk = r.f;
         o.tpp = tpp_f;
         o.plan = pl;
+        o.mc = mc;
     };
-    fused_of(*p_best, out);
-    if (p_one) {
-        AgPrice o1 = out;
-        fused_of(*p_one, o1);
-        if (o1.fused < out.fused) {
-            out = o1;
+    // GCL7 (DESIGN.md 2.83): each allowed gather on each plan; the cheapest fused price (store-and-forward, then the
+    // matmul-cheapest plan, on a tie)
+    const AgPrice base = out;
+    bool first = true;
+    for (const bool mc : {false, true}) {
+        if (!(mc ? kinds.mc : kinds.sf)) {
+            continue;
+        }
+        for (const Plan2D* pl : std::array<const Plan2D*, 2>{&*p_best, p_one ? &*p_one : nullptr}) {
+            if (pl == nullptr) {
+                continue;
+            }
+            AgPrice o = base;
+            fused_of(*pl, o, mc);
+            if (first || o.fused < out.fused) {
+                out = o;
+                first = false;
+            }
         }
     }
     return out;

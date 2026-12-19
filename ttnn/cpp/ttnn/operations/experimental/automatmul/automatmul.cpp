@@ -194,7 +194,8 @@ Tensor automatmul_2d(
     bool rm,
     const std::optional<Tensor>& tern_a,
     const std::optional<Tensor>& tern_b,
-    uint32_t tern_sc) {
+    uint32_t tern_sc,
+    const std::optional<Tensor>& a2) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -217,6 +218,9 @@ Tensor automatmul_2d(
         L.epi.tbdt = dt_of(tern_b->dtype());
         L.epi.tern_sc = tern_sc;
     }
+    if (a2.has_value()) {  // GCL4 (two-tensor input): the prefix's K tiles (matmul() checked the shapes)
+        L.epi.kspl = a.padded_shape()[-1] / 32;
+    }
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -238,7 +242,7 @@ Tensor automatmul_2d(
         for (const auto& ch : chunks) {
             L.config = ch;
             ttnn::prim::automatmul_native_launch(a, w, chunk_outs->front(), L, std::nullopt, std::nullopt, bias,
-                                                 std::nullopt, rest, tern_a, tern_b);  // (GCL5: the addcmul too)
+                                                 std::nullopt, rest, tern_a, tern_b, a2);  // (GCL5: the addcmul too)
         }
         return chunk_outs->front();
     }
@@ -250,7 +254,7 @@ Tensor automatmul_2d(
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
         ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias, std::nullopt, {}, tern_a,
-                                             tern_b);
+                                             tern_b, a2);
     }
     return out;
 }

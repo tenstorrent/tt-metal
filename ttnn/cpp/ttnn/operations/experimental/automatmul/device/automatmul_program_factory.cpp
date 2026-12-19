@@ -43,7 +43,7 @@ namespace {
 // io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
-    if (!t.outs.empty() || t.tern_a.has_value()) {
+    if (!t.outs.empty() || t.tern_a.has_value() || t.a2.has_value()) {
         // GCL4 (C8): output chunks at io_of_chunk(1..); GCL5 (C9): the addcmul's a / b at io kIoTern / + 1 (after the
         // bias, sparsity and chunk slots)
         TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
@@ -58,6 +58,10 @@ std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& outp
             v.resize(kIoTern, 0u);
             v.push_back(ad(*t.tern_a));
             v.push_back(ad(*t.tern_b));
+        }
+        if (t.a2.has_value()) {  // GCL4 (two-tensor input): the activation's K suffix at io kIoKspl
+            v.resize(kIoKspl, 0u);
+            v.push_back(ad(*t.a2));
         }
         return v;
     }
@@ -203,6 +207,12 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
         io.tb_addr = addr[kIoTern + 1];
         io.ta_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_a->buffer()).get_compile_time_args();
         io.tb_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_b->buffer()).get_compile_time_args();
+    }
+    if (tensor_args.a2.has_value()) {  // GCL4 (two-tensor input): the K suffix (the prefix's buffer type, checked)
+        TT_FATAL(L.epi.kspl != 0 && tensor_args.a2->memory_config() == a.memory_config() &&
+                     tensor_args.a2->dtype() == a.dtype(),
+                 "automatmul: a two-tensor input needs both tensors interleaved in one buffer type and one dtype");
+        io.a2_addr = addr[kIoKspl];
     }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'

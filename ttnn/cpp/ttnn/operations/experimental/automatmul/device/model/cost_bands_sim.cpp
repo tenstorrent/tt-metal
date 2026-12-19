@@ -2664,6 +2664,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     r.state.clk = r.f;
     r.state.Da = pl.Da;
     r.state.NB = pl.NB;
+    r.state.replay10 = dispatch_terms_bands(pl, r.f).replay10;  // FIT-3b: reported for the scorer
     r.state.nchunk = pl.nchunk;
     r.state.Ga = pl.Ga;
     for (const auto& g : pl.agroups) {

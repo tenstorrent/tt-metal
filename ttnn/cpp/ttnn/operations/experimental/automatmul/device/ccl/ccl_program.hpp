@@ -112,6 +112,7 @@ struct AgPlan {  // FusedAG.__init__
     double t_pkt = 0;
     std::vector<PlaceRow> place_table;
     uint32_t tpp = 2;  // GCL3 (DESIGN.md 2.55): the gather's tiles per packet (gather_tpp)
+    bool mc = false;   // GCL7 (DESIGN.md 2.83): the multicast gather (price_ag's choice)
 };
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,

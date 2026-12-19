@@ -433,8 +433,11 @@ Tensor launch(
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false, uint32_t koff = 0,
-    uint32_t ktf = 0, bool rm = false, const std::optional<Tern>& tern = std::nullopt) {
+    uint32_t ktf = 0, bool rm = false, const std::optional<Tern>& tern = std::nullopt,
+    const std::optional<Tensor>& a2 = std::nullopt) {
     const auto bt = omc.buffer_type();
+    // GCL4 (two-tensor input): only the 2D programs read it (the planners offer nothing else; checked by the caller)
+    TT_FATAL(!a2.has_value() || tern_fusable(e), "automatmul: internal: a two-tensor input reached a plan without it");
     // NAT: BANDS / GATHER / 2D / 1D fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
     const bool fuse = bias_in.has_value() && bias_fusable(e, activation_in);
@@ -481,7 +484,7 @@ Tensor launch(
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
                                  out, arg_tables, bias, false, 0, 0, 1, nullptr, false,
                                  tern ? std::optional<Tensor>(tern->a) : std::nullopt,
-                                 tern ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
+                                 tern ? std::optional<Tensor>(tern->b) : std::nullopt, sc, a2);
         }
         // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
         Tensor ai = a;
@@ -553,7 +556,7 @@ Tensor launch(
         }
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
                              bias, tra, koff, ktf, 1, nullptr, rm, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
-                             tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
+                             tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc, a2);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -622,7 +625,8 @@ Tensor matmul(
     OutChunks* out_chunks,
     bool rm,
     bool* rm_native_out,
-    const std::optional<Tern>& tern) {
+    const std::optional<Tern>& tern,
+    const std::optional<Tensor>& a2) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
@@ -657,6 +661,34 @@ Tensor matmul(
         koff = off / 32;
         ktf = a.padded_shape()[-1] / 32;
         a_K = Kp;
+    }
+    // GCL4 (two-tensor input): a is the K prefix, a2 the K suffix (tt-metal's two-tensor reduce-scatter x); the K they
+    // span together is compared below. Both interleaved TILE 32x32 in one buffer type and dtype, the same leading dims
+    // and rows, the prefix whole tiles; one weight matrix; no transpose_a / in0_column_offset / addcmul (matmul_io
+    // refuses these first)
+    uint32_t kspl = 0;
+    if (a2.has_value()) {
+        const auto& s2 = a2->logical_shape();
+        bool same = s2.rank() == shape.rank() && a2->padded_shape()[-2] == a.padded_shape()[-2];
+        for (size_t i = 0; same && i + 1 < shape.rank(); ++i) {
+            same = s2[i] == shape[i];
+        }
+        const auto t1 = a.tensor_spec().tile(), t2 = a2->tensor_spec().tile();
+        if (!same || tra || in0_column_offset.has_value() || tern.has_value() || layout->batch > 1 ||
+            a.layout() != tt::tt_metal::Layout::TILE || a2->layout() != tt::tt_metal::Layout::TILE ||
+            t1.get_height() != 32 || t1.get_width() != 32 || t2.get_height() != 32 || t2.get_width() != 32 ||
+            sharded(a.memory_config()) || sharded(a2->memory_config()) ||
+            a.memory_config().buffer_type() != a2->memory_config().buffer_type() || a.dtype() != a2->dtype() ||
+            shape[-1] == 0 || s2[-1] == 0) {
+            refuse("a two-tensor input (concatenated over K) is read in place as two interleaved 32x32-tile tensors in "
+                   "one buffer type and dtype, with the same leading dims and rows (each on its own "
+                   "padded tiles); with one weight matrix, no transpose_a, in0_column_offset or fused addcmul");
+        }
+        kspl = (shape[-1] + 31) / 32;  // (each tensor on its own padded tiles, as tt-metal's fused concat)
+        a_K = kspl * 32 + (s2[-1] + 31) / 32 * 32;
+        if (kspl >= layout->Kt) {
+            refuse("a two-tensor input's first tensor spans the whole K (" + std::to_string(shape[-1]) + ")");
+        }
     }
     // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
     // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
@@ -742,6 +774,10 @@ Tensor matmul(
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
     epi.rm = rm;          // NAT12b
+    if (kspl) {  // GCL4 (two-tensor input): 2D with automatmul's in0 sender, K blocks inside one tensor; keyed
+        epi.kspl = kspl;
+        out_sig += "|kspl" + std::to_string(kspl);
+    }
     if (tern.has_value()) {  // GCL5 (C9): priced (2D plans only, which apply it in their kernels) and keyed
         epi.tern = tern->brow() ? 2 : 1;
         epi.tadt = dt_of(tern->a.dtype());
@@ -755,9 +791,11 @@ Tensor matmul(
     std::optional<std::string> force_c = force;
     if (nch > 1) {
         if (output.has_value() || in_sh || out_sh || th != 32 || layout->batch > 1 || tra || prim::hw::is_pair(epi.act) ||
-            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0 || tern.has_value()) {
+            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0 || tern.has_value() ||
+            kspl != 0) {
             refuse("output chunks are written natively by the 2D program on interleaved 32x32-tile tensors with N in "
-                   "whole tiles per chunk (no preallocated output, SwiGLU, transpose_a or fused addcmul)");
+                   "whole tiles per chunk (no preallocated output, SwiGLU, transpose_a, fused addcmul or two-tensor "
+                   "input)");
         }
         epi.ochunk = layout->Nt / nch;
         out_sig += ";oc" + std::to_string(nch);
@@ -864,6 +902,9 @@ Tensor matmul(
         // GCL5 (C9): an addcmul only on a plan that applies it (the planners offer no other: never a ttnn.addcmul after)
         TT_FATAL(!tern.has_value() || tern_fusable(en), "automatmul: internal: plan {} does not apply the fused addcmul",
                  en.l1s ? std::string("L1S") : en.call.plan.mode);
+        // GCL4 (two-tensor input): only on a 2D plan (the planners offer no other)
+        TT_FATAL(!a2.has_value() || tern_fusable(en), "automatmul: internal: plan {} does not read a two-tensor input",
+                 en.l1s ? std::string("L1S") : en.call.plan.mode);
         if (nch > 1) {  // GCL4 (C8): the 2D program writes the chunk tensors
             const bool tf = tern.has_value();  // GCL5 (C9): a 2D plan (checked above): it applies the addcmul too
             uint32_t sc = 0x3f800000u;
@@ -893,7 +934,7 @@ Tensor matmul(
         const bool act_after = !en.l1s && en.call.act_after && amm_act_after_depth > 0;
         Tensor y = launch(en, a, w, layout, act_after ? std::nullopt : activation, odt, omc,
                           rm && !rm_native ? std::nullopt : output, kernel_dir, arg_tables, th, force, bias, tra, koff,
-                          ktf, rm_native, tern);
+                          ktf, rm_native, tern, a2);
         {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
