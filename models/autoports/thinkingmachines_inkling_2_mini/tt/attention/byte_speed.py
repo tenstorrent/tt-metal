@@ -98,7 +98,7 @@ def prefill(mesh, checkpoint, directory, failures, cross, ninth_bit, offset_kv, 
         common = dict(
             **CONTROL,
             profile=True,
-            repeats=2 if edge else 6,
+            repeats=8,
             tail=edge,
             correction_physical=edge,
             ninth_bit=ninth_bit,

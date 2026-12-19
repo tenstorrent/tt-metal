@@ -24,17 +24,24 @@ def compare(fn, *args, **kwargs):
     # construction and normal FP16 page reads at attention. The compact
     # path must agree on every live word, including new writes.
     expected, observed = {}, {}
+    streamed = kwargs.pop("streamed", False)
+    compact = kwargs.copy()
+    if streamed:
+        if fn is narrow:
+            compact["extra"] = (*compact["extra"], "INK_WIDE_BYTES", "INK_PIPE_BYTES")
+        else:
+            compact["byte_options"] = ("wide", "pipe")
     print("expanded correction", flush=True)
     baseline = fn(*args, **kwargs, byte_reference=True, cache_capture=expected)
     print("compact correction", flush=True)
-    result = fn(*args, **kwargs, byte_kv=True, cache_capture=observed)
+    result = fn(*args, **compact, byte_kv=True, cache_capture=observed)
     torch.testing.assert_close(observed["cache"], expected["cache"], atol=0, rtol=0)
     torch.testing.assert_close(result, baseline, atol=0, rtol=0)
     print("exact cache and output", flush=True)
     return result
 
 
-def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing, ninth_bit, offset_kv):
+def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing, ninth_bit, offset_kv, streamed):
     short = torch.load(directory / "short" / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     decode = dict(
         **{k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")},
@@ -46,8 +53,11 @@ def validate(mesh, checkpoint, directory, visit, options, extra, failures, timin
         extra=BASE + extra,
         ninth_bit=ninth_bit,
         offset_kv=offset_kv,
+        streamed=streamed,
     )
-    prefill = dict(**CONTROL, float_options=options, precise_tau=True, ninth_bit=ninth_bit, offset_kv=offset_kv)
+    prefill = dict(
+        **CONTROL, float_options=options, precise_tau=True, ninth_bit=ninth_bit, offset_kv=offset_kv, streamed=streamed
+    )
     args = mesh, checkpoint, directory / "short", visit
     inputs = mesh, checkpoint, short, visit
 
@@ -82,7 +92,7 @@ def validate(mesh, checkpoint, directory, visit, options, extra, failures, timin
             ),
             (
                 "timed wide",
-                lambda: compare(wide, mesh, checkpoint, data, visit, 32768, 512, **prefill, profile=True, repeats=4),
+                lambda: compare(wide, mesh, checkpoint, data, visit, 32768, 512, **prefill, profile=True, repeats=8),
             ),
         ]
     for name, task in tasks:
@@ -102,7 +112,11 @@ def main():
     parser.add_argument("--ninth-bit", action="store_true")
     parser.add_argument("--compare-bits", action="store_true")
     parser.add_argument("--offset-kv", action="store_true")
+    parser.add_argument("--streamed", action="store_true")
+    parser.add_argument("--also-offset", action="store_true")
     args = parser.parse_args()
+    if args.also_offset and args.offset_kv:
+        parser.error("--also-offset already includes the offset format")
     if args.compare_bits and args.ninth_bit:
         parser.error("--compare-bits includes --ninth-bit")
     torch.set_num_threads(1)
@@ -118,11 +132,24 @@ def main():
         options = OPTIONS + (("tile", "bias", "fold", "cross") if args.cross else ())
         extra = ("INK_HEAD_PLANES", "INK_TINY_HEADS") if args.tiny else ALIGNED
         widths = (False, True) if args.compare_bits else (args.ninth_bit,)
-        for ninth in widths:
-            print("correction bits", 9 if ninth else 8, flush=True)
+        cases = [(bits, args.offset_kv) for bits in widths]
+        if args.also_offset:
+            cases.append((True, True))
+        for ninth, offset in cases:
+            print("correction bits", 9 if ninth else 8, "offset", offset, "streamed", args.streamed, flush=True)
             for visit in (5, 0):
                 validate(
-                    mesh, checkpoint, directory, visit, options, extra, failures, args.timing, ninth, args.offset_kv
+                    mesh,
+                    checkpoint,
+                    directory,
+                    visit,
+                    options,
+                    extra,
+                    failures,
+                    args.timing,
+                    ninth,
+                    offset,
+                    args.streamed,
                 )
     finally:
         ttnn.close_mesh_device(mesh)
