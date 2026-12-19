@@ -1445,6 +1445,47 @@ def test_reshape_rejects_overflowing_volume(device, expect_error):
         ttnn.reshape(x, [-1, 65536, 65536, 65536, 65536])
 
 
+_INT_PAD_CASES = [
+    (ttnn.int32, torch.int32, 7),
+    (ttnn.int32, torch.int32, 16777217),
+    (ttnn.int32, torch.int32, 2147483000),
+    (ttnn.int32, torch.int32, -2147483000),
+    (ttnn.uint32, torch.int32, 7),
+    (ttnn.uint32, torch.int32, 16777217),
+    (ttnn.uint32, torch.int32, 2147483000),
+]
+_INT_PAD_IDS = [f"{c[0].name.lower()}-{c[2]}" for c in _INT_PAD_CASES]
+
+
+def _expected_with_padding(logical, padded_shape, value, torch_dtype):
+    expected = torch.full(padded_shape, value, dtype=torch.int64)
+    expected[tuple(slice(0, d) for d in logical.shape)] = logical.to(torch.int64)
+    return expected
+
+
+@pytest.mark.parametrize("dtype,torch_dtype,value", _INT_PAD_CASES, ids=_INT_PAD_IDS)
+def test_reshape_int_pad_value_exact(device, dtype, torch_dtype, value):
+    torch.manual_seed(0)
+    torch_input = torch.randint(0, 2**31, (2, 3, 40, 50), dtype=torch_dtype)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_out = ttnn.reshape(tt_input, (2, 3, 50, 40), pad_value=value)
+    out = tt_out.cpu().to_torch_with_padded_shape().to(torch.int64)
+    expected = _expected_with_padding(torch_input.reshape(2, 3, 50, 40), [2, 3, 64, 64], value, torch_dtype)
+    assert list(out.shape) == [2, 3, 64, 64]
+    assert torch.equal(out, expected)
+
+
+def test_reshape_bf16_float_pad_value_control(device):
+    torch.manual_seed(0)
+    torch_input = torch.rand((2, 3, 40, 50), dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_out = ttnn.reshape(tt_input, (2, 3, 50, 40), pad_value=1.5)
+    out = tt_out.cpu().to_torch_with_padded_shape()
+    expected = torch.full((2, 3, 64, 64), 1.5, dtype=torch.bfloat16)
+    expected[:, :, :50, :40] = torch_input.reshape(2, 3, 50, 40)
+    assert torch.equal(out, expected)
+
+
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.reshape))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape))
 def test_reshape_docstring_supported_inputs(dtype, layout, buffer_type, device):
@@ -1800,8 +1841,19 @@ def test_reshape_host_tile_after_explicit_padded_shape(op_name):
         (ttnn.int32, -3.0),
         (ttnn.uint16, 5),
         (ttnn.uint8, 5),
+        (ttnn.uint32, 16777217),
+        (ttnn.int32, 16777217),
     ],
-    ids=["bfloat16", "float32", "uint32", "int32", "uint16", "uint8"],
+    ids=[
+        "bfloat16",
+        "float32",
+        "uint32",
+        "int32",
+        "uint16",
+        "uint8",
+        "uint32-exact",
+        "int32-exact",
+    ],
 )
 def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     """A host reshape that moves values between tiles fills the new tile padding with pad_value, as the device path
@@ -1812,6 +1864,13 @@ def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     assert list(output.padded_shape) == [1, 1, 32, 128]
     assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 16, 128), ttnn.to_torch(output))
     assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
+
+
+def test_reshape_host_tile_negative_int_pad_value_exact():
+    input_tensor = _host_tile_input((1, 1, 32, 64), ttnn.int32)
+    output = ttnn.reshape(input_tensor, (1, 1, 16, 128), pad_value=-16777217)
+
+    assert (output.to_torch_with_padded_shape()[..., 16:, :] == -16777217).all()
 
 
 @pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
