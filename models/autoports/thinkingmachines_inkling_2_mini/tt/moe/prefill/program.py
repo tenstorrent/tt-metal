@@ -75,6 +75,7 @@ def program(
     fold=False,
     fold_width=3,
     sparse_rows=False,
+    router_copies=0,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -145,6 +146,10 @@ def program(
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
         flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
+    if router_copies:
+        if router_copies not in (1, 2, 4) or not (team and scaled and route_sum and "D" in experiment):
+            raise ValueError("Router banks require one, two or four replicas on the shared-W2 team")
+        flags.append(("INK_MOE_ROUTER_BANK", str(router_copies)))
     if route_signs:
         if not route_sum or half_mlp:
             raise ValueError("Router signs require four BF16 lane pairs")
@@ -417,6 +422,7 @@ def launch(
     fold=False,
     fold_width=3,
     sparse_rows=False,
+    router_copies=0,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -484,6 +490,7 @@ def launch(
         fold=fold,
         fold_width=fold_width,
         sparse_rows=sparse_rows,
+        router_copies=router_copies,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

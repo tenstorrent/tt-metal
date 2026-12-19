@@ -247,6 +247,7 @@ def check(
     signs=False,
     group=False,
     fold_schedules=("triples",),
+    router_copies=(0,),
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -342,9 +343,18 @@ def check(
             ]
         elif sweep and mode == "XA":
             variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
-        for (dual, reuse, share, spread), exchange, run_id, (mask_batch, wide_load), fold_schedule in itertools.product(
-            variants, exchanges, range(len(experiments)), mask_schedules, fold_schedules
+        for (
+            (dual, reuse, share, spread),
+            exchange,
+            run_id,
+            (mask_batch, wide_load),
+            fold_schedule,
+            copies,
+        ) in itertools.product(
+            variants, exchanges, range(len(experiments)), mask_schedules, fold_schedules, router_copies
         ):
+            if copies or len(router_copies) > 1:
+                print("router replicas", copies, flush=True)
             if fold:
                 print("fold schedule", fold_schedule, flush=True)
             fold_width = 4 if fold_schedule in ("quads", "sparse4") else 3
@@ -410,6 +420,7 @@ def check(
                             fold=fold,
                             fold_width=fold_width,
                             sparse_rows=sparse_rows,
+                            router_copies=copies,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -457,6 +468,7 @@ def check(
                     fold=fold,
                     fold_width=fold_width,
                     sparse_rows=sparse_rows,
+                    router_copies=copies,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -545,6 +557,7 @@ def main():
         default=["base"],
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
+    ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
     ap.add_argument("--fold-schedules", nargs="+", choices=("triples", "quads", "sparse", "sparse4"))
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
@@ -637,6 +650,7 @@ def main():
                 signs,
                 args.group,
                 args.fold_schedules or ("triples",),
+                args.router_copies,
             )
     finally:
         ttnn.close_mesh_device(mesh)

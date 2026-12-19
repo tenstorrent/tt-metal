@@ -1,4 +1,4 @@
-Current item: test dense signed scaled QKV after the paired-cache boundary | started 2026-12-19 01:52:22 UTC | next: screen positions of the transition for long and generated accuracy | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: share the immutable router weights across prefill rows | started 2026-12-19 01:55:18 UTC | next: compare scaled transition accuracy and integrate folded expert paths | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 386 completed jobs through 2026-12-19 01:27:35 UTC. Total 9.1295 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 399 completed jobs through 2026-12-19 01:56:58 UTC. Total 9.5604 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 01:28:00 UTC
+## Run cost at 2026-12-19 01:57:02 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$895.0440 API-equivalent · 1,671,828,177 tokens
+$938.0813 API-equivalent · 1,757,019,173 tokens
 
-10.0915 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+10.5754 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1662305519 | 1649047617 | 0 | 3202485 | 1665508004 | 893.7817 | 49.0196 |
+| gpt-6.3-astra | 1747374321 | 1733574046 | 0 | 3324679 | 1750699000 | 936.8190 | 51.4422 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1668589385 | 1655188910 | 0 | 3238792 | 1671828177 | 895.0440 | 10.0915 |
+| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 671359838 | 665925914 | 0 | 1203647 | 672563485 | 357.9876 | 10.0915 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 374502596 | 371287433 | 0 | 752342 | 375254938 | 204.3300 | 10.0758 |
+| main | 708719247 | 703016926 | 0 | 1263570 | 709982817 | 377.3681 | 10.5754 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 383648542 | 380389886 | 0 | 764853 | 384413395 | 208.8193 | 10.5632 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 346265371 | 343726118 | 0 | 690166 | 346955537 | 185.4111 | 9.8964 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 376952966 | 374202224 | 0 | 730744 | 377683710 | 200.9166 | 10.3804 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 156333849 | 155110943 | 0 | 364874 | 156698723 | 86.4226 | 5.9168 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.0703 |
-| Total (elapsed) | 1668589385 | 1655188910 | 0 | 3238792 | 1671828177 | 895.0440 | 10.0915 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 164209701 | 162967801 | 0 | 374056 | 164583757 | 90.0846 | 6.4065 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.5478 |
+| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -321,8 +321,20 @@ $895.0440 API-equivalent · 1,671,828,177 tokens
 | measure row folding at two and four users | 2575062 | 2479841 | 0 | 6926 | 2581988 | 2.0307 | 0.0321 |
 | check offset nine-bit KV in the fused 48-visit model | 2040441 | 1998500 | 0 | 7400 | 2047841 | 1.4309 | 0.0298 |
 | bound lossless expert packing for an expanded 1M cache | 3009377 | 2981885 | 0 | 6355 | 3015732 | 1.6669 | 0.0269 |
-| audit aligned continuations and generated-only position buckets | 5580108 | 5542658 | 0 | 8742 | 5588850 | 2.8663 | 0.0338 |
-| Total (elapsed) | 1668589385 | 1655188910 | 0 | 3238792 | 1671828177 | 895.0440 | 10.0915 |
+| audit aligned continuations and generated-only position buckets | 10097333 | 10030744 | 0 | 16968 | 10114301 | 5.2237 | 0.0594 |
+| design mixed precision cache schedules for 1M | 6059804 | 5991816 | 0 | 14514 | 6074318 | 3.5212 | 0.0409 |
+| validate compact middle banks and instrument expert choices | 4825844 | 4790752 | 0 | 8032 | 4833876 | 2.5183 | 0.0202 |
+| forecast per-task timeouts using recorded cache hits and measured step costs | 4741473 | 4723127 | 0 | 6567 | 4748040 | 2.2987 | 0.0300 |
+| isolate page-boundary feedback after independent 127-token prompts | 12950548 | 12895087 | 0 | 16190 | 12966738 | 6.2493 | 0.0523 |
+| fit 40 expert pages in the full-history L1 partition | 4634643 | 4623317 | 0 | 2382 | 4637025 | 2.0352 | 0.0126 |
+| fix the missing compute-core callback relocation | 4263718 | 4247179 | 0 | 5653 | 4269371 | 2.0573 | 0.0176 |
+| compact two- and four-row activation exchange | 16792828 | 16726082 | 0 | 21835 | 16814663 | 8.0978 | 0.0732 |
+| validate compute-core callback addresses offline before queueing variants | 3269616 | 3258883 | 0 | 3617 | 3273233 | 1.5341 | 0.0134 |
+| screen signed scaled projections and compact history on both short corpora | 5541545 | 5468462 | 0 | 6555 | 5548100 | 3.0342 | 0.0652 |
+| isolate 8-row SDPA geometry from scaled projection operands | 8336042 | 8285158 | 0 | 11689 | 8347731 | 4.1887 | 0.0553 |
+| test dense signed scaled QKV after the paired-cache boundary | 6303625 | 6257881 | 0 | 11189 | 6314814 | 3.3167 | 0.0490 |
+| share the immutable router weights across prefill rows | 2831891 | 2770599 | 0 | 5745 | 2837636 | 1.8284 | 0.0288 |
+| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
 
 <!-- /measured-costs -->
 
@@ -3444,3 +3456,9 @@ Four offline TRISC1 builds of e1d2907e9ef (B1/16, first/last visits) passed the 
 **Later QKV schedule.** Current scaled QKV performs eight masked operations per term. With 2048 rows on 96 distributed workers, 64×70×72×2×8 tiles at 64 cycles and 1350 MHz cost at least 2.55 ms per visit. The dense product costs .319 ms on the same workers. At 24 later visits, the floor difference is 53.5 ms per 2048 and .856 s per 32K. At B2 the isolated folded savings were about 33 µs/visit and dense QKV should remove another ~20 µs/visit. Test moving the sign of odd contracted columns onto both activation terms, retaining the identical 16-bit weight bank and two output scales. This saves the lane masks but changes product rounding. Require the full short and long precision and determinism checks. Estimate .12 h engineering and .05 h initial device. In comparison, a direct repeat of the prior fused WO/TP implementation on 36 product workers would cost ≥2.33 ms for masked WO alone, vs 2.85 ms for both on the present path, even before accounting for activation sharing, lane assembly or the transfer tail. Prioritize the QKV comparison.
 
 The dense post-boundary experiment passed all 13 host cache and weight layout tests. Three native TRISC1 builds at 1, 4 and 16 users on visit 47 also passed. Use the same physical weights to compare every six-visit transition up to 24 both with and without later masks, plus the mixed 12/24/12 bank control. Estimate .04 h screen. The dense and masked paths both split the 16-column fragments at the same precision. For the dense case, bit 31 of the FP32 input toggles on odd columns before decomposition.
+
+**Prefill routing.** At 549454afd5d visit zero, 128 and 2048 tokens reached the routing barrier after 540 and 1698 µs. Four columns of eight masked router planes require 2304 tiles or 4718592 bytes per 16 tokens. The 37.75/603.98 MB per rank imply DRAM floors 73.73/1179.65 µs. At 2048 the maximum per-worker input is two such slabs, 9.44 MB, at least 218 µs per receiver for a 32-byte NoC at 1350 MHz. Try feeding each consumer from an immutable set of weights read in 16 KiB messages with several requests in flight. Up to four replicated banks, each distributed over 96 cores, cost 36.86 µs at peak DRAM bandwidth. This use of CB47 ends before the first global dispatch barrier and starts after the 32 KiB of router counts. Estimate .11 h coding plus .025 h device for the standalone comparison. Target 15–40 ms per fully masked 2048 chunk before changing the transition point. The router matrix shape, partial order, bias, sigmoid and selection stay fixed.
+
+01e1de2cd90 completed in .0471 device h. The two independent page sets matched all prefill logits and all feedback comparisons at 127, 128 and 129 in each of the five buckets 1/2/4/8/16. At B16, 128 tokens each, packing 16 cold prompts took 1.30179 s vs 2.94580 s serial, saving 1.64401 s (55.8%). The following decode was exact. After capture DRAM free 309860352 bytes per rank, 78528512 trace bytes used. This validates allocation and short reuse at 1M capacity.
+
+**Router bank storage.** Checked 55296 packet mappings across 1/2/4 copies and all readers. On the 108-worker team CB47 is 116 pages with at most 67 half-kilobyte count records at its start until the dispatch barrier. The temporary uses pages 20–115 and no additional L1 allocation. Each of up to 64 consumers waits for all 96 staging workers before reading. Semaphore 5 belongs to the reader before its first W2 use.

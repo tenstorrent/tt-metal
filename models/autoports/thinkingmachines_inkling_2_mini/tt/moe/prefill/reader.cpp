@@ -5,6 +5,9 @@
 #include "layout.hpp"
 #ifdef INK_MOE_TEAM
 #include "team/reader.hpp"
+#ifdef INK_MOE_ROUTER_BANK
+#include "team/router_bank.hpp"
+#endif
 #ifdef INK_MOE_DUAL_ROUTE
 #include "team/select.hpp"
 #endif
@@ -92,6 +95,10 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(4);
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const Noc noc;
+#ifdef INK_MOE_ROUTER_BANK
+    const ink::moe::prefill::RouterBank bank{worker};
+    bank.stage(router);
+#endif
     using ink::moe::prefill::router_burst;
     using ink::moe::prefill::router_columns;
     using ink::moe::prefill::router_parts;
@@ -107,7 +114,9 @@ void kernel_main() {
             noc.async_read(bias, bias_tile, 4096, {.page_id = col}, {});
             noc.async_read_barrier();
             bias_tile.push_back(1);
-#ifdef INK_ROUTE_PLANES
+#ifdef INK_MOE_ROUTER_BANK
+            bank.feed(col);
+#elif defined(INK_ROUTE_PLANES)
             ink::stream<router_weights, 72 * INK_ROUTE_PLANES, router_burst>(router, col * 72 * INK_ROUTE_PLANES);
 #else
             ink::stream<router_weights, 72, router_burst>(router, col * 72);
