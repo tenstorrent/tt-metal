@@ -36,6 +36,39 @@ Blackhole Galaxy (4x8), 160 W, one 10 s clip, steady state (second call in the p
 The first call also loads the models: about 14 min for the preview DiT from the safetensors checkpoint, less from
 its tensor cache.
 
+## Speed presets (lossy)
+
+`Magi2Pipeline(..., speed_preset="fast" | "fastest")` (default `None`: the reference sampler) trades some fidelity
+to the reference sampler for speed, in either precision. Per call the preset's text-to-video or image-to-video
+settings apply (`SPEED_PRESETS` in `pipeline_magi2.py`):
+
+- Preview step caching (`Magi2Config.preview_cache`, DBCache as in `utils/dbcache.py`): every step runs layer 0;
+  after 10 computed steps, a step whose layer-0 change moved less than 5 % (relative L1, measured separately on the
+  conditional and unconditional video and audio rows) since the last computed step skips layers 1-39 and adds their
+  last residual instead, at most 2 (fast) or 3 (fastest) steps in a row: 45 or 39 of the 100 steps compute. Two
+  extra hidden-state buffers, 0.17 GiB per chip. TaylorSeer extrapolation made MAGI-2 worse and is off.
+- Refiner: no unconditional forward (its guidance is 2.0; the refined video stays within 39 dB PSNR of the
+  reference refiner's); fastest also runs 3 refiner steps instead of 5.
+
+Blackhole Galaxy, 160 W, 10 s clip with audio at 1920x1088, second call (no loads, no new programs):
+
+| Mode, precision | Reference | fast | fastest |
+|---|---|---|---|
+| Text to video, low precision | 153.6 s | 76.3 s (2.01x) | 64.8 s (2.37x) |
+| Image to video, low precision | 172.8 s | 87.8 s (1.97x) | 74.6 s (2.32x) |
+| Text to video, lossless | 174.9 s | 86.8 s (2.01x) | 73.7 s (2.37x) |
+| Image to video, lossless | 195.7 s | 100.2 s (1.95x) | 84.1 s (2.33x) |
+
+Against the reference sampler at the same precision and seed (preview video, mean over 9 text and 10 image
+prompts): frames PCC 0.95 (text) / 0.93 (image), audio PCC 0.86 / 0.88. These measure divergence, not
+quality: the model is chaotic, and low precision itself lands at PCC 0.80 (video latent) / 0.83 (audio latent)
+from lossless on the same prompt. Judge by viewing: `test_lossy_magi2.py` writes base-vs-candidate side-by-side
+mp4s.
+
+Other options measured and not in the presets: fewer preview steps (70 / 50: a different trajectory, PCC 0.73 /
+0.67), a guidance interval (the unconditional pass every 2nd step: the audio degrades, PCC 0.80), refiner 1-2 steps
+(33-36 dB from the reference refiner, slightly softer detail).
+
 ## Prerequisites
 
 - Cloned [tt-metal repository](https://github.com/tenstorrent/tt-metal)
