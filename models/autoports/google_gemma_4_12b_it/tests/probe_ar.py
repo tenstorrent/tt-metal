@@ -1,5 +1,6 @@
 """Prefill all-reduce probe: ttnn.all_reduce of [S, 3840] bf16 over the 1x2 mesh, per num_links (None = default
-discovery) and topology; traced, µs per call. env: AR_S (4096,256), AR_LINKS (0,1,2,3,4; 0 = default)."""
+discovery) and topology; traced, µs per call. env: AR_S (4096,256), AR_LINKS (0,1,2,3,4; 0 = default),
+AR_MODE (ar: all_reduce; ag: all_gather on a new dim + fast_reduce_nc; agsum: all_gather + ttnn.sum)."""
 import os
 import time
 
@@ -24,13 +25,26 @@ def main():
             for nl in [int(v) for v in os.environ.get("AR_LINKS", "0,1,2,3,4").split(",")]:
                 kw = {"num_links": nl} if nl else {}
                 try:
-                    y = ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, **kw)
-                    ref = ttnn.to_torch(ttnn.get_device_tensors(y)[0])
+                    mode = os.environ.get("AR_MODE", "ar")
+
+                    def allred(x):
+                        if mode == "ar":
+                            return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, **kw)
+                        g = ttnn.all_gather(x, dim=1, cluster_axis=1, topology=ttnn.Topology.Linear, **kw)
+                        if mode == "ag":
+                            r = ttnn.experimental.fast_reduce_nc(g, dims=[1], output=None, compute_kernel_config=None)
+                        else:
+                            r = ttnn.sum(g, dim=1, keepdim=True)
+                        ttnn.deallocate(g)
+                        return r
+
+                    y = allred(x)
+                    ref = ttnn.to_torch(ttnn.get_device_tensors(y)[0]).reshape(1, 1, S, 3840)
                     ok = torch.allclose(ref, 2 * ttnn.to_torch(ttnn.get_device_tensors(x)[0]), rtol=0.02, atol=0.05)
                     ttnn.deallocate(y)
                     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
                     for _ in range(10):
-                        y = ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, **kw)
+                        y = allred(x)
                         ttnn.deallocate(y)
                     ttnn.end_trace_capture(mesh, tid, cq_id=0)
                     ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
@@ -42,7 +56,7 @@ def main():
                     ttnn.release_trace(mesh, tid)
                     mb = S * 3840 * 2 / 1e6
                     print(
-                        f"S={S} links={nl or 'default'}: {dt*1e6:.1f} us/all_reduce ({mb/dt/1e3:.1f} GB/s of {mb:.1f} MB) ok={ok}",
+                        f"{mode} S={S} links={nl or 'default'}: {dt*1e6:.1f} us/all_reduce ({mb/dt/1e3:.1f} GB/s of {mb:.1f} MB) ok={ok}",
                         flush=True,
                     )
                 except Exception as e:
