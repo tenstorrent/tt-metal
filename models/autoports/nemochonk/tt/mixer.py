@@ -452,6 +452,7 @@ class Mixer(stream._BankStreamOp):
         # notifies a relay when index and KV bandwidth becomes available.
         participate = getattr(ahead, "direct", None) is not None or getattr(ahead, "waves", None) is not None
         # The existing 2048-byte L1 scratch page fits 384 FP32 lanes.
+        tp = not indexer and gdp.tp_decode()
         wide = not indexer and self.stage.compact and gdp.wide_gate("decode")
         wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
         extra_args = (x, self.peers, ahead if participate else None) if indexer else (wide,)
@@ -512,7 +513,7 @@ class Mixer(stream._BankStreamOp):
             compute = ttnn.KernelDescriptor(
                 kernel_source=str(
                     gdp.HERE.parent / "batch/project.cpp"
-                    if self.bfp8 or early is not None or wide
+                    if self.bfp8 or early is not None or wide or tp
                     else KERNELS / "mixer_compute.cpp"
                 ),
                 core_ranges=layout.cores,
@@ -520,6 +521,7 @@ class Mixer(stream._BankStreamOp):
                 defines=self.projection_defines
                 + divide
                 + ring_flags
+                + ([("NEMO_GDP_TP_ROWS", "1")] if tp else [])
                 + wide_flags
                 + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
                 runtime_args=self.projection_args(layout, split=split, rebalance=rebalance),
@@ -527,7 +529,9 @@ class Mixer(stream._BankStreamOp):
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
             )
-            extra, kernels = self.wide.program(b, site, targets, res, x, out, update, self.stage.ready, self.stage.done)
+            extra, kernels = self.wide.program(
+                b, site, targets, res, x, out, update, self.stage.ready, self.stage.done, gdp_tp=tp
+            )
             if notify:
                 for desc in (writer, fragment[0], kernels[0]):
                     desc.defines = [*desc.defines, direct_flag]
@@ -591,6 +595,7 @@ class Mixer(stream._BankStreamOp):
                     participants.merge(fragment[0].core_ranges),
                     kernels,
                     extra,
+                    gdp_tp=tp,
                 )
                 # Helpers wait at their own semaphore 2 for the TP join.
                 assert sems[1].id == 2

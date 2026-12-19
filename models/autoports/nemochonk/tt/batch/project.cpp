@@ -6,6 +6,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#ifdef NEMO_GDP_TP_ROWS
+#include "../kernels/ffn_tp.hpp"
+#endif
 #ifdef NEMO_STRIPE_UNPACK
 #include "api/compute/experimental/custom_mm.h"
 #endif
@@ -120,6 +123,18 @@ void kernel_main() {
 #endif
                 cb_pop_front(weight, chunk);
             }
+#ifdef NEMO_GDP_TP_ROWS
+            // Only the Wo sum goes over TP. Six local RMS-normalized
+            // heads bound every rank output by 288 on this checkpoint.
+            constexpr uint32_t rows = NEMO_GDP_TP_ROWS;
+            static_assert(dk == 12 && rows && rows <= 16 && (rows & (rows - 1)) == 0);
+            if (pass) {
+                for (uint32_t g = 0; g < groups; ++g) {
+                    // Two vectors per four rows of each upper face.
+                    ffn_tp::send<(rows < 4 ? 2 : rows / 2)>(g);
+                }
+            }
+#endif
             tile_regs_commit();
 #ifdef NEMO_FLUSH_COLS
             cb_reserve_back(y, groups);

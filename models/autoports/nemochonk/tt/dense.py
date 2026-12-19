@@ -117,9 +117,24 @@ class Wide:
         )
 
     def program(
-        self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None, *, routed_tp=False, ffn_tp=False
+        self,
+        b,
+        site,
+        peers,
+        res,
+        x,
+        out,
+        update,
+        mixer=(),
+        done=0,
+        moe=None,
+        *,
+        routed_tp=False,
+        ffn_tp=False,
+        gdp_tp=False,
     ):
         assert not (mixer and ffn_tp)
+        assert not gdp_tp or (mixer and not moe)
         recv, sem = b.sites[site]
         cb = b._cb
         cbs = [
@@ -174,7 +189,7 @@ class Wide:
             defines=self.formats(res, out)
             + ([("MOE", "1")] if moe else [])
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
-            + ([("NEMO_FFN_TP", "1")] if ffn_tp else [])
+            + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
             config=self.compute(res, moe=bool(moe), retain=retain),
         )

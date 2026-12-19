@@ -34,8 +34,14 @@ def put(mesh, tensor):
     )
 
 
-def run(mesh, mode):
+def run(mesh, mode, *, tiny=False):
     x, y, t = operands()
+    if tiny:
+        # The smallest measured tap after scaling by 32768 is 400 binary16 ulps.
+        magnitudes = torch.tensor([i * 2.0**-24 for i in (1, 2, 128, 256, 400, 512, 1020, 1024)])
+        x[:] = torch.cat([magnitudes, -magnitudes]).repeat(64)
+        y.fill_(1)
+        t.fill_(1)
     dtype = torch.float16 if mode else torch.bfloat16
     z = x * y
     ref = z.to(dtype)
@@ -74,7 +80,7 @@ def run(mesh, mode):
             )
         )
     pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
-    print("testing", mode, flush=True)
+    print("testing", mode, "tiny" if tiny else "normal", flush=True)
     us = traced_us(mesh, lambda: ttnn.generic_op([source, output], pd), group=4)
     outs = [ttnn.to_torch(a).int().reshape(8, 2560) for a in ttnn.get_device_tensors(output)]
     assert len(outs) == 4 and all(torch.equal(a, outs[0]) for a in outs)
@@ -86,6 +92,9 @@ def run(mesh, mode):
         ("unpack", given, ref.float() * t),
         ("roundtrip", loop, ref.float() * t),
     ):
+        if tiny:
+            assert torch.isfinite(a).all()
+            print(mode, tag, "subnormal errors", (a != b).sum(0)[:8].tolist(), "of eight", flush=True)
         changes = (a != b).sum().item()
         good &= not changes
         print(
@@ -111,6 +120,9 @@ if __name__ == "__main__":
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         baseline, native, explicit = [run(mesh, mode) for mode in range(3)]
+        tiny = [run(mesh, mode, tiny=True) for mode in range(3)]
+        print("subnormal controls and candidates", tiny, flush=True)
+        assert tiny[0]
     finally:
         ttnn.close_mesh_device(mesh)
     assert baseline and (native or explicit), (baseline, native, explicit)

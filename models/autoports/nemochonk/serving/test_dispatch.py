@@ -262,6 +262,17 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.wide_shared, wide)
             self.assertEqual(weight_environment(cfg)["NEMO_WIDE_SHARED"], str(int(wide)))
 
+    def test_gdp_tp(self):
+        from .launch import weight_environment
+
+        with patch.dict(os.environ, NEMO_GDP_TP="1"):
+            self.assertEqual(weight_environment(options([]))["NEMO_GDP_TP"], "0")
+        for enabled in (True, False):
+            args = ["--gdp-tp"] if enabled else ["--gdp-tp", "--no-gdp-tp"]
+            cfg = options(flags(options(args)))
+            self.assertEqual(cfg.gdp_tp, enabled)
+            self.assertEqual(weight_environment(cfg)["NEMO_GDP_TP"], str(int(enabled)))
+
     def test_ffn_tp(self):
         from .launch import weight_environment
 

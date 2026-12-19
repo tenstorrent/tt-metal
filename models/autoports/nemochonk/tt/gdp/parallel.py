@@ -8,7 +8,7 @@ from ..probe import KERNELS
 from .prefill_op import cb, core_set
 
 
-def add_helpers(mode, b, wide, res, recv, update, out, occupied, kernels, extra):
+def add_helpers(mode, b, wide, res, recv, update, out, occupied, kernels, extra, *, gdp_tp=False):
     # Choose only after the expert and projection relays have their roles.
     assert mode in (1, 2) and b.ring == 4 and b.links == 1 and b.payload == 6144
     assert wide.retain_mode == 6 and wide.direct_unpack and wide.accum_update and wide.precise
@@ -32,8 +32,9 @@ def add_helpers(mode, b, wide, res, recv, update, out, occupied, kernels, extra)
     assert len(a) == 3 + 32 + 6 + int(bool(wide.substep))
     reader.runtime_args[b.core.x][b.core.y] = [*a, *coords(b.mesh_device, helpers)]
     source = str(KERNELS / "parallel_gains.cpp")
+    tp_flags = [("NEMO_FFN_TP", "1")] if gdp_tp else []
     local.kernel_source = source
-    local.defines = [*wide.formats(res, out), ("NEMO_LOCAL_GAINS", "1")]
+    local.defines = [*wide.formats(res, out), ("NEMO_LOCAL_GAINS", "1"), *tp_flags]
     local.config = wide.compute(res, retain=7)
     # Local tile zero owns only these four pages. The two other
     # disjoint pages of each stream come directly from the helpers.
@@ -63,6 +64,7 @@ def add_helpers(mode, b, wide, res, recv, update, out, occupied, kernels, extra)
             core_ranges=group,
             compile_time_args=[],
             runtime_args=math,
+            defines=tp_flags,
             config=wide.compute(res, retain=7),
         )
     )

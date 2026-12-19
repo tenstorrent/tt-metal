@@ -12,9 +12,10 @@ import ttnn
 
 from ..reference.fp32 import Checkpoint, snapshot_path
 from ..reference.value_columns import VALUE_SLOTS
-from .check_dense import check
+from .check_dense import check, check_ffn_tp
 from .dense import Exchange, flat, ring
 from .gdp.cases import fixtures
+from .gdp.op import tp_decode
 from .mixer import GDP, Mixer
 from .probe import traced_us
 
@@ -161,6 +162,8 @@ def main():
                 layer.stage.readout_mode = args.gdp_readout | (4 if args.register_solve else 0)
                 op, x, update = layer.bind(b, 0, res, out)
                 op()
+                if tp_decode():
+                    check_ffn_tp(b.sites[0][0], update, 1, label="GDP")
                 good &= bool(check("normalized", x, gold["attention_input"][pos]))
                 good &= bool(check("update", update, gold["attention_output"][pos]))
                 good &= bool(check("output", out, gold["post_attention"][pos]))

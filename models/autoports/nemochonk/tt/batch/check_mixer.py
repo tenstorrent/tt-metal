@@ -11,9 +11,10 @@ import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..attention import Attention, upload
-from ..check_dense import check
+from ..check_dense import check, check_ffn_tp
 from ..dsa.check import projections
 from ..gdp.cases import fixtures
+from ..gdp.op import tp_decode
 from ..mixer import GDP, Mixer
 from ..probe import traced_us
 from .mixed import TRIALS
@@ -157,6 +158,8 @@ def run(
         if inactive:
             before = readback(x, update, batch)[12:]
         op()
+        if not sparse and tp_decode():
+            check_ffn_tp(b.sites[0][0], update, batch, label="GDP")
         if expected is not None:
             mismatches = {}
             outputs = readback(x, update, batch)

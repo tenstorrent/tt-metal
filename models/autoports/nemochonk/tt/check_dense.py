@@ -36,7 +36,7 @@ def check(name, tensor, ref, *, halves=False, separate=False):
     return same and pcc > 0.999 and rel < 0.04 and abs(gain - 1) < 0.02
 
 
-def check_ffn_tp(recv, update, batch, routed=None):
+def check_ffn_tp(recv, update, batch, routed=None, *, label="FFN"):
     """Decode the actual TP payload, preserving the diagnostic's rank and expansion order."""
 
     def read(tensor, pages, count):
@@ -53,7 +53,7 @@ def check_ffn_tp(recv, update, batch, routed=None):
     recv_bits = read(recv, pages, 4 * width).view(torch.int16)
     bits = recv_bits.view(batch, 4, width)[..., :3072]
     magnitude = bits.int() & 0x7FFF
-    assert ((magnitude >= 128) & (magnitude < 0x7C80)).all(), "Invalid FFN TP code"
+    assert ((magnitude >= 128) & (magnitude < 0x7C80)).all(), f"Invalid {label} TP code"
     a, b, c, d = (bits - 128).view(torch.float16).float().unbind(1)
     expected = (a + b) + (c + d)
     if routed is not None:
@@ -63,7 +63,7 @@ def check_ffn_tp(recv, update, batch, routed=None):
     # Allow half a BF16 ulp and FP32 addition rounding at the diagnostic pack.
     torch.testing.assert_close(actual.float(), expected, rtol=0.00391, atol=1e-7)
     diff = (actual != expected.bfloat16()).sum().item()
-    print(f"FFN TP B{batch} replicas exact, diagnostic differences vs nearest BF16 {diff}/{actual.numel()}")
+    print(f"{label} TP B{batch} replicas exact, diagnostic differences vs nearest BF16 {diff}/{actual.numel()}")
 
 
 def main():

@@ -55,6 +55,14 @@ def source_rounding(path, round_sources):
     return [("NEMO_GDP_PACK_ROUND", "1")]
 
 
+def tp_decode():
+    """Use unscaled binary16 for the four decode Wo partials only."""
+    mode = os.environ.get("NEMO_GDP_TP", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("NEMO_GDP_TP must be 0 or 1")
+    return mode == "1"
+
+
 def wide_gate(path):
     """Extra precision only between the gated readout and the fused output projection."""
     mode = os.environ.get("NEMO_GDP_WIDE_GATE", "off")

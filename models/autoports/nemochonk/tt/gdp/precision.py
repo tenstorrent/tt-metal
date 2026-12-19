@@ -21,6 +21,12 @@ def main():
     parser.add_argument(
         "--pace-output", action="store_true", help="Delay B1 GDP W2 reads until the protected W1 reader finishes"
     )
+    parser.add_argument(
+        "--gdp-tp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Transfer GDP Wo partials as binary16 in decode",
+    )
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
     parser.add_argument(
         "--tp-plan", choices=ProjectionPair.tp_plans, default=ProjectionPair.tp_plan, help="streamed GDP TP transfer"
@@ -69,6 +75,9 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    os.environ["NEMO_GDP_TP"] = str(int(args.gdp_tp))
+    if args.gdp_tp:
+        print("Binary16 GDP TP in decode", flush=True)
     if args.wide_gate is not None:
         os.environ["NEMO_GDP_WIDE_GATE"] = args.wide_gate
         print("GDP wide gate", args.wide_gate, flush=True)

@@ -121,6 +121,7 @@ class Boundary:
         split_expansion=False,
         routed_tp=False,
         ffn_tp=False,
+        gdp_tp=False,
     ):
         """Add one row-local wide compute and NCRISC per active row. BRISCs run the senders."""
         if batch not in (2, 4, 8, 16) or batch > self.capacity:
@@ -128,6 +129,7 @@ class Boundary:
         if mixer and gamma is not None:
             raise ValueError("Mixer and MoE phases cannot share one boundary")
         assert not (mixer and ffn_tp)
+        assert not gdp_tp or (mixer and gamma is None)
         recv, sem = self.sites[site]
         active = ranges(self.workers[:batch])
         moe = gamma is not None
@@ -209,7 +211,7 @@ class Boundary:
             defines=([("MOE", "1")] if moe else [])
             + wide.formats(res, out)
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
-            + ([("NEMO_FFN_TP", "1")] if ffn_tp else [])
+            + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
         )
         return cbs, [reader, mix]

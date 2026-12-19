@@ -23,6 +23,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     stage = layer.stage
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
+    tp = not sparse and gdp.tp_decode()
     striped = not sparse and stage.striped
     wide = striped and gdp.wide_gate("decode")
     wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
@@ -382,12 +383,13 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             + divide
             + grouped
             + wide_flags
+            + ([("NEMO_GDP_TP_ROWS", str(projection_rows))] if tp else [])
             + ring
             + prefix
             + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack else []),
             config=compute(),
         )
-        extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)
+        extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done, gdp_tp=tp)
         if ahead is not None:
             assert not sparse
             readers, bufs = ahead.producer(workers, gdp_workers)
