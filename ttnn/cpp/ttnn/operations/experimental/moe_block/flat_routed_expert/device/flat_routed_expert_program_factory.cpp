@@ -990,7 +990,7 @@ void set_flat_combine_report(
     for (const auto& [k, core] : handles.y_writers) {
         auto& a = args_of(k, core);
         TT_FATAL(
-            a.size() == handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0),
+            a.size() >= handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0),  // (LAB K-split: RS args after)
             "flat_routed_expert: writer core {} has {} args, its report block planned at {}",
             core.str(),
             a.size(),
