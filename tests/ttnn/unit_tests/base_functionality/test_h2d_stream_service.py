@@ -325,7 +325,8 @@ def test_ctor_rejects_metadata_without_worker_cores(mesh_device, expect_error):
 
 
 def test_ctor_rejects_metadata_larger_than_socket_page(mesh_device, expect_error):
-    """metadata_size_bytes larger than the socket page size is rejected at construction."""
+    """metadata_size_bytes larger than the socket page size and the 64 KiB bound on metadata sent as several
+    socket pages is rejected at construction."""
     worker_cores = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))
     with expect_error(RuntimeError, "exceeds derived socket_page_size"):
         _make_minimal_service(mesh_device, worker_cores=worker_cores, metadata_size_bytes=1 << 20)

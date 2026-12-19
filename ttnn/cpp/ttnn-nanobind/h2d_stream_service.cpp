@@ -141,8 +141,11 @@ void py_module_types(nb::module_& mod) {
                         bytes of trailing metadata; the service kernel multi-
                         casts them to a fixed L1 address on every worker core
                         in `worker_cores` (retrievable via `get_metadata_addr()`).
-                        Requires `worker_cores` to be set; must be <= the
-                        derived socket page size (TT_FATAL'd at construction).
+                        Requires `worker_cores` to be set. Sent as the
+                        transfer's trailing socket pages: one when it fits the
+                        derived socket page, else as many whole pages as it
+                        needs, up to 64 KiB. Its L1 (a service-core CB slot, a shard on every
+                        worker core) must fit (TT_FATAL'd at construction).
                         Default: 0 (metadata path disabled).
                     parallel_host_push (bool, optional): Experimental host-side
                         feeder parallelism. When True and the service owns more
@@ -368,7 +371,7 @@ void py_module_types(nb::module_& mod) {
             R"doc(
                 This coord's input counters. arrived is the bytes_sent word on
                 its service core: the bytes the host has pushed, each
-                transfer's data pages plus one metadata page when metadata is
+                transfer's data pages plus its metadata pages when metadata is
                 configured. consumed is the consumed-counter: an inc from
                 every worker per transfer. Owner-only.
 
