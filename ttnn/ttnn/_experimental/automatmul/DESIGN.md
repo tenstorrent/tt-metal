@@ -14684,6 +14684,62 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
+
+Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
+82ad1acf0c6). Numbered 2.91: 2.89 is GCL9's, 2.90 DOOR5's. Tools: `scratchpad/spm10/` (`tools/mdb.py` the measured
+pairs, `tools/ev.py` model vs measured order, `tools/depth.py` the head plans' door queue, `aud/` the sparse pick
+audit, `gi/` INT's offline gates with the sparse audit, `job/` the Galaxy ABBA).
+- **The question.** int-j carries SPM5-7's door law (§2.86: each door's MVA with H4's all-doors-busy shares, the item
+  boundary) in place of SPM4's law (§2.43 R1 SPM4: the reader's landing per K block, the DRAM-plateau tie rules). It
+  moves 69 / 78 audit picks. The head's own sparse picks are all under tt-metal where measured (Galaxy 295533 / 295762 /
+  296779: head / tt 0.22-0.87; SPM4 292386: 0.36-0.91, g4q_idx_gu 0.913, SPM3's 1.024 fixed by SPM4), so int-j is not
+  needed for the release bar; its moves must each be no slower than the head's plan.
+- **Measured pairs (Galaxy 295533 / 295534 / 295762 / 296779, ABBA, ratios within a job).** 34 cells where int-j's pick
+  differs from the head's and both were run: int-j slower on 19 (g4qb2_idx_dn 1.040, _bias 1.058, g4qb2_idx_gu 1.021,
+  _bias 1.015, gpt_gu_pf 1.031, kol_idx_gu 1.084, l1w 1.339, q36_dn_p512 1.157, q36_gu_d8 1.034, q36_gu_dnone 1.024,
+  sp2_dsh 1.031, sp2_glx_dsh 1.116, sp2_l1ws 1.503, sp2_th4_idx 1.023, sp2_th8_a 1.017, sp2_ttr_a 1.058,
+  sp3_small_b / glx_small 1.093, sp3_small_a 1.066), faster on 15 (gpt_dn_d 0.737, sp2_glx_th16 0.747, sp2_l1bs 0.822,
+  sp2_dsh_a 0.857, sp2_th1 0.907, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943, q36_dn_d8 0.952,
+  sp2_th16_bf8 0.970, sp2_th16 0.972, glm_dn_bat 0.980, sp3_small_t16 0.988, g4_gu_d 0.991).
+- **Mechanism 1, the doors' combined delivery (DOOR5).** With every door backlogged, the doors deliver a fixed aggregate
+  whatever the plan: sp2_dsh 131 k pages of 576 B in 285.6 us (head 4:4:8, 4 rows, deep queues) and 294.5 us (int-j
+  4:8:2, 8 rows): 23.5 / 24.3 cycles a page a door at 1.35 GHz, against the door law's 26.0 (H4's depth loss) and 21.2;
+  sp2_th16 / th16_bf8 / gpt_gu_pf (576 B) 24.1-25.5; at 1088 B the door's own aliased page time binds (31.1 cycles
+  priced; g4_gu_d / glx_th16 / th4_idx / g4qb2_idx_gu 30.2-30.8 measured). Priced offline as a per-door page floor of
+  23.9 cycles (0.335 requests / cycle over 8 doors): with H4's depth share kept, 34 of the 76 measured plan pairs
+  misordered (> 1 %; the door law alone 33, the head's law 31); replacing H4's depth share, 28; with the reader's mean
+  bank demand a block instead of the worst block's (the door serves the reader's average), 29. In every variant the
+  door-bound candidates tie at the cap and the pick falls to secondary terms that order the pairs wrong, and 20-26 of the
+  measured cells' picks move to plans never measured. Not adopted.
+- **Mechanism 2, the per-call part of the 6-9 us cells.** sp3_small_b / glx_small (32 cores either way, 32 tiles and 4
+  blocks a core either way): head 1:4:8:1:1 8.30 us, int-j 2:8:4:1:1 9.07, 2:8:2:1:1 9.36; sp3_small_t16 1:4:8:1:1 7.01,
+  2:8:2:1:0 6.92, 2:8:2:1:1 8.24; sp3_small_a 2:4:4:0:1 6.36, 2:4:2:0:1 6.43, 2:4:2:0:0 6.78. The differences are not
+  one constant (-0.1 to +1.3 us, the multicast costs +1.3 us on t16 2:8:2 and saves 0.35 on small_a 2:4:2); no zones
+  of these cells exist. Not priced (open, §4 SPM10-1).
+- **Decision: a structural rule, no constant fitted.** plan_sparse runs the head's law (kept verbatim as
+  spm4::plan_sparse_spm4; prices and picks bit-identical to the head on all 78 audit cases) and keeps its plan, except
+  where the head's plan has its reader keep more reads in flight at one door than the door holds plus its request buffer
+  (min(15, s1 - 1) blocks x the K block's tiles at the busiest bank > DOOR_RD + REQ_VC_BUF = 24): GDDR 291878 case H
+  measured no loss up to 24 queued a door and head-of-line loss beyond it; the head's law has no such loss, the door law
+  prices it (H4). There the door law's plan. 32x16 experts (SPM7-T16, §2.87) have only the door law. The reason for
+  the head's family elsewhere: neither law orders the measured pairs (above), and the head's plans are the ones measured
+  at or under tt-metal on every cell; below the queue limit the door law's moves are the 19 losses above.
+- **Pick diff vs the head (78 audit cases, scratchpad/spm10/picks_r1.jsonl).** 5 move: Galaxy sp2_th1 1:2:16:1:0 ->
+  2:4:2:1:0 (queue 32), sp2_th16 2:2:16:1:0 -> 2:4:4:1:0 (32), sp2_glx_th16 2:3:16:0:1 -> 2:4:4:1:0 (32); QB2 sp2_th1,
+  sp2_th16 the same. Measured Galaxy (295533 / 295762 / 296779): 0.907 / 0.972 / 0.747 of the head's plan, under tt
+  (0.30 / 0.47 / 0.32). Every other pick and price is the head's. The head plans at queue 16-22 (sp2_dsh, q36_gu_dnone,
+  sp3_small_b, sp2_th16_bf8, g4_dn_d, sp3_small_t16, glm_gu_b) stay: three of them measured faster than int-j's move,
+  three slower (th16_bf8 0.970, g4_dn_d 0.927, small_t16 0.988).
+- **Offline gates (scratchpad/spm10/gi: INT's gates.sh + the 78 sparse audit cases; vs int-u c325ed0ed45).** Dense
+  picks 0 / 332 and 0 / 498 moved, deterministic, planning max 0.072 s; 551 accuracy identical; krn audit 0 / 830
+  exposed fabric off and on, no diff; sparse audit 0 / 72 exposed off and on (5 diffs: the moves); kspl / kspl2 / natw
+  clean off and on; lint_rm ok. Sparse plan + build + audit <= 0.067 s a case (both laws run).
+- **Left on the table (§4 SPM10-1).** int-j's measured gains below the queue limit: gpt_dn_d 0.737, sp2_l1bs 0.822,
+  sp2_dsh_a 0.857, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943, q36_dn_d8 0.952, sp2_th16_bf8 0.970,
+  glm_dn_bat 0.980. They need a law that orders the 76 pairs (the parking-lot share of the aggregate, the per-call part)
+  or faster kernels for the head's plans.
+
 ### 2.87 sparse_matmul with experts in 32x16 tiles, natively (SPM7-T16, 2026-12-18)
 
 Branch `tcheda/automatmul-spm7t16` (base tcheda/automatmul-spm5 61ec0fb8a99). Closes SUPPORT_MATRIX's "sparse_matmul
@@ -15907,6 +15963,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   slowest cores are on rows 2-3 in every config (SP_RD, the landing wait), the configs differ by 2-6 % in kernel time.
   q36_gu_p512's head pick 4:5:4 is priced 20 % slow by the H4 share at 576 B (n 8), but limiting the share to 1088 B
   pages (SPM6-1) misranks kol / q36_gu_b8 / gpt (offline, rejected).
+
+- **SPM10-1 (2026-12-19, §2.91): int-j's door-law moves below the door queue limit are not landed.** Measured gains
+  left: gpt_dn_d 0.737, sp2_l1bs 0.822, sp2_dsh_a 0.857, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943,
+  q36_dn_d8 0.952, sp2_th16_bf8 0.970, glm_dn_bat 0.980 of the head's plan; 19 other moves measured slower. Needed: a law
+  that orders the 76 measured pairs (scratchpad/spm10/tools/ev.py: the doors' aggregate shared by row rank, DOOR5; the
+  6-9 us cells' per-call part, which no zone capture covers yet), or faster kernels for the head's plans.
 
 - **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.86, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
