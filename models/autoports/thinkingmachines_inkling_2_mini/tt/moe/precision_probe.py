@@ -308,6 +308,8 @@ def main():
             ap.error("AHEAD and CACHE require --planes 8")
         if {"MASK_BATCH", "WIDE_LOAD"}.intersection(flags) and "WEIGHT_MASK" not in flags:
             ap.error("MASK_BATCH and WIDE_LOAD require WEIGHT_MASK")
+        if "FIRST_LOW" in flags and "SEPARATE_LOW" not in flags:
+            ap.error("FIRST_LOW requires SEPARATE_LOW")
         if "SEPARATE_LOW" in flags and ("WEIGHT_MASK" not in flags or args.mask_low):
             ap.error("SEPARATE_LOW requires WEIGHT_MASK with high masks only")
         if "WEIGHT_MASK" in flags and (
@@ -325,7 +327,7 @@ def main():
             flags
             - exchanges
             - readers
-            - {"WEIGHT_MASK", "MASK_BATCH", "WIDE_LOAD", "FOLD_PAIR", "FOLD_ACT", "SEPARATE_LOW"}
+            - {"WEIGHT_MASK", "MASK_BATCH", "WIDE_LOAD", "FOLD_PAIR", "FOLD_ACT", "SEPARATE_LOW", "FIRST_LOW"}
             - {
                 "AHEAD",
                 "CACHE",

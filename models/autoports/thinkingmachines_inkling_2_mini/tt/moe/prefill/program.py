@@ -68,6 +68,7 @@ def program(
     half_mlp=False,
     weight_mask=False,
     separate_low=False,
+    first_low=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -103,6 +104,8 @@ def program(
         raise ValueError("Batched masks require weight masks")
     if signed_w13 and expert_sum not in (2, 3):
         raise ValueError("Signed W13 requires quarter sums")
+    if first_low and not separate_low:
+        raise ValueError("The first high lane requires separate low products")
     if separate_low and (not weight_mask or mask_low):
         raise ValueError("A separate low product requires high-only weight masks")
     if weight_mask and (planes != 8 or fine_a or not (mask_low or separate_low) or experiment != "TMXACDO89"):
@@ -148,6 +151,8 @@ def program(
         flags.append(("INK_ROUTE_SUM", "1"))
     if fold:
         flags.append(("INK_MOE_FOLD", "1"))
+    if first_low:
+        flags.append(("INK_MOE_FIRST_LOW", "1"))
     if separate_low:
         flags.append(("INK_MOE_SEPARATE_LOW", "1"))
     if weight_mask:
@@ -333,7 +338,14 @@ def program(
         cbs=(
             resident_buffers(cores, times, team, transfer, router_pair, dual_route)
             + (
-                [buffer(cores, 60, ttnn.bfloat16, 40 if separate_low else 32 if weight_mask else 24 if fold else 16)]
+                [
+                    buffer(
+                        cores,
+                        60,
+                        ttnn.bfloat16,
+                        40 if separate_low and not first_low else 32 if weight_mask else 24 if fold else 16,
+                    )
+                ]
                 if planes == 8
                 else []
             )
@@ -390,6 +402,7 @@ def launch(
     half_mlp=False,
     weight_mask=False,
     separate_low=False,
+    first_low=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -454,6 +467,7 @@ def launch(
         half_mlp=half_mlp,
         weight_mask=weight_mask,
         separate_low=separate_low,
+        first_low=first_low,
         mask_batch=mask_batch,
         wide_load=wide_load,
         signed_w13=signed_w13,

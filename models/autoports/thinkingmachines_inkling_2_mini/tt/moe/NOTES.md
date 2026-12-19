@@ -120,6 +120,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:52 | Preserve unmasked low products with sparse RHS | 0.12 | 0.034 | Verified 6,000 ring slots and each high and low product on host. Five RISC builds passed narrow and wide and ten disabled streams matched. |
 | 01:04 | c08572b850, B1 and B16 sparse RHS batching and loads | 0.025 | 0.0183 | 100 schedule comparisons passed at five visits with direct and quartered W13. |
 | 01:06 | Validate narrow buckets against the same 2048-token prefill reference | 0.05 | 0.022 | Argument binding and Python compilation passed. |
+| 01:15 | Carry the first high lane in the low product | 0.07 | 0.037 | 6,000 ring slots and 1,024 integer partial sums passed. Narrow and paired prefill build with either dispatch. Disabled builds match ten native instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -723,3 +724,9 @@ In c08572b850, the end of the isolated stage was the timestamp at output availab
 | WEIGHT_MASK + both | 192.75 | 1151.00 | 192.53 | 1143.87 |
 
 WIDE_LOAD alone improved the ordinary B16 median by 20.5%. The two issue modes were within 1% on all B16 schedules using identical loads. For direct comparisons in tt.moe.prefill.scaled_probe, --compare-decode adds exact optimized narrow checks at lengths 1, 3, 7 and 15 and in 16-row steps over the whole prefix. With --weight-mask --separate-low, --both-terms also checks the fully masked schedules against their independent decoder reference. --mask-bench crosses batching and load width.
+
+### Include lane zero in the separate low product
+
+Use FIRST_LOW with SEPARATE_LOW in the narrow comparison, or --first-low with --separate-low in grouped prefill. The first matrix input combines only K multiples of eight from the high term with every low coefficient. The other seven products use sparse weight masks and the full high term. Paired prefill can place both inputs in the first two unused mask slots, reducing the ring from 40 to 32 pages. Use the column count to select that layout because the common header instantiates narrow helpers even for a grouped program.
+
+The nominal matrix floors return to 81.92 µs for a full decode wave and about 8.2 ms at 2048. The extra 1024-byte write of the first masked face pair is partly offset by omitting 256 bytes per weight tile. Relative to SEPARATE_LOW that adds 166 kB per worker per decode wave and 5.50 MB per worker per 2048-row visit, at least 3.84 µs and 0.127 ms of write service.

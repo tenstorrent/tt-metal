@@ -237,6 +237,7 @@ def check(
     mask_low=False,
     weight_mask=False,
     separate_low=False,
+    first_low=False,
     mask_batch=False,
     wide_load=False,
     mask_bench=False,
@@ -296,6 +297,8 @@ def check(
                     schedule += ("PUSH", "CACHE", "AHEAD", "WEIGHT_MASK")
                     if separate_low:
                         schedule += ("SEPARATE_LOW",)
+                    if first_low:
+                        schedule += ("FIRST_LOW",)
                     if batched:
                         schedule += ("MASK_BATCH",)
                     if wide:
@@ -389,6 +392,7 @@ def check(
                             mask_low=mask_low,
                             weight_mask=weight_mask,
                             separate_low=separate_low,
+                            first_low=first_low,
                             mask_batch=mask_batch,
                             wide_load=wide_load,
                             signed_w13=signed_w13,
@@ -433,6 +437,7 @@ def check(
                     mask_low=mask_low,
                     weight_mask=weight_mask,
                     separate_low=separate_low,
+                    first_low=first_low,
                     mask_batch=mask_batch,
                     wide_load=wide_load,
                     signed_w13=signed_w13,
@@ -501,6 +506,7 @@ def main():
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--separate-low", action="store_true")
+    ap.add_argument("--first-low", action="store_true")
     ap.add_argument("--mask-batch", action="store_true")
     ap.add_argument("--wide-load", action="store_true")
     ap.add_argument("--mask-bench", action="store_true")
@@ -530,6 +536,8 @@ def main():
     args = ap.parse_args()
     if args.compare_decode and not (args.fold or (args.weight_mask and (args.mask_low != args.separate_low))):
         ap.error("--compare-decode needs either folded rows or sparse masked weights")
+    if args.first_low and not args.separate_low:
+        ap.error("--first-low requires --separate-low")
     if args.both_terms and (not args.weight_mask or not args.separate_low or args.mask_low):
         ap.error("--both-terms requires --weight-mask --separate-low without --mask-low")
     if args.mask_bench and (args.mask_batch or args.wide_load or not args.weight_mask):
@@ -577,6 +585,7 @@ def main():
                 args.mask_low or masked,
                 args.weight_mask,
                 args.separate_low and not masked,
+                args.first_low and not masked,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,

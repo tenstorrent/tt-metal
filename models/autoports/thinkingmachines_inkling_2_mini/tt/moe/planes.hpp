@@ -9,6 +9,9 @@
 #include <riscv_vector.h>
 #endif
 
+#if defined(INK_MOE_FIRST_LOW) && !defined(INK_MOE_SEPARATE_LOW)
+#error "The first high lane needs unmasked low products"
+#endif
 #if defined(INK_MOE_SEPARATE_LOW) && !defined(INK_MOE_WEIGHT_MASK)
 #error "Separate low terms require sparse weight masks"
 #endif
@@ -20,12 +23,17 @@ template <unsigned X, unsigned Cols>
 ALWI void masked_block(unsigned input, unsigned dst, uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
     state_configure(60, X, call_line);
+#ifdef INK_MOE_FIRST_LOW
+    constexpr unsigned start = 1;
+#else
+    constexpr unsigned start = 0;
+#endif
     UNPACK(({
-        for (unsigned lane = 0; lane < 8; ++lane) {
+        for (unsigned lane = start; lane < 8; ++lane) {
             llk_unpack_AB_matmul(X, 60, input, lane * Cols, Cols, 1, 1);
         }
     }));
-    MATH((matmul_block_math_dynamic_throttle<true>(X, 60, dst, 0, Cols, 1, 8)));
+    MATH((matmul_block_math_dynamic_throttle<true>(X, 60, dst, 0, Cols, 1, 8 - start)));
 }
 }  // namespace ckernel
 #endif
@@ -193,7 +201,9 @@ __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, ui
             auto hi = __riscv_vle32_v_u32m8(src + c * 512 + base + 32, 32);
             auto* p = dst + c * 512 + base;
             constexpr unsigned step = Columns * 512 + 8;
+#ifndef INK_MOE_FIRST_LOW
             __riscv_vse32_v_u32m2(p + 0 * step, __riscv_vget_v_u32m8_u32m2(lo, 0), 8);
+#endif
             __riscv_vse32_v_u32m2(p + 1 * step, __riscv_vget_v_u32m8_u32m2(lo, 1), 8);
             __riscv_vse32_v_u32m2(p + 2 * step, __riscv_vget_v_u32m8_u32m2(lo, 2), 8);
             __riscv_vse32_v_u32m2(p + 3 * step, __riscv_vget_v_u32m8_u32m2(lo, 3), 8);
@@ -204,6 +214,11 @@ __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, ui
 #else
 #pragma GCC unroll 8
             for (unsigned k = 0; k < 8; ++k) {
+#ifdef INK_MOE_FIRST_LOW
+                if (k == 0) {
+                    continue;
+                }
+#endif
                 const unsigned row = base + 8 * k;
                 auto v = __riscv_vle32_v_u32m2(src + c * 512 + row, 8);
                 __riscv_vse32_v_u32m2(dst + (Columns * k + c) * 512 + row, v, 8);
@@ -229,12 +244,19 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #ifdef INK_MOE_MASK_LOW
 #error "Separate low terms require high-only masks"
 #endif
-    constexpr unsigned high = 8 * Columns;
+    // Two weight columns free the first two slots for input faces.
+#if defined(INK_MOE_FIRST_LOW)
+    constexpr bool reuse = Columns == 2;
+#else
+    constexpr bool reuse = false;
+#endif
+    constexpr unsigned high = reuse ? 0 : 8 * Columns;
     constexpr unsigned low = high + 1;
     // The original CB60 allocation has three groups of eight in
     // decode. Use two groups of twelve instead. Prefill uses two
-    // groups of twenty. Each slot keeps its unused faces zero.
-    constexpr unsigned pages = high + 4;
+    // groups of twenty or, with reuse, two groups of sixteen.
+    // Each slot keeps its unused faces zero.
+    constexpr unsigned pages = reuse ? 16 : high + 4;
     [[maybe_unused]] static uint32_t input;
     if (!offset) {
         input = DataflowBuffer(X).get_tile_address(x);
@@ -250,8 +272,18 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #ifdef INK_MOE_SEPARATE_LOW
     auto* faces = reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4);
     const auto* src = reinterpret_cast<const uint32_t*>(input + 2048 * (offset / Columns));
+#ifdef INK_MOE_FIRST_LOW
+    // One BF16 at each K multiple of eight. This mask lives only
+    // on the upper half of the tile carrying the unmasked low term.
+    auto every_four = __riscv_vand_vx_u32m8(__riscv_vid_v_u32m8(32), 3, 32);
+    auto keep = __riscv_vmseq_vx_u32m8_b4(every_four, 0, 32);
+    auto lane = __riscv_vmerge_vxm_u32m8(__riscv_vmv_v_x_u32m8(0, 32), 65535, keep, 32);
+#endif
     for (unsigned i = 0; i < 256; i += 32) {
         auto a = __riscv_vle32_v_u32m8(src + i, 32);
+#ifdef INK_MOE_FIRST_LOW
+        __riscv_vse32_v_u32m8(faces + low * 512 + i, __riscv_vand_vv_u32m8(a, lane, 32), 32);
+#endif
         auto b = __riscv_vle32_v_u32m8(src + 256 + i, 32);
         __riscv_vse32_v_u32m8(faces + high * 512 + i, a, 32);
         __riscv_vse32_v_u32m8(faces + low * 512 + 256 + i, b, 32);
@@ -261,14 +293,19 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     split.push_back(pages);
     split.wait_front(pages);
 #ifdef INK_MOE_SEPARATE_LOW
-    // Preserve the original high-only mask arithmetic. One unmasked
-    // product contributes to the low faces and the other eight update
-    // only the high faces, in the same order as the input masks.
+    // Preserve the original high-only order. One unmasked weight
+    // contributes to the low faces. FIRST_LOW also includes the first
+    // high lane here and skips it in the sparse products below.
     matmul_block<true>(60, W, low, w, dst, 0, Columns, 1, 1);
 #ifdef INK_MOE_MASK_BATCH
     masked_block<60, Columns>(high, dst);
 #else
-    for (unsigned k = 0; k < 8; ++k) {
+#ifdef INK_MOE_FIRST_LOW
+    constexpr unsigned start = 1;
+#else
+    constexpr unsigned start = 0;
+#endif
+    for (unsigned k = start; k < 8; ++k) {
         matmul_block<true>(60, 60, high, k * Columns, dst, 0, Columns, 1, 1);
     }
 #endif
