@@ -237,12 +237,12 @@ TEST_F(GlobalSemaphoreMetal2TraceTest, TraceReplayUsesCaptureTimeAddress) {
 
     const auto tid = distributed::BeginTraceCapture(&mesh_device, cq.id());
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    mesh_device.end_mesh_trace(cq.id(), tid);
+    mesh_device.end_mesh_trace(cq, tid);
 
     ProgramRunArgs update;
     update.global_semaphore_args = {{GlobalSemaphoreParamName{"counter"}, std::cref(second)}};
     OnlyProgram(workload).update_program_run_args(update);
-    mesh_device.replay_mesh_trace(cq.id(), tid, /*blocking=*/true);
+    mesh_device.replay_mesh_trace(cq, tid, /*blocking=*/true);
 
     EXPECT_EQ(ReadWord(mesh_device, kHub, first.address()), 2 * kPerRun);
     EXPECT_EQ(ReadWord(mesh_device, kHub, second.address()), 0u);

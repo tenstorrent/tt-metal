@@ -206,13 +206,6 @@ public:
     // single device. This allows users of this object that only need to query single device
     // attributes to do so without having to keep track of MeshDevice attributes.
     Buffer* get_reference_buffer() const;
-    // The backing buffer represents the buffer object keeping the MeshBuffer alive/allocated
-    // at its specific address. The backing buffer will not be populated if an address was passed
-    // into the creation API.
-    [[deprecated(
-        "Use unique_id() to identify the allocation, get_device_buffer() for per-device attributes, or a MeshTensor "
-        "to bind a circular buffer. This API will be removed after 2026-12-03.")]]
-    Buffer* get_backing_buffer() const;
 
     // Identifies the device allocation this MeshBuffer owns. The Buffers holding the allocation share this ID, so the
     // allocator and graph tracking report the allocation under it. Like Buffer::unique_id(), it stays the same after
