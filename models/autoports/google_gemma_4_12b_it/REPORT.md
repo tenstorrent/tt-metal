@@ -44,6 +44,25 @@ Where the gap is (M-core and attention-core stamps; attention agent's analysis 0
   floor (M-only chain 27.16 ms at b16 4K).
 
 ### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
+**Final, commit dcf77205c21** (tests/test_prefill perf, eager default path, best of 2 runs after a warm-up;
+work/final/dcf77205c21/prefill.log). FPU floor = tile matmuls (projections, LM head, attention QK and PV) × 32
+cycles per tile ÷ (110 cores × AICLK read during the run):
+
+| prompt | seconds | tokens/s | FPU floor (s) | FPU util | AICLK during run |
+|---|---|---|---|---|---|
+| 128 | **0.061** | 2,083 | 0.009 | 0.15 | 1350 MHz |
+| 4096 | **0.911** | 4,495 | 0.375 | 0.41 | 1112 MHz |
+| 32768 | **9.20** | 3,561 | 2.88 | 0.31 | 1131–1350 MHz |
+| 262144 | **195.8** (1 run) | 1,339 | 49.0 | 0.25 | 1143–1206 MHz |
+
+The chip's clock drops below its 1350 MHz nominal during long prefills (AICLK samples above), which is the board's
+power/thermal management, not something the model sets; the floor uses the measured clock. TTFT at 128 tokens
+served: section 3. Part by part, from the earlier synced and tracy breakdowns below: at 128 tokens matmuls are
+weight-read bound (38 ms against a 24.7 ms weight floor), norms/eltwise ~15 ms; at 4096 the matmuls run at ~0.54
+FPU util and norms/eltwise/SDPA make up the rest; at 32K and 262K attention (SDPA, quadratic in length for the 8
+full layers) takes the largest share.
+
+Earlier measurements (development history):
 Commit 5f4d6bb8efc, bf16 KV cache, pmm off, 4096-row chunks. Eager is the default path; traced is
 `GEMMA4_PREFILL_TRACE=1` (P14, off by default). Wall time is the best of 3–5 runs after a warm-up. The host runs
 other agents' jobs, and repeated runs of one case differ by up to ±10 ms at 128 tokens. Script:
