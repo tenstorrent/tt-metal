@@ -15,6 +15,7 @@ distinct MoE route sets). NEMO_CTX=<tokens> pads row 0's prompt with filler text
 NEMO_ROW_CTX=lo:hi pads rows 1..B-1 to lengths spread evenly over [lo, hi] (each row's filler is another prompt's text
 repeated, so rows differ), e.g. 2800:7000 for mixed lengths past the 2048-key indexer select.
 """
+import hashlib
 import os
 import sys
 import time
@@ -140,6 +141,11 @@ def main():
         full = lambda: torch.cat([ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(logits)], -1)[0, 0]
         lg_all = full()
         lg_dec = lg_all[0]
+        # NEMO_LOGITS_HASH=1: sha256 over every step's decode logits (all rows, fp32 bytes) of the greedy run below,
+        # to compare two builds for bit-identical logits (RES logits sha)
+        lhash = hashlib.sha256() if os.environ.get("NEMO_LOGITS_HASH", "0") == "1" else None
+        if lhash is not None:
+            lhash.update(lg_all.contiguous().numpy().tobytes())
         acc = []  # (step, row, KL, top1 equal)
         accseq = [list(sq) for sq in seqs]
 
@@ -188,6 +194,8 @@ def main():
                                                             mesh_mapper=rep), pos_d)
             step(tok_d, pos_d, pt_d, logits)
             rows_now = full()
+            if lhash is not None:
+                lhash.update(rows_now.contiguous().numpy().tobytes())
             dec_toks.append(int(rows_now[0].argmax()))
             if acc_rows:
                 acc_record(k + 2, rows_now)
@@ -195,6 +203,8 @@ def main():
             ref_toks.append(int(lr.argmax()))
             refseq.append(ref_toks[-1])
         agree = sum(a == b for a, b in zip(dec_toks, ref_toks))
+        if lhash is not None:
+            print(f"RES logits sha {lhash.hexdigest()[:16]} ({K} steps x {B} rows)", flush=True)
         print(f"RES greedy agreement {agree}/{K}; decode text {t.decode(dec_toks)!r}; prefill-path text "
               f"{t.decode(ref_toks)!r}", flush=True)
         if acc:
