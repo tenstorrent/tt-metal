@@ -115,17 +115,17 @@ fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: release build 6990f49266a (`logs/bench_g24.log`), served defaults (max_model_len 262144, KV pool 14 GB per
-chip, scheduler step 4096 tokens). Columns: 31a8c0ad66d (`logs/bench_g23.log`, max_model_len 65536), 6d7c75cce00
-(`logs/bench_g21.log`).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | 31a8c0ad66d: TTFT / ms per token / tok/s total | 6d7c75cce00 |
+Latest: release build 96b98b62468 (`logs/bench_g26b.log`; model code of HEAD), served defaults (max_model_len 262144,
+KV pool 14 GB per chip, scheduler step 4096 tokens). Columns: 6990f49266a (`logs/bench_g24.log`), 31a8c0ad66d
+(`logs/bench_g23.log`, max_model_len 65536).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | 6990f49266a: TTFT / ms per token / tok/s total | 31a8c0ad66d |
 |---|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 57.0 ms | 15.48 | 64.6 | 63.3 | 55.2 ms / 15.55 / 63.0 | 56.4 ms / 15.40 / 63.6 |
-| 4 users, 128/128 cold | 172 ms | 15.73 | 63.6 | 216.9 | 172 ms / 15.68 / 236.6 | 176 ms / 16.00 / 231.7 |
-| 16 users, 128/128 cold | 742 ms | 17.76 | 56.3 | 682.5 | 750 ms / 20.42 / 668.1 | 758 ms / 17.81 / 677.6 |
-| 1 user, 2048 in cold | 287 ms | 15.68 | 63.8 | | 283 ms / 15.64 | 284 ms / 16.31 |
-| 1 user, 8192 in cold | 1073 ms | 16.04 | 62.3 | | 1061 ms / 16.04 | 1089 ms / 16.36 |
-| 1 user, 32768 in cold | 4965 ms | 16.26 | 61.5 | | 4987 ms / 16.24 | 5318 ms / 16.05 |
+| 1 user, 128 in / 128 out, warm | 55.8 ms | 15.47 | 64.6 | 63.3 | 57.0 ms / 15.48 / 63.3 | 55.2 ms / 15.55 / 63.0 |
+| 4 users, 128/128 cold | 168 ms | 15.82 | 63.2 | 235.1 | 172 ms / 15.73 / 216.9 | 172 ms / 15.68 / 236.6 |
+| 16 users, 128/128 cold | 744 ms | 17.78 | 56.3 | 681.5 | 742 ms / 17.76 / 682.5 | 750 ms / 20.42 / 668.1 |
+| 1 user, 2048 in cold | 292 ms | 15.60 | 64.1 | | 287 ms / 15.68 | 283 ms / 15.64 |
+| 1 user, 8192 in cold | 1047 ms | 15.78 | 63.4 | | 1073 ms / 16.04 | 1061 ms / 16.04 |
+| 1 user, 32768 in cold | 5011 ms | 16.23 | 61.6 | | 4965 ms / 16.26 | 4987 ms / 16.24 |
 | 1 user, 252733 in cold (`serving/long_ctx.py`) | 89.1 s | | | | | |
 
 The 16-user cold point's ms/token per user depends on how the 16 prefills interleave with decode steps (17.8 to 20.4 ms
@@ -134,11 +134,11 @@ at 4K context (31a8c0ad66d).
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors (6990f49266a): decode floor at ~256 context 12.42 ms -> 0.802 of floor (15.48
+128/128 at 1 user against its floors (96b98b62468): decode floor at ~256 context 12.42 ms -> 0.803 of floor (15.47
 ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.44 of
-floor (57.0 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
+floor (55.8 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
 chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.6 tok/s = 138% of ceiling
-(COMPLETE bar >= 50%); TTFT 57.0 ms = 1.34x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
+(COMPLETE bar >= 50%); TTFT 55.8 ms = 1.31x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
 convention; TTFT is the weaker of the two (0.44 of its floor).
 
 During the evals (`evals/accounting.py` on the server log, vLLM's 10-s stats lines and /metrics deltas; all with 0
@@ -356,6 +356,7 @@ measured -2.73 ms.
 | 31a8c0ad66d (P4 gather multicast on one NoC; chunked SDPA single Q + K/V chains; served accuracy not rerun: decode and prefill outputs bit-identical to 6eb2a4b1476) | 21/22 (`serving/api_results/31a8c0ad66d_*`): the same repetition_penalty case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g23.log`) | no hang through the suite, probe, bench and GPQA-10 (80%, 8/10, 503 s, no cap hits or missing answers); the scripts now check the server answers after each step (`logs/val23.sh`); bench `logs/bench_g23.log` |
 | 6990f49266a (release defaults: max_model_len 262144, KV pool 14 GB/chip; P2 KV write up to B=8; served accuracy not rerun: decode caches bit-identical at B=8, prefill unchanged since 31a8c0ad66d) | 21/22 (`serving/api_results/6990f49266a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g24.log`) | no hang; one 252,733-token request (TTFT 89.1 s) retrieved a fact planted at 10% depth (`logs/lctx_g24.log`); GPQA-10 70% (7/10, CI [39.7, 89.2], 467 s, no cap hits, reply scan clean); bench `logs/bench_g24.log` |
 | 5ddf6fcc40a (prefill rows of one call in ascending start: fix of the same-call shared-prefix read; release defaults otherwise) | 21/22 (`serving/api_results/5ddf6fcc40a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g25b.log`; batched == solo with 10 users, session reuse == cold with 29952 cached tokens) | `tests/test_adapter.py` passes (4c: shared prefix written in the same call, start order); `tests/probe_prefix_read.py` reproduces the defect in slot order (7.34 vs 0.57 max logit difference) |
+| 96b98b62468 (release: 5ddf6fcc40a + adapter prefill counters; model code = HEAD) | 21/22 (`serving/api_results/96b98b62468_google_gemma-4-12B-it_20261219T151352`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g26b.log`) | GPQA-10 80% (8/10, CI [49.0, 94.3], 305 s, no cap hits, reply scan clean); bench `logs/bench_g26b.log`. A first run (`logs/val26.out`, api_results 20261219T143133/143139) was invalid: my launch ran the script twice on one server (two suites, probes, benches and GPQA-10s at once); its probe failure (one user differing at token 53 while the other copy's logprobs/penalty requests shared the batch) did not recur alone, see the host-vs-device greedy check |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
