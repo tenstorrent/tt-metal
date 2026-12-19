@@ -253,7 +253,8 @@ public:
                                                              uint8_t prefetcher_pipe_id,
                                                              const std::optional<LLKMetadata>&,
                                                              uint8_t pap,
-                                                             uint8_t cap)>&) const {}
+                                                             uint8_t cap,
+                                                             uint8_t trisc_roles)>&) const {}
     virtual void process_semaphore_binding_handles(
         std::function<
             // NOLINTNEXTLINE(performance-unnecessary-value-param)

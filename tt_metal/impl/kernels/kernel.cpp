@@ -342,7 +342,8 @@ void Kernel::process_dataflow_buffer_binding_handles(const std::function<void(
                                                          uint8_t prefetcher_pipe_id,
                                                          const std::optional<LLKMetadata>&,
                                                          uint8_t pap,
-                                                         uint8_t cap)>& callback) const {
+                                                         uint8_t cap,
+                                                         uint8_t trisc_roles)>& callback) const {
     for (const auto& [accessor_name, handle] : this->dataflow_buffer_binding_handles_) {
         callback(
             accessor_name,
@@ -351,7 +352,8 @@ void Kernel::process_dataflow_buffer_binding_handles(const std::function<void(
             handle.prefetcher_pipe_id,
             handle.llk_metadata,
             handle.pap,
-            handle.cap);
+            handle.cap,
+            handle.trisc_roles);
     }
 }
 
@@ -790,6 +792,7 @@ uint64_t Kernel::compute_hash() const {
         }
         hasher.update(static_cast<uint64_t>(it->second.pap));
         hasher.update(static_cast<uint64_t>(it->second.cap));
+        hasher.update(static_cast<uint64_t>(it->second.trisc_roles));
         hash_watcher_node_ranges(it->second.watcher_node_ranges);
     }
     for (const auto& it : sorted_iters(this->semaphore_binding_handles_)) {

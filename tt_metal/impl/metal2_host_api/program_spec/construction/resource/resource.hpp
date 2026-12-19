@@ -118,6 +118,8 @@ struct DataflowBufferHandles {
     std::unordered_map<DFBSpecName, bool> is_relay;
     std::unordered_map<DFBSpecName, uint8_t> relay_pipe_id;
     DFBNameToPatternsMap patterns;
+    // DFB_TRISC_ROLE_* bits per DFB, baked into each binding's kernel_bindings_generated.h on Quasar.
+    std::unordered_map<DFBSpecName, uint8_t> trisc_roles;
 };
 
 // Register DFBs with the Program
@@ -138,7 +140,8 @@ tt::tt_metal::DataflowBufferBindingHandleMap MakeDataflowBufferBindingHandles(
     const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_prefetcher_pipe_id,
     const std::unordered_map<DFBSpecName, const DataflowBufferSpec*>& dfb_by_name,
     const DFBNameToIdMap& dfb_name_to_id,
-    const DFBNameToPatternsMap& dfb_name_to_patterns);
+    const DFBNameToPatternsMap& dfb_name_to_patterns,
+    const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_trisc_roles);
 
 // ----------------------------------------------------------------------------
 // PrefetcherPipes (prefetcher_pipe.cpp)
