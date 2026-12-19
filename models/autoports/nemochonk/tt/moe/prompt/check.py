@@ -197,6 +197,22 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 flush=True,
             )
         if Prompt.profile_stalls:
+            if prompt.front_probe:
+                # The slot-zero shortcut marker precedes W1 staging. Only
+                # lane two of the tilers has a corresponding weight reader.
+                shortcut = rank_times[:, 56, [2, 3, 0, 1]]
+                assert (shortcut[:, 1:] > shortcut[:, :-1]).all()
+                print("front us shortcut first/mid/end/staged", shortcut.median(0).values.round().tolist())
+                up_marks = rank_times[:, 64:88, :16].reshape(len(ticks), 8, 3, 16)
+                for label, marks in (
+                    ("tiler-lane2", up_marks[:, :, 2]),
+                    ("gate", up_marks[:, :, :2].flatten(1, 2)),
+                    ("latent", rank_times[:, 88:112, :16]),
+                ):
+                    assert (marks[:, :, 1:] > marks[:, :, :-1]).all()
+                    latest = marks.amax(1)
+                    assert (latest[:, -1] < rank_times[:, 1, 3]).all()
+                    print("front us latest", label, latest.median(0).values.round().tolist(), flush=True)
             if prompt.lane_reuse:
                 hits = pipeline_cases.reuse_hits(
                     ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane

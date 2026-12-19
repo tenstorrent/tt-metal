@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Projection, routing and rank reduction within the grouped prompt program."""
 
+from functools import lru_cache
 from math import ceil
 from pathlib import Path
 
@@ -20,6 +21,47 @@ def buffers(grid, k, partition=False, l1=False):
         for i, n in ((25, 16 if l1 else 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
         if (not k or i != 27) and not (partition and i == 26)
     ]
+
+
+@lru_cache(maxsize=8)
+def projection_replicas(tilers, readers, gates):
+    """Choose one distinct W2 replica per stripe, each serving twelve readers."""
+    assert len(tilers) == 16 and len(readers) == 24 and len(set(tilers + readers)) == 40
+
+    # The normal W2 input responses travel toward decreasing x and y on
+    # NoC1. Virtual coordinates give a distance estimate. Errors affect
+    # performance only, since the same tables drive the write and reads.
+    def distance(a, b):
+        return ((a >> 16) - (b >> 16)) % 17 + ((a & 65535) - (b & 65535)) % 12
+
+    hops = {s: [distance(s, d) for d in readers] for s in tilers + readers}
+    options = []
+    for i, source in enumerate(tilers):
+        for j, replica in enumerate(readers):
+            savings = [a - b for a, b in zip(hops[source], hops[replica])]
+            best = sorted(range(24), key=lambda k: (savings[k], hops[source][k]), reverse=True)[:12]
+            cost = hops[source][j] - sum(savings[k] for k in best)
+            options.append((cost, i, j, best))
+    targets = [None] * 16
+    routes = [list(tilers) + [0] for _ in readers]
+    for _, i, j, best in sorted(options):
+        if targets[i] is None and readers[j] not in targets:
+            targets[i] = readers[j]
+            for k in best:
+                routes[k][i] = readers[j]
+                routes[k][16] |= 1 << i
+    assert None not in targets
+    # The optional gate readers use the opposite NoC. Reuse the same
+    # replicas and redirect just four responses per stripe there.
+    assert len(gates) in (0, 16)
+    gate_routes = [list(tilers) + [0] for _ in gates]
+    if gates:
+        for i, (s, t) in enumerate(zip(tilers, targets)):
+            savings = [distance(d, s) - distance(d, t) for d in gates]
+            for k in sorted(range(16), key=savings.__getitem__, reverse=True)[:4]:
+                gate_routes[k][i] = t
+                gate_routes[k][16] |= 1 << i
+    return tuple(targets), tuple(map(tuple, routes)), tuple(map(tuple, gate_routes))
 
 
 class Prompt:
@@ -65,6 +107,10 @@ class Prompt:
     split_expand = 0
     overlap_scatter = 0
     early_odd = 0
+    front_replica = 0
+    front_half = False
+    front_gate = False
+    front_probe = False
     tagged_input = 0
     input_mix = 0
     register_rms = (0, 0)  # shortcut and shared worker schedules
@@ -153,6 +199,10 @@ class Prompt:
             "split_expand",
             "overlap_scatter",
             "early_odd",
+            "front_replica",
+            "front_half",
+            "front_gate",
+            "front_probe",
             "tagged_input",
             "input_mix",
             "register_rms",
@@ -366,6 +416,14 @@ class Prompt:
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.precise_read and self.precise_stat
             assert not (self.projection_lead or self.prefetch or self.plane_issue or self.fused_mix)
+        if self.front_replica or self.front_half or self.front_gate or self.front_probe:
+            assert self.front_replica in (0, 1, 2)
+            assert rows == 4096 and self.expanded_l1 and self.hidden_reader and self.tilize_latent
+            assert self.packed_split and self.lane_reuse and self.gate_readers == 2
+            assert self.l1 and self.gate_panels and self.stream_plan and self.route_rows == 280
+            assert not (self.projection_lead or self.prefetch or self.tagged_input or self.short_panel)
+            assert not (self.early_column or self.feed or self.diagonals or self.subpanels)
+            assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.bank_networks or Pipeline.asymmetric)
         if self.prefer_lane:
             assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
@@ -415,6 +473,12 @@ class Prompt:
             assert not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.latent_push or Pipeline.w1_lag)
             assert not (Pipeline.stages or self.prefetch or Pipeline.async_notify)
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
+        if self.front_replica:
+            self.replica_targets, self.replica_routes, self.gate_routes = projection_replicas(
+                tuple(coords(self.mesh, self.tilers)),
+                tuple(coords(self.mesh, self.down)),
+                tuple(coords(self.mesh, self.gate)) if self.front_replica == 2 else (),
+            )
         if self.split_expand:
             assert self.l1 and self.stage_shared and len(self.tilers) == 16
         names = (
@@ -958,6 +1022,19 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
                     k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
+        if self.front_replica or self.front_half or self.front_gate:
+            for k in ks:
+                op = role(k)
+                gate_reader = op == "weights.cpp" and k.compile_time_args[0] == 24
+                if self.front_replica and (op == "exchange.cpp" or (gate_reader and self.front_replica == 2)):
+                    k.defines = [*k.defines, ("NEMO_FRONT_REPLICA", str(int(self.front_replica)))]
+                if self.front_half:
+                    if op == "exchange.cpp" or gate_reader:
+                        k.defines = [*k.defines, ("NEMO_FRONT_HALF", "1")]
+                    if op == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "2":
+                        k.defines = [*k.defines, ("NEMO_HALF_SHORTCUT", "1")]
+                if self.front_gate and op in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_FRONT_GATE", "1")]
         panels = (self.panel_projection or self.l1) and self.panels
         if panels:
             for k in ks:
@@ -1172,6 +1249,14 @@ class Prompt:
                 cbs.append(raw(ranges(self.spares), 29, 128))
             cbs.append(raw(ranges(self.shared), 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
+                if self.profile_stalls and self.front_probe:
+                    op = role(k)
+                    if (
+                        op == "exchange.cpp"
+                        or (op == "weights.cpp" and k.compile_time_args[0] == 24)
+                        or (op == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "2")
+                    ):
+                        k.defines = [*k.defines, ("NEMO_FRONT_CLOCK", "1")]
                 if self.profile_stalls and Path(k.kernel_source).name == "partition_weights.cpp":
                     assert not Pipeline.pairs and timeline.shape[-1] >= 112 * 64
                     k.defines = [

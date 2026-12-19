@@ -70,6 +70,21 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"front-{name}": (dict(handoff, norm_prefix=32, front_probe=True, **opts), 2, 128)
+            for name, opts in (
+                ("control", {}),
+                ("half", dict(front_half=True)),
+                ("gate", dict(front_gate=True)),
+                ("replica", dict(front_replica=1)),
+                ("early", dict(front_half=True, front_gate=True)),
+                ("both", dict(front_half=True, front_replica=1)),
+                ("all", dict(front_half=True, front_gate=True, front_replica=1)),
+                ("paired", dict(front_half=True, front_gate=True, front_replica=2)),
+                ("mix", dict(input_mix=2)),
+                ("all-mix", dict(front_half=True, front_gate=True, front_replica=1, input_mix=2)),
+            )
+        },
+        **{
             f"rms-{shortcut}{shared}": (dict(handoff, norm_prefix=32, register_rms=(shortcut, shared)), 2, 128)
             for shortcut in range(3)
             for shared in range(3)

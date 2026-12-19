@@ -19,6 +19,12 @@ static_assert(rows % 56 == 0 && rows * 4 * slots >= 2048);
 // workers can retire its first row as soon as two gate tiles finish.
 static_assert(rows == 224 && slots == 4);
 constexpr uint32_t release = 56;
+#elif defined(NEMO_FRONT_GATE)
+// Four complete 56-row waves fit in seven gate tiles. Nineteen
+// releases use the existing twenty six-bit fields at T4096.
+static_assert(rows == 280 && slots == 5 && digits == 6);
+constexpr uint32_t release = 224;
+static_assert(4096 <= release * slots * 4 && release % 56 == 0);
 #else
 constexpr uint32_t release = rows;
 #endif

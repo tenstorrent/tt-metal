@@ -264,7 +264,14 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # activation without increasing peak L1 over the control.
                 slots = 2 if lane_plan >= 2 else 1
                 column_bytes = 98304 if rows == 8192 else 131072
-                for nbytes, indices in ((column_bytes, [23, 25, 28]), (slots * 65536, [22, 0])):
+                columns = [(column_bytes, [23, 25, 28])]
+                if full.front_replica:
+                    # No immutable column in the tilized path. Leave
+                    # 16 tiles for CB28 then CB25, and reserve 256 rows
+                    # of one stripe in each of CB23 and high CB0.
+                    assert slots == 2 and full.tilize_latent and full.dram_reorder == 3 and rows == 4096
+                    columns = [(32768, [25, 28]), (98304, [23])]
+                for nbytes, indices in (*columns, (slots * 65536, [22, 0])):
                     cbs.append(
                         ttnn.CBDescriptor(
                             core_ranges=active,
@@ -374,6 +381,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     else ([0, 0] + own if own else [])
                 ),
             ]
+            if full and full.front_replica and (k == 32 or lane >= 2):
+                # Words 17..35 were reserved for the assembly table.
+                # Gate writers use 17..21 for the streamed router instead.
+                values = list(wr[c.x][c.y])
+                assert not own and not any(values[17:36])
+                if k == 32:
+                    values[17:34] = full.replica_routes[i]
+                else:
+                    values[17] = full.replica_targets[bank * 2 + lane - 2]
+                wr[c.x][c.y] = values
             if full and full.gate_readers and k == 24 and lane < full.gate_readers:
                 # The projection phase runs on the other network for these
                 # workers. The expert phase keeps its bank-affine placement.
@@ -381,8 +398,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 writer_args = list(wr[c.x][c.y])
                 reader_args = list(rd[c.x][c.y])
                 writer_args[17:22] = reader_args[11:16]
-                rd[c.x][c.y] = reader_args + writer_args
                 wr[c.x][c.y] = writer_args
+                # BRISC still needs its five routing arguments. Replace
+                # padding only in NCRISC's private projection argument list.
+                if full.front_replica == 2:
+                    writer_args = writer_args.copy()
+                    writer_args[17:34] = full.gate_routes[bank * 2 + lane]
+                rd[c.x][c.y] = reader_args + writer_args
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.

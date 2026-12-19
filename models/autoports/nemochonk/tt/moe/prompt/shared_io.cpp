@@ -8,7 +8,12 @@ static void shortcut() {
     using namespace projection;
 #if NEMO_SPLIT_SHARED == 2 || defined(NEMO_EARLY_SHARED)
     constexpr uint32_t base = shared + 2 * shared_workers;
+#ifdef NEMO_HALF_SHORTCUT
+    static_assert(batch == 4096 && shared_workers == 16 && NEMO_SPLIT_SHARED == 2);
+    constexpr uint32_t panel_rows = 128;
+#else
     constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
+#endif
 #else
     constexpr uint32_t base = shared + shared_workers;
     constexpr uint32_t panel_rows = 128;
@@ -63,6 +68,11 @@ static void shortcut() {
         cb_pop_front(10, 3);
         if (row % panel_rows + stride >= panel_rows || row + stride >= batch) {
             const auto panel = row / panel_rows;
+#ifdef NEMO_FRONT_CLOCK
+            if (panel == 0 || row + stride - first == batch / 2) {
+                events::stamp(panel == 0 ? 2 : 3);
+            }
+#endif
 #if NEMO_EARLY_SHARED == 2
             if (first >= 8) {
                 // The spare workers stage normalized shared W1 panels.
@@ -78,7 +88,7 @@ static void shortcut() {
 void kernel_main() {
 #ifdef NEMO_SIDE_SHORTCUT
     shortcut();
-#ifdef NEMO_SHARED_PREFIX
+#if defined(NEMO_SHARED_PREFIX) || defined(NEMO_FRONT_CLOCK)
     events::stamp(0);
 #endif
 #ifdef NEMO_STREAM_SHARED

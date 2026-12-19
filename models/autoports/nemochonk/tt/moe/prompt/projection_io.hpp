@@ -26,6 +26,9 @@ constexpr uint32_t links = get_compile_time_arg_val(4);
 #ifdef NEMO_SHORT_PANEL
 constexpr uint32_t input_panel = NEMO_SHORT_PANEL;
 static_assert(role != 0 && batch == 128 && (input_panel == 32 || input_panel == 64));
+#elif defined(NEMO_FRONT_HALF)
+constexpr uint32_t input_panel = 128;
+static_assert(role != 0 && batch == 4096 && helpers == 16);
 #else
 constexpr uint32_t input_panel = role != 0 && batch > 2048 ? 256 : 128;
 #endif
@@ -82,12 +85,48 @@ void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
 #endif
 #ifdef NEMO_L1_PROJECTION
 constexpr uint32_t tilers = shared + shared_workers;
+#ifdef NEMO_FRONT_CLOCK
+// The weight reader writes words 20..31 in the upper half of CB29
+// and flushes all 32 after routing. Store one timestamp per 256 rows
+// here before releasing the planner. No extra transfers or storage.
+inline void stamp_input(uint32_t end) {
+    if (end % 256 == 0) {
+        auto marks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29) + 128);
+        marks[end / 256 - 1] = events::Stalls::read();
+    }
+}
+#endif
+#ifdef NEMO_FRONT_REPLICA
+static_assert(batch == 4096 && shared_workers == 16 && NEMO_PROJECTION_PIECES == 4);
+static_assert(input_panel == 128 || input_panel == 256);
+static_assert(NEMO_FRONT_REPLICA == 1 || NEMO_FRONT_REPLICA == 2);
+// On every W2 core CB23 holds one half of a 512-row replica. The
+// other half uses high CB0 while the router owns only 4224 B of CB22.
+// Projection workers finish every read before the planner releases CB0.
+constexpr uint32_t stripe_bytes = 6 * 2048;
+inline uint32_t replica_offset(uint32_t row) { return (row % 256 / 32) * stripe_bytes; }
+inline uint32_t replica_base(uint32_t half) {
+    if constexpr (role == 32) {
+        return half ? get_write_ptr(0) + 32768 : get_write_ptr(23);
+    }
+    return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 * half));
+}
+#endif
+#ifdef NEMO_FRONT_HALF
+// 32 panels fill all eight upper semaphore words with readiness
+// counts. On tilers only, borrow the eight expert credits in CB24
+// for reader acknowledgements until the last panel has drained.
+inline uint32_t reader_word(uint32_t p) { return get_write_ptr(24) + 16 * (p / 4); }
+#endif
 // On the 16 tilers, one acknowledgement byte per panel prevents a
 // later read by a fast peer from retiring a slow peer's earlier panel.
 // The 40 consumers use these semaphore numbers for ready flags instead.
 void await_readers(uint32_t panel) {
     [[maybe_unused]] const uint32_t shift = 8 * (3 - panel % 4);
-#ifdef NEMO_WIDE_PLAN
+#ifdef NEMO_FRONT_HALF
+    auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reader_word(panel));
+    noc_semaphore_wait_min(ack, 40 * (0x01010101u & (~0u << shift)));
+#elif defined(NEMO_WIDE_PLAN)
     // Only tilers receive acknowledgements. Their semaphores 0 and 3
     // are free (the column barrier on 3 is specific to W2 workers).
     // Each parity owns 256 rows of the 512-row input ring. No reader
@@ -123,6 +162,14 @@ inline uint32_t fetch_row(uint32_t row, uint32_t index) {
 }
 
 void distribute(uint32_t index) {
+#ifdef NEMO_FRONT_HALF
+    for (uint32_t p = 0; p < 32; p += 4) {
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reader_word(p)), 0);
+    }
+#endif
+#ifdef NEMO_FRONT_REPLICA
+    const auto target = arg(17);
+#endif
     auto x = TensorAccessor(accessor, arg(36), 6144);
     for (uint32_t start = 0; start < batch; start += input_panel) {
         uint32_t panel = start / input_panel;
@@ -151,7 +198,17 @@ void distribute(uint32_t index) {
         }
         uint32_t ready = 6 * ((end - start + 31) / 32);
         cb_wait_front(27, ready);
-#ifdef NEMO_WIDE_PLAN
+#ifdef NEMO_FRONT_REPLICA
+        // This stripe is contiguous because input_panel divides 256.
+        const auto dst = replica_base(start / 256 % 2) + replica_offset(start);
+        const auto remote = get_noc_addr(target >> 16, target & 65535, dst);
+        noc_async_write(get_read_ptr(27), remote, input_panel / 32 * stripe_bytes);
+        noc_async_write_barrier();
+#endif
+#ifdef NEMO_FRONT_CLOCK
+        stamp_input(end);
+#endif
+#if defined(NEMO_WIDE_PLAN) || defined(NEMO_FRONT_HALF)
         signal(tilers + 16, 40, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #else
         signal(tilers + 16, 40, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
@@ -172,6 +229,10 @@ void collect(uint32_t start, uint32_t index) {
     constexpr uint32_t lanes = 16 / NEMO_PROJECTION_PIECES;
     const uint32_t row = fetch_row(start, index);
     const uint32_t src = get_write_ptr(16) + (row / 32 % 16) * 6 * 2048;
+#ifdef NEMO_FRONT_REPLICA
+    const auto mirror = replica_base(row / 256 % 2) + replica_offset(row);
+    const auto mask = arg(33);
+#endif
 #ifdef NEMO_TAGGED_INPUT
     static_assert(batch == 4096 && blocks == 1 && lanes == 4 && (role == 24 || role == 32));
     if (!start) {
@@ -188,6 +249,16 @@ void collect(uint32_t start, uint32_t index) {
         const uint32_t buf = get_write_ptr(27);
         for (uint32_t t = 0; t < lanes; ++t) {
             uint32_t lane = (t + index) % lanes;
+#ifdef NEMO_FRONT_REPLICA
+            if constexpr (role == 32 || NEMO_FRONT_REPLICA == 2) {
+                const auto s = begin + lane;
+                const auto peer = arg(17 + s);
+                const auto ptr = mask & (1u << s) ? mirror : src;
+                const auto addr = get_noc_addr(peer >> 16, peer & 65535, ptr);
+                noc_async_read_one_packet(addr, buf + lane * stripe_bytes, stripe_bytes);
+                continue;
+            }
+#endif
             uint32_t xy = arg(tilers + stripe(begin + lane, row));
             noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
         }
@@ -213,7 +284,14 @@ void collect(uint32_t start, uint32_t index) {
 #endif
     if ((start + 32) % input_panel == 0 || start + 32 >= batch) {
         const uint32_t panel = start / input_panel;
-#ifdef NEMO_WIDE_PLAN
+#ifdef NEMO_FRONT_HALF
+        for (uint32_t i = 0; i < 16; ++i) {
+            const auto xy = arg(tilers + i);
+            const auto ack = get_noc_addr(xy >> 16, xy & 65535, reader_word(panel));
+            noc_semaphore_inc(ack, 1u << (8 * (3 - panel % 4)));
+        }
+        noc_async_atomic_barrier();
+#elif defined(NEMO_WIDE_PLAN)
         signal(tilers, 16, 3 * (panel % 2));
 #else
         signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
@@ -231,6 +309,20 @@ void run() {
 #endif
     }
     uint32_t index = arg(0);
+#ifdef NEMO_FRONT_REPLICA
+    // W1 has no other users of 0 and 3. The W2 descriptors are uniform,
+    // so only one worker publishes the bases to tilers and optional gates.
+    if constexpr (role == 32) {
+        if (!index) {
+            constexpr uint32_t peers = 16 * NEMO_FRONT_REPLICA;
+            signal(tilers, peers, 0, replica_base(0));
+            signal(tilers, peers, 3, replica_base(1));
+        }
+    } else {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 1);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+    }
+#endif
 #if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 1
     // All W1 workers use the same CB28 base. W2 waits for every
     // producer at each panel before reading these packed tiles.
@@ -299,12 +391,14 @@ void run() {
 #elif defined(NEMO_SHORTCUT_PANELS)
 #ifdef NEMO_WIDE_PLAN
             static_assert(role != 0 && batch == 8192 && input_panel == 256);
+#elif defined(NEMO_FRONT_HALF)
+            static_assert(role != 0 && batch == 4096 && input_panel == 128);
 #else
             static_assert(role != 0 && (batch + input_panel - 1) / input_panel <= 16);
 #endif
             if (start % input_panel == 0) {
 #ifdef NEMO_L1_PROJECTION
-#ifdef NEMO_WIDE_PLAN
+#if defined(NEMO_WIDE_PLAN) || defined(NEMO_FRONT_HALF)
                 auto p = start / input_panel;
                 const auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
                 noc_semaphore_wait_min(ready, 0x10101010u & (~0u << (8 * (3 - p % 4))));
@@ -715,6 +809,9 @@ void run() {
                 const uint32_t p = (start - shared_prefix) / panel_rows;
                 signal(shared + shared_workers, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
             }
+#endif
+#ifdef NEMO_FRONT_CLOCK
+            stamp_input(start + 32);
 #endif
 #ifdef NEMO_GATE_PANELS
             if constexpr (role == 24) {
