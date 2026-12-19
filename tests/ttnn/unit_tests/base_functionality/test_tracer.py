@@ -9,6 +9,7 @@ import torch
 import transformers
 
 import ttnn
+from ttnn.torch_tracer import PositionalArgumentName, TorchFunction
 from ttnn.tracer import trace, visualize, get_graph
 
 from tt_py_test_utils_common.utility_functions import is_wormhole_b0, is_blackhole
@@ -147,3 +148,13 @@ def test_falcon7b_instruct():
             ids, kv_cache = generator(input_ids=ids)
 
     ttnn.tracer.codegen(ids)
+
+
+@pytest.mark.parametrize(
+    "tensor_first, expected",
+    [(True, "torch.add(torch.Tensor(...))"), (False, "torch.add(1, torch.Tensor(...))")],
+)
+def test_verbose_torch_function_tensor_label(tensor_first, expected):
+    tensor_arg = ("input", torch.ones(1))
+    args = [tensor_arg] if tensor_first else [(PositionalArgumentName(0), 1), tensor_arg]
+    assert TorchFunction(torch.add, args).to_string(verbose=True) == expected
