@@ -7,7 +7,8 @@
 update downloads a CI run's measurements.json artifacts and updates goldens from them. report compares a
 measurements.json with its golden, or with another run.
 
-  python -m tests.perf update --from-run <run-id> [--suite NAME] [--force]
+  python -m tests.perf update --from-run <run-id> [--suite NAME] [--environment ENV] [--force]
+  python -m tests.perf update --from-run <run-id> --confirm-with-run <previous-run-id> [--suite NAME] [--environment ENV]
   python -m tests.perf report measurements.json [base_measurements.json] [--all]
 """
 
@@ -35,15 +36,28 @@ def _download_run(run_id: int, dest: Path) -> list[Path]:
     return sorted(dest.rglob("measurements.json"))
 
 
+def _load_run(run_id: int, suite: str | None, environment: str | None) -> list[session.Record]:
+    with tempfile.TemporaryDirectory() as tmp:
+        records = [session.Record.load(p) for p in _download_run(run_id, Path(tmp))]
+    return [
+        r
+        for r in records
+        if (suite is None or r.suite == suite) and (environment is None or r.environment == environment)
+    ]
+
+
 def cmd_update(args) -> int:
     update.refuse_in_ci()
     suites = load_registry()
-    with tempfile.TemporaryDirectory() as tmp:
-        records = [session.Record.load(p) for p in _download_run(args.from_run, Path(tmp))]
-    records = [r for r in records if args.suite is None or r.suite == args.suite]
+    records = _load_run(args.from_run, args.suite, args.environment)
     if not records:
         print(f"run {args.from_run} has no perf records" + (f" for suite {args.suite}" if args.suite else ""))
         return 1
+    confirming = {}
+    if args.confirm_with_run is not None:
+        confirming = {
+            (r.suite, r.environment): r for r in _load_run(args.confirm_with_run, args.suite, args.environment)
+        }
     # All records are applied to in-memory goldens first, so one refusal leaves every golden file untouched.
     goldens: dict[str, Golden] = {}
     refused_any = False
@@ -52,6 +66,14 @@ def cmd_update(args) -> int:
         golden, comparison = session.evaluate(record, suite, goldens.get(suite.name))
         goldens[suite.name] = golden
         session.publish(record, suite, golden, comparison, show_all=False)
+        if args.confirm_with_run is not None:
+            other = confirming.get((record.suite, record.environment))
+            if other is None:
+                print(f"{record.suite}/{record.environment}: refused: run {args.confirm_with_run} has no record of it")
+                refused_any = True
+                continue
+            _, other_comparison = session.evaluate(other, suite, golden)
+            comparison = update.keep_confirmed_stale(comparison, other_comparison)
         try:
             session.update_golden(
                 record, suite, golden, comparison, force=args.force, source=f"CI run {args.from_run}", save=False
@@ -132,7 +154,9 @@ def main(argv=None) -> int:
     up = sub.add_parser("update", help="update goldens from a CI run's perf artifacts")
     up.add_argument("--from-run", required=True, type=int, help="GitHub Actions run id")
     up.add_argument("--suite", help="only update this suite")
+    up.add_argument("--environment", help="only update this environment")
     up.add_argument("--force", action="store_true", help="accept regressions, new and missing cases")
+    up.add_argument("--confirm-with-run", type=int, help="only write improvements that this other run also measured")
     up.set_defaults(func=cmd_update)
     rep = sub.add_parser("report", help="compare a run against its golden, or against another run")
     rep.add_argument("run", type=Path)

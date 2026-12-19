@@ -1,0 +1,199 @@
+name: "(Runtime) Performance watch"
+
+# Watches the scheduled (Runtime) Performance Tests runs on main; see .github/scripts/runtime_perf_watch.py.
+#
+#   * After each run: one issue per suite and environment that regressed in two runs in a row, a bisect on a
+#     perf runner for a new one, and the issue closed after two passing runs.
+#   * When the same cases were faster than their golden (STALE) in both runs: one issue per suite and
+#     environment with the `python -m tests.perf update` command a person runs; golden updates never run in CI.
+#     It closes when two runs in a row have no STALE cases.
+#   * After each scheduled (Runtime) Unit or Sanity Tests run: one issue per job that failed its test step in two
+#     runs in a row (or one comment on tt-auto-triage's issue for that job instead), a rerun at the first failing
+#     commit to confirm it, then a bisect on the SKU's runner; closed after two passing runs. A job that failed
+#     before its test step is infra and only goes in the summary. At most 3 bisects start per watcher run,
+#     perf included; the rest queue for the next run.
+#   * Daily: one Slack alert when no scheduled perf run passed in 24 h, or when the latest scheduled run of
+#     (Runtime) Unit, Integration or Sanity Tests failed to start or none started in 36 h. Weekly: metrics.
+#
+# Until the repository variable RUNTIME_PERF_WATCH_LIVE is "true", everything runs as a dry run that only
+# writes what it would do, and the text of each issue, to the job summary.
+
+on:
+  workflow_run:
+    workflows: ["(Runtime) Performance Tests", "(Runtime) Unit Tests", "(Runtime) Sanity Tests"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "30 14 * * *" # health
+    - cron: "0 15 * * 1" # metrics
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: "Run of (Runtime) Performance Tests to classify (empty: health and metrics only)"
+        required: false
+        type: string
+        default: ""
+      jobs-run-id:
+        description: "Scheduled run of (Runtime) Unit or Sanity Tests to classify"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: runtime-perf-watch
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  ALERT_SLACK_OWNERS: U099A7FMKL2
+  # Working hours (Monday to Friday) the culprit's author has before an AI-drafted fix is started: p1 issues
+  # (the issue body says which) get the shorter wait.
+  RUNTIME_PERF_AUTOFIX_GRACE_HOURS: ${{ vars.RUNTIME_PERF_AUTOFIX_GRACE_HOURS || '48' }}
+  RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1: ${{ vars.RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1 || '8' }}
+  # Slowdown in percent above which a regression issue is p1.
+  RUNTIME_PERF_AUTOFIX_P1_PCT: ${{ vars.RUNTIME_PERF_AUTOFIX_P1_PCT || '10' }}
+  DRY_RUN: ${{ vars.RUNTIME_PERF_WATCH_LIVE != 'true' && '--dry-run' || '' }}
+
+jobs:
+  watch:
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule'
+        && github.event.workflow_run.head_branch == 'main'
+        && github.event.workflow_run.name == '(Runtime) Performance Tests')
+      || (github.event_name == 'workflow_dispatch' && inputs.run-id != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write # download perf artifacts and start bisect-dispatch.yaml
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+            tests/tt_metal/tt_metal/perf_microbenchmark/dispatch/goldens
+            tests/tt_metal/tt_metal/jit_build/goldens
+            tt_metal/tools/mem_bench/goldens
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Classify the run
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run-id must be a number"; exit 1; }
+          python3 .github/scripts/runtime_perf_watch.py classify --run-id "$RUN_ID" --out decision.json
+      - name: Open, update or close issues and start bisects
+        run: python3 .github/scripts/runtime_perf_watch.py act --decision decision.json ${DRY_RUN:+"$DRY_RUN"}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: runtime-perf-decision
+          path: decision.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Unit and sanity regressions. Integration only gets the never-started alert of the health job.
+  jobs:
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule'
+        && github.event.workflow_run.head_branch == 'main'
+        && contains(fromJSON('["(Runtime) Unit Tests", "(Runtime) Sanity Tests"]'), github.event.workflow_run.name))
+      || (github.event_name == 'workflow_dispatch' && inputs.jobs-run-id != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write # read job logs, rerun the bad end, start bisect-dispatch.yaml and the autofix agent
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.jobs-run-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+            .github/sku_config.yaml
+            .github/runtime-autofix-pipelines.yaml
+            tests/__init__.py
+            tests/perf
+            tests/pipeline_reorg
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Classify the jobs
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::jobs-run-id must be a number"; exit 1; }
+          python3 .github/scripts/runtime_perf_watch.py classify-jobs --run-id "$RUN_ID" --out jobs-decision.json
+      - name: Open, update or close issues, confirm and bisect
+        run: python3 .github/scripts/runtime_perf_watch.py act-jobs --decision jobs-decision.json ${DRY_RUN:+"$DRY_RUN"}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: runtime-ci-jobs-decision
+          path: jobs-decision.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  health:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 14 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+          sparse-checkout-cone-mode: false
+      - run: pip3 install PyYAML
+      - name: Alert when perf did not pass in 24 h or a runtime workflow never started
+        run: python3 .github/scripts/runtime_perf_watch.py health --hours 24 ${DRY_RUN:+"$DRY_RUN"}
+
+  metrics:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 15 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+          sparse-checkout-cone-mode: false
+      - run: pip3 install PyYAML
+      - name: Weekly auto-fix metrics
+        run: python3 .github/scripts/runtime_perf_watch.py metrics --days 7

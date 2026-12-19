@@ -217,3 +217,12 @@ def test_update_is_refused_in_ci(expect_error, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     with expect_error(update.UpdateRefused, "never run in CI"):
         apply(golden_of({"a": {"t": 1.0}}), {"a": {"t": 0.5}}, force=True)
+
+
+def test_keep_confirmed_stale_drops_improvements_the_other_run_does_not_share():
+    golden = golden_of({"a": {"t": 1.0}, "b": {"t": 1.0}})
+    current = cmp.compare({"a": {"t": 0.5}, "b": {"t": 0.5}}, golden, ENV, LOWER, POLICY)
+    previous = cmp.compare({"a": {"t": 0.6}, "b": {"t": 1.0}}, golden, ENV, LOWER, POLICY)
+    kept = update.keep_confirmed_stale(current, previous)
+    assert statuses(kept) == {"a": "STALE", "b": "PASS"}
+    assert statuses(current) == {"a": "STALE", "b": "STALE"}

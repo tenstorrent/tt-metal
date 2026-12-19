@@ -1,0 +1,37 @@
+# Which scheduled runtime pipelines verify an autofix PR before it leaves draft.
+# Read by .github/scripts/runtime_perf_watch.py (verify-start, verify-collect, labels) and checked by
+# .github/scripts/test_runtime_perf_watch.py.
+#
+#   rules              every rule whose paths match a file the PR changes adds its pipelines; matches are unioned.
+#                      Globs: `*` stays within one folder, `**` spans folders.
+#   always             pipelines that run for every autofix PR (perf re-checks the regressed suite).
+#   skus               per architecture, the SKUs unit, integration and sanity run on. The architecture comes from
+#                      the regression issue's environment (wh_* is wormhole, bh_* is blackhole); a pipeline runs
+#                      only the listed SKUs it supports (its WH_SKUS / BH_SKUS). Perf runs its own SKUs for that
+#                      architecture.
+#   max_rounds_per_pr  verification rounds per PR, one per pushed head, to protect the runners.
+#   shared_paths       code many features share; an autofix PR that touches it is at most pr-risk:medium, so it
+#                      waits for a person before leaving draft.
+#   issue_pipelines    pipelines whose job regression issues (unit, sanity) may get an AI-drafted fix. Its PR always
+#                      runs the issue's own pipeline on the issue's SKU, on top of what the rules add, and passes
+#                      only when that job succeeds and no job newly fails against main.
+#
+# Pipelines: perf (runtime-perf-tests.yaml), unit (runtime-unit-tests.yaml),
+# integration (runtime-integration-tests.yaml), sanity (runtime-sanity-tests.yaml).
+# The rules start broad; the runtime team refines them.
+
+rules:
+  - paths: ["tt_metal/**", "ttnn/cpp/ttnn/operations/ccl/**"]
+    pipelines: [perf, unit, integration]
+  - paths: ["tests/tt_metal/**"]
+    pipelines: [unit, integration]
+always: [perf]
+skus:
+  wormhole: [wh_n150_civ2, wh_n300_civ2]
+  blackhole: [bh_p150b_civ2]
+max_rounds_per_pr: 3
+issue_pipelines: [unit, sanity]
+shared_paths:
+  - tt_metal/impl/dispatch/**
+  - tt_metal/impl/allocator/**
+  - tt_metal/fabric/**

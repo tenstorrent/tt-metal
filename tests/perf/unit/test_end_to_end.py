@@ -288,3 +288,47 @@ def test_a_case_that_errors_in_the_rerun_keeps_its_first_run_status(setup):
     assert record.retry == {} and list(record.retry_case_errors) == ["BM/a/k:1/manual_time"]
     golden_doc, comparison = session.evaluate(record, suite)
     assert session.failures(record, suite, golden_doc, comparison) == ["1 REGRESSION"]
+
+
+def test_confirm_with_run_writes_only_cases_faster_in_both_runs(monkeypatch, tmp_path):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    metrics = {"t": session.MetricSpec("s", "lower", "min")}
+    golden_path = tmp_path / "s.json"
+    golden = golden_io.Golden("s")
+    golden.environments[ENV] = golden_io.Environment(
+        metrics=metrics, repetitions=2, cases={"a": {"t": 1.0}, "b": {"t": 1.0}}
+    )
+    golden_io.save(golden, golden_path)
+    suites = {"s": Suite(name="s", binary=tmp_path / "b", golden=golden_path, policy=cmp.Policy(5, 5))}
+    runs = {}
+    for run_id, values in ((1, {"a": {"t": 0.5}, "b": {"t": 0.5}}), (2, {"a": {"t": 0.6}, "b": {"t": 1.0}})):
+        path = tmp_path / f"{run_id}_measurements.json"
+        session.Record("s", ENV, "abc", metrics, values, repetitions=2).save(path)
+        runs[run_id] = [path]
+    monkeypatch.setattr(cli, "load_registry", lambda: suites)
+    monkeypatch.setattr(cli, "_download_run", lambda run_id, dest: runs[run_id])
+    monkeypatch.setattr(session, "OUTPUT_ROOT", tmp_path / "generated")
+
+    assert cli.main(["update", "--from-run", "1", "--confirm-with-run", "2", "--suite", "s"]) == 0
+    assert golden_io.load(golden_path, "s").environments[ENV].cases == {"a": {"t": 0.5}, "b": {"t": 1.0}}
+
+
+def test_confirm_with_run_refuses_when_the_other_run_lacks_the_suite(monkeypatch, tmp_path):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    metrics = {"t": session.MetricSpec("s", "lower", "min")}
+    golden_path = tmp_path / "s.json"
+    golden = golden_io.Golden("s")
+    golden.environments[ENV] = golden_io.Environment(metrics=metrics, repetitions=2, cases={"a": {"t": 1.0}})
+    golden_io.save(golden, golden_path)
+    suites = {"s": Suite(name="s", binary=tmp_path / "b", golden=golden_path, policy=cmp.Policy(5, 5))}
+    path = tmp_path / "1_measurements.json"
+    session.Record("s", ENV, "abc", metrics, {"a": {"t": 0.5}}, repetitions=2).save(path)
+    before = golden_path.read_text()
+    monkeypatch.setattr(cli, "load_registry", lambda: suites)
+    monkeypatch.setattr(cli, "_download_run", lambda run_id, dest: [path] if run_id == 1 else [])
+    monkeypatch.setattr(session, "OUTPUT_ROOT", tmp_path / "generated")
+
+    assert cli.main(["update", "--from-run", "1", "--confirm-with-run", "2"]) == 1
+    assert golden_path.read_text() == before
