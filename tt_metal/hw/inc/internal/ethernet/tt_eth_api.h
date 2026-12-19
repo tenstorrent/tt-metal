@@ -31,6 +31,10 @@ inline uint32_t eth_txq_reg_read(uint32_t qnum, uint32_t offset) {
     return ETH_READ_REG(ETH_TXQ0_REGS_START + (qnum * ETH_TXQ_REGS_SIZE) + offset);
 }
 
+inline uint32_t eth_rxq_reg_read(uint32_t qnum, uint32_t offset) {
+    return ETH_READ_REG(ETH_RXQ0_REGS_START + (qnum * ETH_RXQ_REGS_SIZE) + offset);
+}
+
 void eth_reg_write(uint32_t addr, uint32_t val) { ETH_WRITE_REG(addr, val); }
 
 uint32_t eth_reg_read(uint32_t addr) { return ETH_READ_REG(addr); }

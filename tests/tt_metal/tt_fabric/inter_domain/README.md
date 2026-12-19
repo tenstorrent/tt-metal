@@ -30,8 +30,20 @@ The reopening side sends `Up` once before exchanging records, without waiting fo
 A missed lifecycle deadline stops the job. MPI may still own the receive buffer, so the rank cannot retry
 or unwind safely.
 
-The seven host tests run without opening devices. With one rank, the payload and idle-count checks run and the
-five MPI exchange tests skip. The commands below exercise every split of two, four and five ranks into two
+The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
+and the five MPI exchange tests skip. The link tests cover stale IDs and delayed write completion.
+
+Both hosts pass the same nonzero 32-bit `connection_id` to `connect_inter_domain` for a link. The fixture
+uses the sequence shared by the participating ranks. Allocate a fresh ID on every attempt, including retries
+and router restarts. If the hosts lose that sequence, they must rule out stale traffic before reusing an ID.
+
+Exchange port metadata after both routers initialize. Each router sends the ID once on each queue.
+An ID can arrive before the local host calls `connect_inter_domain`, so the router leaves received IDs
+intact when a call starts. It checks the sender queue before ending the receiver drain and the credit
+queue before resetting credits. Each check requires a matching ID and committed writes. Both domains
+must confirm success before releasing traffic. An Ethernet retry can still reread a changed ID from L1.
+
+The commands below exercise every split of two, four and five ranks into two
 nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
 
 ```bash
@@ -88,6 +100,7 @@ knobs below is set.
 | `PeerDropsAChipPastItsMesh` | Each exit sends to a chip one past the end of each peer mesh. Use multiple meshes (`0:1 2:3`) to exercise the per-mesh bound. |
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
+| `ConnectTimeoutRestoresPeer` | Zero is rejected without changing the port. After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
@@ -98,7 +111,8 @@ landings rejected by a relay owner. A refused slot returns its normal credit wit
 to the sender. The tests check the exact increase for each fault, an untouched receive region and no
 additional refusals during a valid `AllPairs` round on the same links. The sender counts unsplittable
 oversized packets separately in `oversized_drops`, reset by the sender at each connect attempt.
-The lifecycle cases and `PeerDrops*` use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
+The lifecycle cases, `PeerDrops*` and `ConnectTimeoutRestoresPeer` use fixed connection counts independent of
+`TT_INTER_DOMAIN_ROUNDS`.
 
 On a multi-chip survivor, look for `received Down`, distinct endpoint IDs and `checked 1024 words` before
 `sending Resume`. A permanent departure has no `Resume`. A single-chip survivor logs `no survivor transfer`.
