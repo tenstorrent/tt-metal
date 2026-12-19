@@ -385,3 +385,32 @@ def test_stream4_rows_jobs(env):
         for t in range(T):  # the column tiles of row t covered once
             cols = sorted(c for j in jobs if j[0] == t for c in range(j[1], j[1] + j[2]))
             assert cols == list(range(160))
+
+
+def test_guest_host_and_take(env):
+    md = FakeMesh(4, 3)
+    ran = []
+    env.setattr(ttnn, "generic_op", lambda io, prog: ran.append((list(io), prog)))
+    allr = lambda r0: [(x, r0) for x in range(4)]  # noqa: E731
+    built = []
+
+    def build(r0):
+        built.append(r0)
+        return ["gin", "gout"], _prog(allr(r0), 9), f"out{r0}"
+
+    FZD.post_guest(md, "conf", 1, build)
+    host = _prog([(x, y) for y in range(2) for x in range(4)], 1)  # rows 0..1 busy
+    io, prog = FZD.host_guest(md, ["a", "out"], host)
+    assert (
+        built == [2]
+        and io == ["a", "gin", "gout", "out"]
+        and _cores(prog) == {(x, y) for y in range(3) for x in range(4)}
+    )
+    io2, prog2 = FZD.host_guest(md, ["b", "out"], host)  # taken: the next host is unchanged
+    assert io2 == ["b", "out"] and prog2 is host
+    assert FZD.take_guest(md, "conf") == "out2" and ran == []
+    FZD.post_guest(md, "conf", 1, build)
+    full = _prog([(x, y) for y in range(3) for x in range(4)], 1)
+    assert FZD.host_guest(md, ["c", "out"], full) == (["c", "out"], full)  # no free row
+    assert FZD.take_guest(md, "conf") == "out0" and len(ran) == 1  # ran alone
+    assert FZD.take_guest(md, "conf") is None

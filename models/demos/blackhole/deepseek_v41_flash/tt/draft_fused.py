@@ -1738,7 +1738,11 @@ def markov_step(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all,
         tuple(_acc(drafts)),
         tuple(_acc(out)),
     )
-    ttnn.generic_op([src, lrm, head_m, embed_m, drafts, me_all, out], prog)
+    io = [src, lrm, head_m, embed_m, drafts, me_all, out]
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
+
+    io, prog = _FZD.host_guest(mesh, io, prog)
+    ttnn.generic_op(io, prog)
     return out
 
 

@@ -1348,15 +1348,18 @@ class DSparkDrafter:
         drafts, me_all = _DF.mchain_alloc(self.md, U, R)
         src = tok_rows
         trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+        cx, cm = self._conf_bf()
+        guest = _FZD.conf_guest(self.md, xb, cx, self.ckc)
         for i in range(BLOCK):
             st = _DFF.fstep(
                 i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, s2b, trid=trid
             )
             src = self.mesh_config.allgather(st, self.ccl, axis=1, dim=3, **kw)
         _DFF.ffinal(src, self.embed_m, self.head.shard, self.cols, U, T, drafts, s2b)
-        cx, cm = self._conf_bf()
         conf = ttnn.add(
-            ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+            _FZD.take_guest(self.md, "conf")
+            if guest
+            else ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
         )
         return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}
@@ -1400,15 +1403,18 @@ class DSparkDrafter:
             drafts, me_all = _DF.mchain_alloc(self.md, U, R)
             src = tok_rows
             trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+            cx, cm = self._conf_bf()
+            guest = _FZD.conf_guest(self.md, xb, cx, self.ckc)
             for i in range(BLOCK):
                 pair = _DF.markov_step(
                     i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, trid=trid
                 )
                 src = self.mesh_config.allgather(pair, self.ccl, axis=1, dim=3, **kw)
             _DF.markov_final(src, self.embed_m, self.head.shard, self.cols, U, T, drafts)
-            cx, cm = self._conf_bf()
             conf = ttnn.add(
-                ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+                _FZD.take_guest(self.md, "conf")
+                if guest
+                else ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
                 ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             )
             return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}

@@ -20,6 +20,9 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
   DSV41_FZD_EMB: the drafter's input streams where stream4 is not taken today (B=4's padded rows, B=16's sharded embedding table):
       stream4 itself on a replicated table, else stream4's kernel over the looked-up rows (concat x 4 + to_layout(TILE, fp32) as
       one program: the same widening, +0.0 for zeros and bf16 denormals as the stock tilize).
+  DSV41_FZD_CONF: the x half of the drafter's confidence head (xb @ conf_x: a one-core ttnn matmul of ~42 us after the markov chain)
+      runs as xmm (the spill-path matmul bit for bit, as DSV41_XMM_CONF in the old tail) on free grid rows of the chain's first step
+      program, i.e. beside it instead of after the chain; the chain does not read it.
   DSV41_FZD_GLUE: draft_full reuses the draft state built by write_main_full (it already holds the rows' frontier positions) instead of
       building the frontier rows again for nothing.
 """
@@ -332,3 +335,61 @@ def wo_pair(attn, c):
     ):
         return None
     return xmm_pair(c, attn.wo_a, ca, c.dtype, attn.wo_b, cb, c.dtype, tag="wo")
+
+
+_GUEST = {}
+
+
+def post_guest(md, tag, rows, build):
+    """a program that waits for a host: ``build(row0)`` -> (io, prog, out) on grid rows row0 .. row0 + rows - 1; the next program that
+    calls host_guest with that many free rows takes it (its own cores and kernels unchanged)"""
+    _GUEST[id(md)] = dict(tag=tag, rows=rows, build=build, out=None)
+
+
+def host_guest(md, io, prog):
+    g = _GUEST.get(id(md))
+    if g is None or g["out"] is not None:
+        return io, prog
+    from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as _CD
+
+    gy = int(md.compute_with_storage_grid_size().y)
+    busy = {y for _, y in _CD._used(prog)}
+    for r0 in range(gy - g["rows"], -1, -1):
+        if not any(r in busy for r in range(r0, r0 + g["rows"])):
+            gio, gprog, out = g["build"](r0)
+            g["out"] = out
+            note(f"{g['tag']} hosted on rows {r0}..{r0 + g['rows'] - 1}")
+            return io[:-1] + gio + io[-1:], _merge([prog, gprog])
+    return io, prog
+
+
+def take_guest(md, tag):
+    """the guest's output (run alone now if no program hosted it)"""
+    g = _GUEST.pop(id(md), None)
+    if g is None or g["tag"] != tag:
+        return None
+    if g["out"] is None:
+        gio, gprog, out = g["build"](0)
+        ttnn.generic_op(gio, gprog)
+        note(f"{tag} ran alone")
+        return out
+    return g["out"]
+
+
+def conf_guest(md, xb, cx, ckc):
+    """DSV41_FZD_CONF: post xb @ cx (xmm, spill path) as a guest of the chain's first step; False where it does not apply"""
+    if not on("CONF"):
+        return False
+    from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+    c = _xmm_cfg(xb, cx, ckc)
+    if c is None:
+        return False
+    rows = _DF.xmm_rows(xb, cx)
+    post_guest(
+        md,
+        "conf",
+        rows,
+        lambda r0: _DF.xmm_desc(xb, cx, c[0], c[1], True, False, ttnn.float32, row0=r0),
+    )
+    return True
