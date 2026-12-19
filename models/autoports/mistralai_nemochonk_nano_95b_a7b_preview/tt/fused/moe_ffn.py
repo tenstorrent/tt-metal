@@ -47,9 +47,9 @@ def rect_of(free, n, grid, prefer_w=None):
 
 
 EXPERTS_PER_BANK = int(os.environ.get("NEMO_MOE_EPB", "2"))  # B <= 8
-# B > 8 (opt-in 4): the B=16 experts phase is paced by the expert TRISC's unpack (3.35 us per (expert, row tile) on
+# B > 8 (default 4 since moe_epb16; 2 = the previous layout): the B=16 experts phase is paced by the expert TRISC's unpack (3.35 us per (expert, row tile) on
 # 2 workers per bank vs 3.26 us of DRAM per expert); 4 workers per bank halve it (moe_b16tr2, tt/moe/README.md)
-EXPERTS_PER_BANK_B16 = int(os.environ.get("NEMO_MOE_EPB16", "2"))
+EXPERTS_PER_BANK_B16 = int(os.environ.get("NEMO_MOE_EPB16", "4"))
 
 
 def epb_for(B):
