@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 from helpers.llk_params import (
     DestSync,
     GoldenType,
+    PerfRunType,
     ReduceDimension,
     Tilize,
 )
@@ -157,6 +158,9 @@ class L1Operation:
         if hoist and not unpack_ops[0].unpacker.per_block_init:
             init_code += unpack_ops[0].unpack_init(self, config, None)
         code = self._zone(config, "INIT", init_code)
+        if config.perf_run_type == PerfRunType.MATH_ISOLATE:
+            for cu in unpack_ops:
+                code += cu.unpacker.perf_prime(self, config, cu)
 
         code += unpack_common.sync_with_packer(config, self)
 
@@ -236,6 +240,10 @@ class L1Operation:
         if hoist and not fpu_ops[0].fpu.per_block_init:
             init_code += fpu_ops[0].fpu_init(self, config, None)
         code += self._zone(config, "INIT", init_code)
+        if config.perf_run_type == PerfRunType.MATH_ISOLATE:
+            for cu in fpu_ops:
+                if cu.unpacker is not None:
+                    code += cu.unpacker.perf_prime_consume(self, config, cu)
 
         init_fn = None
         uninit_fn = None
