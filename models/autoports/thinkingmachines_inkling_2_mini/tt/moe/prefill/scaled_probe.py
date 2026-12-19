@@ -249,6 +249,7 @@ def check(
     fold_schedules=("triples",),
     router_copies=(0,),
     router_short=False,
+    router_block=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -427,6 +428,7 @@ def check(
                             fold_local=fold_local,
                             router_copies=copies,
                             router_short=router_short,
+                            router_block=router_block,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -478,6 +480,7 @@ def check(
                     fold_local=fold_local,
                     router_copies=copies,
                     router_short=router_short,
+                    router_block=router_block,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -567,6 +570,7 @@ def main():
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
     ap.add_argument("--router-short", action="store_true")
+    ap.add_argument("--router-block", action="store_true")
     ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
     ap.add_argument(
@@ -664,6 +668,7 @@ def main():
                 args.fold_schedules or ("triples",),
                 args.router_copies,
                 args.router_short,
+                args.router_block,
             )
     finally:
         ttnn.close_mesh_device(mesh)

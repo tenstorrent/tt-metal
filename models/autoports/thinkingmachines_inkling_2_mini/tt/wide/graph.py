@@ -281,6 +281,9 @@ class Workspace:
             **({"route_signs": True} if "INK_ROUTE_SIGNS" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
+            router_copies=int("INK_ROUTER_BANK" in self.variant and "INK_MOE_PLANES" in self.variant),
+            router_short="INK_ROUTER_SHORT" in self.variant and "INK_MOE_PLANES" in self.variant,
+            router_block="INK_ROUTER_BLOCK" in self.variant and "INK_MOE_PLANES" in self.variant,
             **({"fold": True} if "INK_MOE_FOLD" in self.variant else {}),
             fast=(
                 5

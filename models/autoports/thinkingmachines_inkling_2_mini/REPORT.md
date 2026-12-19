@@ -1,4 +1,4 @@
-Current item: check prefetch of tiny attention terms and direct B2 and B4 assembly | started 2026-12-19 02:16:09 UTC | next: measure the short router and fold results | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: issue eight contiguous router products at once on prefill | started 2026-12-19 02:19:12 UTC | next: evaluate scaled split precision at short and long positions | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3511,3 +3511,14 @@ At 891a33f7e3d both native B2/4 TRISC1 builds passed the relocation check. All 1
 **Controller warmup failure.** e1d2907e9ef reached .00119848/.00257561/99.46% on 553 positions with 386 changed expert sets (first visit 24 token 346), then stopped in the B1 decoder after both 16-row warmups. Automatic triage found all chips at operation 814, before QKV. On the controller up projection UNPACK was in local.hpp:194, PACK reserving the fourth 8-page mask block with 24 pages still outstanding in CB60, and Math blocked on its address mailbox. The watchdog killed the job at .0815 device h including triage and reset the chips. Cancelled the queued db935a56eb3 run with the same controller options before board acquisition. Scheduled the changed expert tree separately at a1a38dfb1d5 without the two B1 controller and WO changes. Estimated .045 device h.
 
 **Head-plane prefetch.** Use a second 4 KiB group in CB59 to overlap expansion of the next four tiny high factors with matmul. With the cached query this removes three mailbox synchronizations from each 4-tile PV product, including each local 128-token partition. Bound by the plane expansion and QK/PV time. Expect 1–4 µs per active visit at 512 positions. Assess at B2/4/8/16 with the compact-row trials. Reject a burst path that assumes a 32-row MOP. Estimate .04 agent h plus .03 device h.
+
+**Router staging results.** e60f0828256, .0123 device h. Staging the 4.72 MB of masked router weights on 96 workers gave the following times in microseconds. All 16 comparisons matched with zero delta and zero route changes at visit 0. One copy is preferable at 128 and 2048. It saves 4.15 and 10.82 ms respectively projected over 48 visits, below the 15–40 ms forecast. The second copy only helps at 512. No reason to replicate four times.
+
+| Rows | Streamed total | One copy | Two copies | Four copies | Route alone, streamed to one |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 538.88 | 524.16 | 510.39 | 534.44 | 195.34 to 151.56 |
+| 128 | 4959.71 | 4873.19 | 4899.06 | 4929.76 | 538.28 to 451.87 |
+| 512 | 8373.40 | 8314.71 | 8284.55 | 8322.43 | 622.04 to 546.50 |
+| 2048 | 22863.84 | 22638.32 | 22678.47 | 22738.50 | 1698.99 to 1494.69 |
+
+**Contiguous router products.** At 2048 the 64 active workers each make two passes of 4 × 8 × 72 HiFi4 matmuls, 218.45 µs at 64 cycles per tile vs 1494.69 µs measured with one copy. Moving the repeated 604 MB on chip may already dominate. Issue eight K steps per call with the same partial registers and plane order, targeting 80–200 µs per visit at 2048 and 20–60 µs at 128. Estimate .045 agent h plus .02 device h. At e055f7dd3ac all 16 cache tests and all four TRISC1 loader checks passed.

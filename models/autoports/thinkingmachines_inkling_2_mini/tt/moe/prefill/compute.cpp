@@ -152,9 +152,26 @@ void kernel_main() {
 #endif
         for (uint32_t col = 0; col < router_columns; ++col) {
             reconfig_data_format<SrcOrder::Reverse>(router_input, router_weights);
+#ifdef INK_MOE_ROUTER_BLOCK
+            // Eight consecutive K tiles of one plane contribute to one
+            // destination, with the same order and signs as project_router.
+            static_assert(router_burst == 8 && INK_ROUTE_PLANES == 8);
+            matmul_block_init<true>(router_input, router_weights, 0, 1, 1, 8);
+            tile_regs_acquire();
+            DataflowBuffer bank(router_weights);
+            for (uint32_t p = 0; p < 8; ++p) {
+                for (uint32_t k = 0; k < 72; k += 8) {
+                    bank.wait_front(8);
+                    matmul_block_k<true>(router_input, router_weights, k, 0, p / 2, 0, 1, 1, 8, 8, 1);
+                    bank.pop_front(8);
+                }
+            }
+            merge_router_groups();
+#else
             matmul_block_init(router_input, router_weights);
             tile_regs_acquire();
             project_router<router_input, router_weights, router_burst>();
+#endif
 #ifdef INK_MOE_LOW_X
             merge_input_tile<true>(0);
 #endif
