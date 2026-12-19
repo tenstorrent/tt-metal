@@ -51,9 +51,9 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_col));
         for (uint32_t t = 0; t < 32; ++t) {
             for (uint32_t fc = 0; fc < 2; ++fc) {
-                const uint32_t lo = comb_w[tile_word(t, 2 * fc)];
-                const uint32_t hi = comb_w[tile_word(t, 2 * fc + 1)];
-                const uint32_t word = lo | (hi << 16);
+                // columns 2 fc (even) and 2 fc + 1: one aligned 32-bit word of the face row
+                const uint32_t word =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(comb_w)[tile_word(t, 2 * fc) >> 1];
                 const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
                 for (uint32_t w = 0; w < 8; ++w) {
                     dst[base + w] = word;

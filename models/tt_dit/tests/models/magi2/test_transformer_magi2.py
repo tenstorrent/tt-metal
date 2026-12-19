@@ -870,7 +870,13 @@ def test_mhc_speed(mesh_device):
         out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
         return [out, *mhc_fincoef(pend, consts)]
 
+    def post_only():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        ttnn.deallocate(pend.part)
+        return [out]
+
     cases = {
+        "post_stats": post_only,
         "post_stats+fincoef": post,
         "mix_sk": lambda: mhc_mix_sk(xs, hps, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
                                      tm.SINKHORN_CORES),

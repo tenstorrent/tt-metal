@@ -38,28 +38,36 @@ namespace ckernel::sfpu {
 // OA / OA + 1, 7 = the h_post tile; out_OA -> slot OA, out_OA+1 -> slot OA + 1 (after both read the 4 x)
 template <int OA>
 inline void mhc_post_mix_sfpu() {
+    // The dest pointer walks the 4-row groups (rows 4g .. 4g + 3: base entries 0, 2, 4, 6 of faces 0 / 2); every
+    // operand is at a constant offset from it (immediate SFPLOAD / SFPSTORE addresses): the group's entries
+    // {0, 1, 8, 9} (column parity x column face) of the stream tiles, and the same entries of a compact coefficient
+    // tile hold coefficients 0 .. 3 of those rows.
     constexpr int PT = 32;
     constexpr int Y = 4 * PT, CA = 5 * PT, CB = 6 * PT, P = 7 * PT;
     constexpr int PA = (OA & 1) + 8 * (OA >> 1), PB = ((OA + 1) & 1) + 8 * ((OA + 1) >> 1);
 #pragma GCC unroll 1
-    for (int g = 0; g < 8; g++) {
-        const int base = 16 * (g >> 2) + 2 * (g & 3);
+    for (int h = 0; h < 2; h++) {
+#pragma GCC unroll 1
+        for (int g = 0; g < 4; g++) {
 #pragma GCC unroll 4
-        for (int s = 0; s < 4; s++) {
-            const int p = base + 8 * (s >> 1) + (s & 1);
-            sfpi::vFloat a = sfpi::dst_reg[p] * sfpi::dst_reg[CA + base];
-            a = a + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CA + base + 1];
-            a = a + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CA + base + 8];
-            a = a + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CA + base + 9];
-            a = a + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + base + PA];
-            sfpi::vFloat b = sfpi::dst_reg[p] * sfpi::dst_reg[CB + base];
-            b = b + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CB + base + 1];
-            b = b + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CB + base + 8];
-            b = b + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CB + base + 9];
-            b = b + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + base + PB];
-            sfpi::dst_reg[OA * PT + p] = a;
-            sfpi::dst_reg[(OA + 1) * PT + p] = b;
+            for (int s = 0; s < 4; s++) {
+                const int p = 8 * (s >> 1) + (s & 1);
+                sfpi::vFloat a = sfpi::dst_reg[p] * sfpi::dst_reg[CA];
+                a = a + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CA + 1];
+                a = a + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CA + 8];
+                a = a + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CA + 9];
+                a = a + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + PA];
+                sfpi::vFloat b = sfpi::dst_reg[p] * sfpi::dst_reg[CB];
+                b = b + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CB + 1];
+                b = b + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CB + 8];
+                b = b + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CB + 9];
+                b = b + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + PB];
+                sfpi::dst_reg[OA * PT + p] = a;
+                sfpi::dst_reg[(OA + 1) * PT + p] = b;
+            }
+            sfpi::dst_reg += 2;
         }
+        sfpi::dst_reg += 8;
     }
 }
 

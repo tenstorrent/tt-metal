@@ -38,20 +38,25 @@ namespace ckernel::sfpu {
 
 // compute_mhc_mix.cpp's mhc_pre_mix_sfpu: dest 0..3 = s_0..3, 4 = the compact coefficient tile; out -> dest 0
 inline void mhc_mn_pre_mix_sfpu() {
+    // the dest pointer walks the 4-row groups, operands at constant offsets (compute_mhc_post_stats.cpp)
     constexpr int PT = 32;
     constexpr int X0 = 0, X1 = PT, X2 = 2 * PT, X3 = 3 * PT, C = 4 * PT;
 #pragma GCC unroll 1
-    for (int g = 0; g < 8; g++) {
-        const int base = 16 * (g >> 2) + 2 * (g & 3);
+    for (int h = 0; h < 2; h++) {
+#pragma GCC unroll 1
+        for (int g = 0; g < 4; g++) {
 #pragma GCC unroll 4
-        for (int s = 0; s < 4; s++) {
-            const int p = base + 8 * (s >> 1) + (s & 1);
-            sfpi::vFloat acc = sfpi::dst_reg[X0 + p] * sfpi::dst_reg[C + base];
-            acc = acc + sfpi::dst_reg[X1 + p] * sfpi::dst_reg[C + base + 1];
-            acc = acc + sfpi::dst_reg[X2 + p] * sfpi::dst_reg[C + base + 8];
-            acc = acc + sfpi::dst_reg[X3 + p] * sfpi::dst_reg[C + base + 9];
-            sfpi::dst_reg[X0 + p] = acc;
+            for (int s = 0; s < 4; s++) {
+                const int p = 8 * (s >> 1) + (s & 1);
+                sfpi::vFloat acc = sfpi::dst_reg[X0 + p] * sfpi::dst_reg[C];
+                acc = acc + sfpi::dst_reg[X1 + p] * sfpi::dst_reg[C + 1];
+                acc = acc + sfpi::dst_reg[X2 + p] * sfpi::dst_reg[C + 8];
+                acc = acc + sfpi::dst_reg[X3 + p] * sfpi::dst_reg[C + 9];
+                sfpi::dst_reg[X0 + p] = acc;
+            }
+            sfpi::dst_reg += 2;
         }
+        sfpi::dst_reg += 8;
     }
 }
 
