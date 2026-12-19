@@ -14,6 +14,12 @@
 // the CB holds the shards in this core's read order instead (slot j = shard (i + j) % R), each pushed as it lands, so
 // compute walks K blocks i, i + 1, ... as the pipe delivers them. The same kernel serves the Metal 2.0 pipe programs
 // (positional ct / rt varargs; cb_in0 = the in0 DFB's id).
+// AMM_IN0_PACE=P (host define, GCB7, DESIGN.md 2.96; with AMM_IN0_ROT or with AMM_IN0_GMC's sender): the paced gather.
+// One shard read at a time, in compute's order, and read j is issued only once this core's pipe has landed block j - P
+// (pipe_in1.cpp sets semaphore "pace" to the landed count; reads 0 .. P go at once): the gather follows the weight
+// stream through the layer instead of loading every ring core at the call's start, when the producer's writes into
+// the same cores restart (§4 GCB7-1). Every shard before j is pushed before read j waits, so a landing that needs
+// compute to drain an earlier block (a short ring) never waits on this kernel.
 // Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB).
 // Runtime args: 0 the activation's L1 address (the same on every shard core), 1 this core's ring index i,
 //               2 .. 2 + 2R: NoC x, y of ring core k (k = 0 .. R - 1), the NoC coordinates of this kernel's NoC
@@ -21,7 +27,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
-#ifdef AMM_IN0_GMC
+#if defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE)
 #include "api/semaphore.h"
 #endif
 
@@ -45,6 +51,15 @@ void kernel_main() {
     for (uint32_t k = 0; k < R; ++k) {
         landed[k] = false;
     }
+#ifdef AMM_IN0_PACE
+    static_assert(AMM_IN0_PACE >= 1, "gcb_in0: the paced gather reads at least one shard ahead");
+    Semaphore<> pace(sem::pace);
+    auto pace_wait = [&](uint32_t j) {
+        if (j > AMM_IN0_PACE) {
+            pace.wait_min(j - AMM_IN0_PACE);
+        }
+    };
+#endif
 #ifdef AMM_IN0_GMC
     // GCB6 GMC (DESIGN.md 2.88; K order, the ring one rectangle, AMM_IN0_COMMON): one ring core (the sender, common arg
     // 2R + 4: the rectangle's corner this kernel's NoC leaves from) reads shard k from owner k in K order (WIN in
@@ -86,6 +101,22 @@ void kernel_main() {
         noc_async_writes_flushed();
         riscv_wait(AMM_IN0_MCPLANT);
 #endif
+#ifdef AMM_IN0_PACE
+        for (uint32_t k = 0; k < R; ++k) {  // GCB7: one shard at a time, behind this core's landed blocks
+            pace_wait(k);
+            rd(k);
+            noc_async_read_barrier_with_trid((k % WIN) + 1);
+            const uint32_t src = base + k * shard_bytes;
+            noc_async_write_multicast(src, get_noc_multicast_addr(mx0, my0, mx1, my1, src), shard_bytes, R - 1, false);
+            noc_async_writes_flushed();  // the shard (and the previous count) leave L1 before the count word changes
+            *cnt_p = k + 1;
+            noc_semaphore_set_multicast(cnt_addr, mc_cnt, R - 1);
+            cb_push_back(cb_in0, shard_tiles);
+        }
+        noc_async_read_set_trid(0);
+        noc_async_write_barrier();
+        return;
+#endif
         for (uint32_t k = 0; k < WIN; ++k) {
             rd(k);
         }
@@ -124,6 +155,23 @@ void kernel_main() {
         noc_async_read(get_noc_addr(x, y, a_addr), base + k * shard_bytes, shard_bytes);
 #endif
     };
+#if defined(AMM_IN0_PACE) && !defined(AMM_IN0_GMC)
+    static_assert(
+#ifdef AMM_IN0_ROT
+        true,
+#else
+        false,
+#endif
+        "gcb_in0: the direct paced gather needs compute's order to be the read order (ring order)");
+    for (uint32_t j = 0; j < R; ++j) {  // GCB7: one shard at a time, behind this core's landed blocks
+        pace_wait(j);
+        issue(j);
+        noc_async_read_barrier_with_trid((j % WIN) + 1);
+        cb_push_back(cb_in0, shard_tiles);
+    }
+    noc_async_read_set_trid(0);
+    return;
+#endif
     for (uint32_t j = 0; j < WIN; ++j) {
         issue(j);
     }
