@@ -156,7 +156,8 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
 | dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
 | r7even | mesh-combine output rounded to 1+6 bits via the nearest bf16, ties to even (mqa_sfpu::round_r7_even): fixes the small-t gain defect | accuracy (defect fix) | **check PASSED** (mqa_r7e at 6be4517dda7): t=5 diag set (b1 G=4/8/32/64, b4, b16 t=5..20, b16 grid) no fails (t=5 0.99732 -> 0.99999); full case list no fails (incl. the old marginal t=6748 wo 1.00105); 168 users max abs(gain-1) 7.5e-4, wo 9.6e-4; r_b16g2 only the 2 known selection margins. **Default** (lead: into the RC; `nor7even` = old rounding) |
-| stglocal | the CCL staging (q, histograms, partial rows: 180 KB at B=16 nd=4) as a one-core landing on the CCL core instead of a program-wide landing (only the CCL core accesses it): -180 KB per MQA group core; needed for the fused B=16 build under the buckets {1,16} residents (decode_mqaf_b16g2 at 78da24a overran by 6-16 KB with 188 KB residents) | L1 | standalone check passed (mqa_stgl at ea6f01d0394: r_b16g2 with r7even and the full list, the same fails as the baseline, no new); default with the B=16 fused flip after decode_mqaf_b16g2c |
+| kring | static L1 independent of max_ctx: the 16-bit keys in an L1 ring of 16384 (32 KB; `NEMO_MQA_KL1` overrides, tests); a core owning more keys writes each score tile's 2 KB of keys to its DRAM page ([user, core] pages of KEYCAP keys, the debug layout) and round 2 / the compaction stream them back in 16 KB halves (next half in flight); the page table keeps only the core's own groups (j = g + i G), read 4 KB at a time. Spills only at B=16 G=2 past 128K per user (B=1 G=32 past 2M: never) | L1 (RC: served 1M) | opt-in 4e502dbe6e7; host: B=16 r16 1M MQA-role end 1181568 -> 935808 (fused + 249856 landings ~1185664 < top - 320 KB = 1220608), B=1 rows 1M 978816 -> 947072; not with nsplit (raises). Device: mqa_kring (default cases; KL1=1024 forced spill on r_b16g2 + b1 G=4 t=20000; t=140000 G=2 real spill), mqa_kringt (b1 / B=16, 32K / 1M, default vs kring) queued |
+| stglocal | the CCL staging (q, histograms, partial rows: 180 KB at B=16 nd=4) as a one-core landing on the CCL core instead of a program-wide landing (only the CCL core accesses it): -180 KB per MQA group core; needed for the fused B=16 build under the buckets {1,16} residents (decode_mqaf_b16g2 at 78da24a overran by 6-16 KB with 188 KB residents) | L1 | **default** since b1ea1f06514 (`nostglocal` = old): mqa_stgl at ea6f01d0394 (same fails as baseline, none new), decode_mqaf_b16g2d at 405b19bfb76 (fused B=16 + buckets 1,16), mqa_stdiag at 0596e392b7b (StepTrace: 0 stray words) |
 
 
 Selection margins at large thresholds (mqa_g2dbg, r_b16g2 at b404fa16f8f): u15 t=14660 (DRAM form = the interim path's
@@ -193,7 +194,19 @@ the fp32-select overlap / margin / gains alongside; 4042b4ff35c). The fp32-score
   exact-scale quantization and counted apart (REFLOG2).
 - DRAM cost of bf16 keys: +120 B per position per chip per layer: b1/32K +7.9 MB/chip/step (+15 us, 0.27% of the
   5.73 ms step); B=16 with all rows at 32K +126 MB (+246 us at 512 GB/s, ~1.1-1.3%); KV pool +10% bytes per token.
-- Device check: mqa_fp8a (case list + r_b16g2, REF8), timing mqa_fp8t (b1/32K land, B=16 G=2 land 4K / 32K): queued.
+- mqa_ref8 (4042b4ff35c, today's bfp8 path vs the fp8 golden; expected to fail): overlap 0.899-0.9995, gain
+  0.946-1.0098 (wo 0.946-1.0089).
+- mqa_fp8a (62723867426, fp8idx; case list + r_b16g2, 91 REF8 rows): overlap 0.996-1.0 in 86 rows; 44 / 91 pass
+  |gain - 1| < 1e-3. Device-set attention gain within 7.9e-4 on all 135 rows (the misses are selection). Misses:
+  (a) 5 rows in exact-zero tie runs (b1 t=5000 x2 overlap 0.970: 345 keys score exactly 0 and the 2048th score is 0;
+  b16 u15 t=9200 0.925: 747 zeros; u6 t=2473 0.985 / u5 t=3070 0.990, margin8 0): any split of a tie run is a valid
+  top-2048 (the reference's tie-break is implementation-defined; lead: Known limits, still scored); (b) 42 boundary
+  rows, |gain - 1| up to 4.4e-3 (1-8 keys differ). CPU, exact fp8 q / k (scratchpad emu_k16.py): the 16-bit keys
+  alone reproduce misses of that size (u5 t=4890 0.99732 / 0.99746 vs device 0.99666 / 0.99557; u1 t=3000 0.99750;
+  u12 t=7361 1.00120), bf16 wI alone up to 1.5e-3, and swapping the golden's 2048th for its 2049th key moves wo-gain
+  up to 1.1e-3. Lead: the 16-bit select is an accuracy-for-speed trade out of bounds: bound a 32-bit select + hi/lo
+  wI on CPU over the 91 rows (emu_sel32.py) and build it if most misses close.
+- Lead: fp8idx default (with prefill's side) once mqa_fp8t shows its cost and prefill's fp8idx_p1 passes.
 
 ### StepTrace marks (decode_mqaf_b16g2d)
 
