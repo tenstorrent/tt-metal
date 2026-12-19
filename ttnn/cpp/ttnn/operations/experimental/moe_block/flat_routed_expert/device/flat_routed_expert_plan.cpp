@@ -444,6 +444,9 @@ FlatRoutedExpertPlan make_plan(
                 if (k_blocks > x_rings.front()) {
                     x_rings.insert(x_rings.begin(), k_blocks);
                 }
+                if (const char* e = std::getenv("FLAT_XSLOTS"); e != nullptr && *e) {  // LAB: the x ring's blocks
+                    x_rings.assign(1, static_cast<uint32_t>(std::strtoul(e, nullptr, 10)));
+                }
                 for (uint32_t xs : x_rings) {
                     const uint32_t dst = pairs ? gu_dst(ng ? (per + 1) / 2 : np, p.hidden_tiles, xs).first
                                                : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
