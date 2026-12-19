@@ -684,6 +684,43 @@ def test_sdpa_noncausal_randn_bias(device, b, nh, s, d):
     run_sdpa_noncausal_randn_bias(device, b, nh, s, d, torch.bfloat16, ttnn.bfloat16)
 
 
+# Sk not a multiple of 32: the padded keys of the last K tile must not get a share of the softmax.
+@pytest.mark.parametrize("sq, sk", [(33, 33), (100, 100), (64, 100)])
+@pytest.mark.parametrize("mask_kind", ["causal", "zeros"])
+@pytest.mark.parametrize("scale", [None, 1.0], ids=["default_scale", "scale1"])
+def test_sdpa_mask_partial_k_tile(device, sq, sk, mask_kind, scale):
+    torch.manual_seed(0)
+    # With scale 1.0, shrink q so the scores match the default scale's range.
+    q = torch.randn(1, 2, sq, 64) * (1 / 8 if scale == 1.0 else 1)
+    k, v = torch.randn(1, 2, sk, 64), torch.randn(1, 2, sk, 64)
+    if mask_kind == "causal":
+        mask = torch.triu(torch.full((sq, sk), -math.inf), diagonal=1).reshape(1, 1, sq, sk)
+    else:
+        mask = torch.zeros(1, 1, sq, sk)
+    tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_mask = tt(mask)
+    mask_before = tt_mask.cpu().to_torch_with_padded_shape()
+    out = ttnn.transformer.scaled_dot_product_attention(
+        tt(q), tt(k), tt(v), attn_mask=tt_mask, is_causal=False, scale=scale
+    )
+    qb, kb, vb, mb = (x.bfloat16().double() for x in (q, k, v, mask))
+    ref = torch.softmax(qb @ kb.transpose(-1, -2) * (scale or 1 / math.sqrt(64)) + mb, -1) @ vb
+    err = (ttnn.to_torch(out).double() - ref).abs().max().item()
+    assert err < 0.1, err
+    # The caller's mask, padding included, is left as it was.
+    assert torch.equal(tt_mask.cpu().to_torch_with_padded_shape(), mask_before)
+
+
+# The kernel scales the mask after adding it, so a negative scale would flip the -inf padding to +inf.
+@pytest.mark.parametrize("scale", [-0.125, 0.0])
+def test_sdpa_mask_rejects_nonpositive_scale(device, scale, expect_error):
+    tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    q, k, v = (tt(torch.randn(1, 2, 33, 64)) for _ in range(3))
+    mask = tt(torch.zeros(1, 1, 33, 33))
+    with expect_error(RuntimeError, "SDPA with attn_mask requires a positive scale"):
+        ttnn.transformer.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False, scale=scale)
+
+
 @pytest.mark.parametrize("dtype", [ttnn.bfloat8_b], ids=["bfp8"])
 @pytest.mark.parametrize("q_chunk_size", [128], ids=["q128"])
 @pytest.mark.parametrize("k_chunk_size", [128], ids=["k128"])
