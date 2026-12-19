@@ -237,13 +237,19 @@ class PreviewStepCache:
                 kept.add(id(x))
             return tracer(x, tracer_blocking_execution=False), True
 
+        def head_input(x: ttnn.Tensor) -> ttnn.Tensor:
+            """The head's input as the layers read it: a trace's input buffer (x itself, allocated after a capture,
+            may be overwritten by the replay)."""
+            tracer = self._tracers.get((0, fn)) if self._trace else None
+            return tracer.inputs[0] if tracer is not None and (0, fn) in self._captured else x
+
         def free(t: ttnn.Tensor, traced: bool) -> None:
             if not traced and id(t) not in kept:
                 ttnn.deallocate(t)
 
         gate = ctx.gate(0)
         hidden, hidden_traced = layers(h, 0, fn)
-        fn_res = ttnn.subtract(hidden, h) if gate != "cache" else None
+        fn_res = ttnn.subtract(hidden, head_input(h)) if gate != "cache" else None
         free(h, False)
 
         if gate == "dynamic":
