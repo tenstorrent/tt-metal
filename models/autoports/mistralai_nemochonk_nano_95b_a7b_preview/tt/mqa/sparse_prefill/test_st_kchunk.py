@@ -33,7 +33,7 @@ def relerr(d, r):
 
 def main():
     os.environ["NEMOCHONK_PREFILL_P0_BUCKETS"] = "1"
-    os.environ["NEMOCHONK_MQA_ST_ELEMS"] = str(8 << 20)
+    os.environ.pop("NEMOCHONK_MQA_ST_ELEMS", None)  # the default row cap (32M since 02944439a60)
     os.environ[KCH] = "0"
     blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
     W = G.load_weights(blk)

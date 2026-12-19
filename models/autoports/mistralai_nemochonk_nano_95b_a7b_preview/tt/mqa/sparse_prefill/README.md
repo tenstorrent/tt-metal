@@ -106,7 +106,7 @@ the pass count (stable_rows). Measured:
   measured peak yet.
 - Default 32M elements (lead, for the RC; 2107c5dc6c6 had 64M for 10 minutes): serving headroom is 1.06 GiB after
   traces, served_diag3 died at 48M elements (old pool) and 64M's peak is unmeasured; +16-22 % only on large chunks at
-  48-64K keys. R 1024 up to Lb 32K, 640 at 48K, 512 at 64K, 256 at 128K. 64M (0 % at Lb <= 64K) to be revisited
+  48-64K keys. R <= 1024 up to Lb 32K, 672 at 48K, 512 at 64K, 256 at 128K. 64M (0 % at Lb <= 64K) to be revisited
   with the measured peaks (job after rc_served).
 
 ## Accuracy found on the way (vs the fp32 golden)
