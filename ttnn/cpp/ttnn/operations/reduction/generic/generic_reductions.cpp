@@ -428,6 +428,12 @@ static Tensor std_var_impl(
     float scalar,
     bool correction,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    // device() is dereferenced below, before the device op validates.
+    TT_FATAL(
+        input_tensor_arg.storage_type() == StorageType::DEVICE,
+        "std/var: input tensor must be on device, got storage type: {}",
+        input_tensor_arg.storage_type());
+    TT_FATAL(input_tensor_arg.is_allocated(), "std/var: input tensor is not allocated");
     ttsl::SmallVector<int> dim = reduction_common::generate_reduce_dim(input_tensor_arg, dim_arg);
     // Std/Var never pre-reduce non-H/W dims, so there is nothing for adjust_shape to compensate for.
     const ttsl::SmallVector<int> non_height_width_dims{};
@@ -589,6 +595,12 @@ Tensor non_height_width_reduce(
     bool fp32_intermediate_stages = false,
     bool fast_and_approximate_mode = false,
     float post_mul_scaler = 1.0f) {
+    // device() is dereferenced below, before the device op validates.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "reduce: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "reduce: input tensor is not allocated");
     auto memory_config = memory_config_arg.value_or(input_tensor.memory_config());
     const auto& input_shape = input_tensor.logical_shape();
     // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
@@ -643,6 +655,12 @@ Tensor reduce(
     bool fast_and_approximate_mode,
     const std::optional<Layout>& output_layout) {
     ttnn::prim::validate_reduce_op_default_tile(input_tensor_arg, reduce_op_name<reduce_type>(), "the input");
+    // INT32-with-config sum derefs device() before non_height_width_reduce's guard, so guard the entry too.
+    TT_FATAL(
+        input_tensor_arg.storage_type() == StorageType::DEVICE,
+        "reduce: input tensor must be on device, got storage type: {}",
+        input_tensor_arg.storage_type());
+    TT_FATAL(input_tensor_arg.is_allocated(), "reduce: input tensor is not allocated");
     // ttnn.mean does not support integer inputs. Remove once integer AVG is implemented.
     if constexpr (reduce_type == reduction_common::ReduceType::Mean) {
         const auto dt = input_tensor_arg.dtype();
