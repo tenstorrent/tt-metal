@@ -10,8 +10,9 @@ and owns what is around the loop:
 - ``setup(config)`` loads the plug-ins, reads the config (``ttml.training.config``), then has every component check
   itself with no device open: the mesh, the data's options (before the model is fetched), the model (its provider
   finds and checks it), the data, the batch split over the data-parallel devices, the optimizer, the loss, the run's
-  length, and the state it resumes from. Only then does it open the device and build the model, the trainer and its
-  data, and load that state. Any failure goes to ``on_setup_error`` and is re-raised.
+  length, what ranks the checkpoints ``keep_best`` keeps, and the state it resumes from. Only then does it open the
+  device and build the model, the trainer and its data, and load that state. Any failure goes to ``on_setup_error``
+  and is re-raised.
 - ``train()`` runs the trainer, which also validates before the first step and validates and saves the last
   (``sft_config``'s ``eval_on_start``, ``eval_on_end`` and ``checkpoint.save_last``). Any exception, a callback's
   included, goes to ``on_train_error`` and is re-raised; the trainer's ``on_train_end`` fires only when its run
@@ -125,6 +126,8 @@ class Training:
         check_optimizer(config.optimizer)
         sft.check(config)
         self.total_steps = run_length(config.run, examples.batches_per_epoch)
+        if checkpoints is not None:
+            checkpoints.check_ranking(config.run, bool(examples.validation), self.total_steps)
         resume = checkpoints.find_resume(self.total_steps) if checkpoints is not None else None
 
         # The device, then the run.
