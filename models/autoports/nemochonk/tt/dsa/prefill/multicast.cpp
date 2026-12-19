@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef DSA_TAIL_SIX
+#include "overlay/activation.hpp"
+#endif
 #ifdef RING_PAIRS
 #include "ring.hpp"
 #ifdef RELAY_RING
@@ -102,13 +105,27 @@ void kernel_main() {
     };
     // No registration occurs on an empty stream. A short scan without
     // the full pilot benefits from starting both projections immediately.
+#ifdef DSA_TAIL_SIX
+    auto finish_projection = [&]() {
+        // No projection data reaches the tilizer before this signal.
+        // The final registration has released both staging buffers.
+        noc_semaphore_set(words(get_semaphore(METADATA_READY)), 2);
+        constexpr auto wide = TensorAccessorArgs<DSA_OUT_ARGS>();
+        side::transfer<32, 4, 6144, 48, 51>(ya, wide, 6 + 3 * packets + READERS + 1 + 6);
+    };
+    const bool defer = relay::blocks(2 * count_pairs) > DSA_TAIL_SIX;
+#else
     const bool defer = count_pairs && start >= 262144;
+#endif
     if (!defer) {
         release();
     }
 #endif
     // No final pair exists on an empty or partial window.
     if (count_pairs == 0) {
+#ifdef DSA_TAIL_SIX
+        finish_projection();
+#endif
         return;
     }
 #ifdef RING_PAIRS
@@ -122,13 +139,16 @@ void kernel_main() {
     ring::alternate<odd>(count_pairs, shard, stream_keys, source, pt, send);
 #else
     noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
-#ifdef DSA_GATE_SIX
+#if defined(DSA_GATE_SIX) && !defined(DSA_TAIL_SIX)
     if (defer) {
         release();
     }
 #endif
 #ifdef RELAY_RING
     relay::publish(2 * count_pairs, 6 + 3 * packets, send);
+#ifdef DSA_TAIL_SIX
+    finish_projection();
+#endif
 #else
     ring::publish(count_pairs, send);
 #endif

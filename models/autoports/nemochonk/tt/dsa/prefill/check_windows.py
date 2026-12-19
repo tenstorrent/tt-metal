@@ -170,7 +170,7 @@ def check(mesh, ckpt, args):
         if six:
             from .overlay import Probe
 
-            probe = pair.stage.overlay = Probe(pair, rt, gate=args.gate_six)
+            probe = pair.stage.overlay = Probe(pair, rt, gate=args.gate_six, tail=args.tail_six)
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
         cache = kv_buffer, allocate(mesh, arena, 128), 32
@@ -331,6 +331,13 @@ def main():
     p.add_argument(
         "--paired-scatter", action="store_true", help="Check and time the two-mover baseline on the same full window"
     )
+    p.add_argument(
+        "--tail-six",
+        type=int,
+        default=0,
+        choices=(0, 16, 24, 32, 40, 48, 56, 64, 80, 96),
+        help="Start W1 this many relay blocks before the end and run W2 on retired relays",
+    )
     p.add_argument("--gate-six", action="store_true", help="Wait for the index pilot before starting projections")
     p.add_argument("--six-core", action="store_true", help="Probe two projections on idle attention workers")
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
@@ -360,6 +367,8 @@ def main():
         or DSA.long_shards
     ):
         p.error("--time-pair requires the standard T4096 adjacent projections")
+    if args.tail_six and not args.gate_six:
+        p.error("--tail-six requires --gate-six")
     if args.gate_six and not args.six_core:
         p.error("--gate-six requires --six-core")
     if args.parts and (args.rows != 384 or args.piece != 128 or not DSA.windows384 or DSA.long_shards):

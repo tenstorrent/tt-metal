@@ -1443,3 +1443,58 @@ windows. The CPU checks verified 512 placements, one million
 registration paths and 384 randomized CB schedules. This trial adds
 no production work or buffers. CPU estimate 0.08–0.15 h, actual
 0.04 h (01:15–01:17 UTC).
+
+### Staggering W1 and W2 over the final relay blocks
+
+In 1797644008 the registration gate passed the exact comparisons.
+Gross savings on prefixes 32768, 262144, 811008 and 1044480 were
+1.599, 1.355, 0.969 and 0.835 µs/query. At the two longest points,
+adding both projections during the main scan cost 0.885 and 1.025
+µs/query. Deferring both until the last scan would leave too little
+time. The pair took 3.42 µs/query on six workers. Across the eight
+layers of 1797639473 at 811008, from the last scan to the last index
+arrival was 1.55–2.58 µs/query (mean 1.94). KV and return added
+1.12 and 0.26 on average.
+
+The isolated probe `--six-core --gate-six --tail-six 40` keeps W1
+on the spare workers and runs W2 on the six retired relays. W1 starts
+40 relay blocks before the end. Each block contains up to 16 pages
+of 32 keys. The 48 measured layer/shard means give this trigger
+0.83 µs/query lead on average. Streams of at most 40 blocks release
+immediately. W2 starts after the last payload and notification
+barriers, final block credits and all table restore acknowledgements.
+For an empty stream both releases are immediate. BRISC advances the
+local metadata word from 1 to 2 to release NCRISC. NCRISC accepts
+either value at entry. The two projection inputs stay blocked until
+release. Four fresh FIFO counters reuse the loader allocations for
+SUMS, SOURCE_RM, SOURCE_TILES and IDS with no increase in CB storage.
+No attention worker depends on either projection.
+
+The pair adds 526848 DRAM bytes/query/chip, a 1.029 µs/query
+floor at 512 GB/s. Apportioning the measured duration by tile count
+gives 2.37 for W1 and 1.05 for W2. Subtracting the lead leaves
+about 1.54 for W1, close to the smallest final selection interval.
+If scan interference scales with the time that W1 is active during
+scan, and interference during selection is negligible, residual
+cost is 0.215/0.249 and gross savings are 1.639/1.611. With seven
+overlapped pairs per eight windows, entry/exit allowances of
+2 × 0.985 + 5 × 0.65 and adjacent savings of 0.373/0.322, the
+projected incremental gains over the adjacent schedule are
+1.68/1.78 ms per 4096 rows per layer. This is a narrow margin.
+Concurrent DRAM traffic, loader skew, the single 32-tile W2 input
+FIFO and early KV reads may consume it.
+
+Replay 1797644008 with `--mask-pairs` before the check name and
+`--tail-six 40` next to `--gate-six`. Require identical projections,
+residuals, normalized input, updates and cache bytes. Compare the
+sum of input and output projection times minus the concurrent
+slowdown against 1.6 µs/query before trying neighboring windows.
+The standalone probe remains the original sequential projection pair.
+
+CPU validation included 512 layouts for each of the original,
+registration and split schedules, a million gate paths, 384
+randomized projection schedules and 384 schedules of the loader
+kernels with mocked network and math calls. These covered no keys,
+partial groups, both sides of the 40-block boundary and 16384 pairs.
+Device correctness and speed remain unverified. Estimated 0.30 h,
+actual 0.17 h (01:34–01:45 UTC).

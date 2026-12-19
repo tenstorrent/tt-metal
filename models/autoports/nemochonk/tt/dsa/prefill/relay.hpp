@@ -35,6 +35,14 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
     uint32_t tiles = 0, credits = 0, payload = 0, signals = 0;
 #endif
     for (uint32_t block = 0; block < groups; ++block) {
+#ifdef DSA_TAIL_SIX
+        // Streams of at most DSA_TAIL_SIX groups already signalled on entry.
+        if (block && block + DSA_TAIL_SIX == groups) {
+            const auto xy = get_arg_val<uint32_t>(peer_arg + READERS);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(REGISTER)), 1);
+            noc_async_atomic_barrier();
+        }
+#endif
         const auto left = total - block * READERS;
         const auto n = left < READERS ? left : READERS;
 #ifdef SCAN_EVENTS

@@ -3,11 +3,17 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#ifdef DSA_TAIL_SIX
+#include "overlay/matrix.hpp"
+#endif
 
 void kernel_main() {
     using namespace pf;
 #if defined(DUAL_RING) && !defined(STRIPED_PAGES)
     compute_kernel_hw_startup(EVEN_RM, EVEN_TILES);
+#elif defined(DSA_TAIL_SIX)
+    // Both phases use the same full 32x32 BF16 format on both sources.
+    compute_kernel_hw_startup<SrcOrder::Reverse>(48, 49, 50);
 #else
     compute_kernel_hw_startup(SOURCE_RM, SOURCE_TILES);
 #endif
@@ -54,4 +60,7 @@ void kernel_main() {
         tilize_uninit(SOURCE_RM, SOURCE_TILES);
 #endif
     }
+#ifdef DSA_TAIL_SIX
+    side::project<32, 4, 8, 48, 49, 50, 51>();
+#endif
 }

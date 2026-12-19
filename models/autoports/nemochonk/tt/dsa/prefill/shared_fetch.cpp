@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef DSA_TAIL_SIX
+#include "overlay/weight.hpp"
+#endif
 
 // Feed one compute kernel on the loader. Every query group on this shard
 // consumes those same tiles in the original bank order.
@@ -14,7 +17,12 @@ void kernel_main() {
     const auto pt = get_write_ptr(TEMP) + 8192;
     // BRISC adjusts the active row count and reads the table before
     // publishing. Even a zero-count dispatch signals this semaphore.
+#ifdef DSA_TAIL_SIX
+    // With no shared keys BRISC can already be at the second phase.
+    noc_semaphore_wait_min(words(get_semaphore(METADATA_READY)), 1);
+#else
     noc_semaphore_wait(words(get_semaphore(METADATA_READY)), 1);
+#endif
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
     const auto stream = shared_stream(start, valid_rows(meta), shard);
@@ -42,4 +50,9 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(SOURCE_RM, n / 8);
     }
+#ifdef DSA_TAIL_SIX
+    noc_semaphore_wait(words(get_semaphore(METADATA_READY)), 2);
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    side::read_pass<288, 128, 8, 49>(get_write_ptr(49), 6 + 3 * get_arg_val<uint32_t>(5) + READERS + 1);
+#endif
 }

@@ -15,7 +15,9 @@ from ..stage import allocate
 class Overlay:
     """Independent W1 for the next window and W2 for the previous window."""
 
-    def __init__(self, pair, tensors, *, gate=False):
+    def __init__(self, pair, tensors, *, gate=False, tail=0):
+        assert not tail or (gate and 0 < tail <= 96)
+        self.tail = tail
         self.gate = gate
         self.pair = pair
         self.tensors = tensors
@@ -44,13 +46,19 @@ class Overlay:
         assert all(t.layout == ttnn.ROW_MAJOR_LAYOUT for t in self.tensors)
         io_args = args[0] + args[2] + args[3]
         read, write = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        self.wide_args = args[0]
+        self.mixed_args = args[3]
+        self.loader_args = []
         stripes = []
         for i, c in enumerate(spare):
             schedule = [(j % 8, j // 8) for j in range(i, 24, 6)]
             assigned = [self.pair.decode.logical_stripe(3 * b + r) for b, r in schedule]
             stripes.extend(assigned)
-            read[c.x][c.y] = [i, weights.buffer_address(), *(vc[slot] for slot in schedule)]
-            write[c.x][c.y] = [*addresses, *assigned]
+            r_args = [i, weights.buffer_address(), *(vc[slot] for slot in schedule)]
+            w_args = [*addresses, *assigned]
+            read[c.x][c.y] = r_args
+            write[c.x][c.y] = w_args
+            self.loader_args.append(r_args + w_args)
         assert sorted(stripes) == list(range(24))
 
         def kernel(name, cfg, rt, ct=()):
@@ -60,7 +68,8 @@ class Overlay:
                 compile_time_args=list(ct),
                 runtime_args=rt,
                 config=cfg,
-                defines=[("DSA_GATE_SIX", "12")] if self.gate and not standalone and name != "compute" else [],
+                defines=([("DSA_GATE_SIX", "12")] if self.gate and not standalone and name != "compute" else [])
+                + ([("DSA_LOADER_DOWN", "1")] if self.tail and not standalone else []),
             )
 
         config = ttnn.ComputeConfigDescriptor(
@@ -77,11 +86,11 @@ class Overlay:
 
 
 class Probe(Overlay):
-    def __init__(self, pair, rt, *, gate=False):
+    def __init__(self, pair, rt, *, gate=False, tail=0):
         self.rt = rt
         mesh = pair.mesh
         x, nx, up, mixed, down = buffers = [allocate(mesh, 512, n) for n in (3072, 3072, 2304, 1024, 3072)]
-        super().__init__(pair, buffers, gate=gate)
+        super().__init__(pair, buffers, gate=gate, tail=tail)
         for t in (x, nx, mixed):
             rt.put(t, torch.randn(512, t.shape[-1], dtype=torch.bfloat16))
         self.reference = [allocate(mesh, 512, n) for n in (2304, 3072)]

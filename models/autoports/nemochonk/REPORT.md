@@ -1,4 +1,4 @@
-Current item: Bound DSA projection savings with isolated work omissions during GPQA-10 | Started 2026-12-19T01:43:30Z | Next: Time exact attention alternatives and audit both short evals | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Test attention projection handoff from the six retiring index relays | Started 2026-12-19T01:45:44Z | Next: Check GPQA response flags and estimate GPQA-198 run time | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1514,3 +1514,13 @@ Test all four credit slots on both BF16 stripes in 384 and 512
 rows. The 384-row device trial restores unaltered projection,
 update and residual tensors after the diagnostic. All modified
 computations are isolated after the normal correctness suite.
+
+01:45 UTC. Split worker schedule for long-context attention.
+CPU study and implementation .17 h vs .30 h planned, allow .03 h
+hardware. W1 on spare cores starts 40 blocks before the end of
+the relay. Each of the six loaders begins W2 after draining. At
+P811008/1044480 expect 1.639/1.611 µs gross per token before
+integration overhead. Require >1.6 for both and full exactness.
+See tt/dsa/prefill/MULTICAST.md. The earlier diagnostic added
+arguments to the same parser, so the new argument and
+guards were merged with the existing checks by hand.
