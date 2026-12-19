@@ -206,6 +206,25 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[key], case)
             self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
 
+    def test_triple_queue(self):
+        from pathlib import Path
+        from runpy import run_path
+
+        from .read_channels import available, triple_schedules
+
+        lane_order = run_path(str(Path(__file__).parent / "moe/prompt/pipeline_cases.py"))["lane_order"]
+        cases = triple_schedules()
+        self.assertEqual(cases["front_peer"], cases["front_peer_repeat"])
+        self.assertEqual(cases["triple_same"], dict(cases["front_peer"], triple_queue=1))
+        self.assertEqual(cases["triple_ahead"], dict(cases["front_peer"], triple_queue=2))
+        self.assertEqual(cases["triple_high"], dict(cases["front_peer"], triple_queue=3))
+        self.assertEqual(cases["triple_join"], dict(cases["half_join"], triple_queue=2))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+        experts = [3, 4, 5, 3, 4, 5]
+        self.assertEqual(lane_order(experts, 96, slots=3), (list(range(6)), 3))
+        self.assertEqual(lane_order(experts, 96, slots=2), (list(range(6)), 0))
+
     def test_half_transport(self):
         from .read_channels import available, half_schedules
 

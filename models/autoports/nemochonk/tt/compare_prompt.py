@@ -177,6 +177,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import column_schedules
 
             p.expert_schedules = column_schedules()
+        elif hidden == "triple":
+            from .read_channels import triple_schedules
+
+            p.expert_schedules = triple_schedules()
         elif hidden == "half":
             from .read_channels import half_schedules
 

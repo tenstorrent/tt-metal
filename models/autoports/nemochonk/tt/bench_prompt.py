@@ -419,6 +419,7 @@ def main():
             "tiler",
             "residual",
             "half",
+            "triple",
             "columns",
         ),
         const="base",

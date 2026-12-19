@@ -270,6 +270,25 @@ def half_schedules():
     }
 
 
+def triple_schedules():
+    controls = half_schedules()
+    base = controls["front_peer"]
+    join = controls["half_join"]
+    return {
+        "front_mix16": controls["front_mix16"],
+        "front_peer": base,
+        "triple_same": dict(base, triple_queue=1),
+        "triple_ahead": dict(base, triple_queue=2),
+        "triple_high": dict(base, triple_queue=3),
+        "triple_lead": dict(controls["front_peer16"], triple_queue=2),
+        "triple_pair": dict(base, lane_tilers=(16, 2), triple_queue=2),
+        "half_join": join,
+        "triple_join": dict(join, triple_queue=2),
+        "triple_join_high": dict(join, triple_queue=3),
+        "front_peer_repeat": base.copy(),
+    }
+
+
 def residual_schedules():
     fast = replica_schedules()["front_mix16"]
     pair = dict(peer_schedules()["front_peer"], lane_tilers=(16, 2), early_odd=16)
@@ -384,5 +403,6 @@ def available():
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),
+        **triple_schedules(),
         **split_expansion_schedules(),
     }

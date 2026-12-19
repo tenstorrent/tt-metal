@@ -54,7 +54,10 @@ void kernel_main() {
     }
 #endif
     constexpr uint32_t k = get_compile_time_arg_val(0);
-#ifdef NEMO_COMPACT_DMA
+#ifdef NEMO_TRIPLE_QUEUE
+    static_assert(get_compile_time_arg_val(2) == 4096 && MOE_GROUP == 32 && NEMO_DUAL_EXPERT);
+    constexpr uint32_t high_pages = 96;
+#elif defined(NEMO_COMPACT_DMA)
     static_assert(get_compile_time_arg_val(2) == 128 && MOE_GROUP == 32);
     constexpr uint32_t high_pages = 96;
 #elif defined(NEMO_DUAL_EXPERT)

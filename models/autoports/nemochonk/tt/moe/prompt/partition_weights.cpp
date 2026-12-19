@@ -11,6 +11,9 @@
 #error "Peer reads need a dedicated dual-plane reader"
 #endif
 #include "peer_reads.hpp"
+#ifdef NEMO_TRIPLE_QUEUE
+#include "triple_queue.hpp"
+#endif
 #endif
 #ifdef NEMO_PLANE_ISSUE
 #if !defined(NEMO_DUAL_EXPERT) || defined(NEMO_READER_STORE) || NEMO_ROW_GATHER == 4
@@ -114,7 +117,11 @@ void kernel_main() {
 #elif defined(NEMO_LANE_REUSE)
     static_assert(NEMO_LANE_PLAN == 3 && banks == 1 && stride == 34);
     const auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
+#ifdef NEMO_TRIPLE_QUEUE
+    uint32_t last[3] = {512, 512, 512};
+#else
     uint32_t last[2] = {512, 512};
+#endif
 #ifdef NEMO_WEIGHT_STALLS
     uint32_t hits = 0;
 #endif
@@ -198,8 +205,13 @@ void kernel_main() {
 #endif
 #if defined(NEMO_SLOT_REUSE) || defined(NEMO_LANE_REUSE)
         const uint32_t id = records[order[g]];
+#ifdef NEMO_TRIPLE_QUEUE
+        const bool fetch = last[i % 3] != id;
+        last[i % 3] = id;
+#else
         const bool fetch = last[i & 1] != id;
         last[i & 1] = id;
+#endif
 #if defined(NEMO_LANE_REUSE) && defined(NEMO_WEIGHT_STALLS)
         hits += !fetch;
 #endif
@@ -216,7 +228,9 @@ void kernel_main() {
         // CB1 aliases the first 72 BF16 pages during projection. Three
         // compact slots cover them without padding. Two slots need
         // 128 pages each, of which only 96 are fetched and unpacked.
-#ifdef NEMO_PLANE_ISSUE
+#ifdef NEMO_TRIPLE_QUEUE
+        triple_queue::submit(i, src, fetch, peers, waits);
+#elif defined(NEMO_PLANE_ISSUE)
         plane_dma::submit(i, src, fetch, waits);
 #else
         cb_reserve_back(1, 128);
@@ -272,6 +286,9 @@ void kernel_main() {
         waits.charge(2);
 #endif
     }
+#ifdef NEMO_TRIPLE_QUEUE
+    triple_queue::finish(groups, peers, waits);
+#endif
 #ifdef NEMO_WEIGHT_LEAD
     // No tail weight reservation is needed to serve the final request.
     assist_prior(groups);

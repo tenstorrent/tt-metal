@@ -107,7 +107,14 @@ constexpr uint32_t stripe_bytes = 6 * 2048;
 inline uint32_t replica_offset(uint32_t row) { return (row % 256 / 32) * stripe_bytes; }
 inline uint32_t replica_base(uint32_t half) {
     if constexpr (role == 32) {
+#ifdef NEMO_TRIPLE_QUEUE
+        // Both replicas fit the 3 x 32-tile CB0 before routing.
+        // CB22 is independent throughout this first phase.
+        static_assert(16 * stripe_bytes == 3 * 32 * 2048);
+        return get_write_ptr(0) + half * 8 * stripe_bytes;
+#else
         return half ? get_write_ptr(0) + 32768 : get_write_ptr(23);
+#endif
     }
     return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 * half));
 }

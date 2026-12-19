@@ -96,6 +96,7 @@ class Prompt:
     lane_drain = 0
     peer_reads = ()
     stream_groups = ()
+    triple_queue = 0
     lane_tilers = ()
     residual_stream = 0
     peer_guard = False
@@ -204,6 +205,7 @@ class Prompt:
             "lane_drain",
             "peer_reads",
             "stream_groups",
+            "triple_queue",
             "lane_tilers",
             "residual_stream",
             "half_transport",
@@ -549,6 +551,13 @@ class Prompt:
         if self.peer_reads:
             up, down, fence = self.peer_reads
             assert up in (0, 2, 3, 4) and down in (0, 2, 3, 4) and up + down and fence in (1, 2)
+        if self.triple_queue:
+            assert self.triple_queue in (1, 2, 3) and self.lane_reuse == 96
+            assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
+            assert self.front_replica == 1 and self.front_half and self.expanded_l1 and self.tilize_latent
+            assert not (self.stream_groups or self.group_batch or self.push_w1 or self.lane_drain)
+            assert not (self.reader_store or self.overlap_scatter or self.short_dma or self.pair_columns)
+            assert not (Pipeline.async_notify or Pipeline.read_mode)
         if self.stream_groups:
             assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
             assert self.lane_reuse == 96 and not (self.group_batch or self.push_w1 or self.overlap_scatter)

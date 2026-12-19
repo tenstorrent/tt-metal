@@ -224,7 +224,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
         ]:
             if index == 1 and layer.dual:
-                cbs.extend(dual_weights(workers, True, compact=bool(full.short_dma), slots=max(3, full.short_route)))
+                compact = bool(full.short_dma or full.triple_queue)
+                cbs.extend(dual_weights(workers, True, compact=compact, slots=max(3, full.short_route)))
                 continue
             cbs.append(
                 ttnn.CBDescriptor(
@@ -264,6 +265,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             slots = max(2, Pipeline.w1_lag) if k == 24 else 2
+            if k == 24 and full and full.triple_queue:
+                slots = 3
             if k == 24 and full and full.feed:
                 slots = full.feed
             if k == 24 and 1 <= Pipeline.latent_push <= 4:
@@ -298,7 +301,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     # of one stripe in each of CB23 and high CB0.
                     assert slots == 2 and full.tilize_latent and full.dram_reorder == 3 and rows == 4096
                     columns = [(32768, [25, 28]), (98304, [23])]
-                for nbytes, indices in (*columns, (slots * 65536, [22, 0])):
+                if full.triple_queue:
+                    # Three CB0 inputs equal the two 256-row replicas.
+                    # Only the router needs concurrent storage (4224 B).
+                    # CB28 streams one tile at a time before CB25 uses
+                    # this same region two four-page groups at a time.
+                    assert full.front_replica and full.lane_plan == 3 and rows == 4096
+                    columns = [(16384, [25, 28]), (4224, [22]), (196608, [23, 0])]
+                else:
+                    columns.append((slots * 65536, [22, 0]))
+                for nbytes, indices in columns:
                     cbs.append(
                         ttnn.CBDescriptor(
                             core_ranges=active,
@@ -610,6 +622,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
+        if full and full.triple_queue:
+            assert len(movers) == 1 and layer.dual and split and lane_plan == 3
+            for op in kernels[-3:]:
+                op.defines = [*op.defines, ("NEMO_TRIPLE_QUEUE", str(full.triple_queue))]
         if full and full.pair_columns & (1 if k == 24 else 2):
             assert len(movers) == 1 and full.gate_readers == 2
             for op in kernels[-3:]:
@@ -665,6 +681,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         ct = [rows, burst, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()]
         reader = kernel("lane_tiler_read.cpp", extra, ttnn.ReaderConfigDescriptor(), ct, rd, group_rows=m)
         reader.defines = [*reader.defines, *plan_flags, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
+        if full.triple_queue:
+            reader.defines = [*reader.defines, ("NEMO_TRIPLE_QUEUE", str(full.triple_queue))]
         writer = kernel("lane_tiler_write.cpp", extra, ttnn.WriterConfigDescriptor(), [window], wr)
         kernels.extend([reader, writer, kernel("lane_tiler_compute.cpp", extra, compute(), [], [])])
     if readback is not None:

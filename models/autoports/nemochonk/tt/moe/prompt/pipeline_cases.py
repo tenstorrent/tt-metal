@@ -75,6 +75,16 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"triple-{base}-{name}": (dict(settings, triple_queue=mode), 2, 128)
+            for base, settings in (
+                ("peer", replica),
+                ("lead", dict(replica, early_odd=16)),
+                ("join", dict(replica, early_odd=16, half_transport=3, norm_prefix=64, split_expand=2)),
+                ("pair", dict(replica, lane_tilers=(16, 2))),
+            )
+            for name, mode in (("base", 0), ("same", 1), ("ahead", 2), ("high", 3))
+        },
+        **{
             f"half-{base}-{name}": (dict(settings, **opts), 2, 128)
             for base, settings in (
                 ("peer", replica),
@@ -414,15 +424,16 @@ def peer_orders(producers, consumers, limit, guard=False):
     return result
 
 
-def lane_order(experts, lookahead, drain=0):
+def lane_order(experts, lookahead, drain=0, slots=2):
     """Search unconsumed records directly, without the firmware's link table."""
     pending = list(range(len(experts)))
-    previous = [None, None]
+    assert slots in (2, 3)
+    previous = [None] * slots
     order = []
     hits = 0
     while pending:
         i = len(order)
-        slot = i % 2
+        slot = i % slots
         first = pending[0]
         remaining = max(0, len(experts) - (8 if drain else 64) - first)
         window = min(lookahead, remaining)
@@ -456,7 +467,7 @@ def preferred_lanes(groups, skew):
     return lanes
 
 
-def reuse_hits(ids, lookahead, bias, skew=0, drain=0):
+def reuse_hits(ids, lookahead, bias, skew=0, drain=0, slots=2):
     """Rebuild the three lists from the actual router choices in creation order."""
     lanes = [[], [], []]
     counts = [0] * 512
@@ -471,4 +482,4 @@ def reuse_hits(ids, lookahead, bias, skew=0, drain=0):
         for i, e in enumerate(groups):
             phase = i % (3 * bias + 1) if bias else i
             lanes[phase % 3].append(e)
-    return [lane_order(lane, lookahead, drain)[1] for lane in lanes]
+    return [lane_order(lane, lookahead, drain, slots)[1] for lane in lanes]

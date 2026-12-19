@@ -225,7 +225,12 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 print("tiler us/group credit, wait, issue, fence, notify, drain", costs.mean(0).tolist(), flush=True)
             if prompt.lane_reuse:
                 hits = pipeline_cases.reuse_hits(
-                    ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane, prompt.lane_drain
+                    ids.flatten().tolist(),
+                    prompt.lane_reuse,
+                    prompt.lane_bias,
+                    prompt.prefer_lane,
+                    prompt.lane_drain,
+                    3 if prompt.triple_queue else 2,
                 )
                 actual = ticks[:, 64:112, 31].reshape(len(ticks), 2, 8, 3)
                 assert (actual == torch.tensor(hits)).all(), (actual, hits)

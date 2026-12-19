@@ -33,13 +33,22 @@ inline void plan(uint32_t lane, uint32_t groups, List records, Scratch order) {
         next[i - 1] = head[e];
         head[e] = i - 1;
     }
+#ifdef NEMO_TRIPLE_QUEUE
+    uint32_t last[3] = {512, 512, 512};
+#else
     uint32_t last[2] = {512, 512};
+#endif
     uint32_t first = 0, p = 1;
     const uint32_t stop = groups > tail ? groups - tail : 0;
     for (uint32_t i = 0; i < groups; ++i) {
         const uint32_t remaining = first < stop ? stop - first : 0;
         const uint32_t window = remaining < lookahead ? remaining : lookahead;
-        const uint32_t prev = last[i & 1];
+#ifdef NEMO_TRIPLE_QUEUE
+        const uint32_t slot = i % 3;
+#else
+        const uint32_t slot = i & 1;
+#endif
+        const uint32_t prev = last[slot];
         const uint32_t candidate = prev < 512 ? head[prev] : groups;
         // A cache hit may pull a much later result ahead of the next
         // weighted sum. Contract this displacement independently of
@@ -51,7 +60,7 @@ inline void plan(uint32_t lane, uint32_t groups, List records, Scratch order) {
         const uint32_t offset = (pick + 1) * stride;
         const uint32_t expert = records[offset];
         order[i] = offset;
-        last[i & 1] = expert;
+        last[slot] = expert;
         head[expert] = next[pick];
         next[pick] = 0;
         if (pick == first) {
