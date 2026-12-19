@@ -50,6 +50,7 @@ TRANSITIONS = {
     },
 }
 for _base in ("mixed12", "split24"):
+    TRANSITIONS[_base + "_first"] = (*TRANSITIONS[_base], "INK_ORDERED_EXPERTS_6")
     TRANSITIONS[_base + "_ordered"] = (*TRANSITIONS[_base], "INK_ORDERED_EXPERTS_12")
 
 

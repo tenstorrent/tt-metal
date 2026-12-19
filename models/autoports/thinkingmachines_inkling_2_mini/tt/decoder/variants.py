@@ -40,6 +40,7 @@ VARIANTS = (
     "INK_MOE_GROUP",
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
+    "INK_ORDERED_EXPERTS_6",
     "INK_ORDERED_EXPERTS_12",
     "INK_MOE_FOLD",
     "INK_WIDE_FOLD_DOWN",
@@ -295,9 +296,12 @@ def expert_schedule(variant):
     return tuple(k for k in variant if k not in skip)
 
 
+ORDERED_BANKS = {"INK_ORDERED_EXPERTS_6": 6, "INK_ORDERED_EXPERTS_12": 12}
+
+
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
-    if "INK_ORDERED_EXPERTS_12" in variant and rows == 1 and "INK_MOE_SINGLE" not in variant:
+    if ORDERED_BANKS.keys() & set(variant) and rows == 1 and "INK_MOE_SINGLE" not in variant:
         raise ValueError("Ordered single-row experts require the single-row dataflow")
     variant = expert_schedule(variant)
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
@@ -571,17 +575,21 @@ def visit_schedule(variant, visit):
         variant = tuple(k for k in variant if k != "INK_POST_RESIDENT")
         if visit >= paired_visits(variant):
             variant += late
-    if "INK_ORDERED_EXPERTS_12" in variant:
+    ordered = ORDERED_BANKS.keys() & set(variant)
+    if ordered:
+        if len(ordered) != 1:
+            raise ValueError("Choose exactly one ordered expert boundary")
+        limit = ORDERED_BANKS[next(iter(ordered))]
         if (
             not {"INK_MOE_FOLD", "INK_PROMPT_SLOTS"}.issubset(variant)
             or paired_visits(variant) < 24
             or ("INK_BYTE_KV" in variant and expanded_prefix(variant) != 12)
         ):
             raise ValueError("Ordered experts require two initial expanded banks and folded later banks")
-        # Keep original reduction order through the first two KV banks.
-        drop = {"INK_ORDERED_EXPERTS_12"}
+        # Limit changes to a whole number of six-visit banks.
+        drop = ordered
         restore = ()
-        if visit < 12:
+        if visit < limit:
             drop.update(
                 ("INK_MOE_FOLD", "INK_WIDE_FOLD_DOWN", "INK_WIDE_FOLD_DUO", "INK_MOE_ROWSEND", "INK_MOE_ALL_ACT")
             )

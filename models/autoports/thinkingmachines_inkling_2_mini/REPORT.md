@@ -1,4 +1,4 @@
-Current item: attribute prefill time by six-visit bank and verify long device clocks | started 2026-12-19 03:44:08 UTC | next: compare the router variants and ordered reductions on the 32K teacher | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: measure ordered expert arithmetic at six and twelve visits | started 2026-12-19 03:51:22 UTC | next: compare routing, prefix accuracy and serving cost of the shortlist | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2544,3 +2544,29 @@ Uninstrumented 2.301521 s, 1.921% useful FPU utilization. The second replay took
 **Supplementary stage timing.** At 1M, the old unpaired full-attention slope predicts 2.62 s for one 2048-row visit, close to a 32-bit rollover at 1.35 GHz. The paired path measured 337.912/350.359 ms at 1048064+512 for expanded/compact at cdbda1243d0, projecting ~1.4 s per visit. Preserve all timestamp checks, record upper bits in spare words of the existing 32-byte marker and verify each modular delta with the full clock. Use the same stage records to locate the slowest bank, separating global and sliding attention. No extra kernel or write transaction, and no change to the timed path. Estimate .055 h implementation and .015 h for host fault tests. The next real-history profile is the validation run.
 
 **Marker checks.** Three host tests passed in .006 s. They covered an ordinary rollover, corruption of each of the five fields on the third chip, unsupported intervals, full-bank attribution, repeated records and a missing operation. Elapsed .014 h through implementation and local checks. Shift per-visit times into eight six-visit groups and separate global and sliding-window traffic. The packed attention fallback remains under test. At 7032d04c2fa the pre-fix folded path changed 13652 out of 13824 stripe words on every chip at visit 18. This precedes QKV, consistent with the controller replay fix in 065a1c2da10. Its regression is queued.
+
+### Folded expert arithmetic and signed router at 26bf70c7d4a
+
+Seven cases, both fixtures, .084 device h. Each entry reports KL mean, p95 and percent top-1 against FP32. The changed sets column identifies the first changed visit and input. The token set for each SWE completion consists of the 67 model-written tokens. The mixed schedule is 12 expanded, 24 compact, 12 plain. Split uses 24 expanded, 24 plain.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| mixed12 | 0.00045965 / 0.00044041 / 100.00 | 0.00033972 / 0.00015663 / 100.00 | 79 at 36,8 | 0.004885 / 0.00061406 / 99.62 | 1.4304e-07 / 8.7047e-07 / 100.00 | 125 at 36,8 |
+| split | 0.001331 / 0.0023045 / 99.64 | 0.00072773 / 0.0011038 / 99.77 | 346 at 24,346 | 0.041287 / 0.047292 / 96.90 | 8.5891e-06 / 2.0498e-05 / 100.00 | 1157 at 24,387 |
+| mixed12_router | 0.00046952 / 0.00051564 / 100.00 | 0.00035119 / 0.00033397 / 100.00 | 122 at 26,293 | 0.14462 / 0.52023 / 90.53 | 0.00014772 / 0.00059929 / 100.00 | 6821 at 10,149 |
+| split24_router | 0.0012864 / 0.0029974 / 99.64 | 0.0007792 / 0.0014995 / 99.77 | 372 at 24,346 | 0.15206 / 0.59121 / 90.53 | 0.0001544 / 0.00062463 / 100.00 | 6883 at 10,149 |
+| mixed12_scaled | 0.00049637 / 0.00054483 / 100.00 | 0.00035057 / 0.00033723 / 100.00 | 116 at 26,293 | 0.14488 / 0.52038 / 90.71 | 0.00014645 / 0.00060533 / 100.00 | 6822 at 10,149 |
+| mixed12_scaled_router | 0.0004703 / 0.00051409 / 100.00 | 0.00035241 / 0.00035475 / 100.00 | 117 at 26,293 | 0.0058708 / 0.0092491 / 99.06 | 9.6146e-07 / 3.935e-06 / 100.00 | 424 at 25,712 |
+| split24_scaled_router | 0.0011048 / 0.0027741 / 99.10 | 0.00052491 / 0.0011549 / 99.08 | 393 at 24,95 | 0.041552 / 0.046529 / 96.81 | 7.0633e-06 / 1.4887e-05 / 100.00 | 1150 at 24,387 |
+
+With ordinary BF16 projection weights, flipping only the router signs changes the last selected expert at visit 10 and input 149. Scaling QKV alone gives the same failure. Doing both moves the first changed set to visit 25 in the mixed layout. Prompt-wide top-1 recovers from 90.71% to 99.06%. All seven agree with FP32 on the 67 generated top choices, so this smaller population alone cannot distinguish these changes. Test the joint change on real 32K history. Forecast .092 h device. Relative to 20483a46a98, shared W2 and W13 save ~5.6 s, attention changes ~2 s at 32K. Expect B1 ~15.7 ms with folded input and output projections and the current controller fix. Use the new per-bank timing checks.
+
+**Serving integration preparation.** Estimate .12 agent h to share one schedule across the adapter, launch memory sizes, accuracy runner and checked full-pool construction. No committed default is changed while comparing candidates. Use a CPU-only schedule test on every visit and every bucket. The release gate includes full teacher controls on the captured adapter, HTTP staggered, uninterrupted and resumed runs, all 22 parameter checks, and a replay of recorded agent work.
+
+**Release configuration draft.** The two CPU-only configurations both passed all 240 per-bucket, per-visit checks. The effective schedules were unchanged when removing four always-dropped switches, CTRL_TINY and MOE_PUSH, AHEAD and CACHE. The early ordered schedule still restores CACHE and AHEAD where required. The draft generator validates page ownership on the constructor side and passes the same widths and memory sizes to the launch and accuracy entry points. .04 agent h so far. The working serving files retain their last API-tested defaults.
+
+**Full prefix check.** Estimate .02 agent h and ~.003 CPU h for 1,572,864 routed token positions per schedule. Compare expert sets on each revisit to the saved FP32 routes and to a uniformly ordered 24-visit control, including the first position where the sets differ.
+
+**Prefix routes.** At 713dae6cc26, using folded experts across the first 24 visits changed 161971 sets vs FP32 and 191778 vs the ordered 2d10ce94aef control. The first difference vs the ordered control is visit 1, position 14334 with only .28312 ppm between the last selected expert and the next one. Preserving order through visit 11 yields 170519 vs FP32 and 105574 vs ordered, beginning at visit 14, position 290. This improved long KL from .0140476/.0331281 to .0040277/.0133121 and agreement from 95.87% to 97.25%. Fewer total set changes need not give better suffix accuracy. Two CPU runs ~2.4 s each, .019 h including scripts.
+
+**First expert bank.** A 6-visit boundary could save six times the order penalty on B16 (~7.7 ms), half the 25.125 ms increase at 128 and about .07 s at 32K. Decouple the expert boundary from the two physical cache boundaries by building a view of the same workspace for each bank. Check the matched reasoning and agentic samples on both sides before longer scoring. Estimate .055 h engineering, .08 device h. The baseline and candidate retain the expanded and unpaired strides.

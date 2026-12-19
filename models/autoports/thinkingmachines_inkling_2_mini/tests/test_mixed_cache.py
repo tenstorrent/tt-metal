@@ -54,6 +54,17 @@ class MixedCache(unittest.TestCase):
                 self.assertNotIn("INK_MOE_SEPARATE_LOW", single)
                 self.assertEqual("INK_MOE_CACHE" in single, i < 12)
 
+    def test_independent_boundaries(self):
+        flags = (*self.base, "INK_PAIR_SIX", "INK_ORDERED_EXPERTS_6", "INK_PROMPT_SLOTS", "INK_MOE_FOLD")
+        for i in range(48):
+            use = visit_schedule(flags, i)
+            self.assertEqual(use, visit_schedule(flags, i // 6 * 6))
+            self.assertEqual("INK_BYTE_KV" in use, 12 <= i < 36)
+            self.assertEqual("INK_MOE_FOLD" in use, 6 <= i < 36)
+            self.assertEqual("INK_MOE_WEIGHT_MASK" in use, i < 6)
+        with self.assertRaises(ValueError):
+            visit_schedule((*flags, "INK_ORDERED_EXPERTS_12"), 0)
+
     def test_late_attention(self):
         flags = (*self.base, "INK_PAIR_SIX", "INK_POST_RESIDENT", "INK_DENSE_PAGES")
         for i in range(48):

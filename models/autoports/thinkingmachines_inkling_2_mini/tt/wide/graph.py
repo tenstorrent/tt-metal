@@ -10,14 +10,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import (
-    expanded_prefix,
-    expert_schedule,
-    paired_cache,
-    paired_visits,
-    visit_schedule,
-    wide_attention_options,
-)
+from ..decoder.variants import expert_schedule, paired_cache, visit_schedule, wide_attention_options
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -339,25 +332,19 @@ class Prompt:
         if "INK_BYTE_WINDOW" in variant and dynamic and rows % 512 == 0 and byte_workspace is None:
             byte_workspace = correction_buffer(backbone.mesh)
         self.workspace = Workspace(backbone.mesh, rows, variant, byte_workspace=byte_workspace)
-        self.boundary = len(VISITS)
-        self.first_compact = expanded_prefix(variant)
-        self.early_end = self.first_compact
-        if "INK_ORDERED_EXPERTS_12" in variant:
-            if self.first_compact not in (0, 12):
-                raise ValueError("Expert and compact page transitions must share the same boundary")
-            self.early_end = 12
-        if self.early_end:
-            self.early = copy(self.workspace)
-            self.early.variant = visit_schedule(self.workspace.variant, 0)
-            self.early.byte_workspace = None
-        if "INK_LIGHT_LATE" in variant or "INK_LIGHT_POST" in variant or self.first_compact:
-            self.boundary = paired_visits(variant)
-            # Identical activation buffers, fabric and page tables.
-            # Only the per-kernel descriptors change across this visit.
-            self.late = copy(self.workspace)
-            self.late.variant = visit_schedule(self.workspace.variant, self.boundary)
-        if self.early_end:
-            self.workspace.variant = visit_schedule(self.workspace.variant, self.early_end)
+        # Attention and expert arithmetic may change at different
+        # six-visit boundaries. All banks share the same allocations.
+        self.banks = []
+        for visit in range(0, len(VISITS), GROUPS):
+            flags = visit_schedule(self.workspace.variant, visit)
+            if flags == self.workspace.variant:
+                bank = self.workspace
+            else:
+                bank = copy(self.workspace)
+                bank.variant = flags
+                if "INK_BYTE_WINDOW" not in flags:
+                    bank.byte_workspace = None
+            self.banks.append(bank)
         # Slots are assigned below by first-fit liveness, independently
         # of the number of spare tensors. The first seven suffice even
         # across the two visits that reinstate the saved loop entry.
@@ -442,9 +429,7 @@ class Prompt:
             if entry is not None:
                 live.add(id(entry[0]))
             out = next(t for t in self.states if id(t) not in live)
-            plan = self.workspace if visit < self.boundary else self.late
-            if visit < self.early_end:
-                plan = self.early
+            plan = self.banks[visit // GROUPS]
             plan.layer(
                 visit,
                 self.net.weights[index],
