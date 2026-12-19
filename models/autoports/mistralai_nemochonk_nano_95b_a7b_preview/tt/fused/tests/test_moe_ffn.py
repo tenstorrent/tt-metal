@@ -241,8 +241,26 @@ def main():
         fl = (wb + ex_bytes) / 512e3
         print(f"RES span us {[round(v / 1350, 1) for v in sp]}", flush=True)
         print(f"RES gap (span0, gap, span1) us per chip {gap_report(m0.prog, m1.prog)}; footprint {m1.prog.footprint()}", flush=True)
-        print(f"RES TIME B={B} us/program={us:.2f} floor_us={fl:.1f} (streamed {wb / 1e6:.2f} MB + {nu} experts "
-              f"{ex_bytes / 1e6:.2f} MB) floor_ratio={us / fl:.3f}", flush=True)
+        # The timed replays run on an evolving residual state (each run's partial feeds the next run's u), so their
+        # routes are not the checked run's: us/program is a mean over other routes than `nu`. The last replay's
+        # experts (expert BRISC value record: touches << 12 | experts) and device span give a like-for-like ratio.
+        tr_last = m1.prog.read_trace()
+        ecores = {(c.x, c.y) for _, c in lay["experts"]}
+        nl = []
+        for ci, tr in tr_last.items():
+            for (x, y), rr in tr.items():
+                if (x, y) not in ecores:
+                    continue
+                nl += [e & 0xFFF for e, t in rr.get("brisc", []) if e >= 0x10000000]
+        print(f"RES TIME B={B} us/program={us:.2f} (mean over the timed replays; their routes differ from the checked "
+              f"run's) checked-run floor_us={fl:.1f} (streamed {wb / 1e6:.2f} MB + {nu} experts {ex_bytes / 1e6:.2f} MB)",
+              flush=True)
+        if nl:
+            nlast = max(nl)
+            fl_last = (wb + nlast * L.expert_stride("bfp8") * L.BANKS) / 512e3
+            sp0 = sp[0] / 1350
+            print(f"RES last replay: {nlast} experts, span chip0 {sp0:.1f} us, floor {fl_last:.1f} us, "
+                  f"span/floor {sp0 / fl_last:.3f}", flush=True)
     finally:
         fmesh.close_mesh(mesh)
 

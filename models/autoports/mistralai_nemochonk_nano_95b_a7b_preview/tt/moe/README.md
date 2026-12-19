@@ -344,7 +344,7 @@ Ring 4 vs 3 (moe_b16tr2, one job): MoE 406.4 -> 398.3 us/program, step 20.655 ->
 does not fit with EPB=4 (part 192 KB) nor with the routes-dump landing (526 KB). Buckets 1,16 at ring 4 PASS
 (moe_b16tr, KL mean 2.71e-4, max 6.0e-3).
 
-### B=16 with 4 expert workers per bank (`NEMO_MOE_EPB16=4`, opt-in; moe_epb16 at 8a4390d)
+### B=16 with 4 expert workers per bank (`NEMO_MOE_EPB16=4`, default since a654a42; moe_epb16 at 8a4390d)
 
 Layout: the MoE streamers no longer fit on the bank rows, so `moe_fixed_cores` lets the hub avoid only the expert
 cores (= the dense/GDP streamer cores) and `moe_layout` reserves the router rectangle (2x8) before placing the 24
@@ -367,8 +367,12 @@ ring-room wait fell 110.7 -> 23.3 us and compute still never waits for weights (
 this gives touches x 2.87 = 393 us/layer vs 378.5 DRAM (EPB=2: 458): -65 us/program, about -1.8 ms/step. The next
 gap is that per-touch fixed cost. Head: experts go 71.3 -> 64.7 us (router rectangle moved next to the streamers).
 
-The standalone run at EPB=4 is below the test's floor estimate (381.3 vs 418.6 us: 214.3 MB at 562 GB/s): the 512 GB/s
-per-chip figure in the floors is conservative.
+The standalone run at EPB=4 looked below its floor (381.3 vs 418.6 us, as if 562 GB/s): the byte count was wrong,
+not the DRAM. test_moe_ffn's floor counted the experts of the checked run (123), but its us/program is the mean over
+200 timed replays on an evolving residual state (each run's partial feeds the next run's u), whose routes differ: the
+last replay's device span was 413.0 us against ~447-470 us for the checked run at the same layout. The test now also
+prints the last replay's experts (BRISC value record), span and floor (like for like); the in-step numbers above take
+experts and span from the same replay and are all above DRAM.
 
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
