@@ -16,6 +16,10 @@ MODES = (
     *GDP_SPARE,
     "expert_tail",
     "expert_tail_unmarked",
+    "b1_input",
+    "b1_input_unmarked",
+    "b1_input_tail",
+    "b1_input_tail_unmarked",
     "parallel_gains",
     "parallel_gains_unmarked",
     "early_qk",
@@ -108,6 +112,27 @@ def check_route_shapes(folder, batch, contexts, trials, steps):
 
 
 def plan(mode, batch, contexts):
+    if mode in ("b1_input", "b1_input_unmarked", "b1_input_tail", "b1_input_tail_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Input schedule trials require standard B1")
+        if "tail" in mode:
+            return [
+                (name, {"W.b1_input": mix, "E.parallel_tail": tail})
+                for name, mix, tail in (
+                    ("control", 0, 0),
+                    ("split96", 0, 96),
+                    ("scale96", 1, 96),
+                    ("fold96", 2, 96),
+                    ("gate96", 3, 96),
+                    ("fold94", 2, 94),
+                    ("gate94", 3, 94),
+                    ("repeat", 0, 0),
+                )
+            ]
+        return [
+            (name, {"W.b1_input": mix})
+            for name, mix in (("control", 0), ("scale", 1), ("fold", 2), ("gate", 3), ("repeat", 0))
+        ]
     if mode in ("expert_tail", "expert_tail_unmarked"):
         if batch != 1 or max(contexts) > 73728:
             raise ValueError("Expert residual trials require standard B1")
@@ -750,6 +775,13 @@ def apply(model, changes, *, sampler=None):
     try:
         for key, value in changes.items():
             symbol, field = key.split(".")
+            if symbol == "W":
+                if field != "b1_input" or value not in range(4) or len(model.layers) != 72:
+                    raise ValueError(key)
+                for layer in model.layers:
+                    old.append((layer.wide, field, getattr(layer.wide, field)))
+                    setattr(layer.wide, field, value)
+                continue
             if symbol == "V":
                 if field != "weight_stream" or not all(s.bfp8 for s in model.head.stripes):
                     raise ValueError("Vocabulary stream comparisons need all BFP8 stripes")
@@ -870,7 +902,17 @@ def run(model, args, replay, *, sampler=None):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
-    if args.compare_schedules in ("expert_tail", "expert_tail_unmarked"):
+    if args.compare_schedules.startswith("b1_input"):
+        if not model.stagger_input or any(
+            layer.wide.b1_input
+            or not (layer.wide.direct_unpack and layer.wide.precise)
+            or kind == "E"
+            and (layer.gate_fraction != 3 or not (layer.correction and layer.precise))
+            for kind, layer in zip(model.pattern, model.layers, strict=True)
+        ):
+            raise ValueError("B1 input trials need precise reads, direct unpack, --gate-fraction 3 and --stagger-input")
+        check_spares(model, stagger=True)
+    if args.compare_schedules in ("expert_tail", "expert_tail_unmarked", "b1_input_tail", "b1_input_tail_unmarked"):
         if not model.stagger_input or any(
             layer.parallel_tail or layer.shared_tp or layer.wide.moe_retain_mode != 5
             for kind, layer in zip(model.pattern, model.layers, strict=True)
@@ -945,6 +987,8 @@ def run(model, args, replay, *, sampler=None):
                 "gdp_spare_unmarked",
                 "parallel_gains_unmarked",
                 "expert_tail_unmarked",
+                "b1_input_unmarked",
+                "b1_input_tail_unmarked",
                 "early_qk_unmarked",
                 "sampler",
                 "vocabulary",

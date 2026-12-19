@@ -186,9 +186,12 @@ def validate(view, gold, pos, ckpt, index):
     return good
 
 
-def snapshot(views):
+def snapshot(views, *, gate=False):
     result = []
-    for field in ("ffn_input", "normalized", "routed_output", "ffn_output", "output"):
+    fields = ("ffn_input", "normalized", "routed_output", "ffn_output", "output")
+    if gate:
+        fields += ("shortcut", "scores")
+    for field in fields:
         ranks = ttnn.get_device_tensors(views[field])
         assert len(ranks) == 4
         result.extend(ttnn.to_torch(t).contiguous().view(torch.int16).clone() for t in ranks)
@@ -204,6 +207,7 @@ def main():
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--profile-workers", action="store_true")
+    p.add_argument("--compare-input", type=int, choices=(1, 2, 3), help="Compare B1 input and router schedules")
     p.add_argument("--compare-tail", action="store_true", help="Compare all four residual shards with three helpers")
     p.add_argument("--single-readers", type=int, choices=range(32), nargs="+", default=[MoE.single_readers])
     p.add_argument("--weight-vc", nargs="+", type=int, choices=range(10), default=[MoE.weight_vc])
@@ -218,6 +222,8 @@ def main():
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
     a = p.parse_args()
+    if a.compare_input and (MoE.gate_fraction != 3 or not a.precise or not a.correction):
+        p.error("--compare-input requires a precise three-bit split gate")
     if a.compare_tail and (a.retain != [5] or not a.wide_fp32 or MoE.shared_tp):
         p.error("--compare-tail requires --retain 5, FP32 residuals and BF16 shared rank outputs")
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
@@ -296,15 +302,18 @@ def main():
                     res = flat(mesh, 9, gold["post_attention"][pos], dtype=dtype)
                     out = flat(mesh, 9, dtype=dtype)
                     print("layer", index, "position", pos)
-                    if a.compare_tail:
+                    if a.compare_tail or a.compare_input:
                         control = copy(layer)
+                        control.wide = copy(layer.wide)
+                        control.wide.b1_input = 0
                         control.parallel_tail = 0
                         control_out = flat(mesh, 9, dtype=dtype)
                         before, base_view = control.bind(b, 0, old, res, control_out, profile=a.profile)
                         before()
 
-                        reference = snapshot(base_view)
-                        layer.parallel_tail = 100
+                        reference = snapshot(base_view, gate=a.compare_input)
+                        layer.parallel_tail = 100 if a.compare_tail else 0
+                        layer.wide.b1_input = a.compare_input or 0
                     if layer.routed_precision or layer.shared_tp:
                         op, view = check_projection(
                             layer, lambda m: m.bind(b, 0, old, res, out, profile=a.profile), gold, pos, ckpt, index
@@ -312,10 +321,11 @@ def main():
                     else:
                         op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
                         op()
-                    if a.compare_tail:
-                        for i, (x, y) in enumerate(zip(reference, snapshot(view), strict=True)):
+                    if a.compare_tail or a.compare_input:
+                        result = snapshot(view, gate=a.compare_input)
+                        for i, (x, y) in enumerate(zip(reference, result, strict=True)):
                             assert torch.equal(x, y), (index, pos, i)
-                        print(f"expert tail exact L{index} P{pos} 20 shards", flush=True)
+                        print(f"expert tail exact L{index} P{pos} {len(reference)} shards", flush=True)
                     if layer.shared_tp:
                         check_ffn_tp(b.sites[0][0], view["ffn_output"], 1, view["routed_output"])
                     actual = ttnn.to_torch(ttnn.get_device_tensors(view["output"])[0]).clone()

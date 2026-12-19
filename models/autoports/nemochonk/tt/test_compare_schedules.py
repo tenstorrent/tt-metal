@@ -88,6 +88,27 @@ class Compare(unittest.TestCase):
                 self.assertFalse(any(layer.stage.parallel_gains for layer in layers))
                 self.assertTrue(all(layer.ahead == (50000, 80, 2) for layer in layers))
 
+    def test_b1_input(self):
+        pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        layers = [SimpleNamespace(wide=SimpleNamespace(b1_input=0), dual=True, parallel_tail=0) for _ in pattern]
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for mode in ("b1_input", "b1_input_unmarked", "b1_input_tail", "b1_input_tail_unmarked"):
+            self.assertIn(mode, schedules.MODES)
+            for batch, length in ((16, 32768), (1, 73729)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [length])
+            entries = schedules.plan(mode, 1, [32768])
+            mix = (0, 0, 1, 2, 3, 2, 3, 0) if "tail" in mode else (0, 1, 2, 3, 0)
+            tail = (0, 96, 96, 96, 96, 94, 94, 0) if "tail" in mode else (0,) * 5
+            for (_, changes), x, t in zip(entries, mix, tail, strict=True):
+                with schedules.apply(model, changes):
+                    for layer, kind in zip(layers, pattern, strict=True):
+                        self.assertEqual(layer.wide.b1_input, x)
+                        self.assertEqual(layer.parallel_tail, t if kind == "E" else 0)
+                self.assertFalse(any(l.wide.b1_input or l.parallel_tail for l in layers))
+        with self.assertRaises(ValueError), schedules.apply(model, {"W.b1_input": 4}):
+            pass
+
     def test_expert_tail(self):
         pattern = "M-" * 4 + "*EM" * 28
         layers = [SimpleNamespace(dual=True, parallel_tail=0) for _ in pattern]

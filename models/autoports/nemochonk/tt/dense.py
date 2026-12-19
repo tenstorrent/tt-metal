@@ -60,6 +60,7 @@ class Wide:
     scalar_mode = None
     retain_mode = 1
     moe_retain_mode = 3
+    b1_input = 0  # B1 only. Scaler fill, folded residual mix, or both plus register gate RMS.
 
     direct_unpack = True
 
@@ -195,6 +196,11 @@ class Wide:
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
             config=self.compute(res, moe=bool(moe), retain=retain),
         )
+        if self.b1_input:
+            assert self.b1_input in (1, 2, 3) and self.precise and self.direct_unpack
+            reader.defines = [*reader.defines, ("NEMO_B1_SCALE", "1")]
+            if self.b1_input >= 2:
+                compute.defines = [*compute.defines, ("NEMO_FUSED_MIX", "2")]
         return cbs, [reader, compute]
 
 

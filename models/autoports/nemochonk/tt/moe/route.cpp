@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#ifdef NEMO_B1_SCALE
+#include "../kernels/b1_scale.hpp"
+#endif
 #include "timeline.hpp"
 #include "schedule.hpp"
 
@@ -29,9 +32,13 @@ void kernel_main() {
     auto buffer = get_write_ptr(14);
     noc_async_read(bias.get_noc_addr(0), buffer, 2048);
     auto scaler = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
+#ifdef NEMO_B1_SCALE
+    fill_b1_scale(scaler);
+#else
     for (uint32_t i = 0; i < 512; ++i) {
         scaler[i] = i % 128 < 8 ? 0x3f803f80 : 0;
     }
+#endif
     cb_push_back(6, 1);
     noc_async_read_barrier();
     cb_push_back(3, 9);

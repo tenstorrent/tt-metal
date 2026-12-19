@@ -2,12 +2,20 @@
 // One of the three GDP TP output tiles. The residual products occupy DST
 // 4..6 throughout projection and recurrence. Keep the mode 7 addition tree
 // and gain rounding, with the unscaled update diagnostic still in DST 0.
+#ifdef NEMO_FUSED_MIX
+#include "b1_mix.hpp"
+#else
 #include "../terminal/readout.hpp"
+#endif
 #include "sum_gains.hpp"
 
 void kernel_main() {
 #ifdef NEMO_LOCAL_GAINS
+#ifdef NEMO_FUSED_MIX
+    mix_b1_input<true>();
+#else
     normalize_residual<1, true>();
+#endif
     cb_pop_front(6, 1);
     constexpr uint32_t stride = 3;
 #else

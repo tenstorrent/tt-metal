@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef NEMO_FUSED_MIX
+#include "b1_mix.hpp"
+#else
 #include "../terminal/readout.hpp"
+#endif
 #ifdef NEMO_FFN_TP
 #include "ffn_tp.hpp"
 #endif
@@ -46,7 +50,11 @@ void kernel_main() {
     constexpr uint32_t cb_res = 3, cb_recv = 4, cb_gamma = 5, cb_scaler = 6;
     constexpr uint32_t tiles = 3, slots = 4;
     constexpr uint32_t eps = 0x3727c5ac;
+#ifdef NEMO_FUSED_MIX
+    mix_b1_input<true>();
+#else
     normalize_residual<1, true>();
+#endif
 #if defined(NEMO_EXPERT_GAINS)
 #if !defined(MOE) || NEMO_RETAIN != 5 || defined(NEMO_FFN_TP) || !defined(NEMO_FP32_IN) || !defined(NEMO_FP32_OUT)
 #error "Parallel expert residuals require FP32 streams, BF16 shared rank outputs and mode 5"

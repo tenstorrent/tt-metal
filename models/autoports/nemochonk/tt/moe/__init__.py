@@ -645,6 +645,18 @@ class MoE:
                                 ],
                             )
                         )
+            if self.wide.b1_input:
+                assert not precomputed and self.precise and self.correction and self.gate_fraction == 3
+                route, mix = router[1][:2]
+                route.defines = [*route.defines, ("NEMO_B1_SCALE", "1")]
+                if self.wide.b1_input >= 2:
+                    register = self.wide.b1_input == 3
+                    mode = "NEMO_REGISTER_RMS" if register else "NEMO_FUSED_MIX"
+                    mix.defines = [*mix.defines, ("NEMO_B1_ROUTE", "1"), (mode, "2")]
+                    if register:
+                        config = Wide.compute(old, precise=True, correction=True)
+                        config.dst_full_sync_en = True
+                        mix.config = config
             participants = all_cores
             if self.parallel_tail:
                 from .tail import split_tail

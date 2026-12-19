@@ -604,6 +604,8 @@ def main():
             "gdp_spare_unmarked",
             "parallel_gains_unmarked",
             "expert_tail_unmarked",
+            "b1_input_unmarked",
+            "b1_input_tail_unmarked",
             "early_qk_unmarked",
             "sampler",
             "vocabulary",

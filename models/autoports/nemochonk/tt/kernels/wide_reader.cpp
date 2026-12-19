@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#ifdef NEMO_B1_SCALE
+#include "b1_scale.hpp"
+#endif
 #include "substep.hpp"
 
 void kernel_main() {
@@ -25,9 +28,13 @@ void kernel_main() {
     noc_async_read(src.get_noc_addr(0), get_write_ptr(5), 6144);
     cb_reserve_back(6, 1);
     auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
+#ifdef NEMO_B1_SCALE
+    fill_b1_scale(s);
+#else
     for (uint32_t i = 0; i < 512; ++i) {
         s[i] = i % 128 < 8 ? 0x3f803f80 : 0;
     }
+#endif
     cb_push_back(6, 1);
     noc_async_read_barrier();
     cb_push_back(5, 3);
