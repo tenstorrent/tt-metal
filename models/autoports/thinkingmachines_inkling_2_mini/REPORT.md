@@ -1,4 +1,4 @@
-Current item: reconcile task-level scores with service counters and audit evidence | started 2026-12-19 09:57:44 UTC | next: launch SWE-100 when the Terminal subset closes | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: surface valid graded rewards after agent timeouts | started 2026-12-19 10:11:59 UTC | next: finish the retained Terminal trials then launch SWE-100 | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2478,3 +2478,7 @@ Using actual pauses from all six short trajectories of these two tasks, full eli
 ### Trial-level accounting
 
 Both retained SWE answers used external fixes, and Terminal timeouts can leave incomplete usage. Make the longer evaluation auditable per task, joining Harbor's completed session to its requests, counts, flags, independent verifier outcome and reviewed evidence. Keep missing and unscored trials in the denominator. Require every raw SWE solve to carry a verdict. Publish no model reply or raw trajectory text. Estimate .06 h to implement and test the offline table.
+
+The [trial-level reporter](evals/trial_table.py) at 3089712d703 reconciled all 166 requests of the retained SWE run and all 153 requests of the first Pi run. It preserves the 32/33 usage coverage on the timed-out COBOL trial and checks duplicate, missing and mismatched trial identities, counters and audits. 132 host tests passed, .026 h actual. No change to running evals.
+
+**Timeout with a valid result.** cancel-async-tasks finished with reward 1.0 and Harbor reward_valid true even though the agent hit its 900 s time limit. The verifier evaluates the files present at cutoff. The final response was an HTTP 200 with TTFT .950 s and a broken pipe after 15.105 s, coincident with the agent timeout. Keep both the valid outcome and the exception visible in the table and test that neither suppresses the other. No scoring change. Estimate .02 h.

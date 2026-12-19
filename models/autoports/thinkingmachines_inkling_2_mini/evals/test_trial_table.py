@@ -49,6 +49,10 @@ class TrialTable(unittest.TestCase):
         self.assertIn("Retrieved the fix in step 2.", result)
         self.assertNotIn("private model content", result)
 
+    def test_valid_reward_after_timeout(self):
+        self.summary["results"]["one"]["exception"] = "AgentTimeoutError"
+        self.assertIn("pass (AgentTimeoutError) | fetched_fix", self.report())
+
     def test_missing_decision(self):
         self.summary["fetch_audit_decisions"].clear()
         with self.assertRaises(ValueError):

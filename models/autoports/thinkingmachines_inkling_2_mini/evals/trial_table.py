@@ -73,7 +73,8 @@ def reconcile(plan, summary, replies):
         if result is None:
             status = "missing"
         elif result["passed"]:
-            status = "pass"
+            # Harbor can grade a valid on-disk solution after the agent times out.
+            status = f"pass ({result['exception']})" if result.get("exception") else "pass"
         elif result["exception"]:
             status = result["exception"]
         else:
