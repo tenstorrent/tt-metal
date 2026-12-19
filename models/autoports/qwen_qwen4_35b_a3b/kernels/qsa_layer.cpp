@@ -660,6 +660,11 @@ struct KvProf {
 #ifndef QSA_KVSTATE
 #define QSA_KVSTATE 0
 #endif
+// QSA_WOLATE: HC cores read the out-proj weights after the projection weights are in (the barrier no longer waits
+// for wo; GDN measured -11 us at B=1)
+#ifndef QSA_WOLATE
+#define QSA_WOLATE 1
+#endif
 // QSA_HUBZLATE: the hub zeroes its of gather buffer after sending GO instead of before
 #ifndef QSA_HUBZLATE
 #define QSA_HUBZLATE 1
@@ -2509,8 +2514,10 @@ void kernel_main() {
             cb_reserve_back(cb_wp, nt * 64);
             read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(4), nt * 64, mp);
         }
-        cb_reserve_back(cb_wo, 64);
-        read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(5), 64, mp);
+        if constexpr (!QSA_WOLATE) {
+            cb_reserve_back(cb_wo, 64);
+            read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(5), 64, mp);
+        }
         while (!mp.done()) {
             mp.poll();
         }
@@ -2543,17 +2550,25 @@ void kernel_main() {
     }
     if constexpr (Role::proj || Role::hc) {
         read_barrier_both();
-        if constexpr (Role::hc) {
+        if constexpr (Role::hc && !QSA_WOLATE) {
             cb_push_back(cb_wo, 64);
         }
         if constexpr (Role::proj) {
             cb_push_back(cb_wp, nt * 64);
         }
         stamp<cb_ts>(2);
+        if constexpr (Role::hc && QSA_WOLATE) {  // out-proj weights after the projection's (needed after attention)
+            cb_reserve_back(cb_wo, 64);
+            read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(5), 64);
+        }
         wait_sem(get_semaphore(SEM_XF), 1);
         cb_reserve_back(cb_xf, 64);
         cb_push_back(cb_xf, 64);
         stamp<cb_ts>(3);
+        if constexpr (Role::hc && QSA_WOLATE) {
+            read_barrier_both();
+            cb_push_back(cb_wo, 64);
+        }
     }
     // resident blob refill (HC cores): the successor's wd/wu into this program's consumed region (TRISC pops it
     // after the mix), at res_at 0: after the projection/out-proj weights are in (DRAM then carries only the

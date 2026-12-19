@@ -490,6 +490,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                         os.environ.get("QSA_KVSTATE", "1" if G <= 21 else "0"),
                     ),  # B >= 2 (r81: B2 -3, B8 -15, B16 -64, B24 -153 us; B1 +1.5)
                     ("QSA_HUBZLATE", os.environ.get("QSA_HUBZLATE", "1")),  # hub zero fill after GO
+                    ("QSA_WOLATE", os.environ.get("QSA_WOLATE", "1")),  # wo read after wp is in
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,
