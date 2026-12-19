@@ -15,7 +15,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.pipelines.events import log_section_durations, profiler_event_callback
-from models.tt_dit.pipelines.qwenimage.pipeline_qwenimage import QwenImagePipeline, QwenImagePipelineConfig
+from models.tt_dit.pipelines.qwenimage.pipeline_qwenimage import QwenImagePipeline
 
 from .device_params import EDIT_MESH_DEVICE_PARAMS, MESH_DEVICE_PARAMS
 from .test_pipeline_qwenimage import DOG_IMAGE_PATH
@@ -164,20 +164,20 @@ def print_report(
     profiler: BenchmarkProfiler,
     iterations: dict[str, list[int]],
     cases: list[Case],
-    config: QwenImagePipelineConfig,
+    pipeline_config: dict,
+    checkpoint_name: str,
     mesh_device: ttnn.MeshDevice,
 ) -> None:
-    dit = config.dit_parallel_config
     print("\n" + "=" * 100)
     print(title)
     print("=" * 100)
-    print(f"Checkpoint: {config.checkpoint_name}, runs per case: {len(next(iter(iterations.values())))}")
+    print(f"Checkpoint: {checkpoint_name}, runs per case: {len(next(iter(iterations.values())))}")
     print(
-        f"Configuration: cfg={dit.cfg_parallel.factor}, sp={dit.sequence_parallel.factor}, "
-        f"tp={dit.tensor_parallel.factor}, encoder_tp={config.encoder_parallel_config.tensor_parallel.factor}"
+        f"Configuration: cfg={pipeline_config['cfg'][0]}, sp={pipeline_config['sp'][0]}, "
+        f"tp={pipeline_config['tp'][0]}, encoder_tp={pipeline_config['encoder_tp'][0]}"
     )
     print(f"Mesh Shape: {mesh_device.shape}")
-    print(f"Topology: {config.topology}, links: {config.num_links}")
+    print(f"Topology: {pipeline_config['topology']}, links: {pipeline_config['num_links']}")
 
     for case in cases:
         its = iterations[case.label]
@@ -220,10 +220,13 @@ def print_report(
         ),
     ],
 )
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESH_DEVICE_PARAMS, indirect=["mesh_device", "device_params"]
+)
 def test_qwenimage_pipeline_performance(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     all_resolutions: bool,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -237,12 +240,16 @@ def test_qwenimage_pipeline_performance(
 
     # The pipeline warms up every resolution of its config while it is constructed, so the 1024² case
     # only configures that one.
-    config = QwenImagePipelineConfig.default(
-        mesh_shape=mesh_device.shape, resolutions=None if all_resolutions else [(1024, 1024)]
+    checkpoint_name = "Qwen/Qwen-Image"
+    if not all_resolutions:
+        pipeline_config = {**pipeline_config, "resolutions": [(1024, 1024)]}
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name=checkpoint_name, pipeline_config=pipeline_config
     )
-    pipeline = QwenImagePipeline(device=mesh_device, config=config)
 
-    resolutions = [r for r in BENCHMARK_RESOLUTIONS if r in config.resolutions] if all_resolutions else [(1024, 1024)]
+    # A config without resolutions warms up the checkpoint's defaults, which hold every benchmark size.
+    configured = pipeline_config.get("resolutions")
+    resolutions = [r for r in BENCHMARK_RESOLUTIONS if configured is None or r in configured]
     cases = [
         Case(f"{width}x{height}", NUM_INFERENCE_STEPS, {"width": width, "height": height})
         for width, height in resolutions
@@ -263,7 +270,8 @@ def test_qwenimage_pipeline_performance(
         profiler=benchmark_profiler,
         iterations=iterations,
         cases=cases,
-        config=config,
+        pipeline_config=pipeline_config,
+        checkpoint_name=checkpoint_name,
         mesh_device=mesh_device,
     )
 
@@ -299,7 +307,6 @@ def test_qwenimage_pipeline_performance(
         benchmark_profiler.start("inference")
         benchmark_profiler.end("inference")
         benchmark_data.add_measurement(benchmark_profiler, 0, "inference", "fps", 1.0 / measurements["total_time"])
-        dit = config.dit_parallel_config
         benchmark_data.save_partial_run_json(
             benchmark_profiler,
             run_type=RUN_TYPES[key],
@@ -309,13 +316,13 @@ def test_qwenimage_pipeline_performance(
                 "width": 1024,
                 "height": 1024,
                 "num_steps": NUM_INFERENCE_STEPS,
-                "cfg_factor": dit.cfg_parallel.factor,
-                "sp_factor": dit.sequence_parallel.factor,
-                "tp_factor": dit.tensor_parallel.factor,
+                "cfg_factor": pipeline_config["cfg"][0],
+                "sp_factor": pipeline_config["sp"][0],
+                "tp_factor": pipeline_config["tp"][0],
                 "num_frames": 1,
-                "encoder_tp_factor": config.encoder_parallel_config.tensor_parallel.factor,
-                "topology": str(config.topology),
-                "num_links": config.num_links,
+                "encoder_tp_factor": pipeline_config["encoder_tp"][0],
+                "topology": str(pipeline_config["topology"]),
+                "num_links": pipeline_config["num_links"],
             },
         )
 
@@ -332,10 +339,15 @@ def test_qwenimage_pipeline_performance(
 
 # Off in CI, where it would lengthen the job; set QWENIMAGE_PERF_EDIT=1 to run it.
 @pytest.mark.skipif(os.environ.get("QWENIMAGE_PERF_EDIT") != "1", reason="set QWENIMAGE_PERF_EDIT=1")
-@pytest.mark.parametrize(("mesh_device", "device_params"), EDIT_MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    EDIT_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
 def test_qwenimage_edit_pipeline_performance(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -347,8 +359,9 @@ def test_qwenimage_edit_pipeline_performance(
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
     checkpoint_name = "Qwen/Qwen-Image-Edit-2511"
-    pipeline = QwenImagePipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name=checkpoint_name)
-    config = QwenImagePipelineConfig.default(mesh_shape=mesh_device.shape, checkpoint_name=checkpoint_name)
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name=checkpoint_name, pipeline_config=pipeline_config
+    )
 
     dog = Image.open(DOG_IMAGE_PATH).convert("RGB")
     cases = [
@@ -369,7 +382,8 @@ def test_qwenimage_edit_pipeline_performance(
         profiler=benchmark_profiler,
         iterations=iterations,
         cases=cases,
-        config=config,
+        pipeline_config=pipeline_config,
+        checkpoint_name=checkpoint_name,
         mesh_device=mesh_device,
     )
 

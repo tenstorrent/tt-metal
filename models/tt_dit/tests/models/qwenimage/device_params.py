@@ -2,59 +2,38 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import pytest
-
 from models.common.utility_functions import is_blackhole
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.pipelines.qwenimage.pipeline_qwenimage import QwenImagePipeline
+from models.tt_dit.utils.test import REQ_EXACT, preset_row
 
-# The warm-up traces every resolution of the preset. Measured per chip: BH 2x2 759 MB, BH 2x4
-# 738 MB, BH 4x8 779 MB, WH 2x4 (1024² only) 108 MB, WH 4x8 555 MB.
-_WH_TRACE_REGION_SIZES = {(2, 4): 110_000_000, (4, 8): 560_000_000}
-
-
-def _trace_region_size(shape: tuple[int, int]) -> int:
-    if is_blackhole():
-        return 790_000_000
-    return _WH_TRACE_REGION_SIZES.get(shape, 0)
-
-
-# (mesh_device, device_params) rows. A row whose mesh the machine doesn't have skips itself.
+# (mesh_device, device_params, pipeline_config) rows, shared by the pipeline and performance tests. A row whose mesh
+# the machine doesn't have skips itself, as does a shape this chip type has no preset for.
 MESH_DEVICE_PARAMS = [
-    pytest.param(
-        shape,
-        {**line_params_req_exact_devices, "trace_region_size": _trace_region_size(shape)},
-        id=f"{shape[0]}x{shape[1]}",
-    )
-    for shape in [(2, 2), (2, 4), (4, 8)]
+    preset_row(QwenImagePipeline, (2, 2), device=REQ_EXACT, id="2x2"),
+    preset_row(QwenImagePipeline, (2, 4), device=REQ_EXACT, id="2x4"),
+    preset_row(QwenImagePipeline, (4, 8), device=REQ_EXACT, id="4x8"),
 ]
 
-# DBCache traces the leading block and the epilogue separately from the remaining blocks.
+# DBCache traces the leading block and the epilogue separately from the remaining blocks: 1.1x the trace region
+# (Blackhole 790 MB, Wormhole 2x4 110 MB and 4x8 560 MB).
 DBCACHE_MESH_DEVICE_PARAMS = [
-    pytest.param(
-        shape,
-        {**line_params_req_exact_devices, "trace_region_size": int(_trace_region_size(shape) * 1.1)},
-        id=f"{shape[0]}x{shape[1]}",
-    )
-    for shape in [(2, 2), (2, 4), (4, 8)]
+    preset_row(QwenImagePipeline, (2, 2), device={**REQ_EXACT, "trace_region_size": 869_000_000}, id="2x2"),
+    preset_row(
+        QwenImagePipeline,
+        (2, 4),
+        device={**REQ_EXACT, "trace_region_size": 869_000_000 if is_blackhole() else 121_000_000},
+        id="2x4",
+    ),
+    preset_row(
+        QwenImagePipeline,
+        (4, 8),
+        device={**REQ_EXACT, "trace_region_size": 869_000_000 if is_blackhole() else 616_000_000},
+        id="4x8",
+    ),
 ]
-
-# The edit checkpoints trace one spatial bucket per number of input images (up to 3 for Edit-2509 and
-# 2511) instead of one per resolution. Measured on WH 2x4: Edit 95 MB, Edit-2509 187 MB. WH 4x8 is
-# not measured.
-_WH_EDIT_TRACE_REGION_SIZES = {(2, 4): 200_000_000, (4, 8): 600_000_000}
-
-
-def _edit_trace_region_size(shape: tuple[int, int]) -> int:
-    if is_blackhole():
-        return 790_000_000
-    return _WH_EDIT_TRACE_REGION_SIZES.get(shape, 0)
-
 
 EDIT_MESH_DEVICE_PARAMS = [
-    pytest.param(
-        shape,
-        {**line_params_req_exact_devices, "trace_region_size": _edit_trace_region_size(shape)},
-        id=f"{shape[0]}x{shape[1]}",
-    )
-    for shape in [(2, 2), (2, 4), (4, 8)]
+    preset_row(QwenImagePipeline, (2, 2), device=REQ_EXACT, config={"edit": True}, id="2x2"),
+    preset_row(QwenImagePipeline, (2, 4), device=REQ_EXACT, config={"edit": True}, id="2x4"),
+    preset_row(QwenImagePipeline, (4, 8), device=REQ_EXACT, config={"edit": True}, id="4x8"),
 ]

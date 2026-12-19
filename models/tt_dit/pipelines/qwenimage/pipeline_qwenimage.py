@@ -143,53 +143,32 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
     return tuple(-(-tokens * (k + 1) // 128) * 128 for k in range(1, max_images + 1))
 
 
+# Differences from the shared base pipeline config (pipeline_api.py): the CFG split, the text encoder's TP and FSDP,
+# where the DiT's SP and TP are not the base's, and on WH 2x4 the warm-up resolutions and the vision-tower offload.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): {
         "cfg": (1, 0),
-        "sp": (2, 0),
-        "tp": (4, 1),
         "encoder_tp": (4, 1),
         "encoder_fsdp": (2, 0),
-        "num_links": 1,
         "resolutions": ((1024, 1024),),
         "offload_vision_tower": True,
     },
-    (4, 8): {
-        "cfg": (2, 1),
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": (4, 0),
-        "num_links": 4,
-    },
+    (4, 8): {"cfg": (2, 1), "sp": (4, 0), "tp": (4, 1), "encoder_tp": (4, 1), "encoder_fsdp": (4, 0)},
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (2, 2): {
-        "cfg": (2, 0),
-        "sp": (1, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
-    (2, 4): {
-        "cfg": (2, 0),
-        "sp": (1, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
-    (4, 8): {
-        "cfg": (2, 1),
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
+    (2, 2): {"cfg": (2, 0), "sp": (1, 0), "encoder_tp": (2, 1), "encoder_fsdp": None},
+    (2, 4): {"cfg": (2, 0), "sp": (1, 0), "encoder_tp": (4, 1), "encoder_fsdp": None},
+    (4, 8): {"cfg": (2, 1), "sp": (4, 0), "tp": (4, 1), "encoder_tp": (4, 1), "encoder_fsdp": None},
 }
+
+# The warm-up traces every resolution of the preset. Measured per chip: BH 2x2 759 MB, BH 2x4 738 MB, BH 4x8 779 MB,
+# WH 2x4 (1024² only) 108 MB, WH 4x8 555 MB.
+_BH_TRACE_REGION_SIZE = 790_000_000
+_WH_TRACE_REGION_SIZES = {(2, 4): 110_000_000, (4, 8): 560_000_000}
+# The edit checkpoints trace one spatial bucket per number of input images (up to 3 for Edit-2509 and 2511) instead of
+# one per resolution. Measured on WH 2x4: Edit 95 MB, Edit-2509 187 MB. WH 4x8 is not measured.
+_WH_EDIT_TRACE_REGION_SIZES = {(2, 4): 200_000_000, (4, 8): 600_000_000}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -225,17 +204,19 @@ class QwenImagePipelineConfig:
     def default(
         cls,
         *,
-        mesh_shape: ttnn.MeshShape,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VaeHWParallelConfig | None = None,
+        cfg: tuple[int, int],
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        encoder_tp: tuple[int, int],
+        encoder_fsdp: tuple[int, int] | None,
+        num_links: int,
+        topology: ttnn.Topology,
+        edit: bool = False,
         use_torch_text_encoder: bool = False,
         use_torch_vae_decoder: bool = False,
         use_torch_vae_encoder: bool = False,
-        offload_text_encoder: bool | None = None,
-        offload_vision_tower: bool | None = None,
+        offload_text_encoder: bool = False,
+        offload_vision_tower: bool = False,
         resolutions: Sequence[tuple[int, int]] | None = None,
         spatial_sequence_length_buckets: Sequence[int] | None = None,
         cfg_enabled: bool = True,
@@ -244,29 +225,21 @@ class QwenImagePipelineConfig:
         dbcache: DBCacheConfig | None = None,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
     ) -> QwenImagePipelineConfig:
-        """The preset for ``mesh_shape``.
+        """The config for a mesh shape's settings (`QwenImagePipeline.get_pipeline_config`).
 
         Resolutions, buckets and ``max_images`` default to the ones of the checkpoint's kind:
-        text-to-image, Qwen-Image-Edit, or Edit-2509 and 2511.
+        text-to-image, Qwen-Image-Edit, or Edit-2509 and 2511. ``edit`` says the config is for an edit checkpoint (its
+        device params reserve the edit trace region), so it must match the checkpoint.
         """
-        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {})
         mode = _mode(checkpoint_name)
-
-        if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
-
-        if encoder_parallel_config is None:
-            encoder_parallel_config = EncoderParallelConfig.from_tuples(
-                tp=preset["encoder_tp"], sp=None, fsdp=preset["encoder_fsdp"]
-            )
-
-        if vae_parallel_config is None:
-            vae_parallel_config = VaeHWParallelConfig.from_axes(submesh_shape(dit_parallel_config), h_axis=1, w_axis=0)
+        dit_parallel_config = DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp)
 
         if resolutions is None:
-            resolutions = preset.get("resolutions", mode.resolutions)
+            resolutions = mode.resolutions
 
+        if edit != (mode.max_images > 0):
+            msg = f"edit={edit} does not match {checkpoint_name}"
+            raise ValueError(msg)
         if max_images is None:
             max_images = mode.max_images
         if max_images > mode.max_images:
@@ -282,17 +255,13 @@ class QwenImagePipelineConfig:
             )
         if sequence_length_buckets is None:
             sequence_length_buckets = mode.sequence_length_buckets
-        if offload_text_encoder is None:
-            offload_text_encoder = max_images > 0 and preset.get("edit_offload_text_encoder", False)
-        if offload_vision_tower is None:
-            offload_vision_tower = preset.get("offload_vision_tower", False)
 
         return cls(
             topology=topology,
-            num_links=num_links if num_links is not None else preset["num_links"],
+            num_links=num_links,
             dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            vae_parallel_config=vae_parallel_config,
+            encoder_parallel_config=EncoderParallelConfig.from_tuples(tp=encoder_tp, sp=None, fsdp=encoder_fsdp),
+            vae_parallel_config=VaeHWParallelConfig.from_axes(submesh_shape(dit_parallel_config), h_axis=1, w_axis=0),
             use_torch_text_encoder=use_torch_text_encoder,
             use_torch_vae_decoder=use_torch_vae_decoder,
             use_torch_vae_encoder=use_torch_vae_encoder,
@@ -369,6 +338,23 @@ class QwenImagePipeline(PipelineAPIMixin):
     will be loaded/offloaded as needed.
     """
 
+    CONFIG = QwenImagePipelineConfig.default
+    PRESETS = {"wh": _PRESETS_WH, "bh": _PRESETS_BH}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        """The shared device params with the shape's warm-up trace region (the edit one with ``edit``)."""
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_shape)
+        if ttnn.device.is_blackhole():
+            trace_region_size = _BH_TRACE_REGION_SIZE
+        else:
+            sizes = _WH_EDIT_TRACE_REGION_SIZES if pipeline_config.get("edit", False) else _WH_TRACE_REGION_SIZES
+            trace_region_size = sizes[tuple(mesh_shape)]
+        return super().get_device_params(
+            mesh_shape, pipeline_config, **{"trace_region_size": trace_region_size, **overrides}
+        )
+
     @classmethod
     def create_pipeline(
         cls,
@@ -376,10 +362,15 @@ class QwenImagePipeline(PipelineAPIMixin):
         mesh_device: ttnn.MeshDevice,
         cfg_enabled: bool = True,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        dbcache: DBCacheConfig | None = None,
+        pipeline_config: dict | None = None,
     ) -> QwenImagePipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape, edit=_mode(checkpoint_name).max_images > 0)
         config = QwenImagePipelineConfig.default(
-            mesh_shape=mesh_device.shape,
+            **pipeline_config,
             cfg_enabled=cfg_enabled,
+            dbcache=dbcache,
             checkpoint_name=checkpoint_name,
         )
         return cls(device=mesh_device, config=config)
