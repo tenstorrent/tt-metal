@@ -1045,6 +1045,9 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    if (args.union_walk) {
+        defines["SPARSE_RING_UNION_WALK"] = "1";
+    }
     if (args.program_config.matmul_math_fidelity.has_value()) {
         defines["SDPA_MATMUL_FIDELITY"] =
             std::to_string(static_cast<uint32_t>(*args.program_config.matmul_math_fidelity));

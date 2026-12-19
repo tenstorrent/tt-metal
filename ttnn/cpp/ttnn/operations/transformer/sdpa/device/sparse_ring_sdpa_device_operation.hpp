@@ -62,6 +62,7 @@ SparseRingSDPAResult sparse_ring_sdpa(
     bool kv_chains = true,
     const std::optional<ttnn::Tensor>& side_q = std::nullopt,
     const std::optional<ttnn::Tensor>& side_out = std::nullopt,
-    const std::optional<ttnn::Tensor>& side_stats = std::nullopt);
+    const std::optional<ttnn::Tensor>& side_stats = std::nullopt,
+    bool union_walk = false);
 
 }  // namespace ttnn::prim
