@@ -166,6 +166,13 @@ ttnn::Tensor untilize(
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
+    // untilize_native's L1 budgeting (is_enough_space) dereferences device() before the device op
+    // validates; it is null for host/unallocated storage.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "untilize: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "untilize: input tensor is not allocated");
     using ttnn::operations::data_movement::untilize_codegen::codegen_cb_plan_fits_live_l1;
     using ttnn::operations::data_movement::untilize_codegen::is_demoted;
     using ttnn::operations::data_movement::untilize_codegen::supported_by_codegen;

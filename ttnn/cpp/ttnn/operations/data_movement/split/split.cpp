@@ -136,6 +136,13 @@ std::vector<ttnn::Tensor> split(
     const ttsl::SmallVector<int64_t>& split_sizes,
     int64_t dim,
     const std::optional<MemoryConfig>& memory_config_arg) {
+    // device() is dereferenced below (grid sizing / mem-config derivation) before the device op
+    // validates; it is null for host/unallocated storage.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "Split: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "Split: input tensor is not allocated");
     const auto& input_shape = input_tensor.logical_shape();
 
     // Normalize negative dimension to positive index.
