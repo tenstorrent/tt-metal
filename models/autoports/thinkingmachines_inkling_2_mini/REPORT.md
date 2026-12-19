@@ -1,4 +1,4 @@
-Current item: test saturating unsigned subtraction for tiny corrections | started 2026-12-19 04:58:22 UTC | next: measure the 42-visit schedule and complete 32K history | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: check the 42-visit cache boundary against two full FP32 prompts | started 2026-12-19 05:00:09 UTC | next: compare integrated 32K stage profiles and forecast SWE throughput | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3138,3 +3138,35 @@ Device .0765 h. Both early expert choices matched cold and resumed suffix logits
 **Saturating correction.** The current PACK vector loop uses shift, compare, mask, add, zero selection and widening multiply-add. Test an unsigned saturating subtraction from the exponent field with the extra code bit intact. Set the opposite sign with a masked vector addition. The encoder always writes a zero code on tiny operands. The only differences allowed after SrcA truncation are the signs of exact zeros. Exhaust the finite high words and all valid codes, then check all K/V, projection and final output comparisons against fully expanded words on the board. Saving one eight-beat operation per 64 elements in two 128 × 128 matrices saves up to 4096 cycles or 3.03 µs per page. The 12/24/12 schedule has 20 compact sliding and four compact global visits. This gives .17 ms B1 and 1.87 ms B16 at 32K. Estimate .06 h development and .06 device h.
 
 Host validation of the saturating path covered both signs, each finite high word and every valid correction payload. All eight CPU byte checks passed, including the explicit zero payload invariant. The opt-in affects only the isolated probe. Check all seven shapes for exact cache, projection and output equality before any full-graph change.
+
+#### Narrow paired attention at c65629516b4
+
+Device .0746 h. Times in µs per isolated attention call. All 56 combinations matched the expanded reference in the projection, KV and output checks. The long probe used all 8192 physical page addresses with repeated content. Loop groups the four K products. Ahead overlaps the next QK with the relative page.
+
+| Visit | Context | Batch | KV | Control | Loop | Ahead | Both |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 0 | 2048 | 1 | expanded | 59.65 | 58.77 | 59.24 | 59.96 |
+| 0 | 2048 | 1 | packed | 99.55 | 99.75 | 93.51 | 93.67 |
+| 5 | 4096 | 16 | expanded | 481.54 | 481.97 | 495.70 | 501.19 |
+| 5 | 4096 | 16 | packed | 1073.31 | 1065.22 | 1070.69 | 1063.91 |
+| 5 | 32768 | 1 | expanded | 255.37 | 248.40 | 248.30 | 245.44 |
+| 5 | 32768 | 1 | packed | 568.63 | 568.93 | 564.72 | 568.93 |
+| 0 | 2048 | 16 | expanded | 233.30 | 234.00 | 241.55 | 241.55 |
+| 0 | 2048 | 16 | packed | 385.24 | 380.66 | 382.53 | 384.03 |
+| 5 | 4096 | 4 | expanded | 210.35 | 205.46 | 204.86 | 200.86 |
+| 5 | 4096 | 4 | packed | 369.95 | 369.13 | 369.20 | 370.45 |
+| 5 | 32768 | 16 | expanded | 2749.98 | 2743.59 | 2759.31 | 2761.99 |
+| 5 | 32768 | 16 | packed | 7472.86 | 7468.81 | 7463.15 | 7481.54 |
+| 5 | 1048448 | 1 | expanded | 5244.57 | 5230.04 | 5229.56 | 5234.91 |
+| 5 | 1048448 | 1 | packed | 14694.13 | 14686.52 | 14682.16 | 14675.99 |
+
+Multiplying the local timings by 10 expanded and 20 packed visits, and the global timings by 2 expanded and 4 packed visits, gives these savings in µs for the corrected stages. They are estimates from the isolated program, excluding the twelve ordinary visits.
+
+| Batch and context | Control | Loop | Ahead | Both |
+|---|---:|---:|---:|---:|
+| B1 32768 | 5372.76 | 17.54 | 154.68 | 133.16 |
+| B1 1048448 | 71853.16 | 64.30 | 202.80 | 206.38 |
+| B16 4096 | 15294.12 | 116.10 | −46.14 | −60.00 |
+| B16 32768 | 45429.20 | 113.58 | −8.12 | −117.04 |
+
+The predicted .37 ms B16 benefit did not materialize, and enabling both changes slowed B16. Keep the ordinary low-term loop for the pilot. The B1 relative-page result depends on a single 6 µs change in the compact local timing. Offset decoding has much more impact. In B16 at 32K, the four compact global visits spend 18.89 ms more than the corresponding expanded calls. Test the saturation change first. The compile and host check at 9e6325bdad0 took .026 h including hooks.
