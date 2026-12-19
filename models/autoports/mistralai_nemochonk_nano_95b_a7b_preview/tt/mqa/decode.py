@@ -262,12 +262,13 @@ class MQADecode:
         self.dbg = self.dbgk = None
         ngroups_max = -(-npt // G)  # local key groups (one per block) per core
         self.keycap = -(-ngroups_max // 32) * 1024  # keys: 32 per owned group (key_code in mqa_decode_role.cpp)
-        # kring (opt-in): dm independent of max_ctx. The 16-bit keys live in an L1 ring of KRING_KEYS (32 KB); a user
+        # kring (DEFAULT; NEMO_MQA_EXP=nokring: the max_ctx-sized key array; off with the opt-in spec / nsplit, not
+        # built with them; mqa_kring, mqa_kringt, mqa_l1t: outputs identical to the key array): dm independent of max_ctx. The 16-bit keys live in an L1 ring of KRING_KEYS (32 KB); a user
         # with more owned keys writes each score tile's keys (2 KB) to a DRAM scratch page per (user, core) (the debug
         # key page layout) and the round-2 histogram and the compaction stream them back. The page table keeps only
         # this core's groups j = g + i G (every access is to an own group): ceil(npt / G) entries
         exp0 = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
-        self.kring = "kring" in exp0
+        self.kring = "nokring" not in exp0 and not ({"spec", "nsplit"} & exp0)
         # sel24 (opt-in): 32-bit keys, a 3rd radix round (24-bit select), hi/lo head weights and ReLU operand
         # (kernel EXP_SEL24; mqa_fp8a + CPU emulations emu_sel24 / emu_split: the 16-bit select was out of bounds)
         self.sel24 = "sel24" in exp0
