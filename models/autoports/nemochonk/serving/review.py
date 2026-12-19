@@ -165,7 +165,9 @@ def summary(rows):
     return result
 
 
-def review(root, *, task=None, turn=None, chars=600):
+def review(root, *, task=None, turn=None, chars=600, details=False):
+    if task and details:
+        raise ValueError("Use --details for all tasks or --task to select one")
     if chars < 0 or chars == 1 or (turn is not None and (not task or turn <= 0)):
         raise ValueError("Select --task with a positive --turn and --chars zero or at least two")
     report = scan(root)
@@ -187,7 +189,7 @@ def review(root, *, task=None, turn=None, chars=600):
     by_task = {}
     for name in tasks:
         items = groups[name]
-        details = evidence(root, folder, name, items, chars)
+        record = evidence(root, folder, name, items, chars)
         result = outcomes.get(name, {})
         entry = summary(items)
         entry.update(
@@ -197,7 +199,7 @@ def review(root, *, task=None, turn=None, chars=600):
             audit=result.get("audit"),
             harness_flags=result.get("flags"),
             review_candidates=result.get("review_candidates"),
-            exit=result.get("exit_status") or details["exit"],
+            exit=result.get("exit_status") or record["exit"],
             flagged_turns=[r["turn"] for r in items if r["flags"]],
         )
         if items and entry["http_s"]:
@@ -207,10 +209,10 @@ def review(root, *, task=None, turn=None, chars=600):
             busy = http(spans, {}, span, 1)["busy_s"]
             entry["between_calls_s"] = max(0, span - busy)
             entry["overlap_s"] = max(0, entry["http_s"] - busy)
-        if task:
+        if task or details:
             if turn and turn > len(items):
                 raise ValueError(f"Task {task} has only {len(items)} captured turns")
-            entry.update(path=details["path"], patch=details["patch"])
+            entry.update(path=record["path"], patch=record["patch"])
             entry["replies"] = items if turn is None else [items[turn - 1]]
         else:
             for item in items:
@@ -234,7 +236,9 @@ def review(root, *, task=None, turn=None, chars=600):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, metavar="job")
-    parser.add_argument("--task")
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument("--task")
+    select.add_argument("--details", action="store_true", help="Keep patches and every reply for all tasks in one scan")
     parser.add_argument("--turn", type=int, help="One-based reply index including turns dropped by the agent")
     parser.add_argument("--chars", type=int, default=600, help="Excerpt length per field, zero keeps the full text")
     print(json.dumps(review(**vars(parser.parse_args())), indent=2, ensure_ascii=False))

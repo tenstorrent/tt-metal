@@ -110,6 +110,17 @@ class TestReview(unittest.TestCase):
             self.assertIn("absent_from_trajectory", capped["flags"])
             self.assertEqual(capped["answer"], "cut at cap")
 
+    def test_full_audit(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            job(root)
+            report = review(root, details=True, chars=0)
+            self.assertEqual(report["scan"]["missing_tasks"], ["three"])
+            for name in ("one", "two", "three"):
+                self.assertEqual(report["tasks"][name], review(root, task=name, chars=0)[name])
+            with self.assertRaises(ValueError):
+                review(root, task="two", details=True)
+
     def test_avoid_ambiguous_estimates(self):
         with TemporaryDirectory() as d:
             root = Path(d)

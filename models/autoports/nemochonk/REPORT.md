@@ -1,4 +1,4 @@
-Current item: SWE-short response review, verifier and audit | Started 2026-12-19T01:49:18Z | Next: Check conversation accuracy and million history | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Track SWE-short, examine captured commands and verifier results | Started 2026-12-19T01:50:10Z | Next: Check conversation accuracy and million history | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1544,3 +1544,14 @@ None exceeded 589312. This small sample cannot bound unseen
 long replies. Retain full concurrency, watch preemptions.
 Calibration .043 h actual including response check, CPU 278+7 pass.
 SWE-short 1797644933 in flight. Allow .20 h including verifier.
+
+01:50 UTC. Allow .04 h for a single-pass SWE audit export.
+The last two-task reply archive was 6.2 MiB. At the same rate
+asking for full evidence individually on 100 tasks would read
+about 30 GiB and repeat all joins. Target one scan and one
+detail pass. Keep the per-task output and verdict process.
+
+01:50 UTC. Full export .006 h elapsed. On 1797597639, 57 ms
+including interpreter startup. 37 turns (22 and 15), 12 retrieval
+flags, both patches and all capture IDs accounted for. CPU 279+7
+pass, including exact evidence equality with individual exports.
