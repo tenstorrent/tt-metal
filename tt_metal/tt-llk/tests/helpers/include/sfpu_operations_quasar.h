@@ -567,7 +567,7 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
-        erfinv_init<APPROX>();
+        erfinv_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
@@ -1616,7 +1616,7 @@ void call_unary_sfpu_operation_quasar(
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
         // calculate_erfinv fixes its own per-face ITERATIONS = 8, as on Blackhole.
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {

@@ -13,6 +13,7 @@ from tests.ttnn.utils_for_testing import (
     flush_subnormal_values_to_zero,
 )
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
+    assert_all_nonfinite,
     generate_bfloat16_bits,
     generate_bfloat16_bits_in_range,
     flush_to_zero,
@@ -20,6 +21,7 @@ from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     MAX_BF16,
     SMALLEST_NORMAL_BF16,
 )
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 from tt_py_test_utils_common.utility_functions import is_quasar
 
@@ -377,6 +379,38 @@ def test_error_functions(device, ttnn_op, low, high):
     result = ttnn.to_torch(tt_result)
 
     assert_with_pcc(golden, result, 0.999)
+
+
+def test_erfinv_error_bound(device):
+    # PCC misses a scaled result: bound every bf16 in [-0.95, 0.95] against the float64 erfinv with
+    # the unit_tests_llk erfinv tolerance, |err| <= max(0.02, 0.06 * |ref|). ±1 return signed inf, NaN returns NaN,
+    # which WH/BH bf16 Dest reads back as inf (tenstorrent/tt-llk#675).
+    x = generate_bfloat16_bits_in_range(-0.95, 0.95)
+    ref = torch.erfinv(x.double())
+    result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(x, device))).double()
+    err = (result - ref).abs()
+    # The 0.02 floor covers tiny |x| (1e-3 to 1e-2), where calculated_value cancels toward 0.
+    assert torch.all(err <= torch.clamp(0.06 * ref.abs(), min=0.02)), err.max()
+
+    if is_quasar():
+        # (0.95, 1): a = 1 - x^2 is small, the 16-bit Dest log reduction matters most and erfinv grows fastest.
+        near_one = torch.cat(
+            [generate_bfloat16_bits_in_range(0.95, 0.999), generate_bfloat16_bits_in_range(-0.999, -0.95)]
+        )
+        ref = torch.erfinv(near_one.double())
+        result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(near_one, device))).double()
+        rel = (result - ref).abs() / ref.abs()
+        assert torch.all(rel <= 2.0**-7), rel.max()
+
+    edges = torch.tensor([[1.0, -1.0, float("nan"), -float("nan")] * 8], dtype=torch.bfloat16)
+    edge_result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(edges, device)))
+    assert torch.all(torch.isposinf(edge_result[:, 0::4])), edge_result
+    assert torch.all(torch.isneginf(edge_result[:, 1::4])), edge_result
+    nan_lanes = torch.cat([edge_result[:, 2::4], edge_result[:, 3::4]])
+    if is_quasar():
+        assert torch.all(torch.isnan(nan_lanes)), edge_result
+    else:
+        assert_all_nonfinite(nan_lanes, "erfinv(NaN)")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
