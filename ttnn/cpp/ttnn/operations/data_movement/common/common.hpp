@@ -11,6 +11,8 @@
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 
+#include <tt-metalium/utils/math.hpp>
+
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
@@ -47,6 +49,29 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
 // and for a FLOAT32 output, since Quasar's packer can't write a 16-bit Dest into a Float32 tile (#68925).
 inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt_metal::DataType output) {
     return input == tt::tt_metal::DataType::INT32 || output == tt::tt_metal::DataType::FLOAT32;
+}
+
+// The bytes a tensor-args slice reader reads from page 0 of its start or end index tensor: the num_dims 4-byte
+// indices, rounded up to the index buffer's alignment. The read then stays inside page 0's allocation, which is
+// aligned_page_size() bytes, instead of running past a small index buffer (and past the end of L1 when that buffer
+// sits at the top of an L1 bank, #69788).
+inline uint32_t slice_index_tensor_read_bytes(const Tensor& index_tensor, uint32_t num_dims, const char* name) {
+    const uint32_t index_bytes = num_dims * static_cast<uint32_t>(sizeof(uint32_t));
+    TT_FATAL(
+        index_tensor.dtype() == tt::tt_metal::DataType::INT32 || index_tensor.dtype() == tt::tt_metal::DataType::UINT32,
+        "Tensor-args slice: the {} tensor must be INT32 or UINT32 (the reader takes its words as integers), but has "
+        "dtype {}",
+        name,
+        index_tensor.dtype());
+    const auto* buffer = index_tensor.buffer();
+    TT_FATAL(
+        buffer->page_size() >= index_bytes,
+        "Tensor-args slice: the {} tensor's first page must hold all {} indices ({} B), but its page is {} B",
+        name,
+        num_dims,
+        index_bytes,
+        buffer->page_size());
+    return tt::round_up(index_bytes, buffer->alignment());
 }
 
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,

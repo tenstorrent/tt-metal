@@ -8,6 +8,7 @@
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_metal2_names.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <span>
@@ -17,6 +18,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -57,15 +59,21 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
         .num_entries = num_input_tiles,
         .data_format_metadata = dfb_data_format,
     };
+    std::uint32_t num_dims = static_cast<std::uint32_t>(input_tensor.padded_shape().rank());
+
+    // The reader reads only the num_dims indices from page 0 of each index tensor, not a whole tile (#69788).
+    const uint32_t start_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(start_tensor, num_dims, "start");
+    const uint32_t end_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(end_tensor, num_dims, "end");
+
     // The reader reads the start index tensor and then the end index tensor into this region, copying
     // the indices out after each read. It is private to the reader and carries nothing between kernels,
     // so it is a scratchpad.
     ScratchpadSpec tensor_scratch{
         .unique_id = TA_TENSOR,
-        .size_per_node = single_tile_size,
+        .size_per_node = std::max(start_read_bytes, end_read_bytes),
     };
-
-    std::uint32_t num_dims = static_cast<std::uint32_t>(input_tensor.padded_shape().rank());
     auto tile_shape = input_tensor.tensor_spec().tile().get_tile_shape();
     uint32_t tile_width = tile_shape[1];
     uint32_t tile_height = tile_shape[0];
@@ -161,6 +169,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
                 {"num_dims", num_dims},
                 {"tile_width", tile_width},
                 {"tile_height", tile_height},
+                {"start_read_bytes", start_read_bytes},
+                {"end_read_bytes", end_read_bytes},
             },
         .runtime_arg_schema =
             {

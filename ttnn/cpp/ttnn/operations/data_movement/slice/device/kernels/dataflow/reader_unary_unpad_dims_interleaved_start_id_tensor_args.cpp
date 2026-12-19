@@ -13,6 +13,11 @@ void kernel_main() {
     constexpr uint32_t num_dims = get_arg(args::num_dims);
     const uint32_t tile_width = get_arg(args::tile_width);
     const uint32_t tile_height = get_arg(args::tile_height);
+    // Bytes to read from page 0 of each index tensor: its num_dims indices, rounded up to the index buffer's
+    // alignment. A whole tile would run past a small index buffer, and past the end of L1 when it sits at the top of
+    // an L1 bank (#69788).
+    constexpr uint32_t start_read_bytes = get_arg(args::start_read_bytes);
+    constexpr uint32_t end_read_bytes = get_arg(args::end_read_bytes);
 
     // Three num_dims-long common vararg blocks, in the order the host appends them: the per-dimension
     // unpadded and padded tile counts, then the input's padded shape.
@@ -36,11 +41,6 @@ void kernel_main() {
     const auto start_tensor_accessor = TensorAccessor(tensor::start);
     const auto end_tensor_accessor = TensorAccessor(tensor::end);
 
-    // Each index tensor holds num_dims values at the start of its page 0: read only those (rounded up to the 16 B NoC
-    // alignment), not a whole input tile, which runs past the end of a small index buffer (and of L1 when the buffer
-    // sits at the top of an L1 bank).
-    constexpr uint32_t index_bytes = (num_dims * sizeof(uint32_t) + 15) & ~15u;
-
     // Read start and end indices from tensors using TensorAccessor
     uint32_t start_indices[num_dims];
     [[maybe_unused]] uint32_t end_indices[num_dims];
@@ -49,7 +49,7 @@ void kernel_main() {
     Scratchpad<volatile uint32_t> staging(scratch::tensor);
 
     // Read start tensor data into the staging region
-    noc.async_read(start_tensor_accessor, staging, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(start_tensor_accessor, staging, start_read_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         // Read the indices under a lock, which discards any cached copy, so the reads see what the NoC just wrote.
@@ -60,7 +60,7 @@ void kernel_main() {
     }
 
     // Read end tensor data into the staging region
-    noc.async_read(end_tensor_accessor, staging, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(end_tensor_accessor, staging, end_read_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         auto staging_lock = staging.scoped_lock(0, num_dims);
