@@ -11,6 +11,7 @@ the present chips (tt/moe), and the references do the same.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import time
 
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.ccl import ccl_cores
@@ -223,7 +224,10 @@ def main():
                   f"{gain(a2[active][:, (KS + P_) * 32:], rn_qr[active][:, :S * 32]):.5f}", flush=True)
         ok_all = True
         for chip in range(TP):
-            zd = read_z(state, 1, chip).double()
+            zr = read_z(state, 1, chip)
+            zd = zr.double()
+            # bit-exact fingerprint of z (opt-in kernel variants that must not change the math compare these lines)
+            print(f"RES chip{chip} z bits sha1 {hashlib.sha1(zr.float().contiguous().view(torch.int32).numpy().tobytes()).hexdigest()[:16]}", flush=True)
             gqv, gfv = gain(zd, z_q), gain(zd, z_f)
             ok = pcc(zd, z_q) > 0.999 and abs(gqv - 1) <= GAIN_TOL
             ok_all &= ok

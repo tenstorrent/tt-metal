@@ -22,6 +22,22 @@
 #include "moe_sfpu.h"
 #endif
 #include "../../fused/kernels/custom_mm_hifi2.h"
+#ifdef MOE_YBLOCK
+#include "api/compute/experimental/pack_block.h"
+#endif
+#endif
+
+#if defined(MOE_YBLOCK) && defined(TRISC_PACK)
+// MOE_YBLOCK (NEMO_MOE_YBLOCK=1, opt-in): the HALF y tiles of a DEST half in ONE packer MOP (llk_pack_block's
+// contiguous MOP: one Last=1 PACR per block instead of per tile, so the L1-accumulating packs pipeline) to the
+// consecutive cb_y tiles from tile0 (out of order, as pack_tile<true>; the CB pointers do not move). Compact layout:
+// tiles 16 DEST rows apart, face 1 at row 8 (the W / Z strides of _llk_pack_custom_mm_init_<Compact>). Each y tile is
+// still accumulated once per (expert, half) in the same order: bit-identical to the per-tile packs.
+inline void moe_pack_y_block(uint32_t dst0, uint32_t cb, uint32_t tile0, uint32_t n) {
+    const std::uint8_t id = get_output_id(cb);
+    const uint32_t addr = get_output_tile_address<true, PackMode::Default>(id, tile0);
+    _llk_pack_block_contiguous_<DST_SYNC_MODE, DST_ACCUM_MODE>(dst0, addr, n);
+}
 #endif
 
 namespace {
@@ -292,6 +308,9 @@ void kernel_main() {
 #define MOE_ACQ() tile_regs_acquire()
 #define MOE_RWAIT() tile_regs_wait()
 #endif
+#ifdef MOE_YBLOCK
+    bool yblk = false;
+#endif
     for (uint32_t k = 0; k < nu; ++k) {
         cb_wait_front(cb_ctl, 1);
         const uint32_t mask = read_tile_value(cb_ctl, 0, 0);
@@ -371,6 +390,10 @@ void kernel_main() {
                 custom_mm_block_uninit<DEF>(cb_y);
             } else {
                 custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
+#ifdef MOE_YBLOCK
+                pack_block_contiguous_init(cb_y);
+                yblk = true;
+#endif
                 pack_reconfig_l1_acc(1);
                 for (uint32_t hf = 0; hf < 2; ++hf) {
                     MOE_ACQ();
@@ -380,15 +403,25 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     MOE_RWAIT();
+#ifdef MOE_YBLOCK
+                    PACK((moe_pack_y_block(0, cb_y, rt * K + hf * HALF, HALF)));
+#else
                     for (uint32_t t = 0; t < HALF; ++t) {
                         pack_tile<true>(t, cb_y, rt * K + hf * HALF + t);
                     }
+#endif
                     tile_regs_release();
                 }
                 pack_reconfig_l1_acc(0);
                 custom_mm_block_uninit<CMP>(cb_y);
             }
         }
+#ifdef MOE_YBLOCK
+        if (yblk) {  // the standard pack MOP back for the a packs (as custom_mm_block_init programmed it for cb_a)
+            PACK((llk_pack_init<PackMode::Default, false>(cb_a)));
+            yblk = false;
+        }
+#endif
         MOE_ACC(p_w2);
         cb_pop_front(cb_a, U * RT);
         cb_pop_front(cb_wt, RT);

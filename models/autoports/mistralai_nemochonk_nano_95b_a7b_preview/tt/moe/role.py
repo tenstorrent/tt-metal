@@ -65,6 +65,11 @@ COMB_DEFINES = [("MOE_COMB_EARLY", "1")] if COMB_EARLY else []
 # box (as at B = 1) and the experts wait for B records, instead of the relay through the lead combine core (wait for
 # all B, then one multicast): removes the relay hop (route sent -> routes relayed 2.3 us at B=16 EPB=4, moe_epb16).
 ROUTE_DIRECT = os.environ.get("NEMO_MOE_ROUTE_DIRECT", "0") == "1"
+# Expert W2 y packs (opt-in): the 12 L1-accumulating [R,32] y tiles of a DEST half in one block pack MOP instead of
+# 12 pack_tile calls (each ends in a draining Last PACR). moe_prof16: the packer is the busiest expert thread at B=16
+# (~1.64 us per touch in W2); bound <= 26 us/program (reads phase 213.7 vs DRAM floor 187.4). LoFi path only.
+YBLOCK = os.environ.get("NEMO_MOE_YBLOCK", "0") == "1"
+YBLOCK_DEFINES = [("MOE_YBLOCK", "1")] if YBLOCK else []
 
 
 def tail_ag(R, RT, TP):
@@ -463,7 +468,7 @@ class MoEDecode:
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING, "moe_flag_off": NWc * RT * CT * tb32,
              "moe_route_n": B if (B == 1 or ROUTE_DIRECT) else 1},
-            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES + COMB_DEFINES,
+            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES + COMB_DEFINES + YBLOCK_DEFINES,
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
         # ---- COMBINE
