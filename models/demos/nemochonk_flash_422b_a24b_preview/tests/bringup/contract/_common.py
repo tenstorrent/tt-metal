@@ -40,6 +40,36 @@ TTNN_DTYPES = {
 DUMP_DTYPES = {"bfloat8_b": "bfp8", "bfloat16": "bf16"}  # kv_dump_compare.py decode_chunk dtypes
 TILE_BYTES = {"bfp8": 1088, "bf16": 2048}  # one 32x32 tile
 
+# The decode P/D table (agentic-models #514, 312fa9ba): 19 configs in this order. K and V are 8 configs each: config
+# bj holds tile column j (cols 32j..32j+31) of a 32-token [32, 256] row-block, one bfloat8_b 32x32 tile of 1088 B.
+TILE_COLS = 8
+GDP_S_TOKENS, GDP_S_BYTES = 352, 16384  # one value head's S [64, 128] bf16 per segment
+GDP_CONV_TOKENS, GDP_CONV_BYTES = 32, 384  # one 64-channel x 3 x bf16 page per segment
+CONV_CHANNELS, CONV_PAGE_CHANNELS = 28160, 64
+GDP_COPIES = 2  # the decode side double-buffers the GDP state: the snapshot covers both copies
+INDEX_BYTES = 8192  # 32 tokens x 128 bf16
+
+
+def table_configs(kv_extent: int, gdp_heads: int) -> list[dict]:
+    """The 19 table configs as the decode side publishes them: name, kind (adapter.cache_kind), tile column (K/V),
+    tensor type, chunk_n_tokens, chunk_size_bytes, max_sequence_length, snapshot."""
+    kv = dict(snapshot=False, tokens=RECORD, extent=kv_extent)
+    cfgs = [
+        dict(kv, name=f"{8 * (kind == 'value') + j:02d}_{kind[0]}_b{j}", kind=kind, col=j, bytes=1088)
+        for kind in ("key", "value")
+        for j in range(TILE_COLS)
+    ]
+    cfgs.append(dict(kv, name="16_index_k", kind="index", col=None, bytes=INDEX_BYTES))
+    cfgs.append(
+        dict(name="17_gdp_s", kind="gdp_state", col=None, snapshot=True, tokens=GDP_S_TOKENS, bytes=GDP_S_BYTES,
+             extent=gdp_heads * GDP_COPIES * GDP_S_TOKENS)
+    )
+    cfgs.append(
+        dict(name="18_gdp_conv", kind="conv_state", col=None, snapshot=True, tokens=GDP_CONV_TOKENS,
+             bytes=GDP_CONV_BYTES, extent=CONV_CHANNELS // CONV_PAGE_CHANNELS * GDP_COPIES * GDP_CONV_TOKENS)
+    )
+    return cfgs
+
 
 def answer(s, key: str):
     """The owner's answer: the spec's serving.<key>, else serving_answers.yaml, else this contract's default."""
@@ -97,7 +127,12 @@ class Geometry:
         self.record_bytes = {
             n: w // 32 * TILE_BYTES.get(self.dump_dtypes[n] or "bfp8", 1088) for n, w in self.width.items()
         }
-        self.rows = self.max_seq // self.sp  # KV rows per chip per slot and layer
+        self.rows = self.max_seq // self.sp  # KV rows per chip per slot and layer (the device model's state)
+        # the table's K / V / index extent is the decode side's context, not the ladder's positions (the KV Manager
+        # refuses a migration unless both sides have the same chunk_n_tokens and extent)
+        self.kv_extent = int(answer(s, "kv_extent"))
+        self.kv_block_size = int(answer(s, "kv_block_size"))
+        self.configs = table_configs(self.kv_extent, self.gdp_heads)
         self.kv_thr = max(float(s.get("serving.min_kv_pcc")), s.threshold("state", 0.97))
         self.state_thr = s.threshold("state", 0.97)
         self.tail = int(s.get("tests.contract_tail_pad"))

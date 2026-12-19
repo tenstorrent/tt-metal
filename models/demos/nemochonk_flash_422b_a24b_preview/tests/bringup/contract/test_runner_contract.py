@@ -19,14 +19,16 @@ tt-d-gen's own code.
             there: one to max_seq (its last chunk pulled back to max_seq - chunk over rows the state already holds),
             one to where that chunk started (same history, no pull-back)
   checks    every request reaches PREFILL_DONE at its length, admitted at the resident the server's rules give (the
-            acks retire every chunk, one per served layer); the table: one Kv config per DSA cache (key, value,
-            index: 32-token records of the kv_dtype, max_seq positions, only the DSA layers) and one Snapshot config
-            per GDP state (gdp_state, conv_state: only the GDP layers, every slot the same segments), every record
+            acks retire every chunk, one per served layer); decode's 19-config table (agentic-models #514): 16 Kv
+            configs of 1088 B (00_k_b0..07_k_b7, 08_v_b0..15_v_b7: tile column j of a 32-token K / V row-block, at
+            config b0's address + 1088 * j), 16_index_k (8192 B), all on the DSA layers with the kv_extent positions;
+            17_gdp_s (352 tokens, 16384 B, 80 segments) and 18_gdp_conv (32 tokens, 384 B, 880 segments) Snapshot
+            configs on the GDP layers (both decode copies, every slot the same segments), every record
             present, 64-byte aligned, inside its bank, none overlapping (kv_table.layout_failures and the same rule
             over every record), the bytes per layer tt-d-gen's tables.py lays out for that profile; every record read
             over UMD (replicas equal), the DSA records dumped as kv_dram_poke does and loaded with tt-d-gen's
-            kv_dump_compare.py (coverage, decode): vs the golden PCC >= max(0.93, the spec's state threshold), the
-            pad rows of the last record zero; the GDP state decoded by adapter.snapshot_state vs the golden's
+            kv_dump_compare.py (coverage, decode; the 8 K / V tile configs reassembled column-wise into [n, 256]): vs the golden PCC >= max(0.93, the spec's state threshold), the
+            pad rows of the last record zero; the two GDP copies byte-identical, the first decoded by adapter.snapshot_state vs the golden's
             snapshot at the request's length; the two final requests byte-identical over the range both computed
             from the same history (reuse on: the reused prefix and the pulled-back overlap; off: the shorter one)
 
@@ -379,45 +381,51 @@ def overlap_failures(records: dict) -> list[str]:
 
 
 def check_table(table, adapter, tables, fails: list) -> dict:
-    """The configs, their coverage and layout, and the bytes tt-d-gen's tables.py derives; {kind: config id}."""
+    """The 19 configs (decode's P/D table, agentic-models #514), their coverage and layout, and the bytes tt-d-gen's
+    tables.py derives; {kind: [config ids]} (key / value: the 8 tile-column configs in column order)."""
     import ttnn
+    from collections import Counter
 
     D = ttnn.experimental.disaggregation
     n_cfg = table.num_configs()
-    kinds = {}
-    for c in range(n_cfg):
+    want_cfgs = G.configs
+    if n_cfg != len(want_cfgs):
+        fails.append(f"table: {n_cfg} configs, want {len(want_cfgs)} ({', '.join(c['name'] for c in want_cfgs)})")
+        return {}
+    kinds: dict = {}
+    for c, w in enumerate(want_cfgs):
         k = adapter.cache_kind(c)
-        if k not in KINDS or k in kinds:
-            fails.append(f"adapter.cache_kind({c}) = {k!r}: want each of {sorted(KINDS)} once")
-        kinds[k] = c
-    missing = sorted(set(KINDS) - set(kinds))
-    if missing:
-        fails.append(f"table: {n_cfg} configs, none of kind {missing} (adapter.cache_kind)")
-        return kinds
-    kv_ids = [kinds[k] for k in ("key", "value", "index")]
-    snap_ids = [kinds[k] for k in ("gdp_state", "conv_state")]
+        if k != w["kind"]:
+            fails.append(f"adapter.cache_kind({c}) = {k!r}, want {w['kind']!r} (config {w['name']})")
+        kinds.setdefault(w["kind"], []).append(c)
+    kv_ids = [c for c, w in enumerate(want_cfgs) if not w["snapshot"]]  # configs 0..16: ids == layout config index
+    snap_ids = [c for c, w in enumerate(want_cfgs) if w["snapshot"]]
+    for name, w in G.width.items():
+        if w % 32 or (name != "index_key" and w // 32 != C.TILE_COLS):
+            fails.append(f"{name}: width {w}; the 8-tile-column K/V configs need [n, {32 * C.TILE_COLS}] rows")
     records, all_records = {}, {}
-    for k, c in kinds.items():
+    for c, w in enumerate(want_cfgs):
         cfg = table.config(c)
-        snap = k in ("gdp_state", "conv_state")
+        snap = w["snapshot"]
         want_type = D.KvChunkTensorType.Snapshot if snap else D.KvChunkTensorType.Kv
+        tag = f"config {c} ({w['name']})"
         if cfg.tensor_type != want_type:
-            fails.append(f"table config {c} ({k}): tensor_type {cfg.tensor_type}, want {want_type}")
+            fails.append(f"table {tag}: tensor_type {cfg.tensor_type}, want {want_type}")
         if int(cfg.num_slots) < SLOTS:
-            fails.append(f"table config {c} ({k}): {int(cfg.num_slots)} slots, want >= {SLOTS}")
+            fails.append(f"table {tag}: {int(cfg.num_slots)} slots, want >= {SLOTS}")
         if int(cfg.num_layers) != len(G.layers):
-            fails.append(f"table config {c} ({k}): {int(cfg.num_layers)} layers, want the {len(G.layers)} served")
-        if not snap:
-            name = KINDS[k]
-            got = (int(cfg.chunk_n_tokens), int(cfg.chunk_size_bytes), int(cfg.max_sequence_length))
-            want = (C.RECORD, G.record_bytes[name], G.max_seq)
-            if got != want:
-                fails.append(
-                    f"table config {c} ({k}): (chunk_n_tokens, chunk_size_bytes, max_sequence_length) "
-                    f"{got}, want {want} ({G.dtypes[name]} [32, {G.width[name]}] records)"
-                )
-        step, extent = int(cfg.chunk_n_tokens), int(cfg.max_sequence_length)
-        positions = range(0, G.max_seq if not snap else extent, C.RECORD if not snap else max(step, 1))
+            fails.append(f"table {tag}: {int(cfg.num_layers)} layers, want the {len(G.layers)} served")
+        got = (int(cfg.chunk_n_tokens), int(cfg.chunk_size_bytes), int(cfg.max_sequence_length))
+        want = (w["tokens"], w["bytes"], w["extent"])
+        if got != want:
+            fails.append(
+                f"table {tag}: (chunk_n_tokens, chunk_size_bytes, max_sequence_length) {got}, want {want} "
+                "(decode's P/D table, agentic-models #514)"
+            )
+        step = int(cfg.chunk_n_tokens)
+        # K / V / index: the ladder's positions are the ones written (the extent is decode's context); a Snapshot
+        # config's whole synthetic window
+        positions = range(0, w["extent"] if snap else G.max_seq, max(step, 1))
         held = set()
         for slot in range(SLOTS):
             for layer in G.layers:
@@ -427,28 +435,46 @@ def check_table(table, adapter, tables, fails: list) -> dict:
                         all_records[(slot, layer, p, c)] = rec
                         held.add(layer)
                         if not snap:
-                            records[(slot, layer, p, kv_ids.index(c))] = rec
+                            records[(slot, layer, p, c)] = rec
         want_layers = set(G.gdp if snap else G.dsa)
         if held != want_layers:
-            fails.append(f"table config {c} ({k}) covers layers {sorted(held)}, want {sorted(want_layers)}")
+            fails.append(f"table {tag} covers layers {sorted(held)}, want {sorted(want_layers)}")
+        if not snap and held:
+            # the last position of the extent exists too (the KV Manager moves up to the decode context)
+            tail = w["extent"] - step
+            if not lookup(table, min(held), tail, 0, c)[1]:
+                fails.append(f"table {tag}: no record at the extent's last position {tail}")
         if snap:
-            counts = {
-                (sl, ly): sum(1 for (a, b, _, cc) in all_records if (a, b, cc) == (sl, ly, c))
-                for sl in range(SLOTS)
-                for ly in G.gdp
-            }
-            if len(set(counts.values())) != 1 or 0 in counts.values():
+            counts = Counter((sl, ly) for (sl, ly, _, cc) in all_records if cc == c)
+            segs = w["extent"] // step
+            bad = {(sl, ly): counts.get((sl, ly), 0) for sl in range(SLOTS) for ly in G.gdp
+                   if counts.get((sl, ly), 0) != segs}
+            if bad:
                 fails.append(
-                    f"table config {c} ({k}): segments per (slot, layer) {counts}: every slot and GDP layer "
-                    "must hold the same segments (kv_chunk_table.cpp conformSnapshot)"
+                    f"table {tag}: segments per (slot, layer) {dict(list(bad.items())[:4])}, want {segs} "
+                    f"({segs // C.GDP_COPIES} x {C.GDP_COPIES} decode copies) on every slot and GDP layer"
                 )
     layout = kv_table.layout_failures(records, G.dsa, SLOTS, G.max_seq, len(kv_ids))
     layout += overlap_failures(all_records)
+    # K / V bank striping: config bj's record is the 1088-byte tile at column j of the 8704-byte run, so its address
+    # is config b0's + 1088 * j in the same bank (the intended mapping; serving_contract.md)
+    stripe = []
+    for first in (0, C.TILE_COLS):
+        for (slot, layer, p, c), (addr, _, dg) in records.items():
+            if c == first:
+                for j in range(1, C.TILE_COLS):
+                    got = records.get((slot, layer, p, first + j))
+                    if got is None or got[0] != addr + 1088 * j or got[2] != dg:
+                        stripe.append((slot, layer, p, first + j))
+    if stripe:
+        layout.append(
+            f"{len(stripe)} K/V tile records not at config b0's address + 1088 * j in its bank, e.g. {stripe[:3]}"
+        )
     metrics.record("runner_layout_failures", len(layout))
     fails += [f"table layout: {f}" for f in layout]
 
     # the bytes per layer tt-d-gen's table tooling plans for this profile (tables.py)
-    roles = [adapter.cache_kind(c) for c in range(n_cfg)]
+    roles = [w["name"] for w in want_cfgs]
     cfgs = [table.config(c) for c in range(n_cfg)]
     by_layer = [sorted({roles[c] for c in (snap_ids if i in G.gdp else kv_ids)}) for i in G.layers]
     profile = {
@@ -484,22 +510,35 @@ def check_table(table, adapter, tables, fails: list) -> dict:
 
 # ---------------------------------------------------------------- the KV and the state through the table
 def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fails: list) -> dict:
-    """Dump slot's DSA records over [0, n) per config, load them with kv_dump_compare, PCC vs the golden; the dumps."""
+    """Dump slot's DSA records over [0, n) per config, load them with kv_dump_compare, PCC vs the golden; the dumps
+    ({config id: dump}). key / value are 8 configs of one tile each: each config reassembled as [n, 32] (bfloat8_b
+    tile storage), the 8 concatenated column-wise into [n, 256] before the comparison with the golden."""
     dumps, pccs = {}, []
     for kind in ("key", "value", "index"):
-        name, c = KINDS[kind], kinds[kind]
-        d = work / f"{case}_slot{slot}_{name}"
-        reader.dump(d, slot, G.dsa, 0, n, config=c)
-        try:
-            dump = kdc.load_dump(str(d), slot=slot, chunk_bytes=G.record_bytes[name])
-            kdc.coverage(dump, G.dsa, 0, n)
-        except ValueError as e:
-            metrics.record("runner_records_missing", 1)
-            fails.append(f"{case} {name}: {e}")
+        name = C.KV_NAMES[("key", "value", "index").index(kind)]
+        ids = kinds[kind]
+        w = 32 if kind != "index" else G.width[name]  # tile-column configs: one 32-wide tile per record
+        rb = G.configs[ids[0]]["bytes"]
+        ok_ids = []
+        for c in ids:
+            d = work / f"{case}_slot{slot}_{name}_c{c}"
+            reader.dump(d, slot, G.dsa, 0, n, config=c)
+            try:
+                dump = kdc.load_dump(str(d), slot=slot, chunk_bytes=rb)
+                kdc.coverage(dump, G.dsa, 0, n)
+            except ValueError as e:
+                metrics.record("runner_records_missing", 1)
+                fails.append(f"{case} {name} (config {c}): {e}")
+                continue
+            dumps[c] = dump
+            ok_ids.append(c)
+        if ok_ids != ids:
             continue
-        dumps[c] = dump
         for layer in G.dsa:
-            dev = kdc.reassemble(dump, layer, 0, n, dtype=G.dump_dtypes[name], width=G.width[name], storage="tile")
+            cols = [
+                kdc.reassemble(dumps[c], layer, 0, n, dtype=G.dump_dtypes[name], width=w, storage="tile") for c in ids
+            ]
+            dev = np.concatenate(cols, axis=1)
             gold = seq_major(g.state(layer)[name])[:n].numpy()
             p = kdc.pcc(dev, gold)
             p = 0.0 if p != p else p
@@ -512,24 +551,27 @@ def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fa
                 flush=True,
             )
             if not ok:
-                fails.append(f"{case}: layer {layer} {name} (config {c}) pcc {p:.5f} < {G.kv_thr}")
+                fails.append(f"{case}: layer {layer} {name} (configs {ids[0]}..{ids[-1]}) pcc {p:.5f} < {G.kv_thr}")
             if n % C.RECORD:
                 pos = R.align_down(n, C.RECORD)
-                pad = kdc.decode_chunk(dump[(layer, pos)], dtype=G.dump_dtypes[name], width=G.width[name], storage="tile")[
-                    n % C.RECORD :
-                ]
-                if np.any(pad != 0):
-                    metrics.record("runner_pad_nonzero", 1)
-                    fails.append(
-                        f"{case}: layer {layer} {name}: pad rows [{n}, {pos + C.RECORD}) of the last record " "not zero"
-                    )
+                for c in ids:
+                    pad = kdc.decode_chunk(
+                        dumps[c][(layer, pos)], dtype=G.dump_dtypes[name], width=w, storage="tile"
+                    )[n % C.RECORD :]
+                    if np.any(pad != 0):
+                        metrics.record("runner_pad_nonzero", 1)
+                        fails.append(
+                            f"{case}: layer {layer} {name} (config {c}): pad rows [{n}, {pos + C.RECORD}) of the "
+                            "last record not zero"
+                        )
     if pccs:
         metrics.record("runner_kv_pcc_min", min(pccs))
     return dumps
 
 
 def check_state(reader, adapter, table, golden_at, slot: int, n: int, case: str, fails: list, pccs: list) -> None:
-    """The GDP state of slot through the table's Snapshot configs, decoded by the adapter, vs the golden at n."""
+    """The GDP state of slot through the table's Snapshot configs: both decode copies of every segment byte-identical,
+    then the first copy decoded by the adapter, vs the golden at n."""
     if n not in golden_at:
         print(f"{case}: no golden GDP snapshot at {n}; state not checked", flush=True)
         return
@@ -541,8 +583,29 @@ def check_state(reader, adapter, table, golden_at, slot: int, n: int, case: str,
         )
         return
     g, at = golden_at[n]
+    s_id, conv_id = (c for c, w in enumerate(G.configs) if w["snapshot"])
     for layer in G.gdp:
-        got = decode(table, lambda c, pos, _l=layer: reader.record(slot, _l, pos, c), slot, layer)
+        cache = {}
+
+        def read(c, pos, _l=layer, _cache=cache):
+            if (c, pos) not in _cache:
+                _cache[(c, pos)] = reader.record(slot, _l, pos, c)
+            return _cache[(c, pos)]
+
+        for c in (s_id, conv_id):
+            w = G.configs[c]
+            half = w["extent"] // w["tokens"] // C.GDP_COPIES  # segments per decode copy: 40 heads / 440 groups
+            diff = [
+                i
+                for i in range(half)
+                if read(c, i * w["tokens"]) != read(c, (half + i) * w["tokens"])
+            ]
+            if diff:
+                fails.append(
+                    f"{case} slot {slot} layer {layer} {w['name']}: {len(diff)} of {half} segments differ between "
+                    f"the two decode copies (segment i and {half} + i must be byte-identical), e.g. {diff[:3]}"
+                )
+        got = decode(table, read, slot, layer)
         want = g.state(layer, at=at)
         for name in C.FIXED_NAMES:
             if name not in got:
@@ -660,7 +723,7 @@ def test_runner_contract(mesh_device):
 
         table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
         kinds = check_table(table, adapter, tables, fails)
-        if set(kinds) >= set(KINDS):
+        if set(kinds) >= set(KINDS) and len(kinds["key"]) == len(kinds["value"]) == C.TILE_COLS:
             reader = kv_table.TableReader(table, read_device_map(dmap_path))
             dumps, state_pccs = [], []
             for (name, n), slot in zip(finals, slots):
@@ -675,25 +738,26 @@ def test_runner_contract(mesh_device):
                 )
             bad = 0
             for kind_ in ("key", "value", "index"):
-                c, name = kinds[kind_], KINDS[kind_]
-                if c in dumps[0] and c in dumps[1]:
-                    r = kdc.compare(
-                        dumps[0][c],
-                        dumps[1][c],
-                        method="bytecmp",
-                        layers=G.dsa,
-                        start=0,
-                        end=same_upto,
-                        dtype=G.dump_dtypes[name],
-                        width=G.width[name],
-                        storage="tile",
-                    )
-                    if r["status"] != "passed":
-                        bad += 1
-                        fails.append(
-                            f"{name}: the two final requests differ over [0, {same_upto}), computed from the "
-                            f"same history: {r['findings'][:3]}"
+                name = KINDS[kind_]
+                for c in kinds[kind_]:
+                    if c in dumps[0] and c in dumps[1]:
+                        r = kdc.compare(
+                            dumps[0][c],
+                            dumps[1][c],
+                            method="bytecmp",
+                            layers=G.dsa,
+                            start=0,
+                            end=same_upto,
+                            dtype=G.dump_dtypes[name],
+                            width=32 if kind_ != "index" else G.width[name],
+                            storage="tile",
                         )
+                        if r["status"] != "passed":
+                            bad += 1
+                            fails.append(
+                                f"{name} (config {c}): the two final requests differ over [0, {same_upto}), "
+                                f"computed from the same history: {r['findings'][:3]}"
+                            )
             metrics.record("runner_bytecmp_failed", bad)
             print(
                 f"{'ok  ' if not bad else 'FAIL'} byte-identical across slots over [0, {same_upto})"
