@@ -783,6 +783,9 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     A call signature first seen inside a trace capture raises ValueError: warm it up first (warmup()).
     Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height. See SUPPORT_MATRIX.md."""
     linear_call = bool(kwargs.pop("_linear", False))
+    # GCL4 (two-tensor input, private): a is the K prefix and _a2 the K suffix of an activation concatenated over K
+    # (tt-metal's two-tensor reduce-scatter x), read in place by the 2D program's own in0 sender; never falls back
+    a2 = kwargs.pop("_a2", None)
     kw = dict(memory_config=memory_config, output_tensor=output_tensor, activation=activation,
               math_fidelity=math_fidelity, dtype=dtype, bias=bias, transpose_a=transpose_a, transpose_b=transpose_b,
               program_config=program_config, compute_kernel_config=compute_kernel_config, core_grid=core_grid,
@@ -793,9 +796,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if kwargs:
             raise TypeError(f"automatmul: unknown argument(s) {sorted(kwargs)} (pass fallback=True to run such a call "
                             "as ttnn.linear / ttnn.matmul)")
-        return _matmul(a, w, plan=plan, linear_call=linear_call, **{k: v for k, v in kw.items() if k != "extra"})
+        return _matmul(a, w, plan=plan, linear_call=linear_call, a2=a2,
+                       **{k: v for k, v in kw.items() if k != "extra"})
     except (ValueError, TypeError, NotImplementedError) as e:
-        if not _fallback_on(fallback) or "trace capture" in str(e):
+        if not _fallback_on(fallback) or "trace capture" in str(e) or a2 is not None:
             raise
         return _to_ttnn(e, a, w, kw, linear_call)
 
@@ -831,7 +835,10 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False):
+            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False, a2=None):
+    if a2 is not None and (prefetcher_pipes or global_cb is not None):  # GCL4: the two-tensor input is 2D's
+        raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served with global_cb / "
+                         "prefetcher_pipes")
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
@@ -933,7 +940,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
                                     transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
-                                    in0_column_offset=coff)
+                                    in0_column_offset=coff, a2=a2)
         if trail is not None:
             z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
             ttnn.deallocate(y)
@@ -1753,8 +1760,15 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
                rs_out, intermediate=None, fused_activation=None, tern=None):
     if dim not in (3, -1):
         raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
+    # GCL4 (two-tensor input): tt-metal's x = [prefix, suffix] concatenated over K (prefix [.., M, Kp], suffix
+    # [.., M, K - Kp], the weight the full [K, N]): one matmul program whose in0 sender reads K tiles [0, Kp / 32) from
+    # the prefix and the rest from the suffix, in place (no concat); refused (ValueError) where that does not apply
+    a2 = None
     if isinstance(input_tensor, (list, tuple)):
-        raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served")
+        if len(input_tensor) != 2:
+            raise ValueError(f"automatmul: a multi-tensor input takes two tensors (concatenated over K), got "
+                             f"{len(input_tensor)}")
+        input_tensor, a2 = input_tensor
     cw, wt = _ccl_weight(weight_tensor, "rs", math_fidelity=_ckc_fid(compute_kernel_config), cluster_axis=cluster_axis)
     # the matmul's output (tt-metal returns it): materialized by the split path (automatmul's matmul, then the RS)
     # GCL4 (F21): tt-metal's fused_activation applies to the matmul's output (bias included) before the reduction, as
@@ -1762,7 +1776,7 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
     # own activation (fused in its epilogue where the plan fuses it, as amm.matmul)
     mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
                 memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config,
-                activation=fused_activation)
+                activation=fused_activation, **({} if a2 is None else {"_a2": a2}))
     # GCL5 (C9): the addcmul on the RS output, in the RS's last step (tt-metal's MMRS place for it)
     ta, tb, ts = tern if tern is not None else (None, None, None)
     if (ta is None) != (tb is None):

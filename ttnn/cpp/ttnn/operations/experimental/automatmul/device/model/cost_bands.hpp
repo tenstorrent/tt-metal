@@ -107,6 +107,9 @@ struct CostEpi {
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
     uint32_t ochunk = 0;  // GCL4 (C8): the output written as column chunks of ochunk tiles (2D only; 0: one output)
+    // GCL4 (two-tensor input, Epilogue::kspl): the activation is two tensors concatenated over K, the first kspl K
+    // tiles wide: 2D with automatmul's in0 sender only, every K block inside one tensor (0: one tensor)
+    uint32_t kspl = 0;
 };
 
 struct Reader {

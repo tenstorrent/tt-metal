@@ -312,6 +312,14 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
             }
         }
     }
+    // GCL4 (two-tensor input): the K split and the suffix's spec (only when set: every other program's key stays)
+    if (L.epi.kspl) {
+        combine(h, 0x6B5B1ULL + (uint64_t(L.epi.kspl) << 20));
+        if (t.a2.has_value()) {
+            combine(h, ttsl::hash::hash_objects_with_default_seed(t.a2->logical_shape(), t.a2->dtype(),
+                                                                   t.a2->tensor_spec().tile(), t.a2->memory_config()));
+        }
+    }
     // the debug hooks (IN0_PFWAIT, 1D_ILNOC1, ...) change the built program (defines, kernels) but not the launch: a
     // forced call must not hit the unforced call's cached program (job 272221: _debug.force(IN0_PFWAIT) in one process
     // reran A's program). An empty table adds nothing, so the default key is unchanged.
@@ -361,9 +369,11 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& sparsity,
     const std::vector<Tensor>& outs,
     const std::optional<Tensor>& tern_a,
-    const std::optional<Tensor>& tern_b) {
+    const std::optional<Tensor>& tern_b,
+    const std::optional<Tensor>& a2) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs, tern_a, tern_b};
+    TT_FATAL(a2.has_value() == (launch.epi.kspl != 0), "automatmul: a two-tensor input needs its K suffix and kspl");
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs, tern_a, tern_b, a2};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,

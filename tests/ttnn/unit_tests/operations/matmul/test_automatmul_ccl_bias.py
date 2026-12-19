@@ -264,6 +264,104 @@ def test_mmrs_signature_fused_activation(mesh_device, device_params, axis, act):
     check(rs, ref, 0.998, f"rs {act}")
 
 
+# ------------------------------------------------------------------------------------------- two-tensor RS input (GCL4)
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("Kp", [512, 384], ids=["half", "k384"])
+@pytest.mark.parametrize("S", [256, 1024])
+def test_rs_two_tensor(mesh_device, device_params, axis, S, Kp):
+    """tt-metal's minimal_matmul_strided_reduce_scatter_async with x = [prefix, suffix] concatenated over K (prefix
+    [.., S, Kp], suffix [.., S, Kr - Kp], the weight the full [Kr, N]): one 2D matmul program whose in0 sender reads K
+    tiles [0, Kp / 32) from the prefix and the rest from the suffix, in place (no concat); then the reduce-scatter. With
+    a bias; reference: (concat over K of prefix / suffix) @ W per die, then the group's sum"""
+    n = ngroups(axis)[1]
+    Kr, N = 1024, 4096
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    xp, xps = group_x(mesh_device, axis, S, Kp, seed=1)
+    xq, xqs = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
+    xs = [torch.cat([xps[d], xqs[d]], dim=-1) for d in range(R * C)]  # the concatenated x as the device holds it
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async(
+        [xp, xq], wt, 3, None, ttnn.CoreCoord(0, 8), cluster_axis=axis, bias=b)
+    li = amm().last_info(wt) or {}  # (the RS signature's matmul: automatmul.matmul on the ttnn weight read in place)
+    mode, io = li.get("mode"), li.get("io")
+    print(f"GCL4 rs two-tensor S={S} Kp={Kp} Kr={Kr} N={N}: matmul mode {mode} io {io}")
+    assert mode == "2D", f"a two-tensor input runs the 2D program, ran {mode}"
+    assert not io, f"a two-tensor input is read in place (no conversion), got io {io}"
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998,
+          f"mm two-tensor Kp {Kp}")
+    check(rs, lambda d: rs_ref(axis, xs, Wr, d, bias_r), 0.998, f"rs two-tensor Kp {Kp}")
+    # matmul_reduce_scatter_async's signature takes the same two-tensor x (its group: the whole mesh, as tt-metal; a
+    # one-row mesh's, i.e. axis 1 on QB2)
+    if R == 1 and axis == 1:
+        mm2, rs2 = amm().matmul_reduce_scatter_async([xp, xq], wt, bias=b)
+        check(mm2, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998,
+              f"mm2 two-tensor Kp {Kp}")
+        check(rs2, lambda d: rs_ref(axis, xs, Wr, d, bias_r), 0.998, f"mrs two-tensor Kp {Kp}")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("S", [256, 1024])
+def test_rs_two_tensor_unaligned(mesh_device, device_params, axis, S):
+    """a prefix K that is not whole tiles (400 + 624 of 1024), as tt-metal's fused concat takes it: each tensor on its
+    own padded tiles, the weight padded per segment (prepare_weight_for_concatenated_input's layout: [W[:400], 16 zero
+    rows, W[400:], 16 zero rows], K 1056); read in place by the 2D program, no concat"""
+    n = ngroups(axis)[1]
+    Kr, N, Kp = 1024, 4096, 400
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+
+    def seg(w):
+        return torch.cat([w[:Kp], torch.zeros(416 - Kp, N), w[Kp:], torch.zeros(640 - (Kr - Kp), N)], dim=0)
+    wt = ttnn_weight(mesh_device, axis, [seg(w) for w in Ws], "bf8")
+    Wp = {rank_of(axis, e): t.reshape(1056, N) for e, t in enumerate(device_rounded(wt))}
+    Wr = {r: torch.cat([w[:Kp], w[416:416 + Kr - Kp]], dim=0) for r, w in Wp.items()}  # the device's W, unpadded
+    xp, xps = group_x(mesh_device, axis, S, Kp, seed=1)
+    xq, xqs = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
+    xs = [torch.cat([xps[d], xqs[d]], dim=-1) for d in range(R * C)]
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async([xp, xq], wt, 3, None, ttnn.CoreCoord(0, 8),
+                                                               cluster_axis=axis)
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)], 0.998, "mm two-tensor unaligned")
+    check(rs, lambda d: rs_ref(axis, xs, Wr, d), 0.998, "rs two-tensor unaligned")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("case", ["unaligned", "sharded", "three"])
+def test_rs_two_tensor_refused(mesh_device, device_params, axis, case):
+    """what the in-place two-tensor read does not take is refused (ValueError) before anything runs: a prefix whose K is
+    not whole tiles against a weight not padded per segment (tt-metal refuses it too: prefix_padded_K +
+    suffix_padded_K must equal the weight's K), a height-sharded prefix, more than two tensors"""
+    n = ngroups(axis)[1]
+    S, Kr, N = 256, 1024, 4096
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Kp = 400 if case == "unaligned" else 512
+    xp, _ = group_x(mesh_device, axis, S, Kp, seed=1)
+    xq, _ = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
+    xs = [xp, xq]
+    if case == "sharded":
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                               ttnn.ShardSpec(crs, (S // 8, Kp), ttnn.ShardOrientation.ROW_MAJOR))
+        xs = [ttnn.to_memory_config(xp, mc), xq]
+    if case == "three":
+        xs = [xp, xq, xq]
+    with pytest.raises(ValueError, match="two-tensor|two tensors"):
+        amm().minimal_matmul_strided_reduce_scatter_async(xs, wt, 3, None, ttnn.CoreCoord(0, 8), cluster_axis=axis)
+
+
 @MESH
 @FABRICS
 @AXES

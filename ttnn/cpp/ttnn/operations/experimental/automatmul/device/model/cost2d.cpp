@@ -4389,6 +4389,12 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     if (kw.tern && (nob * nobw > 1 || kw.tra)) {  // GCL5 (C9): one output block per core (mm2d_program)
         return;
     }
+    if (kw.kspl) {  // GCL4 (two-tensor input): automatmul's in0 sender reads the two tensors (AMM_IN0_KSPL)
+        if (kw.tt_only || kw.tra) {
+            return;
+        }
+        in0s = {true};
+    }
     const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
     std::vector<bool> ras{false};
@@ -4402,6 +4408,9 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
             for (bool in0 : in0s) {
                 for (int64_t ibw : kdivs) {
                     if (!ibw_ok(ibw, cap, kw.ibw_only)) {
+                        continue;
+                    }
+                    if (kw.kspl && kw.kspl % ibw != 0) {  // GCL4 (two-tensor input): a K block inside one tensor
                         continue;
                     }
                     const int64_t nb = Kt / ibw;

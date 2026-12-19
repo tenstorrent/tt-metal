@@ -183,6 +183,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    kw.kspl = epi_.kspl;  // GCL4 (two-tensor input): automatmul's in0 sender, K blocks inside one tensor
     if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
         kw.tern = epi_.tern;
         kw.ta_tb = hw::dt_tile_bytes(epi_.tadt, 32);
@@ -454,6 +455,18 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
         if (!p) {
             throw std::invalid_argument("no 2D plan fits this call with the fused addcmul (its operands' CBs)");
+        }
+        return {*p, {*p}};
+    }
+    // GCL4 (two-tensor input): the activation is two tensors concatenated over K, read by the 2D program's own in0
+    // sender (AMM_IN0_KSPL): the 2D plan is the only candidate (priced as usual)
+    if (epi_.kspl) {
+        if (!(fnone || (fs && *fs == "2D"))) {
+            throw std::invalid_argument("a two-tensor input runs in the 2D plans only (another plan family was forced)");
+        }
+        auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p) {
+            throw std::invalid_argument("no 2D plan fits this call with a two-tensor input");
         }
         return {*p, {*p}};
     }
