@@ -1,0 +1,24 @@
+# A training preset (ttml.training.presets): the mesh, runner and precision, and the limits it was run at.
+# A job lays its data, hyperparameters and run over it: python -m ttml.training --preset llama-3.1-8b/p300x2-full job.yaml
+preset:
+  name: llama-3.1-8b/p300x2-full
+  models: [meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B]
+  hf_config:  # what the limits depend on in the models' config.json: a local directory with these is covered too
+    model_type: llama
+    hidden_size: 4096
+    intermediate_size: 14336
+    num_hidden_layers: 32
+    num_attention_heads: 32
+    num_key_value_heads: 8
+    vocab_size: 128256
+    tie_word_embeddings: false
+  device_type: p300x2
+  method: full
+  limits:
+    max_sequence_length: 1024
+    max_tokens_per_device: 1024
+device_config:
+  mesh_shape: [1, 4]
+  enable_fsdp: true
+transformer_config:
+  runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass

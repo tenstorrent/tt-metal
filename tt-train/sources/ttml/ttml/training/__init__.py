@@ -26,6 +26,10 @@ bring-up or a service brings its own of are registered by name, for a config to 
 - the optimizer: ``ttml.optimizers.register_optimizer`` (``training_config.optimizer.type``).
 
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.training.plugins``).
+
+A preset (``ttml.training.presets``) is how to train a model on a kind of hardware with a method: the config's mesh,
+runner and precision, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a plug-in
+registers its own with ``register_preset``.
 """
 
 from .callbacks import TrainingCallback
@@ -42,6 +46,7 @@ from .data import (
 from .device import MeshPlan
 from .model import BuiltModel, LoraSettings, ModelProvider, ModelSettings, model_provider_names, register_model_provider
 from .plugins import PluginError, load_plugins, loaded_plugins, registered_components
+from .presets import Preset, apply_preset, find_presets, get_preset, presets, register_preset
 from .sft import LossSettings, SFTSettings
 from .training import Training
 
@@ -57,17 +62,23 @@ __all__ = [
     "ModelProvider",
     "ModelSettings",
     "PluginError",
+    "Preset",
     "RunSettings",
     "SFTSettings",
     "Training",
     "TrainingCallback",
+    "apply_preset",
     "build_dataset_provider",
     "dataset_provider_names",
+    "find_presets",
+    "get_preset",
     "load_plugins",
     "loaded_plugins",
     "model_provider_names",
+    "presets",
     "read_config",
     "register_dataset_provider",
     "register_model_provider",
+    "register_preset",
     "registered_components",
 ]

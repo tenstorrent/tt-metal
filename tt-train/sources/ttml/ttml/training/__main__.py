@@ -8,7 +8,8 @@
 
 ``ttml.training.config`` describes the layout; the file is read as train.py reads its own (``${VAR}`` expanded, a
 relative path also looked up under ``tt-train/configs``). The config is checked before a device opens; progress goes
-to stdout. ``--plugin`` loads a plug-in
+to stdout. ``--preset <name>`` lays the file, a job, over a registered preset (``ttml.training.presets``), and
+``--list-presets`` lists them. ``--plugin`` loads a plug-in
 (``module`` or ``module:function``) whose components the config names, as ``$TTML_TRAINING_PLUGINS`` and installed
 plug-in packages do (see ``ttml.training.plugins``).
 """
@@ -19,7 +20,7 @@ import argparse
 import sys
 from typing import Optional, Sequence
 
-from . import Training, TrainingCallback, load_plugins
+from . import Training, TrainingCallback, apply_preset, load_plugins, presets
 
 
 class Progress(TrainingCallback):
@@ -69,7 +70,11 @@ def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ttml.training", description=__doc__.split("\n\n")[0])
-    parser.add_argument("config", help="YAML file in train.py's layout, with a strategy block (ttml.training.config)")
+    parser.add_argument(
+        "config", nargs="?", help="YAML file in train.py's layout, with a strategy block (ttml.training.config)"
+    )
+    parser.add_argument("--preset", default=None, help="lay the config, a job, over this registered preset")
+    parser.add_argument("--list-presets", action="store_true", help="list the registered presets and exit")
     parser.add_argument(
         "--max-steps", type=int, default=None, help="override training_config.max_steps (and drop num_epochs)"
     )
@@ -83,7 +88,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     load_plugins(args.plugin)
+    if args.list_presets:
+        for preset in presets():
+            limits = preset.limits
+            print(
+                f"{preset.name}: {preset.method} on {preset.device_type}, {', '.join(preset.models)}; up to "
+                f"{limits.max_sequence_length} tokens a sequence, {limits.max_tokens_per_device} a device "
+                f"({preset.source})"
+            )
+        return 0
+    if args.config is None:
+        parser.error("a config is needed, unless --list-presets")
     config = load_config(args.config, args.max_steps, args.output_dir)
+    if args.preset is not None:
+        config = apply_preset(args.preset, config)
     training = Training([Progress(str(config["training_config"].get("model_source")))])
     try:
         training.setup(config)
