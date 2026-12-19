@@ -66,6 +66,15 @@ static_assert(INK_FOLD_ROWS == INK_COMPACT_ROWS && (INK_FOLD_ROWS == 2 || INK_FO
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     constexpr unsigned n = INK_FOLD_ROWS * 16;
     const auto col = __riscv_vand_vx_u16m8(__riscv_vid_v_u16m8(n), 7, n);
+#ifdef INK_MASK_QKV_FACES
+    // Reading each complete face before its stores lets even face
+    // zero overlap the destination without a separate scratch copy.
+    for (unsigned face = fold_wave * 4; face != 0;) {
+        --face;
+        auto x = first + face * 256;
+        auto y = landing + face * 256;
+        auto v = __riscv_vle16_v_u16m8(landing + face * n, n);
+#else
     // CB2 writes descend through the compact input bank. Only the
     // first tile overlaps an unread face. Save its sources in CB0.
 #pragma GCC unroll 1
@@ -94,8 +103,12 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
                 v = __riscv_vset_v_u16m2_u16m8(v, 3, __riscv_vle16_v_u16m2(input + 576, 16));
             }
         }
+#endif
 #pragma GCC unroll 8
         for (unsigned lane = 0; lane < 8; ++lane) {
+#ifdef INK_MASK_QKV_FACES
+            auto skip = __riscv_vmsne_vx_u16m8_b2(col, lane, n);
+#else
             vbool2_t skip;
             if (lane == 0) {
                 // Regenerate lane zero from a repeating skip bitmap.
@@ -106,6 +119,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
             } else {
                 skip = __riscv_vmsne_vx_u16m8_b2(col, lane, n);
             }
+#endif
             const auto data = __riscv_vmerge_vxm_u16m8(v, 0, skip, n);
             __riscv_vse16_v_u16m8((lane < 4 ? x : y) + lane % 4 * n, data, n);
             asm volatile("" ::: "memory");

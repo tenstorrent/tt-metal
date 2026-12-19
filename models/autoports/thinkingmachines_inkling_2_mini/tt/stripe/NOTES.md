@@ -1594,3 +1594,26 @@ bank, offset and destination of all 264 matrix operations of one QKV,
 WO and down product. Forty-five offline builds passed with and without
 the QKV pipeline, without PACK vector spills or row-mask predicate
 spills. About 0.07 agent h through the offline checks.
+
+## Face order for compact multirow QKV pulls
+
+Estimate 0.10 agent h and 0.01 additional device h. In the narrow
+reader schedule, QKV stripes occupy bytes 0–1535 of CB7 at B4. The
+MLP stripe starts at byte 4096. INK_MASK_QKV_FACES copies the QKV
+stripe to byte 2048 in tile, face, row order before publishing CB7.
+This keeps the transfer count and buffer size unchanged. Each consumer
+can read a full face in a single vector, including the first face.
+Descending writes cannot overwrite an unread face, so the new path
+omits the temporary CB0 copy.
+
+The B4 transpose reads and writes 1536 bytes on each producer, a
+0.14 µs local traffic floor at 16 bytes per cycle. Across 288 faces
+a consumer avoids 864 separate short loads and the associated address
+calculations. All eight predicates fit in registers. The expansion
+traffic floor stays 15.36 µs at B4. Target 3–6 µs per visit, up to
+0.29 ms over 48 visits. The host test verified 4,423,680 words with
+and without the pipeline, including CB7 bounds, all raw faces and both
+mask banks. It also checked 3,840 schedules and three missing dependency
+cases. Thirty final offline builds passed without whole-vector PACK
+spills, predicate spills or full m8 copies. About 0.08 agent h through
+these checks.

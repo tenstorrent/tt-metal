@@ -440,7 +440,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         // Rotate the source order to distribute the simultaneous requests.
         const unsigned source = groups == 1 || p.worker < 52 ? 0 : p.worker < 61 ? 24 : 48;
         const control::Group senders{peers + source};
-        const auto src = result.get_read_ptr() + stripe_offset(p.rows, mlp);
+        auto src = result.get_read_ptr() + stripe_offset(p.rows, mlp);
+#ifdef INK_MASK_QKV_FACES
+        if (!mlp) {
+            src += 2048;
+        }
+#endif
         const auto dst = landing.get_write_ptr();
         unsigned block = local;
         for (unsigned j = 0; j < 24; ++j) {

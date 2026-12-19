@@ -73,6 +73,7 @@ VARIANTS = (
     "INK_FOLD_BATCH",
     "INK_FOLD_COMPACT",
     "INK_MASK_QKV_ROWS",
+    "INK_MASK_QKV_FACES",
     "INK_QKV_PIPE",
     "INK_FOLD_RUN",
     "INK_EXPAND_LOOP",
@@ -384,6 +385,8 @@ def schedule(variant, rows):
         needed = {lower, "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_PLANES"}
         if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
+    if "INK_MASK_QKV_FACES" in variant and not {"INK_MASK_QKV_ROWS", "INK_BATCH_READ"}.issubset(variant):
+        raise ValueError("Face-major stripes require compact multirow QKV pulls")
     if "INK_MASK_QKV_ROWS" in variant and not {"INK_FOLD_COMPACT", "INK_FOLD_BATCH", "INK_BATCH_STRIPES"}.issubset(
         variant
     ):
@@ -411,6 +414,7 @@ def schedule(variant, rows):
                 "INK_BATCH_READ",
                 "INK_MASK_FOLD_ROWS",
                 "INK_MASK_QKV_ROWS",
+                "INK_MASK_QKV_FACES",
             )
         )
     if "INK_LOCAL_WO" in variant:
@@ -746,6 +750,7 @@ def visit_schedule(variant, visit):
                 "INK_FOLD_BATCH",
                 "INK_FOLD_COMPACT",
                 "INK_MASK_QKV_ROWS",
+                "INK_MASK_QKV_FACES",
                 "INK_QKV_PIPE",
                 "INK_EXPAND_LOOP",
                 "INK_EXPAND_MASK",

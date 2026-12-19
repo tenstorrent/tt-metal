@@ -512,6 +512,29 @@ static __attribute__((noinline)) void linear_input() {
 }
 #endif
 
+#if defined(INK_NARROW_COMPUTE) && defined(INK_MASK_QKV_FACES) && defined(TRISC_PACK) && defined(__riscv_vector)
+// One source copy replaces up to 72 gathers. The first 1536 bytes of
+// CB7 hold the normalized stripes. The second half of that page is
+// available until publication. MLP stripes still begin at byte 4096.
+static __attribute__((noinline)) void compact_faces(unsigned address) {
+    static_assert(INK_COMPACT_ROWS == 2 || INK_COMPACT_ROWS == 4);
+    auto src = reinterpret_cast<const uint16_t*>(address);
+    auto dst = reinterpret_cast<uint16_t*>(address + 2048);
+#pragma GCC unroll 1
+    for (unsigned tile = 0; tile < 3; ++tile) {
+#pragma GCC unroll 4
+        for (unsigned face = 0; face < 4; ++face) {
+#pragma GCC unroll 4
+            for (unsigned r = 0; r < INK_COMPACT_ROWS; ++r) {
+                const auto input = src + r * 192 + face / 2 * 96 + tile * 32 + face % 2 * 16;
+                const auto output = dst + ((tile * 4 + face) * INK_COMPACT_ROWS + r) * 16;
+                __riscv_vse16_v_u16m2(output, __riscv_vle16_v_u16m2(input, 16), 16);
+            }
+        }
+    }
+}
+#endif
+
 inline void pack_mark(unsigned index) {
 #if defined(INK_NARROW_COMPUTE) && defined(INK_STRIPE_PROFILE) && defined(INK_STRIPE_CLOCK) && defined(TRISC_PACK)
     // The writer sets word 671 before releasing CB6. Keep 16 more words
@@ -993,6 +1016,11 @@ inline void compute(
             }
 #endif
     }
+#if defined(INK_NARROW_COMPUTE) && defined(INK_MASK_QKV_FACES) && defined(TRISC_PACK) && defined(__riscv_vector)
+    if (result_offset == 0) {
+        compact_faces(result.get_write_ptr() << 4);
+    }
+#endif
     pack_mark(13);
     result.push_back(3);
     if (blocks > 1) {
