@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
@@ -44,7 +45,7 @@ LocalHostShards select_local_host_shards(
 // ======================================================================================
 
 std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
-    distributed::MeshDevice* mesh_device, const TensorSpec& tensor_spec) {
+    distributed::MeshDevice* mesh_device, const TensorSpec& tensor_spec, std::optional<DeviceAddr> address) {
     const auto& memory_config = tensor_spec.tensor_layout().get_memory_config();
 
     distributed::DeviceLocalBufferConfig device_local_buffer_config{
@@ -52,6 +53,9 @@ std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
         .buffer_type = memory_config.buffer_type(),
         .sharding_args = tensor_spec.compute_buffer_sharding_args(),
     };
+    if (address.has_value()) {
+        experimental::addressed_allocation::set_allocation_address(device_local_buffer_config.sharding_args, *address);
+    }
 
     // Use replicated buffer, which supports both working with individual shards and replicating data across all shards.
     // This is required for the time being, as TTNN has rich multi-device sharding implementation.

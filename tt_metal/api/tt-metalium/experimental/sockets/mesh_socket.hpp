@@ -84,6 +84,13 @@ struct SocketMemoryConfig {
     // (device, core). Needs L1 storage and TT_METAL_ALLOCATOR_MODE_HYBRID=1 set before the device is opened, and the
     // rank that builds a per-core endpoint must drive that endpoint's device.
     bool per_core_allocation = false;
+    // Where the socket's L1 buffers go instead of where first fit puts them (experimental/addressed_allocation): the
+    // receiver's FIFO, and each endpoint's config buffer. Each is the buffer's address on every core it takes, or on
+    // its endpoint core when allocated per core. Set on the side that makes the buffer; the peer learns its addresses
+    // in the handshake.
+    std::optional<DeviceAddr> fifo_address = std::nullopt;
+    std::optional<DeviceAddr> sender_config_address = std::nullopt;
+    std::optional<DeviceAddr> receiver_config_address = std::nullopt;
 
     // User-provided constructor to make this non-aggregate (prevents ambiguity with Reflectable concept)
     SocketMemoryConfig() = default;
@@ -100,10 +107,24 @@ struct SocketMemoryConfig {
         per_core_allocation(per_core_allocation) {}
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "socket_storage_type", "fifo_size", "sender_sub_device", "receiver_sub_device", "per_core_allocation");
+        "socket_storage_type",
+        "fifo_size",
+        "sender_sub_device",
+        "receiver_sub_device",
+        "per_core_allocation",
+        "fifo_address",
+        "sender_config_address",
+        "receiver_config_address");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            socket_storage_type, fifo_size, sender_sub_device, receiver_sub_device, per_core_allocation);
+            socket_storage_type,
+            fifo_size,
+            sender_sub_device,
+            receiver_sub_device,
+            per_core_allocation,
+            fifo_address,
+            sender_config_address,
+            receiver_config_address);
     }
 };
 

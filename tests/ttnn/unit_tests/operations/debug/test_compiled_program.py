@@ -187,6 +187,28 @@ def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
 
 
 @needs_kernel_config_buffer
+def test_kernel_config_buffer_at_addresses(device, expect_error):
+    _, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    compiled = ttnn.experimental.compile_generic_op(
+        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    coord = ttnn.MeshCoordinate(0, 0)
+    core0, core1 = ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)
+    probe = ttnn.experimental.create_kernel_config_buffer(device, compiled, bottom_up=True)
+    base, size = probe.region(coord, core0).address, probe.region(coord, core0).size
+    del probe
+
+    addresses = {coord: {core0: base, core1: base + 0x10000}}
+    buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
+    region0, region1 = buffer.region(coord, core0), buffer.region(coord, core1)
+    assert (region0.address, region0.size) == (base, size)
+    assert region1.address == base + 0x10000
+    with expect_error(RuntimeError, "per-core buffer"):
+        ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
+
+
+@needs_kernel_config_buffer
 def test_run_from_kernel_config_buffer_shared_program(device):
     """Compiled programs of one key share a program, but each runs from its own kernel config buffer."""
     compiled_programs = []

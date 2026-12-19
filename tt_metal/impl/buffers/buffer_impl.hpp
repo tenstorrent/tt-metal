@@ -68,6 +68,14 @@ public:
         std::optional<bool> bottom_up,
         std::optional<SubDeviceId> sub_device_id,
         size_t unique_id);
+    // Checks what needs no device of the addresses `sharding_args` asks a buffer to be allocated at
+    // (experimental/addressed_allocation/buffer.hpp): for an owning buffer of `size` bytes, or for a buffer at
+    // `view_address` over memory it does not own, which allocates nothing and so may ask for none.
+    static void validate_requested_addresses(
+        BufferType buffer_type,
+        const BufferShardingArgs& sharding_args,
+        DeviceAddr size,
+        std::optional<DeviceAddr> view_address);
 
     std::shared_ptr<Buffer> view(Buffer& self, const BufferRegion& region);
 
@@ -117,6 +125,12 @@ public:
 
     // Lockstep only across the cores this buffer occupies, rather than every core on the device.
     bool range_lockstep_allocation_ = false;
+
+    // Where the allocator puts the buffer instead of first fit (experimental/addressed_allocation/buffer.hpp): its
+    // address, or each core's for a per-core buffer. Only creation reads them; a placed per-core map becomes
+    // per_core_addresses_, and both are empty once the buffer is created.
+    std::optional<DeviceAddr> requested_address_;
+    std::unordered_map<CoreCoord, DeviceAddr> requested_per_core_addresses_;
 
     std::shared_ptr<Buffer> root_buffer_;
     DeviceAddr root_buffer_offset_ = 0;

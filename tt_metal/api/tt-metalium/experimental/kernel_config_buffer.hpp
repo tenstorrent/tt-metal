@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -74,6 +75,18 @@ private:
 // Requires slow dispatch and the device opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1.
 KernelConfigBuffer CreateKernelConfigBuffer(
     distributed::MeshDevice& device, distributed::MeshWorkload& workload, bool bottom_up = false);
+
+// Each core's shard on each device, by the device's MeshCoordinate, to the address it takes.
+using KernelConfigBufferAddresses =
+    std::unordered_map<distributed::MeshCoordinate, std::unordered_map<CoreCoord, DeviceAddr>>;
+
+// CreateKernelConfigBuffer, with each shard at the address `addresses` gives it instead of where first fit puts it.
+// Every Tensix core with kernels on this host's devices needs an address, and no other core of those devices may have
+// one. Addresses for devices of other hosts are skipped, and addresses for a device that runs none of the workload's
+// programs are refused. Throws, naming what holds the range, when a shard's range is not free, and then allocates
+// nothing.
+KernelConfigBuffer CreateKernelConfigBuffer(
+    distributed::MeshDevice& device, distributed::MeshWorkload& workload, const KernelConfigBufferAddresses& addresses);
 
 // distributed::EnqueueMeshWorkload, with the workload's Tensix kernel binaries written to and run from
 // `buffer`, each core's at its own address. `buffer` must have a shard on each Tensix core of each device's
