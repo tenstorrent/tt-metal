@@ -1,4 +1,4 @@
-STATUS: current item: B=16 served decode hang (rc_served at 08:38Z fused, rc_served2 at 09:54Z interim); rc_served3 (EPB16=2, inspector on) chained | started 2026-12-19T10:10Z | next: RC evals once the API tests pass without a hang | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served3 (gpqa198, swe100 at B=16, WORKERS=16) at 2458279b3ff + EPB16=2 (= bringup default since 9f798fb7e57) | started 2026-12-19T10:36Z | next: fused B=16 restore check mqaf16_e3; EPB16=4 hang replay; sel32_model1; key-chunked long prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -137,6 +137,7 @@ KL 6.8e-4, top-1 match; 17.448 ms/step = 57.3 tok/s/user, 917 tok/s total. DRAM 
 |---|---|---|---|
 | (served_fused2, 13:50Z) | 11 | 11 | all failures: empty content (model always reasons) |
 | probe, reasoning_effort low injected (served_fused3, 15:02Z) | 14 | 8 | stop[seq0], non_uniform_seeding, 6 penalties: still empty content; being probed (stop string 'Stop' can match inside the reasoning; seeding has max_tokens 50 < the reasoning; penalties: finish_reason / reasoning length check pending) |
+| rc_served3 at 2458279b3ff + NEMO_MOE_EPB16=2 (= 9f798fb7e57's default), 10:4xZ | 12 | 10 | stop[seq0], verbatim_echo, non_uniform_seeding, 7 penalties: all empty `message.content`, the same class as the classified rows (no hang; both earlier RCs hung in this phase) |
 
 Classification of the 8 failures that remain with reasoning effort low (evidence: serving/reasoning_probe.py, job
 served_probe1 at 5ce3f695519, runs/nemochonk-claude/reasonprobe_1637.json; the exact test payloads, low and default
@@ -333,6 +334,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   in a row, all on chip 1, in three different programs: chip-1 health or board state after the resets joins EPB16=4 as a
   candidate. rc_served3 (EPB16=2, interim) is the discriminator. If it hangs too, board-health runs follow (served_mem at
   60abb7a, a pre-a654a42 decode test), and a recurring chip-1 fault goes into Known limits.
+- 10:36Z rc_served3 (2458279b3ff + EPB16=2, interim B=16) went through warm-up and the API tests without a hang (12/22,
+  empty-content class). inactive_ab2 (10:27-10:36Z, EPB16=4 and fused forced at its snapshot) also ran clean: inactive
+  rows bit-identical, paused rows unchanged, deterministic; no served-path defect. The served bench at the RC config is
+  B=1 128/128: TTFT 127 ms, 5.40 ms/token (185 tok/s/user); B=1 4K / 32K: TTFT 0.46 / 4.12 s, 5.65 / 5.79 ms/token; B=16
+  128 / 4K / 32K: 23.0 / 50.2 / 274.6 ms/token, TTFT mean 1.70 / 4.32 / 36.2 s. The B=16 ms/token at long prompts
+  includes the other rows' prefills, which run serially between decode steps. gpqa198 is running. The two hangs so
+  far point to EPB16=4 (not proven: a device replay at EPB16=4 alone is queued after the RC), plus a transient chip-1
+  stall at served_hang_bis.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
