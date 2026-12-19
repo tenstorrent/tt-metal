@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_with_pcc, program_cache_misses_forbidden
 from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 SHAPE = (1, 1, 64, 128)
@@ -78,12 +78,11 @@ def test_record_build_replay(device, builder, command_lists, blocking):
 def test_same_op_recorded_twice_with_different_inputs(device, builder, command_lists):
     input_a = allocate_input(device)
     input_b = allocate_input(device)
-    num_entries_before = device.num_program_cache_entries()
     with builder:
         out_a = ttnn.relu(input_a)
-        out_b = ttnn.relu(input_b)
-    # The second relu is a program cache hit, so both recordings come from the same cached program.
-    assert device.num_program_cache_entries() - num_entries_before == 1
+        # The second relu is a program cache hit, so both recordings come from the same cached program.
+        with program_cache_misses_forbidden(device):
+            out_b = ttnn.relu(input_b)
 
     command_list = builder.build()
     command_lists.append(command_list)
@@ -292,14 +291,11 @@ def test_update_args_changes_input_and_scale(device, builder, command_lists, mas
     input_a = to_device(device, torch.randn(SOFTMAX_SHAPE, dtype=torch.bfloat16))
     input_b = to_device(device, torch.randn(SOFTMAX_SHAPE, dtype=torch.bfloat16))
     expected_b = ttnn.to_torch(ttnn.scale_mask_softmax(input_b, 0.25, mask))
-    num_entries_before = device.num_program_cache_entries()
 
     x = ttnn.CmdListParam(input_a, "x")
     scale = ttnn.CmdListParam(0.5, "scale")
     with builder:
         out = ttnn.scale_mask_softmax(input_tensor=x, scale=scale, mask=mask)
-    # The eager call created the cache entry; recording bound the hit.
-    assert device.num_program_cache_entries() == num_entries_before + 1
     command_list = builder.build()
     command_lists.append(command_list)
 

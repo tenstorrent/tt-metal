@@ -1161,9 +1161,6 @@ TEST_F(TestScopedGraphCapture, ProgramFactoryIndexDiffersAcrossPadVariants) {
 }
 
 TEST_F(TestScopedGraphCapture, ProgramCacheHitFalseThenTrueInNormalMode) {
-    device_->clear_program_cache();
-    device_->enable_program_cache();
-
     const auto tensor_spec = tt::tt_metal::TensorSpec(
         ttnn::Shape(ttnn::Array4D{1, 1, 32, 32}),
         tt::tt_metal::TensorLayout(
@@ -1188,9 +1185,6 @@ TEST_F(TestScopedGraphCapture, ProgramCacheHitFalseThenTrueInNormalMode) {
 }
 
 TEST_F(TestScopedGraphCapture, ProgramCacheHitStaysFalseInNoDispatch) {
-    device_->clear_program_cache();
-    device_->enable_program_cache();
-
     const auto tensor_spec = tt::tt_metal::TensorSpec(
         ttnn::Shape(ttnn::Array4D{1, 1, 32, 32}),
         tt::tt_metal::TensorLayout(

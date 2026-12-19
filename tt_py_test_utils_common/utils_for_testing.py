@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import os
 import itertools
 import json
@@ -1102,6 +1103,40 @@ def make_sharded_memory_config(device, shape, strategy, layout, dtype=ttnn.bfloa
     if buffer_type == ttnn.BufferType.L1:
         return l1_cfg
     return ttnn.MemoryConfig(l1_cfg.memory_layout, buffer_type, l1_cfg.shard_spec)
+
+
+_program_cache_forbid_depth = {}
+
+
+@contextlib.contextmanager
+def program_cache_misses_forbidden(device):
+    """Forbid program cache misses inside the block: an op that misses throws and names itself. Use it around
+    a call that must reuse a cached program. Blocks may nest; misses are allowed again when the outermost one
+    exits. The check needs the program cache enabled, as it is from device creation."""
+    key = id(device)
+    _program_cache_forbid_depth[key] = _program_cache_forbid_depth.get(key, 0) + 1
+    device.set_program_cache_misses_allowed(False)
+    try:
+        yield
+    finally:
+        _program_cache_forbid_depth[key] -= 1
+        if _program_cache_forbid_depth[key] == 0:
+            del _program_cache_forbid_depth[key]
+            device.set_program_cache_misses_allowed(True)
+
+
+def assert_program_cache_miss(device, run):
+    """Require run() to miss the program cache. It runs with misses forbidden, so the op that misses throws
+    before its program is built; ops that run() calls before it still run. Call run() again afterwards to
+    build the program and check its output."""
+    try:
+        with program_cache_misses_forbidden(device):
+            run()
+    except RuntimeError as e:
+        if "cache misses are forbidden" in str(e):
+            return
+        raise
+    raise AssertionError("expected a program cache miss, but every op hit the cache")
 
 
 def assert_program_cache_flat(mesh_device, run, variants, *, warm_index=0, miss_indices=()):

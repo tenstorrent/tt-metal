@@ -9,6 +9,7 @@ paged_fill_cache, the op a model uses to write one block. A valid view must cove
 writes its block b.
 """
 
+import contextlib
 import gc
 import math
 
@@ -16,6 +17,7 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.utils_for_testing import program_cache_misses_forbidden
 
 NUM_BLOCKS = 12
 TARGET = 5
@@ -167,21 +169,20 @@ def test_alias_view_program_cache_follows_the_allocation(device):
     heads = 2 * block_size // 128
     others = [i for i in range(NUM_BLOCKS) if i != TARGET]
     owners = []
-    cache_entries = []
-    for _ in range(2):
+    for i in range(2):
         host, k = _owner(device, block_size)
         owners.append(k)  # both stay allocated, so the second view sits at another address
         view = ttnn.experimental.alias_view(k, ttnn.Shape([NUM_BLOCKS, heads, 128, 128]), ttnn.bfloat16)
         state = torch.randn(1, heads, 128, 128).bfloat16()
-        _fill_block(view, state, TARGET, device)
+        # The second view must reuse the cached paged_fill_cache program.
+        with program_cache_misses_forbidden(device) if i > 0 else contextlib.nullcontext():
+            _fill_block(view, state, TARGET, device)
 
         got = ttnn.to_torch(k)
         assert torch.equal(_tiles(got[TARGET]), _tiles(state[0]))
         assert torch.equal(got[others], host[others])
-        cache_entries.append(device.num_program_cache_entries())
 
     assert owners[0].buffer_address() != owners[1].buffer_address()
-    assert cache_entries[1] == cache_entries[0], "the second view must reuse the cached paged_fill_cache program"
 
 
 def test_alias_view_pool_pages_follow_blocks(device):

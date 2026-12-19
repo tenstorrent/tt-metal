@@ -36,7 +36,6 @@ import ttnn
 # ── Device init ──────────────────────────────────────────────────────────────
 
 device = ttnn.open_device(device_id=0)
-device.enable_program_cache()
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 

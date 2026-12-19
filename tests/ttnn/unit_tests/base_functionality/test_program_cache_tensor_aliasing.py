@@ -28,6 +28,7 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.utils_for_testing import assert_program_cache_miss, program_cache_misses_forbidden
 
 pytestmark = pytest.mark.use_module_device
 
@@ -185,19 +186,21 @@ def test_program_cache_aliased_out_of_order_tensor_params_sampling(device):
     def reset_cache():
         ttnn.synchronize_device(device)
         device.clear_program_cache()
-        device.enable_program_cache()
-        assert device.num_program_cache_entries() == 0
 
-    def run_sampling_call(name, p_tensor, temp_tensor, entries_before, entries_after):
-        before = device.num_program_cache_entries()
-        assert before == entries_before, f"{name}: expected {entries_before} cache entries before call, got {before}"
-        out = ttnn.sampling(values, labels, k=k, p=p_tensor, temp=temp_tensor)
+    def run_sampling_call(name, p_tensor, temp_tensor, hit):
+        """hit: the call must reuse a cached program; otherwise it must build a new one."""
+
+        def sample():
+            return ttnn.sampling(values, labels, k=k, p=p_tensor, temp=temp_tensor)
+
+        if hit:
+            with program_cache_misses_forbidden(device):
+                out = sample()
+        else:
+            assert_program_cache_miss(device, sample)
+            out = sample()
         actual = ttnn.to_torch(out).reshape(-1).to(torch.int64)
-        after = device.num_program_cache_entries()
-        assert actual.numel() == 32 and after == entries_after, (
-            f"{name}: expected 32 labels and {entries_after} program-cache entries, "
-            f"got numel={actual.numel()}, entries={after}"
-        )
+        assert actual.numel() == 32, f"{name}: expected 32 labels, got {actual.numel()}"
         return actual
 
     def assert_expected_labels(name, actual):
@@ -207,36 +210,32 @@ def test_program_cache_aliased_out_of_order_tensor_params_sampling(device):
     try:
         # 1. Distinct-primed control: equal-valued but distinct tensors bind TEMP -> 4 and P -> 3.
         reset_cache()
-        run_sampling_call("distinct_prime", ones_a, ones_b, entries_before=0, entries_after=1)
-        distinct_actual = run_sampling_call("distinct_then_normal", p_zero, temp_one, entries_before=1, entries_after=1)
+        run_sampling_call("distinct_prime", ones_a, ones_b, hit=False)
+        distinct_actual = run_sampling_call("distinct_then_normal", p_zero, temp_one, hit=True)
         assert_expected_labels("distinct-input control", distinct_actual)
 
         # 2. Fresh-cache control: p=0, temp=1 on an empty program cache must return the unique argmax (1000).
         reset_cache()
-        fresh_actual = run_sampling_call("fresh_normal", p_zero, temp_one, entries_before=0, entries_after=1)
+        fresh_actual = run_sampling_call("fresh_normal", p_zero, temp_one, hit=False)
         assert_expected_labels("fresh-cache control", fresh_actual)
 
         # 3. Alias-primed repro: the distinct call after an aliased one builds its own entry instead of
         # replaying the aliased entry's bindings, and each pattern then hits its own entry.
         reset_cache()
-        run_sampling_call("alias_prime", ones_a, ones_a, entries_before=0, entries_after=1)
-        alias_actual = run_sampling_call("alias_then_normal", p_zero, temp_one, entries_before=1, entries_after=2)
+        run_sampling_call("alias_prime", ones_a, ones_a, hit=False)
+        alias_actual = run_sampling_call("alias_then_normal", p_zero, temp_one, hit=False)
         assert_expected_labels("normal call after aliased priming", alias_actual)
-        run_sampling_call("alias_repeat", ones_b, ones_b, entries_before=2, entries_after=2)
-        post_alias_actual = run_sampling_call(
-            "normal_after_re_alias", p_zero, temp_one, entries_before=2, entries_after=2
-        )
+        run_sampling_call("alias_repeat", ones_b, ones_b, hit=True)
+        post_alias_actual = run_sampling_call("normal_after_re_alias", p_zero, temp_one, hit=True)
         assert_expected_labels("normal call after a repeated aliased call", post_alias_actual)
 
         # 4. Distinct-then-alias: the aliased call after a distinct one also gets its own entry, and the
         # distinct entry keeps serving distinct calls correctly.
         reset_cache()
-        normal_actual = run_sampling_call("normal_prime", p_zero, temp_one, entries_before=0, entries_after=1)
+        normal_actual = run_sampling_call("normal_prime", p_zero, temp_one, hit=False)
         assert_expected_labels("distinct priming call", normal_actual)
-        run_sampling_call("alias_after_normal", ones_a, ones_a, entries_before=1, entries_after=2)
-        normal_again_actual = run_sampling_call(
-            "normal_after_alias", p_zero, temp_one, entries_before=2, entries_after=2
-        )
+        run_sampling_call("alias_after_normal", ones_a, ones_a, hit=False)
+        normal_again_actual = run_sampling_call("normal_after_alias", p_zero, temp_one, hit=True)
         assert_expected_labels("distinct call after an aliased one", normal_again_actual)
     finally:
         ttnn.synchronize_device(device)
