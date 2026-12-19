@@ -1,4 +1,4 @@
-Current item: compare early ordinary experts with corrected projections | started 2026-12-19 04:44:49 UTC | next: choose the QKV format on independent 32K histories | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: measure unscaled signed QKV at both early expert boundaries | started 2026-12-19 04:47:32 UTC | next: check head overlap, then the 42-visit precision test | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3082,3 +3082,22 @@ The seven report files for completed TTI suites contain the expected nine parame
 **CPU checks at 75b475c1ce6.** Ran 105 tests from 26 modules including the seven compact-cache checks and the six offline evaluation harness checks. All passed in 2.308 s after imports. The guard against ttnn imports did not fire. Repeated as documented using Python unittest (92 plus 6) and the byte-cache entry point (7), elapsed .017 h total including setup. Offline GPQA cases use a synthetic CSV and local stub and contribute no benchmark score. Estimate .04 h for the model entry guide.
 
 **Model entry guide.** The [README](README.md) records the TP4 launch command, original checkpoint, cache capacity, device checks and CPU-only test commands. All local document links resolved. Estimated .04 h, actual .013 h. The guide distinguishes independent served prompts from private-page forks.
+
+**Serving diagnostics.** Several offline launchers still use the static L1 sizes from the first 128 MiB serving configuration. Stage matching production sizes for replay and cache regressions, account for the expanded history in the static capacity check and ensure the parallel sampler used in the served controls is selected. Preserve legacy sizing for the independent hybrid_wide kernel trial. Estimate .045 h.
+
+**Diagnostic setup.** The staged accuracy controls use hybrid pages, a 9232-page physical pool and INKLING_FILTER_PARALLEL=1 as in the serving adapter. The older two-layout trial still reserves 512 MiB of trace space. Strengthened the independent static allocator test to account for the exact plane count and 32-bit history. At 305153b1987 the proposed full-graph attention options passed the 240 scheduling checks, ten CPU hybrid tests and worker counters test. .018 h staging and review.
+
+#### Where to stop using corrected expert products
+
+At 3c65a712a0b, .0639 device h. All six configurations use twelve ordered expert visits and scaled signed QKV. Each row names the first visit using ordinary expert products. The proj rows retain corrected O and controller projections on the final twelve visits. The score columns show mean and p95 KL and top-1 percent.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| mixed12_late36_base | 0.00047102 / 0.00054575 / 100.00 | 0.00035337 / 0.00034979 / 100.00 | 117 at 26,293 | 0.0053202 / 0.0064589 / 99.25 | 1.0113e-06 / 3.1183e-06 / 100.00 | 351 at 25,712 |
+| mixed12_late30_base | 0.00059789 / 0.00061922 / 100.00 | 0.00048137 / 0.00049407 / 100.00 | 162 at 26,293 | 0.0056936 / 0.0076109 / 98.87 | 9.5268e-07 / 5.5244e-06 / 100.00 | 365 at 25,712 |
+| mixed12_late24_base | 0.00068954 / 0.001088 / 100.00 | 0.00036494 / 0.00021607 / 100.00 | 212 at 26,84 | 0.020819 / 0.020313 / 97.94 | 3.9071e-06 / 8.9181e-06 / 100.00 | 729 at 25,669 |
+| mixed12_late24_proj | 0.001172 / 0.0021168 / 99.82 | 0.0004105 / 0.00054514 / 99.77 | 231 at 26,84 | 0.020789 / 0.022098 / 98.03 | 4.017e-06 / 9.5435e-06 / 100.00 | 753 at 25,669 |
+| mixed12_late30_proj | 0.00035541 / 0.00055698 / 100.00 | 0.00020749 / 0.00040291 / 100.00 | 156 at 26,293 | 0.0027015 / 0.0068441 / 98.87 | 9.5208e-07 / 1.594e-06 / 100.00 | 343 at 25,712 |
+| mixed12_late36_proj | 0.00046771 / 0.00049116 / 100.00 | 0.00034985 / 0.00022002 / 100.00 | 107 at 26,293 | 0.0053313 / 0.0059167 / 99.06 | 9.858e-07 / 4.2667e-06 / 100.00 | 340 at 25,712 |
+
+The 24-visit choice changed more than twice as many SWE sets as the 36-visit alternative and increased whole-request mean KL almost fourfold. Keeping the late projections made little difference to that regression. Moving the boundary from 36 to 30 is a closer call. The added projections halved mean KL to .00270 versus .00569 for the same cutoff, but whole-request top-1 stayed below the 36-visit control. Retain corrected experts through visit 35 pending the long comparison. No change to the serving adapter in this experiment.
