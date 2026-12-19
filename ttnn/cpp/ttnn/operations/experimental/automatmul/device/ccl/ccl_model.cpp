@@ -377,9 +377,11 @@ std::optional<cost2d::CandKw> plan_kw(const WeightLayout& w, const cost::CostEpi
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
-    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU), output chunks, the fused addcmul or an
-    // L1 weight read in place: none has a device check on a transposed collective program yet (GCL4, GCL5, 2026-12-18)
-    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk && !epi.tern && !w.l1_banks;
+    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU), output chunks or an L1 weight read in
+    // place: none has a device check on a transposed collective program yet (GCL4, 2026-12-18). GCL5-FB (2026-12-19):
+    // the fused addcmul is offered transposed (amm_tern.h reads its block from runtime args; mm2d's add_tern uses the
+    // logical block, so the orientation moves only the cores; the audit: doors OK, RVL SAFE, K18 OK, fabric off / on)
+    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk && !w.l1_banks;  // (GCL5-FB: the addcmul too)
     if (a.tr_only && !kw.tr) {
         return std::nullopt;
     }
@@ -838,7 +840,7 @@ AgPrice price_ag(
     a.grid = mm_grid(ring);
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
     // GCL6 (DESIGN.md 2.80): the fused AG's 2D plan in either orientation (build_fused_ag places the in0 senders / gate
-    // cores in column 0 or row 0); debug hook CCL_TR=0: untransposed only (A / B)
+    // cores in column 0 or row 0); debug hook CCL_TR=0: untransposed only (A / B); CCL_TR=2: transposed only (GCL5-FB)
     // Each orientation's matmul-cheapest plan is priced fused: the orientation moves the gate cores and the matmul's
     // rows per in0 sender, so the matmul-cheaper one is not always the fused-cheaper (Galaxy q_gdn_out bf8: the
     // transposed plan's matmul is cheaper, its fused price higher)
@@ -864,6 +866,11 @@ AgPrice price_ag(
     std::optional<Plan2D> p_tr;
     if (tr_ok) {
         p_tr = std::move(ps[1]);
+    }
+    // GCL5-FB (device checks): CCL_TR=2 prices the transposed plan only where one exists (the untransposed otherwise)
+    if (tr_ok && p_tr && debug::get_or("CCL_TR", "1") == "2") {
+        p_best = std::move(p_tr);
+        p_tr.reset();
     }
     if (!p_best) {
         p_best = p_tr;
