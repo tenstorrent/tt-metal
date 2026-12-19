@@ -177,8 +177,9 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
 };
 // GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag, ranked by the
 // packet time fused_of charges (the 2-tile reader's NoC1 split, gather_rd_us; NoC1 senders against the incoming payload
-// writes) on QB2's 4-die ring; on any Galaxy group (either axis) GCL3's ranking, because one Galaxy NoC1 sender term is still
-// missing (§4 GCL6-1). A property of the call's topology (ring), not of a die. Debug hook CCL_PLRD=1 / 0 forces either
+// writes) on QB2's 4-die ring; on any Galaxy group (either axis) GCL3's ranking, because Galaxy NoC1 senders hit X9's M1,
+// which max-min does not price (GCL8, DESIGN.md 2.80; §4 GCL8-1). A property of the call's topology (ring), not of a die.
+// Debug hook CCL_PLRD=1 / 0 forces either
 LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring = nullptr);
 struct PlaceRow {
     std::string place;  // "row" | "rows"
@@ -221,6 +222,12 @@ struct Plan2DArgs {
     bool tr_only = false;  // GCL6: transposed candidates only (CandKw::tr_only; none where tr is refused)
 };
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
+// GCL8 (DESIGN.md 2.80): plan_2d for several args at once, every (args, ibw) search on its own thread (up to
+// min(16, cores)); each result is plan_2d's for those args, bit for bit. alongside (optional) runs on the calling thread
+// while the workers search
+std::vector<std::optional<Plan2D>> plan_2d_multi(
+    const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const std::vector<Plan2DArgs>& as,
+    const std::function<void()>& alongside = {});
 // _mm2d._cfg_out's rounded terms of a chunk (what the RS prices read)
 struct RTerms {
     double t_us = 0, fill = 0, out_tail = 0;

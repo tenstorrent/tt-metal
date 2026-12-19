@@ -14529,6 +14529,75 @@ PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts:
   Fused-price moves vs the base, every one cheaper or equal (0 dearer): the DiT ops (S >= 2048 0.83-0.90), q4_gdn_out
   bf16 (0.88-0.90), Galaxy q_gdn_out bf16 (0.88), l70_ff2 bf16 2048 (0.92), the rest <= 1 %.
 
+#### 2.80 (GCL8) The gather's sender NoC by topology: M1 on Galaxy; planning time (GCL8, 2026-12-19)
+
+Branch `tcheda/automatmul-gcl8` (GCL6 823d5e8f0c5 + head 4407d8f6235). Tools: `scratchpad/gcl8/` (krn: krn_audit with
+PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Galaxy and QB2 geometries).
+- **The sender-NoC ranking stays scoped by topology, and the scope is M1.** QB2's 4-die ring ranks the gather's
+  placement by the packet time fused_of charges (GCL6: the 2-tile reader's NoC1 split, NoC1 senders against the incoming
+  payload writes). Any Galaxy group keeps GCL3's ranking (NoC0 senders in a free column where the plan leaves one).
+  The coordinator accepted this split on 2026-12-19 because no structural rule separates the two platforms; the evidence
+  follows.
+  - Galaxy NoC1 senders run at about 0.315 us per 2-tile packet in two unrelated programs. GCL3 292054 q_gdn_out bf16
+    4096: NoC0 743 -> NoC1 860 us. GCL5 295321 / 295535 flux_o_n8_full S 4096 (axis 0):
+    - plan A 6 x 8, rows + NoC0: priced 396.9 fused, measured 380.5. It is gather-bound at the NoC1 reader's KRN split,
+      0.274 us per packet, which the measurement confirms.
+    - plan B 12 x 8, row + NoC1: priced 334.2 at the shared cap 0.227, measured 433.
+    - The offline plans match the device plan logs: krn_audit with AMM_2D_FORCE, the device grid fx = 12, and the real
+      axis-0 Ethernet channels 2-5 from the d01u08 cluster descriptor. krn_audit's Galaxy default had been 11 x 10 with
+      made-up channels; `cfx` / `ceth` now set them.
+  - **Not the 2D program's own NoC1 flows** (the formulation §4 GCL6-1 planned). A NoC1 sender's route runs north up
+    its own column, then west along the Ethernet row 1. No NoC1 flow of the 2D program shares a link with it:
+    - the in0 DRAM read responses run north in columns 0 / 9, then west along a grid row;
+    - the in0 row multicast and the addcmul's reads stay in grid rows;
+    - only the 1-flit in0 read requests and the gate increments meet those links.
+    Adding those flows to choose_workers' max-min fill leaves both plans' prices unchanged. GCL5's B with the addcmul's
+    reads and pass off measured 432.5, about the same.
+  - **The mechanism is X9's M1 (§2.17.X9): chained wormhole blocking on one held static VC.** The X9 flit simulator
+    (`fp_model/x9/m1`, an offline tool) uses 2-tile loops (sender 0.161, reader 0.21 us) and runs the router's incoming
+    writes at the die's own pace:
+
+    | placement | worst stream, us per packet | without the router writes |
+    |---|---|---|
+    | Galaxy B row + NoC1 | 0.250 / 0.280 | 0.21 |
+    | Galaxy NoC1 senders in column 16 | 0.33 / 0.37 | 0.21 |
+    | QB2 row + NoC1 (the QB2 picks), dies 0 / 2 | 0.21 | 0.21 |
+    | QB2 row + NoC1, dies 1 / 3 | 0.210 / 0.223 | 0.21 |
+
+    M1 needs the router writes. Below a full VC (hold demand < 1 at 0.8 flit per cycle) it is a dynamic effect of
+    chains of same-VC merges.
+  - **No structural rule separates the platforms.** QB2 dies 1 / 3 and Galaxy B have the same census:
+    - at most 3 same-VC sender streams on a link;
+    - hold demand 0.886 / 0.893;
+    - router writes on those links;
+    - about 3 merge points per stream.
+    Yet only the Galaxy one slows. A rule on that census would flag QB2's row + NoC1 picks, which QB2 294874 measured
+    faster (transposed 11 x 8 with NoC1 senders 597.6 against tt_dit 613.0; CCL_PLRD 1-2.5 % faster on q4), or it would
+    need a threshold below 1, which would be a fitted constant. Max-min cannot produce M1 at any cap: port-fair rule_r
+    with a 0.8 flit/cycle VC cap gives 0.26 where the simulator gives 0.37.
+  - So the placement's sender NoC is ranked per topology, a property of the call's fabric group (ring), not of a die.
+    QB2's ring uses the consistent ranking (GCL6, QB2 device-checked). Galaxy groups keep GCL3's, which both Galaxy
+    device points support. The closed-form M1 price that would remove the scope is §4 GCL8-1. Release condition
+    (coordinator): every Galaxy AG pick under the kept ranking must be <= tt (Galaxy 295298, GCL5 diag4 295752).
+- **Planning time: the 2D searches in parallel, lock-free debug hooks.** price_ag spent its time in plan_2d's
+  cost2d::plan calls, one per (orientation, ibw): flux_o bf16 S 8192 untransposed 90 ms, transposed 65 ms, the split
+  path's plan (amm) 13 ms, the rest about 2 ms.
+  - `plan_2d_multi` runs every (args, ibw) search on up to min(16, cores) threads. The caller's thread-local inputs
+    (clock model, CCL room, fabric bit) are carried to each worker; the memos are thread-local caches. Each args' plan
+    is then chosen over its ibws in their order, as the sequential loop did, so the result is the same bit for bit.
+    price_ag runs both orientations through it and prices the split path's plan on the calling thread meanwhile.
+    plan_2d is plan_2d_multi with one args.
+  - The threads at first ran slower than one (2 / 4 / 8 / 14 threads: 140 / 203 / 328 / 306 ms against 171): every
+    `debug::get` took a process mutex, and the planner reads hooks on its hot paths. Readers now load an immutable
+    snapshot through one atomic pointer. Every map `debug::set` installs stays alive for the process: a handful per
+    process or test, and a reader holds its pointer only inside get. This also serves cost1d's existing par_for
+    threads.
+  - Result: flux_o bf16 S 8192 at 1 / 2 / 4 / 8 / 14 threads: 170 / 95 / 74 / 55 / 45 ms (M-series Mac, krn_audit
+    PLANMS, one price_ag, cold process).
+  - Over the CCL sweep (cases_cclall, gcl2, gcl3, q4, dit, tr, race and the Galaxy cells; 293 price_ag calls, fabric
+    bit on), the slowest call drops from 119.1 to 56.1 ms at S <= 4096 and from 180.9 to 73.4 ms at S 8192. Every
+    PRICES / PLAN2D / PLACE line is identical to the sequential build.
+
 ### 2.81 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
 
 **The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
@@ -16303,7 +16372,16 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
-- **GCL6-1 (§2.80): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
+- **GCL8-1 (§2.80 GCL8): a closed-form M1 price for the gather's NoC1 senders, which would drop the topology scope of
+  the sender-NoC ranking.** M1 (§2.17.X9) is chained wormhole blocking on one held static VC, triggered by the router's
+  incoming writes. The X9 flit simulator reproduces its order on the Galaxy (0.25-0.37 us per packet against about
+  0.315 measured) and its absence on QB2's picks. No census rule (same-VC streams per link, hold demand, router-write
+  overlap, merge points) separates QB2 dies 1 / 3 from Galaxy plan B, and max-min cannot produce M1. Next step: a
+  closed-loop VC-held server model or a max-plus cycle mean of the per-link VC hold chains, validated against the flit
+  simulator (X3 ethcap, X8 dies, the Galaxy placements) and the two Galaxy device points (GCL3 292054, GCL5 295535).
+  Not needed for release while every Galaxy AG pick under GCL3's ranking is <= tt (coordinator, 2026-12-19); if one is
+  not after Galaxy 295298 / 295752, this item blocks release again.
+- **GCL6-1 (§2.80; superseded by GCL8-1: the term is M1, not the 2D program's flows): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
   without their NoC1 split (debug hook CCL_PLRD=1 ranks with it).** QB2 294874: CCL_PLRD 1-2.5 % faster on q4_gdn_out /
   q4_mlp_gu bf16 (priced 5-13 %); Galaxy 292054 the opposite at q_gdn_out bf16 4096. Pricing the shared NoC1 links
   (X9 M1, ~0.28 us per packet) would let the placement and the price agree; until then the default stays.

@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <atomic>
 #include <stdexcept>
+#include <thread>
 
 #include "../amm_hw.hpp"
 #include "../amm_debug.hpp"
@@ -357,8 +359,9 @@ cost::CostEpi ccl_epi(const std::optional<std::string>& act, Dt idt, Dt odt, boo
     return e;
 }
 
-std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a) {
-    const uint32_t Nt = a.Nt.value_or(w.Nt);
+namespace {
+// plan_2d's candidate filter for one Plan2DArgs (nullopt: the args admit no plan, e.g. tr_only where tr is refused)
+std::optional<cost2d::CandKw> plan_kw(const WeightLayout& w, const cost::CostEpi& epi, const Plan2DArgs& a) {
     cost2d::CandKw kw;
     const double osc = hw::out_scale(epi.act, epi.odt);  // AutoMatmulWeight.epi_kw
     if (hw::is_pair(epi.act) || osc != 1.0) {
@@ -402,28 +405,89 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
         kw.l1shr = w.l1_shr;
         kw.l1shc = w.l1_shc;
     }
-    std::optional<Plan2D> best;
+    return kw;
+}
+}  // namespace
+
+std::vector<std::optional<Plan2D>> plan_2d_multi(
+    const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const std::vector<Plan2DArgs>& as,
+    const std::function<void()>& alongside) {
+    // GCL8 (DESIGN.md 2.80, planning time): every (args, ibw) search is one cost2d::plan call, independent of the others
+    // (the planner's memos are thread-local caches; the caller's thread-local inputs, the clock model, the CCL room and
+    // the fabric bit, are carried to every worker), so they run on up to min(16, cores) threads; each args' plan is then
+    // chosen over its ibws in their order, as the sequential loop did: the same plans, bit for bit
     const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
+    struct Job {
+        size_t i = 0;
+        uint32_t ibw = 0;
+        cost2d::CandKw kw;
+        std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
+    };
+    std::vector<Job> jobs;
+    for (size_t i = 0; i < as.size(); ++i) {
+        const auto kw = plan_kw(w, epi, as[i]);
+        if (!kw) {
+            continue;
+        }
+        for (uint32_t ibw : as[i].ibws) {
+            if (w.Kt / ibw < as[i].min_blocks) {
+                continue;
+            }
+            Job j;
+            j.i = i;
+            j.ibw = ibw;
+            j.kw = *kw;
+            j.kw.ibw_only = ibw;
+            jobs.push_back(std::move(j));
+        }
+    }
+    const auto mdl = clk::model_ptr();
+    const std::optional<uint32_t> room = t_room;
     // GCL2 (FAB's open item, DESIGN.md 2.52): a collective always runs with fabric enabled, and its 2D programs' NoC1
     // in0 reads are split to <= 1 KiB (xfu_in0_sender's amm_dram_read; program_2d's AMM_RD1 on mm2d_in0_sender): price
     // them under the fabric bit, as cost2d prices the split reads of any program built under it
-    const FabricScope fab_scope(true);
-    for (uint32_t ibw : a.ibws) {
-        if (w.Kt / ibw < a.min_blocks) {
-            continue;
-        }
-        kw.ibw_only = ibw;
-        std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
+    auto solve = [&](Job& j) {
+        const auto& a = as[j.i];
         try {
-            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false}, a.grid, ccl_cb_budget(), w.tb,
-                             std::nullopt, hw::act_cyc_arg(epi.act), a.m_mult, kw);
+            j.r = cost2d::plan(w.Kt * 32, a.Nt.value_or(w.Nt) * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false},
+                               a.grid, ccl_cb_budget(), w.tb, std::nullopt, hw::act_cyc_arg(epi.act), a.m_mult, j.kw);
         } catch (const std::exception&) {
-            r.reset();
+            j.r.reset();
         }
+    };
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        const FabricScope fab_scope(true);
+        const clk::ModelScope clk_scope(mdl);
+        const CclRoomScope room_scope(room);
+        for (;;) {
+            const size_t k = next.fetch_add(1);
+            if (k >= jobs.size()) {
+                return;
+            }
+            solve(jobs[k]);  // (solve catches every std::exception: a failed search is no plan, as before)
+        }
+    };
+    const unsigned nth = std::max(1U, std::min<unsigned>(16U, std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (size_t k = 1; k < std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0)); ++k) {
+        th.emplace_back(work);
+    }
+    if (alongside) {
+        alongside();  // the caller's own work (price_ag: the split path's plan), on the calling thread
+    }
+    work();
+    for (auto& x : th) {
+        x.join();
+    }
+    std::vector<std::optional<Plan2D>> out(as.size());
+    for (auto& j : jobs) {
+        auto& best = out[j.i];
+        const auto& r = j.r;
         if (!r) {
             continue;
         }
-        if (a.min_blocks >= 3) {
+        if (as[j.i].min_blocks >= 3) {
             bool all = true;
             for (const auto& c : r->second) {
                 all = all && c.cfg.l1acc;
@@ -436,7 +500,11 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
             best = Plan2D{r->first, r->second};
         }
     }
-    return best;
+    return out;
+}
+
+std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a) {
+    return plan_2d_multi(w, epi, S, {a})[0];
 }
 
 RTerms rounded_terms(const cost2d::Chunk& c) {
@@ -504,9 +572,12 @@ LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
     LoopCosts c = LoopCosts::ag(tpp, tb);
     // GCL6 (DESIGN.md 2.80, §4 GCL6-1): the placement ranked by the packet time fused_of charges it: the 2-tile reader
     // with its NoC1 split (gather_rd_us; LoopCosts::ag keeps the stamped 2-tile loop), the NoC1 senders with the incoming
-    // payload writes on their links (rx_wr_flits). On QB2's ring only: on a Galaxy group it moves q_gdn_out bf16 4096
-    // to NoC1 senders priced 0.239 us per packet, measured slower (GCL3 292054: 860 vs 743 us), so one Galaxy NoC1 sender
-    // term is still missing and the Galaxy keeps GCL3's ranking. Debug hook CCL_PLRD=1 / 0 forces it on / off (A / B)
+    // payload writes on their links (rx_wr_flits). On QB2's ring only: on a Galaxy group NoC1 senders run ~0.315 us per
+    // packet (GCL3 292054 q_gdn_out bf16 4096 860 vs 743 us; GCL5 295535 flux_o_n8_full 12 x 8 433 vs 6 x 8 380.5),
+    // which is X9's M1 (chained wormhole blocking on one held static VC with the router's writes), not max-min sharing
+    // and not the 2D program's flows; no structural rule separates it from QB2's M1-free picks (GCL8, DESIGN.md 2.80;
+    // the closed-form M1 price is §4 GCL8-1), so the Galaxy keeps GCL3's ranking. Debug hook CCL_PLRD=1 / 0 forces it
+    // on / off (A / B)
     const std::string h = debug::get_or("CCL_PLRD", "");
     const bool on = h.empty() ? (ring != nullptr && !ring->galaxy) : h == "1";  // (QB2's ring; any Galaxy group: off)
     if (on) {
@@ -759,13 +830,27 @@ AgPrice price_ag(
     // rows per in0 sender, so the matmul-cheaper one is not always the fused-cheaper (Galaxy q_gdn_out bf8: the
     // transposed plan's matmul is cheaper, its fused price higher)
     const bool tr_ok = debug::get_or("CCL_TR", "1") != "0";
-    auto p_best = plan_2d(w, epi, S, a);  // untransposed
-    std::optional<Plan2D> p_tr;
+    // GCL8 (DESIGN.md 2.80, planning time): both orientations' searches in parallel, the split path's plan (amm) on
+    // this thread meanwhile
+    std::vector<Plan2DArgs> as{a};
     if (tr_ok) {
         Plan2DArgs at = a;
         at.tr = true;
         at.tr_only = true;
-        p_tr = plan_2d(w, epi, S, at);
+        as.push_back(at);
+    }
+    double t_full = INF;
+    auto ps = plan_2d_multi(w, epi, S, as, [&] {
+        try {
+            t_full = amm(S).t_us;
+        } catch (const std::exception&) {
+            t_full = INF;
+        }
+    });
+    auto p_best = std::move(ps[0]);  // untransposed
+    std::optional<Plan2D> p_tr;
+    if (tr_ok) {
+        p_tr = std::move(ps[1]);
     }
     if (!p_best) {
         p_best = p_tr;
@@ -792,12 +877,6 @@ AgPrice price_ag(
         p_one_t = plan_2d(w, epi, S, a1);
     }
     const bool gn = ring != nullptr && gen(*ring);  // GCL: any group but the 4-die ring
-    double t_full = INF;
-    try {
-        t_full = amm(S).t_us;
-    } catch (const std::exception&) {
-        t_full = INF;
-    }
     const bool mc = gn && mc_ok(*ring);
     // GCL3: the packet sizes. The split's standalone gather: one row chunk, store-and-forward; the fused gather: the
     // plan's row chunks as plan_fused_ag sets them (contiguous M chunks, else one)
