@@ -137,6 +137,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:19 | Overlap scalar input reads and share folded W2 expansions | 0.105 | 0.067 | 972 peer checks, 41,176,512 host coefficient checks and three sets of native builds passed. All five disabled instruction streams match. |
 | 02:32 | a20171660a, compare four grouped multirow transfers | 0.03 | 0.0143 | All 100 executions passed. B16 median dropped from 855.55 to 648.27 µs. |
 | 02:33 | Reuse retired attention tiles in the optional folded ROWSEND schedule | 0.04 | 0.024 | 96 buffer layouts and 3,360 visits checked on host including compact KV and both expert precisions. |
+| 02:36 | Acknowledge two-tile captures without sending their address through MATH | 0.060 | 0.046 | Checked 121,064 ring rotations including 16-bit counter rollover. Native triple and shared input builds passed. Disabled instructions match across all five RISCs. |
 
 ### Device results on 8f3296e606b
 
@@ -858,3 +859,9 @@ The a20171660a micro traces measured five visits each at B2, B4, B8 and B16 with
 | Row unicast | 164.46 | 238.48 | 382.75 | 648.27 | 9.83 |
 
 The optional `INK_MOE_ROWSEND` path uses two slots of nine contiguous BF16 tiles. At B16 the row unicast barrier and receive cost 1.63 + 9.83 µs per wave against a receive floor of 3.41 µs. The extrapolation is a 9.95 ms saving across 48 identical visits. Folded visits enable CB55 over 32 retired BF16 tiles in CB22 with no change in memory size. B1 keeps its compact gather. Plain late and middle expert visits retain their previously tested CB3 exchange, since expert masking is then inactive. Host checks covered INK_LIGHT_POST at 24 visits and mixed KV at 30/36/42 with and without retained late masks and plain compact expert visits.
+
+### Removing per-triple address handoffs
+
+The prefill product buffer CB61 spans exactly two FP32 tiles and every triple consumes a pair. In the optional stream diagnostic, UNPACK acknowledges both tiles after observing each complete pack. PACK waits for the next reservation, reads the same two addresses and performs the reduction before writing them again. This removes the tile-address mailbox read on MATH and keeps the output format configured through each gate group and the entire down phase. The final reservation is released with one push and acknowledgement after the last reduction. Only the resident triple layout qualifies.
+
+At 563 gate/up and 2118 down products, a 250-cycle saving on each mailbox round trip would recover 0.50 ms per visit at 2048 rows. Additional gains depend on how much matrix work can run during the previous reduction. The floor of 5.65 ms for the matrix work is unchanged. The suffix `-stream` selects this diagnostic on the folded schedules.

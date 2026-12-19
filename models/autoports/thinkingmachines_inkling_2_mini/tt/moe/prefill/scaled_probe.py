@@ -362,12 +362,14 @@ def check(
                 print("router replicas", copies, flush=True)
             if fold:
                 print("fold schedule", fold_schedule, flush=True)
-            fold_width = 4 if fold_schedule in ("quads", "sparse4") else 3
-            sparse_rows = fold_schedule in ("sparse", "sparse4")
-            fold_grid = fold_schedule in ("grid", "both", "early", "issue", "teams")
-            fold_local = fold_schedule in ("local", "both", "split", "issue", "teams", "down")
-            fold_issue = fold_schedule in ("early", "split", "issue", "teams", "down")
-            fold_teams = fold_schedule in ("teams", "down")
+            fold_stream = fold_schedule.endswith("-stream")
+            method = fold_schedule.removesuffix("-stream")
+            fold_width = 4 if method in ("quads", "sparse4") else 3
+            sparse_rows = method in ("sparse", "sparse4")
+            fold_grid = method in ("grid", "both", "early", "issue", "teams")
+            fold_local = method in ("local", "both", "split", "issue", "teams", "down")
+            fold_issue = method in ("early", "split", "issue", "teams", "down")
+            fold_teams = method in ("teams", "down")
             experiment = experiments[run_id]
             if weight_mask:
                 print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
@@ -434,6 +436,7 @@ def check(
                             fold_local=fold_local,
                             fold_issue=fold_issue,
                             fold_teams=fold_teams,
+                            fold_stream=fold_stream,
                             router_copies=copies,
                             router_short=router_short,
                             router_block=router_block,
@@ -489,6 +492,7 @@ def check(
                     fold_local=fold_local,
                     fold_issue=fold_issue,
                     fold_teams=fold_teams,
+                    fold_stream=fold_stream,
                     router_copies=copies,
                     router_short=router_short,
                     router_block=router_block,
@@ -601,6 +605,12 @@ def main():
             "issue",
             "teams",
             "down",
+            "triples-stream",
+            "split-stream",
+            "early-stream",
+            "issue-stream",
+            "teams-stream",
+            "down-stream",
         ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")

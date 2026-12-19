@@ -178,22 +178,50 @@ inline void product(uint32_t addr, unsigned code, unsigned weight, unsigned dst)
     x.pop_front(Group);
 }
 
+#ifdef INK_MOE_FOLD_STREAM
+#if !defined(INK_MOE_RESIDENT) || defined(INK_MOE_QUADS)
+#error "Pipelined capture requires the full two-page resident product ring"
+#endif
+// The prefill ring has exactly two pages. Keeping one reservation
+// across reductions lets MATH advance without receiving an address
+// through the UNPACK mailbox. The producer still waits for a full
+// acknowledgement before reading a newly packed tile.
+inline void start_products() { DataflowBuffer(products).reserve_back(2); }
+inline void end_products() {
+    DataflowBuffer tmp(products);
+    tmp.push_back(2);
+    tmp.wait_front(2);
+    tmp.pop_front(2);
+}
+#endif
+
 // Wait for the actual L1 write, then hand the tile address to PACK.
 // The caller retires the scratch after the RVV reads.
 template <unsigned Pages>
 inline uint32_t capture() {
     DataflowBuffer tmp(products);
     tile_regs_commit();
+#ifndef INK_MOE_FOLD_STREAM
     tmp.reserve_back(Pages);
+#endif
     tile_regs_wait();
+#ifndef INK_MOE_FOLD_STREAM
     pack_reconfig_data_format(products);
+#endif
     for (unsigned i = 0; i < Pages; ++i) {
         pack_tile(i, products);
     }
     tile_regs_release();
     tmp.push_back(Pages);
     tmp.wait_front(Pages);
+#ifdef INK_MOE_FOLD_STREAM
+    static_assert(Pages == 2);
+    tmp.pop_front(Pages);
+    tmp.reserve_back(Pages);
+    return tmp.get_write_ptr() << 4;
+#else
     return tmp.get_tile_address(0);
+#endif
 }
 inline void gate_ready(unsigned code, unsigned first) {
     [[maybe_unused]] uint32_t addr = capture<2>();
@@ -207,7 +235,9 @@ inline void gate_ready(unsigned code, unsigned first) {
     (void)code;
     (void)first;
 #endif
+#ifndef INK_MOE_FOLD_STREAM
     DataflowBuffer(products).pop_front(2);
+#endif
 }
 inline void restore() {
     DataflowBuffer ready(62);

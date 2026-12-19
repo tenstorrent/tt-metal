@@ -193,12 +193,18 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
 #elif defined(INK_MOE_CACHE)
     clear_masks<16>();
 #endif
+#ifdef INK_MOE_FOLD_STREAM
+    fold::start_products();
+#endif
     bool next_pair = true;
     for (uint32_t i = 0; i < waves; ++i) {
         next_pair = gate_up(factors, i, next_pair);
     }
 #ifdef INK_MOE_FOLD
     folded_down(meta, factors, plan_addr, blocks);
+#ifdef INK_MOE_FOLD_STREAM
+    fold::end_products();
+#endif
 #elif defined(INK_MOE_TEAM)
     project_pair(meta, factors, plan_addr, blocks);
 #else

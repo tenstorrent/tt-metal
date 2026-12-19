@@ -27,6 +27,9 @@ inline unsigned quad(unsigned first) { return triple(first, 16) | ((first + 4) <
 inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
     const auto flags = factors.read_tile_value<uint32_t>(0, factors_flags + i);
     DataflowBuffer weights(1);
+#ifdef INK_MOE_FOLD_STREAM
+    pack_reconfig_data_format(fold::products);
+#endif
 #ifdef INK_MOE_QUADS
     DataflowBuffer ready(62);
 #else
@@ -106,6 +109,9 @@ inline void folded_down(
     const unsigned count = meta.read_tile_value<uint32_t>(0, 1 + part);
     const auto* plan = reinterpret_cast<const volatile Compact*>(addr);
     out.reserve_back(output_pages);
+#ifdef INK_MOE_FOLD_STREAM
+    pack_reconfig_data_format(fold::products);
+#endif
 #ifdef INK_MOE_FOLD_LOCAL
     reconfig_data_format<SrcOrder::Reverse>(56, 48);
     matmul_block_init<true>(56, 48, 0, 2, 1, 9);
@@ -182,7 +188,9 @@ inline void folded_down(
                     fold::accumulate(values + 1024, dest + 1024, offset, t);
                 }
 #endif
+#ifndef INK_MOE_FOLD_STREAM
                 DataflowBuffer(fold::products).pop_front(2);
+#endif
             }
 #ifdef INK_MOE_QUADS
             if (full) {

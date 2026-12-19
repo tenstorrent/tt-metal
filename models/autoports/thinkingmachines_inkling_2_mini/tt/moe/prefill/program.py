@@ -80,6 +80,7 @@ def program(
     fold_local=False,
     fold_issue=False,
     fold_teams=False,
+    fold_stream=False,
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -108,6 +109,8 @@ def program(
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     if (fold_issue and not (fold_grid or fold_local)) or (fold_teams and not fold_local):
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
+    if fold_stream and (not fold or fold_width != 3):
+        raise ValueError("Pipelined products require folded triples")
     if (fold_grid or fold_local) and (not fold or fold_width != 3 or sparse_rows):
         raise ValueError("DM expansion requires folded triples with ordinary dense storage")
     if fold_width not in (3, 4) or ((fold_width == 4 or sparse_rows) and not fold):
@@ -190,6 +193,8 @@ def program(
             flags.append(("INK_MOE_FOLD_GRID", "1"))
         if fold_issue:
             flags.append(("INK_MOE_FOLD_ISSUE", "1"))
+        if fold_stream:
+            flags.append(("INK_MOE_FOLD_STREAM", "1"))
         if fold_teams:
             flags.append(("INK_MOE_FOLD_TEAMS", "1"))
         if fold_local:
@@ -461,6 +466,7 @@ def launch(
     fold_local=False,
     fold_issue=False,
     fold_teams=False,
+    fold_stream=False,
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -536,6 +542,7 @@ def launch(
         fold_local=fold_local,
         fold_issue=fold_issue,
         fold_teams=fold_teams,
+        fold_stream=fold_stream,
         router_copies=router_copies,
         router_short=router_short,
         router_block=router_block,
