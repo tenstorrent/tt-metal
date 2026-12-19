@@ -1816,3 +1816,75 @@ def test_all_gather_async_broadcast(
         allowed_pcc=pcc_threshold,
         use_broadcast=True,
     )
+
+
+@pytest.mark.parametrize(
+    "layout, dtype, gather_dim",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, 3),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 2),
+    ],
+    ids=["row_major_bf16", "tile_bfloat8_b"],
+)
+@pytest.mark.parametrize(
+    "mem_config_input, mem_config_ag",
+    [
+        (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    ],
+    ids=["dram_to_l1", "l1_to_dram"],
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
+    indirect=["device_params"],
+)
+def test_composite_all_gather_interleaved_memory_config(
+    mesh_device,
+    layout,
+    dtype,
+    gather_dim,
+    mem_config_input,
+    mem_config_ag,
+):
+    """composite_all_gather must honor a caller-requested interleaved memory_config on concat and bfloat8_b paths."""
+    num_devices = mesh_device.get_num_devices()
+    if num_devices < 2:
+        pytest.skip("Requires at least 2 devices")
+
+    torch.manual_seed(0)
+    # Per-device shape is (1, 1, 4, 32): dim=3 hits ROW_MAJOR composite concat, while dim=2 with TILE+bfloat8_b
+    # has tile-unaligned gather dim H=4 so use_composite_all_gather and convert_to_bfloat16_for_composite both fire.
+    shape = (1, 1, 4 * num_devices, 32) if gather_dim == 2 else (1, 1, 4, 32 * num_devices)
+    full = torch.randn(shape, dtype=tt_dtype_to_torch_dtype(dtype))
+    expected = ttnn.to_torch(ttnn.from_torch(full, dtype=dtype, layout=layout)) if dtype == ttnn.bfloat8_b else full
+    tt_in = ttnn.from_torch(
+        full,
+        dtype=dtype,
+        layout=layout,
+        device=mesh_device,
+        memory_config=mem_config_input,
+        mesh_mapper=ShardTensorToMesh(mesh_device, dim=gather_dim),
+    )
+    cores = mesh_device.compute_with_storage_grid_size()
+    core_range = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cores.x - 1, cores.y - 1))})
+    sem = ttnn.create_global_semaphore(mesh_device, core_range, 0)
+
+    tt_out = ttnn.experimental.all_gather_async(
+        tt_in,
+        dim=gather_dim,
+        multi_device_global_semaphore=sem,
+        num_links=1,
+        memory_config=mem_config_ag,
+        topology=ttnn.Topology.Linear,
+    )
+    assert tt_out.memory_config() == mem_config_ag
+    assert tt_out.dtype == dtype
+
+    out_per_dev = ttnn.to_torch(tt_out, mesh_composer=ConcatMeshToTensor(mesh_device, dim=0))
+    for i in range(num_devices):
+        if dtype == ttnn.bfloat8_b:
+            eq, msg = comp_pcc(expected[0], out_per_dev[i], 0.999)
+        else:
+            eq, msg = comp_equal(expected[0], out_per_dev[i])
+        assert eq, msg
