@@ -107,6 +107,9 @@ def schedules():
     compact = dict(all_three, compact_split=True)
     local = dict(compact, norm_l1=24)
     handoff = dict(local, prefer_lane=4, hidden_l1=True, hidden_reader=True, expanded_l1=True, combine_gains=True)
+    mixed = dict(handoff, norm_prefix=32, front_half=True, front_gate=True, input_mix=2, peer_reads=(3, 3, 2))
+    replica = dict(mixed, front_replica=1)
+    assist = dict(mixed, pair_columns=3, projection_overlap=3, assist_input=True)
     # The last two columns select the W1 activation and first normalized panel.
     return {
         "all_late2": ({}, 0, 128),
@@ -125,6 +128,27 @@ def schedules():
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
+        **{
+            f"stream-{base}-{name}": (dict(settings, stream_groups=opts), 2, 128)
+            for base, settings in (
+                ("mix", replica),
+                ("assist", assist),
+                ("guard", dict(replica, peer_reads=(4, 4, 2), peer_guard=True)),
+            )
+            # W1 lead, W2 lead (one or both planes), W2 scatter point.
+            for name, opts in (
+                ("base", ()),
+                ("up", (2, 0, 0)),
+                ("down", (0, 2, 0)),
+                ("both", (2, 2, 0)),
+                ("high", (1, 1, 0)),
+                ("before", (0, 0, 2)),
+                ("after", (0, 0, 1)),
+                ("full", (2, 2, 1)),
+                ("full-early", (2, 2, 2)),
+                ("high-after", (1, 1, 1)),
+            )
+        },
         **{
             f"assist-{name}": (
                 dict(

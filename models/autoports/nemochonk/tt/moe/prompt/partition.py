@@ -512,6 +512,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.stream_groups:
+                    assert rows == 4096 and split and lane_plan == 3 and len(movers) == 1
+                    up_lead, down_lead, scatter = full.stream_groups
+                    lead_mode = up_lead if k == 24 else down_lead
+                    if lead_mode:
+                        reader = kernels[-2]
+                        reader.defines = [*reader.defines, ("NEMO_WEIGHT_LEAD", str(lead_mode))]
+                    if k == 32 and scatter:
+                        writer = kernels[-1]
+                        writer.defines = [*writer.defines, ("NEMO_SCATTER_AHEAD", str(scatter))]
                 if full.lane_drain:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LANE_DRAIN", str(full.lane_drain))]
                 if full.tilize_latent or full.short_tilize:

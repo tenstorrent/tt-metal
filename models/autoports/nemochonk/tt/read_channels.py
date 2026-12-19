@@ -162,6 +162,20 @@ def peer_schedules():
     }
 
 
+def stream_schedules():
+    base = peer_schedules()["front_peer"]
+    return {
+        "front_peer": base,
+        "stream_both": dict(base, stream_groups=(2, 2, 0)),
+        "stream_high": dict(base, stream_groups=(1, 1, 0)),
+        "stream_after": dict(base, stream_groups=(0, 0, 1)),
+        "stream_before": dict(base, stream_groups=(0, 0, 2)),
+        "stream_full": dict(base, stream_groups=(2, 2, 1)),
+        "stream_early": dict(base, stream_groups=(2, 2, 2)),
+        "front_peer_repeat": base.copy(),
+    }
+
+
 def odd_schedules():
     base = prefix_schedules()["prefix32"]
     return {
@@ -222,5 +236,6 @@ def available():
         **odd_schedules(),
         **replica_schedules(),
         **peer_schedules(),
+        **stream_schedules(),
         **split_expansion_schedules(),
     }

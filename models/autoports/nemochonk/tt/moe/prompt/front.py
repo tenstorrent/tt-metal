@@ -95,6 +95,7 @@ class Prompt:
     lane_reuse = 0
     lane_drain = 0
     peer_reads = ()
+    stream_groups = ()
     peer_guard = False
     group_batch = ()
     push_w1 = ()
@@ -196,6 +197,7 @@ class Prompt:
             "lane_reuse",
             "lane_drain",
             "peer_reads",
+            "stream_groups",
             "peer_guard",
             "group_batch",
             "push_w1",
@@ -523,6 +525,13 @@ class Prompt:
         if self.peer_reads:
             up, down, fence = self.peer_reads
             assert up in (0, 2, 3, 4) and down in (0, 2, 3, 4) and up + down and fence in (1, 2)
+        if self.stream_groups:
+            assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
+            assert self.lane_reuse == 96 and not (self.group_batch or self.push_w1 or self.overlap_scatter)
+            assert not (self.reader_store or Pipeline.async_notify or Pipeline.read_mode)
+            up, down, scatter = self.stream_groups
+            assert up in (0, 1, 2) and down in (0, 1, 2) and scatter in (0, 1, 2)
+            assert up or down or scatter
         if self.group_batch:
             up, down = self.group_batch
             assert up in (1, 2, 4) and down in (1, 2, 4) and max(up, down) > 1

@@ -161,6 +161,23 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_stream_groups(self):
+        from .read_channels import available, stream_schedules
+
+        cases = stream_schedules()
+        base = available()["front_peer"]
+        self.assertEqual(cases["front_peer"], base)
+        self.assertEqual(cases["front_peer_repeat"], base)
+        self.assertEqual(len(cases), 8)
+        for key, value in cases.items():
+            self.assertEqual(available()[key], value)
+            if key.startswith("stream_"):
+                self.assertEqual(value.keys() - base.keys(), {"stream_groups"})
+                self.assertTrue(base.items() <= value.items())
+                self.assertEqual(len(value["stream_groups"]), 3)
+                self.assertTrue(any(value["stream_groups"]))
+                self.assertTrue(all(i in (0, 1, 2) for i in value["stream_groups"]))
+
     def test_peer_reads(self):
         from .read_channels import available, peer_schedules
 

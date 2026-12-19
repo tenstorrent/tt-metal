@@ -880,6 +880,28 @@ void kernel_main() {
     static_assert(lag == 1 && !pending_store);
     const uint32_t own = get_arg_val<uint32_t>(35);
     const bool split = get_arg_val<uint32_t>(34) > 1;
+#ifdef NEMO_SCATTER_AHEAD
+    static_assert(k == 32 && lag == 1 && lead == 8 && MOE_PACK_ROWS && NEMO_PEER_READS == 2);
+    static_assert(NEMO_SCATTER_AHEAD == 1 || NEMO_SCATTER_AHEAD == 2);
+    // The previous result needs only its own W1 input, weights and
+    // latent tilization, all already submitted. Hold CB17 until retire()
+    // after the current gather. The final iteration has no next input.
+    auto send_previous = [&](uint32_t t) {
+        if (!t) {
+            return;
+        }
+        cb_wait_front(17, 3);
+        stalls.charge(4);
+        const auto entry = record(t - 1);
+        const uint32_t n = entry[1];
+        const uint32_t src = get_read_ptr(17);
+        for (uint32_t i = 0; i < n; ++i) {
+            auto addr = out.get_noc_addr(entry[2 + i]) + 192 * bank;
+            noc_async_write_one_packet(src + 192 * i, addr, 192);
+        }
+        stalls.charge(5);
+    };
+#endif
     if (groups) {
         peer_reads::reserve(0);
     }
@@ -936,6 +958,10 @@ void kernel_main() {
             }
 #endif
 #ifdef NEMO_PEER_READS
+#if NEMO_SCATTER_AHEAD == 2
+            stalls.charge(1);
+            send_previous(t);
+#endif
             peer_reads::issue<false>(own, g, tiles, get_write_ptr(0));
 #else
 #ifdef NEMO_FEED
@@ -998,6 +1024,9 @@ void kernel_main() {
             }
 #endif
             stalls.charge(1);
+#if NEMO_SCATTER_AHEAD == 1
+            send_previous(t);
+#endif
             noc_async_read_barrier();
 #ifdef NEMO_PEER_READS
             if (split) {
@@ -1133,6 +1162,12 @@ void kernel_main() {
             }
             stalls.charge(4);
 #else
+#ifdef NEMO_SCATTER_AHEAD
+            if (t == groups) {
+                send_previous(t);
+            }
+            retire(g);
+#else
 #if NEMO_OVERLAP_SCATTER == 2
             // CB17 has two slots. Keep the old scatter alive across the
             // next gather and drain it before waiting for another result.
@@ -1184,6 +1219,7 @@ void kernel_main() {
             if (!pending_store || g + 1 == groups) {
                 retire(g);
             }
+#endif
 #endif
 #endif
         }

@@ -148,6 +148,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tagged_schedules
 
             p.expert_schedules = tagged_schedules()
+        elif hidden == "stream":
+            from .read_channels import stream_schedules
+
+            p.expert_schedules = stream_schedules()
         elif hidden == "peers":
             from .read_channels import peer_schedules
 

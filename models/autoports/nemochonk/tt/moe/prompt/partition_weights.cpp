@@ -135,6 +135,19 @@ void kernel_main() {
     waits.start();
 #ifdef NEMO_PEER_READS
     const auto peers = peer_reads::assigned();
+#ifdef NEMO_WEIGHT_LEAD
+    static_assert(peer_reads::tagged && (NEMO_WEIGHT_LEAD == 1 || NEMO_WEIGHT_LEAD == 2));
+    static_assert(NEMO_LANE_REUSE == 96 && banks == 1);
+    // Delay peer reads by one group relative to weights. The previous
+    // group's weights are already published before waiting on its input.
+    // Both queues have two slots. Reserving weight g+1 therefore depends
+    // only on group g-1, whose activation was released last iteration.
+    auto assist_prior = [&](uint32_t i) {
+        if (peers > 1 && i) {
+            peer_reads::assist(peers, i - 1, waits);
+        }
+    };
+#endif
     if constexpr (peer_reads::tagged) {
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
         noc_async_read_set_trid(0);
@@ -213,12 +226,22 @@ void kernel_main() {
             for (uint32_t t = 0; t < 96; t += chunk) {
                 noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, chunk * 576);
             }
+#if NEMO_WEIGHT_LEAD == 1
+        }
+        // Issue only the high plane before the activation. The ordinary
+        // barrier below still drains both planes before CB publication.
+        waits.charge(1);
+        assist_prior(i);
+        if (fetch) {
+#endif
             for (uint32_t t = 0; t < 96; t += chunk) {
                 noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, chunk * 320);
             }
         }
         waits.charge(1);
-#ifdef NEMO_PEER_READS
+#if NEMO_WEIGHT_LEAD == 2
+        assist_prior(i);
+#elif defined(NEMO_PEER_READS) && !defined(NEMO_WEIGHT_LEAD)
         if (peers > 1) {
             peer_reads::assist(peers, g, waits);
         }
@@ -249,6 +272,11 @@ void kernel_main() {
         waits.charge(2);
 #endif
     }
+#ifdef NEMO_WEIGHT_LEAD
+    // No tail weight reservation is needed to serve the final request.
+    assist_prior(groups);
+    noc_async_read_barrier();
+#endif
 #ifdef NEMO_PLANE_ISSUE
     plane_dma::finish(groups, waits);
 #endif
