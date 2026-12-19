@@ -3456,11 +3456,20 @@ struct SimpleOut {
 };
 SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double fk = b.fk;
-    const double n = double(b.n0), tp = b.tpg_, tpf = b.tpg_first, L0 = b.L0;
+    const double n = double(b.n0), tpf = b.tpg_first, L0 = b.L0;
     const double c0 = b.din ? C::C_ISS0_BLK / fk : 0.0;
     const double ciss = C::C_ISS0_BLK / fk, ipg = b.iss0pg / fk;
     const double loop0 = C::C_LOOP0 / fk, pkt = C::PKT_CYC / fk;
     const bool pf = b.nslot0 > 2 && b.nbt > 1;  // the in0 prefetch (always, with the fixed kernel)
+    // FIT7 I0STEP (DESIGN.md 2.92): without the prefetch every in0 sender reads its block after its own slot frees and
+    // its multicast ends; block 0 starts them together (IN0_FIRST_ALL) and, with every sender reading the same pages,
+    // nothing breaks the lockstep: each block's read runs at the all-rows rate tpg_first, not the duty-averaged tpg_
+    // (Galaxy 294970 / 295425 trb_m1024 4/4 tt: read-window concurrency 7.5-7.9 of 8 in every block). A lighter sender
+    // (the remainder row: nby pcm nobm > Mt) finishes block 0 early, reads the next one alone and the rest fall out of
+    // step (295425 ttt8_qkv 7/4 tt: 6.1-7.4 of 10 after block 0; dt_dn_fp32 3/7 tr rem: 6.2-8.8 of 11): the duty average.
+    // Debug hook 2D_I0STEP=0: the duty average always (A / B)
+    const bool i0step = !pf && b.din && b.nby > 1 && b.nby * b.pcm * b.nobm == b.Mt && debug::get_or("2D_I0STEP", "1") != "0";
+    const double tp = i0step ? std::max(b.tpg_, tpf) : b.tpg_;
     const double npre = (pf && b.din && 0 < C::IN0_PFCAP && C::IN0_PFCAP < n && n > C::IN0_PFMIN) ? double(C::IN0_PFCAP)
                                                                                                       : n;
     const double nrest = pf ? n - npre : 0.0;
