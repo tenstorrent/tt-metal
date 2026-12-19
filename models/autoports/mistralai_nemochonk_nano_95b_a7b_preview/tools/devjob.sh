@@ -21,7 +21,8 @@ LOGDIR=${LOGDIR:-$RUNDIR/joblogs}
 mkdir -p "$LOGDIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 LOG=$LOGDIR/$NAME.$TS.log
-COMMIT=$(git -C /home/ttuser/bringup-nemochonk-claude/tt-metal rev-parse --short HEAD 2>/dev/null)
+# the commit that runs: the snapshot worktree snapjob cd'd into ($SNAP), else the main checkout
+COMMIT=$(git -C "${SNAP:-/home/ttuser/bringup-nemochonk-claude/tt-metal}" rev-parse --short HEAD 2>/dev/null)
 exec 6>"$RUNDIR/devjob.gate.lock"; exec 7>"$LOCK"; exec 8>"$LOCKA"; exec 9>"$LOCKB"
 # gate: an "all" job holds the gate while it waits for the exclusive whole-board lock, so card jobs cannot starve it
 echo "[devjob] waiting for device lock ($NAME, lane $LANE)" >&2
