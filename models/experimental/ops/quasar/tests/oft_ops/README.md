@@ -115,8 +115,8 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
   `hw` int, using the thresholds in `op_utils.py`. Most model-sized cases have an
   emulator-sized `proxy-*` sibling with the same op config.
 - bfloat8_b on Quasar: Quasar has no bfloat8_b format. `test_conv2d.py`, the stem cases in
-  `test_max_pool2d.py` and the residual adds in `test_binary.py` run their bfloat8_b inputs, weights
-  and outputs as a stand-in picked by one of the switches the gpt_oss / panoptic_deeplab suites use
+  `test_max_pool2d.py`, the residual adds in `test_binary.py` and `test_resnet_add.py`, and the
+  bfloat8_b moves in `test_sharding.py` run their bfloat8_b inputs, weights and outputs as a stand-in picked by one of the switches the gpt_oss / panoptic_deeplab suites use
   (set at most one):
   - `TTNN_GRAPH_OPS_BF8_AS_BF16=1`: bfloat16. The layer4 conv (`W`) is an expected failure here:
     its bfloat16 weights do not fit in one core's L1.

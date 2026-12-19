@@ -47,9 +47,9 @@ struct HighBwAllGatherParams {
     std::optional<GlobalSemaphore> ready_semaphore;
     std::optional<GlobalSemaphore> data_valid_semaphore;
 
-    // Optional runtime controls for gathering one slot of a persistent cache into a maximum-capacity
-    // output buffer. `gathered_dim_size` is the global (post-gather) valid extent along dim; each rank's
-    // local prefix occupies that rank's fixed worst-case output slot, and the allocation remains full size.
+    // Optional runtime controls for gathering one slot of a persistent cache. `gathered_dim_size` is the
+    // global (post-gather) valid extent along dim, at most the output's; each rank's local prefix occupies
+    // that rank's equal share of the output, which may be smaller than the rank's input extent.
     // Their values are hash-excluded and patch only indexed kernel runtime arguments, so slots/prefixes
     // reuse one cached program.
     std::optional<uint32_t> input_batch_index;
@@ -81,11 +81,6 @@ struct HighBwAllGatherParams {
     // `gathered_slab_global` is the block-cyclic slab width in gathered-dim elements (chunk_local * sp).
     // It is structural -- identical for every chunk and every layer -- so it is hashed.
     uint32_t gathered_slab_global = 0;
-
-    // Metadata path only: with gathered_active_below > 0 the op copies nothing for a chunk starting at or past it
-    // (every kernel exits before its fence). Each chip decides from its own copy of the chunk start, so the prefix
-    // tensor must hold the same value on every chip (replicated metadata). Structural and hashed.
-    uint32_t gathered_active_below = 0;
 };
 
 struct HighBwAllGatherInputs {

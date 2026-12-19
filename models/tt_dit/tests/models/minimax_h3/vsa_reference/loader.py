@@ -89,6 +89,24 @@ def _install_stubs() -> None:
     probe_mod.probe_enabled = lambda: None
     probe_mod.record_probe = lambda *args, **kwargs: None
 
+    scatter_mod = _stub_module("fastvideo.attention.backends.video_sparse_attn_h3_scatter")
+    scatter_mod.scatter_rows_heads_first = None
+    scatter_mod.supports_heads_first_scatter = lambda *args, **kwargs: False
+
+    envs_mod = _stub_module("fastvideo.envs")
+
+    class _UnsetEnv:
+        def get(self):
+            return None
+
+    def _env(name: str) -> _UnsetEnv:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return _UnsetEnv()
+
+    envs_mod.__getattr__ = _env
+    sys.modules["fastvideo"].envs = envs_mod
+
 
 def _load_vendored(module_name: str, file_name: str) -> types.ModuleType:
     if module_name in sys.modules:
