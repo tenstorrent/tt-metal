@@ -82,10 +82,10 @@
 #include "amm_act.h"
 #endif
 #ifdef AMM_OUT_RM
-// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): BANDS / ROWS write a row-major output: the final tiles (MR x W,
-// row-major, epilogue applied) are packed untilized into the row-major CB AMM_OUT_RM (amm_rm.h; the core's whole block,
-// cb_out unused) by the copy-out pass the tiled output runs anyway (rm_copy_out; SPILL 0 without a bias: straight from
-// Dst, tile row by tile row), which astream_out writes as row pages
+// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): BANDS / ROWS write a row-major output: cb_out (MR x W tiles,
+// row-major, epilogue applied) is untilized after the last pack into the row-major CB AMM_OUT_RM (amm_rm.h
+// untilize_rows: fast untilize for bf16, else copy + pack_untilize_dest; two tile rows of W tiles), which astream_out
+// writes as row pages
 #if defined(AMM_SWIGLU) || defined(AMM_UNTILIZE)
 #error "AMM_OUT_RM: no SwiGLU pairs, not with the GCB untilize"
 #endif
@@ -159,71 +159,6 @@ inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, 
 }
 #endif
 
-#ifdef AMM_OUT_RM
-// NAT19: the copy-out pass for a row-major output: the fp32 partials (MR x W row-major; BIAS: + the bias row of each
-// column) -> Dst -> epilogue -> packed untilized into the row-major CB, each tile row in W / UB pieces of UB tiles (UB:
-// the largest divisor of W within the pass's 8 Dst tiles), its W tiles reserved and pushed per tile row. srca_cb /
-// srcb_cb: the formats SrcA / SrcB were configured for. The Dst remap goes on first (no Dst tile is live here)
-template <uint32_t W, bool BIAS>
-inline void rm_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, uint32_t MR) {
-    constexpr uint32_t UB = amm_rm::ub_of(W, 8);
-    constexpr uint32_t rm_cb = AMM_OUT_RM;
-    cb_wait_front(cb_part, MR * W);
-#ifdef AMM_BIAS
-    constexpr uint32_t cb_bias = AMM_BIAS;
-#endif
-    if constexpr (BIAS) {
-#ifdef AMM_BIAS
-        cb_wait_front(cb_bias, W);
-        reconfig_data_format(srca_cb, cb_part, srcb_cb, cb_bias);
-        add_bcast_rows_init(cb_part, cb_bias);
-#endif
-    } else {
-        (void)srcb_cb;
-        reconfig_data_format_srca(srca_cb, cb_part);
-        copy_init(cb_part);
-    }
-    AMM_MATH_EPI_INIT();
-    amm_rm::remap_on();
-    amm_rm::pack_init<UB, W>(rm_cb);
-    AMM_RELU_ON();
-    for (uint32_t r = 0; r < MR; ++r) {
-        DeviceZoneScopedN("C_RMR");  // NAT19 probe: one tile row's copy-out, packed untilized
-        cb_reserve_back(rm_cb, W);
-        for (uint32_t c = 0; c < W / UB; ++c) {
-            const uint32_t t0 = r * W + c * UB;
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < UB; ++i) {
-                if constexpr (BIAS) {
-#ifdef AMM_BIAS
-                    add_tiles_bcast_rows(cb_part, cb_bias, t0 + i, c * UB + i, i);
-#endif
-                } else {
-                    copy_tile(cb_part, t0 + i, i);
-                }
-            }
-            AMM_MATH_EPI(UB);
-            tile_regs_commit();
-#ifdef AMM_SFPU_ACT
-            amm_act::epi_apply(UB);
-#else
-            tile_regs_wait();
-#endif
-            amm_rm::pack_sub<UB, W>(rm_cb, 1, c);
-            tile_regs_release();
-        }
-        cb_push_back(rm_cb, W);
-    }
-    AMM_RELU_OFF();
-    cb_pop_front(cb_part, MR * W);
-    if constexpr (BIAS) {
-#ifdef AMM_BIAS
-        cb_pop_front(cb_bias, W);
-#endif
-    }
-}
-#endif
-
 template <uint32_t W, uint32_t SBH, uint32_t SBW>
 inline void body() {
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
@@ -273,12 +208,9 @@ inline void body() {
 #ifdef AMM_SWIGLU
     amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
 #endif
-    [[maybe_unused]] constexpr uint32_t OUTN = MR * W / AMM_OUT_STEP;  // output tiles of this core
+    constexpr uint32_t OUTN = MR * W / AMM_OUT_STEP;  // output tiles of this core
 
     if constexpr (SPILL == 0) {
-#ifdef AMM_OUT_RM
-        amm_rm::remap_on();  // NAT19: before the Dst accumulation of all of K (amm_rm.h)
-#endif
         matmul_block_init(cb_in0, cb_in1, AMM_IN1_TR, W, MR, KB);
         // the row loop reuses the activation tile along a row: only when the block is at least as wide as tall (taller
         // blocks keep matmul_block, which reuses the weight tile down a column instead)
@@ -357,28 +289,7 @@ inline void body() {
         }
         tile_regs_release();
         cb_push_back(cb_part, MR * W);
-#ifdef AMM_OUT_RM
-        rm_copy_out<W, true>(cb_in1, cb_in0, cb_part, MR);
-#else
         bias_copy_out<W>(cb_in1, cb_in0, cb_part, cb_out, MR * W, OUTN);
-#endif
-#elif defined(AMM_OUT_RM)
-        // NAT19: the MR x W block straight from Dst, untilized tile row by tile row (W <= 8: SPILL 0's block fits Dst)
-        (void)OUTN;
-        amm_rm::pack_init<W, W>(AMM_OUT_RM);
-        AMM_RELU_ON();
-#ifdef AMM_SFPU_ACT
-        amm_act::epi_apply(MR * W);
-#else
-        tile_regs_wait();
-#endif
-        for (uint32_t r = 0; r < MR; ++r) {
-            cb_reserve_back(AMM_OUT_RM, W);
-            amm_rm::pack_sub<W, W>(AMM_OUT_RM, 1, 0, r * W);
-            cb_push_back(AMM_OUT_RM, W);
-        }
-        AMM_RELU_OFF();
-        tile_regs_release();
 #else
         cb_reserve_back(cb_out, OUTN);
 #ifdef AMM_OUT_RECONF
@@ -551,14 +462,7 @@ inline void body() {
             }
             return;
         }
-#if defined(AMM_OUT_RM)
-        // NAT19: the copy-out packs untilized (amm_rm.h)
 #ifdef AMM_BIAS
-        rm_copy_out<W, true>(srca_cb, cb_in0, cb_part, MR);
-#else
-        rm_copy_out<W, false>(srca_cb, cb_in0, cb_part, MR);
-#endif
-#elif defined(AMM_BIAS)
         bias_copy_out<W>(srca_cb, cb_in0, cb_part, cb_out, MR * W, OUTN);
 #else
         // fp32 partials -> bf16 output, 8 Dst tiles at a time
@@ -588,6 +492,15 @@ inline void body() {
     }
 #ifdef AMM_UNTILIZE
     amm_epi::untilize_rows<AMM_UNT_B, W>(cb_out, AMM_UNTILIZE, MR);
+#endif
+#ifdef AMM_OUT_RM
+    // NAT19 (amm_rm.h): cb_out's MR tile rows (row-major, epilogue applied) untilized into the two-row row-major CB, tile
+    // row by tile row (K split: only band 0 gets here, the others returned above)
+    {
+        DeviceZoneScopedN("C_RMR");
+        amm_rm::remap_on();
+        amm_rm::untilize_rows<W, 1, W, AMM_RM_FAST && W >= 2>(cb_out, AMM_OUT_RM, MR);
+    }
 #endif
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);

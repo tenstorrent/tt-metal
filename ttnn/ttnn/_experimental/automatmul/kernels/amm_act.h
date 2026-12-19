@@ -1193,14 +1193,5 @@ FORCE_INLINE void epi_pack(uint32_t n, uint32_t cb) {
         pack_tile<OOO>(i, cb, i / STEP);
     }
 }
-#if !defined(AMM_SWIGLU)
-// NAT19 (amm_rm.h, a row-major output): epi_pack without its packs: in place of tile_regs_wait(); the caller packs the n
-// tiles itself (untilized) and releases Dst
-FORCE_INLINE void epi_apply(uint32_t n) {
-    dst_begin();
-    apply_tiles<AMM_ACT_T, AMM_ACT_P0, AMM_ACT_P1, AMM_ACT_P2>(n);
-    sfpu_done();
-}
-#endif
 }  // namespace amm_act
 #endif

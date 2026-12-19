@@ -30,9 +30,9 @@ constexpr uint32_t SEM_AV0 = 3, SEM_AC = 2, SEM_W0 = 8, S_MAX_AST = 4;
 constexpr uint32_t ROWS_N1 = 2;
 constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25, cb_cnt = 30;
 constexpr uint32_t cb_bias = 5;  // NAT5: the fused row bias (Nt tiles, every computing core; as BANDS's)
-// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): a row-major output: compute.cpp's copy-out packs the final
-// tiles untilized into CB_RM (the core's whole block; cb_out keeps one tile); astream_out writes its rows as row pages
-// (amm_rm.h; posted through the fence on DRAM, never fence-early)
+// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): a row-major output: compute.cpp untilizes cb_out into CB_RM
+// (two tile rows of the core's width; amm_rm.h untilize_rows) after the last pack; astream_out writes its rows as row
+// pages (amm_rm.h; posted through the fence on DRAM, never fence-early; a row flushed before its pop: AMM_RM_RING)
 constexpr uint32_t CB_RM = 11;
 hw::Defines rm_defines(const CallIo& io, Dt odt) {
     hw::Defines d{{"AMM_OUT_RM", std::to_string(CB_RM)},
@@ -40,7 +40,8 @@ hw::Defines rm_defines(const CallIo& io, Dt odt) {
             {"AMM_RM_N", std::to_string(io.out_n) + "u"},
             {"AMM_RM_E", odt == Dt::FP32 ? "4u" : "2u"},
             {"AMM_RM_ROWB", std::to_string(io.out_rowb) + "u"},
-            {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"}};
+            {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"},
+            {"AMM_RM_RING", "1"}};
     if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation (amm_rm.h)
         d.emplace_back("AMM_RM_NOROT", "1");
     }
@@ -166,8 +167,8 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
                 }
             }
         }
-        // (NAT19: a row-major output's CB holds the block out_b counts; the tiled out CB keeps one tile)
-        const uint32_t rm_b = epi.rm ? th * 64 * uint32_t(hw::out_scale(epi.act, epi.odt)) : 0;
+        // (NAT17: + a row-major output's CB, two tile rows of Nt tiles)
+        const uint32_t rm_b = epi.rm ? std::min<uint32_t>(2, mr) * Nt * th * 64 * uint32_t(hw::out_scale(epi.act, epi.odt)) : 0;
         const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + bias_b + NB * 16 + rm_b;
         if (need <= budget) {
             if (Da < NB) {
@@ -231,12 +232,11 @@ RowsProgram build_rows_program(
     auto& pd = out.program;
     const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
     pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
-    // (NAT19: a row-major output packs into CB_RM, the whole block; cb_out keeps one tile, its format only)
-    pd.cbs.push_back(cb((epi.rm ? 1 : mr * out_Nt) * otb, everyone, cb_out, hw::dt_format(epi.odt), otb, th));
-    if (epi.rm) {  // NAT17 (NAT13-2) / NAT19: the row-major block
+    pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out, hw::dt_format(epi.odt), otb, th));
+    if (epi.rm) {  // NAT17 (NAT13-2): two tile rows of the row-major block (the writer flushes a row before its pop)
         TT_FATAL(th == 32 && !pair && io.out_rowb != 0 && !io.out_sharded,
                  "automatmul ROWS: a row-major output needs 32-row tiles, an interleaved output, no SwiGLU");
-        pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, CB_RM, hw::dt_format(epi.odt), otb, th));
+        pd.cbs.push_back(cb(std::min<uint32_t>(2, mr) * out_Nt * otb, everyone, CB_RM, hw::dt_format(epi.odt), otb, th));
     }
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: the partials in the Dst's format
     const uint32_t ptb = hw::part_tile_bytes(th, d32);
@@ -451,6 +451,9 @@ RowsProgram build_rows_program(
         }
         if (epi.rm) {
             k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT17: the untilize pass after the last pack
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16)
+            }
         }
         for (const auto& c : cs) {
             k.runtime_args.emplace_back(CoreCoord{c.first, c.second}, std::vector<uint32_t>{1, 0, 0, 0});

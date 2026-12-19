@@ -77,9 +77,10 @@
 // activation; then the matmul's own init again for the next subblock (the SFPU init reprograms ADDR_MOD_6 for some ops,
 // which the row MOP uses). Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU (amm_epi.h #error).
 #include "amm_epi.h"
-// AMM_OUT_RM (NAT12b / NAT19, = the row-major CB's index; amm_rm.h): the last K block's final subblocks are packed
-// untilized straight into the row-major CB (the whole block; out_cb unused), each at its columns of its subblock row's
-// tile rows, the Dst remap set before that block; the writers write row pages. One output block per core
+// AMM_OUT_RM (NAT12b / NAT19, = the row-major CB's index; amm_rm.h): the last K block's final subblocks are packed as
+// for a tiled output into cb_out (one subblock row); after each subblock row's last subblock, amm_rm::untilize_rows
+// turns its tile rows into row-major rows of the row-major CB (the whole block; the writers write row pages while the
+// next subblock row computes), then the matmul's configuration is restored. One output block per core
 #ifdef AMM_OUT_RM
 #include "amm_rm.h"
 #if defined(AMM_SWIGLU) || defined(AMM_NOB) || defined(AMM_SPARSE) || defined(XRS_NPH) || defined(AMM_RESID) || \
@@ -230,9 +231,7 @@ void kernel_main() {
 #endif
 #ifdef AMM_OUT_RM
         if (last_out) {
-            // NAT19: the Dst remap for pack_untilize_dest (no Dst tile live here: the LLK waits for the earlier packs),
-            // on to the kernel's end
-            amm_rm::remap_on();
+            amm_rm::remap_on();  // NAT19: the untilize's Dst remap, before the last block (no Dst tile live here)
         }
 #endif
 #ifdef AMM_IN0_TR
@@ -471,28 +470,6 @@ void kernel_main() {
                     AMM_MATH_EPI(nt_);  // NAT12 (AMM_MATH_ACT; its init first: amm_epi.h)
                     tile_regs_commit();
                     cb_pop_front(btmp_cb, nt_);
-#ifdef AMM_OUT_RM
-                    // NAT19: packed untilized into its columns of the subblock row's tile rows, then the packer back
-                    // to tile packs for the next subblock's sum
-                    if (sbc == 0) {
-                        cb_reserve_back(AMM_OUT_RM, out_subblock_h * RM_W);
-                    }
-                    amm_rm::pack_init<out_subblock_w, RM_W>(AMM_OUT_RM);
-#ifdef AMM_PACK_RELU
-                    pack_relu_config(ReluConfig::zero());
-#endif
-#if defined(AMM_SFPU_ACT)
-                    amm_act::epi_apply(nt_);
-#else
-                    tile_regs_wait();
-#endif
-                    amm_rm::pack_sub<out_subblock_w, RM_W>(AMM_OUT_RM, out_subblock_h, sbc);
-                    tile_regs_release();
-                    pack_untilize_uninit(btmp_cb);
-                    if (sbc == in1_num_subblocks - 1) {
-                        cb_push_back(AMM_OUT_RM, out_subblock_h * RM_W);
-                    }
-#else
                     cb_reserve_back(out_cb, out_sub_tiles);
                     pack_reconfig_data_format(btmp_cb, out_cb);
 #ifdef AMM_PACK_RELU
@@ -509,7 +486,6 @@ void kernel_main() {
 #endif
                     tile_regs_release();
                     cb_push_back(out_cb, out_sub_tiles);
-#endif  // AMM_OUT_RM
                     // the matmul's configuration for the next subblock
                     reconfig_data_format(btmp_cb, in1_cb, bias_cb, in0_cb);
                     matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
@@ -520,33 +496,6 @@ void kernel_main() {
                 } else
 #endif
                 if (last_out) {
-#ifdef AMM_OUT_RM
-                    // NAT19: packed untilized into its columns of the subblock row's tile rows; without a bias every
-                    // later pack of the kernel is final: the packer's untilize mode once, at the first (after any
-                    // transpose_a packs of this block)
-                    if (sbr == 0 && sbc == 0) {
-#ifdef PACKER_L1_ACC
-                        pack_reconfig_l1_acc(0);
-#endif
-                        amm_rm::pack_init<out_subblock_w, RM_W>(AMM_OUT_RM);
-#ifdef AMM_PACK_RELU
-                        pack_relu_config(ReluConfig::zero());
-#endif
-                    }
-                    if (sbc == 0) {
-                        cb_reserve_back(AMM_OUT_RM, out_subblock_h * RM_W);
-                    }
-#if defined(AMM_SFPU_ACT)
-                    amm_act::epi_apply(nt_);
-#else
-                    tile_regs_wait();
-#endif
-                    amm_rm::pack_sub<out_subblock_w, RM_W>(AMM_OUT_RM, out_subblock_h, sbc);
-                    tile_regs_release();
-                    if (sbc == in1_num_subblocks - 1) {
-                        cb_push_back(AMM_OUT_RM, out_subblock_h * RM_W);
-                    }
-#else
                     cb_reserve_back(out_cb, out_sub_tiles);
 #if defined(AMM_SWIGLU) || defined(AMM_SFPU_ACT)
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
@@ -572,7 +521,6 @@ void kernel_main() {
 #endif
                     tile_regs_release();
                     cb_push_back(out_cb, out_sub_tiles);
-#endif  // AMM_OUT_RM
                 } else if constexpr (FASTBLK) {
                     if (block == 0 && part_off == 0) {
                         cb_reserve_back(part_cb, out_block_num_tiles);  // once: the whole block, pushed after nb - 2
@@ -635,6 +583,29 @@ void kernel_main() {
                     tile_regs_release();
                     cb_push_back(part_cb, nt_);
                 }
+#ifdef AMM_OUT_RM
+                if (last_out && sbc == in1_num_subblocks - 1) {
+                    // NAT19: this subblock row (out_subblock_h tile rows of RM_W tiles in cb_out) untilized into the
+                    // row-major CB, then the matmul's unpack / math / pack configuration back for the next one
+                    DeviceZoneScopedN("C_RMR");
+                    amm_rm::untilize_rows<out_subblock_w, out_subblock_h, RM_W,
+                                          AMM_RM_FAST && RM_W >= 2 && (out_subblock_h == 1 || out_subblock_w == RM_W)>(
+                        out_cb, AMM_OUT_RM, 1);
+                    pack_reconfig_data_format(out_cb);
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+#ifdef AMM_PACK_RELU
+                    pack_relu_config(ReluConfig::zero());
+#endif
+                    reconfig_data_format(in1_cb, in0_cb);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
+                    }
+                    cur_w = out_subblock_w;
+                }
+#endif
                 part_off += nt_;
                 in1_off += sw_;
             }

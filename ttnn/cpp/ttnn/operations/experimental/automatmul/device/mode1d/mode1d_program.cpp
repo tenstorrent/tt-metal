@@ -741,7 +741,10 @@ Mode1DProgram build_1d_program(
         const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         if (epi.rm) {
-            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b: the untilize pass
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b / NAT19: the untilize per subblock row
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16; contiguous rows)
+            }
         }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
@@ -752,8 +755,8 @@ Mode1DProgram build_1d_program(
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, tile_w));
-    // (NAT19: a row-major output packs into CB_RM, the whole block, never refilled; CB 4 keeps one tile, its format)
-    pd.cbs.push_back(cb((epi.rm ? 1 : Mt * pcno) * otb, box, 4, out_fmt, otb, tile_w));
+    // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, never refilled)
+    pd.cbs.push_back(cb((epi.rm ? sh * pcno : Mt * pcno) * otb, box, 4, out_fmt, otb, tile_w));
     if (epi.rm) {
         pd.cbs.push_back(cb(Mt * pcno * otb, box, CB_RM, out_fmt, otb));
     }

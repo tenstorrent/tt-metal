@@ -3,22 +3,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // automatmul row-major output (NAT12b / NAT17 / NAT19, DESIGN.md "Row-major output"): tt-metal's untilize_out / a
 // ROW_MAJOR output_tensor, written natively by every family (1D / 2D: one output block per core; BANDS / ROWS).
-// Compute (NAT19: the untilize fused into the final pack). The row-major CB AMM_OUT_RM holds the core's whole block (the
-// tiled out CB shrinks to one tile: the same L1 as the tiled plan); each tile row is W tiles' bytes, 32 rows of W x 32
-// datums. The final Dst tiles are packed untilized straight into it (pack_untilize_dest), where the tiled output packs
-// them into cb_out:
-// - mm2d_compute (1D / 2D): each final subblock (SH x SW Dst tiles, row-major) at column c SW of its SH tile rows
-//   (pack_sub; the SH tile rows reserved at the row's first subblock and pushed after its last), so the writer takes a
-//   subblock row while the next one computes;
-// - compute.cpp (BANDS / ROWS): the copy-out pass the tiled output already runs (fp32 partials, + bias, epilogue) takes
-//   each tile row in pieces of UB tiles (ub_of: UB divides W, UB <= the pass's 8 Dst tiles) and packs them untilized;
-//   SPILL 0 (the whole MR x W block in Dst) packs tile row by tile row from Dst.
-// pack_untilize_dest reads Dst with a 16-row stride, which needs the BH Dst remap (remap_addrs + swizzle_32b); remap_on()
-// sets it on the math thread where no Dst tile is live (the LLK waits for every pending pack first) and it stays on to
-// the kernel's end, as in the BH LLK's canonical state (llk_math_hw_cleanup) and tt-metal's deepseek kernels, which run
-// every op under it: the remap is transparent to the math, unpack-to-Dst, SFPU and tile packs. NAT12b / NAT17 ran a
-// serial pass after the last pack instead (copy_tile back, pack_untilize_dest), which QB2 293494 measured at 0.98-1.29 x
-// the tiled plan + to_layout.
+// Compute. The final tiles are packed exactly as for a tiled output (every epilogue: bias, ReLU, the pack- and
+// math-thread activations) into cb_out; untilize_rows then turns tile rows of cb_out into row-major rows of the
+// row-major CB AMM_OUT_RM (each tile row is W tiles' bytes, 32 rows of W x 32 datums):
+// - FAST (host AMM_RM_FAST: a bf16 output, W >= 2, each tile row's W tiles contiguous in cb_out): tt-metal's fast
+//   untilize (api/compute/experimental/fast_untilize.h, the path ttnn's untilize ops take for bf16), unpack + math +
+//   packer from cb_out's tiles;
+// - else (fp32 output, W = 1, or tile rows split over subblocks): copy_tile back into Dst, UB tiles at a time (UB the
+//   largest divisor of W <= 4) and pack_untilize_dest<UB, W>, as tt-metal's reblock_and_untilize.
+// Both need the BH Dst remap (remap_addrs + swizzle_32b): remap_on() sets it on the math thread where no Dst tile is
+// live (the LLK waits for the pending packs); it stays on (BH LLK canonical state; matmuls and tile packs under it are
+// unchanged: Galaxy 295753, every bias-pass row-major test). pack_untilize_dest straight from a matmul's Dst is wrong:
+// the packer expects Dst as an A2D datacopy (or an eltwise op) lays it out (tt-llk llk_pack_untilize.h), and Galaxy
+// 295753 failed every row-major test that packed a matmul's (or matmul + pack-thread SFPU) Dst untilized, and hung on
+// one (2D, silu): NAT19's first form, removed.
+// - mm2d_compute (1D / 2D): per subblock row of the last K block, right after its last subblock's pack (the writer takes
+//   it while the next subblock row computes); cb_out holds one subblock row, the row-major CB the whole block.
+// - compute.cpp (BANDS / ROWS): after the copy-out pass, tile row by tile row into a two-row row-major CB.
 // Writers (AMM_OUT_RM in the data-movement kernels): block() takes the row-major CB tile row by tile row and writes each
 // of its 32 datum rows as row pages: page = the output's row, one write per run of consecutive output tile columns (the
 // writer's page remap, AMM_OPAGE / AMM_OCOL, gives each tile's column), clipped at AMM_RM_M rows and AMM_RM_N columns;
@@ -27,7 +28,8 @@
 // ...) are not contiguous in the CB. DRAM (NAT19): per tile row, bank by bank (the rows d = b, b + 8, b + 16, b + 24 of
 // bank b), the bank's door and static VC set once (noc_async_write_set_state) and each segment issued with only its
 // addresses and size (noc_async_write_with_state); the banks in an order rotated per block (rot), so the cores that write
-// the same rows at once spread over the eight banks instead of all writing bank d % 8 together.
+// the same rows at once spread over the eight banks instead of all writing bank d % 8 together. AMM_RM_RING (BANDS /
+// ROWS: a two-row CB the compute refills): the tile row's writes have left L1 (flushed) before it is popped.
 #pragma once
 #include <cstdint>
 
@@ -43,24 +45,62 @@ constexpr uint32_t ub_of(uint32_t W, uint32_t cap) {
 }  // namespace amm_rm
 
 #if defined(AMM_OUT_RM) && (defined(TRISC_MATH) || defined(TRISC_PACK) || defined(TRISC_UNPACK) || defined(COMPILE_FOR_TRISC))
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
+#include "api/compute/experimental/fast_untilize.h"
+#ifndef AMM_RM_FAST
+#define AMM_RM_FAST 0
+#endif
 
 namespace amm_rm {
-// the Dst remap pack_untilize_dest needs (math thread; no Dst tile live; stays on)
+// the Dst remap the untilize needs (math thread; no Dst tile live; stays on)
 ALWI void remap_on() { MATH((llk_math_reconfig_remap(true))); }
 
-// the packer in untilize mode for the row-major CB: pieces of SW tiles of rows of W tiles (the remap: remap_on())
-template <uint32_t SW, uint32_t W>
-ALWI void pack_init(uint32_t rm_cb) {
-    pack_untilize_dest_init<SW, W, false, TILE_C_DIM, false, false>(rm_cb);
-}
-
-// SH x SW Dst tiles (row-major, from Dst tile t0) -> columns c SW .. c SW + SW - 1 of the SH tile rows at the CB's write
-// pointer (the caller waits for Dst and releases it)
-template <uint32_t SW, uint32_t W>
-ALWI void pack_sub(uint32_t rm_cb, uint32_t SH, uint32_t c, uint32_t t0 = 0) {
-    pack_untilize_dest<SW, W>(rm_cb, SH, c, t0);
+// nsr x SH tile rows of W tiles from out_cb (nsr x (W / SW) subblocks of SH x SW tiles in push order) -> rm_cb, each tile
+// row reserved and pushed as W tiles' bytes; pops them from out_cb. FAST: tt-metal's fast untilize (each tile row's W
+// tiles contiguous: SH == 1 or SW == W). The remap must be on (remap_on). The caller restores its own unpack / math /
+// pack configuration after (both end with the packer in tile mode on rm_cb's format)
+template <uint32_t SW, uint32_t SH, uint32_t W, bool FAST>
+inline void untilize_rows(uint32_t out_cb, uint32_t rm_cb, uint32_t nsr) {
+    static_assert(W % SW == 0, "amm_rm: whole subblocks along the block's width");
+    const uint32_t rows = nsr * SH;
+    cb_wait_front(out_cb, rows * W);
+    if constexpr (FAST) {
+        static_assert(W >= 2 && (SH == 1 || SW == W), "amm_rm: fast untilize takes contiguous tile rows of >= 2 tiles");
+        fast_untilize_init_skip_remap<W>(out_cb, rm_cb);
+        for (uint32_t r = 0; r < rows; ++r) {
+            cb_reserve_back(rm_cb, W);
+            fast_untilize_block<W>(out_cb, rm_cb, r * W, 0);
+            cb_push_back(rm_cb, W);
+        }
+        fast_untilize_uninit<W>(rm_cb);
+    } else {
+        constexpr uint32_t UB = ub_of(W, 4);  // (four fp32 Dst tiles at any sync mode)
+        constexpr uint32_t NSC = W / SW;
+        reconfig_data_format_srca(out_cb);
+        copy_init(out_cb);
+        pack_untilize_dest_init<UB, W, false, TILE_C_DIM, false, false>(rm_cb);
+        for (uint32_t r = 0; r < rows; ++r) {
+            cb_reserve_back(rm_cb, W);
+            const uint32_t sb_row = (r / SH) * NSC * SH * SW + (r % SH) * SW;
+            for (uint32_t c = 0; c < W / UB; ++c) {
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < UB; ++j) {
+                    const uint32_t col = c * UB + j;
+                    copy_tile(out_cb, sb_row + (col / SW) * SH * SW + col % SW, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_untilize_dest<UB, W>(rm_cb, 1, c);
+                tile_regs_release();
+            }
+            cb_push_back(rm_cb, W);
+        }
+        pack_untilize_uninit(rm_cb);
+    }
+    cb_pop_front(out_cb, rows * W);
 }
 }  // namespace amm_rm
 #endif
@@ -190,6 +230,14 @@ FORCE_INLINE void block(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_
                 }
             }
         }
+#ifdef AMM_RM_RING
+        // (a two-row CB the compute refills: this row's posted / plain writes have left L1 first)
+#ifdef AMM_OUT_POSTED
+        noc_async_posted_writes_flushed();
+#else
+        noc_async_writes_flushed();
+#endif
+#endif
         cb_pop_front(rm_cb, W);
     }
 }

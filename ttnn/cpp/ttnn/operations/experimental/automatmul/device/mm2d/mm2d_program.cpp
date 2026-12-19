@@ -972,7 +972,7 @@ Mm2dProgram build_mm2d_program(
             perm_def.emplace_back("AMM_OW_A64", "1");
         }
     }
-    // NAT12b / NAT19: a row-major output: compute's final packs untilized into CB 11, the writers' row pages (amm_rm.h)
+    // NAT12b / NAT19: a row-major output: compute untilizes each subblock row into CB 11, the writers' row pages (amm_rm.h)
     const bool rm = epi.rm;
     TT_FATAL(!rm || (nobt == 1 && !pair && !rem && !io.out_sharded && io.out_rowb != 0),
              "automatmul 2D: a row-major output needs one interleaved output block per core, whole subblocks");
@@ -1318,7 +1318,10 @@ Mm2dProgram build_mm2d_program(
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
         if (rm) {
-            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b: the untilize pass
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b / NAT19: the untilize per subblock row
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16; contiguous rows)
+            }
         }
         if (rem) {
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
@@ -1348,14 +1351,14 @@ Mm2dProgram build_mm2d_program(
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb, std::nullopt, tile_w));
-    // (NAT19: a row-major output packs into CB_RM, the whole block; CB 4 keeps one tile, its format only)
-    pd.cbs.push_back(cb((rm ? 1 : pcm * pcno_cb) * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
+    // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, before the next one)
+    pd.cbs.push_back(cb((rm ? sh * pcno_cb : pcm * pcno_cb) * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                         std::nullopt, tile_w));
-    if (rm) {  // NAT19: the row-major block (the last K block's subblocks pack into it untilized; never refilled)
+    if (rm) {  // NAT19: the row-major block (each subblock row untilized into it as it completes; never refilled)
         pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
     }
     if (bias) {
