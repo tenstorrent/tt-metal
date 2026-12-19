@@ -35,7 +35,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces_A = params.num_faces_A;
     const std::uint32_t num_faces_B = params.num_faces_B;
     const Operand& buffer_A         = params.buffer_A;
@@ -108,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block     = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
@@ -168,11 +166,51 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_sfpu/ckernel_sfpu_add.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
+#include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
+#include "sfpu_srcs_test_helpers.h"
 
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef SRCS_FORCED_AHEAD_NOPS
+// The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
+// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
+// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
+// release (calculate()) run unchanged.
+template <typename AddOp>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+{
+    using Layout                           = typename AddOp::Layout;
+    static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
+    static constexpr bool split_release    = AddOp::split_release;
+
+    static void init_op()
+    {
+        AddOp::init_op();
+    }
+
+    static void load()
+    {
+        for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
+        {
+            TTI_SFPNOP(0, 0, 0);
+        }
+        AddOp::load();
+    }
+
+    static void op_store()
+    {
+        AddOp::op_store();
+    }
+
+    static void calculate()
+    {
+        AddOp::calculate();
+    }
+};
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -181,7 +219,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
     const Operand& buffer_Res       = params.buffer_Res;
@@ -194,10 +231,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
         // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
-        dispatch_sfpu_srcs_op<AddSrcs>(
+        dispatch_sfpu_srcs_op<op::Add<>>(
             unpack_S_dst,
             pack_S_src,
             [&](auto op)
@@ -215,14 +253,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
         {
-            dispatch_sfpu_srcs_op<AddSrcs>(
+            dispatch_sfpu_srcs_op<op::Add<>>(
                 unpack_S_dst,
                 pack_S_src,
                 [&](auto op)
                 {
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
+#ifdef SRCS_FORCED_AHEAD_NOPS
+                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+#else
                         decltype(op)::run(num_tiles);
+#endif
                     }
                 });
         }
@@ -250,7 +292,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const Operand& buffer_C         = params.buffer_C;
 #endif

@@ -19,6 +19,8 @@ struct Dm {
     static constexpr uint32_t ternary_a_addr = 4;
     static constexpr uint32_t ternary_b_addr = 5;
     static constexpr uint32_t out_addr = 6;  // N_chunks output addresses
+    // fuse_srs: OpSignaler's core-invariant args follow the outputs
+    static constexpr uint32_t signaler_base(uint32_t n_chunks) { return out_addr + n_chunks; }
 };
 
 struct Compute {

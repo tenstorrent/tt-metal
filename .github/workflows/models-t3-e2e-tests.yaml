@@ -13,46 +13,37 @@ on:
         type: choice
         options:
           - all
-          - llama3.2-1b
-          - llama3.2-3b
-          - llama3.2-11b-vision
-          - falcon-7b
-          - falcon-40b
-          - qwen2.5-7b
-          # qwen2.5-72b: disabled — ci-token-matching hanging on CI
-          - qwen2.5-vl-32b
-          - qwen2.5-vl-7b
-          - qwen3-0.6b
-          - qwen3-1.7b
-          - qwq-32b
-          - phi-3-mini
           # phi-4-mini: disabled — assert freqs.shape[-1] == ext_factors.shape[-1]
-          - mamba-2.8b
-          - gemma-2-2b
-          - gemma-2-9b
           - gemma-4-e2b
-          - paddleocr-vl-1.6
           - gemma-4-e4b
           - hunyuan-image-3.0
           - panoptic-deeplab
-          - mistral-small-3.1-24b
           - sd35
+          - qwenimage
+          - motif
           - mochi
-          - vggnet
-          - bert-tiny
-          - bert-large
-          - distilbert
-          - squeezebert
           - mnist-mlp
           - efficientdet-d0
           - mobilenetv3
           - ssd512
-          - yunet
-          - vibevoice-1.5b
           - "[tt-train] tinyllama_1_1b_ddp32"
           - "[tt-train] qwen3_1_7b_ddp32"
           - "[tt-train] tiny_deepseek_v3_ddp32"
+          - "[tt-train] llama_8b_tp8_ddp4"
+          - "[tt-train] llama_8b_tp4_ddp8"
+          - "[tt-train] llama_70b_tp8_fsdp4"
+          - "[tt-train] llama_8b_tp4_fsdp8"
+          - "[tt-train] llama_8b_cp8_tp4"
           - xtts-v2
+          - gemma-3-4b
+          - gemma-3-27b
+          - qwen2.5-32b
+          - qwen2.5-coder-32b
+          - qwen2.5-vl-72b
+          - shallow-unet
+          - mistral-7b
+          - mixtral-8x7b
+          - bge_m3
       sku:
         description: "Select SKU to test (not all models are configured for all SKUs. If a combination is non-existent no test will be run)"
         required: false

@@ -13,6 +13,10 @@ One deliberate substitution: every layer's FFN is K3's dense FFN (`DENSE_FFN_CON
 LatentMoE layer is 896 routed experts at 33 M parameters each, ~59 GB per layer; the MoE is the same
 in K3 and K3.1 and covered by K3's own tests. Attention, norms, AttnRes and KDA are the model's own.
 
+A stack that needs the model's own LatentMoE without a checkpoint builds with `KimiK31Config` and
+`synthetic_state_dict(..., moe_chips=...)`, then `use_synthetic_moe`: the MoE block (the model's MoE) on
+random weights, one chip's worth of routed experts repeated on every chip (see `synthetic_moe_weights`).
+
 Weights are drawn per GLOBAL layer index, so every window sees the same weights: a pipeline rank
 built from layers [12, 16) holds exactly what an undivided [0, 16) stack holds there.
 
@@ -35,6 +39,13 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import STAGE_LAYOUTS, 
 from models.demos.deepseek_v3_d_p.tt.attn_res.weights import CHECKPOINT_PREFIX
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
+    create_gate_weights,
+    create_latent_weights,
+    create_shared_expert_weights,
+)
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
@@ -42,7 +53,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
 
 def stage_layout(mesh_device) -> StageLayout:
     """The K3.1 layout of the mesh's shape (`k31_stage.STAGE_LAYOUTS`): one Galaxy as one 8x4 stage (SP=8 on
-    axis 0), or one tray half as one 4x4 stage (SP=4 on the axis-1 ring, TP=4 on the axis-0 line)."""
+    axis 0), or one tray half as one 4x4 stage (SP=4 on the axis-0 line, TP=4 on the axis-1 ring)."""
     return STAGE_LAYOUTS[tuple(mesh_device.shape)]
 
 
@@ -61,19 +72,24 @@ def hf_config():
     return kimi_k3_1_hf_config(CACHE_LEN)
 
 
-def placements(**device_params) -> list:
+def placements(moe_block: bool = False, **device_params) -> list:
     """`(mesh_device, device_params)` for each `STAGE_LAYOUTS` mesh at K3.1's L1_SMALL; extra `device_params`
-    (e.g. a trace test's `trace_region_size`) are added or override (a test's own `l1_small_size`).
+    (e.g. a trace test's `trace_region_size`) are added or override (a test's own `l1_small_size`). `moe_block`:
+    for a stack with the model's MoE (`use_synthetic_moe`), the fabric payload raised to one combine row of the
+    MoE block, as the runner raises it.
 
     8x4 on Fabric2D. 4x4 on the stage's Linear/Ring fabric; it needs the Galaxy narrowed to one tray half
     (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by tests/run_4x4_stage_tests.sh). Unnarrowed, the system
     mesh is 8x4 and requires_mesh_topology skips that row, and the 8x4 row skips on a tray half."""
+    with_moe = (lambda params: moe_block_device_params(KimiK31Config, params)) if moe_block else (lambda params: params)
     return [
         pytest.param(
             (8, 4),
-            fabric2d_device_params(
-                fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
-                **{"l1_small_size": KimiK31Config.L1_SMALL_SIZE, **device_params},
+            with_moe(
+                fabric2d_device_params(
+                    fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
+                    **{"l1_small_size": KimiK31Config.L1_SMALL_SIZE, **device_params},
+                )
             ),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
@@ -82,12 +98,14 @@ def placements(**device_params) -> list:
             (4, 4),
             # The runner's packet size (the adapter's): at the arch maximum, the KDA layers' fused TP gather
             # (all_gather_minimal_matmul_async, on the Linear axis 0 here) overflows L1 with its mux buffers.
-            torus_x_device_params(
-                fabric_payload_size=get_adapter("kimi_k3_1").fabric_payload_size(),
-                **{"l1_small_size": KimiK31Config.L1_SMALL_SIZE, **device_params},
+            with_moe(
+                torus_x_device_params(
+                    fabric_payload_size=get_adapter("kimi_k3_1").fabric_payload_size(),
+                    **{"l1_small_size": KimiK31Config.L1_SMALL_SIZE, **device_params},
+                )
             ),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="4x4-sp1",
+            id="4x4",
         ),
     ]
 
@@ -96,8 +114,60 @@ def _lin(generator, out_features, in_features):
     return (torch.randn(out_features, in_features, generator=generator) * STD).to(torch.bfloat16)
 
 
-def synthetic_state_dict(first_layer_idx: int, num_layers: int) -> dict:
-    """Embedding, final norm, AttnRes queries, and per layer: norms, DSA or KDA, dense FFN."""
+def synthetic_moe_weights(layer_idx: int, chips: int) -> dict:
+    """One layer's LatentMoE on random weights, in the state-dict form `TtMoEBlockFfn` takes: the router (gate
+    weight and score bias), the shared expert, the latent pair with its norm, and the 896 routed experts.
+
+    The routed experts are one chip's worth (896 / chips, at 33 M parameters each) repeated on every chip: 896
+    distinct ones would take the host ~59 GB per layer in bf16. The router's 896 rows are all distinct, so tokens
+    still spread over every expert of every chip; with random gate rows the spread is near uniform, not a trained
+    router's skew. Router, shared expert and latent pair come from the MoE tests' creators (init_helpers)."""
+    K = KimiK31Config
+    hidden, latent, inter = K.EMB_SIZE, K.ROUTED_EXPERT_HIDDEN_SIZE, K.MOE_INTERMEDIATE_SIZE
+    experts_per_chip = K.NUM_ROUTED_EXPERTS // chips
+    generator = torch.Generator().manual_seed(4052 + layer_idx)
+    pool = [
+        {
+            "gate_proj": _lin(generator, inter, latent),
+            "up_proj": _lin(generator, inter, latent),
+            "down_proj": _lin(generator, latent, inter),
+        }
+        for _ in range(experts_per_chip)
+    ]
+    return {
+        "gate_weights": create_gate_weights(K.NUM_ROUTED_EXPERTS, hidden, seed=6078 + layer_idx),
+        "shared_expert_weights": create_shared_expert_weights(
+            hidden, K.SHARED_EXPERT_INTERMEDIATE_SIZE, seed=8104 + layer_idx
+        ),
+        "latent_weights": create_latent_weights(hidden, latent, seed=10130 + layer_idx),
+        # The same objects on every chip: TtMoEBlockFfn then uploads one chip's experts replicated.
+        "routed_expert_weights": [pool[e % experts_per_chip] for e in range(K.NUM_ROUTED_EXPERTS)],
+    }
+
+
+def use_synthetic_moe(transformer, layer_states: list) -> None:
+    """Point every MoE layer of a stack built with `KimiK31Config` at its layer's `synthetic_moe_weights`
+    (`layer_states`: the stack's window of `synthetic_state_dict(..., moe_chips=...)["layers"]`).
+
+    `TtKimiK3Block` builds its MoE block layer to read the checkpoint and the TTNN weight cache; `TtMoEBlockFfn`
+    also takes a state dict (the MoE block tests' way), so each layer's is rebuilt with one here. The block loads
+    its weights at its first call, so nothing was read yet. Call this before the first forward or compile()."""
+    assert len(layer_states) == len(transformer.layers), (len(layer_states), len(transformer.layers))
+    for layer, state in zip(transformer.layers, layer_states):
+        if getattr(layer, "moe_block", False):
+            assert "routed_expert_weights" in state, f"layer {layer.layer_idx}: no synthetic MoE weights"
+            layer.ffn = TtMoEBlockFfn(
+                layer.mesh_device, KimiK31Config, layer.layer_idx, state_dict=state, options=layer.ffn.options
+            )
+
+
+def synthetic_state_dict(first_layer_idx: int, num_layers: int, moe_chips: int | None = None) -> dict:
+    """Embedding, final norm, AttnRes queries, and per layer: norms, DSA or KDA, dense FFN. With `moe_chips` (the
+    mesh's chip count) the layers past K3.1's dense ones hold `synthetic_moe_weights` in place of the dense FFN,
+    for a stack built with `KimiK31Config`.
+
+    The FFN weights (dense here, MoE in `synthetic_moe_weights`) draw from generators of their own, so a layer's
+    AttnRes queries are the same values in both builds."""
     config = hf_config()
     hidden, inter = config.hidden_size, config.intermediate_size
     mla_layers = set(KimiK3Config.mla_layer_ids())
@@ -107,12 +177,16 @@ def synthetic_state_dict(first_layer_idx: int, num_layers: int) -> dict:
         layer = {
             "attn_norm_weight": torch.ones(hidden, dtype=torch.bfloat16),
             "ffn_norm_weight": torch.ones(hidden, dtype=torch.bfloat16),
-            "ffn_weights": {
-                "gate_proj": _lin(generator, inter, hidden),
-                "up_proj": _lin(generator, inter, hidden),
-                "down_proj": _lin(generator, hidden, inter),
-            },
         }
+        if moe_chips is not None and layer_idx >= KimiK31Config.NUM_DENSE_LAYERS:
+            layer.update(synthetic_moe_weights(layer_idx, moe_chips))
+        else:
+            ffn_generator = torch.Generator().manual_seed(12156 + layer_idx)
+            layer["ffn_weights"] = {
+                "gate_proj": _lin(ffn_generator, inter, hidden),
+                "up_proj": _lin(ffn_generator, inter, hidden),
+                "down_proj": _lin(ffn_generator, hidden, inter),
+            }
         if layer_idx in mla_layers:
             layer["mla_weights"] = random_mla_weights(config, seed=layer_idx)
         else:
@@ -154,35 +228,31 @@ def build_stack(
     is_last_rank: bool = True,
     kv_only_last_layer: bool = False,
     num_users: int = 1,
+    forward_chunks: int = 1,
+    residual_factory=None,
 ):
     """A rank's `TtKimiK3Transformer` and its caches from the serving allocator (`allocate_kv_cache`).
 
     TP-deduped scaled-FP8 kvpe, the bf8 indexer key cache, and the KDA slabs, attached to the model as
     the runner's compile() does. `num_users` is the slot count of every cache and slab and the model's
-    user slots. The model's sequence is the layout's chunk.
+    user slots. The model's sequence is the layout's chunk. `forward_chunks` builds the model for packed
+    forwards of that many chunks; `residual_factory` replaces the AttnRes stream (e.g. PlainResidualStream, the
+    bisection arm).
     """
     layout = stage_layout(mesh_device)
     adapter = get_adapter("kimi_k3_1")
     config = hf_config()
-    params = PrefillRunParams(
-        mesh_shape=tuple(mesh_device.shape),
-        num_layers=num_layers,
-        first_layer_idx=first_layer_idx,
+    params = run_params(
+        mesh_device,
+        first_layer_idx,
+        num_layers,
         is_first_rank=is_first_rank,
         is_last_rank=is_last_rank,
-        max_seq_len=CACHE_LEN,
-        chunk_size=layout.chunk,
-        num_users=num_users,
-        capacity_factor=2,
-        num_links=1,
-        gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=kv_only_last_layer,
-        weight_cache_path=None,
-        sp_axis=layout.sp_axis,
-        tp_axis=layout.tp_axis,
-        tp_shard_kv=True,
-        sparse_kv_cache_format=None,
+        num_users=num_users,
+        forward_chunks=forward_chunks,
     )
+    extra = {} if residual_factory is None else {"residual_factory": residual_factory}
     transformer = TtKimiK3Transformer(
         mesh_device,
         config,
@@ -201,6 +271,8 @@ def build_stack(
         slot_num=num_users,
         sparse_kv_cache_format=adapter.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
         tp_shard_kv=True,
+        forward_chunks=forward_chunks,
+        **extra,
     )
     if is_first_rank and first_layer_idx > 0:
         # The transformer reads a first rank past layer 0 as a capacity probe (PREFILL_PP_LAYER_OFFSET) and
@@ -218,6 +290,45 @@ def build_stack(
     caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
     transformer.kda_states = caches.kda_states
     return transformer, caches
+
+
+def run_params(
+    mesh_device,
+    first_layer_idx: int,
+    num_layers: int,
+    *,
+    is_first_rank: bool = True,
+    is_last_rank: bool = True,
+    kv_only_last_layer: bool = False,
+    num_users: int = 1,
+    forward_chunks: int = 1,
+    use_trace: bool = False,
+) -> PrefillRunParams:
+    """The `PrefillRunParams` the serving allocator sizes a synthetic rank's caches from, at the mesh's layout. A
+    traced packed rank (`use_trace` with `forward_chunks` > 1) gets one more KV slot, the scratch slot of an empty
+    chunk position."""
+    layout = stage_layout(mesh_device)
+    return PrefillRunParams(
+        mesh_shape=tuple(mesh_device.shape),
+        num_layers=num_layers,
+        first_layer_idx=first_layer_idx,
+        is_first_rank=is_first_rank,
+        is_last_rank=is_last_rank,
+        max_seq_len=CACHE_LEN,
+        chunk_size=layout.chunk,
+        num_users=num_users,
+        capacity_factor=2,
+        num_links=1,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=kv_only_last_layer,
+        weight_cache_path=None,
+        sp_axis=layout.sp_axis,
+        tp_axis=layout.tp_axis,
+        tp_shard_kv=True,
+        sparse_kv_cache_format=None,
+        use_trace=use_trace,
+        forward_chunks=forward_chunks,
+    )
 
 
 def release(transformer, caches) -> None:

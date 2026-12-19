@@ -163,7 +163,6 @@ class TtDistributedRmsNorm(LightweightModule):
         cache_name_prefix: Optional[str] = None,
         output_memcfg: ttnn.MemoryConfig = None,
         use_fused: bool = False,
-        post_use_2d_core_grid: bool = False,
     ):
         """
         Initialize TtDistributedRmsNorm module.
@@ -190,13 +189,17 @@ class TtDistributedRmsNorm(LightweightModule):
         self.cluster_axis = cluster_axis
         self.num_links = num_links
         self.topology = topology
+        # The rms_norm_pre/post_all_gather default config, so the TP=1 path matches TP>1.
+        self.tp1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
+        )
 
         # Memory configs (None = use DRAM interleaved)
         self.input_memcfg = input_memcfg
         self.output_memcfg = output_memcfg
-        # Split the post-all-gather normalize over tile rows AND width (one row per core) instead of
-        # rows only. Measured per shape, so opt-in: at [640, 1024] per device it is 17.9 us vs 33.9.
-        self.post_use_2d_core_grid = post_use_2d_core_grid
         self.sharded_progcfg = sharded_progcfg
         self.stats_memcfg = stats_memcfg
         self.weight_cache_path = weight_cache_path
@@ -333,6 +336,7 @@ class TtDistributedRmsNorm(LightweightModule):
                 weight=self.weight,
                 program_config=self.sharded_progcfg,
                 memory_config=self.output_memcfg,
+                compute_kernel_config=self.tp1_compute_kernel_config,
             )
 
         # Step 1: Pre-all-gather - each device computes local sum(x^2)
@@ -393,7 +397,6 @@ class TtDistributedRmsNorm(LightweightModule):
             dtype=ttnn.bfloat16,
             memory_config=self.output_memcfg,
             program_config=self.sharded_progcfg,
-            use_2d_core_grid=self.post_use_2d_core_grid or None,
         )
         if not use_high_bw_all_gather:
             ttnn.deallocate(tt_gathered_stats)

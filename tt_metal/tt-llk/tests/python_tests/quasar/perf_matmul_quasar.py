@@ -2,41 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from helpers.constraints import get_valid_math_fidelities
-from helpers.llk_params import PERF_LOOP_FACTOR_QUASAR, PERF_RUN_TYPES_QUASAR, Transpose
-from helpers.param_config import parametrize, quasar_dest_sync_modes, runtime
-from quasar.test_matmul_quasar import (
-    FULL_MATMUL_SHAPES,
-    MATMUL_FORMAT,
-    NON_MX_MATMUL_FORMATS,
-    TINY_MATMUL_SHAPE_CASES,
-    matmul_dest_acc_modes,
-    matmul_enable_direct_indexing,
-    matmul_register_format_hints,
-    matmul_tile_dimensions,
+from helpers.llk_params import (
+    PERF_LOOP_FACTOR_QUASAR,
+    PERF_RUN_TYPES_QUASAR,
 )
-from quasar.test_matmul_quasar import test_matmul as run_matmul
+from helpers.param_config import flat_axes, parametrize
+from quasar.test_matmul_quasar import (
+    MATMUL_CASE_AXES,
+    QUASAR_DEST_HANDOFF_CASES,
+    QUASAR_PERF_LONG_MATMUL_CASES,
+    QUASAR_PERF_MATH_MATMUL_CASES,
+    _run_matmul_case,
+)
 
 
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    input_tile_dimensions=runtime(FULL_MATMUL_SHAPES),
-    format=MATMUL_FORMAT,
-    math_fidelity=lambda format: get_valid_math_fidelities(format),
-    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
-    dest_acc=matmul_dest_acc_modes,
-    matmul_tile_dims=runtime(
-        lambda dest_acc, dest_sync: matmul_tile_dimensions(
-            dest_acc,
-            dest_sync,
-            exact_dest_fill=True,
-            is_perf=True,
-        )
-    ),
-    register_format_hint=matmul_register_format_hints,
-    enable_direct_indexing=matmul_enable_direct_indexing,
-    transpose=[Transpose.No],
+    **flat_axes(MATMUL_CASE_AXES, QUASAR_PERF_LONG_MATMUL_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -44,28 +27,32 @@ from quasar.test_matmul_quasar import test_matmul as run_matmul
 def test_perf_matmul_quasar(
     perf_report,
     input_tile_dimensions,
-    matmul_tile_dims,
+    ct_dim,
+    rt_dim,
+    kt_dim,
     math_fidelity,
     dest_sync,
     dest_acc,
-    format,
+    formats,
     register_format_hint,
     enable_direct_indexing,
-    transpose,
+    unpack_transpose_faces,
     run_types,
     loop_factor,
     is_perf,
 ):
-    run_matmul(
+    _run_matmul_case(
         input_tile_dimensions,
-        matmul_tile_dims,
+        formats,
         math_fidelity,
         dest_sync,
         dest_acc,
-        format,
+        rt_dim,
+        ct_dim,
+        kt_dim,
         register_format_hint,
         enable_direct_indexing,
-        transpose,
+        unpack_transpose_faces,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
@@ -76,53 +63,89 @@ def test_perf_matmul_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    input_tile_dimensions=runtime(TINY_MATMUL_SHAPE_CASES),
-    format=NON_MX_MATMUL_FORMATS,
-    math_fidelity=lambda format: get_valid_math_fidelities(format),
-    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
-    dest_acc=matmul_dest_acc_modes,
-    matmul_tile_dims=runtime(
-        lambda dest_acc, dest_sync: matmul_tile_dimensions(
-            dest_acc,
-            dest_sync,
-            exact_dest_fill=True,
-            is_perf=True,
-        )
-    ),
-    register_format_hint=matmul_register_format_hints,
-    enable_direct_indexing=matmul_enable_direct_indexing,
-    transpose=[Transpose.No],
+    **flat_axes(MATMUL_CASE_AXES, QUASAR_PERF_MATH_MATMUL_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
-def test_perf_matmul_tiny_quasar(
+def test_perf_math_matmul_quasar(
     perf_report,
     input_tile_dimensions,
     math_fidelity,
     dest_sync,
     dest_acc,
-    matmul_tile_dims,
-    format,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    formats,
     register_format_hint,
     enable_direct_indexing,
-    transpose,
+    unpack_transpose_faces,
     run_types,
     loop_factor,
     is_perf,
 ):
-    run_matmul(
+    _run_matmul_case(
         input_tile_dimensions,
-        matmul_tile_dims,
+        formats,
         math_fidelity,
         dest_sync,
         dest_acc,
-        format,
+        rt_dim,
+        ct_dim,
+        kt_dim,
         register_format_hint,
         enable_direct_indexing,
-        transpose,
+        unpack_transpose_faces,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(MATMUL_CASE_AXES, QUASAR_DEST_HANDOFF_CASES),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+    repeat_blocks=[4],
+)
+def test_perf_math_matmul_dest_handoff_quasar(
+    perf_report,
+    input_tile_dimensions,
+    formats,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    register_format_hint,
+    enable_direct_indexing,
+    unpack_transpose_faces,
+    run_types,
+    loop_factor,
+    is_perf,
+    repeat_blocks,
+):
+    _run_matmul_case(
+        input_tile_dimensions,
+        formats,
+        math_fidelity,
+        dest_sync,
+        dest_acc,
+        rt_dim,
+        ct_dim,
+        kt_dim,
+        register_format_hint,
+        enable_direct_indexing,
+        unpack_transpose_faces,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        repeat_blocks=repeat_blocks,
     )

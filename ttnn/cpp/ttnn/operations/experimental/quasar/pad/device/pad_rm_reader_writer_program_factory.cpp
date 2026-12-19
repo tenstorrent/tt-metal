@@ -5,13 +5,13 @@
 #include "pad_rm_reader_writer_program_factory.hpp"
 #include "ttnn/core.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -82,8 +82,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
     const uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     const uint32_t padded_row_size_nbytes =
         output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
-        unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
+    TT_FATAL(
+        unpadded_row_size_nbytes <= padded_row_size_nbytes,
+        "padded row size ({} bytes) should be at least the unpadded row size ({} bytes) but isn't",
+        padded_row_size_nbytes,
+        unpadded_row_size_nbytes);
     const uint32_t padded_row_diff_size_nbytes = padded_row_size_nbytes - unpadded_row_size_nbytes;
 
     // ------------------------------------------------------------------------

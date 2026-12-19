@@ -4,25 +4,26 @@
 #include "pool_multi_core_program_factory.hpp"
 #include "ttnn/core.hpp"
 
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/tt_backend_api_types.hpp"
-#include "tt-metalium/tile.hpp"
-#include "tt-metalium/bfloat16.hpp"
-#include "tt-metalium/math.hpp"
-#include "tt-metalium/mesh_buffer.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/data_formats/data_format.hpp"
+#include "tt-metalium/data_formats/tile.hpp"
+#include "tt-metalium/data_formats/bfloat16.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/buffer.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/storage.hpp"
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -590,9 +591,18 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         in_h,
         in_w,
         output_layout,
-        // Symmetric lanes: one multi-threaded reader (not split readers) so STRIDED pairs reader
-        // thread i with compute thread i. MPWI keeps its asymmetric reader0/reader1 structure.
-        /*single_reader_stream=*/!return_indices);
+        mesh_device->arch());
+    // The raw-view DFBs below (raw_view_geometry) give every reader lane its own 16 B-aligned entry. When the
+    // output shard is smaller than 16 B per lane (e.g. one output stick of a 16-channel width shard is 32 B, less
+    // than 4 lanes x 16 B), it cannot be split across lanes, so run on a single lane. raw_view_geometry still
+    // rejects any view too small for the lane count.
+    {
+        const auto& out_shard_shape = output_tensors[0].shard_spec()->shape;
+        const uint32_t out_shard_bytes = out_shard_shape[0] * out_shard_shape[1] * params.nbytes;
+        if (out_shard_bytes < params.num_threads_per_cluster * 16u) {
+            params.num_threads_per_cluster = 1;
+        }
+    }
     // Host-side record of the lane count programmed (TT_LOGGER_LEVEL=Debug), observable without a
     // kernel probe.
     log_debug(
@@ -640,6 +650,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         output_tensors[0].dtype(),
         {output_shard_shape[0], output_shard_shape[1]},
         config_tensor_in_dram,
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).dram_alignment(),
         reader_indices_actual_page_size,
         /*scalar_config_actual_page_size=*/std::nullopt,
         QUASAR_POOL_PRE_TILIZE_TILE_ROWS);
@@ -674,8 +685,8 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     const bool is_output_tiled = output_layout == Layout::TILE;
     const bool is_output_block_format = is_block_float(output_tensors[0].dtype());
     const bool zero_pages = is_output_tiled && is_output_block_format;
-    const bool indexes_32_bit = return_indices && params.index_format == tt::DataFormat::UInt32;
-
+    const bool indexes_32_bit = return_indices && params.index_nbytes == 4;
+    const bool indexes_int32 = return_indices && params.index_format == tt::DataFormat::Int32;
     // MPWI index increments (host computation, unchanged).
     uint32_t right_inc = 0, down_left_wrap_inc = 0, up_left_wrap_inc = 0;
     uint32_t intra_kernel_right_inc = 0, intra_kernel_down_left_wrap_inc = 0;
@@ -729,24 +740,22 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     // documents as the expected srcB scaler layout, which validates with the assert enabled. (srcA keeps its
     // full 32x32 4-face geometry below -- that operand genuinely needs it.)
     const auto scalar_tile = tt::tt_metal::Tile::from_face_grid(1, 1, {1, tt::constants::FACE_WIDTH});
-    const uint32_t window_size_hw = kernel_h * kernel_w;
-    // WORKAROUND (Quasar): the input-CB tile's face_r_dim feeds both the reduce tensor-shape and the
-    // TDMA buffer-descriptor y_dim, and Quasar LLK restricts both to powers of 2 <= 16
-    // (validate_tensor_shape_tile_dependent_ops_ in common/tensor_shape.h, validate_buffer_desc in
-    // tt_llk_quasar/common/inc/ckernel_trisc_common.h). WH/BH accept the raw window size directly
-    // (e.g. 9 for a 3x3 window) since they don't run those validators; Quasar asserts. Round the
-    // packed face_r_dim up to the next power of 2 so the tile shape validates (9 -> 16, giving the
-    // valid 16x16 tile: x=16,y=16,z=1). The input CB page is already padded to a full tile
-    // (round_up(in_cb_sz, TILE_HW) in pool_utils.cpp) so the larger face_r_dim reads no OOB.
-    // NOTE: this is a bring-up workaround. For correct results the padded rows [window_size, pow2)
-    // must hold the pool identity (-inf max / 0 avg) via clear_value_cb; otherwise stale L1 leaks
-    // into the reduce. Remove once Quasar reduce/buffer-descriptor supports non-pow2 face_r_dim.
-    const uint32_t raw_face_r_unpadded = std::min(window_size_hw, 16u);
-    uint32_t raw_face_r_pow2 = 1;
-    while (raw_face_r_pow2 < raw_face_r_unpadded) {
-        raw_face_r_pow2 <<= 1;
+    // Quasar: describe the input-CB page with full 16-row faces for every window size. The reader lays each
+    // window out as row-major sticks of the whole c-block, and the strided tilize expects the 16-row face pitch
+    // of a full 32x32 tile: a shorter face_r_dim (window <= 8, e.g. 1x1 or 2x2) misplaces the right-hand face,
+    // so channels 16..31 of every 32-channel tile come out as the pool identity. The page holds 32 rows (the
+    // num_tilized_rows = TILE_HEIGHT override above), and for windows that fit in one chunk the reader's tail
+    // fill writes the pool identity into rows [window_size, 32) on every push, so reducing them is a no-op.
+    // WH/BH: the face covers only the window's rows, rounded up to a power of 2, so small windows tilize and
+    // reduce fewer rows.
+    uint32_t raw_face_r = tt::constants::FACE_HEIGHT;
+    if (mesh_device->arch() != tt::ARCH::QUASAR) {
+        const uint32_t window_rows = std::min(kernel_h * kernel_w, tt::constants::FACE_HEIGHT);
+        raw_face_r = 1;
+        while (raw_face_r < window_rows) {
+            raw_face_r <<= 1;
+        }
     }
-    const uint32_t raw_face_r = raw_face_r_pow2;
     const std::array<uint32_t, 2> raw_face_shape = {raw_face_r, tt::constants::FACE_WIDTH};
     // QSR: the reduce-col strided tilize (_llk_unpack_reduce_col_tilizeA_strided_) only supports a full
     // 32x32 (4-face) SrcA tile (LLK_ASSERT total_row_dim()==32 && total_col_dim()==32 at
@@ -971,6 +980,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         reader_cta["intra_kernel_right_inc"] = intra_kernel_right_inc;
         reader_cta["intra_kernel_down_left_wrap_inc"] = intra_kernel_down_left_wrap_inc;
         reader_cta["indexes_32_bit"] = static_cast<uint32_t>(indexes_32_bit);
+        reader_cta["indexes_int32"] = static_cast<uint32_t>(indexes_int32);
     }
 
     // -----------------------------------------------------------------------
@@ -1064,7 +1074,8 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
                     .endpoint_type = DFBEndpointType::PRODUCER});
             } else {
                 // reader1 (writer face): consumes the compute-produced pack tmps, and is the
-                // producer-only writer into the borrowed output / output-index (self-loop).
+                // producer-only writer into the borrowed output / output-index (compute carries the
+                // census consumers; Gen2 forbids DM self-loops).
                 b.push_back(DFBBinding{
                     .dfb_spec_name = DFB_PACK_TMP,
                     .accessor_name = "pack_tmp_cb",
@@ -1076,15 +1087,9 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
                 b.push_back(DFBBinding{
                     .dfb_spec_name = DFB_OUT, .accessor_name = "out_cb", .endpoint_type = DFBEndpointType::PRODUCER});
                 b.push_back(DFBBinding{
-                    .dfb_spec_name = DFB_OUT, .accessor_name = "out_cb", .endpoint_type = DFBEndpointType::CONSUMER});
-                b.push_back(DFBBinding{
                     .dfb_spec_name = DFB_OUT_IDX,
                     .accessor_name = "out_idx_cb",
                     .endpoint_type = DFBEndpointType::PRODUCER});
-                b.push_back(DFBBinding{
-                    .dfb_spec_name = DFB_OUT_IDX,
-                    .accessor_name = "out_idx_cb",
-                    .endpoint_type = DFBEndpointType::CONSUMER});
             }
         } else {
             // pool2d: the reader produces the input + scalar streams (compute consumes them).
@@ -1223,7 +1228,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         compute_cta["pad_l"] = setup.pad_l;
         compute_cta["kernel_h"] = kernel_h;
         compute_cta["kernel_w"] = kernel_w;
-        compute_cta["indexes_32_bit"] = static_cast<uint32_t>(indexes_32_bit);
     }
 
     Group<DFBBinding> compute_bindings;
@@ -1261,7 +1265,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         // result stays resident (the DFB is borrowed from OUTPUT_TENSOR and sized to the
         // full output shard, so the producer never wraps), so there is no real consumer.
         // Self-loop the compute as producer+consumer to satisfy the SPSC completeness
-        // check (mirrors the mpwi writer-face self-loop on DFB_OUT). The compute kernel pops
+        // check. The compute kernel pops
         // each block after pushing it so the DFB is left balanced (the data stays resident).
         compute_bindings.push_back(DFBBinding{
             .dfb_spec_name = DFB_OUT,
@@ -1346,6 +1350,13 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
             .accessor_name = "pack_idx_tmp_cb",
             .endpoint_type = DFBEndpointType::PRODUCER,
             .access_pattern = DFBAccessPattern::STRIDED});
+        // Census partners for reader1's producer-only borrowed outputs (never constructed).
+        compute_bindings.push_back(DFBBinding{
+            .dfb_spec_name = DFB_OUT, .accessor_name = "census_out", .endpoint_type = DFBEndpointType::CONSUMER});
+        compute_bindings.push_back(DFBBinding{
+            .dfb_spec_name = DFB_OUT_IDX,
+            .accessor_name = "census_out_idx",
+            .endpoint_type = DFBEndpointType::CONSUMER});
         // compute_tmp_idx: self-loop accumulator on compute.
         compute_bindings.push_back(DFBBinding{
             .dfb_spec_name = DFB_COMPUTE_TMP_IDX,
@@ -1385,6 +1396,19 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         .math_approx_mode = false,
         .fp32_dest_acc_en = get_fp32_dest_acc_en(device_compute_kernel_config),
         .dst_full_sync_en = get_dst_full_sync_en(device_compute_kernel_config)});
+    // Int32 index tiles cannot pass through SrcA on Quasar; unpack them straight to Dest.
+    if (indexes_int32) {
+        for (const auto& dfb :
+             {DFB_IN_IDX,
+              DFB_RIGHT_INC,
+              DFB_DOWN_LEFT,
+              DFB_UP_LEFT,
+              DFB_INTRA_RIGHT,
+              DFB_INTRA_DOWN_LEFT,
+              DFB_COMPUTE_TMP_IDX}) {
+            compute_hw.unpack_modes.emplace(dfb, UnpackMode::UnpackToDest);
+        }
+    }
 
     KernelSpec compute{
         .unique_id = COMPUTE_KERNEL,

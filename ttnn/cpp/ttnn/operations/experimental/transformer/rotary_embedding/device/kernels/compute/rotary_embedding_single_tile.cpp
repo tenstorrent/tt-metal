@@ -14,7 +14,8 @@
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
@@ -33,7 +34,7 @@ ALWI void UNTILIZE_ONE_TILE() {
 
 template <uint32_t in0_cb, uint32_t out_cb>
 ALWI void TILIZE_ONE_TILE(uint32_t sync_cb) {
-    CircularBuffer cb_sync(sync_cb);
+    DataflowBuffer cb_sync(sync_cb);
     cb_sync.wait_front(1);
     compute_kernel_lib::tilize<
         1,
@@ -49,32 +50,30 @@ void kernel_main() {
     using namespace compute_kernel_lib;
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t cos_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t sin_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t trans_mat_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t rotated_in_interm_cb = get_compile_time_arg_val(4);
-    constexpr uint32_t cos_interm_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t sin_interm_cb = get_compile_time_arg_val(6);
-    constexpr uint32_t out_cb = get_compile_time_arg_val(7);
-    constexpr uint32_t num_rows = get_compile_time_arg_val(8);
+    constexpr uint32_t in_cb = dfb::input;
+    constexpr uint32_t cos_cb = dfb::cos;
+    constexpr uint32_t sin_cb = dfb::sin;
+    constexpr uint32_t trans_mat_cb = dfb::trans_mat;
+    constexpr uint32_t rotated_in_interm_cb = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb = dfb::sin_interm;
+    constexpr uint32_t out_cb = dfb::output;
+    constexpr uint32_t num_rows = get_arg(args::num_rows);
 
-    CircularBuffer cb_in(in_cb);
-    DataflowBuffer cb_in_dfb(in_cb);  // chain-side handle for the same buffer
-    CircularBuffer cb_trans_mat(trans_mat_cb);
-    CircularBuffer cb_rotated_in_interm(rotated_in_interm_cb);
-    DataflowBuffer cb_rotated_in_interm_dfb(rotated_in_interm_cb);  // chain-side handle for the same buffer
+    DataflowBuffer cb_in(in_cb);  // FIFO and chain-side handle for the same buffer
+    DataflowBuffer cb_trans_mat(trans_mat_cb);
+    DataflowBuffer cb_rotated_in_interm(rotated_in_interm_cb);  // FIFO and chain-side handle for the same buffer
     DataflowBuffer cb_cos_interm(cos_interm_cb);
     DataflowBuffer cb_sin_interm(sin_interm_cb);
     DataflowBuffer cb_out(out_cb);
 
 #ifdef DECODE_MODE
-    constexpr uint32_t untilized_cos_cb = get_compile_time_arg_val(9);
-    constexpr uint32_t untilized_cos_sync_cb = get_compile_time_arg_val(10);
-    constexpr uint32_t untilized_sin_cb = get_compile_time_arg_val(11);
-    constexpr uint32_t untilized_sin_sync_cb = get_compile_time_arg_val(12);
-    constexpr uint32_t retilized_cos_cb = get_compile_time_arg_val(13);
-    constexpr uint32_t retilized_sin_cb = get_compile_time_arg_val(14);
+    constexpr uint32_t untilized_cos_cb = dfb::untilized_cos;
+    constexpr uint32_t untilized_cos_sync_cb = dfb::untilized_cos_sync;
+    constexpr uint32_t untilized_sin_cb = dfb::untilized_sin;
+    constexpr uint32_t untilized_sin_sync_cb = dfb::untilized_sin_sync;
+    constexpr uint32_t retilized_cos_cb = dfb::retilized_cos;
+    constexpr uint32_t retilized_sin_cb = dfb::retilized_sin;
 
     compute_kernel_hw_startup(sin_cb, sin_cb, untilized_sin_cb);
     UNTILIZE_ONE_TILE<sin_cb, untilized_sin_cb>();
@@ -120,13 +119,12 @@ void kernel_main() {
         // sin_interim = rotated * sin  (chain waits+pops rotated_in_interm_cb; sin held/streamed per mode)
         mul<input(rotated_in_interm_cb),
             input(updated_sin_cb, trig_bcast, WaitPolicy::PerTile, trig_pop),
-            output(sin_interm_cb)>(
-            IterationShape::tiles(onetile), cb_rotated_in_interm_dfb, cb_updated_sin, cb_sin_interm);
+            output(sin_interm_cb)>(IterationShape::tiles(onetile), cb_rotated_in_interm, cb_updated_sin, cb_sin_interm);
 
         // cos_interim = in * cos
         mul<input(in_cb, WaitPolicy::None, PopPolicy::PerTile),
             input(updated_cos_cb, trig_bcast, WaitPolicy::PerTile, trig_pop),
-            output(cos_interm_cb)>(IterationShape::tiles(onetile), cb_in_dfb, cb_updated_cos, cb_cos_interm);
+            output(cos_interm_cb)>(IterationShape::tiles(onetile), cb_in, cb_updated_cos, cb_cos_interm);
 
         // out = cos_interim + sin_interim
         add<input(cos_interm_cb), input(sin_interm_cb), output(out_cb)>(

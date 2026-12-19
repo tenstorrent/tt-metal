@@ -5,8 +5,8 @@
 #include "split_query_key_value_and_split_heads_device_operation.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -47,8 +47,11 @@ ttnn::device_operation::ProgramArtifacts SplitFusedQKVAndSplitHeadsShardedProgra
     auto bbox = all_cores.bounding_box();
     ShardOrientation shard_orientation = a.shard_spec().value().orientation;
     bool rm = shard_orientation == ShardOrientation::ROW_MAJOR;
-    uint32_t num_h_cores = rm ? bbox.end_coord.y + 1 : bbox.end_coord.x + 1;
-    uint32_t num_w_cores = rm ? bbox.end_coord.x + 1 : bbox.end_coord.y + 1;
+    // grid_size() is the rectangle's own width and height. end_coord + 1 counts from logical (0, 0)
+    // and overstates a grid whose bounding box does not start there.
+    const auto grid_extent = bbox.grid_size();
+    uint32_t num_h_cores = rm ? grid_extent.y : grid_extent.x;
+    uint32_t num_w_cores = rm ? grid_extent.x : grid_extent.y;
     // tensor shape
     const auto& shape = a.padded_shape();
     uint32_t M = shape[2] * shape[0];  // 4608

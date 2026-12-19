@@ -258,3 +258,49 @@ def test_sdpa_decode_attention_sink(device, cur_pos, sliding_window):
     )
     out = ttnn.to_torch(out)[:, :, :N_HEADS, :]
     _check(_decode_ref(q, k, v, sink, [cur_pos] * batch, sliding_window), out.float())
+
+
+@pytest.mark.parametrize("cur_pos", DECODE_POSITIONS, ids=[f"pos{p}" for p in DECODE_POSITIONS])
+@pytest.mark.parametrize("sliding_window", [None, 128], ids=["full", "sw128"])
+def test_paged_sdpa_decode_attention_sink_tp8_nh8(device, cur_pos, sliding_window):
+    """Regression test for num_q_heads <= 16 (GPT-OSS-120B TP=8: 8 Q heads, 1 KV head per chip)."""
+    batch = 1
+    nh, nkv = 8, 1
+    torch.manual_seed(4322)
+    q = torch.randn(1, batch, nh, HEAD_DIM).bfloat16()
+    k = torch.randn(batch, nkv, CACHE_SEQ, HEAD_DIM).bfloat16()
+    v = torch.randn(batch, nkv, CACHE_SEQ, HEAD_DIM).bfloat16()
+    sink = _sink_values(nh).bfloat16()
+
+    blocks_per_seq = CACHE_SEQ // BLOCK_SIZE
+    num_blocks = batch * blocks_per_seq
+    k_paged = (
+        k.reshape(batch, nkv, blocks_per_seq, BLOCK_SIZE, HEAD_DIM)
+        .transpose(1, 2)
+        .reshape(num_blocks, nkv, BLOCK_SIZE, HEAD_DIM)
+    )
+    v_paged = (
+        v.reshape(batch, nkv, blocks_per_seq, BLOCK_SIZE, HEAD_DIM)
+        .transpose(1, 2)
+        .reshape(num_blocks, nkv, BLOCK_SIZE, HEAD_DIM)
+    )
+    permutation = torch.randperm(num_blocks)
+    page_table = torch.argsort(permutation).reshape(batch, blocks_per_seq).to(torch.int32)
+
+    out = ttnn.experimental.quasar.transformer.paged_scaled_dot_product_attention_decode(
+        _height_sharded_q(q, device),
+        _to_device(k_paged[permutation], device),
+        _to_device(v_paged[permutation], device),
+        _to_device(page_table, device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+        cur_pos_tensor=_to_device(
+            torch.tensor([cur_pos] * batch, dtype=torch.int32), device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+        ),
+        sliding_window_size=sliding_window,
+        attention_sink=_decode_sink_tensor(sink, device),
+        scale=SCALE,
+        program_config=_decode_program_config(device),
+        compute_kernel_config=_compute_kernel_config(),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.to_torch(out)[:, :, :nh, :]
+    _check(_decode_ref(q, k, v, sink, [cur_pos] * batch, sliding_window), out.float())
