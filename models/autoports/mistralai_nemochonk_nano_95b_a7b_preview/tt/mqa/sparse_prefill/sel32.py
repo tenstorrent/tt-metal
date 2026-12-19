@@ -146,10 +146,17 @@ def select(sc32, finite=None):
     last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
     last = ttnn.typecast(ttnn.minimum(last, float(L - 1)), ttnn.uint32)  # sentinel -> a future key (-inf)
     tau_b = ttnn.gather(sc_b, -1, last)
-    out = tau32(sc32, tau_b)
-    if STATS is not None:
-        _stats(out, R)
-    t32 = ttnn.bitcast(ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1]), ttnn.float32)
+    # the kernel writes raw 32-bit words: into an fp32 tensor, so col 0 is tau32 with no conversion. ttnn.bitcast of
+    # the uint32 output truncated tau32 to tf32 (sel32_t32: 48 / 128 rows bit-equal, 0xbeffbc3a -> 0xbeffa000), and
+    # the keep mask then differed from the selected count (sel32_t4 / sel32_keep1).
+    out = tau32(sc32, tau_b, out=ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.float32,
+                                                                 ttnn.TILE_LAYOUT, sc32.device(),
+                                                                 ttnn.DRAM_MEMORY_CONFIG))
+    if STATS is not None:  # counters are small integers (fp32 denormals would read back as 0): a uint32 rerun
+        ou = tau32(sc32, tau_b)
+        _stats(ou, R)
+        ttnn.deallocate(ou)
+    t32 = ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1])  # fp32 data movement: bit-exact (sel32_t32 J)
     keep = ttnn.logical_and(finite, ttnn.ge(sc32, t32))
     for t in (sc_b, idx, tau_b, out, t32):
         ttnn.deallocate(t)
