@@ -128,21 +128,14 @@ def _build_hf_spec(
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a Llama configured by *config*."""
     from ttml.formats import RopePermute, TensorRef, WeightRule, resolve_root
-    from ttml.formats.hf import HfSpec
+    from ttml.formats.hf import HfSpec, resolve_tied_name
 
     resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_fc/gamma", default="Llama")
     hidden = config.hidden_size
     embedding_shape = (config.vocab_size, hidden)
     rules: list[WeightRule] = []
     if config.weight_tying == WeightTyingType.Enabled:
-        tied = next(
-            (
-                f"{resolved_root}/{suffix}"
-                for suffix in _TIED_SUFFIXES
-                if names and f"{resolved_root}/{suffix}" in names
-            ),
-            f"{resolved_root}/{_TIED_SUFFIXES[0]}",
-        )
+        tied = resolve_tied_name(resolved_root, names, candidates=_TIED_SUFFIXES)
         rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", embedding_shape))
     else:
         rules.append(
