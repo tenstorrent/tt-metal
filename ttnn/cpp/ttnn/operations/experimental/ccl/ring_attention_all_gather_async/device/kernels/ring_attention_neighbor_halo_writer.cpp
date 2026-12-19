@@ -61,6 +61,7 @@ void kernel_main() {
     const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     size_t out_ready_sem = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t worker_link = get_arg_val<uint32_t>(arg_idx++);
+    const size_t credit_sem = get_arg_val<uint32_t>(arg_idx++);
 
     std::array<uint32_t, num_inputs> output_batch_head_stride_pages;
     std::array<uint32_t, num_inputs> input_batch_head_count;
@@ -168,6 +169,9 @@ void kernel_main() {
     const uint32_t chain_successor_noc_x = get_arg_val<uint32_t>(chain_arg_idx++);
     const uint32_t chain_successor_noc_y = get_arg_val<uint32_t>(chain_arg_idx++);
     const uintptr_t chain_semaphore_addr = get_semaphore(chain_semaphore_id);
+    // Receiver-ready credit, see RingAttentionHaloCredit.
+    const uint32_t credits_expected = get_arg_val<uint32_t>(chain_arg_idx++);
+    const uint32_t credits_granted = get_arg_val<uint32_t>(chain_arg_idx++);
 
     if (chain_waits) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chain_semaphore_addr), 1);
@@ -196,6 +200,32 @@ void kernel_main() {
         send_backward ? fabric_connection.get_backward_connection() : fabric_connection.get_forward_connection();
     const uint64_t out_ready_sem_noc_addr_in_pkt =
         safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem, 0);
+
+    // Our halo buffer is free: earlier programs here ended.
+    cb_packet_header.reserve_back(1);
+    volatile PACKET_HEADER_TYPE* credit_hdr =
+        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(cb_packet_header.get_write_ptr());
+    cb_packet_header.push_back(1);
+    for (uint32_t credit = 0; credit < credits_granted; ++credit) {
+        const bool credit_backward = get_arg_val<uint32_t>(chain_arg_idx++) == 1;
+        const ccl_routing_utils::line_unicast_route_info_t credit_route = {
+            .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(chain_arg_idx++)),
+            .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(chain_arg_idx++))};
+        const uint8_t sender_noc_x = get_arg_val<uint32_t>(chain_arg_idx++);
+        const uint8_t sender_noc_y = get_arg_val<uint32_t>(chain_arg_idx++);
+        ccl_routing_utils::fabric_set_line_unicast_route(credit_hdr, credit_route);
+        credit_hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+            safe_get_noc_addr(sender_noc_x, sender_noc_y, credit_sem, 0), 1});
+        tt::tt_fabric::WorkerToFabricEdmSender& credit_connection =
+            credit_backward ? fabric_connection.get_backward_connection() : fabric_connection.get_forward_connection();
+        credit_connection.wait_for_empty_write_slot();
+        credit_connection.send_payload_flush_blocking_from_address(
+            reinterpret_cast<uint32_t>(credit_hdr), sizeof(PACKET_HEADER_TYPE));
+    }
+    // Every receiver freed its buffer: safe to overwrite.
+    auto* credits = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(credit_sem);
+    noc_semaphore_wait(credits, credits_expected);
+    noc_semaphore_set(credits, 0);
 
     // Sends `count` (up to NOC_SCATTER_WRITE_MAX_CHUNKS) consecutive payload pages from L1 into batch-head
     // `output_batch_head_base`; a page past the first tail lands in the second halo slot. `signal` fuses
