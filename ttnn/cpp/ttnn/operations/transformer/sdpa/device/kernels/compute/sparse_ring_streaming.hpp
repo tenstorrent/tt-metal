@@ -40,8 +40,7 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 // (cb_stack_scratch, one kSparseRingScratchPerTrisc region per TRISC) instead of on the stack. Blackhole keeps them on
 // the stack. Offsets within a TRISC's region, bytes:
 //   0 W[32]  64 off[32] (u16)  128 ResidentStepState (<= 256)  384 m_chunk[32]  416 m_width[32]  448 m_nruns[32]
-//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1600 blk_tiles[32]  1632 bias_cols[32]  1664 seg_mask[32]
-//   1792 seg_first[32]  (end 1824)
+//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1600 blk_tiles[32]  1632 bias_cols[32]  (end 1664)
 #define SPARSE_RING_L1_TABLES 1
 #if defined(TRISC_UNPACK)
 constexpr uint32_t kSparseRingTriscIndex = 0;
@@ -1609,58 +1608,28 @@ void sdpa_ring_resident(
             k0 = pair ? next_piece(k1 + 1) : k1;
         }
     } else {
-        // Head segments, once per call: segment j is every resident chunk of the head of its first chunk seg_first[j]
-        // (the chunks of earlier segments excluded), in order of first chunk.
-#if defined(SPARSE_RING_L1_TABLES)
-        static_assert(resident_slots <= 32, "the L1 scratch layout holds 32 segments");
-        uint32_t* const seg_mask = sparse_ring_l1_scratch<uint32_t>(1664);
-        uint8_t* const seg_first = sparse_ring_l1_scratch<uint8_t>(1792);
-#else
-        uint32_t seg_mask[resident_slots];
-        uint8_t seg_first[resident_slots];
-#endif
-        uint32_t n_seg = 0;
-        {
-            uint32_t heads_done = 0;
+        for (uint32_t k = 0; k < num_local_k_chunks; ++k) {
+            if (!piece_live(k)) {
+                continue;
+            }
+            // One pass per head whose chain streamed this piece; a head's streamed set is in its chunks' plan words.
+            uint32_t heads_done = 0;  // bitmask over resident chunk indices already covered by an earlier head
             for (uint32_t i0 = 0; i0 < n_res; ++i0) {
                 if ((heads_done >> i0) & 1u) {
                     continue;
                 }
-                const uint32_t h0 = res_head(i0);
                 uint32_t head_mask = 0;
                 for (uint32_t i = i0; i < n_res; ++i) {
-                    if (res_head(i) == h0) {
+                    if (res_head(i) == res_head(i0)) {
                         head_mask |= 1u << i;
                     }
                 }
                 heads_done |= head_mask;
-                seg_mask[n_seg] = head_mask;
-                seg_first[n_seg] = static_cast<uint8_t>(i0);
-                ++n_seg;
-            }
-        }
-        // The streamed pieces in k order, each for every segment whose union holds it (the reader's order): the set
-        // bits of the segments' union words, OR-ed, instead of every piece of the shard.
-        for (uint32_t w = 0; w < kPW; ++w) {
-            uint32_t any = 0;
-            for (uint32_t j = 0; j < n_seg; ++j) {
-                any |= plan_word(seg_first[j], kBW + w);
-            }
-            while (any != 0) {
-                const uint32_t k = w * 32 + static_cast<uint32_t>(__builtin_ctz(any));
-                any &= any - 1;
-                if (k >= num_local_k_chunks) {
-                    break;
-                }
-                if (!piece_live(k)) {
-                    continue;
+                if (!union_bit(i0, k)) {
+                    continue;  // nobody on this head's chain needs the piece: nothing was pushed
                 }
                 const uint16_t k16 = static_cast<uint16_t>(k);
-                for (uint32_t j = 0; j < n_seg; ++j) {
-                    if (union_bit(seg_first[j], k)) {
-                        step_pieces(seg_mask[j], &k16, 1);
-                    }
-                }
+                step_pieces(head_mask, &k16, 1);
             }
         }
     }
