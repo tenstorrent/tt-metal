@@ -12,25 +12,29 @@ The cache (tt/kv_cache.py allocates it; the device model runs on it) per chip of
                 (blk = chunk / SP). The record of position p:
                 SP row r = (p / blk) % SP, l = (p / chunk) blk + p % blk, shard s = slot rows / 32 + l / 32 in bank
                 s % banks at offset (s / banks) x record bytes. A key / value record is 8 bfp8 32x32 tiles in
-                tile-column order (1088 B each).
+                tile-column order (1088 B each) of the record's page view (decode's layout, agentic-models #514): tile
+                column j is the page of tokens 4 j .. 4 j + 3, one 16x16 face per token (face f = token 4 j + f, its
+                256 values row-major); the 32-token block K [32, 256] is stored as X'[r, 32 j + 16 cb + c] =
+                K[4 j + 2 (r / 16) + cb][(r % 16) 16 + c] (kv_page_view; the device writes it, readers undo it).
     GDP layer   per slot, TP-sharded (by value head / by conv channel), replicated over SP:
                 gdp_state   [nh, dk, dv] fp32 TILE (the device state, the op's [key, value] layout)
                 conv_state  [1, 3, conv_w] bf16 ROW_MAJOR (the last three pre-conv q|k|v rows, oldest first)
                 and its snapshot exports, two identical copies (decode double-buffers the state and its snapshot
-                covers both), DRAM-interleaved ROW_MAJOR bf16, one page per segment:
-                gdp_export  [nh, 1, dv x dk]: page h = local head h's S as the reference holds it ([dv, dk] = [64, 128]
-                            row-major, bf16-rounded), 16384 B
-                conv_export [conv_w / 64, 3 x 64]: page p = the three rows (oldest first) of local channels
-                            [64 p, 64 p + 64) in chip order, 384 B; each page is one checkpoint channel group
+                covers both), DRAM-interleaved ROW_MAJOR bf16, one page per segment, decode's record contents:
+                gdp_export  [nh, 1, dv x dk]: page h = local head h's S [dv, dk] = [64, 128] bf16 in TILE order (8
+                            32x32 tiles row-major, value tile i then key tile jk, each tile in face order), 16384 B
+                conv_export [nh x 11, 1, 3 x 64]: page p = lh x 11 + x = conv record x of local head lh: [3, 64] bf16,
+                            oldest first, of the 64 channels GdpGeometry.record_channels gives (x 0-1 q halves, 2-7
+                            the Householder k's halves, 8-10 the v's), 384 B
                 An interleaved page p sits in bank p % banks at offset (p / banks) x page bytes.
 
 The table: decode's P/D table (agentic-models #514), 19 configs over the model's layers, each covering only its own:
-    0-7   key tile column j (00_k_b0 .. 07_k_b7)     Kv, 32 tokens, 1088 B = record address + 1088 j, kv_extent
-    8-15  value tile column j (08_v_b0 .. 15_v_b7)   Kv, 32 tokens, 1088 B, kv_extent
+    0-7   key page j (00_k_b0 .. 07_k_b7)            Kv, 32 tokens, 1088 B = record address + 1088 j, kv_extent
+    8-15  value page j (08_v_b0 .. 15_v_b7)          Kv, 32 tokens, 1088 B, kv_extent
     16    index_key (16_index_k)                    Kv, 32 tokens, 8192 B, kv_extent
-    17    gdp_state (17_gdp_s)       Snapshot, 352 tokens, 16384 B: segment c x 40 + h = copy c of head h, 80 segments
-    18    conv_state (18_gdp_conv)   Snapshot, 32 tokens, 384 B: segment c x 440 + g = copy c of checkpoint channels
-                                     [64 g, 64 g + 64), 880 segments
+    17    gdp_state (17_gdp_s)       Snapshot, 352 tokens, 16384 B: segment c x 40 + g = copy c of head g, 80 segments
+    18    conv_state (18_gdp_conv)   Snapshot, 32 tokens, 384 B: segment c x 440 + g x 11 + x = copy c of head g's
+                                     conv record x, 880 segments
 A Kv record's device group is its SP row's TP chips; a Snapshot segment's is its TP column's SP chips.
 """
 
@@ -105,21 +109,30 @@ class GdpGeometry:
 
     @property
     def conv_groups(self) -> int:
-        """Checkpoint channel groups of 64 (28160 / 64 = 440)."""
+        """Conv records (64 channels each) of every head: 40 x 11 = 440."""
         return self.tp * self.conv_pages
 
-    def conv_group_places(self) -> list:
-        """[(TP column, page)] of checkpoint channel group g = channels [64 g, 64 g + 64): every chip page holds one
-        whole group, its channels ascending (dk and dv are multiples of 64)."""
-        out = [None] * self.conv_groups
-        for c in range(self.tp):
-            ch = self.channels(c).reshape(self.conv_pages, CONV_PAGE)
-            for p in range(self.conv_pages):
-                g = int(ch[p, 0]) // CONV_PAGE
-                assert int(ch[p, 0]) % CONV_PAGE == 0 and torch.equal(ch[p], ch[p, 0] + torch.arange(CONV_PAGE))
-                out[g] = (c, p)
-        assert all(x is not None for x in out)
-        return out
+    @property
+    def records_per_head(self) -> int:
+        """Conv records of one head (decode's conv core columns): q halves, the Householder k's halves, the v's."""
+        assert self.dk % CONV_PAGE == 0 and self.dv % CONV_PAGE == 0
+        return (self.dk + self.nhh * (self.dk + self.dv)) // CONV_PAGE
+
+    def record_channels(self, r: int) -> torch.Tensor:
+        """Checkpoint channel ids of conv record r = g x 11 + x (decode's conv_record_channels): x 0-1 q of head g,
+        x 2-7 Householder k j's halves (x = 2 + 2 j + half), x 8-10 v j; record r of the table is page r % conv_pages
+        of TP column r / conv_pages (heads g / nh)."""
+        g, x = divmod(r, self.records_per_head)
+        qg, kg = self.dk // CONV_PAGE, self.dk // CONV_PAGE
+        if x < qg:
+            base = g * self.dk + CONV_PAGE * x
+        elif x < qg + self.nhh * kg:
+            j, half = divmod(x - qg, kg)
+            base = self.q_all + (g * self.nhh + j) * self.dk + CONV_PAGE * half
+        else:
+            j, half = divmod(x - qg - self.nhh * kg, self.dv // CONV_PAGE)
+            base = self.q_all + self.k_all + (g * self.nhh + j) * self.dv + CONV_PAGE * half
+        return base + torch.arange(CONV_PAGE)
 
 
 def is_dsa(cfg: dict, layer: int) -> bool:
@@ -146,7 +159,7 @@ class KvLayout:
         self.dsa = [i for i in self.layers if is_dsa(cfg, i)]
         self.gdp = [i for i in self.layers if not is_dsa(cfg, i)]
         self.geo = GdpGeometry(cfg, self.tp)
-        self.conv_places = self.geo.conv_group_places()
+        assert self.geo.conv_pages == self.geo.nh * self.geo.records_per_head
         self.width = {"key": cfg["head_dim"], "value": cfg.get("v_head_dim") or cfg["head_dim"]}
         self.width["index_key"] = cfg["index_head_dim"]
         assert self.width["key"] == self.width["value"] == TILE_COLS * TILE, "8 tile-column K / V configs"
@@ -200,11 +213,30 @@ class KvLayout:
         """(copy, TP column, bank, page index in its bank) of snapshot ``segment`` of one (slot, layer)."""
         per = self.segments(cid) // GDP_COPIES
         copy, i = divmod(segment, per)
-        if KINDS[cid] == "gdp_state":
-            c, p = divmod(i, self.geo.nh)
-        else:
-            c, p = self.conv_places[i]
+        # head g's S on column g / nh, page g % nh; conv record g x 11 + x on column g / nh, page (g % nh) x 11 + x
+        c, p = divmod(i, self.geo.nh if KINDS[cid] == "gdp_state" else self.geo.conv_pages)
         return copy, c, p % self.banks, p // self.banks
+
+
+# ---------------------------------------------------------------- K / V page view (decode's four-token pages)
+def kv_page_view(rows: torch.Tensor) -> torch.Tensor:
+    """[..., n, 256] rows in token order (n a multiple of 32) -> the stored view: per 32-token block K,
+    X'[r, 32 j + 16 cb + c] = K[4 j + 2 (r / 16) + cb][(r % 16) 16 + c], so tile column j of X' is the page of
+    tokens 4 j .. 4 j + 3 (face f = token 4 j + f). The device does the same with reshapes / permutes."""
+    *lead, n, w = rows.shape
+    assert n % RECORD == 0 and w == TILE_COLS * TILE, (n, w)
+    k = len(lead)
+    x = rows.reshape(*lead, n // RECORD, TILE_COLS, 2, 2, 16, 16)  # block, j, r / 16, cb, r % 16, c
+    return x.permute(*range(k), *(k + d for d in (0, 2, 4, 1, 3, 5))).reshape(*lead, n, w)
+
+
+def kv_row_view(stored: torch.Tensor) -> torch.Tensor:
+    """Inverse of kv_page_view: the stored view -> rows in token order."""
+    *lead, n, w = stored.shape
+    assert n % RECORD == 0 and w == TILE_COLS * TILE, (n, w)
+    k = len(lead)
+    x = stored.reshape(*lead, n // RECORD, 2, 16, TILE_COLS, 2, 16)  # block, r / 16, r % 16, j, cb, c
+    return x.permute(*range(k), *(k + d for d in (0, 3, 1, 4, 2, 5))).reshape(*lead, n, w)
 
 
 # ---------------------------------------------------------------- host decoders (one record's bytes -> values)
@@ -214,26 +246,40 @@ def untile(raw: bytes, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     return f.permute(0, 2, 1, 3).reshape(TILE, TILE)
 
 
-def decode_gdp_state(geo: GdpGeometry, read) -> torch.Tensor:
-    """read(head) -> bytes of head h's gdp_state segment; -> the reference's gdp_state [heads, dv, dk] bf16."""
-    n = geo.dv * geo.dk * 2
-    heads = [torch.frombuffer(bytearray(read(h)[:n]), dtype=torch.bfloat16) for h in range(geo.nh_all)]
-    return torch.stack(heads).reshape(geo.nh_all, geo.dv, geo.dk)
+def untile_heads(t: torch.Tensor, dv: int, dk: int) -> torch.Tensor:
+    """[heads, dv x dk] in TILE order (dv / 32 x dk / 32 tiles row-major, each four 16 x 16 faces) -> [heads, dv, dk]."""
+    h = t.shape[0]
+    x = t.reshape(h, dv // TILE, dk // TILE, 2, 2, 16, 16)  # head, i, jk, fr, fc, r, c
+    return x.permute(0, 1, 3, 5, 2, 4, 6).reshape(h, dv, dk)
 
 
-def decode_conv_state(geo: GdpGeometry, read) -> torch.Tensor:
-    """read(group) -> bytes of checkpoint channel group g's conv_state segment; -> the reference's conv_state
-    [channels, 3] bf16 (oldest first)."""
-    nbytes = CONV_HISTORY * CONV_PAGE * 2
-    out = torch.zeros(geo.conv_groups * CONV_PAGE, CONV_HISTORY, dtype=torch.bfloat16)
-    for g in range(geo.conv_groups):
-        rows = torch.frombuffer(bytearray(read(g)[:nbytes]), dtype=torch.bfloat16)
-        out[g * CONV_PAGE : (g + 1) * CONV_PAGE] = rows.reshape(CONV_HISTORY, CONV_PAGE).t()
+def conv_from_records(geo: GdpGeometry, recs: torch.Tensor) -> torch.Tensor:
+    """recs [440, 3 x 64] (record r = g x 11 + x, [3, 64] oldest first) -> conv_state [channels, 3]."""
+    out = torch.zeros(geo.conv_groups * CONV_PAGE, CONV_HISTORY, dtype=recs.dtype)
+    for r in range(geo.conv_groups):
+        out[geo.record_channels(r)] = recs[r].reshape(CONV_HISTORY, CONV_PAGE).t()
     return out
 
 
+def decode_gdp_state(geo: GdpGeometry, read) -> torch.Tensor:
+    """read(head) -> bytes of head g's gdp_state segment (S [dv, dk] bf16 in TILE order); -> the reference's
+    gdp_state [heads, dv, dk] bf16."""
+    n = geo.dv * geo.dk * 2
+    heads = [torch.frombuffer(bytearray(read(h)[:n]), dtype=torch.bfloat16) for h in range(geo.nh_all)]
+    return untile_heads(torch.stack(heads), geo.dv, geo.dk)
+
+
+def decode_conv_state(geo: GdpGeometry, read) -> torch.Tensor:
+    """read(record) -> bytes of conv record r = g x 11 + x; -> the reference's conv_state [channels, 3] bf16 (oldest
+    first)."""
+    nbytes = CONV_HISTORY * CONV_PAGE * 2
+    recs = [torch.frombuffer(bytearray(read(r)[:nbytes]), dtype=torch.bfloat16) for r in range(geo.conv_groups)]
+    return conv_from_records(geo, torch.stack(recs))
+
+
 def decode_kv_record(raw: bytes, width: int, bf16: bool) -> torch.Tensor:
-    """One 32-token Kv record (width / 32 tiles of [32, 32]) -> [32, width] fp32."""
+    """One 32-token Kv record (width / 32 tiles of [32, 32]) -> [32, width] fp32 as stored (a key / value record:
+    kv_row_view gives the token rows)."""
     if bf16:
         tiles = [untile(raw[i * BF16_TILE_BYTES : (i + 1) * BF16_TILE_BYTES]) for i in range(width // TILE)]
     else:
@@ -241,13 +287,22 @@ def decode_kv_record(raw: bytes, width: int, bf16: bool) -> torch.Tensor:
     return torch.cat(tiles, dim=1)
 
 
-def unpack_bfp8_tile(raw: bytes) -> torch.Tensor:
+def decode_kv_page(raw: bytes) -> torch.Tensor:
+    """One key / value page (a 1088 B bfp8 tile, face f = token f) -> [4, 256] fp32, the four tokens' rows."""
+    return bfp8_faces(raw).reshape(4, 256)
+
+
+def bfp8_faces(raw: bytes) -> torch.Tensor:
     """One bfp8_b tile (64 shared exponents, one per 16-value face row, then 1024 sign-magnitude mantissas) ->
-    [32, 32] fp32."""
+    [4 faces, 16, 16] fp32."""
     b = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(torch.int32)
     exp = b[:64].reshape(4, 16)  # face, face row
     man = b[64:].reshape(4, 16, 16)
     sign = torch.where((man & 0x80) != 0, -1.0, 1.0)
     mag = (man & 0x7F).float()
-    val = sign * mag * torch.pow(2.0, exp.float()[..., None] - 127.0 - 6.0)
-    return val.reshape(2, 2, 16, 16).permute(0, 2, 1, 3).reshape(TILE, TILE)
+    return sign * mag * torch.pow(2.0, exp.float()[..., None] - 127.0 - 6.0)
+
+
+def unpack_bfp8_tile(raw: bytes) -> torch.Tensor:
+    """One bfp8_b tile -> [32, 32] fp32."""
+    return bfp8_faces(raw).reshape(2, 2, 16, 16).permute(0, 2, 1, 3).reshape(TILE, TILE)

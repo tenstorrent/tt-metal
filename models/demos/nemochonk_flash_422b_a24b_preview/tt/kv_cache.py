@@ -25,8 +25,11 @@ from .kv_layout import (
     KV_NAMES,
     RECORD,
     SNAPSHOT,
+    TILE,
     GdpGeometry,
     KvLayout,
+    conv_from_records,
+    untile_heads,
 )
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -40,6 +43,30 @@ def _free_copy(t: ttnn.Tensor, src: ttnn.Tensor) -> None:
     """Free a reshape's result when it is a new buffer, not a view of ``src``."""
     if t.buffer_address() != src.buffer_address():
         ttnn.deallocate(t)
+
+
+def _permuted(x: ttnn.Tensor, shape, dims) -> ttnn.Tensor:
+    """permute ``dims`` of the row-major ``x`` viewed as ``shape`` (x is kept)."""
+    r = ttnn.reshape(x, shape)
+    out = ttnn.permute(r, dims, memory_config=DRAM)
+    _free_copy(r, x)
+    return out
+
+
+def _conv_part(conv: ttnn.Tensor, lo: int, hi: int, nh: int, J: int, G: int) -> ttnn.Tensor:
+    """Channels [lo, hi) of the chip's conv [1, 3, conv_w] (chip order (j, head, G x 64)) -> [nh, J x G, 3, 64]: per
+    local head its J x G conv records (j, then 64-channel group), each [3, 64] oldest first."""
+    part = ttnn.slice(conv, [0, 0, lo], [1, CONV_HISTORY, hi], memory_config=DRAM)
+    x = _permuted(part, (CONV_HISTORY, J, nh, G * CONV_PAGE), (2, 1, 0, 3))  # [nh, J, 3, G x 64]
+    ttnn.deallocate(part)
+    if G > 1:
+        y = _permuted(x, (nh * J, CONV_HISTORY, G, CONV_PAGE), (0, 2, 1, 3))  # [nh J, G, 3, 64]
+        ttnn.deallocate(x)
+        x = y
+    out = ttnn.reshape(x, (nh, J * G, CONV_HISTORY, CONV_PAGE))
+    if out.buffer_address() != x.buffer_address():
+        ttnn.deallocate(x)
+    return out
 
 
 def gdp_to_host(geo: GdpGeometry, tensors: dict | None) -> tuple:
@@ -56,9 +83,9 @@ def gdp_to_host(geo: GdpGeometry, tensors: dict | None) -> tuple:
 class TtGdpState:
     """One sequence slot's GDP state on the device: gdp [nh, dk, dv] fp32 TILE, conv [1, 3, conv_w] bf16 ROW_MAJOR
     per chip (TP-sharded, replicated over the SP rows). A served slot also has its snapshot exports, GDP_COPIES
-    identical copies of each (gdp_x [nh, 1, dv x dk] bf16: one head's S per page; conv_x [conv_w / 64, 3 x 64] bf16:
-    one channel group per page; ROW_MAJOR, DRAM-interleaved, what the table publishes), rewritten whenever the state
-    is."""
+    identical copies of each in decode's record layout (gdp_x [nh, 1, dv x dk] bf16: one head's S per page in TILE
+    order; conv_x [nh x 11, 1, 3 x 64] bf16: one conv record per page, local head major; ROW_MAJOR, DRAM-interleaved,
+    what the table publishes; tt/kv_layout.py), rewritten whenever the state is."""
 
     def __init__(self, mesh, geo: GdpGeometry, gdp, conv, gdp_x=(), conv_x=()):
         self.mesh, self.geo = mesh, geo
@@ -99,6 +126,7 @@ class TtGdpState:
             return cls(mesh, geo, gdp, conv)
         gdp_x = [cls._export_tensor(mesh, geo.nh_all, geo.dv * geo.dk) for _ in range(GDP_COPIES)]
         conv_x = [cls._export_tensor(mesh, geo.conv_groups, CONV_HISTORY * CONV_PAGE) for _ in range(GDP_COPIES)]
+        assert geo.conv_pages == geo.nh * geo.records_per_head
         st = cls(mesh, geo, gdp, conv, gdp_x, conv_x)
         st.export()
         return st
@@ -117,8 +145,9 @@ class TtGdpState:
         self.export()
 
     def export(self) -> None:
-        """The snapshot exports from the state: S per head as the reference holds it ([dv, dk], bf16-rounded) and the
-        conv tail per 64-channel page, each into every copy."""
+        """The snapshot exports from the state, device ops only, each into every copy: S per head [dv, dk] bf16 in
+        TILE order (8 tiles row-major, face order inside: decode's gdp_s record) and the conv tail per conv record
+        (decode's gdp_conv record: [3, 64] of record_channels, oldest first)."""
         if not self.gdp_x:
             return
         g = self.geo
@@ -127,20 +156,32 @@ class TtGdpState:
         ttnn.deallocate(st)
         rm = ttnn.to_layout(sb, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
         ttnn.deallocate(sb)
-        flat = ttnn.reshape(rm, (g.nh, 1, g.dv * g.dk))
+        # (h, i, fr, r, jk, fc, c) -> (h, i, fr, jk, fc, r, c) -> (h, i, jk, fr, fc, r, c): tile (i, jk), face (fr, fc)
+        a = _permuted(rm, (g.nh * g.dv // 16, 16, g.dk // 16, 16), (0, 2, 1, 3))
+        ttnn.deallocate(rm)
+        t = _permuted(a, (g.nh * g.dv // TILE, 2, g.dk // TILE, 2 * 16 * 16), (0, 2, 1, 3))
+        ttnn.deallocate(a)
+        flat = ttnn.reshape(t, (g.nh, 1, g.dv * g.dk))
         for x in self.gdp_x:
             ttnn.copy(flat, x)
-        _free_copy(flat, rm)
-        ttnn.deallocate(rm)
+        _free_copy(flat, t)
+        ttnn.deallocate(t)
 
-        rows = ttnn.reshape(self.conv, (CONV_HISTORY, g.conv_pages, CONV_PAGE))
-        pages = ttnn.permute(rows, (1, 0, 2), memory_config=DRAM)
-        _free_copy(rows, self.conv)
-        flat = ttnn.reshape(pages, (g.conv_pages, 1, CONV_HISTORY * CONV_PAGE))
+        # chip order q (head, d) | k (j, head, d) | v (j, head, dv) -> per local head its 11 records
+        q0, k0, v0 = 0, g.qw, g.qw + g.kw
+        parts = [
+            _conv_part(self.conv, q0, k0, g.nh, 1, g.dk // CONV_PAGE),
+            _conv_part(self.conv, k0, v0, g.nh, g.nhh, g.dk // CONV_PAGE),
+            _conv_part(self.conv, v0, g.conv_w, g.nh, g.nhh, g.dv // CONV_PAGE),
+        ]
+        recs = ttnn.concat(parts, dim=1, memory_config=DRAM)  # [nh, 11, 3, 64]
+        for x in parts:
+            ttnn.deallocate(x)
+        flat = ttnn.reshape(recs, (g.conv_pages, 1, CONV_HISTORY * CONV_PAGE))
         for x in self.conv_x:
             ttnn.copy(flat, x)
-        _free_copy(flat, pages)
-        ttnn.deallocate(pages)
+        _free_copy(flat, recs)
+        ttnn.deallocate(recs)
 
     def to_torch(self) -> dict:
         """Reference layout from SP row 0's chips: gdp_state [40, 64, 128], conv_state [28160, 3] (fp32)."""
@@ -155,16 +196,15 @@ class TtGdpState:
         return {"gdp_state": g.contiguous(), "conv_state": conv}
 
     def export_to_torch(self, copy: int = 0) -> dict:
-        """Snapshot export ``copy`` (what the table publishes) in the reference layout, SP row 0's chips."""
-        geo, tp, shape = self.geo, self.geo.tp, tuple(self.mesh.shape)
+        """Snapshot export ``copy`` (what the table publishes) decoded to the reference layout, SP row 0's chips."""
+        geo, shape = self.geo, tuple(self.mesh.shape)
         comp = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=shape, dims=(1, 0))
-        g = ttnn.to_torch(self.gdp_x[copy], mesh_composer=comp)[:, 0].float().reshape(geo.nh_all, geo.dv, geo.dk)
-        h = ttnn.to_torch(self.conv_x[copy], mesh_composer=comp)[:, 0].float()
-        h = h.reshape(tp, geo.conv_pages, CONV_HISTORY, CONV_PAGE)
-        conv = torch.zeros(tp * geo.conv_w, CONV_HISTORY)
-        for c in range(tp):
-            conv[geo.channels(c)] = h[c].permute(0, 2, 1).reshape(geo.conv_w, CONV_HISTORY)
-        return {"gdp_state": g.contiguous(), "conv_state": conv}
+        g = ttnn.to_torch(self.gdp_x[copy], mesh_composer=comp)[:, 0]  # [40, dv x dk]: head g = column g / nh's page
+        h = ttnn.to_torch(self.conv_x[copy], mesh_composer=comp)[:, 0]  # [440, 3 x 64]: record r
+        return {
+            "gdp_state": untile_heads(g, geo.dv, geo.dk).float().contiguous(),
+            "conv_state": conv_from_records(geo, h).float(),
+        }
 
     def free(self) -> None:
         for t in [self.gdp, self.conv, *self.gdp_x, *self.conv_x]:

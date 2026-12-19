@@ -8,10 +8,12 @@ registered in ADAPTER_PATHS). Import-light: no device, reference or checkpoint i
                         records, KV_EXTENT / SP rows per chip (decode's context); GDP state fp32 / conv bf16 per slot
                         with two identical bf16 snapshot exports (decode's two copies)
     build_runtime       tt/runtime.py: one chunk at a time, one ack per served layer, the KV address table
-    cache_kind          decode's P/D table (agentic-models #514): configs 0-7 key, 8-15 value (tile column
-                        config_id % 8), 16 index, 17 gdp_state, 18 conv_state (tt/kv_layout.py)
-    snapshot_state      host-only decoder of one slot's GDP state from its Snapshot records (the first copy; the
-                        second must be byte-identical)
+    cache_kind          decode's P/D table (agentic-models #514): configs 0-7 key, 8-15 value (page config_id % 8:
+                        tokens 4 j .. 4 j + 3 of each 32-token record, one face per token), 16 index, 17 gdp_state,
+                        18 conv_state (tt/kv_layout.py)
+    snapshot_state      host-only decoder of one slot's GDP state from its Snapshot records in decode's layout (S
+                        per head in TILE order, conv record g x 11 + x; the first copy, the second must be
+                        byte-identical)
     read_slot_kv_and_check_pcc   the producer's read-back of the DSA records vs a golden's kv_cache/ (its hook)
 """
 
@@ -33,6 +35,7 @@ from .kv_layout import (
     config_ids,
     decode_conv_state,
     decode_gdp_state,
+    decode_kv_page,
     decode_kv_record,
 )
 
@@ -117,7 +120,7 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
 
     def read_slot_kv_and_check_pcc(self, table, device_map, slot_id, real_len, trace_dir, num_layers=None) -> dict:
         """The producer's read-back (its adapter hook): every DSA record of slot ``slot_id`` over [0, real_len), read
-        over UMD through the table (key / value: the 8 tile-column configs side by side), vs the golden
+        over UMD through the table (key / value: config j's page holds tokens 4 j .. 4 j + 3), vs the golden
         ``trace_dir``/kv_cache/layer_<i>.safetensors (``<name>_cache_layer_<i>``); {key, value, index_key: min PCC
         over the layers}."""
         import torch
@@ -151,9 +154,9 @@ class NemoChonkPrefillAdapter(PrefillModelAdapter):
                         rec = raw(layer, pos, ids[0])
                         rows.append(decode_kv_record(rec, len(rec) // 2048 * 32, True))
                     else:
-                        tiles = [raw(layer, pos, c) for c in ids]
-                        rows.append(decode_kv_record(b"".join(tiles), len(ids) * 32, False))
-                        assert all(len(t) == BFP8_TILE_BYTES for t in tiles)
+                        pages = [raw(layer, pos, c) for c in ids]
+                        assert all(len(t) == BFP8_TILE_BYTES for t in pages)
+                        rows.append(torch.cat([decode_kv_page(t) for t in pages]))  # [32, 256], token order
                 dev = torch.cat(rows)[:real_len]
                 with safe_open(str(Path(trace_dir) / "kv_cache" / f"layer_{layer}.safetensors"), framework="pt") as f:
                     gold = f.get_tensor(f"{name}_cache_layer_{layer}").float().reshape(-1, dev.shape[-1])[:real_len]

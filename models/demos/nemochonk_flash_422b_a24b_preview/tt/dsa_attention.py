@@ -10,11 +10,13 @@ and the indexer's top-k of the chip's 160 query rows [1, 1, 160, 2048] uint32 (b
 
     k, v    = x wk^T, x wv^T                                 the row's 640 keys / values, bf16, identical on the 4 TP
                                                              chips (wk / wv replicated)
-    cache   : update_padded_kv_cache writes them (bfp8) at the chunk's block-cyclic offset into the served key / value
-              caches (bfp8 TILE, ND-sharded [1, 1, 32, 256] ROUND_ROBIN_1D; SP row r's local row l holds position
-              (l / 640) 5120 + 640 r + l % 640; replicated over TP)
-    table   = [v | k] of the caches' first C x 640 rows (C = ceil(end / 5120)), bf16, all_gathered over axis 0 and
-              permuted to natural order [C x 5120, 512] (row = absolute position)
+    cache   : permuted per 32-row block into decode's page view (kv_pages: tile column j = the bfp8 page of tokens
+              4 j .. 4 j + 3, one face per token; tt/kv_layout.py:kv_page_view), update_padded_kv_cache writes them
+              (bfp8) at the chunk's block-cyclic offset into the served key / value caches (bfp8 TILE, ND-sharded
+              [1, 1, 32, 256] ROUND_ROBIN_1D; SP row r's local row l holds position (l / 640) 5120 + 640 r + l % 640;
+              replicated over TP)
+    table   = [v | k] of the caches' first C x 640 rows (C = ceil(end / 5120)), bf16, back in token order (kv_rows),
+              all_gathered over axis 0 and permuted to natural order [C x 5120, 512] (row = absolute position)
     q       = x_c wq^T                                       x_c: the chip's 160 query rows (mesh_partition, axis 1)
     per block of DSA_ROW_BLOCK query rows:
       kv    = embedding(top-k ids, table)                    [b, 2048, 512]: the rows' selected keys / values
@@ -37,10 +39,43 @@ import ttnn
 
 from .gdp import compute_config
 from .indexer import block_cyclic_positions, cache_memory_config
+from .kv_layout import kv_page_view, kv_row_view
 from .positions import RowOffsets
 from .settings import settings
 
 PAD_SCORE = -1e9  # added to a pad column's score (fp32): exp underflows to exactly 0
+
+# [n, 256] rows <-> decode's page view (tt/kv_layout.py:kv_page_view), as 4D row-major permutes (0, 2, 1, 3) of these
+# shapes (b = n / 32 blocks): token order (b, j, r / 16, cb, r % 16, c) -> stored (b, r / 16, r % 16, j, cb, c)
+_TO_PAGES = (lambda b: (b, 8, 2, 512), lambda b: (b * 16, 2, 16, 16), lambda b: (b * 2, 8, 16, 32))
+_TO_ROWS = (lambda b: (b * 2, 16, 8, 32), lambda b: (b * 16, 16, 2, 16), lambda b: (b, 2, 8, 512))
+
+
+def _swap12(x: ttnn.Tensor, shape) -> ttnn.Tensor:
+    """permute (0, 2, 1, 3) of ``x`` viewed as ``shape`` (row-major); frees ``x``."""
+    r = ttnn.reshape(x, shape)
+    out = ttnn.permute(r, (0, 2, 1, 3), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if r.buffer_address() != x.buffer_address():
+        ttnn.deallocate(r)
+    ttnn.deallocate(x)
+    return out
+
+
+def kv_reorder(x: ttnn.Tensor, steps) -> ttnn.Tensor:
+    """[1, 1, n, 256] bf16 TILE (n a multiple of 32) -> the same rows through ``steps`` (_TO_PAGES / _TO_ROWS), bf16
+    TILE; frees ``x``. Device only (reshape / permute)."""
+    n, w = int(x.shape[2]), int(x.shape[3])
+    assert n % 32 == 0 and w == 256, (n, w)
+    t = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(x)
+    for shape in steps:
+        t = _swap12(t, shape(n // 32))
+    r = ttnn.reshape(t, (1, 1, n, w))
+    out = ttnn.to_layout(r, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if r.buffer_address() != t.buffer_address():
+        ttnn.deallocate(r)
+    ttnn.deallocate(t)
+    return out
 
 
 class TtDsaAttention:
@@ -122,10 +157,11 @@ class TtDsaAttention:
         self.key, self.value = self._upload(key, self.k_mc, self.key), self._upload(value, self.v_mc, self.value)
 
     def _block_cyclic(self, rows: torch.Tensor, length: int, width: int) -> torch.Tensor:
+        """Token rows [0, length) -> the stored cache (block-cyclic, each 32-row block in decode's page view)."""
         host = torch.zeros(self.slots, 1, self.sp, self.local, width)
         valid = self.pos < length
         host[self.slot, 0][valid] = rows[:length].float()[self.pos[valid]]
-        return host.reshape(self.slots, 1, self.sp * self.local, width)
+        return kv_page_view(host).reshape(self.slots, 1, self.sp * self.local, width)
 
     def reset(self) -> None:
         self._set(
@@ -147,7 +183,7 @@ class TtDsaAttention:
         width = t.shape[-1] // self.tp
         t = t[self.slot, 0].float().reshape(self.sp, self.local, self.tp, width)[:, :, 0]
         out = torch.zeros(int(self.pos.max()) + 1, width)
-        out[self.pos.flatten()] = t.reshape(-1, width)
+        out[self.pos.flatten()] = kv_row_view(t).reshape(-1, width)
         return out[:length]
 
     # ---------------------------------------------------------------- forward
@@ -158,6 +194,7 @@ class TtDsaAttention:
             ym = ttnn.multiply(y, valid, memory_config=dram)
             ttnn.deallocate(y)
             y = ym
+        y = kv_reorder(y, _TO_PAGES)  # decode's page view: tile column j = tokens 4 j .. 4 j + 3
         yb = ttnn.typecast(y, ttnn.bfloat8_b, memory_config=dram)  # the op needs the cache's dtype
         ttnn.deallocate(y)
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -170,7 +207,7 @@ class TtDsaAttention:
         mine = ttnn.slice(cache, [self.slot, 0, 0, 0], [self.slot + 1, 1, n, width], memory_config=dram)
         out = ttnn.typecast(mine, ttnn.bfloat16, memory_config=dram)
         ttnn.deallocate(mine)
-        return out
+        return kv_reorder(out, _TO_ROWS)  # back to token order
 
     def __call__(self, x: ttnn.Tensor, top: ttnn.Tensor, start: int, actual_end: int | None = None) -> ttnn.Tensor:
         """x [1, 1, blk, H] bf16 (the SP row's positions of the chunk at ``start``), top [1, 1, 160, topk] uint32

@@ -394,3 +394,24 @@
 - The workspace started clean at 07f54ac0. On that tree the K.1 gate failed with "table: 5 configs, want 19". I
   re-applied `$BRINGUP_DIR/jobs/K.1/attempt-4.patch` with no code changes (same code as attempt 2).
 - `bfw job check --task K.1 --gate-only` → PASS (220 s). L.last with the patch → PASS.
+
+## K.1 job-attempt 6 (contract): record data in decode's layout (guidance update 4)
+- Table geometry unchanged (19 configs, addresses, strides, extents). Only record contents changed.
+- K / V: `tt/dsa_attention.py` writes each 32-token block in decode's page view (`kv_reorder(y, _TO_PAGES)`: three
+  4D row-major permutes on the device before the bfp8 typecast and update_padded_kv_cache), so tile column j of the
+  record = the 1088 B page of tokens 4 j .. 4 j + 3, one face per token. `_prefix` undoes it (`_TO_ROWS`) before the
+  [v | k] table. Host boundaries: `_block_cyclic` applies `kv_layout.kv_page_view`, `cache_to_torch` applies
+  `kv_row_view`, so state.to_torch stays in token order. index_key unchanged.
+- gdp_s: `TtGdpState.export` permutes S [nh, 64, 128] bf16 RM into TILE order (two 4D permutes) before the copies:
+  page = decode's tilize_head bytes.
+- gdp_conv: export pages are now [nh x 11, 1, 192], page lh x 11 + x = conv record x of local head lh
+  (`_conv_part` per q / k / v slice, concat); table record r = g x 11 + x sits on TP column r / 110, page r % 110
+  (`KvLayout.snapshot_record`). `GdpGeometry.record_channels` ports decode's conv_record_channels.
+- Decoders: `decode_gdp_state` untiles (`untile_heads`), `decode_conv_state` uses record_channels, adapter
+  read-back decodes K / V with `decode_kv_page` ([4, 256] per page). `export_to_torch` uses the same decoders.
+- Host test test_decode_layout.py: 11 passed. Re-run: `bfw job check --task K.1 --gate-only`.
+- Gate: `bfw job check --task K.1 --gate-only` PASS (247 s), first run. contract_checks_failed 0, acks_early 0,
+  layout_failures 0; producer KV PCC key 0.99988 / value 0.99993 / index_key 0.99999. Runner test (tt-d-gen engine
+  feeder @ 50af33e3acd): K / V PCC >= 0.999936, min token PCC 0.9999, decode_ref S / conv and snapshot_state >=
+  0.999775, copies and replicas equal, byte-identical across slots over [0, 5088). L.last gate on this change: PASS
+  (layer PCC >= 0.99995, state 0.999856).
