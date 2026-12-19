@@ -561,9 +561,6 @@ FlatRoutedExpertPlan make_plan(
     TT_FATAL(
         p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles,
         "flat_routed_expert: sub-block split");
-    const uint32_t sub_block_rows = p.row_tiles_per_sub_block * TILE_HEIGHT;
-    const uint32_t m_pad = (p.max_tokens_per_expert + sub_block_rows - 1) / sub_block_rows * sub_block_rows;
-    p.helper_relays_per_primary = 1;
     p.relay_landing_slots = kRelayLandingSlots;
     // pinning needs the gate/up ring's two whole-expert regions (the pinned expert's and a cycling one); a stream ring
     // (not whole experts) only runs the plain order
@@ -711,8 +708,6 @@ FlatRoutedExpertPlan make_plan(
     uint32_t ND = p.down_cores.size();
     const uint32_t n_slots = p.dram_banks;  // (weight slot r: bank r)
     p.gate_up_weight_slots = n_slots;
-    p.sub_blocks_per_expert = m_pad / sub_block_rows;
-    p.sub_blocks_per_chip = p.experts_per_chip * p.sub_blocks_per_expert;
     p.gate_up_k_blocks = p.hidden_tiles / kKBlk;
     p.weight_block_tiles = kKBlk * p.gate_up_weight_tiles_per_row;
     p.column_groups_per_weight_slot = p.column_groups / p.gate_up_weight_slots;
@@ -952,7 +947,6 @@ FlatRoutedExpertPlan make_plan(
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;
-    p.relay_stride = 1 + p.helper_relays_per_primary;
     p.gate_up_weight_region_bytes = p.experts_per_chip * p.gate_up_k_blocks * p.column_groups_per_weight_slot *
                                     p.weight_block_tiles * p.weight_tile_bytes;
     // The down cores' bank patterns (the layout: FlatRoutedExpertPlan::down_bank_pattern). Each core reads from the

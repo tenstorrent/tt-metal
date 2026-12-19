@@ -67,8 +67,7 @@ void kernel_main() {
         cb_push_back(rm_cb, gathered_tiles * n);
         retired += n;
     };
-    uint32_t stride = moe_block_args::arg(1), soff = moe_block_args::arg(2);
-    uint32_t g = 0;  // super-block index in stream order
+    const uint32_t stride = moe_block_args::arg(1), first = moe_block_args::arg(2);
     // The tilizer consumes this relay's super-block count and optional segment selector.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
@@ -77,25 +76,24 @@ void kernel_main() {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
         cb_reserve_back(meta_cb, 1);
         auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(meta_cb));
-        meta[0] = tot > soff ? (tot - soff + stride - 1) / stride : 0;
+        meta[0] = tot > first ? (tot - first + stride - 1) / stride : 0;
         if constexpr (packed && sbt < rows::kColumns) {
             // The unpacker needs the segment number to select the correct half.
-            meta[1] = soff;
+            meta[1] = first;
             meta[2] = stride;
         }
         cb_push_back(meta_cb, 1);
     }
+    // Carry the next assigned super-block across sub-blocks and expert boundaries.
+    // When nsb is odd, the two helpers alternate which one starts each sub-block.
+    uint32_t j = first;
     for (uint32_t a = 0; a < schedule.entries; ++a) {
         const uint32_t off = schedule.first_row[a], count = schedule.tokens[a];
         const uint32_t subs = (count + xr * 32 - 1) / (xr * 32);
         for (uint32_t s = 0; s < subs; ++s) {
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
             if constexpr (flat_options::x_indexed) {
-                bool mine = false;  // does this relay take any of the sub-block's super-blocks
-                for (uint32_t j = 0; j < nsb && !mine; ++j) {
-                    mine = (g + j) % stride == soff;
-                }
-                if (mine) {
+                if (j < nsb) {
                     const uint32_t rows = count - s * xr * 32 < xr * 32 ? count - s * xr * 32 : xr * 32;
                     // whole 32-row groups: the region is padded to 32 rows, so the read stays inside it
                     if constexpr (pipeline) {
@@ -111,10 +109,7 @@ void kernel_main() {
                     }
                 }
             }
-            for (uint32_t j = 0; j < nsb; ++j, ++g) {
-                if (g % stride != soff) {
-                    continue;
-                }
+            for (; j < nsb; j += stride) {
                 for (uint32_t m = 0; m < xr; ++m) {
                     if (issued % step == 0) {
                         if (issued - retired == depth * step) {
@@ -195,6 +190,7 @@ void kernel_main() {
                     }
                 }
             }
+            j -= nsb;
         }
     }
     while (retired < issued) {

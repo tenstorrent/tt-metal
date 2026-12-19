@@ -143,7 +143,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         return static_cast<uint32_t>((q.x << 16) | q.y);
     };
     const uint32_t E = p.experts_per_chip, MT = p.row_tiles_per_sub_block, NP = p.gate_up_pairs_per_core,
-                   V = p.sub_blocks_per_chip, It = p.intermediate_tiles, Ht = p.hidden_tiles;
+                   It = p.intermediate_tiles, Ht = p.hidden_tiles;
     const uint32_t w_tile = p.weight_tile_bytes, banks = p.dram_banks, NR = p.gate_up_rectangles.size();
     const uint32_t n_slots = p.gate_up_weight_slots, ngu = p.gate_up_cores.size(), ND = p.down_cores.size();
     TT_FATAL(
@@ -470,14 +470,6 @@ FlatProgramHandles add_flat_routed_expert_program(
     constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1, META_CB = 6;
     const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
     // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
-    auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };
-    auto rl_sb = [&](uint32_t idx) {
-        uint32_t n = 0;
-        for (uint32_t g = 0; g < V * p.super_blocks; ++g) {
-            n += g % p.relay_stride == rl_off(idx);
-        }
-        return n;
-    };
     {
         // indexed mode: the token index address is the relay reader's last runtime arg (after dyn)
         const bool indexed = t.token_index.has_value();
@@ -547,14 +539,6 @@ FlatProgramHandles add_flat_routed_expert_program(
         for (uint32_t idx = 0; idx < p.relay_cores.size(); ++idx) {
             const CoreCoord rl = p.relay_cores[idx];
             const uint32_t k = idx % NR;
-            if (idx >= NR) {  // helper k: the super-blocks g % 2 == k of the whole stream
-                Args xr;
-                xr.a(FlatAddr::X).lit(NR).lit(k).cat(dyn);
-                if (indexed) {
-                    xr.a(FlatAddr::TokenIndex);
-                }
-                add_rt(k_x_reader, rl, xr);
-            }
             if (idx < NR) {
                 // the snake head and its freed word, helper 0's xy, the landing rings, their slots, helper 1's xy
                 // (rectangle 0's first - helper k's ring k), then the expert_schedule.hpp args
@@ -569,15 +553,21 @@ FlatProgramHandles add_flat_routed_expert_program(
                 xm.cat(dyn);
                 add_rt(k_x_injectors[idx], rl, xm);
             } else {
+                // Helper k reads every NR-th super-block and delivers it to ring k on both primaries.
+                Args xr;
+                xr.a(FlatAddr::X).lit(NR).lit(k).cat(dyn);
+                if (indexed) {
+                    xr.a(FlatAddr::TokenIndex);
+                }
+                add_rt(k_x_reader, rl, xr);
+
                 Args hl;
-                hl.lit(pk(p.relay_cores[0]))  // (primary 0 first, ring k on both primaries)
+                hl.lit(pk(p.relay_cores[0]))
                     .a(FlatAddr::Arena, p.relay_landing_offset + k * p.relay_landing_slots * sbb)
-                    .lit(rl_sb(idx))
-                    .lit(1)
-                    .lit(0)
+                    .lit(pk(p.relay_cores[1]))
+                    .lit(NR)
+                    .lit(k)
                     .cat(dyn);
-                hl.lit(NR).lit(k);             // (x_injector_helper_writer.cpp: every NR-th super-block from k)
-                hl.lit(pk(p.relay_cores[1]));  // (the second primary)
                 add_rt(k_x_helpers[k], rl, hl);
             }
         }

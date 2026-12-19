@@ -72,11 +72,9 @@ struct FlatRoutedExpertPlan {
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
     uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
-    bool gate_up_row_passes = false;     // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
-    uint32_t sub_blocks_per_expert = 1;  // the capacity's sub-blocks (m rounded up to whole sub-blocks)
-    uint32_t sub_blocks_per_chip = 1;    // experts_per_chip x sub_blocks_per_expert
-    uint32_t gate_up_k_blocks = 1;       // K-blocks (kKBlk tiles) over H
-    uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
+    bool gate_up_row_passes = false;  // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
+    uint32_t gate_up_k_blocks = 1;    // K-blocks (kKBlk tiles) over H
+    uint32_t weight_block_tiles = 1;  // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
     // the gate/up weight ring in K-blocks: 2 expert slices where they fit, else the largest of 1.75 / 1.5 / 1.25 / 1
@@ -102,9 +100,7 @@ struct FlatRoutedExpertPlan {
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
     // ---- the x relays
-    uint32_t helper_relays_per_primary = 1;
     uint32_t relay_landing_slots = 3;   // super-block slots in a primary relay's landing rings
-    uint32_t relay_stride = 2;          // super-blocks rotate over the relays: 1 + helper_relays_per_primary
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
