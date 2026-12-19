@@ -362,10 +362,23 @@ public:
     void wait() {
         // Longer than a fan-out to parked workers takes to drain, so the joining thread rarely parks.
         constexpr auto JOIN_SPIN = std::chrono::microseconds(50);
-        const auto deadline = std::chrono::steady_clock::now() + JOIN_SPIN;
+        // Each worker is pinned to one CPU and the joining thread is not, so when the workers take most of the CPUs
+        // the joiner may run on, it can share a CPU with a worker whose task it is waiting for. Spinning there keeps
+        // that worker off its CPU until the spin ends. So spin purely for YIELD_AFTER, which covers joins that finish
+        // at once, then yield about every YIELD_EVERY to let such a worker run.
+        constexpr auto YIELD_AFTER = std::chrono::microseconds(2);
+        constexpr auto YIELD_EVERY = std::chrono::microseconds(1);
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + JOIN_SPIN;
+        auto next_yield = start + YIELD_AFTER;
         while (pending_.load(std::memory_order_acquire) != 0) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
                 break;
+            }
+            if (now >= next_yield) {
+                sched_yield();
+                next_yield = now + YIELD_EVERY;
             }
             ttsl::pause();
         }
