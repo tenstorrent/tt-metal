@@ -2,6 +2,7 @@
 """Device token slots to three identical wide-residual streams."""
 
 import math
+import os
 from pathlib import Path
 
 import ttnn
@@ -73,6 +74,7 @@ class Embedding:
                 kernel_source=str(HERE / "lookup.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=ct,
+                defines=[("NEMO_DECODE_CLOCK", "1")] if os.getenv("NEMO_DECODE_CLOCK") else [],
                 runtime_args=args(self.core, [*rt, rank, sems[1], *weights, *workers]),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1

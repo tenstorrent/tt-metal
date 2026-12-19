@@ -228,6 +228,41 @@ class GeneratorTest(unittest.TestCase):
                 sampling=SimpleNamespace(min_p=None),
             )
 
+    def test_decode_time_padding(self):
+        from io import StringIO
+
+        from ..serving.decode_clock import observe
+
+        model, gen, runtime, backend = engine(4)
+        stamp = model.decode_clock = StringIO()
+        table = torch.tensor([[3, 0, 0]])
+        first = prefill(model, torch.arange(31).reshape(1, -1), table, slots=[3]).argmax(-1)
+        output = decode(model, first, [31], table, remap=[3, 1, 2, 0])
+        origin = output.clock[1]
+        data = output.data.flatten()
+        expected = data[:1].clone()
+        data[24:30] = torch.tensor([0x4E454D4F, -2, 1, 1, 5, -6])
+        handles, events = model.read_decode_output(output, True)
+        self.assertEqual(len(events), 1)
+        data.zero_()
+        got = model.process_decode_output_host(handles, True)
+        self.assertEqual(got.shape, (1, 1))
+        self.assertEqual(got.item(), expected.item())
+        self.assertEqual(stamp.getvalue(), f"{origin} 1 4294967294 5\n")
+        for word in range(24, 30):
+            broken = handles.data.clone().flatten()
+            broken[word] ^= 1
+            with self.assertRaises(ValueError):
+                observe(stamp, origin, 1, broken)
+        with self.assertRaises(ValueError):
+            observe(stamp, origin, 2, handles.data)
+        for batch in (1, 2, 4, 8, 16):
+            words = handles.data.clone().flatten()
+            words[26] = batch
+            observe(stamp, origin, batch, words)
+            if batch > 2:
+                observe(stamp, origin, batch - 1, words)
+
     def test_trace_ownership_and_page_only(self):
         model, gen, runtime, backend = engine(4)
         table = torch.tensor([[3, 0, 0]])

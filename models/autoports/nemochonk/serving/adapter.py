@@ -4,6 +4,7 @@
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -301,6 +302,8 @@ class NemoChonkForCausalLM:
         self.buckets = tuple(b for b in (1, 2, 4, 8) if b < capacity) + (capacity,)
         self.stats = open(os.environ["NEMO_STATS"], "a", buffering=1) if os.getenv("NEMO_STATS") else None
 
+        self.decode_clock = open(path, "a", buffering=1) if (path := os.getenv("NEMO_DECODE_CLOCK")) else None
+
     def _record(self, start, **data):
         if self.stats:
             print(json.dumps({"start_ns": start, "end_ns": time.time_ns(), **data}), file=self.stats)
@@ -543,6 +546,8 @@ class NemoChonkForCausalLM:
             **({"seeded_plan": seeded_plan} if seeded_plan is not None else {}),
         )
         detail = {}
+        if self.decode_clock and sampling_params is not None:
+            output = replace(output, clock=(self.decode_clock, start))
         if self.stats and hasattr(self.generator, "active"):
             # Plugin tensors can be stale under async decode. The model
             # advances only active physical lanes, after each submission.
@@ -596,4 +601,6 @@ class NemoChonkForCausalLM:
                 del vllm_tt_plugin.prefix_hit_clip
         if self.stats:
             self.stats.close()
+        if self.decode_clock:
+            self.decode_clock.close()
         self.generator.release_persistent_capture()

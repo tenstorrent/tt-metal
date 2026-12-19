@@ -278,6 +278,11 @@ def interleave_options(parser):
     )
 
     parser.add_argument(
+        "--decode-clock",
+        action=argparse.BooleanOptionalAction,
+        help="Record device cycles alongside --stats on sampled HTTP steps",
+    )
+    parser.add_argument(
         "--finish-burst",
         action=argparse.BooleanOptionalAction,
         help="Let one response finish using its budget across remaining chunks of an in-progress prompt",
@@ -504,6 +509,8 @@ def options(argv=None):
         parser.error("--coalesce-ms must be in [0,20]")
     if args.coalesce_ms and (not args.pack_prefill or args.chunk < args.pack_prefill * 128):
         parser.error("--coalesce-ms needs short prompt packing and room for a complete packed batch")
+    if args.decode_clock and args.standin:
+        parser.error("--decode-clock needs the hardware model")
     if args.finish_burst and not (
         args.coalesce_ms and args.chunk == 4096 and args.interleave and args.interleave[0] == 1
     ):
@@ -636,6 +643,8 @@ def weight_environment(args):
 
 
 def command(args, directory):
+    if args.decode_clock and not args.stats:
+        raise ValueError("--decode-clock requires the HTTP step log (--stats)")
     model = args.path.resolve()
     for file in ("params.json", "tekken.json"):
         if not (model / file).is_file():
@@ -680,6 +689,7 @@ def command(args, directory):
         "NEMO_PREFIX_AUDIT": str(args.audit_prefix_pages.resolve()) if args.audit_prefix_pages else "",
         "NEMO_PREFIX_GENERATED": str(int(args.prefix_generated)),
         "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",
+        "NEMO_DECODE_CLOCK": str(args.stats.resolve()) + ".cycles" if args.decode_clock else "",
         "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
     }
     if args.prefill_4096:

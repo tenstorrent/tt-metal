@@ -2,6 +2,7 @@
 """One TP4 mesh program for full-vocabulary min_p sampling and token feedback."""
 
 import math
+import os
 from pathlib import Path
 
 import torch
@@ -205,7 +206,7 @@ class Sampler:
                         ],
                     )
                 ],
-                defines=rotate,
+                defines=rotate + ([("NEMO_DECODE_CLOCK", "1")] if os.getenv("NEMO_DECODE_CLOCK") else []),
             )
             sender = _kernel("send.cpp", self.root, [], [(self.reducer, [work, rank, *self.xy, *sems])], sender=True)
             program = ttnn.ProgramDescriptor(

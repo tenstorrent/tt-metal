@@ -97,6 +97,12 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
     }
+#ifdef NEMO_DECODE_CLOCK
+    static_assert(batch <= 16);
+    const uint32_t end = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    at(tokens)[28] = end;
+    at(tokens)[29] = ~end;
+#endif
     noc_async_write(work + tokens, token.get_noc_addr(0), 128);
     noc_async_write(work + positions, pos.get_noc_addr(0), 128);
     noc_async_write_barrier();

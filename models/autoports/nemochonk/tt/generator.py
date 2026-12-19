@@ -33,6 +33,7 @@ class _Output:
     samples: tuple = ()
     draw: object = None
     destination: torch.Tensor | None = None
+    clock: tuple | None = None
 
 
 def _vector(values, fill=0):
@@ -488,7 +489,7 @@ class Generator:
         if output.draw is not None:
             draw, draw_events = self.runtime.read(output.draw, tokens=True, asynchronous=async_read)
         data, events = self.runtime.read(output.data, tokens=output.tokens, asynchronous=async_read)
-        return _Output(data, output.count, output.tokens, output.samples, draw, output.destination), [
+        return _Output(data, output.count, output.tokens, output.samples, draw, output.destination, output.clock), [
             *draw_events,
             *events,
         ]
@@ -496,7 +497,16 @@ class Generator:
     def process_decode_output_host(self, handles, is_tokens):
         if handles.tokens != is_tokens:
             raise ValueError("Output kind does not match the decode submission")
-        result = self.runtime.to_host(handles.data, tokens=is_tokens, count=handles.count)
+        if handles.clock:
+            from ..serving.decode_clock import observe
+
+            if not is_tokens:
+                raise RuntimeError("Only device token reads can carry a hardware interval")
+            words = self.runtime.to_host(handles.data, tokens=True, count=32)
+            observe(*handles.clock, handles.count, words)
+            result = words[: handles.count]
+        else:
+            result = self.runtime.to_host(handles.data, tokens=is_tokens, count=handles.count)
         if handles.draw is not None:
             selected = self.runtime.to_host(handles.draw, tokens=True, count=handles.count)
             handles.destination.copy_(selected.reshape(-1))
