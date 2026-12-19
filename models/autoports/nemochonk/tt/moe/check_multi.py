@@ -657,6 +657,25 @@ def main():
                                 dict(depth=depth, pipeline=pipeline, reuse=reuse, striped=striped),
                                 startup=True,
                             )
+                            if a.transfer_sweep:
+                                # Production uses the full idle-row bypass. Validate both
+                                # activation-release counters even when no terms are sent.
+                                original_idle = model.batch_idle
+                                try:
+                                    model.batch_idle = 2
+                                    print("transfer bypass", transfer, flush=True)
+                                    padded_check(
+                                        model,
+                                        b,
+                                        args,
+                                        pos,
+                                        view,
+                                        dict(depth=depth, pipeline=pipeline, reuse=reuse, striped=striped),
+                                        startup=True,
+                                        idle=True,
+                                    )
+                                finally:
+                                    model.batch_idle = original_idle
             # Drop both replay closures before allocating the next layer's
             # goldens. They retain sharded inputs even after trace release.
             del op, other, args, view, old, res, model

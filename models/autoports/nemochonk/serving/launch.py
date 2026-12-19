@@ -71,6 +71,12 @@ def interleave_options(parser):
         help="Use the full precision reciprocal in the selected wide residual reads",
     )
     parser.add_argument(
+        "--batch-transfer",
+        type=int,
+        choices=(1, 2, 4, 6, 8, 10, 12, 14),
+        help="B16 expert transfers. Add 2 for half-row activation release, 4 for shared down and 8 for expansion. Use 1 for distributed release only.",
+    )
+    parser.add_argument(
         "--batch-idle",
         type=int,
         choices=(1, 2),
@@ -609,6 +615,18 @@ def options(argv=None):
         args.batch_route = args.extended_route
     if args.gdp_short and not args.short_projection:
         parser.error("--gdp-short requires --short-projection")
+    if args.batch_transfer and not (
+        args.batch_route == "both14"
+        and args.batch_shared_depth == 3
+        and args.dual
+        and args.stripe_decode
+        and args.deep_experts
+        and args.early_tp
+        and args.users == 16
+    ):
+        parser.error(
+            "--batch-transfer needs B16 both14 routing, shared depth 3, early TP and striped split deep experts"
+        )
     if args.batch_idle and not (
         args.batch_route and args.dual and args.stripe_decode and args.deep_experts and args.early_tp
     ):
@@ -803,6 +821,7 @@ def weight_environment(args):
         NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
+        NEMO_BATCH_TRANSFER=str(getattr(args, "batch_transfer", None) or 0),
         NEMO_BATCH_IDLE=str(getattr(args, "batch_idle", None) or 0),
         NEMO_GDP_SHORT=getattr(args, "gdp_short", None) or "control",
         NEMO_SAMPLE_REGION=str(getattr(args, "sample_region", None) or 0),

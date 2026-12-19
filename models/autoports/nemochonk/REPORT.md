@@ -1,4 +1,4 @@
-Current item: Compare projection return and expert transfer controls at B16 | Started 2026-12-19T15:09:00Z | Next: Test 7680-page prefill across the 32K transition | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
+Current item: Measure 7680-page rolling projections at six prefill boundaries | Started 2026-12-19T15:13:59Z | Next: Check ordered selection and six fixed accuracy teachers | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2701,3 +2701,22 @@ Horizon verifier. Estimate .05 host h and .04 actual for implementation and test
 1797692736 (.0397 h), T2048 across 28 experts at five trials. First and last 154.9078/154.8875 ms. medium_replica 117.8289 ms (37.07 ms saved vs 32.54 forecast), medium_after 118.2328, medium_lead 118.4334, medium_plan 123.6690. All layer outputs matched exactly. Replica wins 21/28 vs lead with a .6045 ms total advantage. Use replica at 2048 in C8r and retain lead for T1024. All five modified dry runs passed and every million-profile model environment variable agrees between HTTP and decode. Remaining validation includes same logits and HTTP results with these settings. Integration .009 host h.
 
 0aef6bf7b36. B16 index isolated checks planned with and without ordered ID readback across P32768/4096/2048/511, a mixed inactive control, then all eight schedules and unmarked feedback and forward against the norm_joined routes.
+
+### B16 activation transfer and shared projections
+
+1797692879, b2d8499b03f, .0914 h vs .07–.13 h estimated. Unmarked 5×8 steps C32768, 13.6832 ms sampled DRAM. 20/20 matched 179200 earlier route IDs per replay, 18/18 paired comparisons of all 32 token slots, 4194304 logits and 179200 routes exact. Saved .3333 ms sampled with halves and shared expansion vs .329 ms expected from 1797687036. Forward likewise saves .4175. Benchmark used startup 3, stage 1, return 15, shared depth 3, physical B16 and full idle row execution.
+
+| Schedule | Forward ms | Feedback ms | Feedback saving µs vs midpoint |
+|---|---:|---:|---:|
+| First | 16.1760 | 19.6832 | −3.5 |
+| Distributed | 16.1091 | 19.5899 | 89.8 |
+| Half rows | 15.8677 | 19.3931 | 286.6 |
+| Down | 16.1035 | 19.6398 | 39.9 |
+| Expansion | 16.0648 | 19.6125 | 67.2 |
+| Both | 16.1894 | 19.6966 | −16.9 |
+| Down and halves | 15.7970 | 19.3723 | 307.4 |
+| Expansion and halves | 15.7603 | 19.3464 | 333.3 |
+| Both and halves | 15.8651 | 19.4316 | 248.1 |
+| Repeat | 16.1796 | 19.6761 | 3.6 |
+
+C9. 70.727% isolated for mask 10. Expect up to 1.7% gain on B16 decode, no gain for B1. Validate with full bypass on inactive rows. Extend the layer sweep with 14 mask checks at each deep setting in addition to all existing patterns. Include inactive rows at the start, inside the batch and at the end. Require exact active IDs, gate weights and four-rank output, zero inactive route entries and finite activations. Both counters for a skipped row still advance when no terms are emitted. Test all eight integrated alternatives on the C8r worker, then HTTP with mask 10. 451+8 CPU checks passed, release parser and driver pass all flags through to the worker. C9 dry run differs from C7 in mask 10 and the 2048-row choice. Estimate .04 host h, actual .036, .025/.095/.07 board h for the three tests.

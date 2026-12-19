@@ -176,6 +176,30 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
 
+    def test_batch_transfer(self):
+        for profile in (CONVERSATION, EXTENDED, release.STANDARD):
+            base = profile.server(candidate=True)
+            self.assertEqual(launch.weight_environment(launch.options(base))["NEMO_BATCH_TRANSFER"], "0")
+            for transfer in ("1", "2", "4", "6", "8", "10", "12", "14"):
+                opt = launch.options(base + ["--batch-transfer", transfer])
+                args = flags(opt) + feature_flags(opt)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                worker = launch.weight_environment(launch.options(args))
+                self.assertEqual(worker["NEMO_BATCH_TRANSFER"], transfer)
+                self.assertEqual(worker["NEMO_BATCH_IDLE"], "2")
+        standard = release.STANDARD.server(candidate=True)
+        for base, mode in (
+            (standard, "3"),
+            (standard, "15"),
+            (MILLION.server(candidate=True), "2"),
+            (release.STANDARD.server(), "2"),
+            (["both" if v == "both14" else v for v in standard], "6"),
+            ([v for v in standard if v != "--deep-experts"], "2"),
+        ):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(base + ["--batch-transfer", mode])
+
     def test_inactive_rows_and_short_gdp(self):
         for profile in (CONVERSATION, EXTENDED, release.STANDARD, MILLION):
             basic = profile.server()

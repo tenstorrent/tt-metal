@@ -136,6 +136,7 @@ def configure_weights():
         from ..tt.attention import Attention
 
         MoE.route_stage = int(os.getenv("NEMO_BATCH_STAGE", "0"))
+        MoE.batch_transfer = int(os.getenv("NEMO_BATCH_TRANSFER", "0"))
         MoE.batch_idle = int(os.getenv("NEMO_BATCH_IDLE", "0"))
         MoE.batch_startup = int(os.getenv("NEMO_BATCH_STARTUP", "0"))
         schedule = os.getenv("NEMO_INDEX_OVERLAP")
