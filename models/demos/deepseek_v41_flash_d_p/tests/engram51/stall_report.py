@@ -47,6 +47,7 @@ def reduce_log(path: Path):
         if x["kind"] == "mode":
             assert not samples
             mode = x["mode"]
+            trial = x.get("trial", mode)
         if x["kind"] == "waits":
             timers.append(waits(x["metrics"]))
         if x["kind"] == "phases":
@@ -67,7 +68,7 @@ def reduce_log(path: Path):
             }
             runs.append(
                 dict(
-                    mode=mode,
+                    mode=trial,
                     rows_checked=x["rows"],
                     critical_mean_us=slow.mean(axis=0).round(3).tolist(),
                     samples_us={k: v.round(3).tolist() for k, v in metrics.items()},

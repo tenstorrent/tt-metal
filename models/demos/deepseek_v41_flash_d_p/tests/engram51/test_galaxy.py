@@ -98,6 +98,16 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
+    if os.getenv("ENGRAM51_TUNE"):
+        from .tune import tune
+
+        assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
+        for trial in os.environ["ENGRAM51_TUNE"].split(","):
+            with monkeypatch.context() as patch:
+                tune(trial, patch)
+                emit("mode", mode="real", trial=trial)
+                exercise(mesh, h, tables, load, "direct_flow", "real")
+        return
     if os.getenv("ENGRAM51_STALLS"):
         from .stalls import FOLLOW, MODES, configure
 
