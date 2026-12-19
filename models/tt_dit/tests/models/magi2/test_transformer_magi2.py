@@ -41,7 +41,7 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     qkv_heads_norm_rope,
     swiglu7,
 )
-from models.tt_dit.models.transformers.magi2.mhc_boundary import mhc_boundary, mhc_compact, mhc_sinkhorn
+from models.tt_dit.models.transformers.magi2.mhc_boundary import mhc_boundary, mhc_compact, mhc_row_codes, mhc_sinkhorn
 from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from models.tt_dit.models.transformers.magi2.mhc_stats import (
     coef_consts,
@@ -881,12 +881,12 @@ def _boundary_case(mesh_device, gen, t, nm):
             modality[a:b] = m % 3
         masks = [put((modality == m).float().view(t, 1), ttnn.float32) for m in range(3)]
     return SimpleNamespace(n=n, c=c, sk=sk, consts=consts, xs=xs, ys=ys, res=res, hps=hps, phi=phi, norm=norm,
-                           masks=masks)  # fmt: skip
+                           masks=masks, codes=mhc_row_codes(masks) if masks else None)  # fmt: skip
 
 
 def _boundary(b):
     hc = mhc_compact(b.res, b.hps, post_off=b.n)
-    s_new, hp, hr, xn, hc2 = mhc_boundary(b.xs, hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.masks,
+    s_new, hp, hr, xn, hc2 = mhc_boundary(b.xs, hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.codes,
                                           inv_dim=1.0 / b.c, eps=b.norm.eps)  # fmt: skip
     return s_new, hp, hr, xn, mhc_sinkhorn(hr, b.sk, hc2), hc2
 
@@ -982,9 +982,9 @@ def test_mhc_speed(mesh_device):
         bc = _boundary_case(mesh_device, gen, t, nm)
         bc.hc = mhc_compact(bc.res, bc.hps, post_off=n)
         cases[f"boundary nm={nm}"] = lambda bc=bc: mhc_boundary(
-            bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks, inv_dim=1.0 / c,
+            bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes, inv_dim=1.0 / c,
             eps=bc.norm.eps)
-    hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks,
+    hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes,
                                 inv_dim=1.0 / c, eps=bc.norm.eps)[2::2]  # fmt: skip
     cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk, hc_sk)]
     cases["compact op"] = lambda: [mhc_compact(bc.res, bc.hps, post_off=n)]

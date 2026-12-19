@@ -11,8 +11,8 @@
 //   M(i - 2)  waits for the row's compact h_pre tile from its leader (ring slot (i - 2) % 3 of CB_HPRE, sem HP),
 //             copies it into CB_PCOL.
 //   S(i - 3)  leader: waits until the CT gathered pre-mix tiles have landed in CB_GX (sem GX), pushes them.
-//   A(i - 4)  waits for the row's rs tile in its CB_RS slot (sem RS), pushes it; the row's modality flag (CB_FLAG)
-//             and per column the weight tile (CB_W) as reader_norm_apply.cpp.
+//   A(i - 4)  waits for the row's rs tile in its CB_RS slot (sem RS), pushes it; the row's modality flag (CB_FLAG,
+//             from the row codes of mhc_row_codes) and per column the weight tile (CB_W) as reader_norm_apply.cpp.
 // Cross-core arrivals are counted by monotonic semaphores (never reset: one launch's counts start at 0); each wait is
 // on work of an earlier iteration of every group core (compute_mhc_boundary.cpp), so the waits cannot cycle.
 
@@ -25,9 +25,6 @@
 #include "row_runs.hpp"
 
 namespace {
-FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
-    return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
-}
 constexpr uint32_t FP = 4096;  // fp32 tile bytes
 // mask / weight scratch slots (fp32 tiles) in CB_MRAW
 constexpr uint32_t S_MASK = 0, S_W = 3, S_ZERO = 6, S_COUNT = 7;
@@ -64,7 +61,7 @@ void kernel_main() {
     constexpr uint32_t cb_w = get_compile_time_arg_val(21);
     constexpr uint32_t cb_mraw = get_compile_time_arg_val(22);
     constexpr uint32_t M = get_compile_time_arg_val(23);    // the norm's modalities (1 without masks)
-    constexpr uint32_t RTM = get_compile_time_arg_val(24);  // row tiles of the masks
+    constexpr uint32_t RTM = get_compile_time_arg_val(24);  // row tiles of the row codes
     constexpr bool has_masks = get_compile_time_arg_val(25) != 0;
     constexpr uint32_t SEM_GP = get_compile_time_arg_val(26);
     constexpr uint32_t SEM_GX = get_compile_time_arg_val(27);
@@ -76,9 +73,7 @@ void kernel_main() {
     constexpr auto phi_args = TensorAccessorArgs<hc_args.next_compile_time_args_offset()>();
     constexpr auto cc_args = TensorAccessorArgs<phi_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<cc_args.next_compile_time_args_offset()>();
-    constexpr auto m0_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
-    constexpr auto m1_args = TensorAccessorArgs<m0_args.next_compile_time_args_offset()>();
-    constexpr auto m2_args = TensorAccessorArgs<m1_args.next_compile_time_args_offset()>();
+    constexpr auto codes_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
     constexpr uint32_t N_COL = N + 1;
     constexpr uint32_t U = 1 + WT;
 
@@ -98,9 +93,7 @@ void kernel_main() {
     const auto s_phi = TensorAccessor(phi_args, phi_addr);
     const auto s_cc = TensorAccessor(cc_args, cc_addr);
     const auto s_wb = TensorAccessor(wb_args, wb_addr);
-    const auto s_m0 = TensorAccessor(m0_args, get_common_arg_val<uint32_t>(6));
-    const auto s_m1 = TensorAccessor(m1_args, get_common_arg_val<uint32_t>(7));
-    const auto s_m2 = TensorAccessor(m2_args, get_common_arg_val<uint32_t>(8));
+    const auto s_codes = TensorAccessor(codes_args, get_common_arg_val<uint32_t>(6));
 
     Noc noc;
     CircularBuffer cbx(cb_x), cby(cb_y), cbcol(cb_col), cbphi(cb_phi), cbcc(cb_cc), cbgp(cb_gp),
@@ -198,25 +191,12 @@ void kernel_main() {
             const uint32_t m = i - 4, slot = m % 3, r = j + m * J;
             uint32_t ucode = 0;  // < M: every row modality ucode; M: no row has a modality; 0xFF: mixed
             if constexpr (has_masks) {
-                const uint32_t rm = r % RTM;
-                noc.async_read(s_m0, cbmraw, FP, {.page_id = rm}, {.offset_bytes = (S_MASK + 0) * FP});
-                if constexpr (M > 1) {
-                    noc.async_read(s_m1, cbmraw, FP, {.page_id = rm}, {.offset_bytes = (S_MASK + 1) * FP});
-                }
-                if constexpr (M > 2) {
-                    noc.async_read(s_m2, cbmraw, FP, {.page_id = rm}, {.offset_bytes = (S_MASK + 2) * FP});
-                }
-                noc.async_read_barrier();
+                // the row tile's modality codes (mhc_row_codes: one uint32 per row)
+                noc_async_read(s_codes.get_noc_addr(r % RTM), mraw + S_MASK * FP, 128);
+                noc_async_read_barrier();
+                volatile tt_l1_ptr uint32_t* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mraw + S_MASK * FP);
                 for (uint32_t t = 0; t < 32; ++t) {
-                    uint8_t cd = M;
-                    for (uint32_t k = 0; k < M; ++k) {
-                        volatile tt_l1_ptr uint32_t* mk =
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mraw + (S_MASK + k) * FP);
-                        if ((mk[tile_word(t, 0)] & 0x7FFFFFFFu) != 0) {
-                            cd = k;
-                        }
-                    }
-                    code[t] = cd;
+                    code[t] = static_cast<uint8_t>(cw[t]);
                 }
                 ucode = code[0];
                 for (uint32_t t = 1; t < 32; ++t) {

@@ -86,13 +86,51 @@ def mhc_compact(h_res: ttnn.Tensor, post: ttnn.Tensor, *, post_off: int, n: int 
     return hc
 
 
+def mhc_row_codes(masks) -> ttnn.Tensor:
+    """The rows' modality codes of M fp32 [1, 1, R, 1] row masks (kernels/dm_mhc_codes.cpp): uint32 row-major [RT, 32],
+    row t of row tile r = the last k with masks[k] nonzero there, M for none (norm_apply's rule)."""
+    masks = list(masks)
+    nm = len(masks)
+    assert nm in (2, 3), nm
+    for m in masks:
+        assert m.dtype == ttnn.float32 and m.layout == ttnn.TILE_LAYOUT and not m.memory_config().is_sharded()
+    rt = masks[0].padded_shape[-2] // TILE
+    assert all(m.padded_shape[-2] == rt * TILE for m in masks)
+    device = masks[0].device()
+    codes = ttnn.allocate_tensor_on_device(ttnn.Shape([rt, TILE]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device,
+                                           masks[0].memory_config())  # fmt: skip
+    mlist = (masks * 3)[:3]
+    key = ("codes", id(device), rt, nm) + tuple(t.memory_config().buffer_type for t in (mlist[0], codes))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)
+        ct = [0, nm]
+        for t in mlist + [codes]:
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        kernels = [ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "dm_mhc_codes.cpp"), core_ranges=cores,
+                                         compile_time_args=ct, runtime_args=ttnn.RuntimeArgs(),
+                                         common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(),
+                                         defines=_work_defines(rt, grid))]  # fmt: skip
+        cbs = [_cb(0, nm + 1, ttnn.float32, F32_TILE, cores)]
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686363 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [t.buffer_address() for t in mlist + [codes]]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op(masks + [codes], program)
+    return codes
+
+
 def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tensor, consts: ttnn.Tensor,
-                 wb: ttnn.Tensor, masks=None, *, inv_dim: float, eps: float, n: int = 4,
+                 wb: ttnn.Tensor, codes: ttnn.Tensor | None = None, *, inv_dim: float, eps: float, n: int = 4,
                  post_off: int = 4) -> tuple[ttnn.Tensor, ...]:  # fmt: skip
     """s [1, 1, R, n*C] bf16, hc [1, 1, R, (n + 1) * 32] bf16 (the finished sublayer's h_res / h_post as compact
     tiles: mhc_compact, or the previous mhc_boundary + mhc_sinkhorn), y [1, 1, R, C] bf16, phi [n*C, W <= 32] fp32
     (the next sublayer's folded projection), consts (coef_consts of the next sublayer), wb [1, 1, 32 * M, C] fp32
-    (its pre-norm's weight, MultiModalityRMSNorm._weight_bcast), masks: M fp32 [.., R, 1] row masks (M > 1) or None;
+    (its pre-norm's weight, MultiModalityRMSNorm._weight_bcast), codes: the rows' modality codes (mhc_row_codes of its
+    M > 1 masks) or None;
     inv_dim / eps: the pre-norm's; post_off: h_post's columns in hp.
     Returns (s' bf16 like s, hp [1, 1, R, W] bf16 (h_pre | h_post), hr [1, 1, R, 32] fp32 (the Sinkhorn logits),
     x [1, 1, R, C] bf16 (the next sublayer's normed input), hc' (the next boundary's compact coefficients: h_post
@@ -100,7 +138,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     for name, t in (("s", s), ("hc", hc), ("y", y)):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, name
         assert not t.memory_config().is_sharded(), name
-    for name, t in (("phi", phi), ("consts", consts), ("wb", wb)) + tuple((f"m{i}", m) for i, m in enumerate(masks or ())):
+    for name, t in (("phi", phi), ("consts", consts), ("wb", wb)):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), name
     sp, pp = list(s.padded_shape), list(phi.padded_shape)
     rp, k = sp[-2], sp[-1]
@@ -110,10 +148,11 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     assert pp[-1] == TILE and n == 4 and post_off % 4 == 0 and post_off + n <= 16, (pp, n, post_off)
     assert consts.padded_shape[-1] == COEF_CONSTS * TILE, consts.padded_shape
     rt, ct = rp // TILE, k // (n * TILE)
-    nm = len(masks) if masks is not None else 0
+    nm = wb.padded_shape[-2] // TILE if codes is not None else 0
     assert list(wb.padded_shape)[-2:] == [TILE * max(nm, 1), k // n] and nm in (0, 2, 3), (wb.padded_shape, nm)
-    mlist = (list(masks) * 3)[:3] if nm else []
-    rtm = mlist[0].padded_shape[-2] // TILE if nm else 1
+    assert codes is None or (codes.dtype == ttnn.uint32 and codes.layout == ttnn.ROW_MAJOR_LAYOUT)
+    mlist = [codes] if nm else []
+    rtm = codes.shape[0] if nm else 1
     assert not nm or rt % rtm == 0, (rt, rtm)
     device = s.device()
     grid = device.compute_with_storage_grid_size()
@@ -122,15 +161,16 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     cc, wt, u = ct // nq, 1, 2
     kc = n * cc
     mem = s.memory_config()
-    alloc = lambda shape, dtype: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device,  # noqa: E731
-                                                                 mem)  # fmt: skip
+    def alloc(shape, dtype):
+        return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, mem)
+
     r = s.shape[-2]
     s_new = alloc(list(s.shape), ttnn.bfloat16)
     hp = alloc([1, 1, r, phi.shape[-1]], ttnn.bfloat16)
     hr = alloc([1, 1, r, TILE], ttnn.float32)
     xn = alloc([1, 1, r, k // n], ttnn.bfloat16)
     hc_next = alloc(_compact_shape(r, n), ttnn.bfloat16)
-    ins = [s, y, hc, phi, consts, wb] + mlist[:nm]
+    ins = [s, y, hc, phi, consts, wb] + mlist
     outs = [s_new, hp, hr, xn, hc_next]
     key = ("boundary", id(device), rt, ct, post_off, nm, rtm, f32_bits(inv_dim), f32_bits(eps)) + tuple(
         t.memory_config().buffer_type for t in ins + outs)  # fmt: skip
@@ -149,7 +189,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         reader_ct = [CB_X, CB_Y, 0, CB_COL, CB_PHI, n, ct, cc, wt, rt, jg, 0, nq, CB_CC, COEF_CONSTS,
                      CB_GP, CB_HPRE, CB_PCOL, CB_GX, CB_RS, CB_FLAG, CB_W, CB_MRAW, max(nm, 1), rtm, int(nm > 0),
                      SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
-        for t in [s, y, hc, phi, consts, wb] + (mlist if nm else [wb] * 3):
+        for t in [s, y, hc, phi, consts, wb] + (mlist if nm else [wb]):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [CB_OUT2, CB_PART, CB_GP, CB_HP, CB_HR, CB_HPRE, CB_XSEND, CB_GX, CB_SS, CB_RB, CB_RSOUT, CB_RS,
                      CB_OUTN, n, ct, cc, wt, rt, jg, nq, SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
@@ -170,7 +210,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_boundary.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 9, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * 7, config=ttnn.ReaderConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_boundary.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0] * 5, config=ttnn.WriterConfigDescriptor(), defines=wd),
@@ -182,7 +222,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         hit = _PROGRAMS[key] = (kernels, cbs, sems, phash)
     kernels, cbs, sems, phash = hit
     kernels[0].common_runtime_args = [t.buffer_address() for t in (s, y, hc, phi, consts, wb)] + [
-        t.buffer_address() for t in (mlist if nm else [wb] * 3)]  # fmt: skip
+        (mlist[0] if nm else wb).buffer_address()]  # fmt: skip
     kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash

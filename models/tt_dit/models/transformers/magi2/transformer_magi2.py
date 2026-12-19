@@ -55,7 +55,7 @@ from .layers_magi2 import (
     text_slots,
     to_bf16,
 )
-from .mhc_boundary import mhc_boundary, mhc_compact, mhc_sinkhorn
+from .mhc_boundary import mhc_boundary, mhc_compact, mhc_row_codes, mhc_sinkhorn
 from .mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from .mhc_stats import PendingStats, coef_consts, mhc_coef, mhc_fincoef, mhc_post_stats, mhc_stats
 from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer, RowChunks
@@ -264,6 +264,20 @@ class PreviewMLP(Module):
         return to_bf16(self.layout.linear_all_reduce(self.down_proj, h, m))
 
 
+_ROW_CODES: list = []  # (masks, codes) of the latest row masks (mhc_boundary's modality codes), a few kept
+
+
+def _row_codes(masks: list) -> ttnn.Tensor:
+    """mhc_row_codes(masks), made once per set of mask tensors."""
+    for ms, codes in _ROW_CODES:
+        if len(ms) == len(masks) and all(a is b for a, b in zip(ms, masks)):
+            return codes
+    codes = mhc_row_codes(masks)
+    _ROW_CODES.insert(0, (list(masks), codes))
+    del _ROW_CODES[4:]
+    return codes
+
+
 class PreviewLayer(Module):
     """`TransformerLayer` with the mHC residual: the hidden state is 4 streams of 3072 (bf16 [1, 1, R, 12288]).
     Before attention and before the MLP: RMSNorm over all 12288 (fp32), a projection to 24 numbers per row, then
@@ -404,9 +418,10 @@ class PreviewLayer(Module):
             nm = nrm.num_modality
             if hc is None:
                 hc = mhc_compact(h_res, hp, post_off=n)
+            codes = _row_codes(list(masks)[:nm]) if nm > 1 else None
             s_new, hp_n, hr, x, hc_n = mhc_boundary(s, hc, y, layer._phi_folded(phi), layer.coef_consts[nxt],
-                                                    nrm._weight_bcast(), list(masks)[:nm] if nm > 1 else None,
-                                                    inv_dim=1.0 / nrm.dim, eps=nrm.eps)  # fmt: skip
+                                                    nrm._weight_bcast(), codes, inv_dim=1.0 / nrm.dim,
+                                                    eps=nrm.eps)  # fmt: skip
             ttnn.deallocate(hc)
             h_res_n = mhc_sinkhorn(hr, layer.sinkhorn[nxt], hc_n)
             ttnn.deallocate(hr)
