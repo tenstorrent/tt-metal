@@ -141,6 +141,21 @@ chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. De
 (COMPLETE bar >= 50%); TTFT 57.0 ms = 1.34x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
 convention; TTFT is the weaker of the two (0.44 of its floor).
 
+During the evals (`evals/accounting.py` on the server log, vLLM's 10-s stats lines and /metrics deltas; all with 0
+preemptions and 0 host-sampled decode steps):
+
+| eval (build) | wall | running requests (mean / max) | tok/s per running request | tok/s total | prompt tokens from the prefix cache | prefill share of wall |
+|---|---|---|---|---|---|---|
+| GPQA-198 (6990f49266a) | 3958 s | 15.3 / 16 | 42.3 | 635 | 0% (no shared prefix) | |
+| tau2, 3 domains (6990f49266a) | 5906 s | 8.7 / 10 | 40.2 | 329 | 90.2% | |
+| swe-short (6990f49266a) | 810 s | 1.5 / 2 | 63.5 | 95 | 92.2% | |
+| tau2, 3 domains, thinking kept (5ddf6fcc40a) | 5786 s | 8.9 / 10 | 38.6 | 322 | 85.1% | |
+| tau2 airline (96b98b62468, counters) | 951 s | 9.0 / 10 | 40.8 | 350 | 83.7% | 14.0% |
+| tau2 telecom, simulator thinking (96b98b62468) | 4019 s | 8.4 / 10 | 38.7 | 324 | 84.8% | 17.3% |
+
+Per running request the evals run at 38-42 tok/s with 9-16 requests (the 16-user bucket's ~21 ms step plus prefill
+chunks between steps) and 63.5 tok/s with 1-2 (swe-short), against 64.6 tok/s at 1 user in the benchmark.
+
 Served decode ms/token at 1 user (15.5-16.3) equals the generator's traced step (15.99 / 16.54 at 4K / 32K): async decode leaves no host gap.
 
 ### 4. Accuracy on the served path vs fp32 (KL nats, top-1)
