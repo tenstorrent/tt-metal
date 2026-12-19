@@ -663,7 +663,7 @@ def _agmm_launch_config(K_local, grid, M_block, N_block, config_override=None):
     unknown = set(o) - _AGMM_OVERRIDE_KEYS
     assert not unknown, f"unknown AGMM config_override keys {sorted(unknown)}"
     num_links = o.get("num_links", 2)
-    grid_x, grid_y = o.get("grid_x", 8), o.get("grid_y", grid[1])
+    grid_x, grid_y = o.get("grid_x", 8), o.get("grid_y", grid[1] if is_blackhole() else min(grid[1], 7))
     cfg = ttnn.MinimalMatmulConfig(
         M_block_size=o.get("M_block", M_block),
         K_block_size=o.get("K_block", agmm_k_block_size(K_local)),

@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Sweep ring SDPA (q_chunk, k_chunk) for the FLUX 3 Klein DiT on a mesh, timing whole warm forwards with random
-weights. Each candidate is applied to every block's attention in one process; candidates whose programs do not fit
-are reported and skipped."""
+weights. Each candidate is applied to the single stage's length (image + KLEIN_TEXT_ROWS) in one process; candidates
+whose programs do not fit are reported and skipped."""
 
 import itertools
 import os
@@ -16,6 +16,7 @@ from loguru import logger
 
 import ttnn
 
+from ....models.transformers.flux3_klein.transformer_block_flux3_klein import WH_RING_SDPA_CHUNKS
 from ....models.transformers.flux3_klein.transformer_flux3_klein import (
     IN_CHANNELS,
     Flux3KleinSequenceLayout,
@@ -24,7 +25,7 @@ from ....models.transformers.flux3_klein.transformer_flux3_klein import (
 )
 from ....parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ....parallel.manager import CCLManager
-from ....pipelines.flux3_klein.packing import image_ids, latent_shape, text_ids
+from ....pipelines.flux3_klein.packing import image_ids, latent_shape, reference_ids, text_ids
 from ....utils import tensor
 from ....utils.test import ring_params_4k
 from .test_transformer_random_flux3_klein import TEXT_ROWS, TEXT_VALID, fill_random, upload_rows
@@ -34,6 +35,9 @@ K_CHUNKS = tuple(int(v) for v in os.environ.get("KLEIN_K", "128,256,512").split(
 # Compute kernel variants as fidelity_dest, e.g. "hifi2_fp32,lofi_bf16"; the model default is hifi2_fp32.
 KERNELS = tuple(os.environ.get("KLEIN_SDPA_KERNELS", "hifi2_fp32").split(","))
 MM_KERNELS = tuple(os.environ.get("KLEIN_MM_KERNELS", "hifi2_fp32").split(","))
+SWEEP_KERNELS = "KLEIN_SDPA_KERNELS" in os.environ or "KLEIN_MM_KERNELS" in os.environ
+# KLEIN_COND_ROWS adds a square reference of that many tokens (4096 = 1 MP, 16384 = 4 MP), to sweep reference lengths.
+COND_ROWS = int(os.environ.get("KLEIN_COND_ROWS", "0"))
 FIDELITIES = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
 
 
@@ -61,8 +65,16 @@ def test_ring_sdpa_sweep(*, mesh_device: ttnn.MeshDevice, size: int) -> None:
 
     sp = transformer.sp_factor
     h, w = latent_shape(size, size)
-    layout = Flux3KleinSequenceLayout(sp, {"image": h * w, "image_cond": 0, "text": TEXT_ROWS}, TEXT_VALID)
-    plan = transformer.prepare_plan(layout, {"image": image_ids(h, w), "text": text_ids(TEXT_ROWS)})
+    layout = Flux3KleinSequenceLayout(sp, {"image": h * w, "image_cond": COND_ROWS, "text": TEXT_ROWS}, TEXT_VALID)
+    ids = {"image": image_ids(h, w), "text": text_ids(TEXT_ROWS)}
+    cond_embedded = None
+    if COND_ROWS:
+        side = int(COND_ROWS**0.5)
+        ids["image_cond"] = reference_ids(side, side, 0)
+        cond_embedded = transformer.embed_image_cond(
+            upload_rows(torch.randn(COND_ROWS, IN_CHANNELS["image_cond"]), mesh_device, sp, sp_axis)
+        )
+    plan = transformer.prepare_plan(layout, ids)
     text_embedded = transformer.embed_text(
         upload_rows(torch.randn(TEXT_ROWS, IN_CHANNELS["text"]), mesh_device, sp, sp_axis)
     )
@@ -76,7 +88,7 @@ def test_ring_sdpa_sweep(*, mesh_device: ttnn.MeshDevice, size: int) -> None:
         out = transformer(
             image_tokens=image,
             text_embedded=text_embedded,
-            image_cond_embedded=None,
+            image_cond_embedded=cond_embedded,
             t_embed=t_tt,
             t_ref_embed=t_ref_tt,
             plan=plan,
@@ -93,21 +105,27 @@ def test_ring_sdpa_sweep(*, mesh_device: ttnn.MeshDevice, size: int) -> None:
 
     attns = attentions(transformer)
     linears = [m for m in transformer._all_modules() if hasattr(m, "compute_config")]
+    # Only the single stage's length (image + text) takes the candidate; the other stages keep the model's chunks.
+    target_length = h * w + COND_ROWS + TEXT_ROWS
     results = []
     for kernel, mm_kernel in itertools.product(KERNELS, MM_KERNELS):
-        sdpa_config = kernel_config(kernel, math_approx_mode=False)
-        mm_config = kernel_config(mm_kernel, math_approx_mode=False, packer_l1_acc=True)
-        for linear in linears:
-            linear.compute_config = mm_config
+        if SWEEP_KERNELS:
+            sdpa_config = kernel_config(kernel, math_approx_mode=False)
+            mm_config = kernel_config(mm_kernel, math_approx_mode=False, packer_l1_acc=True)
+            for linear in linears:
+                linear.compute_config = mm_config
         for q in Q_CHUNKS:
             for k in K_CHUNKS:
                 for attn in attns:
-                    attn.ring_sdpa_chunk_size_map = {(False, sp, mesh_shape[tp_axis]): {-1: (q, k)}}
+                    attn.ring_sdpa_chunk_size_map = {
+                        (False, sp, mesh_shape[tp_axis]): {**WH_RING_SDPA_CHUNKS, target_length: (q, k)}
+                    }
                     attn.ring_sdpa_q_chunk_max = None
                     attn.ring_sdpa_k_chunk_max = None
                     attn.ring_sdpa_program_config = {}
-                    attn.sdpa_compute_kernel_config = sdpa_config
-                    attn.mm_compute_kernel_config = mm_config
+                    if SWEEP_KERNELS:
+                        attn.sdpa_compute_kernel_config = sdpa_config
+                        attn.mm_compute_kernel_config = mm_config
                 name = f"{size} sdpa={kernel} mm={mm_kernel} q={q} k={k}"
                 try:
                     forward()

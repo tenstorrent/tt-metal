@@ -28,11 +28,13 @@ from ....models.transformers.flux3_klein.transformer_flux3_klein import (
 )
 from ....parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ....parallel.manager import CCLManager
-from ....pipelines.flux3_klein.packing import image_ids, latent_shape, text_ids
+from ....pipelines.flux3_klein.packing import image_ids, latent_shape, reference_ids, text_ids
 from ....utils import matmul, tensor
 from ....utils.test import ring_params_4k
 from .test_transformer_random_flux3_klein import TEXT_ROWS, TEXT_VALID, fill_random, upload_rows
 
+# KLEIN_COND_ROWS adds a square reference of that many tokens (4096 = 1 MP, 16384 = 4 MP), to sweep reference lengths.
+COND_ROWS = int(os.environ.get("KLEIN_COND_ROWS", "0"))
 K, HIDDEN_N = 3072, 3072
 AGMM_N = {"qkv": 2304, "mlp": 4608}
 LIMIT = int(os.environ.get("KLEIN_SWEEP_LIMIT", "0"))
@@ -59,7 +61,7 @@ def candidates(op: str):
 
 def stage_ms(size: int) -> tuple[int, int]:
     h, w = latent_shape(size, size)
-    return (h * w + TEXT_ROWS) // 8, (h * w) // 8
+    return (h * w + COND_ROWS + TEXT_ROWS) // 8, (h * w) // 8
 
 
 @pytest.mark.timeout(14400)
@@ -80,8 +82,16 @@ def test_matmul_sweep(*, mesh_device: ttnn.MeshDevice, size: int, op: str) -> No
 
     sp = transformer.sp_factor
     h, w = latent_shape(size, size)
-    layout = Flux3KleinSequenceLayout(sp, {"image": h * w, "image_cond": 0, "text": TEXT_ROWS}, TEXT_VALID)
-    plan = transformer.prepare_plan(layout, {"image": image_ids(h, w), "text": text_ids(TEXT_ROWS)})
+    layout = Flux3KleinSequenceLayout(sp, {"image": h * w, "image_cond": COND_ROWS, "text": TEXT_ROWS}, TEXT_VALID)
+    ids = {"image": image_ids(h, w), "text": text_ids(TEXT_ROWS)}
+    cond_embedded = None
+    if COND_ROWS:
+        side = int(COND_ROWS**0.5)
+        ids["image_cond"] = reference_ids(side, side, 0)
+        cond_embedded = transformer.embed_image_cond(
+            upload_rows(torch.randn(COND_ROWS, IN_CHANNELS["image_cond"]), mesh_device, sp, sp_axis)
+        )
+    plan = transformer.prepare_plan(layout, ids)
     text_embedded = transformer.embed_text(
         upload_rows(torch.randn(TEXT_ROWS, IN_CHANNELS["text"]), mesh_device, sp, sp_axis)
     )
@@ -95,7 +105,7 @@ def test_matmul_sweep(*, mesh_device: ttnn.MeshDevice, size: int, op: str) -> No
         out = transformer(
             image_tokens=image,
             text_embedded=text_embedded,
-            image_cond_embedded=None,
+            image_cond_embedded=cond_embedded,
             t_embed=t_tt,
             t_ref_embed=t_ref_tt,
             plan=plan,
@@ -105,7 +115,8 @@ def test_matmul_sweep(*, mesh_device: ttnn.MeshDevice, size: int, op: str) -> No
         return time.time() - t0
 
     device_grid = mesh_device.compute_with_storage_grid_size()
-    ms = stage_ms(size)
+    # KLEIN_SWEEP_SINGLE_ONLY leaves the early image M, which every text bucket shares, at its table entry.
+    ms = stage_ms(size)[:1] if os.environ.get("KLEIN_SWEEP_SINGLE_ONLY") else stage_ms(size)
 
     def apply(candidate) -> None:
         grid_y, m, k, n, sh, sw = candidate

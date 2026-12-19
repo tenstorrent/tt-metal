@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from loguru import logger
 from PIL import Image, ImageOps
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ...encoders.qwen3vl.loader_flux3_klein import build_flux3_klein_text_encoder
 from ...models.transformers.flux3_klein.transformer_flux3_klein import (
@@ -34,7 +36,16 @@ from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
 from .dbcache_flux3_klein import Flux3KleinCachedSample, content_mask
-from .packing import DOWNSAMPLING_RATIO, MAX_TEXT_LENGTH, image_ids, latent_shape, pad_rows, reference_ids, text_bucket
+from .packing import (
+    DOWNSAMPLING_RATIO,
+    MAX_TEXT_LENGTH,
+    image_ids,
+    latent_shape,
+    pad_rows,
+    reference_ids,
+    text_bucket,
+    text_ids,
+)
 from .policy import (
     FLUX3_KLEIN_DEFAULT_SIZE,
     FLUX3_KLEIN_MAX_REFERENCES,
@@ -275,7 +286,19 @@ class Flux3KleinPipeline:
 
         t0 = time.time()
         valid = self._prompt_encoder.tokenize(prompt, MAX_TEXT_LENGTH)[2]
-        text = self._prompt_encoder.encode(prompt, text_bucket(valid))
+        # Wormhole runs the DiT on the real tokens' text bucket; KLEIN_TEXT_PAD_MAX pads to MAX_TEXT_LENGTH as Blackhole
+        # does, to compare with it.
+        pad_max = is_blackhole() or os.environ.get("KLEIN_TEXT_PAD_MAX")
+        text_rows = MAX_TEXT_LENGTH if pad_max else text_bucket(valid)
+        # On Wormhole the encoder runs on the real tokens' bucket only: the DiT masks the text rows past `valid` as
+        # attention keys, so the encoder's output on the padding never reaches the image.
+        if not is_blackhole() and text_rows > text_bucket(valid):
+            rows, _, valid = self._prompt_encoder.encode(prompt, text_bucket(valid))
+            rows = torch.cat([rows, rows.new_zeros(text_rows - rows.shape[0], rows.shape[1])])
+            text = (rows, text_ids(text_rows), valid)
+        else:
+            text = self._prompt_encoder.encode(prompt, text_rows)
+        self._sync_stage()
         timings["encode"] = time.time() - t0
 
         t0 = time.time()
@@ -284,6 +307,7 @@ class Flux3KleinPipeline:
             canvas = prepare_reference(reference)
             h, w = latent_shape(canvas.height, canvas.width)
             image_cond = (self._vae.encode(canvas), reference_ids(h, w, 0))
+        self._sync_stage()
         timings["encode_reference"] = time.time() - t0
 
         t0 = time.time()
@@ -291,6 +315,7 @@ class Flux3KleinPipeline:
         state, cached_steps = self._denoise(
             request.model, make_noise(seed, h, w), image_ids(h, w), text, image_cond, steps, guidance, request.cache
         )
+        self._sync_stage()
         timings["denoise"] = time.time() - t0
 
         t0 = time.time()
@@ -306,8 +331,15 @@ class Flux3KleinPipeline:
         ttnn.deallocate(decoded)
         ttnn.deallocate(state)
         timings["to_host"] = time.time() - t0
-        logger.info(f"FLUX 3 Klein {request.model} {size}x{size} refs {len(request.images)}: {timings}")
+        logger.info(
+            f"FLUX 3 Klein {request.model} {size}x{size} refs {len(request.images)} text rows {text_rows}: {timings}"
+        )
         return Flux3KleinResult(image=image, prompt=prompt, seed=seed, timings=timings, cached_steps=cached_steps)
+
+    def _sync_stage(self) -> None:
+        """With KLEIN_SYNC_STAGES set, each stage's timing waits for its device work instead of leaving it to the next."""
+        if os.environ.get("KLEIN_SYNC_STAGES"):
+            ttnn.synchronize_device(self._device)
 
     def _upload_rows(self, rows: torch.Tensor, sp_factor: int) -> ttnn.Tensor:
         rows = pad_rows(rows.to(torch.bfloat16), ttnn.core.roundup(rows.shape[0], sp_factor * TILE))
@@ -425,6 +457,8 @@ class Flux3KleinPipeline:
             self._upsampler.close()
             for t in self._upsampler_ranges:
                 ttnn.deallocate(t)
+        for transformer in self._transformers.values():
+            transformer.clear_plan_cache()
         for module in (*self._transformers.values(), self._text_encoder):
             module.deallocate_weights()
         self._vae.deallocate_weights()

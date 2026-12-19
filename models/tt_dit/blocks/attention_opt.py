@@ -110,6 +110,10 @@ class Attention(Module):
         self.ring_sdpa_q_chunk_max = ring_sdpa_q_chunk_max
         self.ring_sdpa_k_chunk_max = ring_sdpa_k_chunk_max
         self.ring_sdpa_exp_approx = ring_sdpa_exp_approx
+        # SDPAProgramConfig.ccl_row_sdpa_start_x: also run SDPA on the CCL row's cores from this column on
+        self.ring_sdpa_ccl_row_start_x = None
+        # SDPAProgramConfig.streaming_fp32_dest: the ring joint streaming compute path (needs fp32 dest accumulation)
+        self.ring_sdpa_streaming_fp32_dest = False
         self.padding_config = padding_config
         self.use_spatial_weights_for_prompt = use_spatial_weights_for_prompt
         # True = per-head RMS (head_dim divisor, stats stay local); False = global RMS over
@@ -292,6 +296,8 @@ class Attention(Module):
                 k_chunk_size=k_chunk_size,
                 exp_approx_mode=self.ring_sdpa_exp_approx,
                 min_blocked_pack_tiles=2,
+                ccl_row_sdpa_start_x=self.ring_sdpa_ccl_row_start_x,
+                streaming_fp32_dest=self.ring_sdpa_streaming_fp32_dest,
             )
         return self.ring_sdpa_program_config[per_device_seq_len]
 

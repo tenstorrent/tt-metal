@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -25,15 +27,30 @@ MLP_RATIO = 3
 
 # Wormhole ring SDPA (q_chunk, k_chunk) by the attention's padded global length, swept on a 4x8 Galaxy
 # (test_ring_sdpa_sweep_flux3_klein.py). The best q chunk depends on how evenly q chunks x 6 local heads divide over
-# 64 cores, so entries are per swept length (image only, image + 512 text); other 4096x4096 lengths take (96, 512)
-# and everything else (128, 512). q > 160 does not fit WH L1 at 4096x4096.
+# the SDPA cores, so entries are per swept length: image rows -> {text rows: chunks}, text 0 being the image-only early
+# stage. Unswept 4096x4096 lengths take (96, 512) and everything else (128, 512). q > 160 does not fit WH L1 at
+# 4096x4096. 4096x4096 with 4096 text rows was swept with SDPA on the CCL row's free cores (68 cores), the rest on 64.
 _WH_4K_IMAGE = 65536
 _WH_4K_LENGTHS = {_WH_4K_IMAGE} | {_WH_4K_IMAGE + text + cond for text in TEXT_BUCKETS for cond in (0, 4096, 16384)}
-_WH_SWEPT_CHUNKS = {65536: (160, 512), 16384: (256, 256), 4096: (128, 256)}
+_WH_SWEPT_CHUNKS = {
+    65536: {0: (160, 512), 512: (160, 512), 1024: (160, 512), 2048: (160, 512), 4096: (160, 512)},
+    16384: {0: (256, 256), 512: (256, 256), 1024: (256, 256)},
+    4096: {0: (128, 256), 512: (128, 256), 1024: (96, 256), 2048: (96, 256), 4096: (96, 256)},
+}
+# (image, reference, text) rows where a reference-length sweep beat the default; the others measured best at it.
+# The 4096-text rows were swept on 68 cores, the 512-text rows on 64.
+_WH_REFERENCE_CHUNKS = {
+    (4096, 4096, 512): (128, 256),
+    (16384, 16384, 512): (160, 512),
+    (4096, 4096, 4096): (160, 512),
+    (4096, 16384, 4096): (96, 512),
+    (16384, 16384, 4096): (160, 512),
+}
 WH_RING_SDPA_CHUNKS = {
     -1: (128, 512),
     **{n: (96, 512) for n in sorted(_WH_4K_LENGTHS)},
-    **{n + t: c for n, c in _WH_SWEPT_CHUNKS.items() for t in (0, TEXT_BUCKETS[0])},
+    **{image + text: c for image, by_text in _WH_SWEPT_CHUNKS.items() for text, c in by_text.items()},
+    **{sum(rows): c for rows, c in _WH_REFERENCE_CHUNKS.items()},
 }
 
 
@@ -80,7 +97,9 @@ class Flux3KleinTransformerBlock(Module):
             key = (False, parallel_config.sequence_parallel.factor, parallel_config.tensor_parallel.factor)
             self.attn.ring_sdpa_chunk_size_map = {**Attention.ring_sdpa_chunk_size_map, key: WH_RING_SDPA_CHUNKS}
             self.attn.ring_sdpa_q_chunk_max = None
-
+            # SDPA also runs on the CCL row's cores right of the fused all-gather, which takes 2 * num_links of them
+            self.attn.ring_sdpa_ccl_row_start_x = 2 * ccl_manager.num_links
+            self.attn.ring_sdpa_streaming_fp32_dest = bool(os.environ.get("KLEIN_SDPA_STREAMING"))
         self.norm = DistributedLayerNorm(
             HIDDEN,
             norm_eps=1e-6,

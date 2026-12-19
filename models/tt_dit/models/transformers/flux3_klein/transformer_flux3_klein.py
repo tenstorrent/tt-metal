@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import torch
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ....layers.embeddings import TimestepEmbedding, Timesteps
 from ....layers.linear import ColParallelLinear, Linear, prepare_chunked_linear_output
@@ -31,6 +34,8 @@ EARLY_DEPTH = 5
 SINGLE_DEPTH = 28
 TILE = 32
 MAX_SAMPLES = 2
+# At least MAX_SAMPLES, so a request's plans stay cached while it runs.
+PLAN_CACHE_SIZE = MAX_SAMPLES
 VARIABLE_MODES = ("image_cond", "text")
 
 ROPE_THETA = 10000
@@ -128,7 +133,38 @@ def _register_wh_text_only_blockings() -> None:
     register_fused_mmrs_configs({ttnn.CoreCoord(8, 9): mmrs})
 
 
+# Wormhole reference-image blockings per (output side, reference token bucket): (to_qkv, proj_mlp, proj_out), measured
+# with 4096 text rows (proj_mlp and proj_out swept in-model, test_matmul_sweep_flux3_klein.py with KLEIN_COND_ROWS),
+# applied to every text bucket so a short prompt with a reference keeps an M block that fits L1. 2048 + 4096 has the
+# M of 1024 + 16384; 4096 + 16384 does not fit WH DRAM and keeps its unswept entry.
+_WH_PROJ_OUT_REFERENCE_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 8, 8, 1, 4, None, 1)
+_WH_REFERENCE_BLOCKINGS = {
+    (1024, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_REFERENCE_SMALL),
+    (1024, 16384): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (2048, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (2048, 16384): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (4096, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (4096, 16384): ((7, 8, 12, (1, 4)), (3, 8, 16, (1, 4)), None),
+}
+
+
+def _register_wh_reference_blockings() -> None:
+    agmm, mmrs = {"8x8": {}}, {}
+    for (side, cond), (qkv, mlp, proj_out) in _WH_REFERENCE_BLOCKINGS.items():
+        image_rows = (side // DOWNSAMPLING_RATIO) ** 2
+        for text in TEXT_BUCKETS:
+            m = (image_rows + cond + text) // _WH_SP
+            if m > 1152:
+                agmm["8x8"][(m, HIDDEN, 2304)] = qkv
+                agmm["8x8"][(m, HIDDEN, 4608)] = mlp
+            if proj_out is not None:
+                mmrs[(m, HIDDEN, HIDDEN)] = proj_out
+    register_matmul_configs(agmm)
+    register_fused_mmrs_configs({ttnn.CoreCoord(8, 9): mmrs})
+
+
 _register_wh_text_only_blockings()
+_register_wh_reference_blockings()
 
 
 @dataclass(frozen=True)
@@ -376,8 +412,12 @@ class Flux3KleinPlan:
     image_out: ttnn.Tensor
     early_logical_n: dict[str, int | ttnn.Tensor]
     single_logical_n: int | ttnn.Tensor
+    # The tables belong to the transformer's plan cache, which frees them.
+    cached: bool = False
 
-    def deallocate(self) -> None:
+    def deallocate(self, *, force: bool = False) -> None:
+        if self.cached and not force:
+            return
         for t in (
             *(t for pair in self.early_rope.values() for t in pair),
             *(t for idx in self.early_mod.values() for t in idx),
@@ -457,6 +497,13 @@ class Flux3KleinTransformer(Module):
                 {stage: self._logical_n_tensor(0, on_host=False) for stage in (*VARIABLE_MODES, "single")}
                 for _ in range(MAX_SAMPLES)
             ]
+        # On Wormhole, building a plan's tables on the host takes ~0.7 s at 1024 and ~3 s at 4096 while the device
+        # idles; they depend only on the lengths, cond_valid and ids, so recent ones are kept for the next request.
+        self._plan_cache: OrderedDict | None = None if is_blackhole() else OrderedDict()
+
+    def clear_plan_cache(self) -> None:
+        while self._plan_cache:
+            self._plan_cache.popitem(last=False)[1].deallocate(force=True)
 
     def _logical_n_tensor(self, n: int, *, on_host: bool) -> ttnn.Tensor:
         """Ring-SDPA ``logical_n`` as a [1,1,1,1] uint32 ROW_MAJOR replicated tensor."""
@@ -505,8 +552,25 @@ class Flux3KleinTransformer(Module):
         modes = layout.modes
         ids = {m: ids[m][: layout.lengths[m]].float() for m in modes}
         ids = {m: torch.nn.functional.pad(t, (0, 0, 0, layout.lengths[m] - t.shape[0])) for m, t in ids.items()}
+        logical_n = {
+            "early_logical_n": {
+                m: self._write_logical_n(sample, m, layout.attended(m)) for m in modes if m in VARIABLE_MODES
+            },
+            "single_logical_n": self._write_logical_n(sample, "single", layout.attended()),
+        }
+        key = None
+        if self._plan_cache is not None:
+            digest = hashlib.sha1()
+            for m in modes:
+                digest.update(m.encode())
+                digest.update(ids[m].numpy().tobytes())
+            key = (tuple(sorted(layout.lengths.items())), layout.cond_valid, digest.hexdigest())
+            if key in self._plan_cache:
+                self._plan_cache.move_to_end(key)
+                return replace(self._plan_cache[key], layout=layout, **logical_n)
+
         single_ids = torch.stack([ids[m][i] for m, i in layout.single_rows()])
-        return Flux3KleinPlan(
+        plan = Flux3KleinPlan(
             layout=layout,
             early_rope={m: rope(ids[m], layout.padded[m]) for m in modes},
             early_mod={m: tuple(indices(i) for i in modulation_indices(layout.mode_ids(m), "early")) for m in modes},
@@ -514,11 +578,14 @@ class Flux3KleinTransformer(Module):
             single_mod=tuple(indices(i) for i in modulation_indices(layout.mode_ids(), "single")),
             assembly=indices(layout.assembly_indices()),
             image_out=indices(layout.image_out_indices()),
-            early_logical_n={
-                m: self._write_logical_n(sample, m, layout.attended(m)) for m in modes if m in VARIABLE_MODES
-            },
-            single_logical_n=self._write_logical_n(sample, "single", layout.attended()),
+            cached=key is not None,
+            **logical_n,
         )
+        if key is not None:
+            self._plan_cache[key] = plan
+            while len(self._plan_cache) > PLAN_CACHE_SIZE:
+                self._plan_cache.popitem(last=False)[1].deallocate(force=True)
+        return plan
 
     def embed_text(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
         return self.txt_in(tokens, parallel_config=self._parallel_config)

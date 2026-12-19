@@ -8,6 +8,7 @@ import itertools
 from typing import TYPE_CHECKING
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ...layers.conv2d import configure_conv2d
 from ...layers.linear import Linear
@@ -229,7 +230,13 @@ class Flux2VaeEncoder(Module):
             for i, (ch_in, ch_out) in enumerate(itertools.pairwise(channel_counts))
         )
 
-        self.mid_block = VaeMidBlock(num_channels=channel_counts[-1], norm=norm, ctx=ctx)
+        # On Wormhole the default 128-row query chunks overflow L1 next to the encoder's resident buffers.
+        self.mid_block = VaeMidBlock(
+            num_channels=channel_counts[-1],
+            norm=norm,
+            ctx=ctx,
+            attention_chunk_size=None if is_blackhole() else (64, 128),
+        )
 
         self.conv_norm_out = _norm(norm, num_channels=channel_counts[-1], ctx=ctx, activation_fn="silu")
         # The quant_conv mean half is folded into conv_out, which then has z_channels outputs, too few

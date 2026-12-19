@@ -25,7 +25,10 @@ from ....parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....pipelines.flux3_klein.packing import image_ids, latent_shape, pad_rows, text_ids
 from ....utils import tensor
-from ....utils.test import ring_params_4k
+from ....utils.test import ring_params_4k, ring_params_8k
+
+# KLEIN_FABRIC_8K=1 runs at Blackhole's 8 KB fabric packets, to profile the same test there.
+RING_PARAMS = ring_params_8k if os.environ.get("KLEIN_FABRIC_8K") else ring_params_4k
 
 # The pipeline pads a prompt to its text bucket (512 for a short prompt, which attends ~80 rows).
 TEXT_ROWS = int(os.environ.get("KLEIN_TEXT_ROWS", "512"))
@@ -46,7 +49,7 @@ def upload_rows(rows: torch.Tensor, device, sp: int, sp_axis: int, dtype=ttnn.bf
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("device_params", [{**ring_params_4k, "l1_small_size": 65536}], indirect=True)
+@pytest.mark.parametrize("device_params", [{**RING_PARAMS, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("size", [1024, 2048, 4096])
 @pytest.mark.parametrize("num_links", [1, 2])

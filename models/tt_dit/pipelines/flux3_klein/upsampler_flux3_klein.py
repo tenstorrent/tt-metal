@@ -39,7 +39,21 @@ DEVICE_PARAMS = {"l1_small_size": 24576, **SHARED_MESH_PARAMS}
 
 SHARED_DRAM_BOTTOM = 1938 << 20
 SHARED_DRAM_TOP = 256 << 20
+# The BF16 weights do not fit one 12 GB Wormhole chip, so there the upsampler runs 4-way tensor parallel on a (1, 4)
+# submesh and holds 258 MiB at the bottom and 22 MiB at the top of each DRAM bank (measured, rounded up).
+WH_SUBMESH_SHAPE = (1, 4)
+WH_SHARED_DRAM_BOTTOM = 272 << 20
+WH_SHARED_DRAM_TOP = 32 << 20
 SHARED_L1_TOP = 34 << 10
+
+
+def shared_layout(mesh_device: ttnn.MeshDevice) -> tuple[tuple[int, int], int, int]:
+    """(submesh shape, DRAM held at the bottom of each bank, DRAM held at the top) of the shared upsampler."""
+    if mesh_device.arch() == ttnn.device.Arch.BLACKHOLE:
+        return (1, 1), SHARED_DRAM_BOTTOM, SHARED_DRAM_TOP
+    return WH_SUBMESH_SHAPE, WH_SHARED_DRAM_BOTTOM, WH_SHARED_DRAM_TOP
+
+
 DIT_L1_MARGIN = 2 << 10
 
 
@@ -109,9 +123,26 @@ class Flux3KleinUpsampler:
         num_blocks = MAX_SEQ_LEN // BLOCK_SIZE
         self.page_table = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
         self.model.allocate_kv_caches(
-            [num_blocks, int(self.args.n_kv_heads), BLOCK_SIZE, int(self.args.head_dim)], ttnn.bfloat16, batch_size=1
+            [
+                num_blocks,
+                int(getattr(self.args, "n_local_kv_heads", self.args.n_kv_heads)),
+                BLOCK_SIZE,
+                int(self.args.head_dim),
+            ],
+            ttnn.bfloat16,
+            batch_size=1,
         )
         self.generator = Generator([self.model], [self.args], mesh_device)
+        # With a vocab-sharded LM head (tensor parallel), decode picks the token from each chunk's top 32 on the device
+        # instead of reading the whole vocabulary back. Set before the decode trace is captured.
+        # The sampler's persistent buffers are allocated before any trace is captured, or a replay would reuse them.
+        self._device_pick = getattr(self.model, "_lmhead_vocab_sharded", False)
+        self.model._ondev_argmax = self._device_pick
+        self._sampler = None
+        if self._device_pick:
+            from models.demos.blackhole.qwen36.tt.spec_sample import VerifySampler
+
+            self._sampler = VerifySampler(mesh_device, 1, 1, self.args.vocab_size, shards=mesh_device.get_num_devices())
 
         self.model.init_vision_model()
         warm = self._inputs("", Image.new("RGB", (1024, 1024)))
@@ -157,35 +188,69 @@ class Flux3KleinUpsampler:
         logits = prefill_dispatch(
             self.model, input_ids, self.page_table, torch.tensor([position]), True, vision_tokens=vision_tokens
         )
-        token = presence_greedy(ttnn.to_torch(logits).reshape(-1).float(), [], penalty)
+        token = presence_greedy(ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).reshape(-1).float(), [], penalty)
         if vision_tokens is not None:
             ttnn.deallocate(vision_tokens)
 
         generated = []
         max_new_tokens = min(MAX_NEW_TOKENS, MAX_SEQ_LEN - position)
         if token not in self.stop_ids:
-            prime_decode_trace(
-                self.generator, self.model, torch.tensor([[token]]), torch.tensor([position]), self.page_table
-            )
+            if self._device_pick:
+                saved = self.model._save_deltanet_states()
+                self._decode(token, position)
+                self.model._restore_deltanet_states(saved, self.model.mesh_device)
+            else:
+                prime_decode_trace(
+                    self.generator, self.model, torch.tensor([[token]]), torch.tensor([position]), self.page_table
+                )
         while token not in self.stop_ids and len(generated) < max_new_tokens:
             generated.append(token)
-            out = self.generator.decode_forward(
-                torch.tensor([[token]]),
-                torch.tensor([position]),
-                page_table=self.page_table,
-                kv_cache=None,
-                enable_trace=True,
-                read_from_device=True,
-                reload_inputs=True,
-                reload_page_table=False,
-                reload_sampling_params=False,
-                reset_sampling_state=False,
-            )
-            logits = out[0] if isinstance(out, tuple) else out
-            token = presence_greedy(logits.reshape(-1).float(), generated, penalty)
+            if self._device_pick:
+                token = self._pick_on_device(self._decode(token, position), generated, penalty)
+            else:
+                out = self._decode(token, position, read_from_device=True)
+                logits = out[0] if isinstance(out, tuple) else out
+                token = presence_greedy(logits.reshape(-1).float(), generated, penalty)
             position += 1
         caption = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
         return caption or prompt
+
+    def _decode(self, token: int, position: int, read_from_device: bool = False):
+        out = self.generator.decode_forward(
+            torch.tensor([[token]]),
+            torch.tensor([position]),
+            page_table=self.page_table,
+            kv_cache=None,
+            enable_trace=True,
+            read_from_device=read_from_device,
+            reload_inputs=True,
+            reload_page_table=False,
+            reload_sampling_params=False,
+            reset_sampling_state=False,
+        )
+        while isinstance(out, (tuple, list)):
+            out = out[0]
+        return out
+
+    def _pick_on_device(self, logits: ttnn.Tensor, generated: list[int], penalty: float) -> int:
+        """presence_greedy of the vocab-sharded decode logits, from each vocabulary chunk's top 32. Exact: a token
+        outside the candidates is at most its chunk's 32nd value, so a penalized winner above every chunk's 32nd value
+        is the full row's. Otherwise the whole row is read."""
+        from models.demos.blackhole.qwen36.tt.spec_sample import SAMPLER_TOP_K
+
+        values, ids = self._sampler.candidates(logits)
+        v = ttnn.to_torch(ttnn.get_device_tensors(values)[0]).reshape(-1, values.shape[-1])[0].float()
+        i = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).reshape(-1, ids.shape[-1])[0].long()
+        ttnn.deallocate(values)
+        ttnn.deallocate(ids)
+        floor = v.reshape(-1, SAMPLER_TOP_K)[:, -1].max()
+        if penalty > 0 and generated:
+            v = v - penalty * torch.isin(i, torch.tensor(generated)).float()
+        best = v.max()
+        if best > floor:
+            return int(i[v == best].min())
+        full = ttnn.to_torch(logits, mesh_composer=ttnn.ConcatMeshToTensor(self._device, dim=3))
+        return presence_greedy(full.reshape(-1, full.shape[-1])[0, : self.args.vocab_size].float(), generated, penalty)
 
     def close(self) -> None:
         self.generator.release_persistent_capture()
@@ -208,17 +273,18 @@ def reserve_upsampler_ranges(mesh_device: ttnn.MeshDevice) -> list[ttnn.Tensor]:
     allocate from on its chip. The submesh's allocator does not see the mesh's, so both would start at the same
     addresses."""
     page = 8192
+    _, dram_bottom, dram_top = shared_layout(mesh_device)
     banks, _ = _allocated(mesh_device, ttnn.BufferType.DRAM)
     holds = []
-    pages = SHARED_DRAM_BOTTOM // page
+    pages = dram_bottom // page
     while pages:
         n = min(pages, 16384)
         holds.append(_hold(mesh_device, ttnn.BufferType.DRAM, banks, page, n))
         pages -= n
 
     _, blocks = _allocated(mesh_device, ttnn.BufferType.DRAM)
-    _, size = max(((a, s) for a, s, used in blocks if not used and s > 2 * SHARED_DRAM_TOP), key=lambda b: b[0])
-    fill_pages = (size - SHARED_DRAM_TOP) // page
+    _, size = max(((a, s) for a, s, used in blocks if not used and s > 2 * dram_top), key=lambda b: b[0])
+    fill_pages = (size - dram_top) // page
     top = size - fill_pages * page
     fill = []
     while fill_pages:
@@ -235,7 +301,7 @@ def reserve_upsampler_ranges(mesh_device: ttnn.MeshDevice) -> list[ttnn.Tensor]:
 
 
 class Flux3KleinSharedUpsampler:
-    """The upsampler on a (1, 1) submesh of the DiT's mesh, its ranges held by reserve_upsampler_ranges.
+    """The upsampler on a submesh of the DiT's mesh (shared_layout), its ranges held by reserve_upsampler_ranges.
 
     The DiT's mesh owns the command queues outside a call. A switch quiesces the mesh that ran and reads from the
     one about to run, which drops that mesh's stale prefetcher-cache records. The DiT's resident L1 (its collective
@@ -246,7 +312,7 @@ class Flux3KleinSharedUpsampler:
         self._mesh = mesh_device
         self._mesh_probe = ttnn.from_torch(torch.zeros(32, 32), layout=ttnn.TILE_LAYOUT, device=mesh_device)
         mesh_device.quiesce_devices()
-        self._submesh = mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+        self._submesh = mesh_device.create_submesh(ttnn.MeshShape(*shared_layout(mesh_device)[0]))
         self._upsampler = Flux3KleinUpsampler(self._submesh, snapshot)
         self._submesh_probe = ttnn.from_torch(torch.zeros(32, 32), layout=ttnn.TILE_LAYOUT, device=self._submesh)
         self._dit_l1 = None

@@ -5206,6 +5206,18 @@ class Qwen36Model:
     def _save_deltanet_states(self):
         """Snapshot GDN state to host (guard across decode-trace capture's double forward)."""
         saved = []
+        if self.num_devices > 1:
+            comp = ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)
+            for layer in self.layers:
+                if not layer.is_full_attention:
+                    dn = layer.attention
+                    saved.append(
+                        {
+                            "recurrent": ttnn.to_torch(dn.rec_state, mesh_composer=comp),
+                            "conv": [ttnn.to_torch(c, mesh_composer=comp) for c in dn.conv_states],
+                        }
+                    )
+            return saved
         for layer in self.layers:
             if not layer.is_full_attention:
                 dn = layer.attention
@@ -5219,6 +5231,19 @@ class Qwen36Model:
 
     def _restore_deltanet_states(self, saved_states, device):
         """Restore GDN state via ttnn.copy (preserves trace-baked buffer addresses)."""
+        if self.num_devices > 1:
+            mapper = ttnn.ShardTensorToMesh(device, dim=0)
+
+            def back(t, like):
+                return ttnn.from_torch(t, dtype=like.dtype, layout=ttnn.TILE_LAYOUT, device=device, mesh_mapper=mapper)
+
+            dns = [layer.attention for layer in self.layers if not layer.is_full_attention]
+            for dn, saved in zip(dns, saved_states):
+                for src, dst in [(saved["recurrent"], dn.rec_state), *zip(saved["conv"], dn.conv_states)]:
+                    restored = back(src, dst)
+                    ttnn.copy(restored, dst)
+                    ttnn.deallocate(restored)
+            return
         idx = 0
         for layer in self.layers:
             if not layer.is_full_attention:
