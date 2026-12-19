@@ -522,16 +522,20 @@ def bind_moe(
                 if profile == "workers":
                     assert selection_pages * 2048 >= 128 + 9 * 32 * 64
                     defines.append(("NEMO_WORKER_TIMES", "1"))
-                for index in (28, 29):
-                    cbs.append(
-                        ttnn.CBDescriptor(
-                            total_size=64,
-                            core_ranges=involved,
-                            format_descriptors=[
-                                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
-                            ],
+                # Keep each timeline on exactly the worker ranges of
+                # its producer. A union rectangle can reuse an address
+                # occupied by a smaller per-role diagnostic allocation.
+                for group in [*groups, router]:
+                    for index in (28, 29):
+                        cbs.append(
+                            ttnn.CBDescriptor(
+                                total_size=64,
+                                core_ranges=group.cores,
+                                format_descriptors=[
+                                    ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
+                                ],
+                            )
                         )
-                    )
             for kernel in kernels:
                 if kernel.kernel_source in {
                     str(HERE / name) for name in ("multi_route.cpp", "multi_weight.cpp", "multi_traffic.cpp")
