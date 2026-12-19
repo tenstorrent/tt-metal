@@ -1,4 +1,4 @@
-Status: current item: final commit 71997481125 (ATTN_PS2_FULL default): served check + API suite, then GPQA-198 second run | started: 2026-12-19T02:48Z | next item: REPORT final pass (outcome 5 with both GPQA-198 runs), then the item furthest from its goal | decode DRAM util at batch 1, context 32768: 0.910 (91% of the DRAM floor; 29.03 ms/step, final commit 71997481125)
+Status: current item: GPQA-198 second run on the final commit 71997481125 (prefill agent on CPU meanwhile) | started: 2026-12-19T03:17Z | next item: prefill speed (FPU util 0.25-0.41), device window after the eval | latest decode DRAM util at b1, 32K: 0.91 (91%; 29.03 ms/step vs 26.41 ms floor)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
