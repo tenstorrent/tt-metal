@@ -1320,6 +1320,7 @@ void kernel_main() {
             }
             for (; n < nw; ++n) fn(n0 + n, w[n]);
         };
+        bool smark = true;  // StepTrace marks 0x7C (chunk landed) / 0x7D (scan done) on the first spilled scan only
         auto scan = [&](auto&& fn) {  // words of KPW keys (16-bit: 2, sel24: 1)
             if (!spill) {
                 run(keys32, 0, nkeys / KPW, fn);
@@ -1335,12 +1336,15 @@ void kernel_main() {
             issue(0);
             for (uint32_t c = 0; c < nch; ++c) {
                 noc_async_read_barrier();
+                if (smark) tr.mark(0x7C);  // chunk c landed (spill cost: kringd)
                 if (c + 1 < nch) issue(c + 1);
                 invalidate_l1_cache();
                 const uint32_t* w = reinterpret_cast<const uint32_t*>(ring + (c & 1) * HK * KBY);
                 const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
                 run(w, c * (HK / KPW), nk / KPW, fn);
             }
+            if (smark) tr.mark(0x7D);
+            smark = false;
         };
         // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
         //      [s*SS, s*SS+SS) of every core), merged slices to the leader, chip histograms over the fabric,
