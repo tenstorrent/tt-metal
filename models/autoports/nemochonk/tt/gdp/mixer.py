@@ -169,6 +169,8 @@ class ProjectionPair:
         "lead4": (None, 1, False, 4),
         "lead8": (None, 1, False, 8),
         "direct8lead8": (8, 8, True, 8),
+        "direct8lead16": (8, 8, True, 16),
+        "direct8lead24": (8, 8, True, 24),
     }
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):

@@ -203,7 +203,13 @@ class Boundary:
         if self.dsa_exit64:
             assert n == 64 and self.exit and not self.entry and not self.streaming and self.panels
         if self.heartbeat_lead:
-            assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
+            if self.heartbeat_lead in (16, 24):
+                # The first eight rows still precede the next announcement.
+                # Keep the same receive credits and both parity counters.
+                assert rows == 4096 and self.local_w2 and self.entry and self.exit and self.pair_entry
+                assert self.pull_rows == self.publish_rows == 8
+            else:
+                assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
             assert self.heartbeat_lead % self.publish_rows == 0
         if self.defer_direct:
             # Give the TP senders a second panel. Shorten the entry lead

@@ -67,6 +67,9 @@ class Prefill:
         "wave64_lag_pull_heads": 44,
         "wave64_lag_even_heads": 52,
         "wave64_lag_pull_heads_scan": 44,
+        "wave64_compact": 108,
+        "wave64_gate": 236,
+        "wave64_raw_gate": 364,
     }
 
     def __init__(self, model, cache, sizes=None):
@@ -108,7 +111,7 @@ class Prefill:
                         pair.mode |= 3 << 64
                         if layer.shadow_v:
                             pair.mode |= self.wave64_trials[self.tp_4096] << 66
-                            if self.tp_4096 == "wave64_lag_pull_heads_scan":
+                            if self.tp_4096 == "wave64_lag_pull_heads_scan" or pair.mode & (1 << 72):
                                 pair.mode |= 3 << 58
                         pair.tp_plan = "direct8lead8"
                     else:
