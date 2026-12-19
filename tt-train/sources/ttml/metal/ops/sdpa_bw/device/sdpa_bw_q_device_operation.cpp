@@ -345,7 +345,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -360,7 +361,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .grad_query = true,
             .u_scaler = true,
             .grad_gate = gate.has_value(),
-            .gated_grad_output = gate.has_value()})};
+            .gated_grad_output = gate.has_value()}),
+        .high_precision = high_precision};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

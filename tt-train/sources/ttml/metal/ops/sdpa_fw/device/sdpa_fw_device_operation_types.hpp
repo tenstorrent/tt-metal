@@ -16,6 +16,10 @@ struct SDPAForwardParams {
     float dropout_probability{0.0F};
     bool has_gate{false};
     SDPAForwardProgramConfig program_config{};
+    // High-precision mode for very large attention scores (see sdpa_fw.hpp): FP32 score - max and the accurate exp
+    // and, without a gate, the output in FP32 (the backward computes u = rowsum(dO * O) from it). Part of the program
+    // hash, as every attribute is.
+    bool high_precision{false};
 };
 
 struct SDPAForwardInputs {

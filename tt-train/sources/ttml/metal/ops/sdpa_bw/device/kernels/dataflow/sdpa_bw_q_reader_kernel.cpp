@@ -7,11 +7,12 @@
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
 
-// Q, the intermediates, K, V and the mask are only read for grad_Q's K/V loop. dY is always read.
-#ifdef COMPUTE_GRAD_QUERY
-constexpr bool compute_grad_query = true;
+// Q, the intermediates, K, V and the mask are only read for the K/V loop (grad_Q, and u_scaler in high-precision
+// mode). dY is always read.
+#ifdef RUN_KV_LOOP
+constexpr bool run_kv_loop = true;
 #else
-constexpr bool compute_grad_query = false;
+constexpr bool run_kv_loop = false;
 #endif
 
 // Whether Y and G are read; the program factory derives both from the requested outputs.
@@ -50,7 +51,7 @@ void kernel_main() {
 #ifdef USE_ATTN_MASK
     constexpr uint32_t cb_attn_mask = tt::CBIndex::c_5;
 #endif
-#ifdef COMPUTE_GRAD_QUERY
+#ifdef RUN_KV_LOOP
     constexpr uint32_t cb_intermediates = tt::CBIndex::c_6;
 #endif
 #ifdef HAS_GATE
@@ -82,14 +83,16 @@ void kernel_main() {
 
     // Create TensorAccessor generators for inputs
     const auto grad_output_addr_generator = TensorAccessor(grad_output_args, grad_output_addr, tile_bytes);
-    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, tile_bytes);
+    // FP32 O with high_precision. cb_attn_output only exists when Y is read.
+    const uint32_t attn_output_tile_bytes = read_attn_output ? get_tile_size(cb_attn_output) : tile_bytes;
+    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, attn_output_tile_bytes);
     const auto query_addr_generator = TensorAccessor(query_args, query_addr, tile_bytes);
     const auto key_addr_generator = TensorAccessor(key_args, key_addr, tile_bytes);
     const auto value_addr_generator = TensorAccessor(value_args, value_addr, tile_bytes);
 #ifdef USE_ATTN_MASK
     const auto mask_addr_generator = TensorAccessor(mask_args, mask_addr, tile_bytes);
 #endif
-#ifdef COMPUTE_GRAD_QUERY
+#ifdef RUN_KV_LOOP
     const uint32_t interm_tile_bytes = get_tile_size(cb_intermediates);
     const auto intermediates_addr_generator = TensorAccessor(intermediates_args, intermediates_addr, interm_tile_bytes);
 #endif
@@ -101,12 +104,12 @@ void kernel_main() {
     const uint32_t num_of_interm_tiles = 1U;
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
+    static_assert(run_kv_loop, "Balanced pairing only balances the K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     auto read_row = [&](const uint32_t global_row_idx) {
         const uint32_t vo_start_idx = global_row_idx * vWt;
-        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
         const uint32_t q_start_idx = global_row_idx * qWt;
@@ -163,11 +166,12 @@ void kernel_main() {
         // Read attn_output and grad_output rows (V-dim width)
         const uint32_t vo_start_idx = global_row_idx * vWt;
         if constexpr (read_attn_output) {
-            read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+            read_tiles_by_row(
+                cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         }
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
-        if constexpr (compute_grad_query) {
+        if constexpr (run_kv_loop) {
             // Read query row (Q/K-dim width)
             const uint32_t q_start_idx = global_row_idx * qWt;
             read_tiles_by_row(cb_query, query_addr_generator, q_start_idx, qWt, tile_bytes, qWt);
@@ -180,7 +184,7 @@ void kernel_main() {
         }
 #endif
 
-        if constexpr (!compute_grad_query) {
+        if constexpr (!run_kv_loop) {
             continue;  // the rest of the row feeds the K/V loop only
         }
 
@@ -210,7 +214,7 @@ void kernel_main() {
         const uint32_t mask_offset = q_row_tile * Kt;
 #endif
 
-#ifdef COMPUTE_GRAD_QUERY
+#ifdef RUN_KV_LOOP
         // read intermediates for current row of Q
         // intermediates shape: (B, qNH, S, 32) -> (batch, heads, seq_len, 1 FP32 tile)
         const uint32_t intermediates_idx = global_row_idx * num_of_interm_tiles;

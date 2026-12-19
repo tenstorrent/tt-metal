@@ -29,6 +29,7 @@ struct SDPAForwardShape {
     AttentionMaskType mask_type;
     bool has_gate;
     bool return_intermediates;
+    bool high_precision{false};  // see SDPAForwardParams::high_precision
 };
 
 // The shape as the kernels see it (padded dims). The L1 the circular buffers may use on a core is
@@ -39,7 +40,8 @@ SDPAForwardShape shape_of(
     const ttnn::Tensor& value,
     AttentionMaskType mask_type,
     bool has_gate,
-    bool return_intermediates);
+    bool return_intermediates,
+    bool high_precision = false);
 
 // Reader runtime args: the buffer addresses first, then the work list.
 constexpr uint32_t kReaderArgQuery = 0U;
@@ -67,7 +69,7 @@ constexpr auto kValueCbIndex = tt::CBIndex::c_2;
 constexpr auto kAttnMaskCbIndex = tt::CBIndex::c_3;      // causal: two on-chip tiles; arbitrary: one step's mask tiles
 constexpr auto kIntermediateCbIndex = tt::CBIndex::c_4;  // lse, one fp32 tile per row
 constexpr auto kReductionScalerCbIndex = tt::CBIndex::c_5;   // the ones tile of the row reductions
-constexpr auto kMatMulReduceCbIndex = tt::CBIndex::c_6;      // the ones-column tile of the matmul row reduce, lse mask
+constexpr auto kMatMulReduceCbIndex = tt::CBIndex::c_6;      // the ones-column tile of the matmul row reduce
 constexpr auto kAttentionWeightsCbIndex = tt::CBIndex::c_7;  // one step's scores, rewritten in place by softmax
 // Online-softmax state, one tile per item row; prev/cur swap roles every K step.
 constexpr auto kPrevMaxValueCbIndex = tt::CBIndex::c_8;
@@ -79,7 +81,14 @@ constexpr auto kPrevMmOutCbIndex = tt::CBIndex::c_13;  // running P @ V accumula
 constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;
 constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
-constexpr uint32_t kNumSDPAForwardCbs = 17U;
+// Default-mode copy of the running sums for their row reduce: the sum CBs are UnpackToDestFp32, which the row-reduce
+// matmul cannot read.
+constexpr auto kSumReduceCbIndex = tt::CBIndex::c_17;
+// High-precision mode only: a second FP32 copy of one step's masked scores, UnpackToDestFp32, which the exp step copies
+// into DST at full FP32 for the score - max subtraction. The score CB itself must stay in the default unpack mode,
+// since the FPU row-max reduce and the P @ V matmul read it.
+constexpr auto kExactScoresCbIndex = tt::CBIndex::c_18;
+constexpr uint32_t kNumSDPAForwardCbs = 19U;
 
 // Circular-buffer depths in tiles; 0 = the CB is not created.
 struct SDPAForwardCbTiles {
@@ -95,6 +104,8 @@ struct SDPAForwardCbTiles {
     uint32_t output;
     uint32_t reduction_scaler;
     uint32_t matmul_reduce;
+    uint32_t sum_reduce;
+    uint32_t exact_scores;  // high-precision mode only
 };
 
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks);
