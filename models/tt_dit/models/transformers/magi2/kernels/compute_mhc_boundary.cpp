@@ -22,12 +22,8 @@
 //             (eltwise_kernel.row_sumsq's sequence) -> CB_SS; the writer broadcasts it (CB_RB); rs = rsqrt(ss INV + EPS)
 //             (compute_norm_apply.cpp) -> CB_RSOUT, sent to the group by the writer.
 //   A(i - 4)  the norm apply of the kept chunk: (x * rs) * w (mhc_mix_norm's fp32 multiplies), rounded -> CB_OUTN.
-//   K         MHC_B_SK, after the stages: the Sinkhorn normalisation of the logits of the row m this core led last
-//             (compute_mhc_sinkhorn.cpp's steps on its two half token-tiles, handed back by the writer), spread over
-//             the iterations m + 1 ... m + A, A = min(NQ, rows + 3 - m): done before the core leads again and by the
-//             group's last iteration; the writer writes h_res and its compact tiles in iteration m + A + 1.
 // Every stage keeps the arithmetic and order of the separate ops: bit-identical to mhc_post_stats(defer) ->
-// mhc_fincoef -> mhc_mix_norm (-> mhc_sinkhorn). Dest: fp32, full sync (8 tiles).
+// mhc_fincoef -> mhc_mix_norm. Dest: fp32, full sync (8 tiles).
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -41,7 +37,6 @@
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/transpose_dest.h"
 #include "api/compute/copy_dest_rows.h"
@@ -228,24 +223,6 @@ constexpr uint32_t D_T = U;  // C: the partial sums' scratch tile
 constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4, C_SRES = 5, C_BRES = 6;
 constexpr uint32_t AB = (CC % 3 == 0) ? 3 : (CC % 2 == 0 ? 2 : 1);  // A: column tiles per pass (dest 1 + 2 AB)
 }  // namespace
-
-#ifdef MHC_B_SK
-namespace sk {
-// sinkhorn_steps.inc's names (its own EPS_BITS: the Sinkhorn's epsilon)
-constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
-constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
-constexpr uint32_t CB_IN_MM = get_compile_time_arg_val(37);
-constexpr uint32_t CB_IN_CP = get_compile_time_arg_val(38);
-constexpr uint32_t CB_K = get_compile_time_arg_val(39);
-constexpr uint32_t CB_A_MM = get_compile_time_arg_val(40);
-constexpr uint32_t CB_A_CP = get_compile_time_arg_val(41);
-constexpr uint32_t CB_OUT = get_compile_time_arg_val(42);
-constexpr uint32_t STEPS = get_compile_time_arg_val(43);  // 2 * iterations
-constexpr uint32_t EPS_BITS = get_compile_time_arg_val(44);
-constexpr uint32_t BATCH = 2;  // the row tile's two half token-tiles
-#include "sinkhorn_steps.inc"
-}  // namespace sk
-#endif
 // (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names do not parse as template arguments)
 constexpr uint32_t TC_F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
@@ -628,34 +605,6 @@ FORCE_INLINE void stage_apply() {
     cbf.pop_front(1);
 }
 
-#ifdef MHC_B_SK
-// ---- K: this iteration's share of the Sinkhorn of the row m last led by this core (see the top)
-FORCE_INLINE void stage_sinkhorn(uint32_t i, uint32_t q, uint32_t rows) {
-    if (i < q + 1) {
-        return;
-    }
-    const uint32_t m = q + (i - 1 - q) / NQ * NQ;
-    if (m >= rows) {
-        return;
-    }
-    const uint32_t a = rows + 3 - m < NQ ? rows + 3 - m : NQ, s = i - 1 - m;
-    if (s >= a) {
-        return;
-    }
-    DeviceZoneScopedN("MB-K");
-    reconfig_data_format(sk::CB_A_MM, sk::CB_K);  // the steps' matmul operands (logits_to_m sets its own source A)
-    if (s == 0) {
-        for (uint32_t b = 0; b < sk::BATCH; ++b) {
-            sk::logits_to_m();
-        }
-    }
-    const uint32_t k1 = sk::STEPS * (s + 1) / a;
-    for (uint32_t k = sk::STEPS * s / a; k < k1; ++k) {
-        sk::step(sk::BATCH, k & 1, k + 1 == sk::STEPS);
-    }
-}
-#endif
-
 }  // namespace
 
 void kernel_main() {
@@ -667,10 +616,6 @@ void kernel_main() {
     CircularBuffer cbphi(CB_PHI), cbc(CB_CC);
     cbphi.wait_front(KC * WT);
     cbc.wait_front(NC);
-#ifdef MHC_B_SK
-    CircularBuffer cbskk(sk::CB_K);
-    cbskk.wait_front(2);  // tile 0: column sums, tile 1: row sums
-#endif
     for (uint32_t i = 0; i < rows + 4; ++i) {
         if (i < rows) {
             stage_post();
@@ -687,13 +632,7 @@ void kernel_main() {
         if (i >= 4 && i - 4 < rows) {
             stage_apply();
         }
-#ifdef MHC_B_SK
-        stage_sinkhorn(i, q, rows);
-#endif
     }
-#ifdef MHC_B_SK
-    cbskk.pop_front(2);
-#endif
     cbc.pop_front(NC);
     cbphi.pop_front(KC * WT);
 }
