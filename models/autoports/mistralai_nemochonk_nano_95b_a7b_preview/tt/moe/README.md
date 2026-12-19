@@ -419,6 +419,45 @@ streamers' w2up writer sees the semaphore at 76.2 (first core) to 76.5 (last cor
 3-tile pass while the second is computed hides only the first half's write (~0.2 us). The barrier and the semaphore
 stay. -0.2 us/program x 28 = -0.006 ms/step for ~1 h (new RED op, per-pass cb_rn pushes): not built.
 
+### B=1 by part with every flip on (moe_allf at b0de47e5a37; RED2, UPUSH, NCF_W2UP_STAGE default on)
+
+Whole step B=1, two alternating pairs: all flips on 5.208 / 5.208 ms vs all off (`NEMO_MOE_RED2=0 NEMO_MOE_UPUSH=0
+NCF_W2UP_STAGE=0`) 5.296 / 5.295 ms: -0.088 ms/step (-3.1 us/program). Logits sha equal (f19478f37d90802d).
+test_moe_ffn B=1: 80.71 us/program (83.7-83.9 before), z sha1 unchanged. B=16: z sha1 unchanged; whole step 17.581 ms,
+logits sha 6b60437d3ee43827. 1M build (decode_build_ctx 16 1048576, fused B=16 + qlnx): PASS. Bucket-16 static-CB
+margin 30.6 KB (mqa_mixer.p1 sets it, not the MoE); bucket-1 margin 200.4 KB.
+
+In-step trace (b1all vs b1off; medians over 28 programs x 4 chips): span 81.2 -> 78.6 us against the 49.7 us DRAM
+floor (17.1 streamed + 32.6 experts).
+
+| part | span (us, all on) | us | floor | gap | all off | what is left |
+|---|---|---|---|---|---|---|
+| streamers' reads (8.77 MB) | 0.3 -> 16.3..20.8 | 20.5 | 17.1 | 3.4 | 20.5 | framework streamers (route chain overlaps it) |
+| head after the streamers (route) | 20.8 -> experts go 23.2 | 2.4 | 0 | 2.4 | 2.6 | starting the experts earlier does not shorten them (FINAL2, moe_final3) |
+| experts (10, 2 workers/bank) | 23.2 -> reads done 61.2 | 38.0 | 32.6 | 5.4 | 37.9 | reader ring-room wait 7.0, unpacker weight wait 10.2: ring 3 + per-expert compute pace it |
+| tail: last expert compute | 61.2 -> 62.4 | 1.2 | ~0.8 | 0.4 | 1.5 | UPUSH done |
+| tail: y slices + combine | 62.4 -> 66.3 | 3.9 | ~1.6 | 2.3 | 4.1 | stateful NoC -0.3..-0.5 |
+| tail: RED all-gather | 66.3 -> 69.6 | 3.3 | ~2 | 1.3 | 2.9 | fabric latency + chip skew |
+| tail: RED TRISC + rn DEST start | 69.6 -> 74.0 | 4.4 | ~1.5 | 2.9 | 4.9 | RED2 done; norm-after-up -2 (not bit-identical) |
+| tail: rn to the streamers | 74.0 -> 75.0 | 1.0 | ~0.4 | 0.6 | 1.1 | A.6 -0.2 |
+| tail: w2up after rn | 75.0 -> 75.6 | 0.6 | ~0.3 | 0.3 | 2.9 | W2UP_STAGE done |
+| tail: z + CCL | 75.6 -> 78.6 | 3.0 | ~2 | 1.0 | 2.5 | framework CCL |
+
+The largest remaining gap is the tail: 17.4 us with DRAM idle against a ~9 us chain floor (8.4 us gap). Within it no
+hop is above 2.9 us over its floor. Next is the experts phase: 5.4 us over the DRAM floor.
+
+Remaining B=1 options, bounded and not done (the owner's direction: time goes to card-scored evals unless an item is
+bounded above ~0.1 ms/step):
+
+| option | bound per program | ms/step (x 28) | hours (est.) | why not done |
+|---|---|---|---|---|
+| norm after up: z = rs * W_up(gamma * s), W_up in parallel with the stats | -2 us | -0.056 | 2.5 | below 0.1 ms/step; not bit-identical |
+| ring 4 at B=1 (ring 2 -> 3 gave -0.114 ms/step) | -1..-2 us | -0.03..-0.06 | 0.5 + 1M L1 check | below 0.1 ms/step; +104 KB of cb_w per expert core |
+| A.2 stateful NoC commands for the y slices | -0.3..-0.5 us | -0.01 | 0.5 | below 0.1 ms/step |
+| A.6 rn sent per norm pass | -0.2 us | -0.006 | 1 | below 0.1 ms/step |
+| FINAL2 (router tree merge + two-phase route) | measured +0.005 ms/step | 0 | built | no gain: the experts phase is not start-bound (stays opt-in) |
+| B: next GDP mixer's first blocks prefetched during the tail | <= -9.8 us per GDP after a MoE | <= -0.27, realistic ~-0.18 | 6-8 + shared resident arena ~6 | blocked by L1: bucket-1 residents 318.2 of 320 KB, bucket-16 static-CB margin 30.6 KB at 1M vs a 156 KB/core ring |
+
 ### B=16 in the whole step: compute-bound experts (moe_b16tr, moe_b16tr2)
 
 In-step trace (tests/diag_moe_step.py 16 4, ctx~21; a67cb07 adds a BRISC value record per expert core: experts read
