@@ -138,6 +138,26 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
 
+    def test_batch_schedules(self):
+        extra = ["--batch-stage", "1", "--batch-startup", "3", "--batch-return", "15"]
+        for profile in (CONVERSATION, EXTENDED, release.STANDARD):
+            opt = launch.options(profile.server() + extra)
+            args = flags(opt) + feature_flags(opt)
+            if profile.snapshots:
+                args += ["--prefix-slots", str(profile.snapshots)]
+            env = launch.weight_environment(launch.options(args))
+            for key, value in (("STAGE", 1), ("STARTUP", 3), ("RETURN", 15)):
+                self.assertEqual(env["NEMO_BATCH_" + key], str(value))
+        for argv in [
+            MILLION.server() + extra,
+            release.STANDARD.server() + extra + ["--route-input", "6"],
+            release.STANDARD.server() + extra + ["--batch-return", "16"],
+            release.STANDARD.server() + extra + ["--batch-stage", "3"],
+            release.STANDARD.server() + extra + ["--batch-startup", "4"],
+        ]:
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(argv)
+
     def test_shared_reader_queue(self):
         for profile in (CONVERSATION, release.STANDARD):
             opt = launch.options(profile.server() + ["--batch-shared-depth", "3"])

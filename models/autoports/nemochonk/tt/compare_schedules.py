@@ -56,6 +56,7 @@ MODES = (
     "batch_idle_unmarked",
     "batch_startup",
     "batch_startup_unmarked",
+    "batch_front_unmarked",
     "batch_startup_staged",
     "shared_depth",
     "shared_unmarked",
@@ -191,6 +192,21 @@ def plan(mode, batch, contexts):
             ("control", {}),
             ("short", {"E.batch_idle": 1}),
             ("bypass", {"E.batch_idle": 2}),
+            ("repeat", {}),
+        ]
+    if mode == "batch_front_unmarked":
+        if batch != 16 or max(contexts) > 245760:
+            raise ValueError("Requires a B16 BF16 cache with up to 245760 positions")
+        start = {"E.batch_startup": 3}
+        attention = {"*.batch_return": 15}
+        both = {**attention, **start}
+        return [
+            ("control", {}),
+            ("both", start),
+            ("duplex", attention),
+            ("joined", both),
+            ("norm_joined", {**both, "E.route_stage": 1}),
+            ("tile_joined", {**both, "E.route_stage": 2}),
             ("repeat", {}),
         ]
     if mode in ("batch_startup", "batch_startup_unmarked", "batch_startup_staged"):
@@ -762,6 +778,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_next_unmarked",
                 "batch_idle_unmarked",
                 "batch_startup_unmarked",
+                "batch_front_unmarked",
                 "gdp_spare_unmarked",
                 "early_qk_unmarked",
                 "sampler",

@@ -590,6 +590,7 @@ def main():
             "shared_unmarked",
             "batch_idle_unmarked",
             "batch_startup_unmarked",
+            "batch_front_unmarked",
         )
         and a.dsa_timing
     ):

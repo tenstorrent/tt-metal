@@ -173,6 +173,7 @@ class Compare(unittest.TestCase):
             ("batch_idle_unmarked", 16, 32768),
             ("batch_startup", 16, 32768),
             ("batch_startup_unmarked", 16, 32768),
+            ("batch_front_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
             ("shared_depth", 16, 32768),
             ("shared_unmarked", 16, 32768),
@@ -279,6 +280,7 @@ class Compare(unittest.TestCase):
                     "shared_unmarked",
                     "batch_idle_unmarked",
                     "batch_startup_unmarked",
+                    "batch_front_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])
@@ -319,6 +321,16 @@ class Compare(unittest.TestCase):
                 schedules.plan(mode, 16, [32768]),
                 [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
             )
+
+    def test_batch_front(self):
+        for batch, context in ((1, 4096), (8, 32768), (16, 245761)):
+            with self.assertRaises(ValueError):
+                schedules.plan("batch_front_unmarked", batch, [context])
+        runs = schedules.plan("batch_front_unmarked", 16, [245760])
+        self.assertEqual(
+            [(r.get("E.batch_startup", 0), r.get("*.batch_return", 0), r.get("E.route_stage", 0)) for _, r in runs],
+            [(0, 0, 0), (3, 0, 0), (0, 15, 0), (3, 15, 0), (3, 15, 1), (3, 15, 2), (0, 0, 0)],
+        )
 
     def test_batch_startup(self):
         for mode in ("batch_startup", "batch_startup_unmarked", "batch_startup_staged"):

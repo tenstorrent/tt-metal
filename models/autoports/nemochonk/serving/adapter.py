@@ -116,6 +116,11 @@ def configure_weights():
             from ..tt.read_channels import short_schedules
 
             Prompt.short_reads = short_schedules()[short]
+        from ..tt.attention import Attention
+
+        MoE.route_stage = int(os.getenv("NEMO_BATCH_STAGE", "0"))
+        MoE.batch_startup = int(os.getenv("NEMO_BATCH_STARTUP", "0"))
+        Attention.batch_return = int(os.getenv("NEMO_BATCH_RETURN", "0"))
         MoE.shared_depth = int(os.getenv("NEMO_BATCH_SHARED_DEPTH", "1"))
         MoE.route_input = int(os.getenv("NEMO_ROUTE_INPUT", "0"))
         MoE.early_tp = int(os.getenv("NEMO_EARLY_TP", "0"))
@@ -136,10 +141,7 @@ def configure_weights():
             from ..tt.batch.wide import Boundary
 
             Boundary.mixed_w1 = os.environ["NEMO_BATCH_PROJECTION"]
-        if depth := os.getenv("NEMO_BATCH_ATTENTION_DEPTH"):
-            from ..tt.attention import Attention
-
-            Attention.tall_projection = int(depth)
+        Attention.tall_projection = int(os.getenv("NEMO_BATCH_ATTENTION_DEPTH", "0"))
         if os.getenv("NEMO_RETAIN_BATCH") == "1":
             from ..tt.batch.wide import Boundary
 
@@ -147,8 +149,6 @@ def configure_weights():
         if os.getenv("NEMO_DEEP_EXPERTS") == "1":
             MoE.cache_level = 6
         if route := os.getenv("NEMO_BATCH_ROUTE"):
-            from ..tt.attention import Attention
-
             if route not in ("down", "both", "down14", "both14"):
                 raise ValueError(f"Unknown batched routing schedule {route}")
             Attention.compact_bins = True

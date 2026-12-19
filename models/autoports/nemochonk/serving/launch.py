@@ -65,6 +65,24 @@ def interleave_options(parser):
         help="Use the full precision reciprocal in the selected wide residual reads",
     )
     parser.add_argument(
+        "--batch-startup",
+        type=int,
+        choices=(1, 2, 3),
+        help="For B16 experts, overlap gate selection (1), prime the weight cache (2), or both (3)",
+    )
+    parser.add_argument(
+        "--batch-stage",
+        type=int,
+        choices=(1, 2),
+        help="Stage B16 expert shortcut normalization (1) or tiles (2) on preceding GDP workers",
+    )
+    parser.add_argument(
+        "--batch-return",
+        type=int,
+        choices=(1, 7, 15),
+        help="B16 attention return mask for duplex sends, paired reads, row scatter and packet state",
+    )
+    parser.add_argument(
         "--batch-shared-depth",
         type=int,
         choices=(1, 2, 3),
@@ -426,6 +444,14 @@ def options(argv=None):
                 "--extended-route requires the 240K conversation pool, --four-scatter, --batch-unpack and --overlap-decode, without --batch-route"
             )
         args.batch_route = args.extended_route
+    if args.batch_return and not (args.batch_route and args.dual and args.stripe_decode):
+        parser.error("--batch-return needs split experts, striped decode and B16 BF16 routing")
+    if (args.batch_startup or args.batch_stage) and not (
+        args.batch_route and args.dual and args.stripe_decode and args.deep_experts
+    ):
+        parser.error("B16 startup and staging need split experts, striped decode, deep experts and B16 routing")
+    if args.batch_stage and not (args.route_input == 2 and args.gate_fraction):
+        parser.error("--batch-stage requires --route-input 2 and --gate-fraction")
     if (args.route_input or args.early_tp) and not args.batch_route:
         parser.error("--route-input and --early-tp need --batch-route")
     if args.split_expansion and not (args.users == 16 and args.batch_route and args.early_tp and args.early_tp & 1):
@@ -571,6 +597,9 @@ def weight_environment(args):
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
+        NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
+        NEMO_BATCH_STARTUP=str(getattr(args, "batch_startup", None) or 0),
+        NEMO_BATCH_RETURN=str(getattr(args, "batch_return", None) or 0),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_DEEP_EXPERTS=str(int(bool(getattr(args, "deep_experts", False)))),
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),

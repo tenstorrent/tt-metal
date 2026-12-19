@@ -85,6 +85,9 @@ def flags(args):
         "sparse_experts",
         "batch_attention_depth",
         "batch_shared_depth",
+        "batch_stage",
+        "batch_startup",
+        "batch_return",
     ):
         if getattr(args, name, None):
             result.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
@@ -383,6 +386,9 @@ def run(base, args, stats, ids):
                 "batch_projection",
                 "batch_attention_depth",
                 "batch_shared_depth",
+                "batch_stage",
+                "batch_startup",
+                "batch_return",
                 "row_decode",
                 "deep_experts",
                 "reuse_mixed",
