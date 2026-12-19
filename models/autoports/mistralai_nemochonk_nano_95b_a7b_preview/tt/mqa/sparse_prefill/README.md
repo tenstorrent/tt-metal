@@ -189,6 +189,14 @@ op is not seen). y chip sum, owned-row partials and caches bit-identical to unca
 - Host readback: small integers stored in an fp32 tensor are denormals and read back as 0 (to_torch flushes); the
   kernel output is uint32. sel32_t2 (c5e9de9f237): the kernel still wrote no word (out = stale data of a freed
   [R,1] fp32 tensor); sel32_t3 (2f3fbe9d77c) probes it.
+- sel32_t4 (b75d1eff866, after the NOC-address fix c674d7026aa): rows land. tau32 bit-equal 128/128 at L 2080 / 4128 /
+  8192, keep count equal, rescan path used (27 / 45 overflow rows), 0 err rows; overlap vs the fp32 golden mean
+  0.99962 (L 4096) / 0.99982 (L 9216), min 0.9985. Still failing (strict): scores not exact fp32 (FPU trap above) and
+  the keep mask (1647 / 15768 / 34697 elements) although tau32 and the count match: ttnn.ge(sc32, tau32) in select()
+  is not an exact fp32 compare (host sim: the differences sit in the crafted narrow-band rows, all keys within 2^-9;
+  tf32-like operand truncation fits L 2080). Keeps a superset near tau. Decision by sel32_model1 (test_sel32_model);
+  lead: if SEL32 becomes the default, the mask compare is fixed first (a mask disagreeing with the selected count is
+  a defect in a default path); else it stays a known issue of the opt-in path.
 
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
