@@ -322,3 +322,19 @@ judge it by KL against the fp32 golden, not by padded vs unpadded agreement.
 **Prefill conv chunk** (gdp_convchunk2, 2ffc067; default 64 since c9937d3): qkv_causal_conv1d_silu outputs bit-identical
 for every channel_chunk_size; ms at 8192 / 2048: 384 0.563 / 0.171, 192 0.550 / 0.152, 128 0.527 / 0.147, 96 0.519 /
 0.144, 64 0.483 / 0.135; 704..1408 slower, 2112 does not fit L1.
+
+**B=16 hub, ring and parallel relays** (all B=16 upc2, card lane; us/program). Ring blocks with the default hub
+(gdp_ring): 16 103.41, 24 106.40, 32 105.91, 40 105.88; streamer DRAM reads end 43.1 / 38.4 / 34.1 / 34.6, projection
+outputs ~42-43 in every case (compute bound after the activation). Hub v2 (NCF_HUB_REDUCER=1 + NCF_HUB_GAMMA_LATE=1,
+gdp_hubring, b7402ad): activation at the streamers 27.9 -> 19.6 us, projection outputs 0x281 med 43.3 -> 36.7 (ring 16)
+/ 34.7 (ring 24), but the GDP landing mark 0x603 only 47.7 -> 47.4 / 46.3 and the program 103.28 -> 102.57 / 102.83.
+Parallel relays (NCF_GDP_RELAYS=6, c8d4a15, gdp_relays / gdp_relays2; one free relay core per head column, wave 1 on
+BRISC, wave 2 on NCRISC): accuracy identical, B=1 unchanged (49.09 vs 49.08); expected -6..-9 us at B=16, measured
+102.75 -> 103.16 (noise). Wave-1 sends end 38.2 (1 relay) vs 36.7 (6), wave 2 39.8 vs 41.8.
+**What gates the GDP landing** (gdp_relays2 full trace): not the relays. 0x602 (the reader's fp32 state + conv history
+reads, issued at 0x601 = 2 us) med 46.6 max 50.5; the landing wait 0x603 returns 0.02 us after it. The landed
+projection waits 7-10 us for the reader's own state reads, which end near the DRAM floor (45.5 us: the weight stream
+shares the DRAM; with the default hub and ring 16 the state was in at 29.8). The compute needs the state first at r1;
+gates + conv + sel (7.8 us at upc 2) are held behind it. Opt-in NEMO_GDP_STATE_BR=1 (45f5835): the BRISC (idle until
+the first p) reads the states (mark 0x608), the NCRISC only the conv history and head constants. Expected landing at
+~37-41, r1 at ~47-48 instead of 54.4, up to -6.5 us at GDP end. Job gdp_statebr.
