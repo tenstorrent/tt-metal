@@ -891,14 +891,10 @@ def _boundary_case(mesh_device, gen, t, nm, mm=False):
                            masks=masks, codes=mhc_row_codes(masks) if masks else None, mm=mm)  # fmt: skip
 
 
-def _boundary(b, fold=False):
-    """mhc_boundary + mhc_sinkhorn -> (s', hp, hr, x, h_res, hc'); fold: the Sinkhorn inside mhc_boundary ->
-    (s', hp, x, h_res, hc')."""
+def _boundary(b):
     hc = mhc_compact(b.res, b.hps, post_off=b.n)
     s_new, hp, hr, xn, hc2 = mhc_boundary(b.xs, hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.codes,
-                                          inv_dim=1.0 / b.c, eps=b.norm.eps, sk=b.sk if fold else None)  # fmt: skip
-    if fold:
-        return s_new, hp, xn, hr, hc2
+                                          inv_dim=1.0 / b.c, eps=b.norm.eps)  # fmt: skip
     return s_new, hp, hr, xn, mhc_sinkhorn(hr, b.sk, hc2), hc2
 
 
@@ -906,9 +902,8 @@ def _boundary(b, fold=False):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("nm, mm", [(1, False), (3, False), (3, True)], ids=["nm1", "nm3", "mm3"])
 def test_mhc_boundary(mesh_device, nm, mm):
-    """mhc_boundary + mhc_sinkhorn, and mhc_boundary with the Sinkhorn folded in, vs mhc_post_stats(defer) ->
-    mhc_fincoef -> mhc_mix_norm and mhc_mix_sk's Sinkhorn: bit-identical (row counts of one and several rows per
-    group and leader). mm: the multi-modality layers' path (mhc_post_stats -> mhc_coef(masks) -> mhc_mix_norm)."""
+    """mhc_boundary + mhc_sinkhorn vs mhc_post_stats(defer) -> mhc_fincoef -> mhc_mix_norm and mhc_mix_sk's
+    Sinkhorn: bit-identical (row counts of one and several rows per group and leader). mm: the multi-modality layers' path (mhc_post_stats -> mhc_coef(masks) -> mhc_mix_norm)."""
     gen = torch.Generator().manual_seed(46)
     for t in (96, 928, 3648):
         b = _boundary_case(mesh_device, gen, t, nm, mm)
@@ -926,25 +921,22 @@ def test_mhc_boundary(mesh_device, nm, mm):
         logger.info(f"MHC BOUNDARY t={t} nm={nm}: comparing")
         got = _boundary(b)
         _bitwise(got[:5], (s2, hp, hr, xn, h_res))
-        hc_ref = mhc_compact(h_res, hp, post_off=b.n)
-        _bitwise(got[5], hc_ref)  # the next boundary's compact coefficients
-        logger.info(f"MHC BOUNDARY t={t} nm={nm}: comparing (Sinkhorn folded)")
-        _bitwise(_boundary(b, fold=True), (s2, hp, xn, h_res, hc_ref))
+        _bitwise(got[5], mhc_compact(h_res, hp, post_off=b.n))  # the next boundary's compact coefficients
 
 
 @GALAXY
 @pytest.mark.timeout(600, method="thread")
 def test_mhc_boundary_soak(mesh_device):
-    """Hang watchdog: 54 mhc_boundary calls back to back through the program cache, changing row counts and
-    modalities, the Sinkhorn folded in or not, each call's outputs equal to the first call's of its case (a hang fails
-    on the op timeout / this test's timeout, logged per call)."""
+    """Hang watchdog: 50 mhc_boundary calls back to back through the program cache, changing row counts and
+    modalities, each call's outputs equal to the first call's of its case (a hang fails on the op timeout / this test's
+    timeout, logged per call)."""
     gen = torch.Generator().manual_seed(47)
     cases = [_boundary_case(mesh_device, gen, t, nm, mm)
              for t, nm, mm in ((928, 1, False), (3648, 3, True), (1888, 1, False), (96, 3, False), (1888, 3, True))]
     first = {}
-    for it in range(54):
-        ci = it % 9  # 5 cases, the first four also folded
-        outs = [device0(o) for o in _boundary(cases[ci % 5], fold=ci >= 5)]
+    for it in range(50):
+        ci = it % len(cases)
+        outs = [device0(o) for o in _boundary(cases[ci])]
         ref = first.setdefault(ci, outs)
         for a, b in zip(outs, ref):
             assert torch.equal(a, b), f"call {it} case {ci} differs from the case's first call"
@@ -1001,20 +993,26 @@ def test_mhc_speed(mesh_device):
     for nm in (1, 3):
         bc = _boundary_case(mesh_device, gen, t, nm)
         bc.hc = mhc_compact(bc.res, bc.hps, post_off=n)
-        if nm == 1:
-            bc1 = bc
         cases[f"boundary nm={nm}"] = lambda bc=bc: mhc_boundary(
             bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes, inv_dim=1.0 / c,
             eps=bc.norm.eps)
     hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes,
                                 inv_dim=1.0 / c, eps=bc.norm.eps)[2::2]  # fmt: skip
     cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk, hc_sk)]
-    bmm = _boundary_case(mesh_device, gen, t, 3, mm=True)
-    bmm.hc = mhc_compact(bmm.res, bmm.hps, post_off=n)
-    for nm, b in ((1, bc1), (3, bc), ("mm3", bmm)):
-        cases[f"boundary nm={nm} sk"] = lambda b=b: mhc_boundary(
-            b.xs, b.hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.codes, inv_dim=1.0 / c, eps=b.norm.eps,
-            sk=b.sk)
+    bm = _boundary_case(mesh_device, gen, t, 3, mm=True)
+    bm.hc = mhc_compact(bm.res, bm.hps, post_off=n)
+    cases["boundary mm3"] = lambda: mhc_boundary(bm.xs, bm.hc, bm.ys, bm.phi, bm.consts, bm.norm._weight_bcast(),
+                                                 bm.codes, inv_dim=1.0 / c, eps=bm.norm.eps)  # fmt: skip
+
+    def mm_separate():  # the multi-modality layers' boundary before mhc_boundary took it (PreviewLayer._post / _pre)
+        s2, ss, p = mhc_post_stats(bm.xs, bm.res, bm.ys, bm.hps, bm.phi, post_off=n, n=n)
+        _, hp, hr = mhc_coef(ss, p, bm.consts, masks=bm.masks, width=w)
+        sk = bm.sk
+        return [s2, *mhc_mix_norm(s2, hp, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                  tm.MIX_NORM_SK_CORES, bm.norm._weight_bcast(), bm.masks, inv_dim=1.0 / c,
+                                  norm_eps=bm.norm.eps)]  # fmt: skip
+
+    cases["mm3 separate"] = mm_separate
     cases["compact op"] = lambda: [mhc_compact(bc.res, bc.hps, post_off=n)]
     for skc in (16, 29):
         cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
