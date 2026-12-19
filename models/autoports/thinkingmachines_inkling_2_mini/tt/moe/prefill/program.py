@@ -88,6 +88,7 @@ def program(
     fold_stream=False,
     fold_publish="",
     fold_coop=0,
+    fold_order=0,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -119,6 +120,8 @@ def program(
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
     if fold_w2 and (fold_w2 not in (1, 2) or not (fold_teams and fold_issue) or (fold_w2 == 2 and not fold_stream)):
         raise ValueError("Adjacent lanes require down teams and grouped copies, paired W2 requires pipelined capture")
+    if fold_order and (fold_coop != 2 or fold_order not in (3, 7, 15, 21, 56)):
+        raise ValueError("Chunked W13 order requires two local processors and a supported mask")
     if fold_coop and (fold_coop not in (1, 2, 3) or fold_publish or not (fold_grid and fold_local and fold_issue)):
         raise ValueError("Private K intervals require the folded grid, local down projection and grouped scalar copies")
     if fold_publish and (not fold_grid or fold_publish not in ("write", "cast")):
@@ -211,6 +214,8 @@ def program(
             flags.append(("INK_MOE_FOLD_W2", str(int(fold_w2))))
         if fold_coop:
             flags.append(("INK_MOE_FOLD_COOP", str(int(fold_coop))))
+            if fold_order:
+                flags.append(("INK_MOE_FOLD_ORDER", str(int(fold_order))))
         if fold_publish:
             flags.append(("INK_MOE_FOLD_PUBLISH", "1"))
             if fold_publish == "cast":
@@ -496,6 +501,7 @@ def launch(
     fold_stream=False,
     fold_publish="",
     fold_coop=0,
+    fold_order=0,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -576,6 +582,7 @@ def launch(
         fold_stream=fold_stream,
         fold_publish=fold_publish,
         fold_coop=fold_coop,
+        fold_order=fold_order,
         fold_w2=fold_w2,
         router_copies=router_copies,
         router_short=router_short,

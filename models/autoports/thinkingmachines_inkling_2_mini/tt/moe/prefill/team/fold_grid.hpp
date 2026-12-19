@@ -9,7 +9,7 @@ namespace ink::moe::prefill::resident {
 #endif
 
 #ifdef INK_MOE_FOLD_COOP
-// One compact activation block for all local RISCs. PACK handles the
+// One compact activation block for all local RISCs. By default PACK handles the
 // leading K interval directly from row-major data. The BRISC produces
 // the next interval in CB57. With three producers, the NCRISC also
 // fills the final interval once its weights are available.
@@ -53,11 +53,25 @@ struct LocalInputs {
 #endif
         raw.push_back(72);
 #if INK_MOE_FOLD_COOP > 1
+#ifndef INK_MOE_FOLD_ORDER
         constexpr unsigned count = 72 / INK_MOE_FOLD_COOP;
         constexpr unsigned tail = 72 - count;
+#endif
         DataflowBuffer expanded(57);
         unsigned first = 0;
         do {
+#ifdef INK_MOE_FOLD_ORDER
+            // Each set bit publishes one group of twelve consecutive
+            // K indices. PACK produces the complementary groups in CB60.
+            static_assert(INK_MOE_FOLD_COOP == 2);
+            for (unsigned part = 0; part < 6; ++part) {
+                if (INK_MOE_FOLD_ORDER & (1u << part)) {
+                    expanded.reserve_back(12);
+                    expand_rows<false, 12>(origin + part * 12 * 64, expanded.get_write_ptr(), first, n);
+                    expanded.push_back(12);
+                }
+            }
+#else
             expanded.reserve_back(tail);
 #if INK_MOE_FOLD_COOP == 3
             Semaphore<>(3).set(++step);
@@ -67,6 +81,7 @@ struct LocalInputs {
             Semaphore<>(4).wait_min(step);
 #endif
             expanded.push_back(tail);
+#endif
             first += 3;
         } while (first < n);
 #endif

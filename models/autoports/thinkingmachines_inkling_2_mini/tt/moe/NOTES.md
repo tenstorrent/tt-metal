@@ -149,6 +149,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:24 | Fetch gate and up weights from both NoCs on each active worker | 0.060 | 0.043 | Five native variants passed. The five disabled streams matched. Simulation exercised 2,304 interleavings across all worker roles, trimmed tails, grouped and individual down reads. |
 | 03:27 | Record PACK subtotals in the folded prefill diagnostic | 0.035 | 0.024 | Host timing layout passed at 116 waves. Native builds covered ordinary and paired down stages and all disabled instructions matched. |
 | 03:29 | Cooperative W13 device test and opt-in graph | 0.07 | 0.10 | Device 0.054 h. 384 exact comparisons. Two local processors shortened 2048 rows from 21.60 to 18.69 ms. |
+| 03:35 | Chunked W13 lead and alternating schedules | 0.06 | 0.04 | Five masks checked over 20,183,040 high and low pairs. Unselected binaries retain all five instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -956,3 +957,7 @@ At 6ca534ccf9, visits 0 and 5, positive and signed TP, all 384 comparisons again
 | Multicast | .196 | .809 | 1.424 | 2.405 | 3.820 | 7.024 | 13.911 | 26.843 |
 
 At 2048 rows cooperation brought the measured W13 phase from 14.606 to 11.654 ms and held W2 at 5.044 ms. The visit 0 matrix floors are 3.84 and 1.81 ms. Enabling `INK_WIDE_FOLD_DUO` alongside `INK_WIDE_FOLD_DOWN` and `INK_MOE_FOLD` selects PACK and BRISC for chunks padded to 64 rows or more. Ordered, unmasked and ordinary visits retain their original schedules. The CPU selection check covered 4320 combinations of visit, mixed KV, light post, ordered and batch settings plus launch argument binding for five padded widths.
+
+### Staggering BRISC and PACK work
+
+The original duo emits a 36-tile BRISC batch after PACK has supplied the first 36 tiles of each triple. The probe can publish groups of 12 instead. Five masks assign BRISC the leading 24, 36, 48, alternating or final 36 tiles. All six groups always multiply in increasing K order. Both rings hold a whole number of groups. For every triple, a fully exposed 36-tile suffix costs 72 tile products, or 1.92 ms across 563 triples at 64 cycles each and 1.35 GHz. The 3.84 ms floor is unchanged. The target saving is 0.8 ms per visit at 2048 rows. In the CPU ring check, each of the five choices matched the original slot, diagonal and low address over 220 varying token counts. The experiment adds no buffers and is disabled in every graph.

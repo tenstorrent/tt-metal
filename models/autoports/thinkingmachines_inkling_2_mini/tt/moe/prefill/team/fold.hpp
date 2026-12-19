@@ -94,6 +94,19 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
         if (load && !first) {
             weights.wait_front(144);
         }
+#ifdef INK_MOE_FOLD_ORDER
+        DataflowBuffer expanded(57);
+        for (unsigned part = 0; part < 6; ++part) {
+            const unsigned k = 12 * part;
+            if (INK_MOE_FOLD_ORDER & (1u << part)) {
+                expanded.wait_front(12);
+                matmul_block_k<true>(57, 1, 0, 2 * k, 0, 0, 2, 1, 12, 12, 2);
+                expanded.pop_front(12);
+            } else {
+                fold::product<false, 12, 2, 1>(input + k * 64, code, 2 * k, 0);
+            }
+        }
+#else
         constexpr unsigned count = 72 / INK_MOE_FOLD_COOP;
         for (unsigned k = 0; k < count; k += 12) {
             fold::product<false, 12, 2, 1>(input + k * 64, code, 2 * k, 0);
@@ -104,6 +117,7 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
         expanded.wait_front(tail);
         matmul_block_k<true>(57, 1, 0, 2 * count, 0, 0, 2, 1, tail, tail, 2);
         expanded.pop_front(tail);
+#endif
 #endif
 #elif defined(INK_MOE_FOLD_GRID)
         expanded.wait_front(72);
