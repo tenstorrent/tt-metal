@@ -67,6 +67,24 @@ class Compare(unittest.TestCase):
         changes = [fields.get("*.tp_balance", 0) for _, fields in schedules.plan("tp_balance", 1, [1048576])]
         self.assertEqual(changes, [0, 3, 4, 0])
 
+    def test_output_staging(self):
+        for mode in ("dsa_output", "dsa_output_direct", "dsa_output_unmarked"):
+            for batch, length in ((2, 32768), (1, 1048576), (1, 16)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [length])
+            cases = dict(schedules.plan(mode, 1, [4096, 32768]))
+            self.assertEqual(cases["repeat"], cases["control"])
+            self.assertIsNone(cases["control"]["*.projection_ahead"])
+            self.assertEqual(cases["both52"]["*.projection_ahead"], (52000, "both"))
+            self.assertIn("later52", cases)
+            for changes in cases.values():
+                self.assertEqual(changes["E.sparse_ahead"], (48000, 80, 2))
+                if mode == "dsa_output_direct":
+                    self.assertEqual(changes["E.sparse_direct"], (48, 5))
+                    self.assertEqual(changes["*.scan_trial"], 0)
+                else:
+                    self.assertIsNone(changes["E.sparse_direct"])
+
     def test_matrices(self):
         for mode, n, c in [
             ("keys", 1, 1048576),
@@ -100,6 +118,9 @@ class Compare(unittest.TestCase):
             ("sparse_ahead", 1, 32768),
             ("projection_ahead", 1, 32768),
             ("paired_leads", 1, 32768),
+            ("dsa_output", 1, 32768),
+            ("dsa_output_direct", 1, 32768),
+            ("dsa_output_unmarked", 1, 32768),
             ("direct_notify", 1, 32768),
             ("gdp_release", 1, 32768),
             ("direct_ahead", 1, 32768),
@@ -172,6 +193,7 @@ class Compare(unittest.TestCase):
                     "tp_unmarked",
                     "tail_delays",
                     "tail_early",
+                    "dsa_output_unmarked",
                     "sparse_unmarked",
                     "dsa_unmarked",
                     "shared_unmarked",

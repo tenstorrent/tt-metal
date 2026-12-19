@@ -50,6 +50,15 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
     active = ttnn.RuntimeArgs()
     stream = ttnn.RuntimeArgs()
     defer = schedule in (2, 3)
+    output = projection is not None and projection.output
+    if output:
+        assert schedule == 2 and stage.active_index_mode == "all_digits" and not (stage.scan_trial & 2)
+        assert projection.pages in (64, 80) and stage.weight_queue == (6, 4)
+        local = ("NEMO_DSA_LOCAL_W2", str(projection.pages))
+        cbs.append(layer._cb(19, ttnn.bfloat16, 2048, 128))
+        writer.defines = [*writer.defines, local]
+        if projection.mode == "later":
+            writer.defines = [*writer.defines, ("NEMO_DSA_LATE_W2", "1")]
     if (
         schedule == 3
         and stage.active_index_mode in ("dual_group", "group_tags", "group_digits", "all_digits")
@@ -75,17 +84,27 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
         if projection is not None:
             assert schedule == 2 and len(data) == 11 and stage.active_index_mode in ("all_digits", "tp_bitmap_pad")
             data.extend(projection.read(layer, idx, cols))
+            if output:
+                args = writer.runtime_args[core.x][core.y]
+                assert len(args) == 9 and args[6] == idx
+                writer.runtime_args[core.x][core.y] = [*args, *projection.write(idx)]
         stream[core.x][core.y] = data
     defines = [("NEMO_SHARED_WEIGHT_CB", "1"), ("NEMO_EARLY_GATE", "1"), ("NEMO_REBALANCE", "1")]
     if defer:
-        defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
+        if output:
+            defines.append(local)
+        else:
+            defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
         peers = layer.cores
         if projection is not None and projection.relays is not None:
             # Bank peers and expert relays are disjoint. Register the
             # same semaphore address on both sets, initialized per launch.
             assert not (stage.scan_trial & 2)
             peers = peers.merge(projection.relays)
-            defines.append(("NEMO_DSA_HANDOFF", "6"))
+            if output:
+                writer.defines = [*writer.defines, ("NEMO_DSA_HANDOFF", "6")]
+            else:
+                defines.append(("NEMO_DSA_HANDOFF", "6"))
         sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, peers, 0))
     if projection is not None:
         defines.append(("NEMO_DSA_STAGED", "1"))
@@ -102,7 +121,7 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=No
     reader.defines = defines
     compute.kernel_source = str(TT / "batch" / "project.cpp")
     compute.runtime_args = active
-    compute.defines = [("NEMO_REBALANCE", "1")]
+    compute.defines = [("NEMO_REBALANCE", "1")] + ([local] if output else [])
     if stage.scan_trial & 4:
         compute.defines = [*compute.defines, ("NEMO_STRIPE_UNPACK", "1")]
     writer.defines = [*writer.defines, ("NEMO_SHORT_INDEXER", "1")]

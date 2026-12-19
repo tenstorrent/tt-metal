@@ -10,6 +10,24 @@ void kernel_main() {
     constexpr uint32_t down_k = get_compile_time_arg_val(2);
     const uint32_t bx = get_arg_val<uint32_t>(0);
     const uint32_t by = get_arg_val<uint32_t>(1);
+#ifdef NEMO_DSA_LOCAL_W2
+    // Each peer holds a contiguous fragment of the same physical
+    // 416-tile stripe. The first may start 32 tiles before W2.
+    constexpr uint32_t pages = NEMO_DSA_LOCAL_W2;
+    constexpr uint32_t prefix = 128 - pages;
+    static_assert((pages == 64 || pages == 80) && down_k == 32 && down_cols == 4 && up_cols == 3);
+    const auto peer = [](uint32_t i) {
+        const auto xy = get_arg_val<uint32_t>(10 + i);
+        return get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(9));
+    };
+    cb_reserve_back(19, 128);
+    const auto weights = get_write_ptr(19);
+    auto first = [&]() { noc_async_read(peer(0) + (pages - prefix) * 2048, weights, prefix * 2048); };
+#ifndef NEMO_DSA_LATE_W2
+    // The activation read barrier below also retires this prefix.
+    first();
+#endif
+#endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         uint32_t cols = pass ? down_cols : up_cols;
         uint32_t k_tiles = pass ? down_k : 96;
@@ -41,12 +59,35 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(input, k_tiles);
         stamps.mark(3 + 5 * pass);
+#ifdef NEMO_DSA_LOCAL_W2
+        if (!pass) {
+#ifdef NEMO_DSA_LATE_W2
+            first();
+#endif
+            noc_async_read(peer(1), weights + prefix * 2048, pages * 2048);
+            noc_async_read_barrier();
+            cb_push_back(19, 128);
+            stamps.mark(11);
+        }
+#endif
         cb_wait_front(output, cols);
         stamps.mark(4 + 5 * pass);
         noc_async_write(get_read_ptr(output), get_noc_addr(bx, by, dst), 64 * cols);
         noc_async_write_barrier();
         cb_pop_front(output, cols);
         stamps.mark(5 + 5 * pass);
+#if defined(NEMO_DSA_LOCAL_W2) && defined(NEMO_DSA_HANDOFF)
+        if (!pass) {
+            // W1 publication proves its final source tag retired. The
+            // read barrier above also retired W2. Expert relays can
+            // now overwrite either shared projection shard.
+            const auto count = get_arg_val<uint32_t>(12);
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto xy = get_arg_val<uint32_t>(13 + i);
+                noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(NEMO_DSA_HANDOFF)), 1);
+            }
+        }
+#endif
 #ifdef INDEXER
 #ifdef NEMO_EARLY_INDEX
         if (!pass && idx >= 16 && idx < 22) {
@@ -63,6 +104,11 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(pass ? 0 : 2)), 1);
         }
         noc_async_atomic_barrier();
+#ifdef NEMO_DSA_LOCAL_W2
+        if (!pass) {
+            stamps.mark(12);
+        }
+#endif
     }
 #ifdef NEMO_PROFILE
     stamps.write(TensorAccessorArgs<3>(), 64 + get_arg_val<uint32_t>(6));

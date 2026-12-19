@@ -51,7 +51,13 @@ void kernel_main() {
         UNPACK((llk_unpack_AB_custom_mm_init<false>(x, weight)));
 #endif
 #else
+#ifdef NEMO_DSA_LOCAL_W2
+        // Both projections retain the same BF16 tile format.
+        static_assert(groups == 1 && up == 3 && down == 4 && dk == 32 && chunk == 32);
+        const uint32_t weight = pass ? 19 : 1;
+#else
         constexpr uint32_t weight = 1;
+#endif
 #ifdef NEMO_STRIPE_UNPACK
         static_assert((groups == 1 || groups == 2) && chunk == 32 && dk == 32);
         UNPACK((llk_unpack_AB_custom_mm_init<false>(x, weight)));

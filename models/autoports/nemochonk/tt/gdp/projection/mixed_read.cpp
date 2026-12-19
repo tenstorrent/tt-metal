@@ -51,7 +51,13 @@ void stream() {
 #endif
 #ifdef NEMO_REBALANCE
     const uint32_t active_up = get_arg_val<uint32_t>(8);
+#ifdef NEMO_DSA_LOCAL_W2
+    // Retain the packed stride. The writer fetches all W2 tiles.
+    static_assert(panels == 1 && up_tiles == 288 && down_tiles == 128 && chunk == 32 && stride == 416);
+    const uint32_t input_tiles = active_up;
+#else
     const uint32_t input_tiles = active_up + stride - up_tiles;
+#endif
 #elif defined(NEMO_SPLIT_VALUE)
     const uint32_t input_tiles = protect ? 96 * (aux ? 2 : 3) : up_tiles;
 #else

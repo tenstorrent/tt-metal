@@ -44,6 +44,45 @@ class ProjectionTest(unittest.TestCase):
                     self.assertEqual(slots[peers[j]] + t * 2048, expected)
                 self.assertTrue(all(p == 0 for p in peers[(end - first) // 64 :]))
 
+    def test_output(self):
+        reserved = {(i % 11, i // 11) for i in range(45)}
+        for mode in ("output", "both", "later"):
+            lead = NextProjection(self.buf, self.layer, (52000, mode))
+            pages = 64 if mode == "output" else 80
+            self.assertEqual(lead.pages, pages)
+            offsets = {}
+            for index, point, bank, slot, base in lead.placement((11, 10), reserved):
+                self.assertNotIn(point, reserved)
+                self.assertNotIn(point, offsets)
+                self.assertEqual(index, bank * 3 + slot)
+                origin = self.layer.weights.buffer_address() + slot * (416 - 96) * 2048
+                self.assertEqual((base - origin) % 2048, 0)
+                offsets[point] = (base - origin) // 2048
+                lead.sources.setdefault(index, []).append(point)
+            self.assertEqual(len(offsets), 48)
+            for index in range(24):
+                cols = {21: 1, 23: 2}.get(index, 3)
+                addr, first, end, peer, *unused = lead.read(self.layer, index, cols)
+                self.assertEqual(unused, [0, 0])
+                self.assertEqual(addr, self.buf.buffer_address())
+                dst, left, right = lead.write(index)
+                self.assertEqual(dst, addr)
+                self.assertEqual(offsets[left] + (2 * pages - 128), 288)
+                self.assertEqual(offsets[right], 416 - pages)
+                if pages == 80 and cols == 3:
+                    self.assertEqual((first, end, peer), (256, 288, left))
+                else:
+                    self.assertEqual((first, end, peer), (0, 0, 0))
+            # Give both shards of each of twenty readers to different
+            # expert relays. Only the projection writer signals reuse.
+            targets = list(offsets)[:20] + list(offsets)[24:44]
+            streams = [(i, [i], []) for i in range(40)]
+            waits = lead.handoff(streams, list(range(100, 140)), targets, object())
+            self.assertEqual(list(waits.values()), [(1, 0)] * 40)
+            for i in range(24):
+                self.assertEqual(len(lead.read(self.layer, i, {21: 1, 23: 2}.get(i, 3))), 6)
+                self.assertEqual(lead.write(i)[3:], [2, 100 + i, 120 + i] if i < 20 else [0, 0, 0])
+
     def test_handoff(self):
         lead = NextProjection(self.buf, self.layer, (48000, "raw"))
         lead.sources = {0: [200, 201, 202], 1: [203, 204, 205], 2: [206, 241, 242]}

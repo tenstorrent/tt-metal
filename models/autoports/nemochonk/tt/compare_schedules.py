@@ -14,6 +14,9 @@ GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
 
 MODES = (
     *GDP_SPARE,
+    "dsa_output",
+    "dsa_output_direct",
+    "dsa_output_unmarked",
     "keys",
     "tp_history",
     "tp_packets",
@@ -289,6 +292,30 @@ def plan(mode, batch, contexts):
             ("split", {"M.single_notify": 2}),
             ("repeat", {}),
         ]
+    if mode in ("dsa_output", "dsa_output_direct", "dsa_output_unmarked"):
+        if batch != 1 or not 4096 <= max(contexts) <= 73728:
+            raise ValueError("DSA output staging requires the standard B1 program")
+        base = {
+            "E.sparse_ahead": (48000, 80, 2),
+            "E.sparse_direct": (48, 5) if mode == "dsa_output_direct" else None,
+            "*.projection_ahead": None,
+            "*.scan_trial": 0,
+        }
+        # Preserve the expert schedule when measuring the M * E triple.
+        # Separate the W2 transfer, W1 tail, and start of the NoC reads.
+        both = {**base, "*.projection_ahead": (52000, "both")}
+        cases = [
+            ("control", base),
+            ("tail52", {**base, "*.projection_ahead": (52000, "tail")}),
+            ("output52", {**base, "*.projection_ahead": (52000, "output")}),
+            ("both52", both),
+            ("both48", {**base, "*.projection_ahead": (48000, "both")}),
+            ("both56", {**base, "*.projection_ahead": (56000, "both")}),
+            ("later52", {**base, "*.projection_ahead": (52000, "later")}),
+        ]
+        if mode != "dsa_output_direct":
+            cases.append(("table52", {**both, "*.scan_trial": 1}))
+        return [*cases, ("repeat", base)]
     if mode == "paired_leads":
         if batch != 1 or max(contexts) > 1048576:
             raise ValueError("Paired attention leads require a single sequence")
@@ -604,6 +631,7 @@ def run(model, args, replay):
                 "tail_delays",
                 "tail_early",
                 "sparse_unmarked",
+                "dsa_output_unmarked",
                 "dsa_unmarked",
                 "shared_unmarked",
                 "batch_next_unmarked",
