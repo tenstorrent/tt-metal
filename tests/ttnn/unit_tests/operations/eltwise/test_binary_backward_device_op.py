@@ -713,3 +713,92 @@ def test_add_bw_non_32x32_tile_routes_to_composite(device, expect_error):
     a_tt, b_tt, g_tt = mk(1), mk(2), mk(3)
     with expect_error(RuntimeError, "same tile shape"):
         ttnn.add_bw(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+# ---------------------------------------------------------------------------
+# Program-cache + dispatch-count assertions.
+# ---------------------------------------------------------------------------
+
+# All 5 ops on the shared device-op path. mul uses full ternary reader; add/sub/rsub use grad-only reader; div uses ternary.
+_OP_TABLE_ALL = _OP_TABLE + [("mul", ttnn.mul_bw, -5.0, 5.0)]
+
+
+def _run_bw_once(op_fn, shape, dtype, mc, device, other_low, other_high, seed_base=0):
+    _, a_tt = _pt_and_tt(shape, -1.0, 1.0, device, dtype, mc, required_grad=True, seed=seed_base + 1)
+    _, b_tt = _pt_and_tt(shape, other_low, other_high, device, dtype, mc, required_grad=True, seed=seed_base + 2)
+    _, g_tt = _pt_and_tt(shape, -3.0, 3.0, device, dtype, mc, seed=seed_base + 3)
+    return op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_hit_on_identical_run(op_name, op_fn, other_low, other_high, device):
+    # Second identical call must reuse the cached program (no new entry) — contract for the shared device-op.
+    device.enable_program_cache()
+    shape, mc, dtype = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _run_bw_once(op_fn, shape, dtype, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    assert entries_after_first >= 1, f"{op_name}: expected ≥1 cache entry after first call, got {entries_after_first}"
+    _run_bw_once(op_fn, shape, dtype, mc, device, other_low, other_high, seed_base=100)
+    assert device.num_program_cache_entries() == entries_after_first, (
+        f"{op_name}: identical second call added entries ({device.num_program_cache_entries()} vs {entries_after_first}) "
+        "— program hash is unstable or depends on tensor address"
+    )
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_shape(op_name, op_fn, other_low, other_high, device):
+    # Different-shape call must miss and compile a new program.
+    device.enable_program_cache()
+    mc, dtype = ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _run_bw_once(op_fn, (1, 1, 32, 32), dtype, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, (1, 1, 320, 384), dtype, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: different shape did not add a cache entry — shape dropped from program hash"
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_program_cache_miss_on_different_dtype(op_name, op_fn, other_low, other_high, device):
+    # dtype change toggles fp32_dest_acc_en → different kernel defines → cache miss required.
+    device.enable_program_cache()
+    shape, mc = (1, 1, 320, 384), ttnn.DRAM_MEMORY_CONFIG
+    _run_bw_once(op_fn, shape, ttnn.bfloat16, mc, device, other_low, other_high, seed_base=0)
+    entries_after_first = device.num_program_cache_entries()
+    _run_bw_once(op_fn, shape, ttnn.float32, mc, device, other_low, other_high, seed_base=100)
+    assert (
+        device.num_program_cache_entries() > entries_after_first
+    ), f"{op_name}: dtype change did not add a cache entry — fp32_dest_acc_en missing from program hash"
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_fused_path_dispatches_single_program(op_name, op_fn, other_low, other_high, device):
+    # Non-broadcast + both-grads-required = fused device-op path; exactly 1 program proves no composite fallback.
+    device.enable_program_cache()
+    _run_bw_once(op_fn, (1, 1, 320, 384), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, device, other_low, other_high)
+    entries = device.num_program_cache_entries()
+    assert entries == 1, (
+        f"{op_name}: fused device-op path dispatched {entries} programs; expected exactly 1 "
+        "(a value >1 means silent composite fallback — see soft_fallback_reason)"
+    )
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("op_name,op_fn,other_low,other_high", _OP_TABLE_ALL)
+def test_bw_broadcast_dispatches_fused_plus_reduces(op_name, op_fn, other_low, other_high, device):
+    # Broadcast on full mask = fused compute + per-operand reduce-to-shape; >1 program proves the reduce path is live.
+    device.enable_program_cache()
+    mc, dtype = ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16
+    _, a_tt = _pt_and_tt((1, 1, 1, 128), -1.0, 1.0, device, dtype, mc, required_grad=True, seed=1)
+    _, b_tt = _pt_and_tt((1, 1, 32, 128), other_low, other_high, device, dtype, mc, required_grad=True, seed=2)
+    _, g_tt = _pt_and_tt((1, 1, 32, 128), -3.0, 3.0, device, dtype, mc, seed=3)
+    op_fn(g_tt, a_tt, b_tt, memory_config=mc)
+    entries = device.num_program_cache_entries()
+    assert entries >= 2, (
+        f"{op_name}: broadcast run compiled {entries} program(s); expected ≥2 "
+        "(fused compute + reduce_grad_to_operand_shape — a count of 1 means reduce was skipped)"
+    )
+    device.disable_and_clear_program_cache()
