@@ -1,4 +1,4 @@
-Current item: fold two and four short rows directly from contiguous stripe transfers | started 2026-12-19 02:03:07 UTC | next: compare compact histories then measure the best combined schedules | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: localize the attention completion signal to the six head reducers | started 2026-12-19 02:07:48 UTC | next: profile solo attention and the fastest mixed precision layout | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3478,3 +3478,28 @@ At f81989a9111 (.0116 h), both compact activation variants passed all 20 compari
 **Eliminate an intermediate activation copy.** The receiver-pull and folded variants have distinct input layouts. At B2/B4 the combined graph can consume 18432/36864 bytes per worker directly from the landing buffer and skip retile-to-CB0 followed by a new pass over CB0. The 36864/73728 bytes removed per worker cost at least .85/1.71 µs at 32 bytes/cycle, plus instructions and synchronization. Estimate .07 h implementation and .016 h board time, target 3/5 µs per visit incremental, in addition to the larger savings from using both existing schedules together. For the first tile only, a temporary in CB0 keeps the original activation rows valid. Verify every source and destination on CPU and require exact decoder outputs.
 
 The CPU index replay recovered all 9216/18432 contiguous words and verified the source was still intact at every vector read. With four live rows per group, the last input word of group zero is 767, below the start of destination tile one at 1024. Tile zero alone needs staging. Compare against direct row pulls with and without a separate fold.
+
+**Reporting the short sweep.** Estimate .04 h for checking the 553/436 reasoning rows, 1066 whole SWE and 67 generated rows and assembling a table directly from the logged values. Keep whole-sample numbers alongside reply-only results. Check that bucket populations and per-visit route counts agree with the totals. This is model output at the prompt projection before the device sampler. No served result is inferred.
+
+#### Projection and cache arithmetic at 7ca249d9f7f
+
+.1199 device h, 12 complete prefill cases. Each cell gives KL mean / p95 / top-1 %. Changes count position/visit pairs with a different expert set, then the first visit,position (zero based). Exact decoder replay is separate. Input and output mean scaled signed QKV and scaled WO, both uses the two together, router adds sign compensation on the router. The control uses signed BF16 QKV with four lane sums, signed TP outputs, masked expert high terms and expanded two-term KV. Offset uses compact nine-bit corrections throughout. Mixed N allocates N expanded visits, 48−2N compact and N single-term. Split is 24 expanded followed by 24 single-term. Expanded here refers to both hardware FP16 terms, each rounded to the respective device input width. All scores compare against the same CPU FP32 reference.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| control | 1.4087e-06 / 8.3536e-06 / 100.00 | 7.9905e-07 / 6.2801e-06 / 100.00 | 0 | 0.00065514 / 0.0008698 / 99.62 | 2.7681e-07 / 6.0465e-07 / 100.00 | 129 at 33,233 |
+| input | 1.4038e-06 / 8.2905e-06 / 100.00 | 7.9784e-07 / 6.2555e-06 / 100.00 | 0 | 0.0020051 / 0.0027405 / 99.25 | 9.6352e-07 / 3.1963e-06 / 100.00 | 268 at 25,712 |
+| output | 0.00012087 / 2.4918e-05 / 100.00 | 0.00015233 / 3.2866e-05 / 100.00 | 72 at 26,293 | 0.0020046 / 0.0027309 / 99.25 | 6.6958e-07 / 2.3188e-06 / 100.00 | 264 at 25,712 |
+| both | 0.00012106 / 2.4986e-05 / 100.00 | 0.00015256 / 3.2913e-05 / 100.00 | 72 at 26,293 | 0.044235 / 0.064431 / 97.09 | 9.6456e-06 / 6.1797e-05 / 100.00 | 1499 at 15,839 |
+| both_router | 0.00012053 / 2.3157e-05 / 100.00 | 0.0001519 / 3.2834e-05 / 100.00 | 72 at 26,293 | 0.00216 / 0.0026643 / 99.34 | 6.4228e-07 / 2.6734e-06 / 100.00 | 257 at 25,712 |
+| offset | 0.0001293 / 3.5285e-05 / 100.00 | 0.00016302 / 5.5014e-05 / 100.00 | 90 at 26,293 | 0.002012 / 0.002876 / 99.25 | 9.8369e-07 / 3.449e-06 / 100.00 | 276 at 25,712 |
+| offset_input | 0.00018997 / 0.00015011 / 100.00 | 0.00023996 / 0.00036568 / 100.00 | 215 at 20,485 | 0.0020046 / 0.0027328 / 99.25 | 9.4671e-07 / 2.6477e-06 / 100.00 | 267 at 25,712 |
+| offset_both | 0.00019063 / 0.00015057 / 100.00 | 0.00024079 / 0.00036551 / 100.00 | 215 at 20,485 | 0.13708 / 0.49609 / 90.71 | 0.00014941 / 0.00057509 / 100.00 | 6779 at 10,149 |
+| mixed18 | 0.0003682 / 0.00097077 / 99.82 | 0.00018053 / 0.0004788 / 99.77 | 201 at 26,293 | 0.01112 / 0.014907 / 98.41 | 3.7659e-07 / 1.9304e-06 / 100.00 | 458 at 30,706 |
+| mixed12 | 0.00047756 / 0.00057809 / 100.00 | 0.00036281 / 0.00040711 / 100.00 | 131 at 26,293 | 0.0048167 / 0.00058867 / 99.72 | 1.2499e-07 / 8.2455e-07 / 100.00 | 118 at 36,8 |
+| mixed6 | 0.00019215 / 0.00014153 / 100.00 | 0.00024248 / 0.00036178 / 100.00 | 218 at 20,485 | 0.14259 / 0.52834 / 90.99 | 0.00020462 / 0.00081605 / 100.00 | 6757 at 10,149 |
+| split | 0.0012798 / 0.0036139 / 99.10 | 0.00074329 / 0.0017383 / 99.08 | 519 at 24,95 | 0.042046 / 0.049005 / 96.72 | 2.0215e-06 / 6.1438e-06 / 100.00 | 1094 at 24,387 |
+
+All 12 generated-only top-1 rates were 100%. However, offset_both and mixed6 regressed on prompted tokens at (10,149). Combined QKV/WO regressed at (15,839), fixed on this sample by adding router signs. Control and mixed12 have the best joint top-1 results. The latter has higher mean KL on both corpora despite 99.72% SWE agreement. Check long positions for the fast variants, with the same prompt coverage and precision controls. Reject the severe prompt regressions.
+
+**Reduction barrier.** B5f804934fe recorded the last 2048-position local partial near 48.3 µs, followed by head gathering, combination, multicast and release. The first shared arrival need only cover the 32 stripes that own a given KV head. With a 72-way barrier removed, forecast .8–2 µs saved per visit plus any overlap from completing the earlier head group independently. Use the existing leader's counter only for the last global release. The first two epochs are unchanged. The six head workers have private unused counters at the corresponding address. Limit to direct B1/B2; keep all other cases unchanged. Estimate .08 h design and verification, .025 h device. Also compare a second approach sending the B1 partials directly into the head receivers before notification, avoiding up to 32 remote reads of 640 bytes per receiver (≥.47 µs link time plus issue).
