@@ -369,7 +369,9 @@ double level(double cap, const std::vector<double>& others_sorted);
 // its wait), solved top-down once per door with the readers it binds closed (capped at the room their other doors
 // leave) and the others open. Every-bank readers stay near fair (spread from rt), one-door readers get the tree's
 // shares flattened by their windows. Exact, finite, deterministic. Units: own, door_cap and the paces in pages per
-// cycle (any per-cycle unit, the same for all), win in pages, rt in cycles.
+// cycle (any per-cycle unit, the same for all), win in pages, rt in cycles. DOOR3: resp_bytes > 0 (the bytes of one
+// read) adds the response network: every link of the responses' routes that can bind is a stage-1 resource of
+// LINK_B / (flits x 64) pages a cycle (DESIGN.md 2.84 DOOR3); 0 = without it (bit-identical to DOOR1).
 struct Coupled {
     std::vector<double> pace;    // per reader, over all its doors
     std::vector<double> served;  // per door
@@ -381,10 +383,11 @@ Coupled coupled_pace(
     const std::vector<double>& own,
     const std::vector<double>& door_cap,
     const std::vector<double>& win = {},
-    const std::vector<double>& rt = {});
+    const std::vector<double>& rt = {},
+    double resp_bytes = 0.0);
 
 // DOOR1: finite work[i] pages per reader, drained in phases at reader completions with coupled_pace among the active
-// readers (<= N phases). A block-0 burst = win +inf, work = the block. -> finish times (cycles).
+// readers (<= N phases). A block-0 burst = win +inf, work = the block. resp_bytes as coupled_pace. -> finish times (cycles).
 std::vector<double> coupled_drain(
     int noc,
     const std::vector<XY>& readers,
@@ -393,7 +396,8 @@ std::vector<double> coupled_drain(
     const std::vector<double>& door_cap,
     const std::vector<double>& work,
     const std::vector<double>& win = {},
-    const std::vector<double>& rt = {});
+    const std::vector<double>& rt = {},
+    double resp_bytes = 0.0);
 
 // Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
 // Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared

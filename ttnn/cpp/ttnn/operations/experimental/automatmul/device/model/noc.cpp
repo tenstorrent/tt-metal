@@ -975,6 +975,74 @@ std::vector<TKey> tree_path(int noc, XY src, XY door) {
 }
 }  // namespace
 
+namespace {
+// DOOR3 (DESIGN.md 2.84 "DOOR3"): coupled_pace's response-link resources. Columns 0..7 of fx / cx are the doors
+// (frac, door_cap); then one column per link of the responses' routes (route(noc, door, reader): inject at the door's
+// NIU, hops, eject at the reader) that can bind: its load with every reader at min(own, win / rt) exceeds its capacity
+// LINK_B / (flits(page) x FLIT) pages a cycle. Reader i's coefficient on link l = the sum of frac[i][d] over the doors d
+// whose responses to it cross l. Links in first-seen order (readers in order, doors 0..7, along the route).
+void resp_links(
+    int noc,
+    const std::vector<XY>& readers,
+    const std::vector<std::vector<double>>& frac,
+    const std::vector<double>& own,
+    const std::vector<double>& win,
+    const std::vector<double>& rt,
+    const std::vector<double>& door_cap,
+    double resp_bytes,
+    std::vector<std::vector<double>>& fx,
+    std::vector<double>& cx) {
+    const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
+    const size_t n = readers.size(), nd = ep.size();
+    const double lc = LINK_B / (double(flits(resp_bytes)) * double(FLIT));
+    std::map<Link, size_t> id;
+    std::vector<std::vector<std::pair<size_t, double>>> col;  // per link: (reader, coefficient)
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t d = 0; d < nd; ++d) {
+            if (frac[i][d] <= 0.0 || ep[d] == readers[i]) {
+                continue;
+            }
+            for (const Link& l : route(noc, ep[d], readers[i])) {
+                auto it = id.find(l);
+                if (it == id.end()) {
+                    it = id.emplace(l, col.size()).first;
+                    col.emplace_back();
+                }
+                auto& c = col[it->second];
+                if (!c.empty() && c.back().first == i) {
+                    c.back().second += frac[i][d];
+                } else {
+                    c.emplace_back(i, frac[i][d]);
+                }
+            }
+        }
+    }
+    std::vector<size_t> keep;
+    for (size_t l = 0; l < col.size(); ++l) {
+        double ub = 0.0;
+        for (const auto& [i, a] : col[l]) {
+            const double w = win.empty() ? kInf : win[i], r = rt.empty() ? 0.0 : rt[i];
+            ub += a * std::min(own[i], r > 0.0 ? w / r : kInf);
+        }
+        if (ub > lc) {
+            keep.push_back(l);
+        }
+    }
+    fx.assign(n, std::vector<double>(nd + keep.size(), 0.0));
+    cx.assign(door_cap.begin(), door_cap.end());
+    for (size_t i = 0; i < n; ++i) {
+        std::copy(frac[i].begin(), frac[i].end(), fx[i].begin());
+    }
+    for (size_t k = 0; k < keep.size(); ++k) {
+        for (const auto& [i, a] : col[keep[k]]) {
+            fx[i][nd + k] = a;
+        }
+        cx.push_back(lc);
+    }
+}
+
+}  // namespace
+
 Coupled coupled_pace(
     int noc,
     const std::vector<XY>& readers,
@@ -982,29 +1050,42 @@ Coupled coupled_pace(
     const std::vector<double>& own,
     const std::vector<double>& door_cap,
     const std::vector<double>& win,
-    const std::vector<double>& rt) {
+    const std::vector<double>& rt,
+    double resp_bytes) {
     const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
     const size_t n = readers.size(), nd = ep.size();
+    // DOOR3: with resp_bytes > 0 the response network's links are resources too (resp_links): reader i loads link l
+    // with the sum of frac[i][d] over the doors whose responses to it cross l, a link carries LINK_B / (bytes on the
+    // wire per page) pages a cycle. Stage 1 prices doors and links alike; stage 2 (request trees) is per door.
+    std::vector<std::vector<double>> fx;
+    std::vector<double> cx;
+    if (resp_bytes > 0.0) {
+        resp_links(noc, readers, frac, own, win, rt, door_cap, resp_bytes, fx, cx);
+    }
+    const bool rx = resp_bytes > 0.0;
+    const auto& F = rx ? fx : frac;
+    const auto& CAP = rx ? cx : door_cap;
+    const size_t nr = rx ? cx.size() : nd;
     auto W = [&](size_t i) { return win.empty() ? kInf : win[i]; };
     auto RT = [&](size_t i) { return rt.empty() ? 0.0 : rt[i]; };
     Coupled o{std::vector<double>(n, 0.0), std::vector<double>(nd, 0.0)};
     std::vector<int> bind(n, -1);
-    std::vector<char> fixed(n, 0), done(nd, 0);
-    std::vector<double> load(nd, 0.0);
+    std::vector<char> fixed(n, 0), done(nr, 0);
+    std::vector<double> load(nr, 0.0);
     // stage 1: door prices, highest first
-    for (size_t round = 0; round < nd; ++round) {
+    for (size_t round = 0; round < nr; ++round) {
         int best = -1;
         double bp = -1.0;
-        for (size_t d = 0; d < nd; ++d) {
+        for (size_t d = 0; d < nr; ++d) {
             if (done[d]) {
                 continue;
             }
             TreeIn t;
             std::vector<size_t> m;
             for (size_t i = 0; i < n; ++i) {
-                if (!fixed[i] && frac[i][d] > 0.0) {
+                if (!fixed[i] && F[i][d] > 0.0) {
                     m.push_back(t.frac.size());
-                    t.frac.push_back(frac[i][d]);
+                    t.frac.push_back(F[i][d]);
                     t.win.push_back(W(i));
                     t.rt.push_back(RT(i));
                     t.cap.push_back(own[i]);
@@ -1013,7 +1094,7 @@ Coupled coupled_pace(
             if (m.empty()) {
                 continue;
             }
-            const double room = door_cap[d] - load[d];
+            const double room = CAP[d] - load[d];
             const double p = room <= 0.0 ? kInf : fill_wait(t, m, room, 0.0);
             if (p > bp) {
                 bp = p;
@@ -1025,10 +1106,10 @@ Coupled coupled_pace(
         }
         const size_t d = size_t(best);
         done[d] = 1;
-        const double room = std::max(0.0, door_cap[d] - load[d]);
+        const double room = std::max(0.0, CAP[d] - load[d]);
         std::vector<size_t> m;
         for (size_t i = 0; i < n; ++i) {
-            if (!fixed[i] && frac[i][d] > 0.0) {
+            if (!fixed[i] && F[i][d] > 0.0) {
                 m.push_back(i);
             }
         }
@@ -1048,20 +1129,20 @@ Coupled coupled_pace(
             std::stable_sort(u.begin(), u.end(), [&](size_t a, size_t b) { return own[a] < own[b]; });
             double left = room, wsum = 0.0;
             for (size_t i : u) {
-                wsum += frac[i][d];
+                wsum += F[i][d];
             }
             for (size_t i : u) {
                 const double lv = left / wsum;
                 o.pace[i] = std::min(own[i], lv);
-                left -= o.pace[i] * frac[i][d];
-                wsum -= frac[i][d];
+                left -= o.pace[i] * F[i][d];
+                wsum -= F[i][d];
             }
         }
         for (size_t i : m) {
             fixed[i] = 1;
             bind[i] = int(d);
-            for (size_t e = 0; e < nd; ++e) {
-                load[e] += frac[i][e] * o.pace[i];
+            for (size_t e = 0; e < nr; ++e) {
+                load[e] += F[i][e] * o.pace[i];
             }
         }
     }
@@ -1084,9 +1165,9 @@ Coupled coupled_pace(
             if (bind[i] == int(d)) {
                 any = true;
                 cap = own[i];
-                for (size_t e = 0; e < nd; ++e) {
-                    if (e != d && frac[i][e] > 0.0) {
-                        cap = std::min(cap, p1[i] + std::max(0.0, door_cap[e] - load[e]) / frac[i][e]);
+                for (size_t e = 0; e < nr; ++e) {
+                    if (e != d && F[i][e] > 0.0) {
+                        cap = std::min(cap, p1[i] + std::max(0.0, CAP[e] - load[e]) / F[i][e]);
                     }
                 }
             }
@@ -1100,7 +1181,7 @@ Coupled coupled_pace(
         if (!any) {
             continue;
         }
-        const auto r = door_tree(t, door_cap[d]);
+        const auto r = door_tree(t, CAP[d]);
         for (size_t j = 0; j < idx.size(); ++j) {
             if (bind[idx[j]] == int(d)) {
                 o.pace[idx[j]] = std::min(t.cap[j], r[j]);
@@ -1127,7 +1208,8 @@ std::vector<double> coupled_drain(
     const std::vector<double>& door_cap,
     const std::vector<double>& work,
     const std::vector<double>& win,
-    const std::vector<double>& rt) {
+    const std::vector<double>& rt,
+    double resp_bytes) {
     const size_t n = readers.size();
     std::vector<double> left = work, fin(n, 0.0);
     std::vector<size_t> act;
@@ -1148,7 +1230,7 @@ std::vector<double> coupled_drain(
             w.push_back(win.empty() ? std::numeric_limits<double>::infinity() : win[i]);
             q.push_back(rt.empty() ? 0.0 : rt[i]);
         }
-        const auto c = coupled_pace(noc, r, f, o, door_cap, w, q);
+        const auto c = coupled_pace(noc, r, f, o, door_cap, w, q, resp_bytes);
         double dt = std::numeric_limits<double>::infinity();
         for (size_t j = 0; j < act.size(); ++j) {
             if (c.pace[j] > 0.0) {

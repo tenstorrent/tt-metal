@@ -15030,6 +15030,54 @@ open (its Jacobi map is antitone with gain > 1).
   - p2i16, A against B: span 99.2 k against 100.4 k, unchanged.
   - Consequence: per-bank static request VCs on the il path would not recover this loss. Keep the il reads on VC 1.
 
+**DOOR3 (2026-12-19): the response network, validated on rowp; response links in coupled_pace.**
+- Offline simulator `scratchpad/door3/sim/dsim.cpp` (analysis only). It generalizes ISR-6's rqsim2 (ttsim-perf's BH
+  router rules, which reproduced 30 decode points on NoC0) to:
+  - both NoCs, with NoC1 routing Y- then X- in its mirrored coordinates;
+  - DRAM read responses on the request's NoC: ceil(bytes / 64) + 1 flits, response VC pair 6 / 7;
+  - one GDDR channel per bank, shared by its NoC0 and NoC1 doors;
+  - per door: the PRV-10 read floor, DOOR_RD slots held until the response's tail leaves, one response at a time.
+
+  Each rowp core runs a weight stream (NoC0, the wstream loop: 2 blocks ahead, 3 slots) and an in0 stream (NoC1, 2 blocks
+  in flight, 3 slots, res 1), and the compute pops both. Driver: `sim/rowp.py`, `sim/full.py`.
+- rowp (295940), simulated per core against measured, whole workload (64 / G items per core):
+  - rpa: t20 corr 0.976, kernel end 0.973. Every door's reader order and magnitudes match, e.g. bank 0: (1,4) 48 / 44 k,
+    (5,9) 88 / 83, (12,2) 128 / 110, (5,5) 171 / 171.
+  - rpc: t20 0.951, end 0.979.
+  - rpb: t20 0.905, end 0.949.
+
+  So rr per merge with backpressure plus the response side is the law. No through-traffic priority is needed (DOOR1's
+  hypothesis is refuted).
+- **The mechanism DOOR2's request-only sim missed.** rpb's in0 reads (96 cores, every bank, 2 KiB) are bound by the NoC1
+  response links of the door columns. All four column-0 (column-9) doors' responses run down their column, Y-; the
+  link (0,10)->(0,9) carries banks 0 / 1 to all 8 rows plus banks 2 / 3 wrapping, 2.875 doors' worth.
+  - Sim: 95-97 % of a flit per cycle on (0,10)->(0,9) and (9,10)->(9,9). The measured landings give 0.80-0.95 on the
+    same links.
+  - Without the NoC1 response network the sim's rpb t20 falls from 45.1 k to 29.3 k (measured 53.1 k); a 15 % slower
+    DRAM moves it by 2 %.
+  - Steady state (in0 blocks 5-19), all 96 readers together: measured 77.8 pages / kcycle, sim 77.0.
+  - The ~15 % on t20 is the kernel's start: measured block 1 lands 2-3 k later than simulated, consistent with the item
+    list's mask read, which is not simulated. On rpa / rpc it is also the door rate (GDDR1's locality term).
+  - Order: x1 < x10 < x12-15 < x2-7 (column 0 doors' request rows favour x1, column 9 doors' favour x10). The sim
+    swaps x1 and x10 (open).
+- **Law (noc::coupled_pace, new argument resp_bytes; 0 = bit-identical to DOOR1, checked on random sets).** Each link
+  on the responses' routes (door NIU inject, hops, reader eject) that can bind is a stage-1 resource:
+  - it can bind when its load with every reader at min(own, win / rt) exceeds its capacity;
+  - capacity LINK_B / (flits(page) x FLIT) pages a cycle;
+  - reader i's coefficient = the sum of frac[i][d] over the doors whose responses to i cross the link.
+
+  The doors and links are priced together, highest clearing price first (DOOR1's stage 1). Stage 2's request trees stay
+  per door. coupled_drain passes resp_bytes through.
+  - rpb: 84.3 pages / kcycle (the column-link bound) against 77.8 measured. The readers come out fair, against
+    measured 0.57-1.16 by column: that spread is the door request trees during the block phases (each in0 block visits
+    2 banks), which stage 2 does not apply to link-bound readers (open).
+  - Cost: 96 every-bank readers 3.3 ms per call, 96 one-door readers 2.3 ms (Apple M-series, -O2).
+  - A per-door variant (rule_r water-fill of the response trees with the door's flows coupled by its FIFO) gave 45
+    pages / kcycle on rpb, against 78 measured. It is refuted and removed: every-bank readers equalize the doors, so
+    the link is shared in proportion, not by port round robin.
+- Not done: SPM9 dshn (295762) and R2D6 GATHER P2 in the sim (both need the in0 multicast and their placements); FIT5
+  probe F; probe G (295425, still PENDING).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
