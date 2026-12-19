@@ -817,6 +817,23 @@ def test_gqa_passes(runtime):
     _check("gqa passes", r, _density(mask, case.geo, case.S), dense_min=None, ref_min=0.999)
 
 
+
+@pytest.mark.parametrize(
+    "geom, heads, kv_heads, passes", [("r1024k256", 4, 4, 1), ("r2048", 8, 2, 2)], ids=["mha", "gqa_passes"]
+)
+def test_union_walk(runtime, geom, heads, kv_heads, passes):
+    """union_walk finds the same pieces in the same order: the output is bit-identical to the full scan."""
+    geo = GEOMETRIES[geom] if geom in GEOMETRIES else Geometry(2048, 2048 * MESH_CONFIG.sp_size, 256)
+    case = Case(runtime, geo, heads_per_device=heads, kv_heads_per_device=kv_heads)
+    mask = make_mask(case.geo, case.S, case.H, density=0.2, seed=37)
+    qbp = case.q_blocks_per_pass_for(passes) if passes > 1 else None
+    inputs = case.inputs(37)
+    kw = dict(want_dense=False, want_ref=False, pooled=False, kv_chains=False, q_blocks_per_pass=qbp)
+    scan = case.run(*inputs, mask, **kw)["sparse"]
+    walk = case.run(*inputs, mask, union_walk=True, **kw)["sparse"]
+    assert torch.isfinite(walk).all()
+    assert torch.equal(scan, walk), f"union_walk differs: max abs {(scan - walk).abs().max().item()}"
+
 def side_mask_rows(geo, S, H, n_side, *, density, seed):
     """Device s keeps only shard s's blocks (disjoint partials); block 1 keeps nothing on device 0, block 2 everything."""
     g = torch.Generator().manual_seed(seed)

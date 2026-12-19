@@ -523,6 +523,7 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         args.block_size,
         args.q_blocks_per_pass,
         args.kv_chains,
+        args.union_walk,
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
@@ -597,7 +598,8 @@ SparseRingSDPAResult sparse_ring_sdpa(
     const bool kv_chains,
     const std::optional<ttnn::Tensor>& side_q,
     const std::optional<ttnn::Tensor>& side_out,
-    const std::optional<ttnn::Tensor>& side_stats) {
+    const std::optional<ttnn::Tensor>& side_stats,
+    const bool union_walk) {
     using OperationType = ttnn::prim::SparseRingSDPADeviceOperation;
     // Checked before the launch: a cache hit skips the miss-path validation.
     TT_FATAL(
@@ -663,6 +665,7 @@ SparseRingSDPAResult sparse_ring_sdpa(
         block_size,
         q_blocks_per_pass,
         kv_chains);
+    operation_attributes.union_walk = union_walk;
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,

@@ -39,7 +39,8 @@ ttnn::Tensor sparse_ring_sdpa(
     bool kv_chains,
     const std::optional<ttnn::Tensor>& side_q,
     const std::optional<ttnn::Tensor>& side_out,
-    const std::optional<ttnn::Tensor>& side_stats) {
+    const std::optional<ttnn::Tensor>& side_stats,
+    bool union_walk) {
     auto output_tensors = ttnn::prim::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,  // AllGather input
@@ -69,7 +70,8 @@ ttnn::Tensor sparse_ring_sdpa(
         kv_chains,
         side_q,
         side_out,
-        side_stats);
+        side_stats,
+        union_walk);
     return output_tensors[prim::SPARSE_RING_SDPA_OUTPUT_IDX];
 }
 
