@@ -154,6 +154,10 @@ class NemoChonkForCausalLM:
         sc = getattr(vllm_config, "scheduler_config", None)
         self._warm_tokens = int(getattr(sc, "max_num_batched_tokens", None) or 8192)  # largest prefill chunk
         self._num_kv_blocks = 0
+        if os.environ.get("NEMOCHONK_STEP_LOG"):  # opt-in host timeline of the plugin's calls (tt/step_log.py)
+            from . import step_log
+
+            step_log.install(self)
 
     # ------------------------------------------------------------------ KV
     def allocate_kv_cache(self, shape, dtype, num_layers):

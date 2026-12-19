@@ -18,6 +18,7 @@ batch / (last token time - first request send) for a wave of `batch` simultaneou
 It also scrapes /metrics before/after for preemptions and prefix-cache hits.
 """
 import argparse
+import os
 import asyncio
 import json
 import random
@@ -81,6 +82,10 @@ async def get_metrics(session, url):
         return {}
 
 
+ROWS_OUT = None  # --rows-out file
+WAVE_LABEL = ""
+
+
 async def wave(session, url, model, batch, prompt_len, out_tokens, rng, shared_prefix=0):
     prefix = rand_ids(shared_prefix, rng)
     prompts = [prefix + rand_ids(prompt_len - shared_prefix, rng) for _ in range(batch)]
@@ -103,6 +108,11 @@ async def wave(session, url, model, batch, prompt_len, out_tokens, rng, shared_p
         )
     wall = max(s[-1] for _, s, _ in res) - t_start
     toks = sum((u or {}).get("completion_tokens") or len(s) for _, s, u in res)
+    if ROWS_OUT is not None:  # per-request stamps (perf_counter, the clock of tt/step_log.py) for served_timeline.py
+        for t0, stamps, usage in res:
+            ROWS_OUT.write(json.dumps(dict(label=WAVE_LABEL, batch=batch, prompt=prompt_len, out=out_tokens,
+                                           t_start=t_start, t0=t0, stamps=stamps, usage=usage)) + "\n")
+        ROWS_OUT.flush()
     return rows, toks / wall, wall
 
 
@@ -128,6 +138,9 @@ async def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--json-out")
+    ap.add_argument("--rows-out", help="jsonl: per-request stamps of every wave (served_timeline.py)")
+    ap.add_argument("--profile-flag", help="after each grid point's repeats, one more wave with this file present "
+                    "(NEMOCHONK_CPROFILE=<path> profiles while <path>.on exists); not in the summary")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p1 = sub.add_parser("point128")
     p1.add_argument("--repeats", type=int, default=5)
@@ -140,6 +153,9 @@ async def main():
     p2.add_argument("--warmup", type=int, default=1)
     p2.add_argument("--shared-prefix", type=int, default=0)
     args = ap.parse_args()
+    global ROWS_OUT, WAVE_LABEL
+    if args.rows_out:
+        ROWS_OUT = open(args.rows_out, "a")
     rng = random.Random(args.seed)
     to = aiohttp.ClientTimeout(total=3600)
     results = []
@@ -152,16 +168,27 @@ async def main():
                 (int(b), int(p), args.out) for b in args.batch.split(",") for p in args.prompt.split(",")
             ]
         for batch, plen, out in grid:
+            WAVE_LABEL = "warmup"
             for _ in range(args.warmup):
                 await wave(s, args.url, args.model, batch, plen, min(out, 16), rng)
             agg_rows, tps, walls = [], [], []
-            for _ in range(args.repeats):
+            for i in range(args.repeats):
+                WAVE_LABEL = f"repeat{i}"
                 rows, t, w = await wave(
                     s, args.url, args.model, batch, plen, out, rng, getattr(args, "shared_prefix", 0)
                 )
                 agg_rows += rows
                 tps.append(t)
                 walls.append(w)
+            if args.profile_flag:
+                WAVE_LABEL = "profiled"
+                open(args.profile_flag + ".on", "w").close()
+                try:
+                    await wave(s, args.url, args.model, batch, plen, out, rng, getattr(args, "shared_prefix", 0))
+                finally:
+                    os.remove(args.profile_flag + ".on")
+                WAVE_LABEL = "after_profile"  # a decode_forward with the flag gone dumps the profile
+                await one_request(s, args.url, args.model, rand_ids(16, rng), 4)
             r = summarize(agg_rows, statistics.mean(tps), batch, plen, out)
             results.append(r)
             print(json.dumps(r), flush=True)
