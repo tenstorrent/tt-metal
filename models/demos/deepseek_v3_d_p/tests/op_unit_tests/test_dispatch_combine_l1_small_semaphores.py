@@ -66,7 +66,7 @@ def run_dispatch_op(mesh_device, use_l1_small, topology):
         dispatch_buffer_capacity_factor,
     )
 
-    x, weights, indices = initialize_test_inputs(
+    x, _, indices = initialize_test_inputs(
         dispatch_group_size=dispatch_group_size,
         seq_len_per_chip=seq_len_per_chip,
         emb_dim=emb_dim,
@@ -80,9 +80,6 @@ def run_dispatch_op(mesh_device, use_l1_small, topology):
 
     tt_x = ttnn.from_torch(
         x, mesh_mapper=mesh_mapper, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, dtype=ttnn.bfloat16
-    )
-    tt_weights = ttnn.from_torch(
-        weights, mesh_mapper=mesh_mapper, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, dtype=ttnn.bfloat16
     )
     # #44928: dispatch consumes UINT16 indices directly from moe_grouped_topk.
     tt_indices = ttnn.from_torch(
@@ -162,7 +159,7 @@ def run_dispatch_op(mesh_device, use_l1_small, topology):
         num_experts_per_tok,
         seq_len_per_chip,
         sp_axis,
-        [tt_x, tt_weights, tt_indices, tt_expert_offsets, tt_expert_dispatch_table],
+        [tt_x, tt_indices, tt_expert_offsets, tt_expert_dispatch_table],
     )
 
 

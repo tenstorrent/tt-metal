@@ -37,13 +37,13 @@ namespace routing_planner_names = moe_head_named_args;
 //    (slot, start, end), above {num_chunks, 0} then kPaddedForwardChunks (slot, start, end) records (past num_chunks
 //    unused, empty).
 // Each SP row holds every chunk's rows_per_chunk = tokens_per_sp_row / kPaddedForwardChunks rows back to back, each
-// chunk laid out as main's KV-pad-aware rotated block-cyclic layout over the SP rows (moe_padding_config's writer,
-// update_padded_kv_cache): an SP row's real rows of chunk k are a prefix of its block, their count main's closed form.
-// Within the SP row, TP chip p owns rows p S .. (p + 1) S (S: owner_rows). A token of this chip is real when its row is
-// (PaddedRows::real): the planner counts, stages and plans only those, and the route words of the rest are zero - a
-// padding token is not routed, dispatched, computed or combined.
-// The router / planner kernels' common args [2] .. [10] (head_router_program.cpp ChipProgram::router), read once in
-// kernel_main (read_router_padding_args(moe_block_args::common_pointer(2)); only with padded_chunk):
+// chunk laid out as main's KV-pad-aware rotated block-cyclic layout over the SP rows (update_padded_kv_cache): an SP
+// row's real rows of chunk k are a prefix of its block, their count main's closed form. Within the SP row, TP chip p
+// owns rows p S .. (p + 1) S (S: owner_rows). A token of this chip is real when its row is (PaddedRows::real): the
+// planner counts, stages and plans only those, and the route words of the rest are zero - a padding token is not
+// routed, dispatched, computed or combined. The router / planner kernels' common args [2] .. [10]
+// (head_router_program.cpp ChipProgram::router), read once in kernel_main
+// (read_router_padding_args(moe_block_args::common_pointer(2)); only with padded_chunk):
 struct RouterPaddingArgs {
     PaddedForwardArgs forward;       // [2] .. [6]: the scalars' / metadata's addresses, my SP row, SP rows, its tokens
     uint32_t first_row;              // [7] my first row in my SP row (p S; with row blocks the block's first row + p S)

@@ -13,7 +13,7 @@ import torch
 from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 
@@ -50,7 +50,7 @@ def stage_params(first: int = 0, count: int = 35, **overrides) -> PrefillRunPara
     return PrefillRunParams(**fields)
 
 
-ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, moe_fabric_payload(MistralLarge4Config))
+ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, MistralLarge4Config.FABRIC_PAYLOAD_SIZE)
 MESH_SHAPE = (4, 4)
 
 ML4_STAGE_4X4 = pytest.mark.parametrize(

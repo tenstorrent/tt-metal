@@ -55,30 +55,26 @@ struct RotaryEmbeddingIndexedDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // The op builds the mesh workload itself: one program per range with a whole-mesh chip table (fabric up),
-    // else one per chip.
     struct MeshWorkloadFactory {
+        static constexpr bool uses_per_device_run_args = true;
         static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& args,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
             const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        static ttnn::device_operation::RangeRunArgs override_runtime_arguments(
             const operation_attributes_t& args,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
             const ttnn::MeshCoordinateRange& range);
 
     private:
-        // Build the program's spec and initial run args. `chip_table`: whole-mesh table, or nullopt for `coord`'s
-        // own program.
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts_at(
             const operation_attributes_t& args,
             const ttnn::MeshCoordinate& coord,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& output,
-            const std::optional<std::vector<uint32_t>>& chip_table);
+            tensor_return_value_t& output);
     };
 
     using program_factory_t = std::variant<MeshWorkloadFactory>;

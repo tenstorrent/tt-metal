@@ -50,7 +50,7 @@ class GLM54ReducedConfig(GLM54Config):
 
 
 def glm54_moe_impl() -> str:
-    """The MoE GLM-5.4 runs: its adapter's choice (moe_impl_of; $MOE_IMPL overrides it). GLM54ReducedConfig is a test
+    """The MoE GLM-5.4 runs: its adapter's choice (moe_impl_of). GLM54ReducedConfig is a test
     class no adapter declares (adapter_of_model_config matches the exact class), so moe_impl_of(GLM54ReducedConfig)
     would fall back to TtMoe; models built on it pass this, as GLM-5.3's test models pass MOE_IMPL for
     _TestGLM53Config. Their meshes open at the runner's payload for that MoE: fabric_profiles.model_fabric_payload

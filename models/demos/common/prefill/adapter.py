@@ -190,7 +190,7 @@ class PrefillModelAdapter(ABC):
     d2d_relay_default: bool = False
     # The MoE the model's prefill blocks build (deepseek_v3_d_p/tt/moe_impl.py): "ttmoe" (TtMoe) or "block" (the MoE
     # block, ttnn.experimental.moe_block: its dims from model_config's fields, its weights from the two methods below).
-    # $MOE_IMPL and a caller's moe_impl override it.
+    # Only explicit moe_impl arguments can select TtMoe for a block adapter.
     moe_impl: str = "ttmoe"
     # The MoE block's persistent words' slab a core (bytes, in L1_SMALL: the model's L1_SMALL_SIZE holds it); None:
     # MoEBlockConfig.words_slab_bytes.

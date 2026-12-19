@@ -28,7 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determi
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from tests.ttnn.unit_tests.operations.high_power import require_high_power
 
@@ -46,7 +46,7 @@ _TORUS_XY = {
     "trace_region_size": 64 * 1024 * 1024,
     # (GLM-5.3's MoE is the MoE block: the payload the runner opens with, moe_impl.moe_block_fabric_payload_size)
     "fabric_router_config": create_fabric_router_config(
-        max_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload_size(GLM53Config))
+        max_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
     ),
 }
 
