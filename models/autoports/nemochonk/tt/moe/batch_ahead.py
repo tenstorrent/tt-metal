@@ -37,41 +37,46 @@ class BatchAhead:
                 cores.append(core)
                 lanes.append([bank, slot, matrix.buffer_address()])
         records = [[*fields, xy] for fields, xy in zip(lanes, coords(self.mesh, cores), strict=True)]
-        assignments = batch_streams((grid.x, grid.y), reserved, [(c.x, c.y) for c in cores])
-        readers = [ttnn.CoreCoord(x, y) for (x, y), *_ in assignments]
-        region = ranges(readers)
-        kernels = []
-        storage = []
-        for port, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
-            args = ttnn.RuntimeArgs()
-            slots = 0
-            for (x, y), *streams in assignments:
-                seq = streams[port]
-                assert 1 <= len(seq) <= 2
-                slots = max(slots, len(seq))
-                args[x][y] = [self.delay, self.buf.buffer_address(), len(seq), *(v for j in seq for v in records[j])]
-            kernels.append(
-                ttnn.KernelDescriptor(
-                    kernel_source=str(Path(__file__).with_name("batch_ahead.cpp")),
-                    core_ranges=region,
-                    compile_time_args=[self.pages, 54 + port],
-                    runtime_args=args,
-                    config=config,
-                )
-            )
-            storage.append(
-                ttnn.CBDescriptor(
-                    total_size=slots * self.pages * 2048,
-                    core_ranges=region,
-                    format_descriptors=[
-                        ttnn.CBFormatDescriptor(buffer_index=54 + port, data_format=BF16, page_size=2048)
-                    ],
-                )
-            )
-        return kernels, storage
+        return relays(
+            (grid.x, grid.y), reserved, [(c.x, c.y) for c in cores], records, self.buf, self.delay, self.pages
+        )
 
     def consumer(self, group):
         assert [(c.x, c.y, b, r) for c, b, r in group.workers] == [
             (c.x, c.y, b, r) for c, b, r in self.targets[group.role]
         ]
         return ttnn.cb_descriptor_from_sharded_tensor(31, self.buf, 0, 2048 * self.pages, group.cores)
+
+
+def relays(size, reserved, targets, records, buf, delay, pages):
+    assert len(records) == len(targets) == 40
+    assignments = batch_streams(size, reserved, targets)
+    readers = [ttnn.CoreCoord(x, y) for (x, y), *_ in assignments]
+    region = ranges(readers)
+    kernels = []
+    storage = []
+    for port, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        slots = 0
+        for (x, y), *streams in assignments:
+            seq = streams[port]
+            assert 1 <= len(seq) <= 2
+            slots = max(slots, len(seq))
+            args[x][y] = [delay, buf.buffer_address(), len(seq), *(v for j in seq for v in records[j])]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(Path(__file__).with_name("batch_ahead.cpp")),
+                core_ranges=region,
+                compile_time_args=[pages, 54 + port],
+                runtime_args=args,
+                config=config,
+            )
+        )
+        storage.append(
+            ttnn.CBDescriptor(
+                total_size=slots * pages * 2048,
+                core_ranges=region,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=54 + port, data_format=BF16, page_size=2048)],
+            )
+        )
+    return kernels, storage

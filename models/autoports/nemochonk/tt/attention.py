@@ -188,6 +188,7 @@ class Attention:
         )
         self.active_index_mode = mode
         self.exchange = part.exchange
+        self.spare = part.spare
         self.ready = part.leaders
         self.done = 8 * len(self.ready)
         self.norm_peers = part.norm_peers

@@ -1,4 +1,4 @@
-Current item: Measure later release of six DSA workers and monitor long scan replays | Started 2026-12-19T02:20:03Z | Next: Evaluate MoE expansion overlap and B1 at 1048576 | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Use idle attention workers to fetch the next expert layer in B1 | Started 2026-12-19T02:21:07Z | Next: Compare 1M replay variants and expansion scheduling | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1945,3 +1945,34 @@ gross savings 1.763/1.654/1.532/1.560 µs per query at 32768,
 long prefixes. Try 16, .02 h device. If interference scales
 with lead this recovers .203/.178 µs, but leaves ~2.04 µs
 for W1 at selection (1.55–2.58 µs measured before KV).
+
+02:21 UTC. In 1797646773 1fcd34ab94, 89 s, skewing the relay
+reduces 811008-prefix mean 13.777→13.424 µs/query, index
+9.788→9.422, stream 6.395→6.000 and issue 1.776→1.155 on
+eight captures. Meets .3 estimate. Repeat on 35 windows
+and seven complete caches before enabling.
+
+B1 DSA overlaps. Each of eight attention layers precedes an
+expert. The 110 workers less 24 projections, 2 normalization,
+64 scan, one leader and one optional fabric endpoint leave 18
+free. Move 40 × 80 × 2048 bytes (12.8 µs peak) per expert
+into the previous 115 µs attention block. Target 4–8 µs
+per pair after contention, 32–64 µs per step. Both NoCs
+transfer at most two columns apiece from private CBs to
+the existing pinned expert workspace. The chip-wide limit
+on static CBs is unaffected if 4 × 80 × 2048 bytes fit.
+Only delay the start of these independent reads, and rely
+on program completion for readiness. Budget .12 h engineering
+and .05 h for a full paired replay.
+
+02:22 UTC. B1 attention to expert relay implementation and
+287+7 CPU checks .019 h. Share the two-NoC dispatcher with
+the batch trial. Its host checks cover all spare worker counts
+10–64, both NoCs, with unique destinations and full coverage.
+Try 48k–88k delays at 80 pages plus 64k and 80k at 64 pages.
+
+1797646862 fe22798253, 70 s. T4096 join64-late 7716.113
+and 7542.074 µs vs prefix64 7785.024 and 7552.650 on L5
+and L27. Marginal gains 68.9/10.6 µs, below idealized
+contention model. Project 1.11 ms at 4096 across all
+experts. Compare all layers before selecting, .04 h device.

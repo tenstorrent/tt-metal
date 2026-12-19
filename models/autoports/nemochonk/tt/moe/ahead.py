@@ -28,10 +28,10 @@ def workspace(mesh):
 
 
 class Ahead:
-    def __init__(self, buf, moe):
+    def __init__(self, buf, moe, *, sparse=False):
         self.buf = buf
         self.mesh = moe.mesh
-        self.delay, self.pages, last = moe.ahead
+        self.delay, self.pages, last = moe.sparse_ahead if sparse else moe.ahead
         assert self.pages in (48, 64, 80) and last in (GATE, LATENT)
         self.roles = range(GATE, last + 1)
         self.weights = [moe.dense[i] for i in self.roles]
@@ -58,6 +58,16 @@ class Ahead:
             runtime_args=args,
             config=ttnn.ReaderConfigDescriptor(),
         )
+
+    def from_attention(self, spare):
+        from .batch_ahead import relays
+
+        grid = self.mesh.compute_with_storage_grid_size()
+        size = (grid.x, grid.y)
+        reserved = {(x, y) for x in range(grid.x) for y in range(grid.y)} - set(spare)
+        targets = [c for c, *_ in self.lanes]
+        records = [[bank, slot, wt, xy] for _, xy, (bank, slot), wt in self.lanes]
+        return relays(size, reserved, targets, records, self.buf, self.delay, self.pages)
 
     def consumer(self, worker, cbs):
         # Pin the prefix in CB8. CB1 carries only the DRAM tail.

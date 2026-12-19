@@ -395,6 +395,7 @@ class Mixer(stream._BankStreamOp):
         assert 3 <= depth <= 15
         if indexer:
             peers = peers.merge(self.stage.grid)
+            spare = self.stage.spare
 
         if early is not None:
             for kernel in fragment:
@@ -461,7 +462,12 @@ class Mixer(stream._BankStreamOp):
                 from .dsa.projection import configure
 
                 configure(self, reader, writer, compute, cbs, sems, fragment)
-            if ahead is not None and not getattr(ahead, "precomputed", False):
+            if indexer and ahead is not None:
+                assert staged is None and not getattr(ahead, "precomputed", False)
+                relays, buffers = ahead.from_attention(spare)
+                kernels.extend(relays)
+                cbs.extend(buffers)
+            elif ahead is not None and not getattr(ahead, "precomputed", False):
                 assert not indexer
                 excluded = self.stage.excluded
                 if staged is not None:

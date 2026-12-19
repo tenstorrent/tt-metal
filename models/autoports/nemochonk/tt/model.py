@@ -224,6 +224,12 @@ class Model:
             else:
                 if kind == "*":
                     layer.stage.cache = (positions, page_table, *cache[i])
+                    if self.pattern[i : i + 2] == "*E" and self.layers[i + 1].sparse_ahead:
+                        from .moe.ahead import Ahead, workspace
+
+                        if self.early_weights is None:
+                            self.early_weights = workspace(self.mesh)
+                        ahead = Ahead(self.early_weights, self.layers[i + 1], sparse=True)
                 elif kind == "M":
                     layer.stage.history, layer.stage.state = cache[i]
                     layer.stage.routing = (state_ids, positions)

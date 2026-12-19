@@ -24,6 +24,7 @@ MODES = (
     "stagger",
     "tail_delays",
     "tail_early",
+    "sparse_ahead",
     "late",
     "networks",
     "route_input",
@@ -161,6 +162,17 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "sparse_ahead":
+        if batch != 1:
+            raise ValueError("Sparse expert staging requires B1")
+        return [
+            ("control", {}),
+            *(
+                (f"early{t}_{p}", {"E.sparse_ahead": (t * 1000, p, 2)})
+                for t, p in ((48, 80), (56, 80), (64, 80), (72, 80), (80, 80), (88, 80), (64, 64), (80, 64))
+            ),
+            ("repeat", {}),
         ]
     if mode == "tail_early":
         if batch != 1 or max(contexts) > 73728:

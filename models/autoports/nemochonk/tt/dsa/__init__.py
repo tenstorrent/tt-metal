@@ -20,6 +20,7 @@ class Fragment:
     semaphores: list
     exchange: object | None = None
     norm_peers: list | None = None
+    spare: tuple = ()
 
 
 def bind(
@@ -457,5 +458,13 @@ def bind(
             ]
         )
     return Fragment(
-        peers[::per_group], cbs, kernels, semaphores, exchange, peers[: 2 * batch] if norm is not None else None
+        peers[::per_group],
+        cbs,
+        kernels,
+        semaphores,
+        exchange,
+        peers[: 2 * batch] if norm is not None else None,
+        # Reserve available[0] even without the TP exchange. This keeps
+        # the expert relays stable across the two index layouts.
+        tuple((c.x, c.y) for c in available[1:]),
     )

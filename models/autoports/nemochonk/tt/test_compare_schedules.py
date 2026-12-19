@@ -36,6 +36,7 @@ class Compare(unittest.TestCase):
             ("stagger", 1, 32768),
             ("tail_delays", 1, 32768),
             ("tail_early", 1, 32768),
+            ("sparse_ahead", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(
@@ -63,6 +64,7 @@ class Compare(unittest.TestCase):
                     ahead=None,
                     prior=None,
                     next_input=None,
+                    sparse_ahead=None,
                 )
                 for _ in range(28)
             ]
