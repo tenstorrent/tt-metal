@@ -4,7 +4,8 @@
 Runs tests/test_decode_sweep.py with GEMMA4_TS=1 and ATTN_CHAIN_DBG=1 (each layer's attention stage stamps into its
 own debug slot of the arena) and, next to every ts_chain_b*_c*.pt it saves, saves attn_chain_b*_c*.pt ([48, N, 32]
 stamps of the chunk cores). Then prints, per layer kind, the median over layers of each attention phase in us after
-the layer's last QKV tile (M writer stamp 32), with SEM_ATTN (stamp 33) for reference.
+the layer's last QKV tile (M writer stamp 32), with SEM_ATTN (M stamp 29: attention output arrived; stamp 33 is the
+next M step, the wo partials gathered) for reference.
 
   python -m models.autoports.google_gemma_4_12b_it.tests.attn_chain_probe --points 1:4096 1:32768
   python -m models.autoports.google_gemma_4_12b_it.tests.attn_chain_probe --show <attn_chain .pt>
@@ -34,7 +35,8 @@ def show(apath):
             ref = int(T[i, :16, 32].max())
             prog = int(T[i, :16, 31].min())
             rows.setdefault("prog_start", []).append(rel(prog, ref))
-            rows.setdefault("SEM_ATTN", []).append(rel(int(T[i, :16, 33].max()), ref))
+            rows.setdefault("SEM_ATTN", []).append(rel(int(T[i, :16, 29].max()), ref))  # M writer: attention arrived
+            rows.setdefault("M_wo_gath", []).append(rel(int(T[i, :16, 33].max()), ref))  # next M stamp: wo partials in
             rows.setdefault("M_end", []).append(rel(int(T[i, :16, 47].max()), ref))
             if i + 1 < 48:
                 rows.setdefault("next_start", []).append(rel(int(T[i + 1, :16, 31].min()), ref))
