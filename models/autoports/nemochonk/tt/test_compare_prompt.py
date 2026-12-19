@@ -32,6 +32,38 @@ class Runtime:
 
 
 class ComparePrompt(unittest.TestCase):
+    def test_paired_experts(self):
+        from .compare_prompt import paired_experts
+        from .read_channels import available
+
+        class Prompt:
+            local_plans = True
+            local_reads = available()["prefix32"]
+
+            def __init__(self, layer, exchange, a, b, c, rows):
+                self.args = (self.local_reads, layer, a, b, c, rows)
+
+            def bind(self):
+                return self.args, None
+
+        base = [object() for _ in range(57)]
+        model = SimpleNamespace(pattern="ME" * 28, layers=[SimpleNamespace(dual=True) for _ in range(56)])
+        p = SimpleNamespace(
+            bindings={4096: SimpleNamespace(programs=base)}, sizes=[128, 4096], residuals=[0, 1, 2], exchange=None
+        )
+        alternate = paired_experts(Prompt, model, p, "front_peer")
+        self.assertEqual(Prompt.local_reads, available()["prefix32"])
+        self.assertEqual(available()["front_peer16"], dict(available()["front_peer"], early_odd=16))
+        for i, op in enumerate(alternate):
+            if i and i % 2 == 0:
+                self.assertEqual(
+                    op, (available()["front_peer"], model.layers[i - 1], (i - 2) % 3, (i - 1) % 3, i % 3, 4096)
+                )
+            else:
+                self.assertIs(op, base[i])
+        with self.assertRaises(ValueError):
+            paired_experts(Prompt, model, p, "prefix32")
+
     def test_full(self):
         rt = Runtime()
         names = []

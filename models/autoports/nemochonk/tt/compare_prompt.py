@@ -11,6 +11,24 @@ import torch
 from .read_channels import channel_schedules, local_schedules
 
 
+def paired_experts(prompt, model, p, name):
+    from .read_channels import available
+
+    assert prompt.local_plans and prompt.local_reads and p.sizes[-1] == 4096
+    candidate = available()[name]
+    if candidate == prompt.local_reads:
+        raise ValueError("Expert schedules must differ")
+    primary = p.bindings[4096].programs
+    result = list(primary)
+    with patch.object(prompt, "local_reads", candidate):
+        for index, kind in enumerate(model.pattern):
+            if kind == "E":
+                assert model.layers[index].dual
+                result[index + 1] = bind_schedule(prompt, p, model.layers[index], index, {})
+    assert sum(a is not b for a, b in zip(primary, result, strict=True)) == 28
+    return tuple(result)
+
+
 def uninterrupted(prompt, rows, request, verify, pairs):
     """Keep both full traces live. Alternate the first trace of each timed pair."""
     if pairs < 2 or pairs % 2:

@@ -357,6 +357,7 @@ def available():
         **odd_schedules(),
         **replica_schedules(),
         **peer_schedules(),
+        "front_peer16": dict(peer_schedules()["front_peer"], early_odd=16),
         **column_schedules(),
         **stream_schedules(),
         **tiler_schedules(),

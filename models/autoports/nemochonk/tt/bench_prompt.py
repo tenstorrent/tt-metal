@@ -31,10 +31,11 @@ COMPONENTS = {
 
 
 class PairedPrefill(Prefill):
-    """In-process control with identical expert programs, allocations and weights."""
+    """Change one stage while sharing all other programs, allocations and weights."""
 
     paired_mode = None
     paired_transport = None
+    paired_expert = None
     vc_readback = False
 
     def bind(self, model, cache, rows):
@@ -68,6 +69,12 @@ class PairedPrefill(Prefill):
         for role, value in sorted(self.exchange._scratch.items()):
             print("workspace", role, hex(value.buffer_address()), flush=True)
         primary = self.bindings[n].programs
+        if self.paired_expert:
+            from .compare_prompt import paired_experts
+            from .moe.prompt.front import Prompt
+
+            self.alternate = paired_experts(Prompt, model, self, self.paired_expert)
+            return
         if self.paired_transport:
             assert self.rolling_gdp and n == 4096
             if self.paired_transport == "wave64":
@@ -158,6 +165,8 @@ def parts(
                     )
                 if isinstance(p, PairedPrefill) and kind == "E":
                     mode = p.paired_mode if alternate else p.gdp_mode
+                    if p.paired_expert:
+                        mode = p.paired_expert if alternate else os.environ["NEMO_EXPERT_READ"]
                     if p.vc_readback:
                         p.log_channels(mode, idx - 1, m.pattern[idx - 2], "first")
                     # Each E reads two residuals and writes a distinct third.
@@ -269,7 +278,7 @@ def run(model, args, data):
                 record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
-        if args.paired_mode is not None or args.paired_transport:
+        if args.paired_mode is not None or args.paired_transport or args.paired_expert:
             expected = recurrent_snapshot(model)
             row["alternate_s"], other = parts(
                 model, data, table, length, args.progress, repeats=args.trials, alternate=True
@@ -279,8 +288,16 @@ def run(model, args, data):
             for key, values in expected.items():
                 assert torch.equal(candidate[key], values), ("recurrent state differs", key)
             print("paired GDP exact history and state bytes", sum(x.numel() for x in expected.values()), flush=True)
-            print("paired GDP modes identical logits", args.mode, args.paired_transport or args.paired_mode, flush=True)
-            if args.paired_transport:
+            if args.paired_expert:
+                print("paired expert identical logits", os.environ["NEMO_EXPERT_READ"], args.paired_expert, flush=True)
+            else:
+                print(
+                    "paired GDP modes identical logits",
+                    args.mode,
+                    args.paired_transport or args.paired_mode,
+                    flush=True,
+                )
+            if args.paired_transport or args.paired_expert:
                 # Cold zero-origin inputs replace all recurrent state. Repeat in
                 # reverse order and reject any nonrepeatable state or output.
                 for alternate in (True, False):
@@ -359,6 +376,11 @@ def main():
 
     p.add_argument("--short-pipeline", choices=ProjectionPair.short_pipelines, default="control")
     p.add_argument("--compare-fourth", action="store_true", help="Pair the T128 projection with fourth-stream experts")
+    from .read_channels import available
+
+    p.add_argument(
+        "--paired-expert", choices=tuple(available()), help="Swap only the T4096 routed schedule for paired cold traces"
+    )
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument(
         "--paired-transport",
@@ -487,9 +509,16 @@ def main():
         PairedPrefill.paired_mode = a.paired_mode
         PairedPrefill.vc_readback = a.vc_readback
         model_module.Prefill = PairedPrefill
-    if a.cold_pairs and (not a.paired_transport or a.cold_pairs < 2 or a.cold_pairs % 2):
-        p.error("--cold-pairs needs --paired-transport and a positive even count")
-    if a.paired_transport:
+    if a.cold_pairs and (not (a.paired_transport or a.paired_expert) or a.cold_pairs < 2 or a.cold_pairs % 2):
+        p.error("--cold-pairs needs a transport or expert pair and a positive even count")
+    if a.paired_expert and (
+        a.paired_transport
+        or not a.cold_pairs
+        or not os.getenv("NEMO_EXPERT_READ")
+        or os.getenv("NEMO_LOCAL_PLANS") != "1"
+    ):
+        p.error("--paired-expert needs one --expert-read control, --local-plans and --cold-pairs")
+    if a.paired_transport or a.paired_expert:
         from . import model as model_module
 
         if not (
@@ -502,7 +531,8 @@ def main():
             and not a.layer_check
             and not (a.compare_experts or a.record_dsa or a.short_depth or a.compare_short)
         ):
-            p.error("--paired-transport requires unpaired --parts at T4096 with rolling GDP")
+            p.error("Paired trace comparison requires unpaired --parts at T4096 with rolling GDP")
+        PairedPrefill.paired_expert = a.paired_expert
         PairedPrefill.paired_transport = a.paired_transport
         model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)
