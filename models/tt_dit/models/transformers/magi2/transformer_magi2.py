@@ -178,6 +178,7 @@ class PreviewAttention(Module):
                                        ccl_cores=ccl_cores)  # fmt: skip
             self.prepare_score_bound()
             pc.score_bound = self.score_bound
+            pc.interleave_pv = self.score_bound is not None  # byte-identical; the exp overlaps P@V
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
