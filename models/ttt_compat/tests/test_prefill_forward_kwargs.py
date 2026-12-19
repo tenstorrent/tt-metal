@@ -89,3 +89,25 @@ def test_prefill_forwards_only_the_keywords_the_model_takes(
     # prepare_inputs_prefill still gets every caller keyword, chunk by chunk
     for call in model.prepare_calls:
         assert {k: call[k] for k in extra_kwargs} == extra_kwargs
+
+
+@pytest.mark.parametrize("stop_marker", ["<|eot_id|>", "<|eom_id|>", None])
+def test_chat_completion_stops_consuming_tokens(stop_marker):
+    generator = _generator(SimpleNamespace(configuration=SimpleNamespace(max_seq_len=128)))
+    generator.processor = None
+    generator.tokenizer = SimpleNamespace(
+        apply_chat_template=lambda *args, **kwargs: {"input_ids": [[1]]},
+        decode=lambda ids, skip_special_tokens: "".join({2: "hello", 3: "", 4: " world"}[i] for i in ids),
+    )
+    stream = [(2, "hello"), (3, stop_marker), (4, " world")] if stop_marker else [(2, "hello"), (4, " world")]
+    consumed = []
+
+    def generate(**kwargs):
+        for token, text in stream:
+            consumed.append(token)
+            yield SimpleNamespace(token=token, text=text)
+
+    generator.generate = generate
+    result = generator.chat_completion([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], max_gen_len=10)
+    assert result.content == ("hello" if stop_marker else "hello world")
+    assert consumed == ([2, 3] if stop_marker else [2, 4])
