@@ -237,6 +237,17 @@ static std::uint32_t reuse_srcb_retag_faces_left = 0;
 inline thread_local std::uint32_t reuse_srcb_retag_faces_left = 0;
 #endif
 
+/// The OUT_DATA_FORMAT of Unpacker1 to put back once the retag is done, or REUSE_SRCB_NO_RESTORE. An init sets it when Unpacker1 holds a packed output format
+/// (MxFp4_2x_A/B, left by a 2x matmul): the retag takes that format, so it would tag the bank packed again. The init then points Unpacker1 at the output format
+/// of Unpacker0, which unpacks the operand, for the retag, and the call that uses up the retag count puts the saved format back. Declared like
+/// @ref reuse_srcb_retag_faces_left.
+constexpr std::uint32_t REUSE_SRCB_NO_RESTORE = 0xFFFFFFFFu;
+#ifdef ENV_LLK_INFRA
+static std::uint32_t reuse_srcb_unp1_restore_format = REUSE_SRCB_NO_RESTORE;
+#else
+inline thread_local std::uint32_t reuse_srcb_unp1_restore_format = REUSE_SRCB_NO_RESTORE;
+#endif
+
 /**
  * @brief MOP configuration for unpack when reuse_dest is active for eltwise binary operations.
  * @details Uses UNPACR_FACE_INC with per-face NOP dvalid for the MOVD-filled source register.
@@ -283,9 +294,10 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     // banks, runs with a retag in front of the clear (a 1-face tile uses the first two executes). A clear does not change a bank's tag and nothing else writes
     // SrcB between this init and the execute calls that follow it, so the other tiles run without it. That leans on the init-before-execute contract: an unpack
     // of another op, which could write SrcB packed, programs its own MOP, so this op needs its init again before its next execute. A retag on every face would
-    // not lean on it and costs one row unpack per face. The retag takes the output format that unpacker 1 holds, which this init does not set: after an MxFp4
-    // matmul unpacker 1 has to be back on an unpacked format (llk_unpack_AB_matmul_uninit in the metal API). SrcA needs none (DEST_TO_SRCA), and a 32-bit Dest
-    // keeps the dummy NOP and the move, which rewrites the register.
+    // not lean on it and costs one row unpack per face. The retag takes the output format that unpacker 1 holds. After an MxFp4
+    // matmul that format is packed unless the caller restored it (llk_unpack_AB_matmul_uninit in the metal API), and the retag would tag the bank packed again,
+    // so below the init points unpacker 1 at the output format of unpacker 0 for the retag and execute puts it back. SrcA needs none (DEST_TO_SRCA), and a
+    // 32-bit Dest keeps the dummy NOP and the move, which rewrites the register.
     constexpr bool CLEARS_SRCB = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB && REUSE_OP == EltwiseBinaryType::ELWADD;
     constexpr bool CLEARS_SRCA = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA;
 
@@ -316,6 +328,27 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     }
     if constexpr (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
     {
+        // An earlier init whose retag was never executed leaves its Unpacker1 format change pending: put it back first.
+        if (reuse_srcb_unp1_restore_format != REUSE_SRCB_NO_RESTORE)
+        {
+            cfg_rmw(THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_RMW, reuse_srcb_unp1_restore_format);
+            reuse_srcb_unp1_restore_format = REUSE_SRCB_NO_RESTORE;
+        }
+        if constexpr (CLEARS_SRCB)
+        {
+            // The retag takes the output format Unpacker1 holds. After a 2x matmul that format is packed unless the caller restored it, so use the one of
+            // Unpacker0 for the retag.
+            const volatile std::uint32_t* const cfg = reinterpret_cast<const volatile std::uint32_t*>(TENSIX_CFG_BASE);
+            const std::uint32_t unp1_format =
+                (cfg[THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_ADDR32] >> THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_SHAMT) & THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_MASK;
+            if (unp1_format == static_cast<std::uint32_t>(DataFormat::MxFp4_2x_A) || unp1_format == static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B))
+            {
+                const std::uint32_t unp0_format = (cfg[THCON_UNPACKER0_REG0_OUT_DATA_FORMAT_ADDR32] >> THCON_UNPACKER0_REG0_OUT_DATA_FORMAT_SHAMT) &
+                                                  THCON_UNPACKER0_REG0_OUT_DATA_FORMAT_MASK;
+                reuse_srcb_unp1_restore_format = unp1_format;
+                cfg_rmw(THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_RMW, unp0_format);
+            }
+        }
         reuse_srcb_retag_faces_left = CLEARS_SRCB ? 2 : 0;
     }
 
@@ -492,6 +525,13 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
                         TTI_NOP;
                         TT_INSN(nop_insn_for_unused_unpacker_engine<p_unpacr::UNP_A>());
                     });
+                if (reuse_srcb_unp1_restore_format != REUSE_SRCB_NO_RESTORE)
+                {
+                    // The retag has been issued once the MOP is done; only then does Unpacker1 get its own output format back.
+                    mop_sync();
+                    cfg_rmw(THCON_UNPACKER1_REG0_OUT_DATA_FORMAT_RMW, reuse_srcb_unp1_restore_format);
+                    reuse_srcb_unp1_restore_format = REUSE_SRCB_NO_RESTORE;
+                }
             }
             return;
         }

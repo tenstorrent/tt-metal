@@ -726,8 +726,9 @@ def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_srca_only_quasar(
 ):
     """The real 2x MxFp4 matmul, then only SrcA (unpacker 0) is reconfigured and the move-free Elwadd with DEST_TO_SRCB runs.
 
-    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, so the retag runs with a packed output format. On the emulator it passes with the retag
-    removed as well, so it is not a regression guard for the retag.
+    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, and the retag takes the output format of unpacker 1, so the reuse-Dest init has to point it at
+    an unpacked format for the retag and put it back after the first tile; otherwise the retag tags the bank packed again. The id runs that sequence. On the
+    emulator it passes with the retag removed as well, so there it is not a regression guard for the retag.
     """
     if is_4row_arch():
         pytest.skip("MxFp4_2x_B is an 8-row format")

@@ -67,10 +67,11 @@ inline void llk_unpack_A_init_route(
         static_assert(acc_to_dest == false, "acc_to_dest is not supported with dest reuse on Quasar");
         static_assert(BType == BroadcastType::NONE, "On Quasar, only BroadcastType::NONE is supported for dest reuse");
 
-        // The SrcB retag of ELWADD with DEST_TO_SRCB on a 16-bit Dest uses the output format unpacker 1 holds, which
-        // this init does not set: after an MxFp4 matmul call llk_unpack_AB_matmul_uninit first. For Quasar, the unp_sel
-        // field is ignored if binary_reuse_dest != EltwiseBinaryReuseDestType::NONE CB_UNP in the reuse-dest MOP is
-        // UNP_B for DEST_TO_SRCA, UNP_A otherwise — unpack_a_bfd_id picks Unp1/Unp0 accordingly.
+        // The SrcB retag of ELWADD with DEST_TO_SRCB on a 16-bit Dest takes the output format of unpacker 1. If it is
+        // packed (an MxFp4 matmul without llk_unpack_AB_matmul_uninit), the unpack init uses the output format of
+        // unpacker 0 for the retag and restores it. For Quasar, the unp_sel field is ignored if binary_reuse_dest !=
+        // EltwiseBinaryReuseDestType::NONE. CB_UNP in the reuse-dest MOP is UNP_B for DEST_TO_SRCA, UNP_A otherwise —
+        // unpack_a_bfd_id picks Unp1/Unp0 accordingly.
         _llk_unpack_unary_operand_init_<
             p_unpacr::UNP_A,
             false /* TRANSPOSE_EN */,
