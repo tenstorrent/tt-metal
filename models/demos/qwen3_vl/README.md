@@ -30,6 +30,8 @@ MESH_DEVICE=<device_name> HF_MODEL=<model_name> pytest models/demos/qwen3_vl/dem
 | Qwen3-VL-32B     | Qwen/Qwen3-VL-32B-Instruct                | `T3K`                         |
 | Qwen3-VL-4B      | Qwen/Qwen3-VL-4B-Instruct                 | `N150`, `P150`                |
 
+On `N150` the demo keeps the KV cache to 65536 tokens so it fits in DRAM: `batch-32` runs 16 users and `long-context-128k` runs with a 64k context.
+
 ## Details
 - On the first execution of each model, TTNN will create weight cache files for that model, to speed up future runs.
 These cache files only need to be created once for each model and each weight (i.e. new finetuned weights will need to be cached) and will be stored accordingly to the machine you are running the models.
