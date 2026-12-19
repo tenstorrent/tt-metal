@@ -81,8 +81,8 @@ class DeepSeekMLP(AbstractModuleBase):
             )
         if self._tp_axis is not None:
             raise NotImplementedError(
-                "DeepSeekMLP.partial_forward cannot run wrapped projections (such as LoRA) across a TP/EP axis; "
-                "use DeepSeekMLP.forward() or disable EP sharding on shared_experts"
+                "DeepSeekMLP.partial_forward does not support LoRA-wrapped shared_experts under sparse_ep with TP; "
+                "exclude shared_experts from target_modules, use moe_type='dense', or disable TP (use_tp=False)"
             )
         return self._composite_forward(x)
 

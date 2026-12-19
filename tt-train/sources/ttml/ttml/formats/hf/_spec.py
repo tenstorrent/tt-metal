@@ -17,14 +17,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import (
-    BF16_DTYPE as _BF16,
-    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
-    has_rope_scaling,
-    is_positive_finite,
-    validate_names as _validate_names,
-)
+from ttml.common.utils import NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES, has_rope_scaling, is_positive_finite
 from ttml.formats import (
+    FLOAT_DTYPES as HF_FLOAT_DTYPES,
     AddOffset,
     FormatSpec,
     GroupLayout,
@@ -32,19 +27,12 @@ from ttml.formats import (
     WeightRule,
     validate_positive_int,
     validate_rules,
+    validate_str_collection,
 )
 
 if TYPE_CHECKING:
     from ._reader import HfCheckpoint
 
-# Float dtypes supported in HuggingFace safetensors checkpoints and exports.
-HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
-    {
-        "F32": np.dtype(np.float32),
-        "BF16": _BF16,
-        "F16": np.dtype(np.float16),
-    }
-)
 HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType({dt: dt.name for dt in HF_FLOAT_DTYPES.values()})
 
 # Mutate a copied HF config.json dict in place (return value is ignored).
@@ -63,11 +51,6 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
             raise ValueError(f"{source} keys and values must be non-empty strings")
         validated[key] = value
     return validated
-
-
-def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
-    """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
-    return _validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
 
 
 @dataclass(frozen=True)

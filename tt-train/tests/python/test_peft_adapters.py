@@ -37,13 +37,15 @@ from llama_safetensors_helpers import (
     hf_tensors,
     write_hf_checkpoint,
 )
+from lora_test_helpers import block_diagonal_mask, lora_linear_reference_grads, swiglu_lora_reference
 from ttml.common.utils import build_causal_mask
-from ttml.formats import CustomTransform, FormatSpec, TensorRef, WeightRule
+from ttml.formats import CustomTransform, FormatSpec, RopePermute, TensorRef, WeightRule, apply_to_ttml
 from ttml.formats.peft import (
     ADAPTER_CONFIG_NAME,
     ADAPTER_WEIGHTS_NAME,
     LoraLayer,
     _check_config,
+    _lora_layers,
     _write_adapter,
     adapter_config,
     export_peft,
@@ -64,13 +66,12 @@ RANK = 4
 
 
 def _qkv_layer(adapted=(True, True, True), shared=False, *, rank: int = RANK, scaling: float = 2.0) -> LoraLayer:
-    rev = CustomTransform(lambda x: x[::-1], lambda x: x[::-1])  # a row map on q and k, as RoPE's
     rule = WeightRule.fuse(
         "x/weight",
         (
-            TensorRef("m.q_proj.weight", (8, 6), transforms=(rev,)),
-            TensorRef("m.k_proj.weight", (4, 6), transforms=(rev,)),
-            TensorRef("m.v_proj.weight", (4, 6)),
+            TensorRef("m.q_proj.weight", (16, 6), transforms=(RopePermute(2),)),
+            TensorRef("m.k_proj.weight", (8, 6), transforms=(RopePermute(1),)),
+            TensorRef("m.v_proj.weight", (8, 6)),
         ),
     )
     return LoraLayer("x/lora_A", "x/lora_B", rule, adapted, shared, rank, scaling)
@@ -100,8 +101,16 @@ def test_lora_blocks_validation(expect_error):
         LoraBlocks((0, 64), (True, False))
     with expect_error(TypeError, "positive ints"):
         LoraBlocks((True, 32), (True, False))
+    with expect_error(TypeError, "sequence of positive ints"):
+        LoraBlocks({32, 16}, (True, False))  # type: ignore[arg-type]
+    with expect_error(TypeError, "sequence of positive ints"):
+        LoraBlocks(memoryview(b"ab"), (True, False))  # type: ignore[arg-type]
     with expect_error(TypeError, "sequence of bools"):
         LoraBlocks((32, 16), "TF")  # type: ignore[arg-type]
+    with expect_error(TypeError, "sequence of bools"):
+        LoraBlocks((32, 16), {True, False})  # type: ignore[arg-type]
+    with expect_error(TypeError, "sequence of bools"):
+        LoraBlocks((32, 16), bytearray(b"\x01\x00"))  # type: ignore[arg-type]
     with expect_error(TypeError, "bools"):
         LoraBlocks((32, 16), (True, "False"))  # type: ignore[arg-type]
     with expect_error(ValueError, "adapted flags"):
@@ -109,28 +118,155 @@ def test_lora_blocks_validation(expect_error):
     with expect_error(ValueError, "no block is adapted"):
         LoraBlocks((32, 16), (False, False))
 
+    # LoraLayer validates its invariants up front.
+    rule = _qkv_layer().rule
+    with expect_error(ValueError, "rule target count"):
+        LoraLayer("a", "b", rule, (True, False), False, RANK, 2.0)
+    with expect_error(ValueError, "at least one projection"):
+        LoraLayer("a", "b", rule, (False, False, False), False, RANK, 2.0)
+    with expect_error(ValueError, "positive"):
+        LoraLayer("a", "b", rule, (True, False, True), False, 0, 2.0)
+    with expect_error(ValueError, "finite"):
+        LoraLayer("a", "b", rule, (True, False, True), False, RANK, float("nan"))
+
+    # LoraModel validates config before freezing model parameters.
+    frozen = []
+
+    class _FakeParam:
+        def set_requires_grad(self, flag: bool) -> None:
+            frozen.append(flag)
+
+    class _FakeBase:
+        def named_parameters(self):
+            return [("w", _FakeParam())]
+
+        def named_modules(self):
+            return []
+
+    with expect_error(TypeError, "target_modules"):
+        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules="q_proj"))  # type: ignore[arg-type]
+    with expect_error(TypeError, "target_blocks"):
+        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules=["q_proj"], target_blocks={"q_proj": "bad"}))  # type: ignore[dict-item]
+    assert not frozen, "invalid LoraConfig must fail before freezing base parameters"
+
 
 def test_an_adapter_per_projection_round_trips():
     rng = np.random.default_rng(0)
     layer = _qkv_layer(adapted=(True, False, True))
     a = rng.standard_normal((2 * RANK, 6)).astype(np.float32)
-    b = rng.standard_normal((16, RANK)).astype(np.float32)
-    b[8:12] = 0.0  # k is not adapted
+    b = rng.standard_normal((32, RANK)).astype(np.float32)
+    b[16:24] = 0.0  # k is not adapted
     tensors = lora_to_peft(a, b, layer)
     assert sorted(tensors) == sorted([*peft_keys("m.q_proj.weight"), *peft_keys("m.v_proj.weight")])
     q_a, q_b = peft_keys("m.q_proj.weight")
     np.testing.assert_array_equal(tensors[q_a], a[:RANK])
-    np.testing.assert_array_equal(tensors[q_b], b[:8][::-1])  # PEFT's q rows are HF's: the inverse row map
+    np.testing.assert_array_equal(tensors[q_b], RopePermute(2).inverse_np(b[:16]))
     back_a, back_b = peft_to_lora(tensors, layer)
     np.testing.assert_array_equal(back_a, a)
     np.testing.assert_array_equal(back_b, b)
+
+
+def test_peft_to_lora_matches_peft_merge_and_unload_on_host(tmp_path):
+    """Host-only end-to-end check against real ``peft`` + ``transformers``: ``peft.get_peft_model`` ->
+    ``save_pretrained`` -> ``peft_to_lora`` produces the exact same effective TTML weights (including ``RopePermute``
+    and per-projection fused blocks) as ``merge_and_unload()`` mapped with ``apply_to_ttml``."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    peft_lib = pytest.importorskip("peft")
+    from safetensors.numpy import load_file
+    from ttml.models.llama import Llama, LlamaConfig
+
+    torch.manual_seed(0)
+    hf_cfg = transformers.LlamaConfig(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=32,
+        tie_word_embeddings=False,
+    )
+    hf_model = transformers.LlamaForCausalLM(hf_cfg).eval()
+    base_state = {k: v.detach().cpu().numpy().copy() for k, v in hf_model.state_dict().items()}
+
+    targets = ["q_proj", "v_proj", "o_proj", "gate_proj"]
+    peft_cfg = peft_lib.LoraConfig(
+        r=RANK,
+        lora_alpha=8,
+        target_modules=targets,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    peft_model = peft_lib.get_peft_model(hf_model, peft_cfg)
+    rng = np.random.default_rng(42)
+    with torch.no_grad():
+        for name, param in peft_model.named_parameters():
+            if "lora_B" in name:
+                param.copy_(torch.from_numpy(rng.standard_normal(tuple(param.shape)).astype(np.float32) * 0.1))
+
+    adapter_dir = tmp_path / "peft_adapter"
+    peft_model.save_pretrained(adapter_dir)
+    merged = peft_model.merge_and_unload()
+    merged_state = {k: v.detach().cpu().numpy() for k, v in merged.state_dict().items()}
+
+    ttml_cfg = LlamaConfig(
+        hidden_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_hidden_layers=2,
+        intermediate_size=64,
+        vocab_size=64,
+    )
+    spec = Llama.hf_spec(ttml_cfg)
+    raw_adapter = load_file(str(adapter_dir / ADAPTER_WEIGHTS_NAME))
+    adapter_cfg = json.loads((adapter_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+    peft_tensors = with_peft_prefix(raw_adapter)
+    scaling = 8.0 / RANK
+
+    checked = 0
+    layers: list[LoraLayer] = []
+    for rule in spec.rules:
+        if len(rule.ttml.tensors) != 1:
+            continue
+        adapted = tuple(ref.name.removesuffix(".weight").rsplit(".", 1)[-1] in targets for ref in rule.target.tensors)
+        if not any(adapted):
+            continue
+        key = rule.ttml.tensors[0].name
+        prefix = key[: -len("/weight")]
+        layer = LoraLayer(
+            f"{prefix}/lora_A", f"{prefix}/lora_B", rule, adapted, len(rule.target.tensors) == 1, RANK, scaling
+        )
+        layers.append(layer)
+        a, b = peft_to_lora(peft_tensors, layer)
+        # Round-trip back through lora_to_peft matches the saved PEFT adapter bit-for-bit.
+        re_exported = lora_to_peft(a, b, layer)
+        for k, v in re_exported.items():
+            np.testing.assert_array_equal(v, peft_tensors[k], err_msg=k)
+
+        # Effective TTML weight W_ttml + scaling * B_bd @ A must equal apply_to_ttml(merged_hf_weights).
+        w_base = apply_to_ttml({ref.name: base_state[ref.name] for ref in rule.target.tensors}, rule)[key]
+        w_merged = apply_to_ttml({ref.name: merged_state[ref.name] for ref in rule.target.tensors}, rule)[key]
+        if layer.shared_a:
+            w_lora = w_base + scaling * (b @ a)
+        else:
+            rows = tuple(ref.shape[0] for ref in rule.target.tensors)
+            slots = sum(adapted)
+            b_bd = np.tile(b, (1, slots)) * block_diagonal_mask(rows, adapted, RANK)
+            w_lora = w_base + scaling * (b_bd @ a)
+        assert np.linalg.norm(w_merged - w_base) > 1e-3, f"{key}: premise that adapter moves weights"
+        np.testing.assert_allclose(w_lora, w_merged, rtol=1e-5, atol=1e-5, err_msg=key)
+        checked += 1
+
+    assert checked == 6  # 2 layers x (qkv_linear, out_linear, gate_up)
+    _check_config(adapter_cfg, layers, None)
 
 
 def test_a_shared_a_is_copied_to_each_projection_and_must_come_back_equal(expect_error):
     rng = np.random.default_rng(1)
     layer = _qkv_layer(shared=True)
     a = rng.standard_normal((RANK, 6)).astype(np.float32)
-    b = rng.standard_normal((16, RANK)).astype(np.float32)
+    b = rng.standard_normal((32, RANK)).astype(np.float32)
     tensors = lora_to_peft(a, b, layer)
     for name in ("m.q_proj.weight", "m.k_proj.weight", "m.v_proj.weight"):
         np.testing.assert_array_equal(tensors[peft_keys(name)[0]], a)
@@ -145,20 +281,20 @@ def test_a_shared_a_is_copied_to_each_projection_and_must_come_back_equal(expect
 def test_shapes_and_unadapted_rows_are_checked(expect_error):
     layer = _qkv_layer()
     with expect_error(ValueError, "x/lora_B"):
-        lora_to_peft(np.zeros((3 * RANK, 6)), np.zeros((15, RANK)), layer)
+        lora_to_peft(np.zeros((3 * RANK, 6)), np.zeros((31, RANK)), layer)
     with expect_error(ValueError, "x/lora_A"):
-        lora_to_peft(np.zeros((2 * RANK, 6)), np.zeros((16, RANK)), layer)
+        lora_to_peft(np.zeros((2 * RANK, 6)), np.zeros((32, RANK)), layer)
     # Wrong in_features, 1-D tensor, and non-unit leading dims are refused.
     with expect_error(ValueError, "x/lora_A"):
-        lora_to_peft(np.zeros((3 * RANK, 99)), np.zeros((16, RANK)), layer)
+        lora_to_peft(np.zeros((3 * RANK, 99)), np.zeros((32, RANK)), layer)
     with expect_error(ValueError, "2-D"):
-        lora_to_peft(np.zeros((3 * RANK,)), np.zeros((16, RANK)), layer)
+        lora_to_peft(np.zeros((3 * RANK,)), np.zeros((32, RANK)), layer)
     with expect_error(ValueError, "2-D"):
-        lora_to_peft(np.zeros((2, 3 * RANK, 6)), np.zeros((16, RANK)), layer)
+        lora_to_peft(np.zeros((2, 3 * RANK, 6)), np.zeros((32, RANK)), layer)
     # Non-zero rows in an unadapted block indicate a target_modules mismatch and must not be silently dropped.
     partial = _qkv_layer(adapted=(True, False, True))
-    b_bad = np.zeros((16, RANK), dtype=np.float32)
-    b_bad[8, 0] = 1.0
+    b_bad = np.zeros((32, RANK), dtype=np.float32)
+    b_bad[16, 0] = 1.0
     with expect_error(ValueError, "non-zero"):
         lora_to_peft(np.zeros((2 * RANK, 6), dtype=np.float32), b_bad, partial)
 
@@ -169,7 +305,7 @@ def test_peft_to_lora_and_with_peft_prefix_validate_inputs(expect_error):
     for bad_dtype in (np.int32, np.bool_, np.float64):
         with expect_error(ValueError, "expected a"):
             peft_to_lora(
-                {key_a: np.zeros((RANK, 6), dtype=bad_dtype), key_b: np.zeros((8, RANK), dtype=np.float32)},
+                {key_a: np.zeros((RANK, 6), dtype=bad_dtype), key_b: np.zeros((16, RANK), dtype=np.float32)},
                 layer,
             )
     with expect_error(ValueError, "collides"):
@@ -192,13 +328,20 @@ def test_the_adapter_config_is_what_peft_writes(expect_error):
     partial_cfg = adapter_config([o0_layer], "base", spec=spec)
     assert partial_cfg["target_modules"] == ["model.layers.0.self_attn.o_proj"]
 
-    # Scaling comparison uses math.isclose rather than bucket rounding; use_rslora round-trips cleanly.
+    # Scaling comparison uses math.isclose rather than bucket rounding; use_rslora round-trips cleanly (including
+    # non-square ranks where scaling * sqrt(r) has floating-point dust around an integer).
     noisy = [_qkv_layer(scaling=0.50000000049), _qkv_layer(scaling=0.50000000051)]
     assert adapter_config(noisy, "base")["r"] == RANK
     rslora_layer = _qkv_layer(scaling=16.0 / (RANK**0.5))
     rslora_cfg = adapter_config([rslora_layer], "base", use_rslora=True)
     assert rslora_cfg["use_rslora"] is True and rslora_cfg["lora_alpha"] == 16
     _check_config(rslora_cfg, [rslora_layer], "base")
+    r5_layer = _qkv_layer(rank=5, scaling=10.0 / (5**0.5))
+    r5_cfg = adapter_config([r5_layer], "base", use_rslora=True)
+    assert r5_cfg["lora_alpha"] == 10 and isinstance(r5_cfg["lora_alpha"], int)
+    _check_config(r5_cfg, [r5_layer], "base")
+    with expect_error(ValueError, "not finite"):
+        adapter_config([_qkv_layer(scaling=1e308)], "base")
 
     with expect_error(ValueError, "mix ranks"):
         adapter_config([_qkv_layer(rank=4), _qkv_layer(rank=8)], "base")
@@ -221,26 +364,59 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
     valid = adapter_config([layer], "base")
     _check_config(valid, [layer], "base")
 
+    # Inert PEFT 0.19+ defaults and allowed init_lora_weights values are accepted.
+    for init_val in (None, True, False, "gaussian", "orthogonal"):
+        _check_config(
+            {
+                **valid,
+                "init_lora_weights": init_val,
+                "qalora_group_size": 16,
+                "megatron_core": "megatron.core",
+                "peft_version": "0.19.1",
+                "exclude_modules": None,
+                "auto_mapping": None,
+            },
+            [layer],
+            "base",
+        )
+
     with expect_error(ValueError, "JSON object"):
         _check_config([], [layer], None)
     with expect_error(ValueError, "peft_type"):
         _check_config({k: v for k, v in valid.items() if k != "peft_type"}, [layer], None)
     with expect_error(ValueError, "specify 'r' and 'lora_alpha'"):
         _check_config({"peft_type": "LORA"}, [layer], None)
-    with expect_error(ValueError, "positive int"):
+    with expect_error(ValueError, "positive"):
         _check_config({**valid, "r": 0}, [layer], None)
-    with expect_error(TypeError, "positive int"):
+    with expect_error(TypeError, "int"):
         _check_config({**valid, "r": True}, [layer], None)
-    with expect_error(TypeError, "positive int"):
+    with expect_error(TypeError, "int"):
         _check_config({**valid, "r": 4.9}, [layer], None)
+    for bad_init in ("pissa", "pissa_niter_4", "olora", "corda", "loftq", "eva", 1):
+        with expect_error(ValueError, "init_lora_weights"):
+            _check_config({**valid, "init_lora_weights": bad_init}, [layer], None)
     for bad_field in (
-        {"use_qalora": True},
-        {"lora_bias": True},
+        {"alora_invocation_tokens": [1, 2]},
+        {"alpha_pattern": {"q_proj": 16}},
+        {"arrow_config": {"top_k": 2}},
         {"bias": "all"},
-        {"modules_to_save": ["lm_head"]},
+        {"corda_config": {"corda_method": "ipm"}},
+        {"ensure_weight_tying": True},
+        {"eva_config": {"rho": 2.0}},
+        {"fan_in_fan_out": True},
         {"layer_replication": [[0, 1]]},
-        {"target_parameters": ["w"]},
+        {"loftq_config": {"loftq_bits": 4}},
+        {"lora_bias": True},
+        {"lora_ga_config": {"direction": "ArB2r"}},
+        {"megatron_config": {"tp": 2}},
+        {"modules_to_save": ["lm_head"]},
         {"rank_pattern": {"q_proj": 8}},
+        {"target_parameters": ["w"]},
+        {"trainable_token_indices": [0, 1]},
+        {"use_bdlora": True},
+        {"use_dora": True},
+        {"use_qalora": True},
+        {"future_peft_knob": True},
     ):
         with expect_error(ValueError, "support"):
             _check_config({**valid, **bad_field}, [layer], None)
@@ -248,7 +424,6 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
 
 def test_lora_targets_give_fused_layers_an_adapter_per_projection(expect_error):
     from ttml.models import WeightTyingType
-    from ttml.models.deepseek import DeepSeek, DeepSeekConfig
     from ttml.models.llama import Llama, LlamaConfig
     from ttml.models.nanogpt import NanoGPT, NanoGPTConfig
 
@@ -299,31 +474,37 @@ def test_lora_targets_give_fused_layers_an_adapter_per_projection(expect_error):
     with expect_error(ValueError, "more than row blocks"):
         lora_targets(custom_spec, ["q_proj"])
 
-    # DeepSeek sparse_ep raw routed-expert parameters (w_gate_0, no /weight) are refused cleanly.
-    ds_cfg = DeepSeekConfig(
-        vocab_size=64,
-        dim=64,
-        inter_dim=64,
-        moe_inter_dim=32,
-        n_layers=2,
-        n_dense_layers=1,
-        n_heads=2,
-        n_routed_experts=4,
-        n_shared_experts=1,
-        n_activated_experts=2,
-        n_expert_groups=2,
-        n_limited_groups=1,
-        moe_type="sparse_ep",
-        q_lora_rank=32,
-        kv_lora_rank=32,
-        qk_nope_head_dim=32,
-        qk_rope_head_dim=32,
-        v_head_dim=32,
-        max_seq_len=32,
+    # Stacked MoE raw routed-expert parameters (w_gate_0, no /weight) are refused cleanly, while qualified HF names
+    # target specific dense/shared_experts linear layers without touching raw routed-expert parameters.
+    ds_spec = FormatSpec(
+        (
+            WeightRule.one_to_one("DeepSeek/blocks/0/ffn/w1/weight", "model.layers.0.mlp.gate_proj.weight", (64, 64)),
+            WeightRule.one_to_one(
+                "DeepSeek/blocks/1/ffn/shared_experts/w3/weight",
+                "model.layers.1.mlp.shared_experts.up_proj.weight",
+                (32, 64),
+            ),
+            WeightRule.fuse(
+                "DeepSeek/blocks/1/ffn/w_gate_0",
+                (
+                    TensorRef("model.layers.1.mlp.experts.0.gate_proj.weight", (32, 64)),
+                    TensorRef("model.layers.1.mlp.experts.1.gate_proj.weight", (32, 64)),
+                ),
+                combine="stack_dim0",
+            ),
+        )
     )
-    ds_spec = DeepSeek.hf_spec(ds_cfg, parameter_names=["DeepSeek/norm/gamma", "DeepSeek/blocks/1/ffn/w_gate_0"])
     with expect_error(ValueError, "more than row blocks"):
         lora_targets(ds_spec, ["gate_proj"])
+    ds_targets, ds_blocks = lora_targets(
+        ds_spec, ["model.layers.0.mlp.gate_proj", "model.layers.1.mlp.shared_experts.up_proj"]
+    )
+    assert ds_targets == [r"^blocks\.0\.ffn\.w1$", r"^blocks\.1\.ffn\.shared_experts\.w3$"]
+    assert not ds_blocks
+    q_targets, q_blocks = lora_targets(spec, ["model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.v_proj"])
+    assert q_targets == [r"^blocks\.0\.attention\.qkv_linear$", r"^blocks\.1\.attention\.qkv_linear$"]
+    assert q_blocks[r"^blocks\.0\.attention\.qkv_linear$"] == LoraBlocks((64, 32, 32), (True, False, False))
+    assert q_blocks[r"^blocks\.1\.attention\.qkv_linear$"] == LoraBlocks((64, 32, 32), (False, False, True))
 
     # Wrapped-root spec preserves wrapper child path cleanly and single-slash key without child module is refused.
     wrapped_spec = _small_llama_spec(root="Wrapper/backbone")
@@ -335,16 +516,25 @@ def test_lora_targets_give_fused_layers_an_adapter_per_projection(expect_error):
 
 
 def test_write_adapter_validates_dtype_overflow_and_out_dir(tmp_path, expect_error):
+    import ml_dtypes
+    from safetensors.numpy import load_file
+
     layer = _qkv_layer(adapted=(True, False, False))
     cfg = adapter_config([layer], "base")
     arrays = {
         layer.a: np.ones((RANK, 6), dtype=np.float32),
-        layer.b: np.concatenate([np.ones((8, RANK), dtype=np.float32), np.zeros((8, RANK), dtype=np.float32)]),
+        layer.b: np.concatenate([np.ones((16, RANK), dtype=np.float32), np.zeros((16, RANK), dtype=np.float32)]),
     }
     with expect_error(ValueError, "dtype"):
         _write_adapter([layer], arrays, cfg, tmp_path / "bad_none", None)  # type: ignore[arg-type]
     with expect_error(ValueError, "dtype"):
         _write_adapter([layer], arrays, cfg, tmp_path / "bad_int", np.int32)
+    for bad_val, label in ((np.nan, "nan"), (np.inf, "inf")):
+        bad_arr = arrays[layer.a].copy()
+        bad_arr[0, 0] = bad_val
+        with expect_error(ValueError, "non-finite"):
+            _write_adapter([layer], {**arrays, layer.a: bad_arr}, cfg, tmp_path / label, np.float32)
+        assert not (tmp_path / label).exists()
     overflow_arrays = {**arrays, layer.a: np.full((RANK, 6), 1e5, dtype=np.float32)}
     with expect_error(ValueError, "overflow"):
         _write_adapter([layer], overflow_arrays, cfg, tmp_path / "overflow", np.float16)
@@ -355,8 +545,11 @@ def test_write_adapter_validates_dtype_overflow_and_out_dir(tmp_path, expect_err
     with expect_error(NotADirectoryError, "not a directory"):
         _write_adapter([layer], arrays, cfg, not_a_dir, np.float32)
 
-    out = _write_adapter([layer], arrays, cfg, tmp_path / "ok", np.float32)
-    assert (out / ADAPTER_WEIGHTS_NAME).is_file() and (out / ADAPTER_CONFIG_NAME).is_file()
+    for dt, tag in ((np.float32, "f32"), (np.float16, "f16"), (ml_dtypes.bfloat16, "bf16")):
+        out = _write_adapter([layer], arrays, cfg, tmp_path / f"ok_{tag}", dt)
+        assert (out / ADAPTER_WEIGHTS_NAME).is_file() and (out / ADAPTER_CONFIG_NAME).is_file()
+        loaded = load_file(str(out / ADAPTER_WEIGHTS_NAME))
+        assert loaded[peft_keys("m.q_proj.weight")[0]].dtype == np.dtype(dt)
 
 
 def test_lora_layers_reads_canonical_rank_and_handles_empty_model(expect_error):
@@ -366,21 +559,29 @@ def test_lora_layers_reads_canonical_rank_and_handles_empty_model(expect_error):
         lora_layers(empty_model, spec)
 
     # Simulate an FSDP+TP LoraColumnParallelLinear whose local lora_B shard is halved on dim -1 (rank 8 -> local 4).
-    fake_tensor = SimpleNamespace(shape=lambda: [1, 1, 64, 4])
-    fake_mod = SimpleNamespace(
+    # First: module without `.rank` attribute relies on `infos[b_name].canonical_shape[-1]` to recover rank 8.
+    a_name = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
+    b_name = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
+    fake_b_tensor = SimpleNamespace(shape=lambda: [1, 1, 64, 4])
+    no_rank_mod = SimpleNamespace(
         lora_A=SimpleNamespace(tensor=SimpleNamespace(shape=lambda: [1, 1, 16, 64])),
-        lora_B=SimpleNamespace(tensor=fake_tensor),
+        lora_B=SimpleNamespace(tensor=fake_b_tensor),
         weight=SimpleNamespace(tensor=SimpleNamespace(shape=lambda: [1, 1, 64, 64])),
-        rank=8,
         scaling=2.0,
         blocks=LoraBlocks((64, 32, 32), (True, False, True)),
     )
     fake_model = SimpleNamespace(
-        parameters=lambda: {"LoraModel/model/blocks/0/attention/qkv_linear/lora_A": fake_tensor},
-        named_modules=lambda: [("model.blocks.0.attention.qkv_linear", fake_mod)],
+        parameters=lambda: {a_name: no_rank_mod.lora_A.tensor, b_name: fake_b_tensor},
+        named_modules=lambda: [("model.blocks.0.attention.qkv_linear", no_rank_mod)],
     )
-    layers = lora_layers(fake_model, spec)
-    assert len(layers) == 1 and layers[0].rank == 8
+    infos = {
+        a_name: make_fake_tensor_info(a_name, (1, 1, 16, 64)),
+        b_name: make_fake_tensor_info(b_name, (1, 1, 128, 8)),
+    }
+    assert _lora_layers(fake_model, spec, infos=infos)[0].rank == 8
+    # And with `.rank = 8`, public `lora_layers(model, spec)` also returns canonical rank 8.
+    no_rank_mod.rank = 8
+    assert lora_layers(fake_model, spec)[0].rank == 8
 
 
 def test_export_peft_guards_rank_zero_orphan_b_and_extra_trainable(tmp_path, monkeypatch, expect_error):
@@ -530,16 +731,35 @@ def test_load_peft_uses_assign_canonical_stream_and_checks_fused_layout(tmp_path
     assert sorted(with_peft_prefix(stripped)) == sorted(lora_to_peft(a_arr, b_arr, layer))
     save_file(stripped, str(unprefixed_dir / ADAPTER_WEIGHTS_NAME))
 
+    captured: dict[str, np.ndarray] = {}
+
     def ok_stream(model, prepare, *, roles, wording, ranks):
         with ExitStack() as stack:
             plan = prepare(stack)
             a_info = make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16")
             b_info = make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16")
             plan.validate_model({layer.a: a_info, layer.b: b_info})
-            return tuple(k for k, _ in plan.stream())
+            captured.clear()
+            for k, arr in plan.stream():
+                captured[k] = arr
+            return tuple(captured)
 
     monkeypatch.setattr(dcp, "assign_canonical_stream", ok_stream)
     load_peft(fake_model, spec, unprefixed_dir, base_model_name_or_path="base")
+    np.testing.assert_array_equal(captured[layer.a], a_arr)
+    np.testing.assert_array_equal(captured[layer.b], b_arr)
+
+    # bfloat16 and float16 PEFT adapters also load cleanly through load_peft.
+    import ml_dtypes
+
+    for dt, tag in ((ml_dtypes.bfloat16, "bf16"), (np.float16, "f16")):
+        dt_dir = tmp_path / f"adapter_{tag}"
+        _write_adapter(
+            [layer], {layer.a: a_arr, layer.b: b_arr}, adapter_config([layer], "base", spec=spec), dt_dir, dt
+        )
+        load_peft(fake_model, spec, dt_dir, base_model_name_or_path="base")
+        np.testing.assert_array_equal(captured[layer.a], a_arr)
+        np.testing.assert_array_equal(captured[layer.b], b_arr)
 
     # Non-finite values (e.g. finite A + NaN B) and F32->BF16 overflow are refused before stream() yields anything.
     streamed: list[str] = []
@@ -758,6 +978,21 @@ def test_load_peft_multirank_loopback_catches_spec_disagreement_before_reshard(t
     assert set(dis_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in dis_err.values())
     assert reshards == [0, 0]
 
+    # Divergent tensor bytes across ranks (identical path name, config, shapes, and dtypes) fail RankAgreement BEFORE
+    # any FSDP reshard because per-tensor CRC32 is folded into the pre-reshard manifest.
+    adapter_dir_alt = tmp_path / "adapter_alt"
+    _write_adapter(
+        [layer],
+        {layer.a: np.full((RANK, 64), 2.0, dtype=np.float32), layer.b: np.ones((128, RANK), dtype=np.float32)},
+        adapter_config([layer], "base", spec=spec_a),
+        adapter_dir_alt,
+        np.float32,
+    )
+    reshards[:] = [0, 0]
+    _, bytes_err = _run([spec_a, spec_a], [adapter_dir, adapter_dir_alt])
+    assert set(bytes_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in bytes_err.values())
+    assert reshards == [0, 0]
+
     # Single-rank missing adapter dir propagates CheckpointError to both ranks without hanging.
     reshards[:] = [0, 0]
     _, fail_err = _run([spec_a, spec_a], [adapter_dir, tmp_path / "missing"])
@@ -830,6 +1065,33 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
     with expect_error(ValueError, "no LoRA adapters"):
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
 
+    # spec.check_export() runs up front on both export_peft and export_peft_from_checkpoint.
+    class _UnexportableSpec(FormatSpec):
+        def check_export(self) -> None:
+            raise ValueError("spec cannot be exported")
+
+    bad_spec = _UnexportableSpec(spec.rules)
+    with expect_error(ValueError, "spec cannot be exported"):
+        export_peft(live_model, bad_spec, tmp_path / "bad_spec_live", "base")
+    with expect_error(ValueError, "spec cannot be exported"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", bad_spec, tmp_path / "bad_spec_ckpt", "base", ["o_proj"], 8.0)
+
+    # < 2-D canonical shape in checkpoint is refused cleanly before indexing [-2].
+    bad_1d_idx = SimpleNamespace(
+        trainable_only=True,
+        entries={
+            "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
+                "model/Llama/blocks/0/attention/out_linear/lora_A", (64,)
+            ),
+            "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
+                "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK)
+            ),
+        },
+    )
+    monkeypatch.setattr(dcp, "read_index", lambda _d: bad_1d_idx)
+    with expect_error(ValueError, "2-D canonical shape"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
+
     # Qualified per-layer target_modules (q_proj only in layer 0, v_proj only in layer 1) export offline cleanly.
     l0_a = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
     l0_b = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
@@ -845,9 +1107,9 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
         },
     )
     b0 = np.zeros((128, RANK), dtype=np.float32)
-    b0[:64] = 1.0  # q_proj rows only
+    b0[:64] = np.arange(64 * RANK, dtype=np.float32).reshape(64, RANK)
     b1 = np.zeros((128, RANK), dtype=np.float32)
-    b1[96:] = 2.0  # v_proj rows only
+    b1[96:] = np.full((32, RANK), 2.0, dtype=np.float32)
     per_layer_arrays = {
         l0_a: np.ones((RANK, 64), dtype=np.float32),
         l0_b: b0,
@@ -857,22 +1119,84 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
     monkeypatch.setattr(dcp, "read_index", lambda _d: per_layer_idx)
     monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, per_layer_arrays[n]) for n in names])
     qual_targets = ["model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
+    # Unknown target_modules entry not adapted by any checkpoint layer is refused.
+    with expect_error(ValueError, "which no adapter in the checkpoint adapts"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "unknown_out", "base", [*qual_targets, "o_proj"], 8.0
+        )
     qual_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "qual_out", "base", qual_targets, 8.0)
     qual_cfg = json.loads((qual_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
     assert qual_cfg["target_modules"] == qual_targets
     from safetensors.numpy import load_file as _load_st
 
     qual_tensors = _load_st(str(qual_out / ADAPTER_WEIGHTS_NAME))
-    assert sorted(qual_tensors) == sorted(
-        [*peft_keys("model.layers.0.self_attn.q_proj.weight"), *peft_keys("model.layers.1.self_attn.v_proj.weight")]
+    q0_a_key, q0_b_key = peft_keys("model.layers.0.self_attn.q_proj.weight")
+    v1_a_key, v1_b_key = peft_keys("model.layers.1.self_attn.v_proj.weight")
+    assert sorted(qual_tensors) == sorted([q0_a_key, q0_b_key, v1_a_key, v1_b_key])
+    np.testing.assert_array_equal(qual_tensors[q0_a_key], per_layer_arrays[l0_a])
+    np.testing.assert_array_equal(qual_tensors[q0_b_key], RopePermute(2).inverse_np(b0[:64]))
+    np.testing.assert_array_equal(qual_tensors[v1_a_key], per_layer_arrays[l1_a])
+    np.testing.assert_array_equal(qual_tensors[v1_b_key], b1[96:])
+
+    # Multi-level wrapped trainable_only checkpoint resolves via inferred consistent wrapper root.
+    deep_a = "Outer/Inner/LoraModel/model/blocks/0/attention/out_linear/lora_A"
+    deep_b = "Outer/Inner/LoraModel/model/blocks/0/attention/out_linear/lora_B"
+    deep_idx = SimpleNamespace(
+        trainable_only=True,
+        entries={
+            f"model/{deep_a}": make_fake_dcp_entry(f"model/{deep_a}", (1, 1, RANK, 64)),
+            f"model/{deep_b}": make_fake_dcp_entry(f"model/{deep_b}", (1, 1, 64, RANK)),
+        },
     )
+    deep_arrays = {
+        deep_a: np.ones((RANK, 64), dtype=np.float32),
+        deep_b: np.full((64, RANK), 0.5, dtype=np.float32),
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: deep_idx)
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, deep_arrays[n]) for n in names])
+    deep_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "deep_out", "base", ["o_proj"], 8.0)
+    deep_tensors = _load_st(str(deep_out / ADAPTER_WEIGHTS_NAME))
+    np.testing.assert_array_equal(
+        deep_tensors[peft_keys("model.layers.0.self_attn.o_proj.weight")[1]], deep_arrays[deep_b]
+    )
+
+    # Single-slot lora_A on a fused multi-projection layer is refused under default per_projection=True, and exported
+    # cleanly as shared-A when per_projection=False is passed explicitly.
+    shared_idx = SimpleNamespace(
+        trainable_only=True,
+        entries={
+            f"model/{l0_a}": make_fake_dcp_entry(f"model/{l0_a}", (1, 1, RANK, 64)),
+            f"model/{l0_b}": make_fake_dcp_entry(f"model/{l0_b}", (1, 1, 128, RANK)),
+        },
+    )
+    shared_arrays = {l0_a: np.ones((RANK, 64), dtype=np.float32), l0_b: np.ones((128, RANK), dtype=np.float32)}
+    monkeypatch.setattr(dcp, "read_index", lambda _d: shared_idx)
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, shared_arrays[n]) for n in names])
+    with expect_error(ValueError, "per_projection=False"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "shared_refused", "base", ["q_proj", "k_proj", "v_proj"], 8.0
+        )
+    shared_out = export_peft_from_checkpoint(
+        tmp_path / "ckpt",
+        spec,
+        tmp_path / "shared_ok",
+        "base",
+        ["q_proj", "k_proj", "v_proj"],
+        8.0,
+        per_projection=False,
+    )
+    shared_tensors = _load_st(str(shared_out / ADAPTER_WEIGHTS_NAME))
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        np.testing.assert_array_equal(
+            shared_tensors[peft_keys(f"model.layers.0.self_attn.{proj}.weight")[0]], shared_arrays[l0_a]
+        )
 
     # _write_adapter refuses when adapter_config.json is an existing directory, and overwrites existing files cleanly.
     layer = _qkv_layer(adapted=(True, False, False))
     cfg = adapter_config([layer], "base")
     arrays = {
         layer.a: np.ones((RANK, 6), dtype=np.float32),
-        layer.b: np.concatenate([np.ones((8, RANK), dtype=np.float32), np.zeros((8, RANK), dtype=np.float32)]),
+        layer.b: np.concatenate([np.ones((16, RANK), dtype=np.float32), np.zeros((16, RANK), dtype=np.float32)]),
     }
     bad_out = tmp_path / "dir_collision"
     (bad_out / ADAPTER_CONFIG_NAME).mkdir(parents=True)
@@ -997,25 +1321,15 @@ def test_lora_linear_blocks_backward_matches_reference(rows, adapted, rank):
     loss.backward(False)
 
     slots = sum(adapted)
-    mask = np.zeros((dim, slots * rank), dtype=np.float32)
-    start, slot = 0, 0
-    for r_count, is_adapted in zip(rows, adapted):
-        if is_adapted:
-            mask[start : start + r_count, slot * rank : (slot + 1) * rank] = 1.0
-            slot += 1
-        start += r_count
-
+    mask = block_diagonal_mask(rows, adapted, rank)
     x_ref = x.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     g_ref = g.to_numpy(ttnn.DataType.FLOAT32)[0, 0] / (SEQ * dim)
     w_ref = layer.weight.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     a_ref = layer.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     b_ref = layer.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     b_bd = np.tile(b_ref, (1, slots)) * mask
-    h = x_ref @ a_ref.T
-    dh = layer.scaling * g_ref @ b_bd
-    ref_dA = dh.T @ x_ref
-    ref_dB = ((layer.scaling * g_ref.T @ h) * mask).reshape(dim, slots, rank).sum(axis=1)
-    ref_dx = g_ref @ w_ref + dh @ a_ref
+    ref_dA, ref_dB_bd, ref_dx = lora_linear_reference_grads(x_ref, w_ref, a_ref, b_bd, g_ref, layer.scaling)
+    ref_dB = (ref_dB_bd * mask).reshape(dim, slots, rank).sum(axis=1)
 
     dA = ttml.autograd.Tensor(layer.lora_A.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     dB = ttml.autograd.Tensor(layer.lora_B.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
@@ -1024,6 +1338,45 @@ def test_lora_linear_blocks_backward_matches_reference(rows, adapted, rank):
         np.testing.assert_allclose(got, ref, rtol=5e-2, atol=2e-2 * np.abs(ref).max(), err_msg=name)
     if (~mask.any(axis=1)).any():
         assert not dB[~mask.any(axis=1)].any(), "unadapted rows get no grad"
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize(
+    ("rows", "adapted", "rank"),
+    [
+        ((32, 16, 16), (True, False, True), 8),
+        ((32, 16, 16), (True, False, False), 8),
+    ],
+    ids=["two_slots_r8", "single_slot_partial_r8"],
+)
+def test_block_diagonal_forward_and_backward_are_bit_exact(rows, adapted, rank):
+    """``_block_diagonal`` forward equals ``tile(B) * mask`` bit-for-bit in BF16 (HiFi4 + fp32_dest_acc), and its
+    backward sums the masked slot gradients exactly."""
+    from ttml.modules.lora import _block_diagonal
+
+    dim = sum(rows)
+    slots = sum(adapted)
+    rng = np.random.default_rng(77)
+    b_np = rng.uniform(-1.0, 1.0, (1, 1, dim, rank)).astype(np.float32)
+    b_tensor = ttml.autograd.Tensor.from_numpy(b_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    b_tensor.set_requires_grad(True)
+
+    out = _block_diagonal(b_tensor, rows, adapted)
+    b_bf16 = b_tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+    mask = block_diagonal_mask(rows, adapted, rank)
+    expected_fwd = np.tile(b_bf16, (1, slots)) * mask
+    np.testing.assert_array_equal(out.to_numpy(ttnn.DataType.FLOAT32)[0, 0], expected_fwd)
+
+    g_np = rng.uniform(-1.0, 1.0, (1, 1, dim, slots * rank)).astype(np.float32)
+    g_tensor = ttml.autograd.Tensor.from_numpy(g_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    loss = ttml.ops.unary.mean(out * g_tensor)
+    loss.backward(False)
+
+    g_bf16 = g_tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0] / (dim * slots * rank)
+    expected_dB = (g_bf16 * mask).reshape(dim, slots, rank).sum(axis=1)
+    dB = ttml.autograd.Tensor(b_tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+    np.testing.assert_allclose(dB, expected_dB, rtol=2e-2, atol=1e-4)
+    assert not dB[~mask.any(axis=1)].any(), "unadapted rows must stay strictly zero"
 
 
 @pytest.mark.requires_device
@@ -1054,18 +1407,14 @@ def test_lora_linear_frozen_lora_b_skips_weight_grad():
 
     assert not layer.lora_B.tensor.is_grad_initialized()
     slots = sum(adapted)
-    mask = np.zeros((dim, slots * rank), dtype=np.float32)
-    mask[:32, :rank] = 1.0
-    mask[48:, rank:] = 1.0
+    mask = block_diagonal_mask(rows, adapted, rank)
     x_ref = x.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     g_ref = g.to_numpy(ttnn.DataType.FLOAT32)[0, 0] / (SEQ * dim)
     w_ref = layer.weight.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     a_ref = layer.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     b_ref = layer.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     b_bd = np.tile(b_ref, (1, slots)) * mask
-    dh = layer.scaling * g_ref @ b_bd
-    ref_dA = dh.T @ x_ref
-    ref_dx = g_ref @ w_ref + dh @ a_ref
+    ref_dA, _, ref_dx = lora_linear_reference_grads(x_ref, w_ref, a_ref, b_bd, g_ref, layer.scaling)
 
     dA = ttml.autograd.Tensor(layer.lora_A.tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     dx = ttml.autograd.Tensor(x.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
@@ -1083,14 +1432,6 @@ def test_swiglu_lora_fallback_backward():
 
     rng = np.random.default_rng(21)
     dim, inter_dim, rank = 64, 128, 8
-
-    def _ref_linear(u, w, a, b, s):
-        return u @ (w + s * b @ a).T
-
-    def _ref_linear_bwd(u, w, a, b, dY, s):
-        h = u @ a.T
-        dh = s * dY @ b
-        return dh.T @ u, s * dY.T @ h, dY @ w + dh @ a
 
     cases = (
         (
@@ -1140,19 +1481,9 @@ def test_swiglu_lora_fallback_backward():
             p2.lora_A.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
             p2.lora_B.tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0],
         )
-        s = p1.scaling
-        g1 = _ref_linear(x_ref, w1, a1, b1, s)
-        u3 = _ref_linear(x_ref, w3, a3, b3, s)
-        sig = 1.0 / (1.0 + np.exp(-g1))
-        silu_g1 = g1 * sig
-        mid = silu_g1 * u3
-        ref_out = _ref_linear(mid, w2, a2, b2, s)
-        ref_dA2, ref_dB2, dm = _ref_linear_bwd(mid, w2, a2, b2, g_ref, s)
-        dg1 = (dm * u3) * (sig * (1.0 + g1 * (1.0 - sig)))
-        du3 = dm * silu_g1
-        ref_dA1, ref_dB1, dx1 = _ref_linear_bwd(x_ref, w1, a1, b1, dg1, s)
-        ref_dA3, ref_dB3, dx3 = _ref_linear_bwd(x_ref, w3, a3, b3, du3, s)
-        ref_dx = dx1 + dx3
+        ref_out, (ref_dA1, ref_dB1), (ref_dA3, ref_dB3), (ref_dA2, ref_dB2), ref_dx = swiglu_lora_reference(
+            x_ref, w1, a1, b1, w3, a3, b3, w2, a2, b2, g_ref, p1.scaling
+        )
 
         checks = (
             (out.to_numpy(ttnn.DataType.FLOAT32)[0, 0], ref_out, "output"),
@@ -1381,7 +1712,9 @@ def test_a_tp_model_writes_the_adapter_a_single_device_one_does(tmp_path):
         ckpt = tmp_path / f"{strategy.name}_ckpt"
         dcp.save(str(ckpt), model=lora, trainable_only=True)
         hf_targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
-        offline = export_peft_from_checkpoint(ckpt, spec, tmp_path / f"{strategy.name}_offline", "base", hf_targets, 8)
+        offline = export_peft_from_checkpoint(
+            ckpt, spec, tmp_path / f"{strategy.name}_offline", "base", hf_targets, 8, per_projection=False
+        )
         _assert_same_adapter(out, offline)
     _assert_same_adapter(adapters[TPStrategy.NONE], adapters[TPStrategy.TENSOR])
 
@@ -1416,7 +1749,9 @@ def test_a_b_whose_declared_rows_disagree_with_the_spec_is_refused(tmp_path, exp
     assert not (tmp_path / "live").exists()
     dcp.save(str(tmp_path / "ckpt"), model=lora, trainable_only=True)
     with expect_error(ValueError, "disagree"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "offline", "base", targets, 8)
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "offline", "base", targets, 8, per_projection=False
+        )
     assert not (tmp_path / "offline").exists()
     with expect_error(ValueError, "disagree"):
         load_peft(lora, spec, valid_adapter, base_model_name_or_path="base")

@@ -19,6 +19,7 @@ import pytest
 
 import ttml
 import ttnn
+from lora_test_helpers import block_diagonal_mask, lora_linear_reference_grads, swiglu_lora_reference
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LoraBlocks, LoraConfig, LoraModel, RowParallelLinear
 from ttml.modules.lora import LoraColumnParallelLinear, LoraRowParallelLinear
 from tp_block import assert_identical_across_devices, device_slices, make_adamw, train_step
@@ -87,13 +88,6 @@ def _weighted_mean(out: ttml.autograd.Tensor, shard_dim: int | None) -> tuple[tt
     return ttml.ops.unary.mean(out * G), G_full
 
 
-def _reference_grads(x, W, A, B, dY, scaling: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(dA, dB, dx) of ``x @ W^T + scaling * (x @ A^T) @ B^T`` for upstream grad ``dY``, all full 2D arrays."""
-    h = x @ A.T
-    dh = scaling * dY @ B
-    return dh.T @ x, scaling * dY.T @ h, dY @ W + dh @ A
-
-
 @pytest.mark.parametrize("gather_output", [True, False], ids=["gathered", "sharded_output"])
 def test_column_parallel_grads_match_reference(tp_mesh, gather_output):
     layer = _column_layer(gather_output)
@@ -112,7 +106,7 @@ def test_column_parallel_grads_match_reference(tp_mesh, gather_output):
     A = _replicated(layer.lora_A.tensor.get_value(NATIVE), "lora_A")
     B = _gathered(layer.lora_B.tensor.get_value(NATIVE), 2)
     out_per_mean = DIM if gather_output else DIM // tp_mesh.axis_size("tp")
-    ref_dA, ref_dB, ref_dx = _reference_grads(x_ref, W, A, B, G / (SEQ * out_per_mean), layer.scaling)
+    ref_dA, ref_dB, ref_dx = lora_linear_reference_grads(x_ref, W, A, B, G / (SEQ * out_per_mean), layer.scaling)
 
     _assert_close(_replicated(layer.lora_A.tensor.get_grad(), "lora_A grad"), ref_dA, "lora_A grad")
     _assert_close(_gathered(layer.lora_B.tensor.get_grad(), 2), ref_dB, "lora_B grad")
@@ -136,7 +130,7 @@ def test_row_parallel_grads_match_reference(tp_mesh):
     W = _gathered(layer.weight.tensor.get_value(NATIVE), 3)
     A = _gathered(layer.lora_A.tensor.get_value(NATIVE), 3)
     B = _replicated(layer.lora_B.tensor.get_value(NATIVE), "lora_B")
-    ref_dA, ref_dB, ref_dx = _reference_grads(x_ref, W, A, B, G / (SEQ * DIM), layer.scaling)
+    ref_dA, ref_dB, ref_dx = lora_linear_reference_grads(x_ref, W, A, B, G / (SEQ * DIM), layer.scaling)
 
     _assert_close(_gathered(layer.lora_A.tensor.get_grad(), 3), ref_dA, "lora_A grad")
     _assert_close(_replicated(layer.lora_B.tensor.get_grad(), "lora_B grad"), ref_dB, "lora_B grad")
@@ -160,22 +154,6 @@ def test_column_parallel_lora_A_stays_replicated_over_steps(tp_mesh):
 # A fused [q; k; v] layer of DIM rows. Each device holds its share of every segment, in order: [q_d; k_d; v_d].
 SEGMENTS = (32, 16, 16)
 ADAPTED = (True, False, True)  # an adapter for q and one for v, as PEFT has them; none for k
-
-
-def _device_mask(tp: int, adapted: tuple[bool, ...] = ADAPTED, rank: int = RANK) -> np.ndarray:
-    """The block-diagonal mask of an adapter per projection, in device row order (each device's rows are its share
-    of each segment), built here row by row rather than with the layer's code."""
-    slots = sum(adapted)
-    rows = []
-    for _ in range(tp):
-        slot = 0
-        for size, is_adapted in zip(SEGMENTS, adapted):
-            row = np.zeros(slots * rank, np.float32)
-            if is_adapted:
-                row[slot * rank : (slot + 1) * rank] = 1.0
-                slot += 1
-            rows.extend([row] * (size // tp))
-    return np.stack(rows)
 
 
 @pytest.mark.parametrize("gather_output", [True, False], ids=["gathered", "sharded_output"])
@@ -205,7 +183,7 @@ def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather
 
     tp = tp_mesh.axis_size("tp")
     slots = sum(adapted)
-    mask = _device_mask(tp, adapted, rank)
+    mask = block_diagonal_mask(SEGMENTS, adapted, rank, tp=tp)
     x_ref = _replicated(x.get_value(NATIVE), "input")
     W = _gathered(layer.weight.tensor.get_value(NATIVE), 2)
     A = _replicated(layer.lora_A.tensor.get_value(NATIVE), "lora_A")
@@ -213,7 +191,7 @@ def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather
     assert A.shape == (slots * rank, DIM), "premise: lora_A stacks one A per adapted projection"
     B_bd = np.tile(B, (1, slots)) * mask
     out_per_mean = DIM if gather_output else DIM // tp
-    ref_dA, ref_dB_bd, ref_dx = _reference_grads(x_ref, W, A, B_bd, G / (SEQ * out_per_mean), layer.scaling)
+    ref_dA, ref_dB_bd, ref_dx = lora_linear_reference_grads(x_ref, W, A, B_bd, G / (SEQ * out_per_mean), layer.scaling)
     ref_dB = (ref_dB_bd * mask).reshape(DIM, slots, rank).sum(axis=1)
 
     dB = _gathered(layer.lora_B.tensor.get_grad(), 2)
@@ -306,21 +284,9 @@ def test_deepseek_mlp_tp_lora_forward_backward_and_partial_forward_guard(tp_mesh
         _gathered(mlp.w2.lora_A.tensor.get_value(NATIVE), 3),
         _replicated(mlp.w2.lora_B.tensor.get_value(NATIVE), "w2.lora_B"),
     )
-    s = mlp.w1.scaling
-    g1 = x_ref @ (w1 + s * b1 @ a1).T
-    u3 = x_ref @ (w3 + s * b3 @ a3).T
-    sig = 1.0 / (1.0 + np.exp(-g1))
-    silu_g1 = g1 * sig
-    mid = silu_g1 * u3
-    ref_out = mid @ (w2 + s * b2 @ a2).T
-
-    dY = G / (SEQ * DIM)
-    ref_dA2, ref_dB2, dm = _reference_grads(mid, w2, a2, b2, dY, s)
-    dg1 = (dm * u3) * (sig * (1.0 + g1 * (1.0 - sig)))
-    du3 = dm * silu_g1
-    ref_dA1, ref_dB1, dx1 = _reference_grads(x_ref, w1, a1, b1, dg1, s)
-    ref_dA3, ref_dB3, dx3 = _reference_grads(x_ref, w3, a3, b3, du3, s)
-    ref_dx = dx1 + dx3
+    ref_out, (ref_dA1, ref_dB1), (ref_dA3, ref_dB3), (ref_dA2, ref_dB2), ref_dx = swiglu_lora_reference(
+        x_ref, w1, a1, b1, w3, a3, b3, w2, a2, b2, G / (SEQ * DIM), mlp.w1.scaling
+    )
 
     for got, ref, what in (
         (_replicated(out.get_value(NATIVE), "output"), ref_out, "output"),
