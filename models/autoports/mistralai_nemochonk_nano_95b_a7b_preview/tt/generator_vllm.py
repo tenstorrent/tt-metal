@@ -50,6 +50,23 @@ def _log(msg):
     print("[nemochonk] " + msg, flush=True)
 
 
+def _l1s(mesh):
+    """L1_SMALL per bank (allocated, largest free) from the host allocator (no device sync), or None when
+    NEMOCHONK_L1S_LOG=0. Every cached CCL program holds its global semaphores there for the process lifetime
+    (rc_served4 died when the 24576 B per bank ran out); logged at start, after the warm-ups and with every sampling
+    stats line."""
+    if os.environ.get("NEMOCHONK_L1S_LOG", "1") == "0":
+        return None
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
+    return int(v.total_bytes_allocated_per_bank), int(v.largest_contiguous_bytes_free_per_bank)
+
+
+def _l1s_log(mesh, label):
+    a = _l1s(mesh)
+    if a is not None:
+        _log(f"L1_SMALL {label}: allocated {a[0]} B per bank, largest free {a[1]} B")
+
+
 @dataclass
 class _Deferred:
     """One forward whose sampling waits for vLLM's sample-time grammar mask (opaque to the plugin)."""
@@ -194,6 +211,7 @@ class NemoChonkForCausalLM:
             from . import memwatch
 
             memwatch.install(self)
+        _l1s_log(self.mesh_device, "at adapter init")
 
     # ------------------------------------------------------------------ KV
     def allocate_kv_cache(self, shape, dtype, num_layers):
@@ -424,6 +442,9 @@ class NemoChonkForCausalLM:
         rec.update(decode_mqa=getattr(step, "mqa_choice", None) if step is not None else "interim decode path")
         if self.prefix is not None:
             rec.update(prefix=dict(self.prefix.stats), snapshots=dict(self.prefix.snaps.stats))
+        l1s = _l1s(self.mesh_device) if not quiet else None
+        if l1s is not None:
+            rec.update(l1_small_alloc=l1s[0], l1_small_largest_free=l1s[1])
         if not quiet:
             _log(f"sampling stats {rec}")
         if self.stats_path:
@@ -450,6 +471,7 @@ class NemoChonkForCausalLM:
         t = time.perf_counter()
         done = self.gen.warm_prefill(self._warm_tokens, self._num_kv_blocks)
         _log(f"warmup prefill: {len(done)} buckets in {time.perf_counter() - t:.1f} s {done}")
+        _l1s_log(self.mesh_device, "after prefill warm-up")
 
     def warmup_model_decode(self, kv_cache=None, max_batch_size=None, num_blocks=None, can_sample_on_device=None,
                             enable_trace=True, **kwargs):
@@ -460,6 +482,7 @@ class NemoChonkForCausalLM:
         _log(kv_budget.check_reserve(dram_free_bytes(self.mesh_device), self._num_kv_blocks, mc.bytes_per_block(),
                                      stage="decode build, snapshot pool and decode traces",
                                      strict=kv_budget.check_mode() == "late"))
+        _l1s_log(self.mesh_device, "after decode warm-up (traces)")
 
     def release_request(self, slot):
         # GDP state is reinitialised by the next prefill into that slot (start_pos 0 ignores old contents)
