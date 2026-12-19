@@ -44,6 +44,7 @@ def open_mesh(trace_region_size=400_000_000, l1_small_size=24576, worker_l1_size
 
 
 def close_mesh(mesh):
+    _CCL_SEMS.pop(id(mesh), None)
     ttnn.close_mesh_device(mesh)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
@@ -81,6 +82,8 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
     result is the same; semaphores in L1_SMALL. NEMOCHONK_ALLREDUCE_STOCK=1 restores ttnn.all_reduce."""
     if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0 and \
             (_ROWINV or _ring_rs(t)):
+        if AR_SEMS:
+            return _all_reduce_sems(t, mem)
         rs = ttnn.reduce_scatter(t, 3, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring,
                                  use_l1_small_for_semaphores=True)
         out = ttnn.all_gather(rs, 3, cluster_axis=1, memory_config=mem)
@@ -90,6 +93,50 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
 
 
 _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
+# NEMOCHONK_AR_SEMS=1 (opt-in; l1s_bound1): the ring all-reduce above as the same two programs with caller-owned
+# semaphores (reduce_scatter_minimal_async: the ring program ttnn.reduce_scatter builds; all_gather_async), created
+# once per mesh in L1_SMALL and cycled over 2 sets per op. The stock ops create theirs at every program build and keep
+# them for the process lifetime: 256 + 128 B per bank per prefill T bucket and dtype, 11 KB of the 20.2 KB after the
+# served warm-up. With fixed semaphores L1_SMALL no longer grows with the number of T buckets.
+AR_SEMS = os.environ.get("NEMOCHONK_AR_SEMS", "0") != "0"
+_CCL_SEMS = {}
+
+
+def _ccl_sems(mesh):
+    """Per mesh: 2 sets of (3 op semaphores + barrier) for reduce_scatter_minimal_async and 2 of (2 + barrier) for
+    all_gather_async, on every worker core (the stock ops' core set), in L1_SMALL; a cursor per op."""
+    st = _CCL_SEMS.get(id(mesh))
+    if st is None or st["mesh"] is not mesh:
+        g = mesh.compute_with_storage_grid_size()
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+
+        def mk():
+            return ttnn.create_global_semaphore(mesh, crs, 0, ttnn.BufferType.L1_SMALL)
+
+        st = {"mesh": mesh, "rs": [([mk() for _ in range(3)], mk()) for _ in range(2)],
+              "ag": [([mk() for _ in range(2)], mk()) for _ in range(2)], "i": {"rs": 0, "ag": 0}}
+        _CCL_SEMS[id(mesh)] = st
+    return st
+
+
+def _next_sems(st, op):
+    i = st["i"][op]
+    st["i"][op] = i ^ 1
+    return st[op][i]
+
+
+def _all_reduce_sems(t, mem):
+    st = _ccl_sems(t.device())
+    sems, bar = _next_sems(st, "rs")
+    rs = ttnn.experimental.reduce_scatter_minimal_async(
+        t, persistent_output_buffers=None, dim=3, multi_device_global_semaphore=sems, barrier_semaphore=bar,
+        memory_config=mem, topology=ttnn.Topology.Ring, cluster_axis=1)
+    sems, bar = _next_sems(st, "ag")
+    out = ttnn.experimental.all_gather_async(
+        rs, persistent_output_buffer=None, dim=3, multi_device_global_semaphore=sems, memory_config=mem,
+        topology=ttnn.Topology.Ring, cluster_axis=1, barrier_semaphore=bar)
+    ttnn.deallocate(rs)
+    return out
 # NEMOCHONK_PREFILL_ROWINV=1 (opt-in): prefill results per token independent of how many tokens share the call (batched
 # rows == rows one by one): the ring reduce-scatter at every size (the direct one-shot program below 512 KB per chip
 # sums the chips in another order), and the token-wise matmuls on configs whose K blocking does not depend on T
