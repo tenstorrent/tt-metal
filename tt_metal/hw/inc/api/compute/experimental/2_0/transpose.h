@@ -20,9 +20,10 @@
 
 // =====================================================================================================
 // Id-free (2.0) transpose: transposes one input tile into DST. Takes a single input LLKOperand (format +
-// tile geometry as NTTPs). The init selects one of three unpack/math paths -- unpack-to-dest for 32-bit dst
-// formats, the int-FPU A2D reconstruct path for 8-bit integer formats, default otherwise -- entirely at
-// compile time via `if constexpr` on the operand's Format (no CB id / runtime lookup). Blackhole only.
+// tile geometry as NTTPs). The init selects unpack-to-dest for 32-bit dst formats or the source-register
+// path otherwise, entirely at compile time via `if constexpr` on the operand's Format (no CB id / runtime
+// lookup). Int8/UInt8 require FP32 Dest (a build error otherwise); there the A2D datacopy runs as ELWADD.
+// Blackhole only.
 // =====================================================================================================
 
 namespace ckernel {
@@ -31,10 +32,10 @@ namespace experimental {
 // clang-format off
 /**
  * Init for transpose_tile / transpose_block. Takes an LLKOperand whose data format + tile geometry are NTTPs
- * (deduced from the argument). Selects, entirely at compile time, one of three unpack/math configurations:
- * unpack-to-dest for 32-bit dst formats (Float32/UInt32/Int32), the int-FPU (ELWADD) A2D reconstruct path for
- * 8-bit integer formats (Int8/UInt8), or the default path otherwise. compute_kernel_hw_startup must already
- * have run once.
+ * (deduced from the argument). Selects unpack-to-dest for 32-bit dst formats (Float32/UInt32/Int32) or the
+ * source-register path otherwise. Int8/UInt8 require is_fp32_dest_acc_en = true (rejected at compile time
+ * otherwise); in FP32 Dest the A2D datacopy runs as ELWADD, which reconstructs the 8-bit integer in DEST.
+ * compute_kernel_hw_startup must already have run once.
  *
  * | Param Type | Name   | Description                                                   | Type        | Valid Range | Required |
  * |------------|--------|----------------------------------------------------------------|-------------|-------------|----------|
@@ -51,10 +52,6 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
         "transpose_init: illegal tile shape (face_r_dim must be 1/2/4/8/16, total faces 1/2/4).");
 
     constexpr bool enable_unpack_to_dest = is_unpack_to_dest<Format, is_fp32_dest_acc_en>();
-    // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
-    // 0xE): both 8-bit integer formats need the int-FPU (ELWADD) A2D reconstruct path.
-    constexpr bool is_8bit_int =
-        (static_cast<std::uint8_t>(Format) & 0xf) == static_cast<std::uint8_t>(DataFormat::Int8);
 
     if constexpr (enable_unpack_to_dest) {
         UNPACK((llk_unpack_A_init<
@@ -71,8 +68,6 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
               BroadcastType::NONE>()));
         MATH((llk_math_transpose_dest_init<false, true>()));
     } else {
-        // Non-unpack-to-dest path (default + 8-bit integer). Unpack init is identical for both; only the
-        // datacopy init's is_int_fpu_en NTTP differs (true for 8-bit integer, false for default).
         UNPACK((llk_unpack_A_init<
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
@@ -83,8 +78,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
               LLKOperand<Format, Shape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
-              BroadcastType::NONE,
-              is_8bit_int /*is_int_fpu_en*/>()));
+              BroadcastType::NONE>()));
     }
 }
 

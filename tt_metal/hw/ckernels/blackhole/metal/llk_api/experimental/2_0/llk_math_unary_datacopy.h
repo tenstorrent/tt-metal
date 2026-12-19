@@ -29,6 +29,12 @@ template <
     bool acc_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy_init() {
     constexpr std::uint8_t RegFmt = ckernel::infer_unpack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
+    // Compile-time form of the LLK_ASSERT in _llk_math_eltwise_unary_datacopy_init_ (which compiles out without
+    // ENABLE_LLK_ASSERT): an Int8/UInt8 A2D copy needs FP32 Dest. The masked compare matches Int8 (14) and UInt8 (30).
+    static_assert(
+        type != DataCopyType::A2D || src_b_bcast_type != BroadcastType::NONE || is_fp32_dest_acc_en ||
+            ckernel::masked_data_format(RegFmt) != static_cast<std::uint32_t>(DataFormat::Int8),
+        "llk_math_eltwise_unary_datacopy_init: A2D datacopy of Int8/UInt8 requires FP32 Dest mode");
     llk_math_eltwise_unary_datacopy_init_impl<
         type,
         is_fp32_dest_acc_en,

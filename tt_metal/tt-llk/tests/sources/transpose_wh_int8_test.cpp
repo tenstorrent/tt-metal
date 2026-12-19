@@ -3,9 +3,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Faithful reproduction of the compute-API transpose_tile i8 path
-// (tt_metal/hw/inc/api/compute/transpose.h, the dedicated `else if (is_8bit_int)`
-// branch in transpose_init):
+// Faithful reproduction of the compute-API transpose_tile path for Int8
+// (tt_metal/hw/inc/api/compute/transpose.h):
 // the full 32x32 transpose is performed in the UNPACKER (transpose_of_faces +
 // within_face_16x16_transpose / haloize), and the math thread only does the
 // A2D datacopy that reconstructs the Int8 register datum into DEST. There is no
@@ -34,7 +33,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, params.num_faces, params.num_faces);
-    // Mirror transpose_init i8 branch: acc_to_dest=false, transpose_of_faces=1, within_face_16x16_transpose=1.
+    // Mirror transpose_init: acc_to_dest=false, transpose_of_faces=1, within_face_16x16_transpose=1.
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false /* unpack_to_dest */>(
         1 /* transpose_of_faces */,
         1 /* within_face_16x16_transpose */,
@@ -65,27 +64,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const auto tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, params.num_faces);
 
-    // Int8/UInt8 both unpack into the Int8 register format and need the integer FPU datapath
-    // (is_int_fpu_en => ELWADD move) to reconstruct the integer value in DEST under FP32 dest mode.
-    const bool is_int8 = (masked_data_format(formats.math) == to_underlying(DataFormat::Int8));
-    if (is_int8)
-    {
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<
-            DataCopyType::A2D,
-            is_fp32_dest_acc_en,
-            BroadcastType::NONE,
-            true /* is_int_fpu_en */,
-            PackMode::Default>(tensor_shape, formats.math);
-    }
-    else
-    {
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<
-            DataCopyType::A2D,
-            is_fp32_dest_acc_en,
-            BroadcastType::NONE,
-            false /* is_int_fpu_en */,
-            PackMode::Default>(tensor_shape, formats.math);
-    }
+    // Leave is_int_fpu_en at its default. Int8 math needs 32-bit DEST (the datacopy init asserts it,
+    // so the tests only run dest_acc=Yes), and there the LLK already picks the ELWADD move that
+    // reconstructs the integer value in DEST.
+    _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(tensor_shape, formats.math);
 
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
