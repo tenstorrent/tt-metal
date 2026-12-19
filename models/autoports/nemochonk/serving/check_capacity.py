@@ -97,12 +97,15 @@ def main():
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--prefix-inline", action="store_true")
+    parser.add_argument("--extended-scan", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     batch = prompts(torch.load(args.goldens / "tokens.pt", weights_only=True, map_location="cpu")["input_ids"].tolist())
     flags = EXTENDED.server() + ["--dev-mode", "--cache", str(args.cache.resolve())]
     if args.prefix_inline:
         flags.append("--prefix-inline")
+    if args.extended_scan:
+        flags.append("--extended-scan")
     options(flags)
     print(json.dumps(dict(flags=flags, lengths=list(map(len, batch)), output=OUTPUT)), flush=True)
     if not args.dry_run:

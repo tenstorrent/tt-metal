@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configure the six-shard 512-row windows on a BF16 million-token server."""
 
+from .cache_size import BLOCK, ExtendedConversationPool
+
+
+def extended_shards(stage, context, block, kv_width):
+    # Refine must be requested explicitly below the million-token switch.
+    # Only the 240K server and its equivalent paged-window test select this path.
+    return (
+        context == ExtendedConversationPool.length
+        and block == BLOCK
+        and kv_width == 512
+        and stage.long_shards == 6
+        and stage.hybrid
+        and not stage.hybrid_native
+        and stage.refine is True
+    )
+
+
 # Adjacent schedules combine the projections with the same
 # six-shard transport. Each long window remains exactly 512 rows.
 EXTRA = {

@@ -238,6 +238,11 @@ def interleave_options(parser):
         help="Use 38 GDP readers and eight W1 tiles per ring on the 128-row prompt trace",
     )
     parser.add_argument(
+        "--extended-scan",
+        action=argparse.BooleanOptionalAction,
+        help="Use six ordered index shards on 512-row windows of the 240K BF16 conversation pool",
+    )
+    parser.add_argument(
         "--extended-route",
         choices=("both14",),
         help="Keep both expert unpack stripes and switched networks on the 240K conversation profile",
@@ -473,6 +478,8 @@ def options(argv=None):
         parser.error(
             "--batch-route requires --batch-unpack --overlap-decode on a 16-user BF16 server with 4K to 128K context"
         )
+    if args.extended_scan and not args.extended_route:
+        parser.error("--extended-scan requires --extended-route")
     if args.extended_route:
         if not (
             args.batch_route is None
@@ -674,6 +681,7 @@ def weight_environment(args):
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_CONVERSATION_POOL=str(int(bool(getattr(args, "conversation_pool", False)))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
+        NEMO_EXTENDED_SCAN=str(int(bool(getattr(args, "extended_scan", False)))),
         NEMO_KV_PHASE=str(int(bool(getattr(args, "kv_phase", False)))),
         **({"NEMO_TP_PACKETS": "1"} if getattr(args, "tp_packets", False) else {}),
         **({"NEMO_TP_HISTORY": str(args.tp_history)} if getattr(args, "tp_history", None) else {}),

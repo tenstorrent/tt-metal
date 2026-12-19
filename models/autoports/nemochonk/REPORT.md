@@ -1,4 +1,4 @@
-Current item: Benchmark fused medium prompt expert schedules against per-layer FP32 | Started 2026-12-19T09:33:48Z | Next: Qualify the full 16-user KV pool and long-prefix hits | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Try six-shard sparse attention at the native 245760-token table width | Started 2026-12-19T09:38:54Z | Next: Test adjacent forwarding on the sparse score readers | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2237,3 +2237,13 @@ All 1362 cold rows exactly reproduced under instrumentation. At each observed ro
 #### 09:34 UTC • Intermediate prompt experts
 
 CPU route alignment and negative tests passed (382 + 8 checks). The intermediate projection and planner work ran .31 agent h against 1–2 estimated. T1024/2048 routed matrix FPU floors .891/1.366 ms per layer, routed weights 1.568/2.409 ms or 1.449/1.900 ms after same-parity reuse. Predicted useful layer totals across the 28 expert calls 84–94/119–131 ms, giving 24–36 ms expected saving at T2048 vs the 155 ms estimate. Try nine opt-in schedules using ordered group records with 18624/25856-byte plans on the same 32-row panels as T4096. Explicit capacity 816/1136 groups, assigned to three lanes, rounded up independently. CPU results include 124 planner cases, 999 existing descriptor controls, 94 data movement and 42 compute builds. Estimate .04 h integration and .08 h device trials.
+
+#### 09:36 UTC • Full extended pool and scan forecast
+
+208bb6e8a75 passed 383 + 8 tests. 1797672700 (.0911 h) all 983040 usable KV slots, 16 requests, peak 16. 245631 and 15 × 49023 prompt tokens each followed by 129 generated tokens. Serial cold completions 161.997 s total. Longest prefill 52.2984 s and request 53.650 s. Concurrent APC hits 4.577 s with 980480 restored, all 2064 outputs matched, no preemption, 0/2220 host decode and 0/32 host first-token samples. 128 full-16 steps and 2092 B1. DRAM free 730716160 bytes per chip.
+
+Cold admission from the first chunk to last sampled token, including earlier async chunks. Linear per-4096 cost fit to 49023 (6.331 s) and 245631 (52.2984 s) gives .4487 + .01434 × chunk index seconds. Interpolate paired six-shard BF16 times from 1797667758 and 1797661363. For .346/.370/.400 s other work per chunk that would save 16.30/14.86/13.06 s at 245631, but save .175/−.113/−.473 s at 49023. Across 1150 SWE100 chunks larger than 2048 forecast 52/24/−10 s. Gate this trial to the extended pool and compare accuracy, since canonical order above 32K can change logits. Estimate .09 h wiring and .12 h for window and full-context checks.
+
+#### 09:38 UTC • BF16 extended scan trial
+
+Use the same 7680 table entries and block size 32, with explicit refinement for all buckets and 8 × 512 windows at T4096. Require the 240K context, BF16 KV and six ordered shards. No table padding or capacity change. Compare with direct 512-row reference windows at P0, 28672, 32768, 81920, 196608, 241664. Then time the same cold and concurrent requests as 1797672700.

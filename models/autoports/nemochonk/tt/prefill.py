@@ -8,6 +8,7 @@ import torch
 import ttnn
 
 from . import million_scan
+from .cache_size import ExtendedConversationPool
 from .dispatch import prompt_buckets, prompt_gdp_mode
 from .gdp.connection import Exchange
 from .gdp.mixer import ProjectionPair, allocate
@@ -97,6 +98,11 @@ class Prefill:
         self.tokens = rt.zeros((rows + 31) // 32, 32, unsigned=True)
         self.metadata = rt.zeros(1, 32)
         self.table = rt.zeros(1, 32 * ((model.max_seq_len + 1023) // 1024))
+        self.extended_scan = os.getenv("NEMO_EXTENDED_SCAN") == "1"
+        if self.extended_scan:
+            assert model.conversation_pool and model.max_seq_len == ExtendedConversationPool.length
+            assert self.table.shape[-1] * 32 == model.max_seq_len
+            assert self.long_layout and not model.bf16_million
         self.host_tokens = torch.zeros(tuple(self.tokens.shape), dtype=torch.int32)
         self.host_metadata = torch.zeros(1, 32, dtype=torch.int32)
         storage = LongExchange if rows == 4096 and model.max_seq_len >= 262144 else Exchange
@@ -143,7 +149,7 @@ class Prefill:
                         pair.tp_plan = "direct8lead8"
                     else:
                         pair.tp_plan = self.tp_4096
-                if kind == "*" and 32768 <= self.table.shape[-1] * 32 < 262144:
+                if kind == "*" and not self.extended_scan and 32768 <= self.table.shape[-1] * 32 < 262144:
                     pair.stage.parallel_select = True
                     pair.stage.dual_sender = True
                     pair.stage.fast_scatter = True
@@ -171,11 +177,16 @@ class Prefill:
                 if (
                     self.long_layout
                     and kind == "*"
-                    and self.table.shape[-1] * 32 >= 262144
+                    and (self.extended_scan or self.table.shape[-1] * 32 >= 262144)
                     and pair.stage.long_shards is None
                 ):
                     # All buckets use native ordering below 32K. In the
                     # six-shard program switch per query across the boundary.
+                    if self.extended_scan:
+                        # Keep native table length and score refinement on all
+                        # prompt buckets, including the shorter final block.
+                        assert cache[i][0].shape[-1] == 512 and cache[i][-1] == 32
+                        pair.stage.refine = True
                     pair.stage.early_direct = True
                     pair.stage.hybrid, pair.stage.hybrid_native = True, False
                     pair.stage.long_shards = 6
@@ -214,7 +225,9 @@ class Prefill:
                         # Above 32K, seven additional workers read the last
                         # shard of the BF16 million-token scan. Only the
                         # 512-row, six-shard shape binds the extra workers.
-                        if model.bf16_million:
+                        if self.extended_scan:
+                            million_scan.configure(pair.stage, "paired_adjacent")
+                        elif model.bf16_million:
                             million_scan.configure(pair.stage, os.environ.get("NEMO_MILLION_SCAN", "striped"))
                 if kind == "*" and rows == 4096 and getattr(pair.stage, "rolling_tail", 0):
                     from .dsa.prefill.overlay.rolling import bind as bind_rolling

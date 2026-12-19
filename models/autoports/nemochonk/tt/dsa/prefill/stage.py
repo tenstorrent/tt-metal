@@ -7,6 +7,7 @@ import ttnn
 
 from ...attention import Attention, upload
 from ...dense import coords
+from ...million_scan import extended_shards
 from . import KERNELS, bind
 
 
@@ -284,7 +285,12 @@ class DSA:
                     sharing = (4, 2)
                 else:
                     sharing = (4, 1)
-            if self.long_shards and rows == 512 and context >= 262144 and metadata is not None:
+            if (
+                self.long_shards
+                and rows == 512
+                and metadata is not None
+                and (context >= 262144 or extended_shards(self, context, self.cache[-1], self.cache[2].shape[-1]))
+            ):
                 # T512 instances still run in sequence for longer prompts.
                 # Preserve exact ordering across the short suffix buckets.
                 assert self.hybrid and self.long_shards in (4, 6)

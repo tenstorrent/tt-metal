@@ -363,6 +363,27 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags + invalid.split())
 
+    def test_extended_scan(self):
+        from ..tt.million_scan import extended_shards
+        from .profiles import CONVERSATION, EXTENDED, MILLION, STANDARD
+
+        stage = SimpleNamespace(long_shards=6, hybrid=True, hybrid_native=False, refine=True)
+        self.assertTrue(extended_shards(stage, 245760, 32, 512))
+        for shape in [(245728, 32, 512), (262144, 32, 512), (245760, 64, 512), (245760, 32, 272)]:
+            self.assertFalse(extended_shards(stage, *shape))
+        for k, v in dict(long_shards=4, hybrid=False, hybrid_native=True, refine=None).items():
+            with patch.object(stage, k, v):
+                self.assertFalse(extended_shards(stage, 245760, 32, 512))
+        for profile in (STANDARD, CONVERSATION, MILLION):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(profile.server() + ["--extended-scan"])
+        for mode in (True, False):
+            opt = options(EXTENDED.server() + ["--extended-scan" if mode else "--no-extended-scan"])
+            again = options(flags(opt) + EXTENDED.scheduler())
+            with TemporaryDirectory() as tmp:
+                env, _ = command(again, tmp)
+            self.assertEqual(env["NEMO_EXTENDED_SCAN"], str(int(mode)))
+
     def test_extended_conversation(self):
         from ..tt.cache_size import ExtendedConversationPool, LargeConversationPool, conversation_pool
         from .profiles import EXTENDED
