@@ -1,4 +1,4 @@
-Current item: measure the precision contribution of late control and output projections | started 2026-12-19 05:25:41 UTC | next: verify the full hybrid pool and native PACK expansion | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: audit the 1M allocation and five resumed fixture comparisons | started 2026-12-19 05:36:46 UTC | next: compare saturation against the existing offset-nine carry | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -73,7 +73,7 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 471 completed jobs through 2026-12-19 05:22:52 UTC. Total 12.8107 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 473 completed jobs through 2026-12-19 05:33:28 UTC. Total 12.9870 device hours.
 
 <!-- measured-costs -->
 
@@ -3486,3 +3486,34 @@ The signed comparison is queued at the revision recorded in the job ledger. Setu
 **HTTP comparison.** Estimate .05 h. The prior and proposed generators have different arithmetic. Keep every same-build assertion on seeds, solo control, cold prefix, cache reuse and repeated calls, then compare recorded free-running IDs with the earlier accepted engine. A token change alters later inputs, including the two 30K continuations. Record the exact common prefix for each comparable request, with an independent teacher-forced trajectory score for the entire SWE comparison.
 
 The cross-precision HTTP report at tools/greedy_report.py checked all 21460 token IDs of 13 distinct requests on the earlier accepted build. Synthetic changes of the last token, parent output and continuation input produced the expected common prefix counts. All seven perturbed checks were rejected, including changed seeds, lengths, same-build repeat, solo and continuation mismatches. .016 h setup and test.
+
+At 6b37d53f71f the additional late control and output projection corrections increased 32K prefill from 24.392 to 24.525 s. KL p95 improved .01057 to .00987, but agreement fell from 424 to 423 of 436. Both recovered identical final logits on a split continuation. The simpler path leads on agreement, speed and SWE. Analysis to this point .055 h including the independent report.
+
+**Memory and reproduction check.** Reserve one production trace region for the offline trajectory replay and use separate space for the dual-engine hybrid test. The earlier single-adapter diagnostic reserved 512 MiB. This leaves 320 MiB less for the full physical pool than the proposed setup. Check the staged commands resolve to the intended files from the checkout root. Estimate .03 h.
+
+The staged replay uses the server's 192 MiB trace size and the concurrent uniform plus hybrid test retains 512 MiB for two live trace sets. All seven shell blocks parsed, all seven module paths and the job runner resolved, and the eight serving selections, eight diagnostic controls, 32K suffix and seven invalid CLI cases passed again. .012 h including staged documentation. Changes to the serving defaults remain staged for the selected configuration.
+
+### Late projection and expert corrections at 6b37d53f71f
+
+Device .1624 h. The same 32,768-token prompt and 436 scored positions were used for all four runs. Each continued prompt matched teacher forcing and split resume exactly. The first three retain extra ordered expert sums in the first 12 visits. Project and project30 also correct late control and output projections. Project30 stops expert corrections at visit 30. The last row instead uses 6 expanded, 36 compact and 6 ordinary visits, ordering the first 6 expert sums. Times include recording all 1,572,864 prefix selections.
+
+| Schedule | 128 s | 4K s | 32K s | Mean KL | p95 | Top-1 % | 128-position buckets, matches / scored |
+|---|---:|---:|---:|---:|---:|---:|---|
+| mixed12_ordered | 0.1837 | 2.8461 | 24.3922 | 0.00298779 | 0.0105724 | 97.25 | 1/1, 119/128, 127/128, 125/127, 52/52 |
+| mixed12_project | 0.1864 | 2.8606 | 24.5248 | 0.00297616 | 0.00987098 | 97.02 | 1/1, 118/128, 127/128, 125/127, 52/52 |
+| mixed12_project30 | 0.1826 | 2.7105 | 23.2892 | 0.00299016 | 0.0106267 | 97.25 | 1/1, 118/128, 127/128, 126/127, 52/52 |
+| mixed6_first | 0.1773 | 2.9886 | 25.7246 | 0.00988924 | 0.0267806 | 95.41 | 1/1, 115/128, 124/128, 126/127, 50/52 |
+
+Expert set differences vs FP32 in row order were 170144, 170194, 170151 and 186334. The first three had the same earliest change at visit 6, input 22966, FP32 selection margin .0596 ppm. At the 12-visit boundary the optimized baseline retained every expert ID in order from 713dae6cc26 mixed12_ordered, reducing 32K from 30.413 to 24.392 s with identical metrics. Relative to it, the projection-only change altered 4005 sets starting at visit 36 position 314. The earlier expert cutoff plus projections altered 7415 sets beginning at visit 31 position 634. The latter saved 1.103 s at 32K and .136 s at 4K. The first full bucket lost one and the third gained one. Agreement still misses 98%, and SWE prompt agreement also slipped from 99.25 to 98.87%. Keep the ordinary twelve-visit control as the reference for the signed comparison. The 6/36/6 layout in the last row loses eight matches at 32K with ordinary routing despite its minimal errors on short text. Do not select it on short results alone.
+
+All 20 distinct project30 decoder images passed the static link check at B1/2/4/8/16 across visits 0/6/12/18/24/30/36/42/47, .009 h. Selection analysis .091 h across the job including the links and comparisons. Next check the direct products with the actual adapter, five populations, all widths and full pool. Estimate .13 h on the device, .04 h analysis.
+
+**Saturating byte expansion.** Estimate .025 h for the staged integration and host checks. Test that expanded and ordinary visits compile exactly as before and that prefill keeps the same options for all banks. The isolated measurement remains the gate to enabling the change. Report the measured timing benefit together with the earlier .17/1.87 ms theoretical opportunity at B1/B16.
+
+The staged byte expansion passed all 12 mixed-cache tests including 144 visit comparisons, with unchanged cache planes and wide attention options. The first test discovery attempted to import the same-named setup script. An explicit package marker resolved that collision. Setup .009 h through the host checks.
+
+**Terminal-Bench images.** Estimate .06 h. Verify the nine named 2.1 task manifests, then pull only missing tags. Use the fixed Harbor run's isolated Docker client configuration, one image at a time. No containers run during preflight. Keep the original 900 s trial deadlines. Compare the available output allowance at one, two and four users before setting the launch concurrency.
+
+**Terminal-Bench preflight.** All nine subset manifests named the expected alexgshaw task image at tag 20251031. All were absent locally and pulled once. Docker storage free 651.68 → 650.32 GiB. Actual serial pulls from 05:35:34 through 05:35:49 UTC (.0042 h). Harbor 0.29.0 assigns the agent's trial identifier before installation. Passing a synthetic endpoint through the installed Pi config builder and the model's adapter verified the chat API, session header, reasoning, 16,384 output cap, 1M context and streamed usage settings. This checks configuration only.
+
+Use one task at a time. At the measured 3b861876e8d 32K decode latencies and 6b37d53f71f prompt rate, allow 120 s for tool calls, setup and overhead, and 30K fresh prompt tokens each. In 900 s about 46711/26472/16676 generated tokens fit per task at concurrency 1/2/4. Two 16K generations with prefill and this overhead take ~674/1075/1566 s. At the recipe's 13K tokens per task, nine serial tasks project .88 h against .66 h at two or .47 h at four before rounding partial batches. Prefer the longer timeout margin. No changes to the task timeouts. Setup and checks .023 h.
