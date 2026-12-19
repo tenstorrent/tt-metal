@@ -193,9 +193,9 @@ At this point, the results of the addition are computed and stored in the circul
 
 ``` cpp
 std::vector<bfloat16> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
+distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
 result_vec = untilize_nfaces(result_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
 mesh_device->close();
 ```
 
-When the program is finished with execution, the output data is stored in the DRAM and must be read from the device using `ReadShard`. The result comes back in the tiled layout, so `untilize_nfaces` converts it back to row-major before it is compared with the source vectors.
+When the program is finished with execution, the output data is stored in the DRAM and must be read from the device using `EnqueueReadMeshBuffer`, which resizes `result_vec` to hold the whole buffer; its last argument makes the read blocking. The result comes back in the tiled layout, so `untilize_nfaces` converts it back to row-major before it is compared with the source vectors.

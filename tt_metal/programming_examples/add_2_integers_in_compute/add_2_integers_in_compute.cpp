@@ -158,9 +158,8 @@ int main() {
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
 
-    // Data can be read from a MeshBuffer using the ReadShard function. This function is used to read data from a
-    // specific shard of a MeshBuffer. The shard is specified by the MeshCoordinate. The last argument indicates if the
-    // operation is blocking or not.
+    // Read the output MeshBuffer back with EnqueueReadMeshBuffer, which resizes result_vec to hold the whole buffer.
+    // The last argument makes the read blocking.
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
     // The result comes back in the tiled layout. Convert it back to row-major to compare it with the inputs.
