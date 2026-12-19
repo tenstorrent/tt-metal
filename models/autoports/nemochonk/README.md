@@ -118,6 +118,11 @@ the first token and decode. Structured responses, logprobs, penalties
 and other sampling constraints can send steps to the host. Model and
 scheduler flags in the lower-level launch and test tools are for
 controlled comparisons. Inspect them with `serving.release --dry-run`.
+The launcher selects the same model settings for server, replay and
+evaluation jobs within each profile. Use the mutually exclusive
+`--baseline`, `--candidate` and `--tuned` flags to replay earlier
+schedules. Set the profile explicitly when comparing schedules on
+the same memory pool.
 
 ## Memory and request state
 
@@ -130,7 +135,7 @@ the generated tokens. KV capacity is shared across active requests.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | standard (default) | 16 | 73,728 | 589,312 | 4,096 | 0 |
 | conversation | 16 | 131,072 | 983,040 | 4,096 | 32 |
-| extended (validation) | 16 | 245,760 | 983,040 | 4,096 | 32 |
+| extended | 16 | 245,760 | 983,040 | 4,096 | 32 |
 | million | 1 | 1,048,576 | 1,048,576 | 4,096 | 0 |
 
 The standard profile serves independent requests. It can combine up to
@@ -149,7 +154,9 @@ projections retain BF16 value stripes and the first GDP layer uses
 BF16. The BFP8_B output head accumulates in FP32. Each profile uses
 BF16 attention keys, values and index keys with 32-token pages and
 an additional guard page per user. The million-token profile uses
-XOR page order.
+XOR page order. Its `--protect-gdp half` setting preserves full BF16
+input projections at five additional layers (34, 32, 36, 66 and 29),
+chosen by [isolated FP32 sensitivity](serving/shadow.py).
 
 ## Reproduce the measurements
 
@@ -165,14 +172,21 @@ run_nemochonk() {
     python "$MODEL_DIR/job.py" --timeout 3600 --stall 600 serving.release "$@"
 }
 run_nemochonk layers
+run_nemochonk layers --profile million
 run_nemochonk accuracy
 run_nemochonk accuracy --profile million
+run_nemochonk carry
+run_nemochonk pool-b1
+run_nemochonk pool-b16
+for users in 2 4 8; do run_nemochonk "decode-b$users"; done
 run_nemochonk decode-one
 run_nemochonk decode
 run_nemochonk decode --profile million
 run_nemochonk prompt
 run_nemochonk prompt --profile million
+run_nemochonk probe
 run_nemochonk http
+run_nemochonk http --verify-ids
 run_nemochonk routes
 run_nemochonk http --profile million
 python "$MODEL_DIR/job.py" --timeout 7200 --stall 600 serving.release http-queue
@@ -197,6 +211,8 @@ against the same single-slot million-token worker. It counts queueing
 time in TTFT and validates the 2,032 physical decode steps one by one.
 A single slot reads exactly ten routed experts per layer per step.
 The standard sweep also records distinct expert IDs across active rows.
+`pool-b1` and `pool-b16` retain the full standard worker's physical
+cache and trace settings. Use these for served-path step timings.
 `decode-one` selects the one-row trace with the standard weights.
 Use `carry` with the saved long FP32 state for an additional final-window
 accuracy check.
@@ -243,8 +259,10 @@ python "$MODEL_DIR/job.py" --timeout 43200 --stall 900 serving.release swe100
 
 The API suite needs the pinned test checkout and its isolated interpreter.
 SWE uses the dedicated solver environment and the qualified
-[SWE-100 image manifest](eval/SWE100.md). GPQA uses the standard profile.
-SWE uses conversation. The evaluation tools retain requests, tool calls,
+[SWE-100 image manifest](eval/SWE100.md). GPQA uses the conversation
+profile with up to 122,880 output tokens. SWE uses the extended
+profile with 13 workers for the 100-task set. The evaluation tools
+retain requests, tool calls,
 responses and sampling counters inside the job directory. Keep these
 logs private. Development reset endpoints stay off in ordinary service.
 

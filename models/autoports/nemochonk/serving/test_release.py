@@ -37,7 +37,38 @@ class Release(unittest.TestCase):
         args = release.options([])
         self.assertEqual((args.action, args.profile), ("serve", "standard"))
         for action in (*release.GPQA, *release.SWE):
-            self.assertEqual(release.options([action]).profile, "conversation" if action in release.SWE else "standard")
+            for historical in ("--baseline", "--candidate", "--tuned"):
+                self.assertEqual(
+                    release.options([action, historical]).profile,
+                    "conversation" if action in release.SWE else "standard",
+                )
+            self.assertEqual(release.options([action]).profile, "extended" if action in release.SWE else "conversation")
+        for flag in ("--candidate", "--tuned"):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                release.options(["--baseline", flag])
+        for name, profile in PROFILES.items():
+            module, argv = release.command(release.options(["serve", "--profile", name]))
+            self.assertEqual(module, "launch")
+            switches = [v for v in argv if v.startswith("--")]
+            self.assertEqual(len(set(switches)), len(switches))
+            opt = launch.options(argv)
+            self.assertEqual(
+                (opt.users, opt.context, opt.kv_tokens, opt.prefix_slots),
+                (profile.users, profile.context, profile.kv, profile.snapshots),
+            )
+            self.assertEqual(
+                (opt.expert_read, opt.short_read, opt.expert_read_2048), ("half_both", "carry-low", "medium_replica")
+            )
+            self.assertEqual((opt.sample_region, opt.gdp_gains), (64, 2))
+            self.assertTrue(opt.stripe_decode and opt.overlap_decode and opt.local_plans and opt.early_experts)
+            self.assertEqual(opt.gdp_transport, "wave64_lag_compact_x24")
+            self.assertEqual(opt.batch_transfer, 10 if profile.users == 16 else None)
+            self.assertEqual(bool(opt.prefix_inline and opt.prefix_reserve), bool(profile.snapshots))
+            self.assertEqual(bool(opt.pack_join and opt.cohort_decode and opt.cold_finish), name == "standard")
+            self.assertEqual(
+                (opt.protect_gdp, opt.million_scan),
+                ("half", "fused_twin_adjacent") if name == "million" else (None, None),
+            )
 
     def test_gpqa_budget(self):
         from .evaluate import task_defaults
@@ -71,7 +102,7 @@ class Release(unittest.TestCase):
 
     def test_shapes(self):
         for profile in PROFILES.values():
-            opt = launch.options(profile.server())
+            opt = launch.options(profile.server(baseline=True))
             self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
@@ -159,17 +190,21 @@ class Release(unittest.TestCase):
             self.assertIn("extended", release.ACTIONS[action])
 
     def test_inline_checkpoint(self):
-        argv = CONVERSATION.server() + ["--prefix-inline"]
+        argv = CONVERSATION.server(baseline=True) + ["--prefix-inline"]
         opt = launch.options(argv)
         self.assertIn("--prefix-inline", feature_flags(opt))
-        for unsupported in (release.STANDARD.server(), MILLION.server(), CONVERSATION.server() + ["--prefix-tail"]):
+        for unsupported in (
+            release.STANDARD.server(baseline=True),
+            MILLION.server(baseline=True),
+            CONVERSATION.server(baseline=True) + ["--prefix-tail"],
+        ):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(unsupported + ["--prefix-inline"])
 
     def test_tall_projection(self):
         for profile in (CONVERSATION, release.STANDARD):
             opt = launch.options(
-                profile.server() + ["--batch-projection", "row12_tall", "--batch-attention-depth", "4"]
+                profile.server(baseline=True) + ["--batch-projection", "row12_tall", "--batch-attention-depth", "4"]
             )
             env = launch.weight_environment(opt)
             self.assertEqual(env["NEMO_BATCH_PROJECTION"], "row12_tall")
@@ -179,7 +214,7 @@ class Release(unittest.TestCase):
                 argv += ["--prefix-slots", str(profile.snapshots)]
             self.assertEqual(launch.options(argv).batch_attention_depth, 4)
         with self.assertRaises(SystemExit), patch("sys.stderr"):
-            launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
+            launch.options(MILLION.server(baseline=True) + ["--batch-attention-depth", "4"])
 
     def test_batch_transfer(self):
         for profile in (CONVERSATION, EXTENDED, release.STANDARD):
@@ -198,7 +233,7 @@ class Release(unittest.TestCase):
             (standard, "3"),
             (standard, "15"),
             (MILLION.server(candidate=True), "2"),
-            (release.STANDARD.server(), "2"),
+            (release.STANDARD.server(baseline=True), "2"),
             (["both" if v == "both14" else v for v in standard], "6"),
             ([v for v in standard if v != "--deep-experts"], "2"),
         ):
@@ -207,7 +242,7 @@ class Release(unittest.TestCase):
 
     def test_inactive_rows_and_short_gdp(self):
         for profile in (CONVERSATION, EXTENDED, release.STANDARD, MILLION):
-            basic = profile.server()
+            basic = profile.server(baseline=True)
             env = launch.weight_environment(launch.options(basic))
             self.assertEqual(env["NEMO_BATCH_IDLE"], "0")
             self.assertEqual(env["NEMO_GDP_SHORT"], "control")
@@ -222,11 +257,11 @@ class Release(unittest.TestCase):
                 active = launch.weight_environment(launch.options(args))
                 self.assertEqual(active["NEMO_BATCH_IDLE"], "0" if profile == MILLION else "2")
                 self.assertEqual(active["NEMO_GDP_SHORT"], mode)
-        standard = release.STANDARD.server()
+        standard = release.STANDARD.server(baseline=True)
         for args in [
             list(x for x in standard if x != "--short-projection") + ["--gdp-short", "fold"],
             standard + ["--batch-idle", "3"],
-            MILLION.server() + ["--batch-idle", "2"],
+            MILLION.server(baseline=True) + ["--batch-idle", "2"],
             list(x for x in standard if x != "--deep-experts") + ["--batch-idle", "2"],
         ]:
             with self.assertRaises(SystemExit), patch("sys.stderr"):
@@ -255,7 +290,9 @@ class Release(unittest.TestCase):
         sampler = SimpleNamespace()
         for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
             for region in (64, 128, 0):
-                opt = launch.options(profile.server() + (["--sample-region", str(region)] if region else []))
+                opt = launch.options(
+                    profile.server(baseline=True) + (["--sample-region", str(region)] if region else [])
+                )
                 args = flags(opt) + feature_flags(opt)
                 if profile.snapshots:
                     args += ["--prefix-slots", str(profile.snapshots)]
@@ -267,27 +304,27 @@ class Release(unittest.TestCase):
                     (sampler.region, sampler.score_first, sampler.rotate), (region or 128, bool(region), bool(region))
                 )
         with self.assertRaises(SystemExit), patch("sys.stderr"):
-            launch.options(release.STANDARD.server() + ["--sample-region", "32"])
+            launch.options(release.STANDARD.server(baseline=True) + ["--sample-region", "32"])
         with self.assertRaises(ValueError), patch.dict(os.environ, NEMO_SAMPLE_REGION="32"):
             configure_sampler(sampler)
 
     def test_vocab(self):
         for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
-            opts = launch.options(profile.server())
+            opts = launch.options(profile.server(baseline=True))
             self.assertEqual(launch.weight_environment(opts)["NEMO_VOCAB_STREAM"], "control")
             for mode in ("split", "short", "narrow"):
-                opt = launch.options(profile.server() + ["--vocab-stream", mode])
+                opt = launch.options(profile.server(baseline=True) + ["--vocab-stream", mode])
                 args = flags(opt) + feature_flags(opt)
                 if profile.snapshots:
                     args += ["--prefix-slots", str(profile.snapshots)]
                 self.assertEqual(launch.weight_environment(launch.options(args))["NEMO_VOCAB_STREAM"], mode)
         with self.assertRaises(SystemExit), patch("sys.stderr"):
-            launch.options(release.STANDARD.server() + ["--vocab-stream", "fake"])
+            launch.options(release.STANDARD.server(baseline=True) + ["--vocab-stream", "fake"])
 
     def test_batch_schedules(self):
         extra = ["--batch-stage", "1", "--batch-startup", "3", "--batch-return", "15"]
         for profile in (CONVERSATION, EXTENDED, release.STANDARD):
-            opt = launch.options(profile.server() + extra)
+            opt = launch.options(profile.server(baseline=True) + extra)
             args = flags(opt) + feature_flags(opt)
             if profile.snapshots:
                 args += ["--prefix-slots", str(profile.snapshots)]
@@ -295,11 +332,11 @@ class Release(unittest.TestCase):
             for key, value in (("STAGE", 1), ("STARTUP", 3), ("RETURN", 15)):
                 self.assertEqual(env["NEMO_BATCH_" + key], str(value))
         for argv in [
-            MILLION.server() + extra,
-            release.STANDARD.server() + extra + ["--route-input", "6"],
-            release.STANDARD.server() + extra + ["--batch-return", "16"],
-            release.STANDARD.server() + extra + ["--batch-stage", "3"],
-            release.STANDARD.server() + extra + ["--batch-startup", "4"],
+            MILLION.server(baseline=True) + extra,
+            release.STANDARD.server(baseline=True) + extra + ["--route-input", "6"],
+            release.STANDARD.server(baseline=True) + extra + ["--batch-return", "16"],
+            release.STANDARD.server(baseline=True) + extra + ["--batch-stage", "3"],
+            release.STANDARD.server(baseline=True) + extra + ["--batch-startup", "4"],
         ]:
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(argv)
@@ -307,9 +344,11 @@ class Release(unittest.TestCase):
     def test_dense_address(self):
         for profile in (release.STANDARD, MILLION):
             for mode in ("1", "9", "18"):
-                opt = launch.options(profile.server() + ["--dense-pipeline", mode, "--dense-alias"])
+                opt = launch.options(profile.server(baseline=True) + ["--dense-pipeline", mode, "--dense-alias"])
                 self.assertIn("--dense-alias", flags(opt))
-                disabled = launch.options(profile.server() + ["--dense-pipeline", mode, "--no-dense-alias"])
+                disabled = launch.options(
+                    profile.server(baseline=True) + ["--dense-pipeline", mode, "--no-dense-alias"]
+                )
                 self.assertIn("--no-dense-alias", flags(disabled))
                 self.assertEqual(launch.weight_environment(disabled)["NEMO_DENSE_ALIAS"], "0")
                 self.assertEqual(launch.weight_environment(opt)["NEMO_DENSE_ALIAS"], "1")
@@ -319,38 +358,38 @@ class Release(unittest.TestCase):
     def test_dense_pipeline(self):
         for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
             for mode in ("1", "9", "18"):
-                opt = launch.options(profile.server() + ["--dense-pipeline", mode])
+                opt = launch.options(profile.server(baseline=True) + ["--dense-pipeline", mode])
                 args = flags(opt) + feature_flags(opt)
                 if profile.snapshots:
                     args += ["--prefix-slots", str(profile.snapshots)]
                 self.assertEqual(launch.weight_environment(launch.options(args))["NEMO_DENSE_PIPELINE"], mode)
         with self.assertRaises(SystemExit), patch("sys.stderr"):
-            launch.options(release.STANDARD.server() + ["--dense-pipeline", "19"])
+            launch.options(release.STANDARD.server(baseline=True) + ["--dense-pipeline", "19"])
 
     def test_shared_reader_queue(self):
         for profile in (CONVERSATION, release.STANDARD):
-            opt = launch.options(profile.server() + ["--batch-shared-depth", "3"])
+            opt = launch.options(profile.server(baseline=True) + ["--batch-shared-depth", "3"])
             self.assertEqual(launch.weight_environment(opt)["NEMO_BATCH_SHARED_DEPTH"], "3")
             args = flags(opt) + feature_flags(opt)
             if profile.snapshots:
                 args += ["--prefix-slots", str(profile.snapshots)]
             self.assertEqual(launch.options(args).batch_shared_depth, 3)
         for argv in [
-            MILLION.server() + ["--batch-shared-depth", "3"],
-            release.STANDARD.server() + ["--batch-shared-depth", "4"],
+            MILLION.server(baseline=True) + ["--batch-shared-depth", "3"],
+            release.STANDARD.server(baseline=True) + ["--batch-shared-depth", "4"],
         ]:
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(argv)
 
     def test_kv_phase(self):
-        control = [arg for arg in MILLION.server() if arg != "--kv-phase"]
+        control = [arg for arg in MILLION.server(baseline=True) if arg != "--kv-phase"]
         self.assertEqual(launch.weight_environment(launch.options(control))["NEMO_KV_PHASE"], "0")
         opt = launch.options(control + ["--kv-phase"])
         self.assertEqual(launch.weight_environment(opt)["NEMO_KV_PHASE"], "1")
         self.assertEqual(flags(opt).count("--kv-phase"), 1)
         for base in (
-            CONVERSATION.server(),
-            release.STANDARD.server(),
+            CONVERSATION.server(baseline=True),
+            release.STANDARD.server(baseline=True),
             control + ["--tp-history", "12"],
             control + ["--page-order", "scramble"],
         ):
@@ -384,7 +423,7 @@ class Release(unittest.TestCase):
             release.options(["--verify-ids"])
 
     def test_tp_packets(self):
-        control = MILLION.server()
+        control = MILLION.server(baseline=True)
         if "--tp-packets" in control:
             control.remove("--tp-packets")
         self.assertNotIn("NEMO_TP_PACKETS", launch.weight_environment(launch.options(control)))
@@ -393,15 +432,20 @@ class Release(unittest.TestCase):
         self.assertEqual(flags(opt).count("--tp-packets"), 1)
         for profile in (CONVERSATION, release.STANDARD):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
-                launch.options(profile.server() + ["--tp-packets"])
+                launch.options(profile.server(baseline=True) + ["--tp-packets"])
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             launch.options(control + ["--tp-history", "12", "--tp-packets"])
 
     def test_swe_agent_limit(self):
         from . import evaluate
 
-        for task, expected in (("swe100", 12), ("swe-short", 16)):
-            args = parsed(*release.command(release.options([task])))
+        for task, flags, expected in (
+            ("swe100", ["--baseline"], 12),
+            ("swe-short", ["--baseline"], 16),
+            ("swe100", [], 13),
+            ("swe-short", [], 16),
+        ):
+            args = parsed(*release.command(release.options([task, *flags])))
             with patch.object(evaluate.subprocess, "run") as run:
                 evaluate.harness(args, "http://localhost:1")
                 prepare, agent = run.call_args_list
@@ -415,7 +459,7 @@ class Release(unittest.TestCase):
                 self.assertTrue(prepare.kwargs["check"] and agent.kwargs["check"])
 
     def test_expansion_trigger(self):
-        argv = release.STANDARD.server()
+        argv = release.STANDARD.server(baseline=True)
         for mask in (1, 4, 5, 6, 7):
             with self.subTest(mask=mask):
                 args = [*argv, "--early-tp", str(mask), "--split-expansion", "14"]
@@ -538,11 +582,16 @@ class Release(unittest.TestCase):
         self.assertEqual((solo.sparse_waves, solo.gdp_gains), (32, 2))
         self.assertFalse(solo.pack_join or solo.batch_transfer)
 
-    def check_commands(self, candidate, tuned=False):
+    def test_baseline_commands(self):
+        self.check_commands(False, baseline=True)
+
+    def check_commands(self, candidate, tuned=False, baseline=False):
         for action, profiles in release.ACTIONS.items():
             for name in profiles:
                 with self.subTest(action=action, profile=name):
                     argv = [action, "--profile", name]
+                    if baseline:
+                        argv.append("--baseline")
                     if candidate:
                         argv.append("--candidate")
                     if tuned:
@@ -588,7 +637,9 @@ class Release(unittest.TestCase):
                     if action == "decode-one":
                         self.assertEqual((opt.users, opt.pack_prefill), (1, 0))
                         continue
-                    expected = launch.options(PROFILES[name].server(candidate=candidate, tuned=tuned))
+                    expected = launch.options(
+                        PROFILES[name].server(candidate=candidate, tuned=tuned, baseline=baseline)
+                    )
                     ignored = {"cache", "path"}
 
                     def settings(args):

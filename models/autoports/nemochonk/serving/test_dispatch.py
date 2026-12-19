@@ -126,7 +126,7 @@ class TestDispatch(unittest.TestCase):
         from .profiles import CONVERSATION, EXTENDED, MILLION, STANDARD
 
         for profile in (STANDARD, CONVERSATION, EXTENDED):
-            args = profile.server() + ["--retain-down"]
+            args = profile.server(baseline=True) + ["--retain-down"]
             config = options(args)
             from ..tt.cache_size import feature_flags
 
@@ -145,7 +145,7 @@ class TestDispatch(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     options(args + [extra])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            options(MILLION.server() + ["--retain-down"])
+            options(MILLION.server(baseline=True) + ["--retain-down"])
 
     def test_medium_launch(self):
         base = "--dual --local-plans --prefill-4096".split()
@@ -164,7 +164,7 @@ class TestDispatch(unittest.TestCase):
     def test_projection_tiles(self):
         from .profiles import MILLION, STANDARD
 
-        base = STANDARD.server()
+        base = STANDARD.server(baseline=True)
         for join in (False, True):
             config = options(base + ["--tiled-up", "--join-first" if join else "--no-join-first"])
             restored = options(flags(config))
@@ -178,7 +178,7 @@ class TestDispatch(unittest.TestCase):
             base + ["--no-tiled-up", "--join-first"],
             base + ["--tiled-up", "--no-four-scatter"],
             base + ["--tiled-up", "--no-prefill-4096"],
-            MILLION.server() + ["--tiled-up"],
+            MILLION.server(baseline=True) + ["--tiled-up"],
         ):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(argv)
@@ -327,7 +327,7 @@ class TestDispatch(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 options(base + ["--window-kv", invalid])
         for worker in (
-            STANDARD.server(),
+            STANDARD.server(baseline=True),
             MILLION.server(tuned=True),
             EXTENDED.server(tuned=True) + ["--extended-scan"],
             base + ["--prompt-precision", "fp32"],
@@ -581,9 +581,9 @@ class TestDispatch(unittest.TestCase):
                 self.assertFalse(extended_shards(stage, 245760, 32, 512))
         for profile in (STANDARD, CONVERSATION, MILLION):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                options(profile.server() + ["--extended-scan"])
+                options(profile.server(baseline=True) + ["--extended-scan"])
         for mode in (True, False):
-            opt = options(EXTENDED.server() + ["--extended-scan" if mode else "--no-extended-scan"])
+            opt = options(EXTENDED.server(baseline=True) + ["--extended-scan" if mode else "--no-extended-scan"])
             again = options(flags(opt) + EXTENDED.scheduler())
             with TemporaryDirectory() as tmp:
                 env, _ = command(again, tmp)
@@ -593,7 +593,7 @@ class TestDispatch(unittest.TestCase):
         from ..tt.cache_size import ExtendedConversationPool, LargeConversationPool, conversation_pool
         from .profiles import EXTENDED
 
-        opt = options(EXTENDED.server())
+        opt = options(EXTENDED.server(baseline=True))
         self.assertEqual((opt.extended_route, opt.batch_route), ("both14", "both14"))
         again = options(flags(opt) + EXTENDED.scheduler())
         self.assertEqual((again.extended_route, again.context), ("both14", 245760))
@@ -623,9 +623,9 @@ class TestDispatch(unittest.TestCase):
             "--chunk 2048",
         ):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                options(EXTENDED.server() + suffix.split())
+                options(EXTENDED.server(baseline=True) + suffix.split())
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            options(["--batch-route" if v == "--extended-route" else v for v in EXTENDED.server()])
+            options(["--batch-route" if v == "--extended-route" else v for v in EXTENDED.server(baseline=True)])
 
     def test_candidate_routes(self):
         from . import shadow, sweep

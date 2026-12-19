@@ -82,9 +82,9 @@ class TestReserve(unittest.TestCase):
 
     def test_cli(self):
         for profile in (CONVERSATION, EXTENDED):
-            config = launch.options(profile.server() + ["--prefix-reserve"])
+            config = launch.options(profile.server(baseline=True) + ["--prefix-reserve"])
             self.assertIn("--prefix-reserve", feature_flags(config))
-            self.assertFalse(launch.options(profile.server()).prefix_reserve)
+            self.assertFalse(launch.options(profile.server(baseline=True)).prefix_reserve)
         for profile in (STANDARD, MILLION):
             with patch("sys.stderr"), self.assertRaises(SystemExit):
-                launch.options(profile.server() + ["--prefix-reserve"])
+                launch.options(profile.server(baseline=True) + ["--prefix-reserve"])

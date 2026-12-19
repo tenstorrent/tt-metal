@@ -47,7 +47,11 @@ ACTIONS = {
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=ACTIONS, nargs="?", default="serve")
-    p.add_argument("--profile", choices=PROFILES, help="Default standard, conversation for sessions, million for carry")
+    p.add_argument(
+        "--profile",
+        choices=PROFILES,
+        help="Default standard, conversation for GPQA and sessions, extended for SWE, million for carry",
+    )
     p.add_argument(
         "--verify-ids",
         action="store_true",
@@ -60,6 +64,7 @@ def options(argv=None):
     p.add_argument("--concurrent", type=Path, help="For standard accuracy, compare 16 users against this solo job")
     p.add_argument("--task-id", default="pydata__xarray-3993")
     schedules = p.add_mutually_exclusive_group()
+    schedules.add_argument("--baseline", action="store_true", help="Replay the original worker before schedule tuning")
     schedules.add_argument("--candidate", action="store_true", help="Replay the first combined schedule")
     schedules.add_argument("--tuned", action="store_true", help="Validate the updated schedules at each physical size")
     p.add_argument("--dry-run", action="store_true", help="Show resolved arguments without importing the device stack")
@@ -67,6 +72,11 @@ def options(argv=None):
     allowed = ACTIONS[a.action]
     if a.profile is None:
         a.profile = allowed[0]
+        if not (a.baseline or a.candidate or a.tuned):
+            if a.action in GPQA:
+                a.profile = "conversation"
+            elif a.action in SWE:
+                a.profile = "extended"
     if a.profile not in allowed:
         p.error(f"{a.action} requires one of {', '.join(allowed)}")
     if a.concurrent and (a.action != "accuracy" or a.profile != "standard"):
@@ -84,7 +94,7 @@ def options(argv=None):
 
 def command(a):
     action, profile = a.action, PROFILES[a.profile]
-    schedule = dict(candidate=a.candidate, tuned=a.tuned)
+    schedule = dict(candidate=a.candidate, tuned=a.tuned, baseline=a.baseline)
     root = a.root.resolve()
     cache = ["--cache", str((a.cache or root / ".work/cache").resolve())]
     gold = root / "reference/_local"

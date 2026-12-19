@@ -29,12 +29,15 @@ class Profile:
             return ["--prefix-slots", str(self.snapshots), "--prefix-consumed"]
         return []
 
-    def model(self, *, candidate=False, tuned=False):
-        if candidate and tuned:
+    def model(self, *, candidate=False, tuned=False, baseline=False):
+        if sum((candidate, tuned, baseline)) > 1:
             raise ValueError("Choose one schedule")
-        optimized = candidate or tuned
+        # Explicit schedules reproduce the original engineering comparisons.
+        # All launch modes (including the offline worker) share the default.
+        selected = not (candidate or tuned or baseline)
+        optimized = not baseline
         expert, short = ("front_peer", "dot-five-all") if candidate else ("prefix32", "full64_late2")
-        if tuned:
+        if tuned or selected:
             expert, short = "half_both", "carry-low"
 
         # Use native checkpoint exponent groups for routed experts, BF16
@@ -92,7 +95,9 @@ class Profile:
                 "--page-order",
                 "xor",
                 "--million-scan",
-                "fused_twin_adjacent" if tuned else ("fused_buffered_adjacent" if candidate else "paired_adjacent"),
+                "fused_twin_adjacent"
+                if tuned or selected
+                else ("fused_buffered_adjacent" if candidate else "paired_adjacent"),
                 "--protect-gdp",
                 "half",
             ]
@@ -140,7 +145,7 @@ class Profile:
                     args += ["--prefix-inline", "--prefix-reserve"]
                 else:
                     args += ["--finish-burst", "--cohort-decode", "--cold-finish"]
-        if tuned:
+        if tuned or selected:
             args += ["--expert-read-2048", "medium_replica", "--gdp-gains", "2", "--sample-region", "64"]
             if self.name == "million":
                 args.append("--kv-phase")
@@ -154,8 +159,8 @@ class Profile:
                     args.append("--pack-join")
         return args
 
-    def server(self, *, candidate=False, tuned=False):
-        return self.geometry() + self.scheduler() + self.model(candidate=candidate, tuned=tuned)
+    def server(self, *, candidate=False, tuned=False, baseline=False):
+        return self.geometry() + self.scheduler() + self.model(candidate=candidate, tuned=tuned, baseline=baseline)
 
 
 POOL_REPLAYS = {"pool-b1": 1, "pool-b16": 16}

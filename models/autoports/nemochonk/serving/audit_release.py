@@ -160,6 +160,7 @@ def check(job, plugin):
     elif module in ("spec_sweep", "evaluate", "check_api", "check_turns", "check_long"):
         serve = release.options(["serve", "--profile", action.profile, "--root", str(action.root)])
         serve.cache = action.cache
+        serve.baseline = action.baseline
         serve.candidate = action.candidate
         serve.tuned = action.tuned
         options = launch.options(release.command(serve)[1])

@@ -81,11 +81,17 @@ class RecordedRun(unittest.TestCase):
                     self.run_check()
 
     def test_candidate_http(self):
+        self.check_historical_http("--candidate")
+
+    def test_baseline_http(self):
+        self.check_historical_http("--baseline")
+
+    def check_historical_http(self, schedule):
         for profile in ("standard", "million"):
             with self.subTest(profile=profile):
-                cmd = ["python", "-m", release.__name__, "http", "--profile", profile, "--candidate"]
+                cmd = ["python", "-m", release.__name__, "http", "--profile", profile, schedule]
                 self.log.write_text(f"now {'a'*40} {self.job.name} {cmd}\nend {self.job.name} 0\n")
-                for flag in (["--candidate"], []):
+                for flag in ([schedule], []):
                     options = release.options(["serve", "--profile", profile, *flag])
                     config = launch.options(release.command(options)[1])
                     config.stats = self.job / "steps.jsonl"
