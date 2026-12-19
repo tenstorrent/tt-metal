@@ -10948,6 +10948,33 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
   program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
 
+
+**INT's merge check of 803d378f256 (2026-12-18).** The collective audit against 136a073784a showed 15 Galaxy split -> fused
+moves (fused-at-own-clock price + the counted reader; QB2 0 moves). Each mapped to a measured fused / split pair (us,
+a09u14): from 292068, l70_ff2 bf8 512 / 1024 / 2048 70.96 / 121.13 / 230.7 vs split 70.16 / 127.1 / 250.46 (tt 80.8 /
+134.7 / 256.9); q_gdn_out bf8 2048 / 4096 262.07 / 541.98 vs 334.7 / 668.2 (tt 297.8 / 555.3); l70_ff2 bf16 512 84.53
+vs 84.02 (tt 90.3; this one moves only with the fabric off). **l70_ff2 bf8 S 512: fused 1 % over split (70.96 vs
+70.16), inside the noise, 0.878 of tt: accepted.** The three without a pair, ABBA 295155 (f s t t s f, fabric on, tree
+803d378f256):
+
+| case | fused | split | tt best | fused / tt |
+|---|---|---|---|---|
+| q_attn_qkv bf16 S 512 (ring 8) | 144.2, 146.6 | 166.9, 166.9 | tt_fused 176.9, 176.8 | 0.822 |
+| ring 4, S 512, K 3584, N 512, x bf8 | 57.7, 57.7 | 58.3, 58.3 | tt_fused 61.7, 61.8 | 0.934 |
+| line 8 (FABRIC_1D), S 1024, K 5120, N 1024, x bf8 | 213.4, 213.0 | 266.3, 266.7 | tt_fused 193.1, 193.3 | 1.104 |
+
+Landed (items 42 / 43, head c6975aa95ee); 295140 (the post-hoc bf8 confirmation) cancelled: 292068 and 295155 measured
+the programs the price picks.
+- **GCL3-L8 (open, release blocker): the Galaxy line of 8 under FABRIC_1D.** tt-metal accepts Topology.Linear, so a line
+  is on the bar. At the line-8 point above automatmul's fused AG is 1.104 of tt's fused AG (its split 1.38). Model view:
+  on a line the store-and-forward gather's longest worker (die n - 2's forward worker) sends n - 1 = 7 segments against
+  3.5 on a ring; the offline prices of the Qwen / Llama shapes on a line of 8 / 4 are 1.3-1.9x their ring prices
+  (q_gdn_out bf16 4096 1500 vs 783 us). tt's fused AG on a line is not measured beyond this point. Next: per-worker
+  zone stamps (XG_SEND0 / XG_SENT / XG_TAIL) line vs ring, a Linear-topology bench of every AG shape vs tt, and the
+  multicast gather (GCL-1) for natural-weight lines (the routers forward; each worker sends its own slice once).
+  **Addressed by §2.83 (GCL7):** the multicast gather for natural-weight lines, priced with the measured link law;
+  295539: g3l8 / q_gdn_out bf8 S 512-4096 0.83-0.98 of tt (store-and-forward 1.04-1.15).
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
@@ -14708,6 +14735,144 @@ passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x
 exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
 (fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
 
+### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
+(§2.55): on a Galaxy line (FABRIC_1D: 8 dies on axis 0, 4 on axis 1) automatmul's fused all-gather + matmul ran over
+tt-metal's (g3l8: x bf8 S 1024, K 5120, N 1024 per die: fused 213 vs tt 193 us, 295155). [D] = from source, [K] =
+counted, [M] = measured, [H] = a hardware constant measured in isolation (§2.48).
+
+**Mechanism [D].** The store-and-forward gather's die r forward worker sends r + 1 segments (its own slice, then each
+upstream slice it received), so on a line of n the longest worker sends n - 1 = 7 segments, each packet read from DRAM
+and shipped by the worker's loops (~0.2-0.3 us per packet at 1.35 GHz, §2.55), against n / 2 = 4 (3.5 packets'
+worth) on a ring. tt-metal's line all-gather multicasts: each worker sends its own slice once with a multicast range
+and the routers write it on every die in range and forward it. Every link carries the same slices either way (the
+link r -> r + 1 carries slices 0..r); only the per-packet cost of the forwarding moves from the worker's loops to the
+router.
+
+**Fix: the multicast gather (XAG_MC) for a weight in its natural K order (XAG_NAT).** GCL's multicast gather wrote an
+absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under the CCL_MC hook. Now:
+- **Address map.** Under XAG_MC + XAG_NAT a packet's G pages are the natural G's (Cur::gn of the source rank, the same
+  pages on every die: `xag_common.h` mc_page); the local copy goes to the same pages. The in0 sender reads the natural
+  G through XAG_NAT's map (XAG_ORD = the die's ring order, the in1 K map unchanged); its gates are the general
+  gather's (block_table / NSR per direction: a multicast worker's sources by distance are the store-and-forward
+  worker's received segments, the event order kb x NSR + distance - 1 is the same). The program builder adds XAG_MC
+  to the in0 sender only for a prepared weight (absolute G), and XAG_RANK once.
+- **4-tile packets under multicast.** A bf8_b / bf4_b x keeps GCL3's 4-tile packets (plain 4-chunk scatter, the slot's
+  header built once per slot with the multicast range); the arrival increment, when due (every CH = 8 packets, each
+  segment's last, and on a ring the range change), is its own multicast atomic increment (fabric_multicast_noc_unicast_
+  atomic_inc, flush on) to this rank's counter on every die of the data packet's range, sent right behind it on the
+  same channel (each router on the path processes the channel in order and flushes its writes before the increment,
+  as for the fused header). The reader puts the range in bits 16..23 of the increment word. A ring's two ranges are set
+  per packet. fp32 x (1-tile packets) stays store-and-forward.
+- **The choice (price_ag).** gather_kinds: on a general group's line both gathers are priced and FusedAG runs the
+  cheaper (store-and-forward on a tie); a ring keeps store-and-forward (GCL-1: measured slower there on compute-bound
+  shapes, not re-measured); QB2's ring of 4 is unchanged. CCL_MC=0 / 1 (A / B) restrict / force (1: rings too).
+- **Price.** A multicast source's packet waits for its own worker's loops (the same counted reader / sender loops as
+  store-and-forward, at the call's clock) and for the busiest link of its path, which carries every stream crossing it
+  (line: n - 1, ring: n / 2 - 0.5): per counted packet max(the worker's loop, spl x the link's time per packet). The
+  worker sends one slice (na packets per link) instead of the longest store-and-forward sequence ((n - 1) na on a
+  line), so the worker loop stays a binding term and multicast helps only by cutting each worker's packet count.
+- **The link's time per packet: measured hardware constants [H], AICLK cycles** (`ccl_model.hpp` FAB_FWD_CYC,
+  FAB_LINK_C0, FAB_LINK_CPB). Source: tt-metal's fabric benchmark `test_tt_fabric` (tests/tt_metal/tt_fabric/test_infra,
+  benchmark mode, the ERISC telemetry's cycle count per 20011 packets), Galaxy bh-glx-110-a09u20, job 295539,
+  FABRIC_1D (Topology Linear), num_links 1, one sender at mesh (0, 0), AICLK 1337-1350 MHz (the firmware's settled
+  clock; the NoC and most of the Ethernet tile run on AICLK: tt-isa-documentation "Clock domains", so the constants
+  are AICLK cycles and scale with the call's clock). The test binary was built from this tree with its 1350 +- 20 MHz
+  check skippable (GCL7_ANYFREQ, build tree only, not in the branch).
+
+  | test (ntype unicast_write unless noted) | payload B | cycles / packet |
+  |---|---|---|
+  | unicast 1 hop / 7 hops / multicast 1 hop | 256, 1024, 2048 | 117.2, 117.0, 117.6 / 118.1, 118.5, 119.2 / 117.2, 117.0, 117.5 |
+  | multicast 7 hops | 256, 1024, 2048 | 149.2, 149.5, 150.0 |
+  | unicast 1 hop, multicast 7 hops | 4096 | 232.5, 232.7 (scatter write 232.5; fused atomic inc 232.2) |
+  | unicast 1 hop, multicast 7 hops | 4352 | 246.5, 246.4 |
+  | all_to_all multicast on the line (7 streams on the busiest link) | 4096 | 230.8 per packet on that link |
+
+  So a multicast hop forwards one packet per FAB_FWD_CYC = 150 cycles (a packet-count floor, independent of size up
+  to 2 KiB), and a link moves FAB_LINK_C0 + FAB_LINK_CPB x payload = 12.8 + 0.0537 x B cycles per packet (the 4096 /
+  4352 B points; ~24 GB/s per link per direction at 1.35 GHz, not X1's 52 GB/s, which T_WIRE_US keeps for the other
+  prices); merged streams add nothing (the all_to_all point). The link's time per packet is max(FAB_FWD_CYC,
+  FAB_LINK_C0 + FAB_LINK_CPB x payload) / f. Check against zone stamps (295539, line of 8): g3l8 bf8 S 1024's
+  longest multicast worker sends for 131.7 k cycles (model: 7 x 80 packets x 246 = 138 k), q_gdn_out bf16 S 2048's
+  653 k (model 7 x 384 x 232.7 = 625 k).
+- **fp32 x:** the ttnn.all_gather route under the CCL_MC hook is gone (an fp32 x is gathered store-and-forward in
+  1-tile packets whatever the gather kinds); only a 2D fabric config takes tt-metal's all_gather.
+
+**Device results (Galaxy 295539, a09u20, tree 8cff764d9d2: the same picks as 0a850d6933d).**
+- Zone stamps, line of 8 (the longest gather worker's send span, AICLK cycles): g3l8 bf8 S 1024 246.9 k store-and-
+  forward vs 131.7 k multicast; q_gdn_out bf16 S 2048 867 k vs 653 k (295430 on the head's programs: 248 k line vs
+  139 k ring for g3l8; ~440-500 cycles per packet either way, the worker loop binds store-and-forward).
+- Line ABBA (a / store-and-forward a / tt a / tt b / store-and-forward b / b), x bf8, us (ratio to tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 multicast (priced pick) | 90.7 (0.831) | 175.5 (0.909) | 334.4 (0.896) | 677.1 (0.924) |
+  | g3l8 store-and-forward | 113.7 (1.043) | 216.3 (1.120) | 412.4 (1.105) | 839.7 (1.145) |
+  | g3l8 tt best (tt_fused) | 109.1 | 193.1 | 373.3 | 733.1 |
+  | q_gdn_out multicast | 96.7 (0.873) | 174.4 (0.857) | 361.4 (0.915) | 743.1 (0.983) |
+  | q_gdn_out store-and-forward | 123.9 (1.119) | 222.0 (1.091) | 419.0 (1.061) | 848.0 (1.122) |
+  | q_gdn_out tt best | 110.8 | 203.5 | 395.0 | 756.0 (tt_split) |
+
+  Priced (0a850d6933d): g3l8 87.5 / 161.4 / 314.0 / 634.6, q_gdn_out 87.4 / 165.6 / 321.0 / 632.6 (4-15 % under).
+- 100 k consumer race, multicast forced (CCL_MC=1), line of 8 and of 4, consumers on both NoCs: bf8 x (4-tile
+  multicast packets with the multicast increment) and bf16 x (2-tile): 0 bad words, PCC 0.999999 / 0.999994,
+  comparator check 1.
+- The head's programs on the line (295430, a09u20): 19 of 40 cells over tt (bf8 15: g3l8 1.04-1.14, q_gdn_out
+  1.05-1.13, q_gdn_in / q_attn_qkv 1024-4096 1.02-1.07, l70_ff2 4096 1.004; bf16 4: q_gdn_out 1024-4096 1.01-1.07,
+  g3l8 4096 1.008).
+
+**Landing measurement (Galaxy 295845, a09u20, tree 0a850d6933d).**
+- Line ABBA over three (priced pick a / store-and-forward CCL_MC=0 a / tt a / tt b / store-and-forward b / pick b),
+  every AG shape of the release bench, S 512-4096, x bf8 and bf16, FABRIC_1D, us: pick / store-and-forward / tt's best
+  (pick / tt). Every pick is the multicast gather; 40 of 40 at or below tt (geomean 0.884; worst 0.992 q_attn_qkv
+  bf8 4096), and the multicast pick is faster than store-and-forward in all 40 (the head's programs: 19 over tt).
+
+  | op x | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 bf8 | 90.8 / 113.6 / 108.8 (0.834) | 175.5 / 215.7 / 192.7 (0.911) | 334.4 / 412.5 / 372.8 (0.897) | 683.2 / 844.2 / 730.2 (0.936) |
+  | q_gdn_in bf8 | 135.0 / 154.6 / 167.0 (0.808) | 260.0 / 290.3 / 278.0 (0.935) | 501.6 / 513.5 / 527.1 (0.952) | 1002.2 / 1076.2 / 1012.2 (0.990) |
+  | q_attn_qkv bf8 | 130.5 / 151.7 / 168.8 (0.773) | 256.4 / 285.9 / 279.5 (0.917) | 501.0 / 514.0 / 524.5 (0.955) | 1005.2 / 1045.6 / 1013.6 (0.992) |
+  | q_gdn_out bf8 | 97.0 / 123.4 / 111.0 (0.874) | 175.5 / 216.7 / 204.4 (0.859) | 362.0 / 416.3 / 395.3 (0.916) | 743.1 / 851.6 / 752.4 (0.988) |
+  | l70_ff2 bf8 | 74.4 / 79.4 / 82.7 (0.899) | 133.0 / 138.4 / 141.9 (0.937) | 255.3 / 271.9 / 270.2 (0.945) | 442.1 / 528.6 / 523.0 (0.845) |
+  | g3l8 bf16 | 129.0 / 154.7 / 157.0 (0.822) | 250.4 / 291.6 / 300.0 (0.835) | 505.3 / 580.0 / 584.1 (0.865) | 1021.0 / 1161.7 / 1139.4 (0.896) |
+  | q_gdn_in bf16 | 168.5 / 190.7 / 200.1 (0.842) | 315.2 / 346.0 / 371.8 (0.848) | 641.8 / 667.8 / 724.5 (0.886) | 1280.7 / 1400.8 / 1408.7 (0.909) |
+  | q_attn_qkv bf16 | 163.9 / 187.2 / 200.2 (0.819) | 311.9 / 338.3 / 373.2 (0.836) | 638.4 / 667.7 / 725.1 (0.880) | 1289.1 / 1391.0 / 1404.7 (0.918) |
+  | q_gdn_out bf16 | 138.8 / 172.0 / 173.5 (0.800) | 289.3 / 337.9 / 333.6 (0.867) | 598.3 / 669.3 / 637.9 (0.938) | 1208.5 / 1340.6 / 1252.1 (0.965) |
+  | l70_ff2 bf16 | 97.2 / 98.1 / 110.4 (0.880) | 187.8 / 190.2 / 207.6 (0.905) | 306.9 / 379.0 / 400.4 (0.767) | 609.0 / 750.8 / 768.2 (0.793) |
+
+- 100 k consumer race, multicast forced (CCL_MC=1), line, both axes, consumers on both NoCs, 8 paths (bf8 / bf4 x
+  4-tile incl. a prepared bf4 weight's absolute G, bf16 x 2-tile, bias, bf8 output, gdn_out shapes bf8 and the
+  one-chunk bf16 S 4096, the il weight): 16 records, 0 bad words, PCC >= 0.99997, comparator checks >= 1.
+  The same 8 paths with the multicast gather forced on the rings (FABRIC_1D_RING, two ranges per worker and the
+  range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
+  sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
+  all, 0 bad words on either consumer NoC.
+- fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
+  alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
+
+**Ring vs line: no planner choice [D].** The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's
+fabric connects the group's ends, FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted
+and ignored (§2.52). Where the fabric is a ring the ring dominates for either gather: every ring link carries at most
+n / 2 - 0.5 slices against the line's n - 1 on its end link, and a ring worker's sequence is at most n / 2 segments, so
+a line schedule on a ring fabric never prices lower; on a FABRIC_1D mesh only the line exists. The planner therefore
+picks the gather kind, not the topology. Open for the coordinator: whether an explicit topology=Linear on a ring
+fabric should run the line schedule (tt-metal's semantics) although the ring computes the same result faster.
+
+**Offline checks (8cff764d9d2; 0a850d6933d: the collective audit again, every program identical, picks unchanged).**
+- Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
+  plan time <= 79 ms; krn audit fabric off / on: 830 runs, 857 programs, doors clean, 0 exposed, programs identical.
+- Collective audit (krn_audit_tern with the VC-map check, fabric bit on): 174 cases (cclall, gcl2, gcl3, c_all3, the
+  40 line cases), 2159 programs: doors clean under both tables, 0 lock exposures, fence clean, no AMM_IN1_VCMAP in a
+  collective program, the 11 known refusals. Programs differ from the base only in the 45 line cases (35 lines of 8,
+  10 of 4), every one now the multicast FusedAG; every ring and QB2 program identical.
+- Every multicast gather kernel config of the line cases (natural bf16 2-tile, natural bf8 4-tile, prepared 2-tile)
+  and of a forced ring (two ranges, 4-tile) compiles with the JIT's flags (riscv-tt-elf-g++, 0 warnings).
+- Merged with head 47dc62b97b8 (f2b4a2b6403): 332 / 498 picks 0 changes vs the head, determinism 0 / 0, 551 accuracy
+  identical, plan time <= 73 ms; krn audit off / on clean and identical to the head's; collective audit 174 cases /
+  2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
+  -Werror, 0 warnings.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16346,7 +16511,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
   deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
   loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
-- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). Same
+- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). (GCL7,
+  §2.83: on lines it is now priced and picked, 2- and 4-tile packets, natural weights; the link law measured: a link
+  moves ~24 GB/s, not 52, and a multicast hop costs 150 AICLK cycles per packet, which explains part of the "lands
+  later than its wire-rate price" below. Rings keep store-and-forward until re-measured.) Same
   chips, alternating rounds: gdn_in / attn qkv 1024-4096 +10-15 %, MLP gate|up 512-4096 +6-22 %; faster only at
   gdn_out 4096 (811 vs 925 us); and the gather lands far later than its wire-rate price (gdn_out 1024 fused priced 130,
   measured 200 us). Candidates, none measured: the routers' local writes of every multicast hop arrive on all dies at
