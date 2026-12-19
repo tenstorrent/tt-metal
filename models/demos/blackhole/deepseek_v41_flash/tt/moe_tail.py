@@ -175,5 +175,9 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
         )
         & ((1 << 40) - 1)
     )
-    ttnn.generic_op([combine, scores, indices, mapping, col] + ([fold] if fold_on else []) + [out], prog)
+    io = [combine, scores, indices, mapping, col] + ([fold] if fold_on else []) + [out]
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
+
+    io, prog = _FZD.host_comb(mesh, io, prog)
+    ttnn.generic_op(io, prog)
     return out

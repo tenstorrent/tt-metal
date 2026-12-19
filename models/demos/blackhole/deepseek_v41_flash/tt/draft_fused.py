@@ -183,6 +183,16 @@ def kv_rows_write(cache, src, idxs, pt, groups):
     program reading src straight from DRAM. cache: bf16 TILE [NB,1,BS,512] DRAM; src: bf16 TILE [1,T,R,512] (row 0 of tile row b = input row b);
     idxs: int32 ROW_MAJOR [T] (-1 = skip); pt: int32 ROW_MAJOR [T,PW]; groups: the input rows of each page-table user (rows of different groups
     never share a cache tile: one core per group replays the calls in order)."""
+    io, prog = kv_rows_write_desc(cache, src, idxs, pt, groups)
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
+
+    io, prog = _FZD.host_comb(src.device(), io, prog)
+    ttnn.generic_op(io, prog)
+    return cache
+
+
+def kv_rows_write_desc(cache, src, idxs, pt, groups, core_base=0):
+    """kv_rows_write as (io tensors, ProgramDescriptor) without running it; ``core_base``: index of its first core in the row-major grid."""
     T, BS, PW = int(src.shape[1]), int(cache.shape[2]), int(pt.shape[-1])
     assert cache.dtype == ttnn.bfloat16 and cache.layout == ttnn.TILE_LAYOUT and int(cache.shape[1]) == 1
     assert src.dtype == ttnn.bfloat16 and src.layout == ttnn.TILE_LAYOUT and int(src.shape[-1]) == 512
@@ -190,7 +200,7 @@ def kv_rows_write(cache, src, idxs, pt, groups):
     assert sorted(b for g in groups for b in g) == list(range(T))
     mesh = src.device()
     grid = mesh.compute_with_storage_grid_size()
-    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][core_base:]
     assert len(groups) <= len(allc)
     cores = allc[: len(groups)]
     maxr = max(len(g) for g in groups)
@@ -221,9 +231,9 @@ def kv_rows_write(cache, src, idxs, pt, groups):
         tuple(_acc(pt)),
         tuple(_acc(idxs[0])),
         tuple(_acc(cache)),
+        *((("base", core_base),) if core_base else ()),
     )
-    ttnn.generic_op([src, pt] + list(idxs) + [cache], prog)
-    return cache
+    return [src, pt] + list(idxs) + [cache], prog
 
 
 def rope_rows(c_tab, s_tab, idxs):

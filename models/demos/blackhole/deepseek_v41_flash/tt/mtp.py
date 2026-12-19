@@ -24,6 +24,7 @@ import torch
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 from models.demos.blackhole.deepseek_v41_flash.tt import draftf as _DFF
+from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, NH, PAD_HEADS, WINDOW, DSV41Attention
 from models.demos.blackhole.deepseek_v41_flash.tt.ckpt_stamp import ensure_stamp
 from models.demos.blackhole.deepseek_v41_flash.tt.device_head import embed_lookup as _embed_lookup
@@ -427,6 +428,10 @@ def _ucfg_rows(T):
 
 class DraftLayer(DSV41Layer):
     """One DSpark stage: ``DSV41Layer.forward`` (mHC, attention, MoE, shared expert) with the draft attention and the 128-expert MoE."""
+
+    def forward(self, *args, **kwargs):
+        with _FZD.stage():
+            return super().forward(*args, **kwargs)
 
     def view_users(self, attention_view, moe_view, T_d):
         """The same stage (weights, mHC, shared expert) for T_d = 5 Ub draft rows: its own attention view and MoE view (batch T_d)."""
@@ -1132,6 +1137,19 @@ class DSparkDrafter:
         kvs = None
         if norms and _DF.row_norm_ok(kvc, T):
             kvs = _DF.row_norm(kvc, self._kv_gamma(), T, [(16 * s, 16, 4) for s in range(len(self.attn))])
+        if kvs is not None and _FZD.on("WM") and _DF.wm_rows_fused(T) and _DF.flag("DSV41_DRAFT_KVW"):
+            # DSV41_FZD_WM: the stages' qk_heads side by side in one program, then their cache-row writes in one (same kernels and jobs)
+            rows = _FZD.qk_heads_many(list(kvs), self._zero_q(T), st_v["Ch"], st_v["Sh"], T)
+            for kv in kvs:
+                ttnn.deallocate(kv)
+            _FZD.kv_rows_write_many(
+                [
+                    (a.cache, r, st_v["ring_j"], a.pt_v, [[u * a.n + j for j in range(a.n)] for u in range(a.U)])
+                    for a, r in zip(self.attn, rows)
+                ]
+            )
+            _l1v(self.md, "write_main stages done (fzd)")
+            return
         for s, a in enumerate(self.attn):
             if kvs is not None:
                 kv = kvs[s]
@@ -1500,9 +1518,11 @@ class DSparkDrafter:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
         tok_rows = ttnn.concat([t_next, self._noise], dim=0)
-        f_rows = self._f_rows(f_next)
         pend, self._pending_d = getattr(self, "_pending_d", None), None
-        d = self.draft(tok_rows, f_rows, st=pend[1] if pend is not None and pend[0] is f_next else None)
+        st = pend[1] if pend is not None and pend[0] is f_next else None
+        # (DSV41_FZD_GLUE: f_rows is read only when no draft state is pending)
+        f_rows = None if (st is not None and _FZD.on("GLUE")) else self._f_rows(f_next)
+        d = self.draft(tok_rows, f_rows, st=st)
         self.conf_q = self._conf_quant(d["conf"])
         if d.get("conf_st") is not None:  # (spec2 Stage B: greedy users keep the stock tail's confidences)
             from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
