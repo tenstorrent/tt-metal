@@ -32,6 +32,8 @@ VARIANTS = (
     "INK_MOE_FINE_A",
     "INK_MOE_MASK_LOW",
     "INK_MOE_WEIGHT_MASK",
+    "INK_MOE_WIDE_LOAD",
+    "INK_MOE_SEPARATE_LOW",
     "INK_MOE_MASK_BATCH",
     "INK_MOE_CACHE",
     "INK_MOE_SUM",
@@ -240,12 +242,17 @@ def schedule(variant, rows):
         }
         if not required.issubset(variant) or {"INK_MOE_FOLD", "INK_TINY_HEADS", "INK_LIGHT_LATE"}.intersection(variant):
             raise ValueError("Half expert inputs need paired, separately summed W13 and router products")
+    if "INK_MOE_WIDE_LOAD" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
+        raise ValueError("Four-row loads require masking the expert weights")
+    if "INK_MOE_SEPARATE_LOW" in variant and ("INK_MOE_WEIGHT_MASK" not in variant or "INK_MOE_MASK_LOW" in variant):
+        raise ValueError("Separate low faces require high-only weight masks")
     if "INK_MOE_MASK_BATCH" in variant and "INK_MOE_WEIGHT_MASK" not in variant:
         raise ValueError("Batched masks require masking the expert weights")
     if "INK_MOE_MASK_LOW" in variant and "INK_MOE_PLANES" not in variant:
         raise ValueError("Masking the lower expert term requires eight planes")
     if "INK_MOE_WEIGHT_MASK" in variant:
-        needed = {"INK_MOE_MASK_LOW", "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A"}
+        lower = "INK_MOE_SEPARATE_LOW" if "INK_MOE_SEPARATE_LOW" in variant else "INK_MOE_MASK_LOW"
+        needed = {lower, "INK_MOE_CACHE", "INK_MOE_AHEAD", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_PLANES"}
         if not needed.issubset(variant) or "INK_MOE_FINE_A" in variant:
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
     skip = set() if rows == 1 else expansion
@@ -256,7 +263,15 @@ def schedule(variant, rows):
     if rows == 1:
         # Only a single row needs the two operand terms. Masking two
         # rows is cheaper than expanding every weight in this case.
-        skip.update(("INK_MOE_ROWSEND", "INK_MOE_WEIGHT_MASK", "INK_MOE_MASK_BATCH"))
+        skip.update(
+            (
+                "INK_MOE_ROWSEND",
+                "INK_MOE_WEIGHT_MASK",
+                "INK_MOE_MASK_BATCH",
+                "INK_MOE_SEPARATE_LOW",
+                "INK_MOE_WIDE_LOAD",
+            )
+        )
     else:
         skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV"))
         skip.update(
@@ -393,6 +408,8 @@ def visit_schedule(variant, visit):
         "INK_MOE_FINE_A",
         "INK_MOE_MASK_LOW",
         "INK_MOE_WEIGHT_MASK",
+        "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_WIDE_LOAD",
         "INK_MOE_MASK_BATCH",
         "INK_WIDE_GATE_PAIR",
     }

@@ -1,4 +1,4 @@
-Current item: compare real text stage gaps and schedule the compact workspace | started 2026-12-19 01:09:45 UTC | next: verify split precision at the page and visit boundaries | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
+Current item: integrate high-only sparse expert weights and four-row loads | started 2026-12-19 01:10:14 UTC | next: check split rounding and the action of a 1M page pool | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3173,3 +3173,5 @@ Uninstrumented 2.382881 s, 1.855% useful FPU utilization. The second replay took
 | mlp_tp_conv | 37.9985 | 0.0000 | 3.5450 | 34.4535 |
 | attn_tp_conv | 36.7869 | 0.0000 | 3.2501 | 33.5368 |
 | other | 1.1139 | 0.0015 | 0.4686 | 0.6453 |
+
+**Sparse expert weights with an unmasked lower term.** Forecast .05 h integration and .04 h board for the full signed-QKV path after isolated validation. All 100 narrow masked comparisons at c08572b8502 (.0183 device h) were exact. Wider loads over four rows reduced the B16 median, 1,442.77→1,146.52 µs. Batched issue alone 1,441.99 µs and both 1,151.00. These use eight masks on both high and low terms, the arithmetic that lost selection agreement on SWE. Preserve the original high-only order by separating the lower activation faces in the spare CB60 pages, leaving batch one on input masks. The extra transfer per product copies 2 KiB in and 2 KiB out. Compared to the 16 KiB of isolated weights, budget 25% extra PACK time, estimating 1.43 ms per B16 visit or 68.8 ms in experts across 48. Against 92.6 ms at 32K this could remove ~24 ms, more on the short trace.
