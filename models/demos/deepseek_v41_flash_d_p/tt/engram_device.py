@@ -56,9 +56,6 @@ ROW = 272  # packed bfloat8_b table row
 ROWS_PER_PAGE = 64
 PAGE = ROW * ROWS_PER_PAGE  # 17408 B
 PAGE_WORDS = PAGE // 4
-SLOT_PADDING = 128
-SELECTIVE = False
-PREFIX = 96
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
 HASH_CORES = 32
@@ -469,9 +466,18 @@ void kernel_main() {
                 }
                 comp[k] = id;  // (an id for now; mapped below)
             }
+#if FAST
+            // A Q-token slice fits in one W-token page when the chunk is aligned.
+            // The direct path handles history separately, possibly for another slice.
+            static_assert(W % Q == 0);
+            if (start % W == 0) {
+                const uint32_t base = server_index(lo, start);
+                for (uint32_t d = 0; d < end - lo; ++d) comp[3 + d] = ids[base + d];
+            } else
+#endif
             for (uint32_t d = lo; d < end; ++d) {
                 const uint32_t id = ids[server_index(d, start)];
-                nat[d - lo] = id;
+                if constexpr (!FAST) nat[d - lo] = id;
                 comp[3 + d - lo] = id;
             }
             // ids -> compressed ids through the token map (64 B pages, 64 reads a barrier)
@@ -607,16 +613,21 @@ void kernel_main() {
         }
         const uint32_t hist_end = valid < history_hi ? valid : history_hi;
         if (!LANE && history_lo < hist_end) {
+            uint32_t src = nat_l1;
 #if DIRECT
-            for (uint32_t t = history_lo; t < hist_end; ++t) {
-                nat[t - history_lo] = ids[server_index(t, start)];
+            if (FAST && start % W == 0) {
+                src = ids_l1 + server_index(history_lo, start) * 4;
+            } else {
+                for (uint32_t t = history_lo; t < hist_end; ++t) {
+                    nat[t - history_lo] = ids[server_index(t, start)];
+                }
             }
 #endif
             // my slice's ids -> the slot's id history [start + lo, start + end) (whole 32-id pages; the last one merged)
             const uint32_t p0 = (start + history_lo) / HIST_PAGE;
             const uint32_t full = (hist_end - history_lo) / HIST_PAGE;
             for (uint32_t k = 0; k < full; ++k) {
-                noc_async_write(nat_l1 + k * HIST_PAGE_BYTES, HIST.get_noc_addr(p0 + k, 0), HIST_PAGE_BYTES);
+                noc_async_write(src + k * HIST_PAGE_BYTES, HIST.get_noc_addr(p0 + k, 0), HIST_PAGE_BYTES);
             }
             const uint32_t rest = (hist_end - history_lo) - full * HIST_PAGE;
             if (rest) {
@@ -624,7 +635,7 @@ void kernel_main() {
                 noc_async_read_barrier();
                 volatile tt_l1_ptr uint32_t* pg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1);
                 for (uint32_t i = 0; i < rest; ++i) {
-                    pg[i] = nat[full * HIST_PAGE + i];
+                    pg[i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src)[full * HIST_PAGE + i];
                 }
                 noc_async_write(rd_l1, HIST.get_noc_addr(p0 + full, 0), HIST_PAGE_BYTES);
             }
@@ -755,7 +766,6 @@ void kernel_main() {
 #if PIPELINE
     const uint32_t early_sem = get_arg_val<uint32_t>(a++);
 #endif
-    const uint32_t count_hash = get_arg_val<uint32_t>(a++);
     const size_t hash_xy = a;
     a += n_hash;
     const uint32_t n_node = get_arg_val<uint32_t>(a++);  // fabric node of every chip (mesh << 16 | chip)
@@ -811,7 +821,7 @@ void kernel_main() {
         }
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, count_hash * (PIPELINE ? 2 : 1));
+    const bool ok = wait_min(done, n_hash * (PIPELINE ? 2 : 1));
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     // rows -> the owner chip's inbox region of this chip: entries (STAGE_BYTES windows, the row at its 16 B offset)
     // in packets of RPP, then the index words (meta) with the arrival increment; my destinations in item order
@@ -1211,8 +1221,10 @@ void kernel_main() {
                     auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
                     auto ex = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb + er);
                     const uint32_t scales = exp[k];
+#if !FAST
                     ex[0] = scales & 255;
                     ex[16] = scales >> 8;
+#endif
                     const uint32_t v0 = data[k * 8 + 0];
                     const uint32_t v1 = data[k * 8 + 1];
                     const uint32_t v2 = data[k * 8 + 2];
@@ -1221,6 +1233,11 @@ void kernel_main() {
                     const uint32_t v5 = data[k * 8 + 5];
                     const uint32_t v6 = data[k * 8 + 6];
                     const uint32_t v7 = data[k * 8 + 7];
+#if FAST
+                    // Schedule independent stores while the last L1 reads complete.
+                    ex[0] = scales & 255;
+                    ex[16] = scales >> 8;
+#endif
                     dst[0] = v0;
                     dst[1] = v1;
                     dst[2] = v2;
@@ -1519,6 +1536,8 @@ class EngramLookup:
     core build layer-specific requests. Owners return tokens 0–95 before 96–159,
     and the two data movers on each converter pack alternating tile rows.
     All peers participate in both wave completions, even for padded chunks.
+    Set split_sender=True and fast=True to use contiguous token slices when
+    aligned and schedule packed tile stores after loading the row data.
     """
 
     def __init__(
@@ -1533,6 +1552,7 @@ class EngramLookup:
         parallel: bool = False,
         pipeline: bool = False,
         split_sender: bool = False,
+        fast: bool = False,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1581,6 +1601,9 @@ class EngramLookup:
         if split_sender and not pipeline:
             raise ValueError("Independent reader requires the direct pipeline")
         self.split_sender = split_sender
+        if fast and not split_sender:
+            raise ValueError("Fast lookup requires the split sender")
+        self.fast = fast
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1644,8 +1667,8 @@ class EngramLookup:
 
         def source(kernel):
             return (
-                f"#define PREFIX_TOKENS {PREFIX}u\n#define PREFIX_ROWS {104 if PREFIX==96 else 65}u\n"
-                f"#define SPLIT {int(self.split_sender)}u\n"
+                "#define PREFIX_TOKENS 96u\n#define PREFIX_ROWS 104u\n"
+                f"#define FAST {int(self.fast)}u\n#define SPLIT {int(self.split_sender)}u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
@@ -1770,7 +1793,7 @@ class EngramLookup:
                 if self.split_sender:
                     # Two pairs of group slots, each aligned with room for count, payload and alignment.
                     sender_set = _crs(send_cores[: len(dirs)])
-                    for index, size, depth in ((2, 96 * STAGE + SLOT_PADDING, 4), (3, max_peers * 4 * 704 + 64, 1)):
+                    for index, size, depth in ((2, 96 * STAGE + 128, 4), (3, max_peers * 4 * 704 + 64, 1)):
                         cbs.append(
                             ttnn.CBDescriptor(
                                 total_size=size * depth,
@@ -1842,12 +1865,6 @@ class EngramLookup:
                 )
                 # hash cores (kernel 1)
                 send_xy = [_xy(mesh, send_cores[k]) for k in range(len(dirs))]
-                needed = [
-                    {e[0] for d in destinations for layer in self.layers for e in self.owned(d, layer)}
-                    if SELECTIVE
-                    else set(range(HASH_CORES))
-                    for destinations in assigned
-                ]
                 lay = []
                 for layer in self.layers:
                     own = self.owned(q, layer)
@@ -1857,7 +1874,6 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 step = self.chunk // HASH_CORES
                 for k, cc in enumerate(hash_cores):
-                    notify = [xy for xy, slots in zip(send_xy, needed) if k in slots]
                     if self.direct:
                         lay = []
                         for layer in self.layers:
@@ -1876,9 +1892,9 @@ class EngramLookup:
                             (k + 1) * step,
                             0,
                             1,
-                            len(notify),
+                            len(send_xy),
                         ]
-                        + notify
+                        + send_xy
                         + ([1] if self.direct else [n])
                         + ([q] if self.direct else dest_sender)
                         + lay
@@ -1993,7 +2009,6 @@ class EngramLookup:
                         if self.pipeline:
                             args.append(int(ttnn.get_global_semaphore_address(self.early_sem)))
                         mine = [self.routes[d] for d in mine]
-                    args.append(len(needed[k]))
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
                     if fabric:
                         port = self.ports[ch][key[0]]

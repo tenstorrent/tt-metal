@@ -98,16 +98,6 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
-    if os.getenv("ENGRAM51_TUNE"):
-        from .tune import tune
-
-        assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
-        for trial in os.environ["ENGRAM51_TUNE"].split(","):
-            with monkeypatch.context() as patch:
-                tune(trial, patch)
-                emit("mode", mode="real", trial=trial)
-                exercise(mesh, h, tables, load, "direct_flow", "real")
-        return
     if os.getenv("ENGRAM51_STALLS"):
         from .stalls import FOLLOW, MODES, configure
 
@@ -133,6 +123,7 @@ def test_galaxy(mesh_device, monkeypatch):
             "direct48",
             "direct_pipeline",
             "direct_flow",
+            "direct_fast",
         )
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
@@ -145,9 +136,10 @@ def exercise(mesh, h, tables, load, method, diagnostic=None):
         tables,
         N,
         direct=method.startswith("direct"),
-        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow"),
-        pipeline=method in ("direct_pipeline", "direct_flow"),
-        split_sender=method == "direct_flow",
+        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow", "direct_fast"),
+        pipeline=method in ("direct_pipeline", "direct_flow", "direct_fast"),
+        split_sender=method in ("direct_flow", "direct_fast"),
+        fast=method == "direct_fast",
     )
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -197,7 +189,7 @@ def exercise(mesh, h, tables, load, method, diagnostic=None):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range", "direct_pipeline", "direct_flow")
+        assert method in ("direct48", "range", "direct_pipeline", "direct_flow", "direct_fast")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 
