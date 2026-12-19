@@ -14735,6 +14735,12 @@ audit, `gi/` INT's offline gates with the sparse audit, `job/` the Galaxy ABBA).
   picks 0 / 332 and 0 / 498 moved, deterministic, planning max 0.072 s; 551 accuracy identical; krn audit 0 / 830
   exposed fabric off and on, no diff; sparse audit 0 / 72 exposed off and on (5 diffs: the moves); kspl / kspl2 / natw
   clean off and on; lint_rm ok. Sparse plan + build + audit <= 0.067 s a case (both laws run).
+- **Device (Galaxy 296959, bh-glx-110-a09u08, 7 min; tree spm5_59475291a4e = int-j's kernels, both plans forced with
+  the picks' s1; ABBA tt a / new a / head a / head b / new b / tt b).** new / head / tt sustained us: sp2_glx_th16
+  416.5 / 477.4 / 1121.5 (0.872 of head, 0.371 of tt), sp2_th1 40.56 / 43.43 / 134.07 (0.934, 0.303), sp2_th16
+  258.1 / 281.6 / 549.1 (0.916, 0.470); PCC 0.99992-0.99996. Every move under the head's plan and tt-metal. No kernel
+  changed against int-j, so no race or sparse-test run here (int-j's kernels: SPM7's and DOOR5's 296779 gates). QB2:
+  pending (the TTOP QB2 queue is paused), the two QB2 moves sp2_th1 / sp2_th16 unmeasured there.
 - **Left on the table (§4 SPM10-1).** int-j's measured gains below the queue limit: gpt_dn_d 0.737, sp2_l1bs 0.822,
   sp2_dsh_a 0.857, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943, q36_dn_d8 0.952, sp2_th16_bf8 0.970,
   glm_dn_bat 0.980. They need a law that orders the 76 pairs (the parking-lot share of the aggregate, the per-call part)
