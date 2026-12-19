@@ -292,9 +292,10 @@ class DecodeLayerM:
         158144 at TH 4, 282560 at TH 16 (linear in TH)."""
         # The static CBs start at the L1 allocator base, which moves up by the bytes worker L1 gives to the
         # kernel-config ring (tt/l1cfg.py); the non-ring CBs were measured as 116672 B at the default base.
-        base = ttnn.device.get_allocator_base_address(
-            self.dev, ttnn.BufferType.L1
-        )  # python wrapper (ttnn/ttnn/device.py)
+        try:  # python wrapper (ttnn/ttnn/device.py); its binding may be absent from an older _ttnn.so
+            base = ttnn.device.get_allocator_base_address(self.dev, ttnn.BufferType.L1)
+        except AttributeError:
+            base = L1_ALLOC_BASE_DEFAULT + cfg_ring_extra()  # trust l1cfg (every opener uses device_kwargs)
         shift = base - L1_ALLOC_BASE_DEFAULT
         if shift != cfg_ring_extra():
             if cfg_ring_extra() != 0:
