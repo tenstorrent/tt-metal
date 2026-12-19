@@ -60,7 +60,9 @@ equivalent that counts the 3 GPU tasks as failures.
   The 45 s probe command was cut at 30 s with mini's exact observation. Gold solutions scored html-js-filter 1.0 and
   cargo-flight-dispatch 1.0. pretrain-shard-corruption scored 0.0 because its gold solve trains for more than 30 s and
   the timeout killed it. That is mini's 30 s rule working as designed: a real agent has to background long jobs.
-- `tbsci-stub` (evaldata/runs/dry-tbsci-host-1820): the result table is below in "TB-Science dry run".
+- `tbsci-stub` (evaldata/runs/dry-tbsci-host-1820): Harbor built the 3 PoC environments and verifiers from their
+  Dockerfiles in about 3 min. The verifiers ran with Harbor's egress-control sidecar. Gold solutions scored 1.0 on
+  symbolic-regression, traffic-flux-inversion (its verifier took 9 min) and duan-thesis.
 
 ## Setup differences from AA (recorded in each run's config.json)
 1. The agent loop runs on the host, not in the container; the firewall forces this. Commands go through
