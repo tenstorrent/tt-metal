@@ -302,9 +302,9 @@ def check(
                     - 0x3F00
                 )
                 assert packed.min() >= 0 and packed.max() <= 255
-                raw = (packed << (torch.arange(4) * 8)).sum(-1)
+                stages = (packed << (torch.arange(4) * 8)).sum(-1)
                 by_worker = torch.zeros(4, 96, 12, dtype=torch.long)
-                by_worker.index_add_(1, torch.arange(6 * blocks) % 96, raw[:, order].reshape(4, -1, 12))
+                by_worker.index_add_(1, torch.arange(6 * blocks) % 96, stages[:, order].reshape(4, -1, 12))
                 slowest = by_worker.reshape(-1, 12)[totals.argmax()]
                 print("inner", risc, int(slowest.sum()), dict(zip(labels, slowest.tolist(), strict=True)), flush=True)
     if audit:
