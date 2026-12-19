@@ -85,6 +85,7 @@ def check(
     precise_tau=False,
     byte_kv=False,
     byte_reference=False,
+    byte_options=(),
     cache_capture=None,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -203,6 +204,7 @@ def check(
             precise_tau=precise_tau,
             byte_kv=byte_kv,
             byte_reference=byte_reference,
+            byte_options=byte_options,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,

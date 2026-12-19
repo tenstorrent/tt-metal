@@ -62,16 +62,28 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
 #endif
     pack_reconfig_data_format(Out);
 #ifdef INK_BYTE_KV
+    [[maybe_unused]] unsigned high = 0, low = 0;
+#ifdef INK_PIPE_BYTES
+#if defined(INK_HEAD_CACHE) || defined(INK_CACHE_PLANES)
+    constexpr bool stage_codes = K == 4 && !Transpose;
+#else
+    constexpr bool stage_codes = K == 4;
+#endif
+#else
+    constexpr bool stage_codes = false;
+#endif
     if constexpr (K == 4) {
         b.wait_front(32);
-        [[maybe_unused]] auto high = b.get_tile_address(0);
+        high = b.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         const auto& layout = get_local_cb_interface(B);
-        auto low = high + 32768;
+        low = high + 32768;
         if (low == (layout.fifo_limit << 4)) {
             low -= layout.fifo_size << 4;
         }
-        expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));
+        if constexpr (!stage_codes) {
+            expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));
+        }
 #endif
     } else
 #endif
@@ -98,6 +110,14 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
             high_product<A, B, Transpose>(direct_store ? k : start + k, burst_values ? burst::value_row(k) : k * 4);
 #else
             high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4);
+#if defined(INK_BYTE_KV) && defined(TRISC_PACK) && defined(__riscv_vector)
+            if constexpr (stage_codes) {
+                // Unpack can stream this group of high planes while PACK
+                // expands the associated four tiles of the low operand.
+                expand_page<4>(
+                    reinterpret_cast<const uint16_t*>(high) + k * 4096, reinterpret_cast<uint16_t*>(low) + k * 4096);
+            }
+#endif
 #endif
 #else
             matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);

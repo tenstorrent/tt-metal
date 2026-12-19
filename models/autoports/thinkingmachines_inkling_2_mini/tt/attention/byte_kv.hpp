@@ -7,7 +7,30 @@ namespace ink::attn {
 // Convert signed error bytes to the ordinary scaled E5M9 low term. The
 // byte's magnitude has at most eight significant bits, so this conversion
 // is exact unless the destination falls below the FP16 normal range.
+#ifdef INK_WIDE_BYTES
+constexpr unsigned group_size = 32;
+#else
+constexpr unsigned group_size = lanes;
+#endif
 inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16_t* low) {
+#ifdef INK_WIDE_BYTES
+    auto code = __riscv_vle8_v_i8m2(packed, group_size);
+    auto full = __riscv_vsext_vf4_i32m8(code, group_size);
+    auto f = __riscv_vfcvt_f_x_v_f32m8(full, group_size);
+    auto bits = __riscv_vreinterpret_v_f32m8_u32m8(f);
+    auto raw = __riscv_vnsrl_wx_u16m4(bits, 13, group_size);
+    auto exp = __riscv_vand_vx_u16m4(__riscv_vle16_v_u16m4(high, group_size), 0x7c00, group_size);
+    // raw loses the top two exponent bits. For nonzero signed bytes its
+    // biased exponent is 127..134. Addition modulo 64 restores the desired
+    // exponent e_high + floor(log2(|code|)) - 17.
+    auto value = __riscv_vsub_vx_u16m4(__riscv_vadd_vv_u16m4(raw, exp, group_size), 16u << 10, group_size);
+    auto under = __riscv_vmslt_vx_i16m4_b4(__riscv_vreinterpret_v_u16m4_i16m4(value), 1024, group_size);
+    auto zero = __riscv_vmseq_vx_i8m2_b4(code, 0, group_size);
+    auto sign = __riscv_vand_vx_u16m4(__riscv_vnsrl_wx_u16m4(bits, 16, group_size), 0x8000, group_size);
+    value = __riscv_vor_vv_u16m4(value, sign, group_size);
+    value = __riscv_vmerge_vxm_u16m4(value, 0, __riscv_vmor_mm_b4(under, zero, group_size), group_size);
+    __riscv_vse16_v_u16m4(low, value, group_size);
+#else
     auto code = __riscv_vle8_v_i8m1(packed, lanes);
     auto full = __riscv_vsext_vf4_i32m4(code, lanes);
     auto f = __riscv_vfcvt_f_x_v_f32m4(full, lanes);
@@ -25,16 +48,22 @@ inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16
     value = __riscv_vmerge_vxm_u16m2(value, 0, under, lanes);
     value = __riscv_vmerge_vxm_u16m2(value, 0, zero, lanes);
     __riscv_vse16_v_u16m2(low, value, lanes);
+#endif
 }
 #ifdef INK_BYTE_KV
 // One 1 KiB payload is staged at the start of each low tile. Expansion
 // from the last group towards the first keeps the unread bytes intact.
+template <unsigned Tiles = 16>
 __attribute__((noinline)) inline void expand_page(const uint16_t* high, uint16_t* low) {
-    for (unsigned tile = 0; tile < 16; ++tile) {
+    for (unsigned tile = 0; tile < Tiles; ++tile) {
         auto src = reinterpret_cast<const int8_t*>(low);
+#ifdef INK_WIDE_BYTES
+#pragma GCC unroll 1
+#else
 #pragma GCC unroll 2
-        for (unsigned j = 1024; j; j -= lanes) {
-            expand_byte_group(high + (j - lanes), src + (j - lanes), low + (j - lanes));
+#endif
+        for (unsigned j = 1024; j; j -= group_size) {
+            expand_byte_group(high + (j - group_size), src + (j - group_size), low + (j - group_size));
         }
         high += 1024;
         low += 1024;

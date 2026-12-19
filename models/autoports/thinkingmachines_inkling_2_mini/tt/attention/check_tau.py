@@ -117,6 +117,7 @@ def main():
     parser.add_argument("--resumed", action="store_true")
     parser.add_argument("--isolate", action="store_true")
     parser.add_argument("--corners", action="store_true")
+    parser.add_argument("--rhs-lsb", action="store_true")
     args = parser.parse_args()
     if args.corners and not args.resumed:
         parser.error("--corners requires --resumed")
@@ -133,6 +134,14 @@ def main():
     )
     failures = []
     try:
+        if args.rhs_lsb:
+            from .half_probe import rhs_lsb
+
+            try:
+                rhs_lsb(mesh)
+            except AssertionError as exc:
+                print("RHS LSB mismatch", str(exc), flush=True)
+                failures.append(("RHS LSB", str(exc)))
         for pages in (64, 65, 128, 256, edge.PAGES):
             try:
                 compare(mesh, checkpoint, directory, gold, pages, args.float_options)

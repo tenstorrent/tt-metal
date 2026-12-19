@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Compare correction expansion schedules on otherwise identical paired visits."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.weights import Checkpoint
+from .check_bytes import OPTIONS
+from .check_prefill import check as wide
+from .control_speed import CONTROL
+from .decode_speed import ALIGNED, BASE, HEADS, VECTOR
+from .probe import check as narrow
+
+
+def compare(fn, args, modes, common, failures):
+    base = None
+    for i, mode in enumerate(modes):
+        print("expansion", i, mode, flush=True)
+        try:
+            cache = {}
+            result = fn(*args, **common, **mode, cache_capture=cache)
+            if i == 0:
+                base = result, cache
+            else:
+                if base is None:
+                    raise AssertionError("Missing expanded reference")
+                torch.testing.assert_close(cache["cache"], base[1]["cache"], rtol=0, atol=0)
+                torch.testing.assert_close(result, base[0], rtol=0, atol=0)
+            print("exact expansion", i, flush=True)
+        except AssertionError as exc:
+            failures.append((i, mode, str(exc)))
+            print("expansion failure", i, str(exc), flush=True)
+
+
+def decode(mesh, checkpoint, directory, failures, large, small, plain):
+    common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
+    common.update(fast=True, teams=True, pipeline=True, dual=True, grouped_prologue=True, timing=True, repeated=True)
+    cases = ((0, 2048, 1), (5, 4096, 16), (5, 32768, 1))
+    if large:
+        cases += ((5, 128, 1),)
+    width = ("INK_WIDE_BYTES",)
+    both = (*width, "INK_PIPE_BYTES")
+    first = (*HEADS, "INK_TINY_HEADS")
+    vector = (*VECTOR, "INK_TINY_HEADS")
+    native = (*vector, "INK_HALF_RNE", "INK_ALIGNED_HALF_RNE")
+    cache = (*native, "INK_HEAD_CACHE")
+    cached_dense = (*cache, "INK_DENSE_HEADS")
+    for visit, pos, batch in cases:
+        edge = visit == 5 and pos == 128
+        full_sweep = batch == 1 and not edge
+        args = mesh, checkpoint, directory / "short", visit, [pos] * batch, True
+        print("decode case", visit, pos, batch, flush=True)
+        modes = [dict(extra=BASE + ALIGNED, byte_reference=True)] if not plain else [dict(extra=BASE + ALIGNED)]
+        if not plain:
+            choices = ((), width, both) if full_sweep else (both,)
+            for options in choices:
+                modes.append(dict(extra=BASE + ALIGNED + options, byte_kv=True))
+        if small:
+            variants = (first, vector, native, cache, cached_dense) if full_sweep else (first, cached_dense)
+            for variant in variants:
+                modes.append(dict(extra=BASE + variant + (() if plain else both), byte_kv=not plain))
+        compare(narrow, args, modes, dict(**common, final_page_start=edge), failures)
+
+
+def prefill(mesh, checkpoint, directory, failures, cross):
+    for visit in (5, 0):
+        data = torch.load(
+            directory / "prefill_34816" / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu"
+        )
+        print("prefill case", visit, flush=True)
+        args = mesh, checkpoint, data, visit, 32768, 512
+        modes = [dict(byte_reference=True)]
+        for opts in ((), ("wide",), ("wide", "pipe")):
+            modes.append(dict(byte_kv=True, byte_options=opts))
+        options = OPTIONS + (("tile", "bias", "fold", "cross") if cross else ())
+        common = dict(**CONTROL, profile=True, repeats=6, precise_tau=True, float_options=options)
+        compare(wide, args, modes, common, failures)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cross", action="store_true")
+    parser.add_argument("--small", action="store_true")
+    parser.add_argument("--large", action="store_true")
+    parser.add_argument("--plain", action="store_true")
+    parser.add_argument("--narrow", action="store_true")
+    parser.add_argument("--wide", action="store_true")
+    args = parser.parse_args()
+    if args.narrow and args.wide:
+        parser.error("Use neither switch to measure both paths")
+    if args.plain and not (args.small and args.narrow):
+        parser.error("--plain compares only --small --narrow controls")
+    torch.set_num_threads(1)
+    root = Path(os.environ["TT_METAL_HOME"])
+    checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
+    directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
+    failures = []
+    try:
+        if not args.wide:
+            decode(mesh, checkpoint, directory, failures, args.large, args.small, args.plain)
+        if not args.narrow:
+            prefill(mesh, checkpoint, directory, failures, args.cross)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    if failures:
+        raise AssertionError(failures)
+
+
+if __name__ == "__main__":
+    main()

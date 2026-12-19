@@ -42,19 +42,8 @@ def blocks():
             yield (ah, bh), (al, bh), (ah, bl), (al, bl)
 
 
-def run(mesh, rounded_rhs, per_block=False, *, planes=False):
-    cases = list(samples())
-    offset = len(cases)
-    if per_block:
-        for terms in blocks():
-            cases.extend(terms)
-    coords, cores = workers(len(cases))
-    x = torch.stack([torch.stack(pair) for pair in cases]).half()
-    if rounded_rhs:
-        # Keep the whole representable e5m9 range, including its maximum.
-        # Do not rely on the FPU dropping the LSB after original e5m10 rounding.
-        y = torch.stack([pair[1] for pair in cases])
-        x[:, 1] = half_rhs(y.clamp(-65472, 65472) / 512)
+def gemms(mesh, x, planes):
+    coords, cores = workers(len(x))
     a = ttnn.from_torch(
         x.view(torch.bfloat16), device=mesh, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
     )
@@ -85,6 +74,50 @@ def run(mesh, rounded_rhs, per_block=False, *, planes=False):
         semaphores=[],
     )
     ttnn.generic_op([a, out], program)
+    return out
+
+
+def rhs_lsb(mesh):
+    """Toggle the spare bit of every finite signed normal E5M9 word."""
+    words = torch.arange(0x0400, 0x7C00, 2, dtype=torch.int32)
+    words = torch.cat((words, words | 0x8000)).short().reshape(30, 32, 32)
+    generator = torch.Generator().manual_seed(942)
+    dense = torch.randn(30, 32, 32, generator=generator).half()
+    mismatches = []
+    for planes in (False, True):
+        for identity in (True, False):
+            left = torch.eye(32).half().expand_as(dense) if identity else dense
+            right = torch.stack((words, words | 1), dim=1).view(torch.float16)
+            x = torch.stack((left[:, None].expand_as(right), right), dim=2).reshape(-1, 2, 32, 32)
+            result = gemms(mesh, x, planes)
+            for rank, tensor in enumerate(ttnn.get_device_tensors(result)):
+                y = ttnn.to_torch(tensor)
+                even, odd = y[::2], y[1::2]
+                assert torch.isfinite(y).all()
+                if identity:
+                    rhs = words.view(torch.float16).float()
+                    torch.testing.assert_close(even, torch.stack((rhs, rhs.mT), dim=1), rtol=0, atol=0)
+                counts = (even != odd).sum((0, 2, 3)).tolist()
+                print("RHS LSB", rank, "planes", planes, "identity", identity, "different PV,QK", counts, flush=True)
+                if any(counts):
+                    mismatches.append((rank, planes, identity, counts))
+    if mismatches:
+        raise AssertionError(mismatches)
+
+
+def run(mesh, rounded_rhs, per_block=False, *, planes=False):
+    cases = list(samples())
+    offset = len(cases)
+    if per_block:
+        for terms in blocks():
+            cases.extend(terms)
+    x = torch.stack([torch.stack(pair) for pair in cases]).half()
+    if rounded_rhs:
+        # Keep the whole representable e5m9 range, including its maximum.
+        # Do not rely on the FPU dropping the LSB after original e5m10 rounding.
+        y = torch.stack([pair[1] for pair in cases])
+        x[:, 1] = half_rhs(y.clamp(-65472, 65472) / 512)
+    out = gemms(mesh, x, planes)
     lhs, rhs = x.float().unbind(1)
     expected = torch.stack([lhs @ rhs, lhs @ rhs.mT], 1)
     bf_l, bf_r = lhs.bfloat16().float(), rhs.bfloat16().float()
@@ -141,6 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--blocks", action="store_true")
     parser.add_argument("--planes", action="store_true")
     parser.add_argument("--verify-aligned", action="store_true")
+    parser.add_argument("--rhs-lsb", action="store_true")
     args = parser.parse_args()
     if args.blocks and not args.rounded_rhs:
         parser.error("--blocks requires --rounded-rhs")
@@ -148,6 +182,8 @@ if __name__ == "__main__":
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024)
     try:
         run(mesh, args.rounded_rhs, args.blocks, planes=args.planes)
+        if args.rhs_lsb:
+            rhs_lsb(mesh)
         if args.verify_aligned:
             from .rounding import run as verify
 

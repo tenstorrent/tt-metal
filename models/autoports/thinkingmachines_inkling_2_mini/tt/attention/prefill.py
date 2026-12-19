@@ -61,6 +61,7 @@ def run(
     precise_tau=False,
     byte_kv=False,
     byte_reference=False,
+    byte_options=(),
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -141,6 +142,8 @@ def run(
         and tuple(capture.shape)[-2:] == tuple(out.shape)[-2:]
     ):
         raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
+    if byte_options and not (byte_kv and wide and set(byte_options).issubset({"pipe", "wide"})):
+        raise ValueError("Select compact wide attention for byte options")
     if byte_kv or byte_reference:
         if not float_attn or (byte_kv and byte_reference) or direct:
             raise ValueError("Compact cache and its expanded reference require paired precision GEMMs")
@@ -261,6 +264,7 @@ def run(
             precise_tau=precise_tau,
             byte_kv=byte_kv,
             byte_reference=byte_reference,
+            byte_options=byte_options,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

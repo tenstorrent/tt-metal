@@ -58,6 +58,7 @@ def launch(
     precise_tau=False,
     byte_kv=False,
     byte_reference=False,
+    byte_options=(),
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -180,6 +181,10 @@ def launch(
             flags.append(("INK_STORE_PLANES", "1"))
         if byte_kv:
             flags.append(("INK_BYTE_KV", "1"))
+        if "wide" in byte_options:
+            flags.append(("INK_WIDE_BYTES", "1"))
+        if "pipe" in byte_options:
+            flags.append(("INK_PIPE_BYTES", "1"))
         if byte_reference:
             flags.append(("INK_BYTE_REFERENCE", "1"))
         if float_attn:
