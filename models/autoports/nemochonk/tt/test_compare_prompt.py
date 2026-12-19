@@ -227,6 +227,22 @@ class ComparePrompt(unittest.TestCase):
         for name, case in cases.items():
             self.assertEqual(available()[name], case)
 
+    def test_short_scratch_schedules(self):
+        from .read_channels import short_hold, short_scores
+
+        base = short_scores()["split-rows32"]
+        variants = short_hold()
+        for name, mask in (("latent", 1), ("products", 2), ("both", 3)):
+            self.assertEqual(variants["hold-" + name], dict(base, hold=mask))
+        early = dict(base, hold=3, panel=32)
+        self.assertEqual(variants["hold-early"], early)
+        self.assertEqual(variants["hold-twin"], dict(early, twin=True))
+        self.assertEqual(variants["hold-trim"], dict(early, live_faces=16))
+        self.assertEqual(variants["hold-faces"], dict(early, live_faces=8))
+        self.assertEqual(variants["hold-lanes"]["weight_noc1"], (3,) * 8)
+        self.assertEqual(variants["hold-banks"]["weight_noc1"], (7, 0, 0, 0) * 2)
+        self.assertNotIn("hold", base)
+
     def test_medium_schedules(self):
         from .read_channels import available, medium_schedules, prefix_schedules
 

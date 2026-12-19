@@ -326,6 +326,8 @@ class Prompt:
         self.short_split_gate = False
         self.route_l1 = False
         self.score_l1 = 0
+        self.short_hold = self.live_faces = 0
+        self.short_twin = False
         self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
@@ -358,6 +360,9 @@ class Prompt:
                 "dot_rows",
                 "route_l1",
                 "score_l1",
+                "hold",
+                "live_faces",
+                "twin",
                 "weight_noc1",
             }
             if "channel" in self.short_reads:
@@ -375,11 +380,15 @@ class Prompt:
                 assert self.l1 and self.partitioned and not (self.diagonals or self.gate_readers or self.early_shared)
             if self.short_reads.get("parallel_input"):
                 self.paired_shared, self.stage_mix = 2, 6
+            self.short_hold = self.short_reads.get("hold", 0)
+            self.live_faces = self.short_reads.get("live_faces", 0)
+            self.short_twin = self.short_reads.get("twin", False)
             self.short_tail = self.short_reads.get("tail", 0)
             self.short_dma = self.short_reads.get("dma", 0)
             if self.short_tail or self.short_dma:
                 assert self.short_tail in (0, 1, 2, 3, 4) and self.short_dma in (0, 1, 2)
-                assert self.short_lag and self.short_pack and self.short_panel == 64 and self.short_gate
+                assert self.short_lag and self.short_pack and self.short_gate
+                assert self.short_panel == 64 or (self.short_hold and self.short_panel == 32)
                 assert self.expert_channel == "late2" and self.plane_issue == 2 and self.paired_shared == 2
                 assert self.stage_mix == 6 and self.precise_read and self.precise_stat
                 assert not (self.stage_shared or self.sum_ahead or self.sum_triplets or self.pair_tail)
@@ -399,6 +408,14 @@ class Prompt:
             self.route_l1 = self.short_reads.get("route_l1", False)
             self.weight_noc1 = self.short_reads.get("weight_noc1", ())
             self.score_l1 = self.short_reads.get("score_l1", 0)
+            if self.short_hold or self.live_faces or self.short_twin:
+                # The low bit retains the latent projection on the 24 W2
+                # workers. The other bit uses the eight sum workers' CB1.
+                assert self.short_hold in (1, 2, 3) and self.live_faces in (0, 4, 8, 16)
+                assert self.short_route == 5 and self.route_l1 and self.short_tail == 4
+                assert self.short_sparse == 3 and not (self.short_faces or self.short_tilize)
+                assert not self.projection_overlap and not self.sum_ahead and not self.stage_shared
+                assert self.short_panel in (32, 64) and self.paired_shared == 2
             if self.score_l1:
                 assert self.score_l1 in (1, 2) and self.route_l1 and self.l1
             if self.route_l1 or self.weight_noc1:
@@ -429,8 +446,13 @@ class Prompt:
                 if self.short_split_gate:
                     # Start with the ordinary short placement. Move just
                     # the two gate readers per bank to the weight RISC.
-                    assert not self.gate_readers and self.short_panel == 64 and self.paired_shared == 2
+                    assert not self.gate_readers and self.paired_shared == 2
+                    assert self.short_panel == 64 or (self.short_hold and self.short_panel == 32)
                     self.gate_readers = 2
+            if self.short_twin:
+                # Split the original 128 rows across both sets of helpers
+                # for each of the two passes. The shared branch can wait.
+                self.paired_shared = 3
         if self.plane_issue:
             assert self.plane_issue in (1, 2, 3) and rows in (128, 4096)
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.packet_tiles == 4
@@ -1065,7 +1087,7 @@ class Prompt:
             # a fabric consumer and no alias of any receive pages.
             space = [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
             if self.short_route:
-                assert self.paired_shared == 2 and n == 128 and not extra
+                assert self.paired_shared == (3 if self.short_twin else 2) and n == 128 and not extra
                 ks[0].defines = [*ks[0].defines, ("NEMO_SHORT_ROUTE", str(self.short_route))]
                 if self.route_l1:
                     ks[0].defines = [*ks[0].defines, ("NEMO_ROUTE_L1", "1")]
@@ -1193,7 +1215,10 @@ class Prompt:
         for grid, k in [(self.up, 24), (self.down, 32)]:
             # Large W2 windows reuse CB23 for both projection buffers.
             if k != 32 or (self.rows <= 2048 and not self.medium):
-                cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1, self.projection_overlap & 1))
+                # One complete turn of CB28 for W2. The final four
+                # packed pages survive until all routed gathers finish.
+                keep = k == 32 and self.short_hold & 1
+                cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1, keep or self.projection_overlap & 1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)

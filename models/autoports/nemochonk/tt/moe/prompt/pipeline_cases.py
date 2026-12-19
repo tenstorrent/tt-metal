@@ -3,7 +3,7 @@
 
 
 def short_schedules():
-    from ...read_channels import short_active, short_delivery, short_panels, short_scores
+    from ...read_channels import short_active, short_delivery, short_hold, short_panels, short_scores
 
     front = dict(planner=True, parallel_input=True)
     both = dict(front, lag=True)
@@ -35,6 +35,7 @@ def short_schedules():
         **short_active(),
         **short_delivery(),
         **short_scores(),
+        **short_hold(),
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

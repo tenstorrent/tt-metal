@@ -631,6 +631,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         io.defines = [*io.defines, ("NEMO_PUSH_DEFER", "1")]
                 if full.short_sparse & (1 if k == 24 else 2):
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SPARSE_PEERS", "1")]
+                if full.short_hold & 2:
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_HOLD_PRODUCTS", "1")]
+                if full.live_faces:
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LIVE_FACES", str(full.live_faces))]
+                if k == 32 and full.short_hold & 1:
+                    kernels[-1].defines = [
+                        *kernels[-1].defines,
+                        ("NEMO_HOLD_LATENT", "1"),
+                        ("NEMO_SHORT_FACES", "2"),
+                    ]
                 if k == 32 and full.short_faces:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SHORT_FACES", str(full.short_faces))]
             if configure_vc:
@@ -681,7 +691,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ("NEMO_MOE_WINDOW", str(full.window)),
                 ]
                 if full.short_split_gate:
-                    assert rows == 128 and full.short_panel == 64 and full.paired_shared == 2
+                    assert rows == 128 and full.paired_shared == (3 if full.short_twin else 2)
+                    assert full.short_panel == 64 or (full.short_hold and full.short_panel == 32)
                     kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_PANEL", str(full.short_panel))]
         kernels.append(
             kernel(

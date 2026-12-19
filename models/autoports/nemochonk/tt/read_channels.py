@@ -179,6 +179,23 @@ def short_scores():
     }
 
 
+def short_hold():
+    """T128 trials with retained latent projections and direct expert outputs."""
+    base = short_scores()["split-rows32"]
+    early = dict(base, hold=3, panel=32)
+    return {
+        "hold-latent": dict(base, hold=1),
+        "hold-products": dict(base, hold=2),
+        "hold-both": dict(base, hold=3),
+        "hold-early": early,
+        "hold-twin": dict(early, twin=True),
+        "hold-trim": dict(early, live_faces=16),
+        "hold-faces": dict(early, live_faces=8),
+        "hold-lanes": dict(early, live_faces=8, split_gate=False, weight_noc1=(3,) * 8),
+        "hold-banks": dict(early, live_faces=8, weight_noc1=(7, 0, 0, 0) * 2),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

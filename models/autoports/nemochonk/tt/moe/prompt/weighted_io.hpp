@@ -16,13 +16,35 @@ inline void zero_pad(uint32_t count = 10) {
     }
 }
 
+#ifdef NEMO_HOLD_PRODUCTS
+// CB1 has one allocation over all projection workers. Its read
+// cursor on this data mover never advances. On sum workers the
+// projection tilizes inputs only and the weight RISC exits after
+// selection, leaving its entire high-plane storage available.
+inline uint32_t product_ptr(uint32_t row, uint32_t route) {
+    static_assert(16 * 10 * 1536 <= 5 * 96 * 576);
+    return get_read_ptr(1) + (row / 8 * 10 + route) * 1536;
+}
+#endif
+
 template <typename T>
 void fetch(uint32_t row, const T& selected, const T& products, uint32_t scratch) {
     cb_reserve_back(18, 10);
+#ifdef NEMO_HOLD_PRODUCTS
+    // The first selector already acquired this base. CB22 on the
+    // planner retains every selected row unchanged after publication.
+    const auto xy = get_arg_val<uint32_t>(1);
+    const auto base = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(route_slice::inbox));
+    noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, base + 128 * row), scratch, 128);
+    for (uint32_t e = 0; e < 10; ++e) {
+        noc_async_read_one_packet(get_noc_addr(product_ptr(row, e)), get_write_ptr(18) + 2048 * e, 1536);
+    }
+#else
     noc_async_read(selected.get_noc_addr(row), scratch, 128);
     for (uint32_t e = 0; e < 10; ++e) {
         noc_async_read(products.get_noc_addr(10 * row + e), get_write_ptr(18) + 2048 * e, 1536);
     }
+#endif
 }
 inline void send_weights(uint32_t scratch) {
     invalidate_l1_cache();

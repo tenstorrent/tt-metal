@@ -138,7 +138,9 @@ void kernel_main() {
     const uint32_t bank = slot / readers, lane = slot % readers, planner = get_arg_val<uint32_t>(1);
     const uint32_t list = get_write_ptr(20), tiles = get_write_ptr(16);
     constexpr auto a = TensorAccessorArgs<5>();
+#ifndef NEMO_HOLD_LATENT
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
+#endif
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     for (uint32_t i = 0; i < (MOE_ASSEMBLE_UP ? 16 : sum_panels::counters); ++i) {
         noc_semaphore_set(count(i), 0);
@@ -194,7 +196,14 @@ void kernel_main() {
     short_routes::select<1, 5, 19>(get_arg_val<uint32_t>(17), planner, get_write_ptr(0));
 #endif
 #endif
-#ifdef NEMO_SHORT_FACES
+#ifdef NEMO_HOLD_LATENT
+    // The projection wrote four 2048 B pages of 32 consecutive
+    // BF16 rows. CB28 has exactly four pages and no later producer.
+    // The planner barrier covers the readers of all 24 columns.
+    static_assert(k == 32 && readers == 3 && rows == 128 && MOE_GROUP == 32);
+    static_assert(NEMO_SHORT_FACES == 2 && NEMO_SHORT_ROUTE == 5 && NEMO_FAST_PROMPT_PROJECTION);
+    static_assert(latent_ring == lead + 2 && ring == 12 && lead == 8);
+#elif defined(NEMO_SHORT_FACES)
     // This worker just drained the final stores to its own 64-byte
     // column. Its projection no longer uses CB27, alias of CB16.
     // Fill the immutable tail of CB16 while the planner is still busy.
@@ -406,7 +415,13 @@ void kernel_main() {
     constexpr uint32_t slots_x = latent_ring;
     const uint32_t x_base = tiles;
 #ifdef MOE_PAYLOAD
+#ifdef NEMO_HOLD_LATENT
+    // All W2 workers share the CB28 descriptor. Popping the fourth
+    // packed projection page has returned its pointer to the base.
+    const uint32_t column = get_read_ptr(28);
+#else
     [[maybe_unused]] const uint32_t column = tiles + 65536;
+#endif
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
@@ -1041,7 +1056,13 @@ void kernel_main() {
                 constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
 #ifdef NEMO_SPARSE_PEERS
                 static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && bytes == 2048 && peers == 4);
+#ifdef NEMO_LIVE_FACES
+                const auto active = record(g)[1];
+                static_assert(NEMO_LIVE_FACES == 4 || NEMO_LIVE_FACES == 8 || NEMO_LIVE_FACES == 16);
+                const bool top = active <= 16;
+#else
                 const bool top = record(g)[1] <= 16;
+#endif
 #endif
                 for (uint32_t j = 0; j < 8; ++j) {
                     uint32_t c = (j + bank) % 8;
@@ -1070,7 +1091,20 @@ void kernel_main() {
                             const auto src = remote(get_arg_val<uint32_t>(peers + c), base);
 #pragma GCC unroll 4
                             for (uint32_t i = 0; i < cols; ++i) {
+#ifdef NEMO_LIVE_FACES
+                                // Active rows occupy the same prefix of both
+                                // 16-column faces. Keep destination strides.
+                                const auto from = src + i * bytes;
+                                const auto to = dst + (c * cols + i) * bytes;
+                                if (NEMO_LIVE_FACES < 16 && active <= NEMO_LIVE_FACES) {
+                                    noc_async_read_one_packet(from, to, active * 32);
+                                    noc_async_read_one_packet(from + 512, to + 512, active * 32);
+                                } else {
+                                    noc_async_read_one_packet(from, to, 512 + active * 32);
+                                }
+#else
                                 noc_async_read_one_packet(src + i * bytes, dst + (c * cols + i) * bytes, 1024);
+#endif
                             }
                             continue;
                         }
@@ -1261,7 +1295,17 @@ void kernel_main() {
 #else
                 const uint32_t target = entry[2 + i];
 #endif
+#ifdef NEMO_HOLD_PRODUCTS
+                // The eight receivers own rows modulo eight, exactly
+                // as in ready(). Preserve the same write barrier and
+                // 24-producer release before reading any row in CB1.
+                static_assert(rows == 128 && MOE_PACK_ROWS && NEMO_SHORT_ROUTE == 5);
+                const auto row = target / 10;
+                const auto peer = get_arg_val<uint32_t>(projection::tilers + 2 * (row % 8) + 1);
+                const auto addr = remote(peer, weighted::product_ptr(row, target % 10) + 192 * bank);
+#else
                 auto addr = out.get_noc_addr(target) + 192 * bank;
+#endif
 #if MOE_PACK_ROWS
                 noc_async_write_one_packet(get_read_ptr(17) + 192 * i, addr, 192);
 #else
