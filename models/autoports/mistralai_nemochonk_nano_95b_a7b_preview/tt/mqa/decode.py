@@ -186,6 +186,16 @@ def _unshare(key):
     return e[0]
 
 
+def mqa_exp(batch: int, landing: bool) -> set:
+    """NEMO_MQA_EXP's flags for an MQADecode of `batch` rows, plus the defaults: qlnx (the exact LayerNorm square as
+    bf16 hi + lo, kernel EXP_QLNX) in landing mode at B=16 (the fused free-core placement), where the plain path had a
+    teacher-forced KL max 0.563 vs interim and qlnx 0.018 (mqaf16_e3); NEMO_MQA_EXP=noqlnx turns it off."""
+    exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
+    if landing and batch == 16 and "noqlnx" not in exp:
+        exp.add("qlnx")
+    return exp
+
+
 class MQADecode:
     """Decode stage program of one MQA layer (one cache) for a fixed batch. Inputs/outputs are persistent tensors
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
@@ -255,7 +265,7 @@ class MQADecode:
         self.land_mode = land is not None
         if self.land_mode:
             assert ln is not None, "landing mode needs the layer's LayerNorm constants (ln_consts)"
-            self.const_t = ttnn.from_torch(const_tiles(self.R, ln, "qlnx" in os.environ.get("NEMO_MQA_EXP", "").split(",")), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            self.const_t = ttnn.from_torch(const_tiles(self.R, ln, "qlnx" in mqa_exp(batch, True)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                            device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         else:
@@ -333,7 +343,7 @@ class MQADecode:
         o_lq = o_stage + 8192
         o_lh = o_lq + nd * 2048
         HB = HPP["HWORDS"] * 4  # chip histogram packet: bins | slice totals
-        exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))  # opt-in paths (kernel EXP_*)
+        exp = mqa_exp(batch, land is not None)  # opt-in paths (kernel EXP_*), plus the defaults mqa_exp adds
         spec = "spec" in exp
         nhs = 3 if spec else 2  # chip histogram slots per chip / user (spec: round 1 carries 2)
         dm_bytes = o_lh + nhs * nd * HB
