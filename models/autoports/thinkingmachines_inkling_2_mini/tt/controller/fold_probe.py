@@ -21,9 +21,8 @@ from .local_probe import controller_case, controller_inputs, program, split_inpu
 from .packing import controller_weights
 
 
-def half_input(value):
+def half_pair(value):
     """Apply store_pair<11,18,4> to a rank's FP32 context."""
-    value = value[:16]
     scaled = value * 2**11
     # Round directly from FP32 to six fraction bits; an intervening
     # full half conversion would change inputs near ties.
@@ -35,7 +34,11 @@ def half_input(value):
     low = torch.copysign(residual.abs().masked_fill(residual.abs() < 2**-14, 0), residual)
     pair = torch.cat((high, low)).half()
     assert torch.isfinite(pair).all()
-    return pair.view(torch.bfloat16).view(32, 24, 32).transpose(0, 1).contiguous()
+    return pair.view(torch.bfloat16).chunk(2)
+
+
+def half_input(value):
+    return torch.cat(half_pair(value[:16])).view(32, 24, 32).transpose(0, 1).contiguous()
 
 
 def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False, merged=None):

@@ -1183,3 +1183,19 @@ Only B1 enters the decoder experiments. B2 merits a separate study,
 while B3 was near neutral and B4 regressed on every projection.
 The half WO format check now permits B1 folding. All seven checks
 for missing flags and incompatible schedules remain in force.
+
+## Wide signed WO stage
+
+Estimate 0.09 agent h and 0.035 device h. Extend the grouped WO
+comparison to the signed half weights and paired activations. Keep
+the half layout's single activation wave as required by its existing
+guard. For ordinary BF16 retain both wave depths. The 32K stage
+profile at d9c4aaffc36 put WO near 2.08 ms per 2048 rows per visit.
+The 1.165 ms projection floor leaves at most about 0.70 s over 32K.
+Use the earlier 0.23–0.54 s target for either format.
+
+The host comparison checked both 16-bit terms in every 16-row segment
+of 128-, 512- and 2048-row inputs, including the signed zero encodings.
+The extra 20 offline builds covered the three wide and one narrow
+grouped kernels in half mode without whole-vector PACK spills. About
+0.055 agent h for the extension and host checks.

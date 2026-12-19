@@ -25,19 +25,27 @@ from ..wide.probe import check as wide
 from .planes import configure_layer
 
 
-def narrow_wo(mesh, weights, values, *, block=False):
+def narrow_wo(mesh, weights, values, *, block=False, half=False):
     from .local_probe import program, split_input
 
-    x = put(mesh, [split_input(v, 1) for v in values], tile=True)
+    if half:
+        from .fold_probe import half_input
+
+        x = put(mesh, [half_input(v) for v in values], tile=True)
+    else:
+        x = put(mesh, [split_input(v, 1) for v in values], tile=True)
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([72, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    desc = program(x, weights, out, 1, 24, False, True, True, decoder=True, block=block)
+    desc = program(x, weights, out, 1, 24, False, True, True, decoder=True, block=block, half=half)
     ttnn.generic_op([x, weights, out], desc)
     results = []
     for dev in ttnn.get_device_tensors(out):
         pair = ttnn.to_torch(dev).transpose(0, 1).reshape(32, 2304)
-        results.append(pair[:16] + pair[16:])
+        if half:
+            results.append(pair[:16] * 2**-27 + pair[16:] * 2**-34)
+        else:
+            results.append(pair[:16] + pair[16:])
     return results
 
 
