@@ -438,6 +438,16 @@ The per-worker handoff (flag poll and invalidate, one CB wait and pop per worker
 overlap it buys. Only a lower handoff count can help, for example the 4 workers of a bank pre-summing their partials
 (32 -> 8 at the combine) or more combine cores.
 
+Route records straight from the routers (`NEMO_MOE_ROUTE_DIRECT=1`, a9c4162cf16; job moe_rdirect): measured much
+slower, so it stays off. At B>1 each of the 16 merge routers multicasts its 128 B record over the experts' bounding box,
+and the experts wait for 16 records. Expected -2 to -3 us/program; measured:
+- in-step B=16: local top-k -> route sent 13.2 -> 68.9 us (all cands 55.2 -> route sent 115.4); MoE 351.1 -> 415.6
+  us/program; timeline 18.90 -> 20.69 ms;
+- test_moe_ffn B=16: TIME 377.5 -> 429.5 us. B=16 and B=4 PASS.
+
+Sixteen concurrent bounding-box multicasts, each followed by a semaphore multicast, take ~60 us to drain. A single
+relayed multicast of the 2 KB table (the default) costs 2.3 us.
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
