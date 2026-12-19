@@ -88,10 +88,14 @@ def test_invalid_metadata_is_rejected(definition, message):
 
 
 @pytest.mark.parametrize(
-    "path", sorted(FUSER_CONFIG_DIR.glob("*.yaml")), ids=lambda p: p.stem
+    "name",
+    sorted(
+        str(p.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
+        for p in FUSER_CONFIG_DIR.rglob("*.yaml")
+    ),
 )
-def test_every_fuser_yaml_has_valid_arch_metadata(path):
-    ArchSupportSchema.load(path.stem, FuserConfigSchema.load_definition(path.stem))
+def test_every_fuser_yaml_has_valid_arch_metadata(name):
+    ArchSupportSchema.load(name, FuserConfigSchema.load_definition(name))
 
 
 @pytest.fixture
