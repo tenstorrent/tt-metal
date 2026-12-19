@@ -262,6 +262,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 04:3xZ Prefill fp8 indexer (fp8idx_p2/p3): every case past 2048 keys is closer to the fp8 golden than flag-off
+  (gain 0.992-0.998 vs 0.990-0.996) but misses the 1e-3 gain bound; selection overlap with the golden 0.977-0.993
+  mean, falling with key count; one row at 32768+1000 has overlap 0 (being traced, flag on and off: ovl_off /
+  ovl_on). Cause of the rest: prefill selects on bf16 scores; indexer_score accumulates in bf16 DEST (its op
+  rejects fp32 DEST: unvalidated LLK) and topk_large_indices packs bf16 values. Options weighed: patch the op's
+  fp32-DEST path (dropped: unvalidated LLK in a shared rebuild), model-side fp32 scores + exact boundary scan
+  (~+30% per MQA prefill layer, no rebuild), fast exact sparse indexer (larger item). Decision: flip fp8idx if
+  flag-on >= flag-off on every case with the 0-overlap row explained; then build the model-side exact select
+  opt-in and keep it default only if model-level KL / top-1 at long positions improves measurably.
 - 04:1xZ prefill_bound (4017a54, B=16 generator, prefill + first sample): host enqueue + sync vs traced device-only:
   128 tok 83.2 / 79.0 ms (2701 ttnn ops, ~29 us per op on device), 512 126 / 128 ms, 2048 262 / 264 ms,
   8192 830 / 829 ms. Prefill is op-count bound at short lengths, not host-bound: per-shape traced prefill would
