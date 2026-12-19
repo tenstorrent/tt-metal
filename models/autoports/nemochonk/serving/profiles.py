@@ -49,7 +49,7 @@ class Profile:
             "--short-read",
             "lag",
             "--ring-kib",
-            "117",
+            "149",
             "--rolling-gdp",
             "--short-projection",
             "--row-decode",
@@ -63,6 +63,7 @@ class Profile:
                 "--deep-experts",
                 "--four-scatter",
                 "--retain-batch",
+                "--reuse-mixed",
                 "--batch-projection",
                 "row12",
             ]

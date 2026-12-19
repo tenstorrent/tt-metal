@@ -1,4 +1,4 @@
-Current item: Validate B1 GDP staging and expert panel trials | Started 2026-12-19T01:06:37Z | Next: Test 149 KiB packed arena and early B16 TP with split input | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Select combined 149 KiB profiles and audit long-context stage costs | Started 2026-12-19T01:09:13Z | Next: Pick T128 channel, B16 TP and T4096 projection transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -347,6 +347,38 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Unassigned difference | 0.000000 | 0.169018 | +0.169018 | — |
 | Uninterrupted | 13.455909 | 21.383700 | +7.927791 | 62.93% |
 
+## 1797642153-bd2a4b969d
+
+Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
+DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
+
+### forward B1 C1048576, 10.00 experts per layer, marker effect +0.0001 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
+| GDP | 1.450577 | 2.382301 | +0.931724 | 60.89% |
+| DSA | 1.389208 | 2.654342 | +1.265134 | 52.34% |
+| Dense | 0.294960 | 0.362996 | +0.068036 | 81.26% |
+| MoE | 2.129764 | 2.484503 | +0.354739 | 85.72% |
+| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
+| Unassigned difference | 0.000000 | 0.010252 | +0.010252 | — |
+| Uninterrupted | 5.682325 | 8.420600 | +2.738275 | 67.48% |
+
+### feedback B1 C1048576, 10.00 experts per layer, marker effect +0.0057 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006860 | +0.006848 | 0.17% |
+| GDP | 1.450577 | 2.381482 | +0.930905 | 60.91% |
+| DSA | 1.389208 | 2.669334 | +1.280126 | 52.04% |
+| Dense | 0.294960 | 0.362950 | +0.067990 | 81.27% |
+| MoE | 2.129764 | 2.484064 | +0.354300 | 85.74% |
+| Head | 0.417804 | 0.519347 | +0.101543 | 80.45% |
+| Isolated sampling | 0.000000 | 0.040224 | +0.040224 | — |
+| Unassigned difference | 0.000000 | -0.013262 | -0.013262 | — |
+| Uninterrupted | 5.682325 | 8.451000 | +2.768675 | 67.24% |
+
 ## 1797641474-c1d47e40fd
 
 FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
@@ -463,31 +495,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 00:47:14 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1339 completed attempts, including 145 nonzero exits. See entries [1–800](device_jobs.csv), 801–1339 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 01:08:57 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1359 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1359 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,130.9472 API-equivalent · 3,939,748,763 tokens
+$2,164.2283 API-equivalent · 4,002,765,512 tokens
 
-23.5910 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+23.9529 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3929792041 | 3894526346 | 0 | 7260383 | 3937052424 | 2130.3514 | 118.6010 |
+| gpt-6.3-astra | 3992701900 | 3956930740 | 0 | 7367273 | 4000069173 | 2163.6325 | 120.3419 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
+| Total (elapsed) | 3995379459 | 3959534472 | 0 | 7386053 | 4002765512 | 2164.2283 | 23.9529 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1623115356 | 1609597332 | 0 | 2460088 | 1625575444 | 850.3866 | 23.5910 |
+| main | 1654741180 | 1640996741 | 0 | 2502778 | 1657243958 | 866.4653 | 23.9529 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 888247934 | 879974819 | 0 | 1900795 | 890148729 | 494.2066 | 23.4412 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 898881426 | 890555048 | 0 | 1919278 | 900800704 | 499.6042 | 23.7442 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 65161202 | 64432640 | 0 | 156602 | 65317804 | 37.8656 | 1.5221 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 46348248 | 45681187 | 0 | 122771 | 46471019 | 28.5198 | 1.0810 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.5649 |
-| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 81700791 | 80772172 | 0 | 191460 | 81892251 | 47.3962 | 1.8910 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 50459202 | 49766411 | 0 | 133630 | 50592832 | 30.7941 | 1.4317 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.9214 |
+| Total (elapsed) | 3995379459 | 3959534472 | 0 | 7386053 | 4002765512 | 2164.2283 | 23.9529 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1160,8 +1192,20 @@ $2,130.9472 API-equivalent · 3,939,748,763 tokens
 | Qualify paired 1M scan with retained metadata and full profiles | 3935156 | 3914674 | 0 | 6748 | 3941904 | 1.9996 | 0.0148 |
 | Check GDP heartbeat overlap and diagnose retained-pair replay | 5021217 | 4999342 | 0 | 5231 | 5026448 | 2.3840 | 0.0127 |
 | Move shared expert reads onto the second NoC at T4096 | 1852058 | 1840576 | 0 | 2820 | 1854878 | 0.9409 | 0.0080 |
-| Verify worker settings from recorded runs against release profiles | 5666030 | 5636572 | 0 | 8454 | 5674484 | 2.8285 | 0.0256 |
-| Total (elapsed) | 3932469600 | 3897130078 | 0 | 7279163 | 3939748763 | 2130.9472 | 23.5910 |
+| Verify worker settings from recorded runs against release profiles | 6507012 | 6471632 | 0 | 9776 | 6516788 | 3.2627 | 0.0299 |
+| Profile release decode across batches after watchdog recovery | 9307674 | 9210631 | 0 | 13430 | 9321104 | 4.9978 | 0.0398 |
+| Connect exact short prompt and split B16 schedules to the launcher | 5898270 | 5854117 | 0 | 11698 | 5909968 | 3.1628 | 0.0421 |
+| Recover 26 KiB of L1 for dispatch from nonoverlapping decode buffers | 6540904 | 6508850 | 0 | 9829 | 6550733 | 3.2531 | 0.0387 |
+| Time direct activation delivery and earlier shortcut waves | 4434158 | 4411413 | 0 | 4346 | 4438504 | 2.1204 | 0.0153 |
+| Verify B1 dispatch recovery and T128 lag release | 4138869 | 4124325 | 0 | 4351 | 4143220 | 1.9401 | 0.0175 |
+| Verify packed 149 KiB capacity and update T128 schedules | 3489121 | 3438723 | 0 | 5962 | 3495083 | 2.0172 | 0.0417 |
+| Combine B16 routing and earlier exchange, check long attention interference | 1844145 | 1819454 | 0 | 3391 | 1847536 | 1.0609 | 0.0144 |
+| Integrate T4096 shared memory schedules, rerun six-worker DSA | 1799125 | 1778258 | 0 | 4361 | 1803486 | 1.0527 | 0.0181 |
+| Benchmark GDP cadence and million-profile accuracy | 5909352 | 5848448 | 0 | 13795 | 5923147 | 3.3784 | 0.0299 |
+| Pair GDP transport schedules across 32 layers and compare recurrent states | 8279277 | 8215791 | 0 | 16191 | 8295468 | 4.4418 | 0.0374 |
+| Stage next GDP weights in shared expert workers and verify reader trials | 4801370 | 4776407 | 0 | 7747 | 4809117 | 2.4201 | 0.0237 |
+| Validate B1 GDP staging and expert panel trials | 5626612 | 5582917 | 0 | 10467 | 5637079 | 3.0014 | 0.0389 |
+| Total (elapsed) | 3995379459 | 3959534472 | 0 | 7386053 | 4002765512 | 2164.2283 | 23.9529 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -2196,3 +2240,14 @@ B1 shared staging setup .05 h including 271+7 CPU tests.
 Validated all 64 stripe and depth combinations, both packet sizes
 and column rotation. Keep only if results and timings hold. Board
 comparison budget .05 h. The delay governs contention only.
+
+01:09 UTC. 1797642476 55abe130c9 61 s at 149 KiB with lag on
+T128 and reuse_mixed. 33152 B minimum margin, 0 mismatches in
+1920 concurrent rows. Use 149 KiB, enable sharing when capacity
+is 16. CPU configuration and checks .015 h planned.
+
+01:09 UTC. Profile change .006 h, 271+7 CPU tests. 1797642538
+50b7941d71, 14 s. T128 channel controls 20 exact. Full64-late2
+1684/1043 µs on L5/27 vs full64-one 1692/1069, inherited lag
+1801/1142. Inspect integrated channels and retest the leading
+explicit assignment if it wins on production residuals.
