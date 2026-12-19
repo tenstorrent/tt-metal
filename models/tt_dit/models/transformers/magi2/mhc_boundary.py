@@ -13,7 +13,8 @@ with the same arithmetic in the same order (bit-identical), the new streams read
 The statistics and the norm's sum of squares need whole rows, while a core holds a column chunk of a row tile:
 core (q, j) owns chunk q of the row tiles of group j, and each row's leader core (rotating over the group) gathers
 the group's partials / pre-mix tiles through L1, sums them in the separate ops' order and sends the row's h_pre and
-rs back. The cores run the stages of several rows at once (compute_mhc_boundary.cpp); semaphores count arrivals.
+rs back; it also reads the row's compact coefficient tiles from DRAM once (an iteration ahead) and sends them to the
+group. The cores run the stages of several rows at once (compute_mhc_boundary.cpp); semaphores count arrivals.
 The mixes run as SFPI passes from compact coefficient tiles (per row tile: h_res rows 0..3 and h_post, element (t, c)
 = coefficient 2 (c / 16) + c % 2 of row t): `mhc_compact` makes them from h_res / hp, or the previous boundary
 (h_post) and `mhc_sinkhorn` (h_res) do, which normalises the logits afterwards (mhc_mix_sk's Sinkhorn kernels on every
@@ -33,7 +34,8 @@ F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 (CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI, CB_SN, CB_SEL, CB_SKEEP, CB_GP, CB_CC, CB_FIN, CB_CRS, CB_HP, CB_HR, CB_HPRE,
  CB_PCOL, CB_OUT2, _CB_UNUSED2, CB_XKEEP, CB_XSEND, CB_GX, CB_SS, CB_RB, CB_RSOUT, CB_RS, CB_W, CB_FLAG, CB_MRAW,
  CB_PART, CB_OUTN) = range(30)  # fmt: skip
-SEM_GP, SEM_GX, SEM_HP, SEM_RS = 0, 1, 2, 5  # SEM_HP / SEM_RS: 3 each
+SEM_GP, SEM_GX, SEM_HP, SEM_RS, SEM_COL = 0, 1, 2, 5, 8  # SEM_HP / SEM_RS: 3 each, SEM_COL: COL_SLOTS
+COL_SLOTS = 4  # CB_COL rows: a row's slot is overwritten 4 rows later (reader_mhc_boundary.cpp, at least 4)
 CB_SK_IN_MM, CB_SK_IN_CP, CB_SK_K, CB_SK_A_MM, CB_SK_A_CP, CB_SK_OUT = range(30, 36)  # mhc_boundary(sk=...)
 MIN_GROUP = 4  # a leader's receive buffers are reused after NQ rows; the group cores run at most 3 rows apart
 
@@ -136,8 +138,8 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     M > 1 masks) or None;
     inv_dim / eps: the pre-norm's; post_off: h_post's columns in hp.
     Returns (s' bf16 like s, hp [1, 1, R, W] bf16 (h_pre | h_post; W = 2 n + n n with M blocks), hr [1, 1, R, 32]
-    fp32 (the Sinkhorn logits), x [1, 1, R, C] bf16 (the next sublayer's normed input), hc' (the next boundary's compact coefficients: h_post
-    written here, the h_res tiles by mhc_sinkhorn(hr, sk, hc')).
+    fp32 (the Sinkhorn logits), x [1, 1, R, C] bf16 (the next sublayer's normed input), hc' (the next boundary's
+    compact coefficients: h_post written here, the h_res tiles by mhc_sinkhorn(hr, sk, hc')).
     sk (the next sublayer's ops_magi2.MHCSinkhorn): the Sinkhorn inside this op instead, on each row's leader core,
     its steps spread over the leader's next iterations (compute_mhc_boundary.cpp MHC_B_SK, mhc_sinkhorn's arithmetic):
     the third output is h_res bf16 [1, 1, R, 16] (as mhc_sinkhorn(hr, sk)), hc' complete, the logits not written."""
@@ -195,8 +197,8 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         wd = [("MHC_GRID_Y", str(grid.y))] + ([("MHC_B_SK", "1")] if sk is not None else [])
         bf = lambda index, tiles: _cb(index, tiles, ttnn.bfloat16, BF16_TILE, cores)  # noqa: E731
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
-        cbs = [bf(CB_X, 2 * cc * n), bf(CB_Y, 2 * cc), bf(CB_RAW, 2), bf(CB_COL, 2 * (n + 1)), f32(CB_PHI, kc * wt),
-               bf(CB_SN, kc), bf(CB_SKEEP, 3 * kc), f32(CB_GP, nq * u), f32(CB_CC, COEF_CONSTS), f32(CB_FIN, 2),
+        cbs = [bf(CB_X, 2 * cc * n), bf(CB_Y, 2 * cc), bf(CB_RAW, 2), bf(CB_COL, COL_SLOTS * (n + 1)),
+               f32(CB_PHI, kc * wt), bf(CB_SN, kc), bf(CB_SKEEP, 3 * kc), f32(CB_GP, nq * u), f32(CB_CC, COEF_CONSTS), f32(CB_FIN, 2),
                f32(CB_CRS, 2), bf(CB_HP, 2), f32(CB_HR, 2), bf(CB_HPRE, 3), bf(CB_PCOL, 2), bf(CB_OUT2, 2 * n * cc),
                bf(CB_XKEEP, 3 * cc), bf(CB_XSEND, 2 * cc), bf(CB_GX, ct), f32(CB_SS, 1), f32(CB_RB, 1),
                f32(CB_RSOUT, 1), f32(CB_RS, 3), f32(CB_W, 2 * cc), _cb(CB_FLAG, 2, ttnn.uint32, 32, cores),
@@ -206,7 +208,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         if sk is not None:  # the leader's Sinkhorn (two half token-tiles in flight; mhc_mix._sk_build's CBs)
             cbs += [f32(CB_SK_IN_MM, 2), f32(CB_SK_IN_CP, 2), f32(CB_SK_K, 2), f32(CB_SK_A_MM, 2),
                     f32(CB_SK_A_CP, 2), bf(CB_SK_OUT, 2)]  # fmt: skip
-        reader_ct = [CB_X, CB_Y, CB_SEL, CB_COL, CB_PHI, n, ct, cc, wt, rt, jg, 0, nq, CB_CC, COEF_CONSTS,
+        reader_ct = [CB_X, CB_Y, CB_SEL, CB_COL, CB_PHI, n, ct, cc, wt, rt, jg, SEM_COL, nq, CB_CC, COEF_CONSTS,
                      CB_GP, CB_HPRE, CB_PCOL, CB_GX, CB_RS, CB_FLAG, CB_W, CB_MRAW, max(nm, 1), rtm, int(nm > 0),
                      SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
         for t in [s, y, hc, phi, consts, wb] + (mlist if nm else [wb]):
@@ -236,7 +238,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
                 (CB_SK_IN_MM, CB_SK_IN_CP, CB_SK_A_CP) if sk is not None else ()):  # fmt: skip
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(SEM_RS + 3)]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(SEM_COL + COL_SLOTS)]
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_boundary.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
