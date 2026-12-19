@@ -150,7 +150,17 @@ kchunk vs whole: rel 1.7e-2, PCC 0.999883. Peak per chip over the start / ms per
 
 - OPEN DEFECT (>128K path): y gain 0.994 vs the fp8 golden where the whole path gives 1.0006 (bound 1e-3); a
   systematic 0.6 % shrink, not rounding. Diagnostic in progress (Kc = Lb single chunk vs chunks: selection vs combine).
-- SEL32 has no key-chunked path (asserts): with SEL32 on, Lb > 128K needs KCHUNK=0.
+- SEL32 has no key-chunked path: past 128K keys the chunked path keeps the bf16 selection (known limit, 601c076fbdf).
+- stkc_diag1 (511615fe9e5, 24576+8192, Lb 32K): selections of every chunking identical to the whole path (0 elements);
+  one chunk (Kc 32768) vs whole gain 0.99981 (rel 9.9e-3), 2 chunks 0.99540, 4 chunks 0.99327: the online combine's
+  LSE weights, not the selection. test_sdpa_stats (sdpa_stats1) checks the stats convention.
+
+## L1_SMALL and variable-shape CCLs (rc_served4 defect)
+ttnn's all_gather factories create 2 global semaphores per program build (16 B per bank each, L1_SMALL) and park them
+on the cached WorkloadDescriptor: each distinct all_gather shape holds L1_SMALL for the process lifetime (24576 B per
+bank). stable._gather all-gathered [1, Lb / B, SUB, *]: one program per key bucket and cache kind; rc_served4
+(fad8742fa3f) ran out at a 83766-token SWE prompt. Fix: NEMOCHONK_MQA_GATHER_PIECES (582544b3250): pieces of 8192
+keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), concatenated. test_l1small (l1small1).
 
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
@@ -220,6 +230,10 @@ kchunk vs whole: rel 1.7e-2, PCC 0.999883. Peak per chip over the start / ms per
   the keep mask (1647 / 15768 / 34697 elements) although tau32 and the count match: ttnn.ge(sc32, tau32) in select()
   is not an exact fp32 compare (host sim: the differences sit in the crafted narrow-band rows, all keys within 2^-9;
   tf32-like operand truncation fits L 2080). Keeps a superset near tau. Decision by sel32_model1 (test_sel32_model);
+- sel32_keep1 (601c076fbdf, test_sel32_keep): the fp32 compare is exact (ge against torch's tau, broadcast or
+  repeated: 0 differences); select()'s t32 = bitcast(slice(sel32 uint32 out, col 0)) is bit-equal on 48 / 128 rows
+  only (rows with -inf / 0 / few-bit taus survive): the slice / bitcast of the uint32 tile drops mantissa bits. Fix
+  planned: the kernel writes tau32 into an fp32 [R, 1] tile directly.
   lead: if SEL32 becomes the default, the mask compare is fixed first (a mask disagreeing with the selected count is
   a defect in a default path); else it stays a known issue of the opt-in path.
 - sel32_model1 (27ee1a7a4e5, test_sel32_model, TT on vs off, teacher-forced tech_reports text to 32K): past 2048 KL
