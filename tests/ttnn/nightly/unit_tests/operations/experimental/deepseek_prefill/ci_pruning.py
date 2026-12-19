@@ -28,6 +28,3 @@ no_production_counterpart = _ci_only(lambda **params: True)
 
 # Blackhole prefill always hands the cast a tile-layout input.
 bh_row_major_input = _ci_only(lambda **params: params["is_bh"] and params["input_layout"] == ttnn.ROW_MAJOR_LAYOUT)
-
-# The routed expert is always fed a row-major activation in production.
-tiled_x_input = _ci_only(lambda **params: not params["x_row_major"])
