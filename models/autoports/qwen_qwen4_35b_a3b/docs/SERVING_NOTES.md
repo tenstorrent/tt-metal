@@ -987,3 +987,21 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   burst 608 tok/s, 0 preemptions, all coherent; L1 margin 15.7 KB throughout. gpqa198 started 04:46:17Z (held to 04:46Z, budget rule),
   concurrency 32, card sampling (T 1.0, top_p 0.95, top_k 20, min_p 0, presence 0, reasoning_effort high), `--max-tokens 0`
   (server fills the context: cap = 262144 - prompt), out runs/gpqa198_9374bd2b5c1.
+
+### 7.16 gpqa198 on 9374bd2b5c1 (final2, 04:46:17-07:02:42Z)
+- Root / env / buckets as 7.15; concurrency 32; card sampling; `--max-tokens 0` (cap 262144 - prompt). runs/gpqa198_9374bd2b5c1.
+- **Score 87.9% (174/198), 95% Wilson 82.6-91.7** (card: 86.9, setup differences in evals/README). By level: hard graduate 81.7%
+  (67/82), hard undergraduate 95.2% (59/62), easy undergraduate 88.5% (46/52), post-graduate 1/1, unrated 1/1. By domain: physics
+  95.3% (82/86), chemistry 82.8% (77/93), biology 78.9% (15/19).
+- Finish: 198 stop, 0 request errors, 0 unparsable, 0 cap hits (max 184,674 completion tokens). scan_replies: no flags.
+  long_answers: 8 replies >= 65,536 tokens (184,674 / 180,446 / 151,978 / 137,427 / 92,447 / 91,899 / 88,007 / 65,722; 4 correct),
+  all with a varied tail (distinct 8-gram share 0.98-1.00) ending in a normal "Answer: X": no loops.
+- Time: wall 8185 s (2.27 h). 2,043,540 completion tokens = 250 tok/s average (about 700 tok/s while 32 ran, the first ~30 min).
+  Decode device-sampled 272,303 steps, host-sampled 0. Median answer 1,283 tokens, p90 27,016.
+- Preemptions: 50 (KV pool 395,264 tokens; 4-5 answers past 57-100K filled it). Prefix-cache hits 0 (no shared prefixes; preempted
+  requests' blocks were evicted before they resumed). Adapter prefill 1,319,852 tokens in 819 s; new prompt tokens (vLLM uncached,
+  including the pre-checks) 68,184, so recompute was about 1.25M tokens (95% of prefill) and about 780 s of device time (~9.5% of wall).
+- Which requests were preempted: from the adapter's decode-switch position lists (sampled only at batch changes, so approximate),
+  42 resumptions at positions 2,042-172,192; all at > 2K belong to the 25 answers longer than 20K tokens. Those score 15/25 (60%) vs
+  159/173 (91.9%) for the rest, but length tracks difficulty (hard graduate: 8/17 long vs 59/65 short), so this does not separate a
+  preemption effect; recompute re-prefills the same tokens (prefill path, KL-bounded vs decode-built KV).
