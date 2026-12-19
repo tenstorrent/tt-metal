@@ -9,6 +9,9 @@
 #include <riscv_vector.h>
 #endif
 
+#if defined(INK_MOE_SEPARATE_LOW) && !defined(INK_MOE_WEIGHT_MASK)
+#error "Separate low terms require sparse weight masks"
+#endif
 #ifdef INK_MOE_MASK_BATCH
 namespace ckernel {
 // matmul_block_k keeps the RHS stationary. Here each group of
@@ -222,28 +225,70 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     if (!offset) {
         first = DataflowBuffer(W).get_tile_address(w);
     }
-    split.reserve_back(8 * Columns);
+#ifdef INK_MOE_SEPARATE_LOW
+#ifdef INK_MOE_MASK_LOW
+#error "Separate low terms require high-only masks"
+#endif
+    constexpr unsigned high = 8 * Columns;
+    constexpr unsigned low = high + 1;
+    // The original CB60 allocation has three groups of eight in
+    // decode. Use two groups of twelve instead. Prefill uses two
+    // groups of twenty. Each slot keeps its unused faces zero.
+    constexpr unsigned pages = high + 4;
+    [[maybe_unused]] static uint32_t input;
+    if (!offset) {
+        input = DataflowBuffer(X).get_tile_address(x);
+    }
+#else
+    constexpr unsigned pages = 8 * Columns;
+#endif
+    split.reserve_back(pages);
 #ifdef TRISC_PACK
     weight_masks<Columns>(
         reinterpret_cast<const uint32_t*>(first + 2048 * offset),
         reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
+#ifdef INK_MOE_SEPARATE_LOW
+    auto* faces = reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4);
+    const auto* src = reinterpret_cast<const uint32_t*>(input + 2048 * (offset / Columns));
+    for (unsigned i = 0; i < 256; i += 32) {
+        auto a = __riscv_vle32_v_u32m8(src + i, 32);
+        auto b = __riscv_vle32_v_u32m8(src + 256 + i, 32);
+        __riscv_vse32_v_u32m8(faces + high * 512 + i, a, 32);
+        __riscv_vse32_v_u32m8(faces + low * 512 + 256 + i, b, 32);
+    }
 #endif
-    split.push_back(8 * Columns);
-    split.wait_front(8 * Columns);
+#endif
+    split.push_back(pages);
+    split.wait_front(pages);
+#ifdef INK_MOE_SEPARATE_LOW
+    // Preserve the original high-only mask arithmetic. One unmasked
+    // product contributes to the low faces and the other eight update
+    // only the high faces, in the same order as the input masks.
+    matmul_block<true>(60, W, low, w, dst, 0, Columns, 1, 1);
 #ifdef INK_MOE_MASK_BATCH
+    masked_block<60, Columns>(high, dst);
+#else
+    for (unsigned k = 0; k < 8; ++k) {
+        matmul_block<true>(60, 60, high, k * Columns, dst, 0, Columns, 1, 1);
+    }
+#endif
+#elif defined(INK_MOE_MASK_BATCH)
     masked_block<X, Columns>(x, dst);
 #else
     for (unsigned k = 0; k < 8; ++k) {
         matmul_block<true>(X, 60, x, k * Columns, dst, 0, Columns, 1, 1);
     }
 #endif
-    split.pop_front(8 * Columns);
+    split.pop_front(pages);
 }
 #endif
 
 template <uint32_t X, uint32_t W, uint32_t Columns = 1>
 inline void init_precise() {
-#ifdef INK_MOE_WEIGHT_MASK
+#ifdef INK_MOE_SEPARATE_LOW
+    reconfig_data_format<SrcOrder::Reverse>(60, W);
+    matmul_block_init<true>(60, W, 0, Columns, 1, 1);
+#elif defined(INK_MOE_WEIGHT_MASK)
     reconfig_data_format<SrcOrder::Reverse>(X, 60);
     matmul_block_init<true>(X, 60, 0, Columns, 1, 1);
 #else

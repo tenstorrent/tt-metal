@@ -117,6 +117,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:35 | Load four adjacent rows together in each PACK load | 0.07 | 0.037 | 9,000 emulated ring slots passed. Native compiler required constant group extraction indices. Disabled instructions match all ten baselines. |
 | 00:48 | d3f0c39c41 W2 snapshots | 0.02 | 0.0064 | SUM=1,2 failed in the first running sum. Direct per-expert dots 0.47–1.36 ppm. SUM=0,3 controls passed. |
 | 00:49 | Explicit initial down accumulator | 0.07 | 0.043 | Five native builds pass and disabled instructions match. Check all snapshots, including each expert and intermediate sum. |
+| 00:52 | Preserve unmasked low products with sparse RHS | 0.12 | 0.034 | Verified 6,000 ring slots and each high and low product on host. Five RISC builds passed narrow and wide and ten disabled streams matched. |
 
 ### Device results on 8f3296e606b
 
@@ -700,3 +701,9 @@ The 22.45 ms duration at 2048 rows is 2.74 times the 8.2 ms matrix floor. INK_MO
 d3f0c39c41 validated exact route ordering and isolated the grouped-W2 corruption. For B1 visit 0, the up projection and weighted activation were within 2.24 ppm, and the route tiles agreed exactly in every mode. With SUM=1, the first expert dot in destination 2 was within 0.58 ppm. The first cumulative result in destination 0 was already off by 9.93 times the reference norm. With SUM=2 the corresponding errors were 0.57 ppm and 184,740 times the reference norm. In each case subsequent expert dots were accurate and the absolute error persisted across the accumulation. Ordinary W2 delivered 2.075 ppm with ungrouped W13 and 1.950 ppm with W13 quarters.
 
 On the first wave, destination 0 had received neither matrix work nor explicit data when the SFPU addition read it. An initial design routed the first expert directly into destination 0. The simpler tested build initializes CB49 with a real FP32 zero and loads the same accumulator tile as in every subsequent wave. This adds one 4 KiB write and one read per worker in grouped W2 only, about 0.19 µs at a 32-byte/cycle endpoint. Narrow and wide then both load the prior explicitly before each expert.
+
+### Separate low products
+
+For the high-only arithmetic, combine eight RHS masks with a ninth unmasked product on the low faces. Every K step still generates one low contribution and the same ordered high contributions. This is a distinct numerical control from masking both terms and from grouping sparse token rows. Use SEPARATE_LOW with WEIGHT_MASK, CACHE and AHEAD in the decoder. Use --separate-low with --weight-mask and TMXACDO89 in grouped prefill. Both require ordinary low terms and leave MASK_LOW absent.
+
+The high and low halves are copied once into separate zero-padded tiles. The 24-page decode ring holds two 12-page slots. Paired prefill uses two 20-page slots, adding 16 KiB per worker compared with ordinary weight masks. Full decode wave math rises from 81.92 to 92.16 µs. The paired 2048-row matrix floor increases from 8.2 to 9.2 ms. The X split traffic adds 0.44 MB of writes per B16 wave and 22.0 MB per 2048-row visit per worker at the previous 10,746-tile estimate.

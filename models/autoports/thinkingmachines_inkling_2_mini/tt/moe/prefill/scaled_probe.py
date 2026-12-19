@@ -216,6 +216,7 @@ def check(
     expert_sum=0,
     mask_low=False,
     weight_mask=False,
+    separate_low=False,
     mask_batch=False,
     wide_load=False,
     mask_bench=False,
@@ -332,6 +333,7 @@ def check(
                             expert_sum=expert_sum,
                             mask_low=mask_low,
                             weight_mask=weight_mask,
+                            separate_low=separate_low,
                             mask_batch=mask_batch,
                             wide_load=wide_load,
                             signed_w13=signed_w13,
@@ -375,6 +377,7 @@ def check(
                     expert_sum=expert_sum,
                     mask_low=mask_low,
                     weight_mask=weight_mask,
+                    separate_low=separate_low,
                     mask_batch=mask_batch,
                     wide_load=wide_load,
                     signed_w13=signed_w13,
@@ -442,6 +445,7 @@ def main():
     ap.add_argument("--route-sum", action="store_true")
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
+    ap.add_argument("--separate-low", action="store_true")
     ap.add_argument("--mask-batch", action="store_true")
     ap.add_argument("--wide-load", action="store_true")
     ap.add_argument("--mask-bench", action="store_true")
@@ -501,6 +505,7 @@ def main():
                 args.expert_sum,
                 args.mask_low,
                 args.weight_mask,
+                args.separate_low,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,
