@@ -1,4 +1,4 @@
-STATUS: current item: RC served job held: DRAM OOM in server warm-up at RC defaults (served_diag3: _mqa_prefill_stable temporaries, 96 MB with 29 MB/bank free); fix by the MQA prefill agent, then a server warm-up check | started 2026-12-19T08:00Z | next: rc_served (API, bench, gpqa198, swe100 at B=16) | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served (API tests, bench, gpqa198, swe100 at B=16, WORKERS=16) at RC commit 02944439a60 (decode as 9b84ca68c38; prefill: + stable-path row cap 32M; KV pool from a DRAM budget, 8208 blocks) | started 2026-12-19T08:33Z | next: fix what the evals find; inactive-row A/B; key-chunked long prefill default; reserve from measured peaks; served re-captures | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -295,6 +295,18 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   reset forced before the next job; stcap_t1 and served_mem requeued by the lead; MQA-prefill and framework agents
   relaunched (the others after the RC served job). New rules: a host-RAM monitor (runs/nemochonk-claude/memmon.log,
   every 10 s); agents run host-side Python under systemd-run --scope -p MemoryMax=24G, one at a time.
+- 08:24Z stcap_t1 failed on its own check: per-chip partials move between chips when R changes; the predicted counts of
+  moved-row elements equal the observed differences exactly. Corrected check (73a136faa9c, the model output = chip sum
+  plus owned-row partials, bit-identical) in stcap_t2: PASS at 8M and 32M on all 5 cases. Warm ms per layer uncapped /
+  8M / 32M: 59392+6144 79.4/151.6/96.6, 57344+8192 109.6/201.1/127.2, 40000+5000 55.9/61.9/55.9, 16397+3000 20.0/22.5/
+  19.9. Default 32M (02944439a60; 64M is unmeasured and served_diag3 died at 48M with less headroom).
+- 08:28Z served_mem (60abb7a, cap 8M): rc=0, ready in 270 s; per chip free GiB: after weights 5.930, pool + GDP state
+  3.304, snapshots 2.880 (startup reserve check here: pass vs 1.2), warm-up prefill 2.555, decode traces 1.063 (traces
+  1.49 GiB), after the 128/128 request 1.061 (TTFT 145 ms, 5.91 ms/token). Known limit: the serving headroom (1.06 GiB)
+  is below the 1.2 GiB reserve because the check runs before the traces; to fix after the RC (reserve = measured
+  prefill peak x 1.15, checked after traces). Per-op peaks were not measured (ttnn fast runtime mode skips post-op
+  hooks; fixed bfd4af40096). Host RAM: session unit peak 57 GB during the server's load and warm-up.
+- 08:33Z rc_served queued and started at 02944439a60 (NEMOCHONK_STEP_LOG on for compile / re-capture counts).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
