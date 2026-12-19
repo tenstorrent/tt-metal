@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Second trace of each aligned prompt chunk. It never enters the timed token path."""
 
+import json
 from collections import Counter
 from time import perf_counter
 
@@ -11,7 +12,7 @@ from ..tt.roofline import VISITS, fpu_s, prefill_macs
 from ..tt.wide.bounds import stage_bounds
 
 
-def intervals(clock, labels):
+def intervals(clock, labels, *, detail=None):
     """Difference each chip's 32-bit clock independently. A single op must take <3.18 s."""
     if tuple(clock.shape) != (4, len(labels), 8) or len(labels) < 2 or labels[0] != "begin":
         raise ValueError("Expected four traces, each starting with a begin record")
@@ -26,10 +27,39 @@ def intervals(clock, labels):
     delta = (t.diff(dim=1) % 2**32).double() / 1.35e6
     if not (delta > 0).all() or delta.max() > 3000:
         raise ValueError("Missing or ambiguous clock boundary")
+    high, check = (clock.long()[:, :, 3:5] & 0xFFFFFFFF).unbind(-1)
+    if not (check == (high ^ t ^ index ^ 0x4FA719CB)).all():
+        raise ValueError("Incomplete full-width timestamps")
+    wall = (high << 32) | t
+    if not torch.equal(wall.diff(dim=1), t.diff(dim=1) % 2**32):
+        raise ValueError("Clock span exceeds one low-word epoch")
+    if detail is not None:
+        detail.extend(delta.mean(0).tolist())
     parts = Counter()
     for name, ms in zip(labels[1:], delta.mean(0).tolist(), strict=True):
         parts[name] += ms
     return parts, float((delta.sum(1).max() - delta.sum(1).min()).item())
+
+
+def bank_times(labels, visits, durations):
+    """Sum stage clocks by six-visit bank, preserving the two attention types."""
+    if len(labels) != len(visits) or len(durations) + 1 != len(labels):
+        raise ValueError("A stage or visit is missing")
+    result = [Counter() for _ in range(len(VISITS) // 6)]
+    seen = set()
+    for label, visit, ms in zip(labels[1:], visits[1:], durations, strict=True):
+        if visit == -1 and label in ("marker", "other"):
+            continue
+        if not 0 <= visit < len(VISITS) or (visit, label) in seen:
+            raise ValueError("Invalid visit or repeated stage")
+        seen.add((visit, label))
+        if label == "attention":
+            label = "global" if VISITS[visit] % 6 == 5 else "sliding"
+        result[visit // 6][label] += ms
+    expected = {(v, key) for key in set(labels) - {"begin", "marker", "other"} for v in range(len(VISITS))}
+    if seen != expected or not seen:
+        raise ValueError("Different stage coverage across visits")
+    return [{name: round(ms, 6) for name, ms in bank.items()} for bank in result]
 
 
 class ChunkTrace:
@@ -49,6 +79,7 @@ class ChunkTrace:
         self.records = allocate_records(self.mesh, self.width)
         self.logits = prompt.net.tail.allocate(1, LOCAL)
         self.labels = []
+        self.visits = []
         self.handle = None
         self.clock = ttnn.allocate_tensor_on_device(
             ttnn.Shape([512, 8]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -64,11 +95,13 @@ class ChunkTrace:
             # In-place update of one row, preserving the earlier timestamps.
             ttnn.generic_op([self.clock, self.clock], d)
             self.labels.append(name)
+            self.visits.append(visit)
 
         self.mark = mark
 
     def run(self):
         self.labels.clear()
+        self.visits.clear()
         self.mark(-1, "begin")
         self.mark(-1, "marker")
         self.prompt.run(project_last=False, exact=True, records=self.records, on_stage=self.mark)
@@ -107,7 +140,12 @@ class ChunkTrace:
         stamps = torch.stack(
             [ttnn.to_torch(t)[: len(self.labels)].view(torch.int32) for t in ttnn.get_device_tensors(self.clock)]
         )
-        parts, spread = intervals(stamps, self.labels)
+        detail = []
+        parts, spread = intervals(stamps, self.labels, detail=detail)
+        banks = bank_times(self.labels, self.visits, detail)
+        bank_total = sum(sum(group.values()) for group in banks)
+        assert abs(bank_total - (parts.total() - parts["marker"] - parts["other"])) < 0.0001
+        print("bank_ms", start, n, json.dumps(banks), flush=True)
         marker = parts.pop("marker")
         routes = read_records(self.records, n)
         unions = [layer.unique().numel() for layer in routes]
