@@ -990,6 +990,38 @@ Mm2dProgram build_mm2d_program(
             perm_def.emplace_back("AMM_RM_NOROT", "1");
         }
     }
+    // NAT19 row assembly (amm_rm.h block_gather; DESIGN.md 2.82): a DRAM row-major output's rows assembled across each block
+    // row's nbx cores and written whole by the row's owner (d % nbx). Its CB: 2 slots of ceil(32 / nbx) rows, at most
+    // RMG_MAX_L1 (else each core writes its segments); debug hook RM_GATHER=0: off (A / B), RM_GPLANT=1: the race test's
+    // plant (owners write without waiting)
+    constexpr uint32_t CB_RMG = 12, SEM_RMG_FULL = 4, SEM_RMG_FREE = 5, RMG_MAX_L1 = 64 * 1024;
+    const uint32_t rmg_k = (32 + nbx - 1) / nbx;
+    const bool rmg = rm && !io.out_l1 && nbx > 1 && 2 * rmg_k * io.out_rowb <= RMG_MAX_L1 &&
+                     debug::get_or("RM_GATHER", "1") != "0";
+    if (rmg) {
+        std::string cx = "{", cy = "{";
+        for (uint32_t i = 0; i < nby; ++i) {
+            for (uint32_t j = 0; j < nbx; ++j) {
+                const Core c = P(j, i);
+                const auto v = noc0(c.first, c.second);
+                cx += std::to_string(v[0]) + ",";
+                cy += std::to_string(v[1]) + ",";
+            }
+        }
+        cx.back() = '}';
+        cy.back() = '}';
+        perm_def.emplace_back("AMM_RMG", "1");
+        perm_def.emplace_back("AMM_RMG_N", std::to_string(nbx) + "u");
+        perm_def.emplace_back("AMM_RMG_K", std::to_string(rmg_k) + "u");
+        perm_def.emplace_back("AMM_RMG_CB", std::to_string(CB_RMG));
+        perm_def.emplace_back("AMM_RMG_SEM_FULL", std::to_string(SEM_RMG_FULL));
+        perm_def.emplace_back("AMM_RMG_SEM_FREE", std::to_string(SEM_RMG_FREE));
+        perm_def.emplace_back("AMM_RMG_CX", cx);
+        perm_def.emplace_back("AMM_RMG_CY", cy);
+        if (debug::get_or("RM_GPLANT", "") == "1") {
+            perm_def.emplace_back("AMM_RMG_PLANT", "1");
+        }
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
@@ -1360,6 +1392,9 @@ Mm2dProgram build_mm2d_program(
                         std::nullopt, tile_w));
     if (rm) {  // NAT19: the row-major block (each subblock row untilized into it as it completes; never refilled)
         pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
+        if (rmg) {  // NAT19: the row assembly's two slots of rmg_k rows
+            pd.cbs.push_back(cb(2 * rmg_k * io.out_rowb, all_cores, CB_RMG, out_fmt, io.out_rowb));
+        }
     }
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
@@ -1375,7 +1410,7 @@ Mm2dProgram build_mm2d_program(
             pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
         }
     }
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < (rmg ? 6u : 4u); ++i) {  // (NAT19: 4, 5 the row assembly's full / free counts)
         SemaphoreDescriptor s;
         s.id = i;
         s.core_ranges = all_cores;

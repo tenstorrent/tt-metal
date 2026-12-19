@@ -120,9 +120,116 @@ constexpr uint32_t RMAX = 16;  // runs of consecutive output columns per block r
 // popped unwritten). valid: the block lies inside the output (a padded block of the grid is popped unwritten); its
 // columns past the output's last tile column are not written either. fence: the writer's AmmOwFence (AMM_OUT_POSTED; any
 // pointer otherwise), addr: the output's base address, vc_of(b): bank b's static write VC.
+#ifdef AMM_RMG
+// NAT19 row assembly (2D, host AMM_RMG; DESIGN.md 2.82 "Row assembly"): the AMM_RMG_N cores of a block row own the same
+// output rows, each W tiles of their columns. Per tile row, datum row d is assembled on the row's core d % N (its slot of
+// the assembly CB AMM_RMG_CB: 2 slots x AMM_RMG_K rows x AMM_RM_ROWB): every core writes its segment of each row there
+// (posted L1 writes, static VC; the posted flush, then one semaphore increment per owner on the same VC, so it lands
+// after the data: one source, one destination, one static VC), then, as owner, waits for all N increments and writes its
+// rows to DRAM whole (one request per row: the door's per-packet cost once per row, not once per core and row), flushes
+// and frees the slot at every core of the row (semaphore AMM_RMG_SEM_FREE). A slot is reused two tile rows later, after
+// every owner freed it. AMM_RMG_CX / _CY: the NoC0 coordinates of block (column j, row i)'s core at [i N + j]
+// (transposed grids included). AMM_RMG_PLANT (race-test hook): the owner writes without waiting for the contributions.
+template <typename OPage, typename Fence, typename Vc>
+FORCE_INLINE void block_gather(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_t W, uint32_t NF, bool valid,
+                               OPage opage, Fence* fence, uint32_t addr, Vc vc_of) {
+    constexpr uint32_t E = AMM_RM_E, SRC_ROW = 32 * E, GN = AMM_RMG_N, GK = AMM_RMG_K;
+    constexpr uint8_t CX[] = AMM_RMG_CX;
+    constexpr uint8_t CY[] = AMM_RMG_CY;
+    constexpr uint32_t SLOT = GK * AMM_RM_ROWB;
+    const uint32_t m0 = tile0 / NF, n0 = tile0 % NF;
+    const uint32_t bi = m0 / rows_t, bj = n0 / W;  // this core's block row and column
+    const uint32_t WV = valid ? (n0 + W <= NF ? W : (n0 < NF ? NF - n0 : 0)) : 0;
+    const uint32_t ROW_L1 = W * SRC_ROW;
+    const uint32_t buf = get_write_ptr(AMM_RMG_CB);
+    volatile tt_l1_ptr uint32_t* full_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_RMG_SEM_FULL));
+    volatile tt_l1_ptr uint32_t* free_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_RMG_SEM_FREE));
+    const uint32_t full_a = get_semaphore(AMM_RMG_SEM_FULL), free_a = get_semaphore(AMM_RMG_SEM_FREE);
+    constexpr uint32_t VCW = NOC_UNICAST_WRITE_VC;
+    for (uint32_t r = 0; r < rows_t; ++r) {
+        cb_wait_front(rm_cb, W);
+        const uint32_t l1 = get_read_ptr(rm_cb);
+        const uint32_t row0 = (m0 + r) * 32;
+        const uint32_t nv = row0 >= AMM_RM_M ? 0 : (AMM_RM_M - row0 < 32 ? AMM_RM_M - row0 : 32);
+        const uint32_t slot = buf + (r & 1) * SLOT;
+        if (r >= 2) {
+            noc_semaphore_wait_min(free_p, (r - 1) * GN);  // every owner wrote and freed tile row r - 2's slot
+        }
+        {
+#if defined(PROFILE_KERNEL)
+            DeviceZoneScopedN("O_RMG_S");
+#endif
+            // my column runs of every valid row, into the row's owner
+            for (uint32_t d = 0; d < nv && WV > 0; ++d) {
+                const uint32_t o = d % GN;
+                const uint32_t dst_l1 = slot + (d / GN) * AMM_RM_ROWB;
+                uint32_t w = 0;
+                while (w < WV) {
+                    const uint32_t col = opage(tile0 + w) % NF;
+                    uint32_t n = 1;
+                    while (w + n < WV && opage(tile0 + w + n) % NF == col + n) {
+                        ++n;
+                    }
+                    const uint32_t c0 = col * 32;
+                    if (c0 < AMM_RM_N) {
+                        const uint32_t cols = (c0 + n * 32 <= AMM_RM_N) ? n * 32 : AMM_RM_N - c0;
+                        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                            l1 + d * ROW_L1 + w * SRC_ROW, get_noc_addr(CX[bi * GN + o], CY[bi * GN + o], dst_l1 + c0 * E),
+                            cols * E, noc_index, VCW);
+                    }
+                    w += n;
+                }
+            }
+            noc_async_posted_writes_flushed();  // (the segments have left this L1: the CB row can go)
+            for (uint32_t o = 0; o < GN; ++o) {  // then each owner's count, behind the data on the same static VC
+                noc_semaphore_inc(get_noc_addr(CX[bi * GN + o], CY[bi * GN + o], full_a), 1, noc_index, VCW);
+            }
+        }
+        cb_pop_front(rm_cb, W);
+        {
+#if defined(PROFILE_KERNEL)
+            DeviceZoneScopedN("O_RMG_O");
+#endif
+#ifndef AMM_RMG_PLANT
+            noc_semaphore_wait_min(full_p, (r + 1) * GN);  // every core's segments of my rows have landed
+#endif
+            for (uint32_t d = bj; d < nv; d += GN) {  // my rows, whole
+                const uint32_t row = row0 + d;
+                const uint32_t bank = row % NUM_DRAM_BANKS;
+                const uint64_t dst = get_noc_addr_from_bank_id<true>(bank, addr + (row / NUM_DRAM_BANKS) * AMM_RM_ROWB);
+#ifdef AMM_OUT_POSTED
+                fence->write_rm(slot + (d / GN) * AMM_RM_ROWB, dst, AMM_RM_N * E, bank, vc_of(bank));
+#else
+                (void)fence;
+                noc_async_write(slot + (d / GN) * AMM_RM_ROWB, dst, AMM_RM_N * E, noc_index, vc_of(bank));
+#endif
+            }
+#ifdef AMM_OUT_POSTED
+            noc_async_posted_writes_flushed();
+#else
+            noc_async_writes_flushed();
+#endif
+            for (uint32_t s = 0; s < GN; ++s) {  // the slot is free at every core of the row
+                noc_semaphore_inc(get_noc_addr(CX[bi * GN + s], CY[bi * GN + s], free_a), 1, noc_index, VCW);
+            }
+        }
+    }
+    // (every increment to this core has arrived before the program ends: each core waits for all N of the last row's
+    // frees, so no increment is in flight when the next program starts)
+    noc_semaphore_wait_min(free_p, rows_t * GN);
+    noc_async_atomic_barrier();
+}
+#endif
+
 template <typename OPage, typename Fence, typename Vc>
 FORCE_INLINE void block(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_t W, uint32_t NF, bool valid,
                         OPage opage, Fence* fence, uint32_t addr, Vc vc_of) {
+#ifdef AMM_RMG
+    if (true) {
+        block_gather(rm_cb, tile0, rows_t, W, NF, valid, opage, fence, addr, vc_of);
+        return;
+    }
+#endif
     constexpr uint32_t E = AMM_RM_E;
     constexpr uint32_t SRC_ROW = 32 * E;  // bytes of one tile's datum row in the CB
     const uint32_t m0 = tile0 / NF;       // the block's first tile row
