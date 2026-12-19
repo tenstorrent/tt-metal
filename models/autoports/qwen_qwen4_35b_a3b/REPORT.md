@@ -75,7 +75,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 | eval | score | 95 % interval | card | notes |
 |---|---|---|---|---|
 | gpqa10 (short) | 10 / 10 | 72–100 % | — | 553 s wall |
-| deepswe-short | 0 / 2 at max-model-len 65536 (context cap) | | — | rerun at 122880 running |
+| deepswe-short | **2 / 2** at 122880 (an earlier 0/2 was the 65536 context cap) | 34–100 % | — | 1768 s wall, 74 tok/s aggregate |
 | gpqa198 (long) | pending | | 86.9 | |
 | deepswe113 (long) | pending | | 61.8 | |
 
@@ -640,3 +640,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   max-model-len 122880, buckets 1, 32) validated: time_decoder B=1 4K 11.65 ms traced / 12.02 served loop, B=32 4K
   39.64 / 36.40, B=1 at 44100 (old hang window) 12.12 / 12.46; cold warm-up 427 s; **128/128 TTFT 0.16 s, 85.1
   tok/s/user**; tokenization parity 0 mismatches; churn coherent; L1 margin 14.9 KB. deepswe-short #3 running on it.
+- 01:00Z **short eval deepswe-short: 2 / 2 resolved** (Wilson 34–100 %; root 867fed8083b, max-model-len 122880,
+  buckets 1, 32, concurrency 2, card settings; fetched-fix audit clean). Wall 1768 s (was 3695 s before the prefix
+  fix); 7.88M prompt tokens, 97.4 % cached; 130,844 output tokens = 74 tok/s aggregate; restores 121, recompute 0;
+  0 preemptions; 0 host-sampled steps. Served decode per step by context: B=1 10.9 ms (0–16K) → 12.4 ms (96K); B=32
+  16.8 → 23.6 ms (80K); host gap 4.0 ms. anko reached 122,006 tokens and its last call exceeded max-model-len (a real
+  cap hit, though it had already submitted a passing fix) → long evals at 262144 with QSA_STREAM, being validated.
