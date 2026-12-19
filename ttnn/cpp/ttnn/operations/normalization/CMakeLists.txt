@@ -19,6 +19,7 @@ file(
     groupnorm/device/kernels/*.cpp
     groupnorm/device/kernels/*.hpp
     groupnorm/device/kernels/*.h
+    groupnorm/device/kernels/*.inl
     layernorm/device/kernels/*.cpp
     layernorm/device/kernels/*.hpp
     layernorm/device/kernels/*.h
