@@ -397,7 +397,7 @@ void kernel_main() {
     const uint32_t comp_l1 = ids_l1 + S * 4;                  // comp ids of [lo - 3, hi)
     // natural ids of [lo, hi) (the history write: a DRAM write's L1 source at the page's 64 B alignment)
     const uint32_t nat_l1 = (comp_l1 + (hi - lo + 3) * 4 + 63) & ~63u;
-    const uint32_t rd_l1 = (nat_l1 + (hi - lo) * 4 + 64 + 63) & ~63u;  // 64 x 64 B token-map pages / history page
+    const uint32_t rd_l1 = (nat_l1 + (hi - lo) * 4 + 64 + 63) & ~63u;  // token-map pages / history page
     const uint32_t items = get_write_ptr(0);            // [count, pad x 3, items x 2 words]
     volatile tt_l1_ptr uint32_t* it = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(items);
     if constexpr (!DIRECT) it[0] = 0;
@@ -480,10 +480,14 @@ void kernel_main() {
                 if constexpr (!FAST) nat[d - lo] = id;
                 comp[3 + d - lo] = id;
             }
-            // ids -> compressed ids through the token map (64 B pages, 64 reads a barrier)
+            // In the fast configuration the entire map fits in one batch. Include
+            // alignment, all IDs, both scratch slices and the guard before rd_l1.
+            constexpr uint32_t batch = FAST ? Q + 3 : 64;
+            static_assert(!FAST || 64 + S * 4 + ((Q + 3) * 4 + 63) / 64 * 64 +
+                                      Q * 4 + 64 + batch * 64 <= 32768);
             const uint32_t n = 3 + end - lo;
-            for (uint32_t b0 = premapped; b0 < n; b0 += 64) {
-                const uint32_t nb = (n - b0) < 64 ? (n - b0) : 64;
+            for (uint32_t b0 = premapped; b0 < n; b0 += batch) {
+                const uint32_t nb = (n - b0) < batch ? (n - b0) : batch;
                 for (uint32_t i = 0; i < nb; ++i) {
                     const uint32_t id = comp[b0 + i];
                     if (id < VOCAB) {
@@ -539,9 +543,20 @@ void kernel_main() {
                 const uint32_t start_row = get_arg_val<uint32_t>(la + 15);
                 const uint32_t first_owner = start_row / nc;
                 const uint32_t offset = start_row - first_owner * nc;
+#if FAST
+                // Slide the three preceding tokens forward in registers.
+                uint32_t c0 = comp[2], c1 = comp[1], c2 = comp[0];
+#endif
                 for (uint32_t t = lo; t < end; ++t) {
+#if FAST
+                    const uint32_t c3 = c2;
+                    c2 = c1;
+                    c1 = c0;
+                    c0 = comp[t - lo + 3];
+#else
                     auto ids = comp + t - lo;
                     const uint32_t c0 = ids[3], c1 = ids[2], c2 = ids[1], c3 = ids[0];
+#endif
                     const bool stop0 = c0 == DEADC;
                     const bool stop1 = stop0 || c1 == DEADC;
                     const bool stop2 = stop1 || c2 == DEADC;
@@ -766,6 +781,11 @@ void kernel_main() {
 #if PIPELINE
     const uint32_t early_sem = get_arg_val<uint32_t>(a++);
 #endif
+#if FAST
+    const uint32_t count_hash = get_arg_val<uint32_t>(a++);
+#else
+    const uint32_t count_hash = n_hash;
+#endif
     const size_t hash_xy = a;
     a += n_hash;
     const uint32_t n_node = get_arg_val<uint32_t>(a++);  // fabric node of every chip (mesh << 16 | chip)
@@ -821,7 +841,7 @@ void kernel_main() {
         }
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, n_hash * (PIPELINE ? 2 : 1));
+    const bool ok = wait_min(done, count_hash * (PIPELINE ? 2 : 1));
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     // rows -> the owner chip's inbox region of this chip: entries (STAGE_BYTES windows, the row at its 16 B offset)
     // in packets of RPP, then the index words (meta) with the arrival increment; my destinations in item order
@@ -1295,8 +1315,11 @@ void kernel_main() {
             const uint32_t page = tr * TCOLS + slot * 8 + k;
             noc_async_write(tb, l ? O1.get_noc_addr(page) : O0.get_noc_addr(page), 1088);
         }
-        noc_async_write_barrier();
+        // Once the source has drained it is safe to reuse the tile buffer.
+        if constexpr (FAST) noc_async_writes_flushed();
+        else noc_async_write_barrier();
     }
+    if constexpr (FAST) noc_async_write_barrier();
 #if PARALLEL && !DIRECT
     noc_semaphore_inc(get_noc_addr(hub_xy >> 16, hub_xy & 0xFFFF, get_semaphore(2)), 1);
     noc_async_atomic_barrier();
@@ -1865,6 +1888,13 @@ class EngramLookup:
                 )
                 # hash cores (kernel 1)
                 send_xy = [_xy(mesh, send_cores[k]) for k in range(len(dirs))]
+                # One notification per (slot, layer) for each sender that reads it.
+                # Keep the union across layers since both lanes share runtime arguments.
+                if self.fast:
+                    needed = [
+                        {e[0] for d in destinations for layer in self.layers for e in self.owned(d, layer)}
+                        for destinations in assigned
+                    ]
                 lay = []
                 for layer in self.layers:
                     own = self.owned(q, layer)
@@ -1874,6 +1904,7 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 step = self.chunk // HASH_CORES
                 for k, cc in enumerate(hash_cores):
+                    notify = [xy for xy, slots in zip(send_xy, needed) if k in slots] if self.fast else send_xy
                     if self.direct:
                         lay = []
                         for layer in self.layers:
@@ -1892,9 +1923,9 @@ class EngramLookup:
                             (k + 1) * step,
                             0,
                             1,
-                            len(send_xy),
+                            len(notify),
                         ]
-                        + send_xy
+                        + notify
                         + ([1] if self.direct else [n])
                         + ([q] if self.direct else dest_sender)
                         + lay
@@ -2009,6 +2040,8 @@ class EngramLookup:
                         if self.pipeline:
                             args.append(int(ttnn.get_global_semaphore_address(self.early_sem)))
                         mine = [self.routes[d] for d in mine]
+                    if self.fast:
+                        args.append(len(needed[k]))
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
                     if fabric:
                         port = self.ports[ch][key[0]]
