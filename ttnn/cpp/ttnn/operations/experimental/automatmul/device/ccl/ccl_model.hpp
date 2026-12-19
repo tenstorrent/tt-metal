@@ -150,7 +150,7 @@ struct WorkerSeg {
     std::vector<uint32_t> dst, src;
 };
 WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d);
-// GCL multicast gather (FusedAG on a general group with the debug hook CCL_MC=1; default store-and-forward): worker (r, d)'s multicast
+// GCL multicast gather (FusedAG on a general group: lines by price, GCL7; rings under CCL_MC=1): worker (r, d)'s multicast
 // range for the first / second half of each sub-block's link packets (ring: n / 2 and n / 2 - 1 forward, the other way
 // backward; line: the hops to the end), its ready range, and its sources (ranks by distance upstream; on a ring the
 // farthest sends half)
