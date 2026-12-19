@@ -363,3 +363,5 @@ def test_kind_gate(monkeypatch, T, owner):
     assert K.kind_ok(T, owner) == (T <= 8 or (T <= 12 and not owner))
     monkeypatch.setenv("DSV41_KF_ATTN_QKS_GATE", "all")
     assert K.kind_ok(T, owner)
+    monkeypatch.setenv("DSV41_KF_ATTN_QKS_GATE", "r16")
+    assert K.kind_ok(T, owner) == (T <= 8 or (T <= 16 and not owner))

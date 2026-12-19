@@ -260,9 +260,13 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
 def kind_ok(T, owner):
     """DSV41_KF_ATTN_QKS_GATE (default 'kind'): the fused program wins at T <= 8 on every layer and at T = 12 on layers that write no latent
     (window / compressed readers); at T = 12 / 16 owner layers run the KV step on half the split and lose, T = 16 readers gain < 1 us
-    [M kf_attn runs/one_qks_s2]. 'all' = every T the layout fits."""
-    if os.environ.get("DSV41_KF_ATTN_QKS_GATE", "kind") == "all":
+    [M kf_attn runs/one_qks_s2]. 'all' = every T the layout fits; 'r16' = as 'kind' plus the T = 16 readers (B=16 k=3).
+    """
+    gate = os.environ.get("DSV41_KF_ATTN_QKS_GATE", "kind")
+    if gate == "all":
         return True
+    if gate == "r16":
+        return T <= 8 or (T <= 16 and not owner)
     return T <= 8 or (T <= 12 and not owner)
 
 
