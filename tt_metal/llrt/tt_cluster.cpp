@@ -872,6 +872,9 @@ uint32_t Cluster::get_arc_timer_heartbeat(const ChipId& chip_id) const {
     }
 
     auto* fw = tt_device->get_firmware_info_provider();
+    if (fw == nullptr) {
+        return 0;
+    }
 
     const std::optional<uint32_t> heartbeat = fw->get_heartbeat();
     return heartbeat.value_or(0);
