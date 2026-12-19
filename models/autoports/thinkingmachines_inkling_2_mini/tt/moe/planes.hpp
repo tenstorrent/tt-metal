@@ -77,11 +77,19 @@ ALWI void masked_block(unsigned input, unsigned dst, uint32_t call_line = __buil
 namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
 
+#ifdef INK_MOE_ORDER_PAIR
+// Leave the local QKV and controller ring on CB60 at 24 pages.
+// Ordered mask pairs instead use the retired 32 pages of CB22.
+constexpr unsigned mask_cb = 56;
+#else
+constexpr unsigned mask_cb = 60;
+#endif
+
 #if defined(INK_MOE_CACHE) || defined(INK_MOE_FOLD_SPARSE)
 template <uint32_t Pages>
 inline void clear_masks() {
     static_assert(Pages % 8 == 0);
-    DataflowBuffer split(60);
+    DataflowBuffer split(mask_cb);
     split.reserve_back(Pages);
 #ifdef TRISC_PACK
     auto* dst = reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4);
@@ -234,7 +242,7 @@ constexpr unsigned mask_stride =
 #endif
 
 #ifdef TRISC_PACK
-// CB60 was cleared once. Its nonzero rows always follow the same
+// The mask ring was cleared once. Its nonzero rows always follow the same
 // pattern. Refresh exactly 2 KiB for each 16 KiB of sparse tiles.
 template <unsigned Columns>
 __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
@@ -279,7 +287,7 @@ __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, ui
 // its first address. PACK can read the remainder while MATH runs.
 template <uint32_t X, uint32_t W, uint32_t Columns>
 inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
-    DataflowBuffer split(60);
+    DataflowBuffer split(mask_cb);
     constexpr unsigned slab = Columns * (X == 0 ? 8 : 9);
     const unsigned offset = w % slab;
     [[maybe_unused]] static uint32_t first;
@@ -347,9 +355,9 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     // Preserve the original high-only order. One unmasked weight
     // contributes to the low faces. FIRST_LOW also includes the first
     // high lane here and skips it in the sparse products below.
-    matmul_block<true>(60, W, low, w, dst, 0, Columns, 1, 1);
+    matmul_block<true>(mask_cb, W, low, w, dst, 0, Columns, 1, 1);
 #ifdef INK_MOE_MASK_BATCH
-    masked_block<60, Columns>(high, dst);
+    masked_block<mask_cb, Columns>(high, dst);
 #else
 #ifdef INK_MOE_FIRST_LOW
     constexpr unsigned start = 1;
@@ -357,14 +365,14 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     constexpr unsigned start = 0;
 #endif
     for (unsigned k = start; k < 8; ++k) {
-        matmul_block<true>(60, 60, high, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
+        matmul_block<true>(mask_cb, mask_cb, high, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
     }
 #endif
 #elif defined(INK_MOE_MASK_BATCH)
     masked_block<X, Columns>(x, dst);
 #else
     for (unsigned k = 0; k < 8; ++k) {
-        matmul_block<true>(X, 60, x, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
+        matmul_block<true>(X, mask_cb, x, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
     }
 #endif
     split.pop_front(pages);
@@ -374,14 +382,14 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 template <uint32_t X, uint32_t W, uint32_t Columns = 1>
 inline void init_precise() {
 #ifdef INK_MOE_SEPARATE_LOW
-    reconfig_data_format<SrcOrder::Reverse>(60, W);
-    matmul_block_init<true>(60, W, 0, Columns, 1, 1);
+    reconfig_data_format<SrcOrder::Reverse>(mask_cb, W);
+    matmul_block_init<true>(mask_cb, W, 0, Columns, 1, 1);
 #elif defined(INK_MOE_WEIGHT_MASK)
-    reconfig_data_format<SrcOrder::Reverse>(X, 60);
-    matmul_block_init<true>(X, 60, 0, Columns, 1, 1);
+    reconfig_data_format<SrcOrder::Reverse>(X, mask_cb);
+    matmul_block_init<true>(X, mask_cb, 0, Columns, 1, 1);
 #else
-    reconfig_data_format<SrcOrder::Reverse>(60, W);
-    matmul_block_init<true>(60, W, 0, Columns, 1, 8);
+    reconfig_data_format<SrcOrder::Reverse>(mask_cb, W);
+    matmul_block_init<true>(mask_cb, W, 0, Columns, 1, 8);
 #endif
 #ifdef INK_HALF_MLP
     if constexpr (X == 0) {

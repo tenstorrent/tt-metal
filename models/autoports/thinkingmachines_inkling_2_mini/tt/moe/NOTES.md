@@ -160,6 +160,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:06 | Add lane-zero control after ordered baselines | 0.03 | 0.02 | All 12 planned prefill cases bound to the expected low modes, plus narrow CLI validity. |
 | 04:10 | Exchange only expanded B1 rows | 0.06 | 0.03 | Probe only. The host checked 224M active BF16 lanes and all five processor images remain identical with this option off. |
 | 04:13 | Pair ordered decoder gate and up | 0.08 | 0.04 | Probe only. All five processors compiled for first-lane and direct low products. The host checked 87,750 masked tiles and disabled instruction streams. |
+| 04:15 | Isolate decoder pair scratch | 0.03 | 0.02 | Kept the 24-page QKV and controller ring unchanged. CB56 masks passed native compilation for first and direct low terms without changing the base instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -1043,3 +1044,5 @@ Each receiver needs 57,600 or 41,472 B instead of 147,456 B. At 43.2 GB/s per en
 In the decoder probe, ORDER_PAIR reuses the folded four-pair gate/up layout while retaining the original serial K order. The 32-page mask ring holds two slots of 16 pages apiece. The FIRST_LOW layout uses pages 0 and 1 for the two input tiles. DIRECT_LOW instead uses two independent destinations. Every W2 block retains the same stride between mask planes, accessing only the even RHS pages. The probe swaps the 32 and 24-page allocations when ROWSEND is active to keep the original total scratch size.
 
 Per active expert wave this halves W13 mask handoffs from 144 to 72 and removes 144 KiB of input reads and 216 KiB of input writes in FIRST_LOW. An ideal 32-byte/cycle L1 port saves 5.12 µs of writes per wave. The matrix floors stay at 81.92 µs for FIRST_LOW or 92.16 µs for DIRECT_LOW. Target a 15 µs gain per wave plus a separately measured reduction from the existing row exchange. A host address sweep checked both starting slot parities, W13, live tails of one to eight W2 slots and 87,750 alternating sparse weight pages without intermediate clearing. Native compilation retained all five ordinary FIRST_LOW instruction streams. No graph changes are enabled.
+
+The pair probe now uses CB56 for the 32-page mask slots so the 24-page CB60 ring shared with earlier QKV and controller kernels can keep its original rotations. A graph would alias CB56 over retired attention CB22 and put the row buffers over retired CB3. The ring clear still occurs once before the first gate projection. The W2 and gate consumers both advance by 16 pages at a time.

@@ -241,7 +241,7 @@ def program(
             raise ValueError("Expert planes require XA and unsplit gate/up readers")
         compute.enable_trisc2_rvv = True
         flags.append(("INK_MOE_PLANES", "8"))
-        scratch.append(buffer(cores, 60, ttnn.bfloat16, 32 if pair else 24))
+        scratch.append(buffer(cores, 56 if pair else 60, ttnn.bfloat16, 32 if pair else 24))
     if {"ROWCAST", "ROWSEND"}.intersection(diagnostic) and "FORWARD" not in diagnostic:
         if not writer_rows:
             raise ValueError("Row exchange requires trimmed waves")
