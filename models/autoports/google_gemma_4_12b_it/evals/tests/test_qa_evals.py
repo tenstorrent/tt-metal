@@ -212,3 +212,14 @@ def test_scan_mmmlu_skips_foreign(tmp_path):
     assert scan.scan_gpqa(tmp_path, "mmmlu")[0]["flags"] == []
     assert any("foreign" in f for f in scan.scan_gpqa(tmp_path, "mmlupro")[0]["flags"])
     assert scan.scan_gpqa(tmp_path, "mmmlu")[0]["id"] == "ZH-CN:1#0"
+
+
+def test_scan_indic_text_not_garbled():
+    # Devanagari / Bengali vowel signs and viramas are Unicode marks (Mn/Mc), part of words: fluent text is not garbled
+    import scan as _scan
+
+    hi = "हिस्टोन (Histones) वे बुनियादी प्रोटीन होते हैं जो यूकेरियोटिक कोशिकाओं के केंद्रक में पाए जाते हैं। " * 10
+    bn = "হিস্টোন হল মৌলিক প্রোটিন যা ইউক্যারিওটিক কোষের নিউক্লিয়াসে পাওয়া যায়। " * 10
+    for t in (hi, bn):
+        assert not [f for f in _scan.scan_text(t, foreign=False) if f.startswith("garbled")]
+    assert [f for f in _scan.scan_text("\u2591\u2592\u2593" * 300, foreign=False) if f.startswith("garbled")]

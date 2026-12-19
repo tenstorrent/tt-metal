@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 import zlib
 from collections import Counter
 from pathlib import Path
@@ -55,7 +56,12 @@ def scan_text(text: str, where: str = "content", foreign: bool = True) -> list[s
     if REPL in text:
         flags.append(f"replacement_char[{where}]:{text.count(REPL)}")
     nonword = sum(
-        1 for c in text[-5000:] if not (c.isalnum() or c.isspace() or c in ".,;:()[]{}+-=*/^_<>%'\"!?\\$|&#@~`")
+        1
+        for c in text[-5000:]
+        # combining marks (Unicode M*: Indic vowel signs, viramas, ...) are parts of words, not odd characters
+        if not (
+            c.isalnum() or c.isspace() or c in ".,;:()[]{}+-=*/^_<>%'\"!?\\$|&#@~`" or unicodedata.category(c)[0] == "M"
+        )
     )
     if len(text) > 500 and nonword / min(5000, len(text)) > 0.15:
         flags.append(f"garbled[{where}]:odd_chars={nonword / min(5000, len(text)):.0%}")
