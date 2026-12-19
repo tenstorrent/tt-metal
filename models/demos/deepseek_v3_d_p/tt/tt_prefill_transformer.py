@@ -12,6 +12,7 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -23,6 +24,7 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
@@ -44,10 +46,12 @@ from models.demos.deepseek_v3_d_p.tt.runners.input_prep import (
     build_mtp_generation_select,
     build_sp_rank_tensor,
 )
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
 
@@ -98,6 +102,7 @@ class TtPrefillTransformer(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         mtp_levels: int = 0,
+        hf_config=None,
     ) -> bool:
         """
         Top-level cache completeness check for the full transformer.
@@ -129,6 +134,8 @@ class TtPrefillTransformer(LightweightModule):
                 latent-projection cache files and reports a cache missing them as complete.
             mtp_levels: K, the MTP levels this model runs (0 = none). A last rank running MTP loads
                 the embedding table too, so pass the config value and let rank_loads_embedding() decide.
+            hf_config: the model's config, forwarded to the per-block check, which then also checks what follows
+                from the config's per-layer schedules (KV ownership, indexer ownership). The runtime passes it.
 
         Returns:
             True if all expected cache files exist, False otherwise
@@ -156,6 +163,7 @@ class TtPrefillTransformer(LightweightModule):
                 experts_per_chip,
                 model_cfg=model_cfg,
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
+                hf_config=hf_config,
             ):
                 return False
 
@@ -205,6 +213,7 @@ class TtPrefillTransformer(LightweightModule):
         mtp_predictor=None,
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
+        kv_cache_seq_len: Optional[int] = None,
     ):
         super().__init__()
         self.mesh_device = mesh_device
@@ -233,10 +242,21 @@ class TtPrefillTransformer(LightweightModule):
         self.first_layer_idx = first_layer_idx
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
+        # KV sharing (kv_sharing.py): per local layer, whether it attends to another layer's KV. The source's KV record
+        # passes from layer to layer within this stack only (no stage boundary carries it); one chunk a forward.
+        shared_source = kv_sharing.kv_shared_source(config)
+        if forward_chunks > 1 and shared_source is not None:
+            raise ValueError(
+                f"forward_chunks={forward_chunks}: a model with KV sharing (kv_source_layers) runs one chunk a forward"
+            )
+        self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
+        if shared_source is not None and shared_source < first_layer_idx and any(self._kv_consumer):
+            raise ValueError(
+                f"KV consumers in stage starting at layer {first_layer_idx} require KV source {shared_source} on the same stage"
+            )
 
-        # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP / SP axis.
+        # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
-        sp_topology = topology[sp_axis] if isinstance(topology, tuple) else topology
 
         if not state_dict and not (weight_cache_path and weight_cache_path.exists()):
             raise ValueError(
@@ -263,6 +283,9 @@ class TtPrefillTransformer(LightweightModule):
         )
 
         self.num_kvpe_cache_layers = num_layers + num_mtp_levels
+        # KVPE positions per cache slot as the blocks address it: max_seq_len, unless a model variant's slots hold
+        # more (GLM-5.4's loop pass-2 stages keep a window ring past the pass-1 positions).
+        self.kv_cache_seq_len = max_seq_len if kv_cache_seq_len is None else kv_cache_seq_len
 
         # --- Transformer layers ---
         # layer_idx is the GLOBAL index (drives weight cache keys + dense/MoE selection);
@@ -270,10 +293,8 @@ class TtPrefillTransformer(LightweightModule):
         # With kv_only_last_layer, the last block is built kv_only=True (only attn_norm + the KV
         # branch of MLA).
         self.layers = []
-        # One llama4 query-scale cache for every layer: its contents depend only on the chunk offset
-        # and mesh/config geometry, all layer-invariant (see ttMLA._llama4_scale). Per-layer dicts held
-        # 36 byte-identical copies of each offset's tensor.
-        self._llama4_scale_cache: dict = {}
+        # SSMax position terms depend on the chunk offset and mesh geometry and are shared across layers.
+        self._ssmax_terms_cache: dict = {}
         for local_idx in range(num_layers):
             layer_idx = first_layer_idx + local_idx
             is_last = local_idx == num_layers - 1
@@ -303,7 +324,7 @@ class TtPrefillTransformer(LightweightModule):
                 is_chunked=is_chunked,
                 slot_num=slot_num,
                 layer_num=self.num_kvpe_cache_layers,
-                max_seq_len=max_seq_len,
+                max_seq_len=self.kv_cache_seq_len,
                 kv_only=kv_only_last_layer and is_last,
                 next_kv_only=kv_only_last_layer and local_idx == num_layers - 2,
                 routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
@@ -312,9 +333,10 @@ class TtPrefillTransformer(LightweightModule):
                 overlap_shared_expert_with_dispatch=overlap_shared_expert_with_dispatch,
                 moe_impl=moe_impl,
                 first_layer_idx=first_layer_idx,
-                llama4_scale_cache=self._llama4_scale_cache,
+                ssmax_terms_cache=self._ssmax_terms_cache,
                 use_fused_rmsnorm=use_fused_rmsnorm,
                 forward_chunks=forward_chunks,
+                mla_cls=self._layer_mla_cls(layer_idx),
             )
             self.layers.append(layer)
 
@@ -333,7 +355,10 @@ class TtPrefillTransformer(LightweightModule):
                 use_fused=(
                     use_fused_rmsnorm
                     if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole() and is_chunked
+                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
+                    and is_blackhole()
+                    and is_chunked
+                    and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
                 ),
             )
             if build_tail
@@ -389,7 +414,7 @@ class TtPrefillTransformer(LightweightModule):
         self.tp_factor = mesh_device.shape[tp_axis]
         self.emb_dim_per_chip = config.hidden_size // self.tp_factor
         self.num_links = num_links
-        self.sp_topology = sp_topology
+        self.tp_topology = tp_topology
 
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
@@ -425,6 +450,11 @@ class TtPrefillTransformer(LightweightModule):
                     "slot short. Call enable_mtp_indexer_slot(config, layer_idx) before building the "
                     "predictor -- on a COPY, since config_only is lru_cached and this mutates."
                 )
+            mtp_rows = getattr(mtp_predictor.module.layer.mla, "max_seq_len", None)
+            assert not is_chunked or mtp_rows in (None, self.kv_cache_seq_len), (
+                f"the MTP block addresses {mtp_rows} positions per KVPE slot but the stage's slots hold "
+                f"{self.kv_cache_seq_len}; build the predictor with max_seq_len={self.kv_cache_seq_len}"
+            )
             mtp_stride = getattr(mtp_predictor.module.layer.mla, "layer_num", None)
             assert mtp_stride in (None, self.num_kvpe_cache_layers), (
                 f"the MTP block strides users by {mtp_stride} but the trunk blocks stride by "
@@ -540,6 +570,79 @@ class TtPrefillTransformer(LightweightModule):
             return [packed]
         return [ttnn.slice(packed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, packed.shape[-1])) for k in range(n)]
 
+    def _layer_mla_cls(self, layer_idx: int) -> type:
+        """The MLA class of global layer ``layer_idx``'s block: ttMLA, unless a model variant's layer adds a mode."""
+        return ttMLA
+
+    def _run_layers(
+        self,
+        h,
+        rope_tensors,
+        kvpe_cache,
+        *,
+        seed_indexer_indices,
+        intermediates,
+        read_profiler,
+        **block_kwargs,
+    ):
+        """Run this instance's blocks on ``h``, each once, in order. ``block_kwargs`` are the per-chunk arguments
+        every block call takes (TtPrefillBlock.forward); ``intermediates`` (None: off) collects each block's output.
+        Returns (h, the last full layer's top-k indices or None); h is None when a kv-only last layer ended the
+        stack. A model variant with another block order overrides this (GLM-5.4's loop).
+
+        KV sharing (kv_sharing.py): the source layer leaves its chunk's KV record, which every following consumer
+        layer writes into its own slot; the record is freed after the stack."""
+        kv_record = None  # the live source's record of this chunk
+        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
+        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
+        # exactly as before.
+        reuse = self.indexer_types is not None
+        if reuse:
+            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
+                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
+                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
+            )
+        indexer_indices = seed_indexer_indices if reuse else None
+        for i, layer in enumerate(self.layers):
+            signpost(f"forward_layer_{i}_start")
+            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
+            inject = indexer_indices if (reuse and mode == "shared") else None
+            ret = layer(
+                h,
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=i,
+                indexer_indices=inject,
+                return_indexer_indices=reuse,
+                kv_record=kv_record if self._kv_consumer[i] else None,
+                **block_kwargs,
+            )
+            if layer.mla.is_kv_source:
+                kv_record = layer.mla.take_kv_record()
+            if reuse:
+                h, _, new_idx = ret
+                if mode == "full":
+                    # Keep the full layer's indices alive through every shared consumer. TP sequence
+                    # shards own their top-k allocation; reference replacement releases it when no
+                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
+                    # explicitly deallocate the old tensor (it may back new_idx as well).
+                    indexer_indices = new_idx
+            else:
+                h, _ = ret
+            signpost(f"forward_layer_{i}_end")
+            if self.kv_only_last_layer and i == len(self.layers) - 1:
+                if kv_record is not None:
+                    ttnn.deallocate(kv_record)
+                return None, None
+            if intermediates is not None:
+                ttnn.synchronize_device(self.mesh_device)
+                intermediates[f"layer_{i}"] = self._to_host(h)
+            if read_profiler:
+                ttnn.ReadDeviceProfiler(self.mesh_device)
+        if kv_record is not None:
+            ttnn.deallocate(kv_record)
+        return h, indexer_indices
+
     def forward(
         self,
         token_ids: ttnn.Tensor,
@@ -564,6 +667,7 @@ class TtPrefillTransformer(LightweightModule):
         seed_indexer_indices: Optional[ttnn.Tensor] = None,
         chunks: Optional[list] = None,
         mtp_unions: Optional[list] = None,
+        ack_records: Optional[list] = None,
     ):
         """
         Forward pass: [embed] -> [block x N]. The populated KV cache is the output.
@@ -619,8 +723,7 @@ class TtPrefillTransformer(LightweightModule):
                         list replaces actual_isl / actual_start / actual_end / cache_user_id, and
                         on_layer_complete is called as (layer_idx, chunk), once per non-empty chunk. A
                         pipeline rank takes and leaves its indexer indices packed (indexer_indices_shape()).
-                        d2h_service then sends nothing: it only has each chunk's KV pad window zeroed, the
-                        caller sending the forward's acks once it is done.
+                        ``ack_records``: d2h_service's persistent 12 B record per chunk position.
             mtp_unions: a packed forward's MTP input, one `MTPUnionEmbedding` per chunk position (see
                         forward_packed); `provided_levels` is then one count per chunk.
 
@@ -649,9 +752,8 @@ class TtPrefillTransformer(LightweightModule):
                 kvpe_cache,
                 chunks,
                 seed_indexer_indices=seed_indexer_indices,
-                # A packed forward's D2H acks go out once it is done (TtPrefillRuntime.prefill_forward); here
-                # the service only asks for each chunk's KV pad window to be zeroed as it is written.
-                zero_pad=d2h_service is not None,
+                d2h_service=d2h_service,
+                ack_records=ack_records,
                 index_kv_cache=index_kv_cache,
                 return_intermediates=return_intermediates,
                 read_profiler=read_profiler,
@@ -696,61 +798,31 @@ class TtPrefillTransformer(LightweightModule):
         else:
             h = token_ids
 
-        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
-        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
-        # exactly as before.
-        reuse = self.indexer_types is not None
-        if reuse:
-            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
-                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
-                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
-            )
-        indexer_indices = seed_indexer_indices if reuse else None
         self.last_indexer_indices = None
-        for i, layer in enumerate(self.layers):
-            signpost(f"forward_layer_{i}_start")
-            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
-            inject = indexer_indices if (reuse and mode == "shared") else None
-            ret = layer(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                d2h_service=d2h_service,
-                metadata_msg=metadata_msg,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                actual_start=actual_start,
-                actual_end=actual_end,
-                cache_user_id=cache_user_id,
-                actual_isl=actual_isl,
-                padding_side=self.padding_side,
-                indexer_indices=inject,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-            )
-            if reuse:
-                h, _, new_idx = ret
-                if mode == "full":
-                    # Keep the full layer's indices alive through every shared consumer. TP sequence
-                    # shards own their top-k allocation; reference replacement releases it when no
-                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
-                    # explicitly deallocate the old tensor (it may back new_idx as well).
-                    indexer_indices = new_idx
-            else:
-                h, _ = ret
-            signpost(f"forward_layer_{i}_end")
-            if self.kv_only_last_layer and i == len(self.layers) - 1:
-                # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
-                # produced. Nothing more to run or snapshot; the populated cache is the output.
-                return intermediates
-            if return_intermediates:
-                ttnn.synchronize_device(self.mesh_device)
-                intermediates[f"layer_{i}"] = self._to_host(h)
-            if read_profiler:
-                ttnn.ReadDeviceProfiler(self.mesh_device)
+        h, indexer_indices = self._run_layers(
+            h,
+            rope_tensors,
+            kvpe_cache,
+            seed_indexer_indices=seed_indexer_indices,
+            intermediates=intermediates,
+            read_profiler=read_profiler,
+            return_intermediates=return_intermediates,
+            d2h_service=d2h_service,
+            metadata_msg=metadata_msg,
+            on_layer_complete=on_layer_complete,
+            on_layer_hidden=on_layer_hidden,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            cache_user_id=cache_user_id,
+            actual_isl=actual_isl,
+            padding_side=self.padding_side,
+            index_kv_cache=index_kv_cache,
+            metadata=metadata,
+        )
+        if h is None:
+            # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
+            # produced. Nothing more to run or snapshot; the populated cache is the output.
+            return intermediates
         if self.forwards_indexer_indices:
             self.last_indexer_indices = indexer_indices
         # Drop the held reference. Python reference counting releases owned top-k allocations after
@@ -844,6 +916,8 @@ class TtPrefillTransformer(LightweightModule):
         provided_levels: Optional[list] = None,
         mtp_geometries: Optional[list] = None,
         active_chunks: Optional[int] = None,
+        d2h_service=None,
+        ack_records: Optional[list] = None,
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them): every layer runs its
         attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half once
@@ -854,10 +928,12 @@ class TtPrefillTransformer(LightweightModule):
         "shared" layers of the same chunk. Across a pipeline boundary they travel packed
         (indexer_indices_shape(), chunk-major): ``seed_indexer_indices`` seeds a rank that starts on a
         "shared" layer, and a rank whose successor starts on one leaves its last "full" layer's indices in
-        last_indexer_indices.
+        last_indexer_indices. A model with KV sharing has no packed forward (see __init__).
 
-        ``zero_pad``: zero each chunk's KV pad window after its write without acking it, for a caller that
-        sends the D2H acks itself once the forward is done (TtPrefillRuntime.prefill_forward).
+        ``zero_pad``: zero each chunk's KV pad window after its write, acking only through ``d2h_service``.
+
+        ``d2h_service`` / ``ack_records``: one persistent 12 B record per chunk position, sent by each layer (and
+        MTP level) for every position that runs its attention half (TtPrefillBlock.forward_packed).
 
         Traced form: ``metadata`` (one ChunkMetadata per chunk position, read on device) and
         ``padding_config`` (the runtime's persistent PackedPadding) replace ``chunks``, which is then None.
@@ -936,6 +1012,8 @@ class TtPrefillTransformer(LightweightModule):
                 padding_config=padding_config,
                 zero_pad=zero_pad,
                 active_chunks=active_chunks,
+                d2h_service=d2h_service,
+                ack_records=ack_records,
             )
             if reuse:
                 h, _, new_indices = ret
@@ -975,6 +1053,8 @@ class TtPrefillTransformer(LightweightModule):
                     padding_config=padding_config,
                     zero_pad=zero_pad,
                     index_kv_cache=index_kv_cache,
+                    d2h_service=d2h_service,
+                    ack_records=ack_records,
                 )
             else:
                 self.run_mtp_packed(
@@ -988,6 +1068,8 @@ class TtPrefillTransformer(LightweightModule):
                     zero_pad=zero_pad,
                     index_kv_cache=index_kv_cache,
                     on_layer_complete=on_layer_complete,
+                    d2h_service=d2h_service,
+                    ack_records=ack_records,
                 )
             ttnn.deallocate(h_normed)
         if owned_padding_config is not None:
@@ -1005,6 +1087,8 @@ class TtPrefillTransformer(LightweightModule):
         """``H^k -> [1, 1, 32*sp, H/tp]``: the greedy next token at ``last_row``, embedded and
         SP-broadcast so every chip can read it. ``last_row`` is the chip-major flat row carrying the
         chunk's last real position, which is ``actual_isl - 1`` only when the chunk starts on a chunk boundary.
+
+        Borrowed with SP (:meth:`TT_CCL.high_bw_all_gather_borrowed`); owned without.
         """
         return self._mtp_embed_greedy(h_normed, last_row)
 
@@ -1012,17 +1096,14 @@ class TtPrefillTransformer(LightweightModule):
         assert self.lm_head is not None, "MTP generation needs the LM head (last rank, build_tail)"
         logits, _ = self.lm_head(h_normed, last_row)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            full = ttnn.all_gather(
-                logits,
-                dim=-1,
-                cluster_axis=self.tp_axis,
-                num_links=self.lm_head.num_links,
-                topology=self.lm_head.topology,
+            full = get_tt_ccl(logits.device()).high_bw_all_gather_borrowed(  # (borrowed)
+                logits, name="mtp_logits_tp", dim=-1, cluster_axis=self.tp_axis
             )
             ttnn.deallocate(logits)
-            logits = full
-        rm_logits = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(logits)
+            rm_logits = ttnn.to_layout(full, ttnn.ROW_MAJOR_LAYOUT)
+        else:
+            rm_logits = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(logits)
         ids = ttnn.argmax(rm_logits, dim=-1, keepdim=False)
         ttnn.deallocate(rm_logits)
         emb = self.mtp_embed_ids(ids)
@@ -1036,7 +1117,8 @@ class TtPrefillTransformer(LightweightModule):
     def mtp_generate_embedding_selected(self, h_normed: ttnn.Tensor, lm_rows: ttnn.Tensor) -> ttnn.Tensor:
         """:meth:`mtp_generate_embedding` with the LM head's input picked on device by the one-hot ``lm_rows``.
 
-        ``lm_rows`` copies the last real row into all 32 rows, so the argmax reads row 0 only.
+        ``lm_rows`` copies the last real row into all 32 rows, so the argmax reads row 0 only. Borrowed with SP, as
+        :meth:`mtp_generate_embedding`.
         """
         assert self.lm_head is not None, "MTP generation needs the LM head (last rank, build_tail)"
         tile = select_rows(lm_rows, h_normed)
@@ -1048,21 +1130,18 @@ class TtPrefillTransformer(LightweightModule):
         row = ttnn.slice(rm_logits, [0, 0, 0, 0], [s[0], s[1], 1, s[3]])
         ttnn.deallocate(rm_logits)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            # A row-major W gather caps pages at 64 KiB; fold the shard into rows, gather on H, unfold.
+            # HBAG can't gather row-major on W: fold the shard into rows, gather on H, unfold.
             shard = s[3]
             cols = _row_fold_width(shard)
             folded = ttnn.reshape(row, [s[0], s[1], shard // cols, cols])
-            full = ttnn.all_gather(
-                folded,
-                dim=-2,
-                cluster_axis=self.tp_axis,
-                num_links=self.lm_head.num_links,
-                topology=self.lm_head.topology,
+            full = get_tt_ccl(folded.device()).high_bw_all_gather_borrowed(  # (borrowed)
+                folded, name="mtp_logits_tp", dim=-2, cluster_axis=self.tp_axis
             )
             ttnn.deallocate(folded)
-            row = ttnn.reshape(full, [s[0], s[1], 1, shard * self.tp_factor])
-        ids = ttnn.argmax(row, dim=-1, keepdim=False)
-        ttnn.deallocate(row)
+            ids = ttnn.argmax(ttnn.reshape(full, [s[0], s[1], 1, shard * self.tp_factor]), dim=-1, keepdim=False)
+        else:
+            ids = ttnn.argmax(row, dim=-1, keepdim=False)
+            ttnn.deallocate(row)
         tile_ids = ttnn.repeat(ids, ttnn.Shape([1] * (len(ids.shape) - 1) + [ttnn.TILE_SIZE]))
         ttnn.deallocate(ids)
         emb = self.mtp_embed_ids(tile_ids)
@@ -1074,9 +1153,10 @@ class TtPrefillTransformer(LightweightModule):
         return gathered
 
     def _mtp_all_gather_sp(self, rows: ttnn.Tensor) -> ttnn.Tensor:
-        """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order."""
-        return ttnn.all_gather(
-            rows, dim=-2, cluster_axis=self.sp_axis, num_links=self.num_links, topology=self.sp_topology
+        """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order (borrowed:
+        :meth:`TT_CCL.high_bw_all_gather_borrowed`)."""
+        return get_tt_ccl(rows.device()).high_bw_all_gather_borrowed(
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=self.sp_axis
         )
 
     def _mtp_build_generation(
@@ -1296,9 +1376,9 @@ class TtPrefillTransformer(LightweightModule):
                 MTPTraceEmbedSource(
                     union,
                     geometry,
-                    embed_fn=(lambda h, g=geometry: self.mtp_generate_embedding_selected(h, g.lm_rows))
-                    if generate
-                    else None,
+                    embed_fn=(
+                        (lambda h, g=geometry: self.mtp_generate_embedding_selected(h, g.lm_rows)) if generate else None
+                    ),
                     all_gather_sp=all_gather_sp,
                 )
                 for union, geometry in zip(unions, geometries)

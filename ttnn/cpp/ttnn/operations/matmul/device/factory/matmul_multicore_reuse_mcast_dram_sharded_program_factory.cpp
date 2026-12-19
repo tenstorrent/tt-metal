@@ -13,7 +13,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -276,7 +276,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     // in1/bias are DRAM sharded with one tile per page; the allocator pads each page to the DRAM
     // alignment (e.g. bfp8 32x16 tile = 544B padded to 576B on Blackhole's 64B alignment). The
     // reader copies blocks contiguously from DRAM, so the buffer must hold tiles at the padded stride.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
     uint32_t bias_aligned_tile_size = tt::align(bias_single_tile_size, dram_alignment);
 
@@ -415,9 +415,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         mm_kernel_in0_sender_define["IN0_MULTISHARD"] = "1";
     }
     std::map<std::string, std::string> mm_kernel_in1_sender_writer_defines;
+    // The in1 reader fetches the bias bank by bank, at in1's offsets, only when the bias is DRAM-sharded exactly like
+    // in1. Any other bias (DRAM interleaved, the ttnn.from_torch default; L1; another sharding) is read by page id.
+    const bool bias_read_by_page_id =
+        bias.has_value() && !operations::matmul::utilities::fused_bias_sharded_like_dram_width_sharded_in1(
+                                bias->tensor_spec(), in1_tensor.tensor_spec());
     if (bias.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
         mm_kernel_in1_sender_writer_defines["FUSE_BIAS"] = "1";
+        if (bias_read_by_page_id) {
+            mm_kernel_in1_sender_writer_defines["BIAS_READ_BY_PAGE_ID"] = "1";
+        }
     }
     if (workers_per_bank > 1) {
         mm_kernel_in1_sender_writer_defines["SPLIT_DRAM_BANK"] = "1";
@@ -679,6 +687,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     // Compute and in1 sender/writer runtime args
     std::vector<uint32_t> bank_ids;
     bank_ids.reserve(all_worker_cores_ordered.size());
+    std::vector<uint32_t> reader_vcs;
+    reader_vcs.reserve(all_worker_cores_ordered.size());
     uint32_t curr_storage_core_idx = 0;
     uint32_t per_core_N_storage_curr_stride = 0;
 
@@ -770,10 +780,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
             auto core_prev = all_worker_cores_ordered[j];
 
             if (core_prev.y == core.y and ((bank_id & 0x3) == (bank_ids[j] & 0x3))) {
-                vc = (vc + 1) & 0x3;
+                // Readers of the same bank on one row form one request stream to the same endpoint: keep them on
+                // one VC. A second VC for that stream runs along the whole row and blocks other banks' requests
+                // that cross the row on that VC (it stalled the bank-1 secondary reader on Blackhole).
+                vc = (bank_ids[j] == bank_id) ? reader_vcs[j] : ((vc + 1) & 0x3);
                 break;
             }
         }
+        reader_vcs.push_back(vc);
         mm_in1_sender_writer_args.push_back((std::uint32_t)bank_id);
         mm_in1_sender_writer_args.push_back((std::uint32_t)vc);
         mm_in1_sender_writer_args.push_back(reader_assignment.worker_index);
@@ -1082,6 +1096,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         });
         in1_sender_writer.compile_time_args.insert({"in3_page_size", bias_buffer_page_size});
         in1_sender_writer.compile_time_args.insert({"in3_num_pages", bias_buffer_num_pages});
+        if (bias_read_by_page_id) {
+            // Bounds the page ids: the padding columns of the last bank have no bias tile to read.
+            in1_sender_writer.compile_time_args.insert(
+                {"bias_width_tiles", bias->tensor_spec().padded_shape()[-1] / bias_tile.get_width()});
+        }
     }
 
     // Compute kernel
@@ -1450,8 +1469,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
         Kt);
 
     const uint32_t x_tile_size = in0_tile.get_tile_size(in0_data_format);
-    const uint32_t w_tile_size =
-        tt::align(in1_tile.get_tile_size(in1_data_format), tt::tt_metal::hal::get_dram_alignment());
+    const uint32_t w_tile_size = tt::align(
+        in1_tile.get_tile_size(in1_data_format),
+        tt::tt_metal::experimental::get_device_properties(device).dram_alignment());
     const uint32_t out_tile_size = output_tile.get_tile_size(output_data_format);
     const uint32_t part_tile_size = output_tile.get_tile_size(part_format);
 

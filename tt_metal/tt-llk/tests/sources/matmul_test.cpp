@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 
@@ -20,8 +19,6 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
-
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
@@ -34,19 +31,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
-    const std::uint32_t num_faces_A        = params.num_faces_A;
-    const std::uint32_t num_faces_B        = params.num_faces_B;
 
     const std::uint32_t CT_DIM        = params.CT_DIM;
     const std::uint32_t RT_DIM        = params.RT_DIM;
     const std::uint32_t KT_DIM        = params.KT_DIM;
-    const bool UNPACK_TRANSPOSE_FACES = params.UNPACK_TRANSPOSE_FACES;
     const Operand& buffer_A           = params.buffer_A;
     const Operand& buffer_B           = params.buffer_B;
 #endif
+
+    constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+    constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
         START_PERF_MEASURE("INIT")
@@ -55,66 +51,51 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            num_faces_A,
-            num_faces_B,
-            TILE_SIZE_UNPACK_A,
-            TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, num_faces_A, num_faces_B, false, false);
+            in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
+            in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
+            num_faces_B, // in1
+            num_faces_A, // in0
+            TILE_SIZE_UNPACK_B,
+            TILE_SIZE_UNPACK_A);
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            return;
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM);
-            return;
+            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS);
         }
         else
         {
+            LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[RT_DIM * KT_DIM - 1])), "unpack A buffer top address is outside L1");
+            LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[KT_DIM * CT_DIM - 1])), "unpack B buffer top address is outside L1");
+            const std::uint32_t addr_a = L1_ADDRESS(buffer_A[0]);
+            const std::uint32_t addr_b = L1_ADDRESS(buffer_B[0]);
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t j = 0; j < KT_DIM; j++)
+                for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    // Golden (LOOP_FACTOR==1) reads unique stimuli tiles. Perf
-                    // (LOOP_FACTOR>1) programs the PERF_ADDRESS ring base with tile
-                    // index 0. That only removes the caller-side offset;
-                    // _llk_unpack_AB_matmul_ still MOP-strides the THCON base (A by
-                    // kt per extra output row, B by 1 per extra output column). The
-                    // sweep keeps that walk inside PERF_RING_TILES.
-                    const bool perf_ring       = LOOP_FACTOR > 1;
-                    const std::uint32_t addr_a = perf_ring ? PERF_ADDRESS(PERF_INPUT_A, 0) : L1_ADDRESS(buffer_A[0]);
-                    const std::uint32_t addr_b = perf_ring ? PERF_ADDRESS(PERF_INPUT_B, 0) : L1_ADDRESS(buffer_B[0]);
-                    const std::uint32_t tile_a = perf_ring ? 0 : j;
-                    const std::uint32_t tile_b = perf_ring ? 0 : j * CT_DIM;
-                    const std::uint32_t last_a = tile_a + (RT_DIM - 1) * KT_DIM;
-                    const std::uint32_t last_b = tile_b + CT_DIM - 1;
-                    if (perf_ring)
+                    // A and B are the whole matrices in L1 and every block restarts at their first tile, as a real matmul
+                    // does; the unpack MOP strides A by KT_DIM per output row and B by 1 per output column from there.
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        LLK_ASSERT(last_a < PERF_RING_TILES && last_b < PERF_RING_TILES, "unpack MOP walk exceeds the 16-tile PERF_ADDRESS ring");
+                        _llk_unpack_AB_matmul_<>(
+                            addr_a,
+                            addr_b,
+                            j /*tile_index_a*/,
+                            j * CT_DIM /*tile_index_b*/,
+                            TILE_SIZE_UNPACK_B,
+                            TILE_SIZE_UNPACK_B, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
+                            in0_tensor_shape,
+                            in1_tensor_shape,
+                            CT_DIM,
+                            RT_DIM,
+                            KT_DIM);
                     }
-                    else
-                    {
-                        LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[last_a])), "unpack A real-buffer top address is outside L1");
-                        LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[last_b])), "unpack B real-buffer top address is outside L1");
-                    }
-                    _llk_unpack_AB_matmul_<>(
-                        addr_a,
-                        addr_b,
-                        tile_a,
-                        tile_b,
-                        TILE_SIZE_UNPACK_A,
-                        TILE_SIZE_UNPACK_B,
-                        /* partial face */ false,
-                        /* partial face */ false,
-                        CT_DIM,
-                        RT_DIM,
-                        KT_DIM);
                 }
             }
         }
@@ -136,26 +117,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR   = params.LOOP_FACTOR;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+
     const std::uint32_t CT_DIM        = params.CT_DIM;
     const std::uint32_t RT_DIM        = params.RT_DIM;
     const std::uint32_t KT_DIM        = params.KT_DIM;
-    const bool UNPACK_TRANSPOSE_FACES = params.UNPACK_TRANSPOSE_FACES;
 #endif
+
+    constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+    constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL>(
-            /* tile A */ TILE_R_DIM,
-            /* tile A */ TILE_C_DIM,
-            /* tile B */ TILE_R_DIM,
-            /* tile B */ TILE_C_DIM,
-            /* partial face */ false,
-            UNPACK_TRANSPOSE_FACES,
-            CT_DIM,
-            RT_DIM);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         PROFILER_SYNC();
     }
     {
@@ -165,36 +141,39 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM);
-        }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
-            {
-                LLK_ASSERT(
-                    (get_dest_max_matmul_tiles(0, CT_DIM, RT_DIM) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                    "Block tile index exceeds maximum destination tiles for matmul");
-
-                for (std::uint32_t j = 0; j < KT_DIM; j++)
-                {
-                    _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(/* dest_index */ 0, CT_DIM, RT_DIM);
-                }
-            }
+            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS);
         }
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                LLK_ASSERT(
-                    (get_dest_max_matmul_tiles(0, CT_DIM, RT_DIM) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                    "Block tile index exceeds maximum destination tiles for matmul");
-
-                _llk_math_wait_for_dest_available_<dest_sync>();
-                for (std::uint32_t j = 0; j < KT_DIM; j++)
+                for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(/* dest_index */ 0, CT_DIM, RT_DIM);
+                    // One block: the K loop, in Dest section DEST_SYNC. Without it (MATH_ISOLATE) no pack thread hands Dest over.
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
+                    {
+                        _llk_math_wait_for_dest_available_<dest_sync>();
+                    }
+                    LLK_ASSERT(
+                        (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                        "Matmul block exceeds destination capacity");
+                    if constexpr (MATMUL_ROW_MOP)
+                    {
+                        // Row MOP: the block's KT_DIM K steps in one call
+                        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+                    }
+                    else
+                    {
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
+                        }
+                    }
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
+                    {
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
-                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();
@@ -217,17 +196,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
-    const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
-    const std::uint32_t CT_DIM         = params.CT_DIM;
-    const std::uint32_t RT_DIM         = params.RT_DIM;
-    const Operand& buffer_Res          = params.buffer_Res;
+    const std::uint32_t TILE_SIZE_PACK     = params.TILE_SIZE_PACK;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const Operand& buffer_Res              = params.buffer_Res;
 #endif
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, TILE_SIZE_PACK);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
+            formats.pack_src,
+            formats.pack_dst,
+            TILE_SIZE_PACK,
+            in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
+            TILE_C_DIM,
+            num_faces,
+            PARTIAL_FACE_PACK);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
+            formats.pack_dst, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
@@ -235,46 +220,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            return;
-        }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
-        {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
-            {
-                for (std::uint32_t tile = 0; tile < CT_DIM * RT_DIM; tile++)
-                {
-                    const std::uint32_t tile_index = tile % MAX_TILES_DEST;
-                    LLK_ASSERT(
-                        (tile_index < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                        "Block tile index exceeds maximum destination tiles for matmul");
-                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile_index, PERF_ADDRESS(PERF_OUTPUT, tile_index));
-                }
-                // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
-                if constexpr (PERF_PACK_SECTION_RELEASE)
-                {
-                    _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                }
-            }
         }
         else
         {
+            LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[NUM_BLOCKS * NUM_TILES_IN_BLOCK - 1])), "pack result buffer top address is outside L1");
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                _llk_packer_wait_for_math_done_();
-                // Pack dest occupancy (RT×CT).
-                for (std::uint32_t i = 0; i < CT_DIM * RT_DIM; i++)
+                for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    LLK_ASSERT((i < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "i exceeds max dest tiles");
-                    // Golden packs unique result tiles. Perf K=32 dest-fill Float32
-                    // places buffer_Res past L1; use the PERF_ADDRESS ring like matmul_perf.
-                    const std::uint32_t addr = LOOP_FACTOR > 1 ? PERF_ADDRESS(PERF_OUTPUT, i) : L1_ADDRESS(buffer_Res[i]);
-                    if (LOOP_FACTOR == 1)
+                    // One block: its tiles from Dest into the result buffer, then the Dest section done. Without the math wait
+                    // (PACK_ISOLATE) no math thread hands Dest over, and the section is released only where
+                    // PERF_PACK_SECTION_RELEASE says production's release is needed (Wormhole).
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
                     {
-                        LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[i])), "pack result real-buffer address is outside L1");
+                        _llk_packer_wait_for_math_done_();
                     }
-                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, addr);
+                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
+                    {
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                            DST_INDEX + tile, L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]));
+                    }
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE || PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
-                _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();

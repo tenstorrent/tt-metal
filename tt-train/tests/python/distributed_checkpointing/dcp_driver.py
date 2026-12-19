@@ -43,17 +43,19 @@ import ttnn
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from dcp_shards import model_shards, shard_arrays
+from dcp_shards import model_shards, optimizer_state, shard_arrays
 from tp_block import TPBlock
 from ttml.common.schedulers import CosineAnnealingScheduler
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.models.llama.transformer import compute_swiglu_intermediate_size
 from ttml.common.utils import set_seed
+from ttml.distributed_checkpointing._ranks import context_rank_and_size
 from ttml.distributed_checkpointing._state_dict import label_of, local_coords
 from ttml.distributed_checkpointing._topology import Label, chunk_boxes, global_shape
 from ttml.distributed_checkpointing._train_state import capture_process_rng, restore_process_rng
 from ttml.modules import LoraConfig, LoraModel, Parameter
+from ttml.parallel import TPStrategy
 from ttml.sharding import Sharding
 
 from dcp_oracle import Loader, advance_generators
@@ -133,7 +135,7 @@ def build(tp: bool, fsdp: bool, tie: bool, sizes: dict, bias: bool = False, lora
     config = LlamaConfig(
         **{**TINY, **sizes},
         attention_bias=bias,
-        use_tp=tp,
+        tp_strategy=TPStrategy.from_flags(tp),
         weight_tying=WeightTyingType.Enabled if tie else WeightTyingType.Disabled,
         # A tied LM head is vocab-parallel, so the embedding must share that layout (LlamaConfig refuses otherwise).
         embedding_placement=EmbeddingPlacement.VocabParallel if (tp and tie) else EmbeddingPlacement.Replicated,
@@ -192,7 +194,7 @@ def loss_of(model, config: LlamaConfig, tokens, mask, targets):
     same quantity. A mean over the local logits is not: its element count and its padded columns differ per world,
     and a step taken on two worlds could never be compared."""
     logits = model(tokens, mask)
-    if not config.use_tp:
+    if not config.tp_strategy.tensor_parallel:
         return ttml.ops.loss.cross_entropy_loss(logits, targets, ttml.ops.ReduceType.MEAN)
     tp_axis = ttml.mesh().axis_index("tp")
     if model.padded_vocab_size != config.vocab_size:
@@ -221,17 +223,15 @@ def train(
     if start == 0:
         set_seed(seed)
         advance_generators()  # a checkpoint then holds the generators mid-stream, not as seeding left them
-    mesh = ttml.mesh()
-    needs_sync = any(mesh.axis_size(name) > 1 for name in mesh.axis_names if name != "tp")
     for step in range(start, start + steps):
         tokens, mask, targets = inputs(config, seed + step)
         optimizer.zero_grad()
         loss = loss_of(model, config, tokens, mask, targets)
         loss.backward(False)
         mark(f"step {step}: forward and backward done")
-        if needs_sync:
-            ttml.sync_gradients(params)
-            mark(f"step {step}: gradients synced over the non-TP axes")
+        # Averages over the data axes and sums the gradients marked partial across tp, such as LoRA's lora_A.
+        ttml.sync_gradients(params)
+        mark(f"step {step}: gradients synced")
         optimizer.step()
         scheduler.step()
         loader.advance()
@@ -243,13 +243,6 @@ def gather(tensor) -> np.ndarray:
     """A tensor's global device-layout array as float32, through ttml's composer, which reads one copy of every
     replicated box."""
     return np.asarray(Sharding.from_tensor(tensor).gather(tensor)).astype(np.float32)
-
-
-def world_group() -> tuple[int, int]:
-    """``(rank, size)`` of the ranks this process runs with: ``(0, 1)`` outside tt-run."""
-    if ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1:
-        return int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
-    return 0, 1
 
 
 def agree(ok: bool) -> bool:
@@ -354,14 +347,14 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
     out["meta"] = np.asarray(
         json.dumps(
             {
-                "tp": mesh.axis_size("tp") if config.use_tp else 1,
-                "tp_axis": mesh.axis_index("tp") if config.use_tp else -1,
+                "tp": mesh.axis_size("tp") if config.tp_strategy.tensor_parallel else 1,
+                "tp_axis": mesh.axis_index("tp") if config.tp_strategy.tensor_parallel else -1,
                 "mesh": list(mesh.shape),
             }
         )
     )
     tag = f"w{rank:03d}"
-    one_process = world_group()[1] == 1
+    one_process = context_rank_and_size()[1] == 1
 
     def dump(kind: str, cname: str, tensor) -> None:
         out[f"label:{kind}:{cname}"] = np.asarray(label_json(tensor))
@@ -375,17 +368,12 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
     for name, tensor in params.items():
         dump("param", canonical_name(name, config), tensor)
 
-    def walk(node, path):
-        if isinstance(node, ttml.NamedParameters):
-            for name, tensor in node.items():
-                dump("state", "/".join(path) + ":" + canonical_name(name, config), tensor)
-        elif isinstance(node, dict):
-            for key, child in node.items():
-                walk(child, path + (str(key),))
-        else:
-            out["scalar:" + "/".join(path)] = np.asarray(node)
-
-    walk(optimizer.get_state_dict(), ())
+    tensors, scalars = optimizer_state(optimizer)
+    for key, tensor in tensors.items():
+        path, name = key.rsplit(":", 1)
+        dump("state", path + ":" + canonical_name(name, config), tensor)
+    for path, value in scalars.items():
+        out["scalar:" + path] = np.asarray(value)
     # What a resumed run does next: the scheduler's next LRs, the loader's next position and the next draw of each
     # generator (the ttml one as its state text: nothing draws from it on the host). The probes step the scheduler
     # and the loader and draw from the generators, so all three are put back: the dump leaves the run where it found
@@ -725,7 +713,7 @@ def main(argv=None) -> int:
         if opened:
             ttml.close_device_mesh()
         return MESH_OPEN_FAILED
-    rank, size = world_group()
+    rank, size = context_rank_and_size()
 
     def mark(what: str) -> None:
         """Progress markers: when a world is killed for running too long, the last one says which phase hung."""
@@ -838,8 +826,8 @@ def main(argv=None) -> int:
         if result.header.get("step") != args.steps:
             problems.append(f"header step {result.header.get('step')} != {args.steps}")
         expected_restored = ["scheduler", "dataloader"]
-        world_rank = ttnn.distributed_context_world_rank() if size > 1 else 0
-        if str(int(world_rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
+        # The generators are stored by position in the saving group, this world's rank here.
+        if str(int(rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
             expected_restored += ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init"]
             if "torch" in sys.modules:
                 expected_restored.append("rng.torch")

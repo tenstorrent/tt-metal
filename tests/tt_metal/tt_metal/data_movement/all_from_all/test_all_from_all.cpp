@@ -202,7 +202,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const AllFromAllConfig& test_c
         distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));  // Single device at (0,0)
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     Finish(cq);
 
@@ -236,6 +236,7 @@ void directed_ideal_test(
     CoreCoord sub_start_coord,
     CoreCoord mst_grid_size,
     CoreCoord sub_grid_size) {
+    sub_start_coord = unit_tests::dm::fit_grid_start(mesh_device, sub_start_coord, sub_grid_size);
     NOC noc_id = NOC::NOC_1;
 
     // Physical Constraints
@@ -683,6 +684,7 @@ void all_from_all_grid_directed_ideal_2_0(
     CoreCoord sub_start_coord,
     CoreCoord mst_grid_size,
     CoreCoord sub_grid_size) {
+    sub_start_coord = unit_tests::dm::fit_grid_start(mesh_device, sub_start_coord, sub_grid_size);
     auto grid = mesh_device.compute_with_storage_grid_size();
     uint32_t required_x = std::max(mst_start_coord.x + mst_grid_size.x, sub_start_coord.x + sub_grid_size.x);
     uint32_t required_y = std::max(mst_start_coord.y + mst_grid_size.y, sub_start_coord.y + sub_grid_size.y);

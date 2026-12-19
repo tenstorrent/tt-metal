@@ -38,23 +38,15 @@ tt::tt_metal::Shape expected_output_shape(bool position_aware, const ttnn::Tenso
 void GumbelSampleDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     auto check_tensor = [](const ttnn::Tensor& tensor, const std::string& name) {
-        // Storage / buffer / layout / dtype / memory layout ride the shared helper; only the
-        // op-specific checks (default tile geometry, derived padded shape) stay local.
+        // Storage / buffer / layout / dtype / memory layout and the default tile geometry ride the shared
+        // helpers; only the op-specific check of the derived padded shape stays local.
         check_device_tensor(
             tensor,
             "GumbelSample",
             name,
             {.dtypes = {tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::DataType::FLOAT32}});
 
-        const auto tile = tensor.tensor_spec().tile();
-        TT_FATAL(
-            tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
-            "GumbelSample: tensor '{}' must use the default {}x{} tile, got {}x{}",
-            name,
-            tt::constants::TILE_HEIGHT,
-            tt::constants::TILE_WIDTH,
-            tile.get_height(),
-            tile.get_width());
+        check_default_tile(tensor, "GumbelSample", name);
         auto expected_padded = tensor.logical_shape();
         expected_padded[-2] = tt::round_up(expected_padded[-2], tt::constants::TILE_HEIGHT);
         expected_padded[-1] = tt::round_up(expected_padded[-1], tt::constants::TILE_WIDTH);

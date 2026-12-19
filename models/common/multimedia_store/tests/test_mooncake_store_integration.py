@@ -25,6 +25,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -43,7 +44,7 @@ try:
     import mooncake
     import mooncake.store as mooncake_store
 
-    from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+    from models.common.multimedia_store.mooncake_store import MASTER_TIMEOUTS, MooncakeEmbeddingReader
 except ImportError as e:  # a broken env, so it fails rather than skips
     pytest.fail(f"no Mooncake client ({e}): uv pip install -r models/common/multimedia_store/requirements.txt", False)
 
@@ -105,9 +106,9 @@ def _stop(master: subprocess.Popen) -> None:
     master.wait(timeout=30)
 
 
-def _start_master(cleanup: contextlib.ExitStack, log_dir) -> tuple[int, int, int]:
-    """Starts mooncake_master on fresh ports, registering its cleanup, and returns (rpc, http, metrics) ports. A master
-    that exits while starting is retried on new ports."""
+def _start_master(cleanup: contextlib.ExitStack, log_dir) -> tuple[subprocess.Popen, int, int, int]:
+    """Starts mooncake_master on fresh ports, registering its cleanup, and returns it and its (rpc, http, metrics)
+    ports. A master that exits while starting is retried on new ports."""
     for attempt in range(START_ATTEMPTS):
         rpc, http, metrics = _free_port(), _free_port(), _free_port()
         log = log_dir / f"master-{attempt}.log"
@@ -126,7 +127,7 @@ def _start_master(cleanup: contextlib.ExitStack, log_dir) -> tuple[int, int, int
         )
         cleanup.callback(_stop, master)
         if _wait_until_healthy(master, metrics, log):
-            return rpc, http, metrics
+            return master, rpc, http, metrics
     pytest.fail(f"mooncake_master exited while starting, {START_ATTEMPTS} times; see {log_dir}")
 
 
@@ -135,7 +136,7 @@ def cluster(tmp_path_factory):
     # Each resource's cleanup is registered as soon as it exists, so a setup step that fails (the master never gets
     # healthy, a client can't join) still closes what was opened before it, in reverse order.
     with contextlib.ExitStack() as cleanup:
-        rpc, http, metrics = _start_master(cleanup, tmp_path_factory.mktemp("mooncake"))
+        _, rpc, http, metrics = _start_master(cleanup, tmp_path_factory.mktemp("mooncake"))
 
         def config(host: str, segment_bytes: int, key_transform: str = "hex") -> MediaEmbeddingStoreConfig:
             return MediaEmbeddingStoreConfig(
@@ -267,17 +268,17 @@ def test_missing_key(cluster, expect_error):
     before = cluster.store.stats.snapshot()
     with expect_error(Missing, absent.hex()):
         cluster.store.fetch(absent)
-    with expect_error(Missing, absent.hex()):
-        cluster.store.fetch_batch([FetchRequest(absent, 0, 64)])
+    (got,) = cluster.store.fetch_batch([FetchRequest(absent, 0, 64)])
+    assert type(got) is Missing and absent.hex() in str(got)
     with expect_error(Missing, absent.hex()):
         cluster.store.size(absent)
     after = cluster.store.stats.snapshot()
     assert after["misses"] == before["misses"] + 2 and after["errors"] == before["errors"]
 
 
-def test_batch_of_several_requests(cluster, expect_error):
+def test_batch_of_several_requests(cluster):
     """A forward's batch: ranges of values on this host and another in batched lookups at the master and one batched
-    read from the other host. One missing key fails the whole batch."""
+    read from the other host. A missing key fails only its request."""
     here = [cluster.put(cluster.store.segment) for _ in range(3)]
     there = [cluster.put(cluster.other.segment) for _ in range(2)]
     requests = [FetchRequest(k, 64 + 1000 * i, 4096) for i, (k, _) in enumerate(here + there)]
@@ -292,8 +293,10 @@ def test_batch_of_several_requests(cluster, expect_error):
     cluster.store.fetch_batch([FetchRequest(k) for k, _ in here])  # all on this host: in place
     assert cluster.master_lookups() - lookups == 1
     absent = hashlib.sha256(b"absent-media-key").digest()
-    with expect_error(Missing, absent.hex()):
-        cluster.store.fetch_batch(requests + [FetchRequest(absent)])
+    *got, missing = cluster.store.fetch_batch(requests + [FetchRequest(absent)])
+    assert type(missing) is Missing
+    for i, ((_, value), result) in enumerate(zip(here + there, got)):
+        assert bytes(result) == value[64 + 1000 * i : 64 + 1000 * i + 4096].tobytes()
 
 
 def test_many_values_from_both_stores(cluster):
@@ -338,3 +341,40 @@ def test_untransformed_non_ascii_media_key(cluster):
     media_key, value = cluster.put(cluster.other.segment, store_key="test-media-é-中")
     assert media_key == "test-media-é-中".encode()
     assert bytes(cluster.puller.fetch(media_key)) == value.tobytes()
+
+
+def test_a_master_that_stops_answering_fails_fetches_quickly(tmp_path, expect_error, monkeypatch):
+    """A fetch makes two calls to a master that stopped answering, each bounded by MC_RPC_TIMEOUT_MS, set to the
+    recommended 2000. Once the client's pings find the master gone, fetches fail without calling it; the outage counts
+    once."""
+    for name in MASTER_TIMEOUTS:
+        monkeypatch.setenv(name, "2000")
+    with contextlib.ExitStack() as cleanup:
+        master, rpc, http, _ = _start_master(cleanup, tmp_path)
+        reader = MooncakeEmbeddingReader.open(
+            MediaEmbeddingStoreConfig(
+                master=f"127.0.0.1:{rpc}",
+                segment=f"127.0.0.1:{_free_port()}",
+                segment_bytes=64 << 20,
+                metadata=f"http://127.0.0.1:{http}/metadata",
+                protocol="tcp",
+            )
+        )
+        cleanup.callback(reader.close)
+        with expect_error(Missing, "6162"):  # b"absent" as hex
+            reader.fetch(b"absent")
+        master.send_signal(signal.SIGSTOP)
+        cleanup.callback(master.send_signal, signal.SIGCONT)
+        t0 = time.monotonic()
+        with expect_error(StoreUnavailable, "unreachable"):
+            reader.fetch(b"absent")
+        assert time.monotonic() - t0 < 10
+        while reader._client.health_check() == 0:
+            assert time.monotonic() - t0 < 10, "the client's pings never found the master gone"
+            time.sleep(0.1)
+        t0 = time.monotonic()
+        with expect_error(StoreUnavailable, "unreachable"):
+            reader.fetch(b"absent")
+        assert time.monotonic() - t0 < 0.5
+        s = reader.stats.snapshot()
+        assert (s["unreachable"], s["master_timeouts"]) == (1, 1)

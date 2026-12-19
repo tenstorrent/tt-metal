@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
+#include "tt_metal/fabric/physical_node_id.hpp"
 
 #include <algorithm>
 #include <cctype>

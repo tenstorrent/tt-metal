@@ -49,15 +49,18 @@ Conventions (mirror ``tests/vad_variant_ops/``):
 from __future__ import annotations
 
 import math
+import os
 
 import pytest  # noqa: F401  (re-exported convenience for op files)
 import torch  # noqa: F401
 
 import ttnn
 
-# Generic helpers shared with the other Quasar op suites. The VAD-variant model also ran on a
-# 5x4 grid, so its 20-core memory-config helpers apply unchanged.
+# Generic helpers shared with the other Quasar op suites, including the bfloat8_b stand-in
+# switches (``bf8_dtype``). The VAD-variant model also ran on a 5x4 grid, so its 20-core
+# memory-config helpers apply unchanged.
 from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # noqa: F401
+    BLOCK_FLOAT_DTYPES,
     DTYPES,
     MODEL_GRID_X,
     MODEL_GRID_Y,
@@ -65,6 +68,7 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     assert_lossless,
     assert_pcc,
     assert_shape_dtype,
+    bf8_dtype,
     comp_pcc,
     from_tt,
     hs20,
@@ -76,9 +80,13 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     to_tt,
     to_tt_mem,
     torch_rand,
+    uint32_dtype,
     with_default_mesh,
     with_mesh_l1small,
+    xfail_bf16_mx_activation_on_quasar,
+    xfail_bf8_on_quasar,
     xfail_on_quasar,
+    xfail_uint32_on_quasar,
 )
 
 # =============================================================================
@@ -129,7 +137,7 @@ def op(name: str, *, experimental: bool = False):
     objects are rejected on Quasar (``tt_metal/impl/kernels/kernel.hpp``); the ports live in
     ``ttnn.experimental.quasar``. Elsewhere the mainline op (``ttnn.<name>``, or
     ``ttnn.experimental.<name>`` for ``experimental=True``) is used. Ops whose mainline
-    factory is already Metal 2.0 (unary, permute, intimg, interleaved<->sharded) and ops with
+    factory is already Metal 2.0 (unary, permute, intimg, typecast, interleaved<->sharded) and ops with
     no port yet are called directly instead.
     """
     if is_quasar():
@@ -140,6 +148,33 @@ def op(name: str, *, experimental: bool = False):
 def xfail_no_quasar_port(op_name: str) -> None:
     """xfail on Quasar for an op whose mainline factory builds legacy kernels and has no port yet."""
     xfail_on_quasar(f"{op_name} has no Quasar port: its mainline factory builds legacy DataMovementKernels")
+
+
+def on_emulator() -> bool:
+    """True when ``TT_METAL_SIMULATOR`` is a directory: the Quasar RTL emulator or a simulation server.
+
+    ttsim run directly is a ``.so`` file instead.
+    """
+    sim = os.environ.get("TT_METAL_SIMULATOR", "")
+    return bool(sim) and os.path.isdir(sim)
+
+
+def xfail_dram_overflow_on_emulator(mesh_device, needed_bytes: int, what: str) -> None:
+    """xfail on the Quasar emulator when ``needed_bytes`` of DRAM cannot be allocated there.
+
+    The emulator models back only 64 MiB of DRAM per channel (``qa_emulator_models.hpp``), against
+    1 GiB on Quasar and on ttsim, so a case whose tensors are small can still run out of DRAM
+    through an op's intermediate buffers. Elsewhere the case runs, so a real out-of-memory still fails.
+    """
+    if not (is_quasar() and on_emulator()):
+        return
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    free_bytes = view.num_banks * view.largest_contiguous_bytes_free_per_bank
+    if needed_bytes > free_bytes:
+        pytest.xfail(
+            f"{what} needs {needed_bytes} B of DRAM; the Quasar emulator has {free_bytes} B free "
+            "(64 MiB per channel, #69848)"
+        )
 
 
 def hs_rows(rows: int, num_cores: int = MODEL_NUM_CORES) -> int:

@@ -54,7 +54,10 @@ inline constexpr int64_t kArenaMax = 1344 * 1024;  // the arena's largest size a
 // The kernels' args blocks (head_workload.cpp head_args_to_dram): a region past the arena's regions on every arena core
 // - the RISCV_0 kernel's block, the RISCV_1 kernel's, the compute kernel's page. Taken off the arena's cap.
 inline constexpr int64_t kHeadArgsBytes = 12 * 1024;
-inline constexpr uint32_t kDestTiles = 8;  // the compute kernel's DEST tiles
+// The compute kernel's DEST: half-sync, kDestTiles fp32 tiles a half
+inline constexpr uint32_t kDestTiles = 4;
+// A wide pass's output tiles: its K steps through DEST windows, L1-accumulated
+inline constexpr uint32_t kWidePassTiles = 2 * kDestTiles;
 // A flag word's stride: the head's flag / counter words sit 16 B apart (a word each, the rest of its 16 B unused)
 inline constexpr uint32_t kFlagBytes = 16;
 inline constexpr uint32_t kFlagWords = kFlagBytes / 4;  // (in uint32 words: a word-tensor size of N flags is N x 4)
@@ -127,12 +130,16 @@ public:
         int scatter,
         uint32_t links,
         uint32_t max_pass_width,
-        bool compact_reduce_scatter_zones);
+        bool compact_reduce_scatter_zones,
+        bool defer_relay_finishes);
 
     uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
         chunk_row_tiles, num_cores;
     int scatter;
     bool compact_reduce_scatter_zones;
+    // a chunk's relay finishes after the next chunk's gate / up, so they don't stall it in lockstep; not with a gate /
+    // up that holds DEST, which is long (Kimi-K3: the deferred relays would delay the reduce-scatter)
+    bool defer_relay_finishes;
     ReduceScatterKind kind;
     ReduceScatterTransport transport;
     uint32_t core_block_tiles = 0;
@@ -159,6 +166,7 @@ public:
     std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<Operation, uint32_t>> operations(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<bool> deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<uint32_t, ReduceScatterDirection>> handoffs(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::optional<uint32_t> down(uint32_t position, ReduceScatterDirection direction) const;
@@ -210,6 +218,10 @@ struct SharedExpertArgs {
     uint32_t router_iterations = 1;  // the router stage over row_chunks / router_iterations row chunks at a time
     int64_t arena_max = kArenaMax;
     WeightDtype w_dtype = WeightDtype::Bf8;
+    // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
+    bool gate_up_holds_dest = false;
+    // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
+    bool whole_k_families = false;
 };
 
 struct SharedExpertSizing {
@@ -219,8 +231,8 @@ struct SharedExpertSizing {
     uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, hidden_dim, shared_expert_dim,
         shards;
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
-        family1_size, gate_up_passes, gate_up_passes_without_latent, down_passes, down_k_step_tiles, down_k_steps,
-        w_blocks_per_chunk, w_slot_tiles, w_tile_bytes;
+        family1_size, gate_up_passes, down_passes, down_k_step_tiles, down_k_steps, w_blocks_per_chunk, w_slot_tiles,
+        w_tile_bytes;
     uint32_t max_column_pairs, max_down_pass_width, gate_up_pass_width,
         max_latent_column_tiles = 0, latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
         prep_block_column_tiles = 0;
@@ -228,9 +240,24 @@ struct SharedExpertSizing {
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
     std::vector<std::vector<uint32_t>> gate_up_pass_widths, down_pass_widths;
+    // a gate / up pass's latent tiles: its last ones (the rest gate / up pairs - a pass may hold both)
+    std::vector<std::vector<uint32_t>> gate_up_pass_latent;
+    // the kernels' gate / up pass words: width | latent tiles << 8
+    std::vector<uint32_t> gate_up_pass_words(uint32_t column) const {
+        std::vector<uint32_t> out;
+        out.reserve(gate_up_pass_widths[column].size());
+        for (size_t pass = 0; pass < gate_up_pass_widths[column].size(); ++pass) {
+            out.push_back(gate_up_pass_widths[column][pass] | (gate_up_pass_latent[column][pass] << 8));
+        }
+        return out;
+    }
     // the router logits on the engine (args.router)
     uint32_t router_expert_tiles_per_column = 0, router_row_tiles_per_group = 0, router_k_chunk_tiles = 0;
     bool router_overlays_zones = false, router_overlays_latent = false, router_overlay = false;
+    // the last router iteration's partial logits (ro) sent from the W stream's loop, after the W stream starts: ro
+    // not over a region written before the engine's first down pass (hall: other cores' h; lat: the latent pass) -
+    // the column dataflow holds the down pass's W until ro is out
+    bool router_out_deferred = false;
     Regions reduce_scatter_sizes;  // the reduce-scatter's regions
     int64_t arena_bytes = 0;
     Regions offsets;  // region offsets, arena order

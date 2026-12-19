@@ -8,6 +8,10 @@ The export holds only ``transformer_ref/`` and its sampling contract (``fastvide
 encoder, processor and both VAEs come from the base ``weights_dir``, which must be the base revision the export was
 distilled against or one whose shared partitions are byte-identical to it.
 
+``vsa_config`` defaults to the export's trained sparsity, tile size and reference keep rate;
+``MINIMAX_H3_VSA_SPARSITY``, ``MINIMAX_H3_VSA_TILE_SIZE`` and ``MINIMAX_H3_VSA_REF_KEEP_RATE`` override them, and
+sparsity 0 runs dense.
+
 The widened output heads never reach the device: each forward's block is fused on host once per process and the
 transformer runs step ``i`` with step ``i``'s pair of normal-width projections (see ``pdd_minimax_h3``).
 """
@@ -24,12 +28,10 @@ from safetensors import safe_open
 
 from ...layers.linear import Linear
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
-from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
 from .pdd_minimax_h3 import PDD_HEADS, MiniMaxH3PDDContract
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
-from .vsa_geometry import VSA_TILE_TOKENS
-from .weights_minimax_h3 import WeightsNotFoundError
+from .weights_minimax_h3 import WeightsNotFoundError, resolve_vsa_config
 
 _GATE_SUFFIX = ".attn.to_gate_compress.weight"
 _INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
@@ -57,6 +59,10 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
             if kwargs.get(name) not in (None, value):
                 raise ValueError(f"{name} {kwargs[name]} conflicts with the export's {value}")
             kwargs[name] = value
+        if kwargs.get("vsa_config") is None:
+            kwargs["vsa_config"] = resolve_vsa_config(
+                self.pdd.vsa_sparsity, self.pdd.vsa_tile_size, self.pdd.vsa_ref_keep_rate
+            )
         self._pdd_transformer_dir = self.pdd_export_dir / self.pdd.transformer_component
         self._pdd_digest = _export_digest(self._pdd_transformer_dir)
         logger.info(f"PDD export {self.pdd_export_dir} -> weight-cache digest {self._pdd_digest[:12]}")
@@ -64,15 +70,10 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         self._pdd_heads: list[tuple[Linear, Linear]] | None = None
         super().__init__(task=task, **kwargs)
         if self.vsa_config is not None:
-            # The fused routing scores 64-token tiles over the target video alone; references stay dense.
-            logger.warning(
-                f"VSA runs {VSA_TILE_TOKENS}-token tiles over the target video only; the export was trained on "
-                f"{self.pdd.vsa_tile_size}-token tiles with reference videos kept at {self.pdd.vsa_ref_keep_rate}"
-            )
-            if self.vsa_config.sparsity != self.pdd.vsa_sparsity:
-                logger.warning(
-                    f"VSA sparsity {self.vsa_config.sparsity} overrides the export's {self.pdd.vsa_sparsity}"
-                )
+            for name in ("sparsity", "tile_size", "ref_keep_rate"):
+                value, trained = getattr(self.vsa_config, name), getattr(self.pdd, f"vsa_{name}")
+                if value != trained:
+                    logger.warning(f"VSA {name} {value} overrides the export's {trained}")
         logger.info(
             f"PDD export {self.pdd_export_dir.name}: {self.pdd.num_forwards} forwards over a {self.pdd.pdd_steps}-head "
             f"grid, blocks {list(self.pdd.step_indices)}, shifts {self.pdd.video_shift:g}/{self.pdd.audio_shift:g}"
@@ -81,11 +82,6 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
-
-    @staticmethod
-    def export_vsa_config(export_dir: str | Path) -> MiniMaxH3VSAConfig:
-        """The export's trained sparsity."""
-        return MiniMaxH3VSAConfig(sparsity=MiniMaxH3PDDContract.from_export(export_dir).vsa_sparsity)
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
         """`num_inference_steps` counts sigma grid points and defaults to the export's forwards + 1."""

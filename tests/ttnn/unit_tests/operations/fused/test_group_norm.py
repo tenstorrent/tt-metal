@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import (
+from tests.ttnn.unit_tests.operations.fused.sdxl_group_norm_cases import (
     run_sdxl_base_group_norm,
     run_sdxl_base_group_norm_negative_mask,
     run_sdxl_base_group_norm_test,
@@ -508,7 +508,7 @@ def test_group_norm_height_sharded_non_tile_aligned(device, N, C, H, W, num_grou
 @pytest.mark.parametrize(
     "use_welford, out_row_major",
     [(False, False), (True, False), (False, True)],
-    ids=["tile_reduction", "two_pass_tile_fallback", "row_major_out"],
+    ids=["tile_reduction", "welford_requested_falls_back", "row_major_out"],
 )
 def test_group_norm_block_sharded_non_tile_aligned(
     device, N, C, H, W, num_groups, grid_y, grid_x, use_welford, out_row_major
@@ -576,8 +576,10 @@ def test_group_norm_block_sharded_non_tile_aligned(
     input_tensor = ttnn.to_memory_config(input_tensor, sharded_mem_config)
 
     # Twice: the sharded path ships the corrected reduce scaler and K as RUNTIME args, so a
-    # program-cache hit on the second call must not lose or stale them.
-    for _ in range(2):
+    # program-cache hit on the second call must not lose or stale them. use_welford=True only on the
+    # second call: it falls back to the first call's program, so it adds no cache entry and gives the same bits.
+    outputs, cache_entries = [], []
+    for call_use_welford in (False, use_welford):
         output_tensor = ttnn.group_norm(
             input_tensor,
             num_groups=num_groups,
@@ -588,12 +590,16 @@ def test_group_norm_block_sharded_non_tile_aligned(
             core_grid=grid_size,
             output_layout=ttnn.ROW_MAJOR_LAYOUT if out_row_major else ttnn.TILE_LAYOUT,
             inplace=False,
-            use_welford=use_welford,
+            use_welford=call_use_welford,
         )
         ttnn.synchronize_device(device)
-    output_tensor = ttnn.to_memory_config(output_tensor, ttnn.DRAM_MEMORY_CONFIG)
-    output_tensor = ttnn.to_torch(ttnn.from_device(output_tensor))
-    output_tensor = output_tensor.reshape(N, 1, -1, C)[:, :, : W * H, :]
+        output_tensor = ttnn.to_memory_config(output_tensor, ttnn.DRAM_MEMORY_CONFIG)
+        outputs.append(ttnn.to_torch(ttnn.from_device(output_tensor)))
+        cache_entries.append(device.num_program_cache_entries())
+    if use_welford:
+        assert cache_entries[1] == cache_entries[0]
+        assert torch.equal(outputs[1], outputs[0])
+    output_tensor = outputs[1].reshape(N, 1, -1, C)[:, :, : W * H, :]
 
     assert_numeric_metrics(torch_output_tensor, output_tensor, atol=0.08, frobenius_threshold=0.03)
 
@@ -1580,6 +1586,59 @@ def test_group_norm_bf16_negative_mask(device, N, C, H, W, num_groups):
     )
 
 
+@pytest.mark.parametrize("grid_y, grid_x", [(1, 1), (8, 8)], ids=["1_core", "8x8_cores"])
+@pytest.mark.parametrize("rows_per_core", [32, 64, 96], ids=lambda r: f"rows_per_core={r}")
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+def test_group_norm_negative_mask_short_shard(device, grid_y, grid_x, rows_per_core, fp32_dest_acc_en):
+    """
+    Height-sharded group_norm with a caller-supplied negative mask, where each core holds only 1-3
+    tile rows. The negative-mask path rewrites the tilized input in place for every group, so a
+    tile read back before its pack lands shows up here as output = reference + input.
+    """
+    if device.core_grid.y < grid_y or device.core_grid.x < grid_x:
+        pytest.skip(f"device grid is smaller than {grid_x}x{grid_y}")
+    torch.manual_seed(0)
+    N, C, G = 1, 128, 8
+    num_cores = grid_y * grid_x
+    HW = rows_per_core * num_cores
+
+    torch_input = torch.rand((N, C, 1, HW), dtype=torch.bfloat16)
+    torch_output = torch.nn.functional.group_norm(torch_input.float(), G).permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (N * HW // num_cores, C), ttnn.ShardOrientation.ROW_MAJOR)
+    sharded_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=sharded_mem_config,
+    )
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, 1, ttnn.bfloat8_b), device)
+    negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, ttnn.bfloat8_b), device)
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+    )
+
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=G,
+        input_mask=input_mask,
+        negative_mask=negative_mask,
+        memory_config=sharded_mem_config,
+        core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+        inplace=False,
+        compute_kernel_config=compute_config,
+    )
+    tt_output = ttnn.to_torch(ttnn.from_device(tt_output)).float()
+
+    # PCC alone misses the race: output = reference + input still correlates above 0.999.
+    assert_numeric_metrics(
+        torch_output, tt_output, pcc_threshold=0.999, rtol=0.05, atol=0.05, frobenius_threshold=0.025
+    )
+
+
 # Stays in sanity at full size (#62486): it is the only test that builds the writer's
 # NEGATIVE_MASK_SYNTHESIZE branch. The op synthesizes the negative mask only when L1 is too tight for
 # the normal layout, and the ballast below is sized for this 128x128 input, so the shape cannot shrink.
@@ -1851,29 +1910,97 @@ def test_group_norm_rejects_tile_input_with_inplace(device, expect_error):
 
 @pytest.mark.parametrize("input_type", ["tile", "row_major", "row_major_sharded"])
 @pytest.mark.parametrize("C, num_groups", [(4, 1), (40, 5)])
-def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups, expect_error):
-    # Only ROW_MAJOR sharded input supports C that is not a multiple of 32.
+def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups):
+    if input_type == "row_major" and not is_wormhole_b0():
+        pytest.skip("interleaved ROW_MAJOR group_norm is Wormhole-only, see #52279")
     torch.manual_seed(0)
     x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
 
-    if input_type != "row_major_sharded":
-        layout = ttnn.TILE_LAYOUT if input_type == "tile" else ttnn.ROW_MAJOR_LAYOUT
-        tt_x = ttnn.from_torch(x, layout=layout, device=device)
-        with expect_error(RuntimeError, "must be a multiple of the tile width"):
-            ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
-        return
-
-    core_grid = ttnn.CoreGrid(y=1, x=8)
-    sharded = ttnn.create_sharded_memory_config(
-        (1024 // 8, C), core_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
-    )
-    tt_x = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
-    out = ttnn.group_norm(tt_x, num_groups=num_groups, memory_config=sharded, core_grid=core_grid, inplace=False)
+    if input_type == "row_major":
+        tt_x = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
+    elif input_type == "tile":
+        tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
+    else:
+        core_grid = ttnn.CoreGrid(y=1, x=8)
+        sharded = ttnn.create_sharded_memory_config(
+            (1024 // 8, C), core_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+        )
+        tt_x = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
+        out = ttnn.group_norm(tt_x, num_groups=num_groups, memory_config=sharded, core_grid=core_grid, inplace=False)
 
     expected = torch.nn.functional.group_norm(x.float().permute(0, 3, 1, 2), num_groups).permute(0, 2, 3, 1)
     assert_numeric_metrics(
         expected, ttnn.to_torch(out).float(), pcc_threshold=0.999, rtol=0.02, atol=0.06, frobenius_threshold=0.015
     )
+
+
+@pytest.mark.parametrize("use_mask", [False, True], ids=["no_mask", "mask"])
+@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford"])
+@pytest.mark.parametrize(
+    "N, C, num_groups",
+    [
+        (1, 40, 5),  # group size 8 divides the tile: padded 64 splits into 2 slices of 32
+        (1, 72, 9),  # 3 slices
+        (1, 100, 25),  # group size 4, 4 slices, the last slice has padding-only groups
+        (1, 168, 7),  # group size 24: slices of 96 hold 4 whole groups
+        (1, 48, 3),
+        (2, 40, 5),  # batch 2
+    ],
+)
+def test_group_norm_tile_non_aligned_channels_dram_params(device, N, C, num_groups, use_welford, use_mask):
+    # Gamma/beta/mask come from the public helper, as a model would build them. Each group gets its own
+    # scale and offset so that mixing groups, or counting tile padding, changes the numbers.
+    torch.manual_seed(0)
+    HW = 1024
+    x = torch.randn(N, C, HW, 1)
+    group_size = C // num_groups
+    for g in range(num_groups):
+        x[:, g * group_size : (g + 1) * group_size] = x[:, g * group_size : (g + 1) * group_size] * (g + 1) + 2 * g
+    gamma = torch.rand(C) + 0.5
+    beta = torch.randn(C)
+    expected = torch.nn.functional.group_norm(x, num_groups, weight=gamma, bias=beta, eps=1e-5)
+    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    [gamma_t, beta_t], mask_t = ttnn.dram_group_norm_params_from_torch(
+        [gamma, beta], C, num_groups, device, core_grid=device.core_grid
+    )
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        weight=gamma_t,
+        bias=beta_t,
+        input_mask=mask_t if use_mask else None,
+        inplace=False,
+        use_welford=use_welford,
+    )
+    out = ttnn.to_torch(ttnn.from_device(out)).float()
+    assert out.shape == expected.shape
+    assert (out - expected.float()).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize(
+    "C, num_groups",
+    [
+        (120, 8),  # groups of 15 straddle tile edges
+        (100, 5),  # groups of 20: no slice of the padded 128 is whole tiles and whole groups
+        (48, 16),  # groups of 3
+    ],
+)
+def test_group_norm_rejects_tile_non_aligned_groups_straddling_tiles(device, C, num_groups, expect_error):
+    # Interleaved TILE input whose groups cannot be split across cores is rejected until #40280.
+    x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
+    tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with expect_error(RuntimeError, "straddle tile edges"):
+        ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
 
 
 def test_group_norm_rejects_host_input_mask(device, expect_error):
@@ -2657,14 +2784,12 @@ USER_KERNEL_CONFIG_PATHS = [("mcast", 1, 1024), ("no_mcast", 4, 128), ("sharded"
 # approx_mode and fp32_acc). Tests that compare a user config against the op's default build it with these helpers, so
 # if the default changes, those tests fail and point here. Update both helpers to match the new default.
 #
-# The default uses HiFi4 on every architecture, including Wormhole. On Wormhole, HiFi4 with fp32_dest_acc_en can give
-# rare wrong outputs from a hardware bug (#38306), so other ops (matmul, softmax, batch norm, reductions) drop to HiFi3
-# there. group_norm's default does not yet, so the user config here also uses HiFi4 on Wormhole: otherwise it would not
-# match the default and the comparison would fail for a reason unrelated to the setting under test.
+# The default uses HiFi4, except HiFi3 on Wormhole with fp32_dest_acc_en: there HiFi4 can give rare wrong outputs from a
+# hardware bug (#38306), as in the other ops (matmul, softmax, batch norm, reductions).
 def group_norm_default_kernel_config(device, fp32_dest_acc_en):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=ttnn.MathFidelity.HiFi3 if fp32_dest_acc_en and is_wormhole_b0() else ttnn.MathFidelity.HiFi4,
         math_approx_mode=True,
         fp32_dest_acc_en=fp32_dest_acc_en,
     )
@@ -2711,8 +2836,11 @@ def test_group_norm_user_fp32_dest_acc_en_honored_for_bf16_input(device, use_wel
     def run(fp32_dest_acc_en):
         compute_kernel_config = None
         if fp32_dest_acc_en is not None:
-            # The op's default config with only fp32_dest_acc_en changed (HiFi4 on Wormhole too; see the helper).
-            compute_kernel_config = group_norm_default_kernel_config(device, fp32_dest_acc_en)
+            # The op's default config for this input with only fp32_dest_acc_en changed, so the fidelity stays fixed.
+            compute_kernel_config = group_norm_default_kernel_config(
+                device, group_norm_default_fp32_dest_acc_en(ttnn.bfloat16, use_welford)
+            )
+            compute_kernel_config.fp32_dest_acc_en = fp32_dest_acc_en
         return _run_group_norm_user_kernel_config(device, x, G, path, ttnn.bfloat16, compute_kernel_config, use_welford)
 
     out_default = run(None)
@@ -2767,3 +2895,46 @@ def test_group_norm_output_defaults_to_input_memory_config(device, input_memory)
     assert_numeric_metrics(
         ref, ttnn.to_torch(tt_output).float(), pcc_threshold=0.999, rtol=0.02, atol=0.05, frobenius_threshold=0.01
     )
+
+
+# The DRAM grid helper must count each batch's H*W padded to whole tiles, as group_norm does, so its grid is accepted.
+def test_group_norm_accepts_dram_grid_from_helper(device):
+    N, C, H, W, G = 8, 256, 28, 28, 32
+    tt_input = ttnn.from_torch(torch.rand(N, 1, H * W, C), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=G, input_nhw=N * H * W, num_batches=N
+    )
+    ttnn.group_norm(tt_input, num_groups=G, core_grid=grid, inplace=False)
+
+
+# Row-major gamma/beta must have one row per 32 channels; any other row count is rejected.
+@pytest.mark.parametrize("affine", ["gamma", "beta"])
+@pytest.mark.parametrize("num_rows", [2, 6], ids=["narrower", "wider"])
+@pytest.mark.parametrize(
+    "shard_strategy",
+    [None, ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.BLOCK],
+    ids=["interleaved", "height_sharded", "block_sharded"],
+)
+def test_group_norm_rejects_gamma_beta_row_count_mismatch(device, shard_strategy, num_rows, affine, expect_error):
+    HW, C = 1024, 128  # C=128 needs 4 rows
+    skip_if_grid_too_small(device, SMALL_DEVICE_GRID)
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if shard_strategy is not None:
+        memory_config = ttnn.create_sharded_memory_config((1, 1, HW, C), SMALL_DEVICE_GRID, shard_strategy)
+    tt_input = ttnn.from_torch(
+        torch.rand(1, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    rows = {"gamma": C // 32, "beta": C // 32, affine: num_rows}
+    weight, bias = (
+        ttnn.from_torch(
+            torch.rand(1, 1, rows[name], 32), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        for name in ("gamma", "beta")
+    )
+
+    with expect_error(RuntimeError, f"{affine.capitalize()} tensor has {num_rows} rows"):
+        ttnn.group_norm(tt_input, num_groups=4, weight=weight, bias=bias, memory_config=memory_config, inplace=False)

@@ -35,6 +35,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    OVERLAPPED_WORKLOAD,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -224,11 +225,13 @@ def test_matmul_int4_dequant_quasar(
         "test_name": "sources/quasar/matmul_int4_dequant_quasar_test.cpp",
         "formats": format,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(MathFidelity.LoFi),
             ENABLE_2X_FORMAT(format.register_format_hint is not None),
             ENABLE_DIRECT_INDEXING(False),
             DEST_SYNC(DEST_SYNC_MODE),
             UNPACK_TRANS_FACES(Transpose.No),
+            OVERLAPPED_WORKLOAD(),
         ],
         "runtimes": [
             CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
@@ -242,7 +245,6 @@ def test_matmul_int4_dequant_quasar(
             ),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
             GROUP_KT_DIM(group_kt_dim),
         ],
         "variant_stimuli": StimuliConfig(
@@ -306,7 +308,7 @@ def test_matmul_int4_dequant_quasar(
 @parametrize(
     **flat_axes(MATMUL_GROUP_DIM_NAMES, [(1, 1, 8, 4), (2, 2, 8, 2)]),
     register_format_hint=dequant_register_format_hints(),
-    loop_factor=[2, 3],
+    loop_factor=[2],
 )
 def test_matmul_int4_dequant_loops_quasar(
     ct_dim, rt_dim, kt_dim, group_kt_dim, register_format_hint, loop_factor

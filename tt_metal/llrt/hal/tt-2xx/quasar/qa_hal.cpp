@@ -371,9 +371,8 @@ public:
         if (hal_.quasar_arch_variant_ == IpVariant::HORIZON) {
             defines.push_back("IP_VARIANT_HORIZON");
         }
-        // ttsim does not model the tensix global semaphore registers. UMD picks ttsim over RTL
-        // emulation by the same .so test.
-        if (params.rtoptions.get_simulator_path().extension() == ".so") {
+        // Gates only the NOC ATT builds' address-generator path, which ttsim does not model.
+        if (params.rtoptions.is_ttsim_simulator()) {
             defines.push_back("TT_METAL_TTSIM");
         }
         // The map comes from RunTimeOptions (TT_METAL_NOC_ATT, or the qsr.s1 default MetalEnvImpl
@@ -385,7 +384,7 @@ public:
             // define hash, so toggling can never reuse stale binaries.
             const quasar_att::MapInfo* map_info = quasar_att::find_map(*att_map);
             if (map_info == nullptr) {
-                TT_THROW("Unknown TT_METAL_NOC_ATT map '{}' (expected {})", *att_map, quasar_att::KNOWN_MAP_NAMES);
+                TT_THROW("Unknown TT_METAL_NOC_ATT map '{}' (expected {})", *att_map, quasar_att::known_map_names());
             }
             defines.push_back(std::string(map_info->config_define));
             // Fast dispatch runs on the V3 CQ flag family (cq_dispatch/cq_prefetch
@@ -402,6 +401,12 @@ public:
                 defines.push_back("ATT_PROGRAM_FOR_TEST");
             }
         } else {
+            // NOC API V1 issues legacy NIU cmdbuf traffic, which underflows the overlay's per-TR_ID counters and
+            // hangs the RTL (AIHWE-6410), so V1 is allowed only on ttsim. The emulator is also a Simulator target.
+            TT_FATAL(
+                params.rtoptions.get_quasar_noc_api_version() != 1 || params.rtoptions.is_ttsim_simulator(),
+                "TT_METAL_QUASAR_NOC_API_VERSION=1 is supported only on ttsim, not on Quasar-based silicon or the "
+                "emulator: use the default NOC API V2");
             defines.push_back("NOC_API_V" + std::to_string(params.rtoptions.get_quasar_noc_api_version()));
         }
         return defines;
@@ -420,7 +425,6 @@ public:
     }
 
     std::string common_flags(const Params& params) const override {
-        // TODO: Use correct tt-qsr cpu options #32893
         std::string cflags =
             params.processor_class == HalProcessorClassType::DM ? "-mcpu=tt-qsr64-rocc " : "-mcpu=tt-qsr32-tensix ";
         cflags += "-fno-extern-tls-init ";

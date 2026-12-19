@@ -36,13 +36,6 @@ void calculate_binop_with_scalar(std::uint32_t param) {
     const sfpi::vFloat parameter = __builtin_bit_cast(float, param);
     // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
     constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !is_fp32_dest_acc_en;
-    // The RNE constants are bound once, not per row. Unassigned unless the rounding below uses them.
-    sfpi::vUInt rne_bias;
-    sfpi::vUInt rne_mask;
-    if constexpr (round_to_bf16_rne) {
-        rne_bias = kBf16RneBias;
-        rne_mask = kBf16RneMask;
-    }
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
         sfpi::vFloat result;
@@ -56,7 +49,7 @@ void calculate_binop_with_scalar(std::uint32_t param) {
         } else if constexpr (BINOP_MODE == RSUB) {
             result = parameter - val;
             if constexpr (round_to_bf16_rne) {
-                result = float32_to_bf16_rne(result, rne_bias, rne_mask);
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
         }
 
@@ -106,21 +99,6 @@ void calculate_sub_int32(std::uint32_t scalar) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = a - s;
         sfpi::dst_reg++;
     }
-}
-
-// Quasar has no UInt32 data format. The Compute API keeps add_unary_tile_uint32 / sub_unary_tile_uint32 on every
-// arch so binop_with_scalar.h stays includable; a kernel that calls one fails to build.
-[[gnu::error("add_unary_tile_uint32 / sub_unary_tile_uint32 are not supported on Quasar")]] void
-unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
-
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_add_uint32([[maybe_unused]] std::uint32_t scalar) {
-    unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
-}
-
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_sub_uint32([[maybe_unused]] std::uint32_t scalar) {
-    unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
 }
 
 }  // namespace ckernel::sfpu

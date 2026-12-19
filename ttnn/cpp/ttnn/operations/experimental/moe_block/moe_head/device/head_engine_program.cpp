@@ -8,10 +8,12 @@
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
+// The engine's K order: K steps a segment, the segments, then the segment order (K segment ids - shard x segments a
+// shard + segment: my own shard's, then each arrival wave's shards a segment at a time; HeadModel::segment_order)
 std::vector<uint32_t> ChipProgram::shard_order_args() const {
-    std::vector<uint32_t> shard_order = model.shard_order(coord).first;
-    std::vector<uint32_t> out = {sizing.num_k_steps / u32(shard_order.size()), u32(shard_order.size())};
-    out.insert(out.end(), shard_order.begin(), shard_order.end());
+    const std::vector<uint32_t> order = model.segment_order(coord);
+    std::vector<uint32_t> out = {model.x_segment_steps, u32(order.size())};
+    out.insert(out.end(), order.begin(), order.end());
     return out;
 }
 
@@ -20,7 +22,13 @@ std::vector<uint32_t> ChipProgram::shard_order_args() const {
 Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const {
     const uint32_t core_index = reduce_scatter.core_index(core_x, core_y);
     const auto handoffs = reduce_scatter.handoffs(position, core_x, core_y);
-    Args out = {u32(handoffs.size()), mailbox + model.handoff_bytes * core_index};
+    const auto deferred = reduce_scatter.deferred_relays(position, core_x, core_y);
+    const uint32_t deferred_handoffs = u32(std::count(deferred.begin(), deferred.end(), true));
+    TT_FATAL(handoffs.size() < moe_head_reduce_scatter_words::kHandoffCount.limit(), "moe_head: hand-offs a core");
+    Args out = {
+        moe_head_reduce_scatter_words::kHandoffCount.pack(u32(handoffs.size())) |
+            moe_head_reduce_scatter_words::kHandoffsDeferred.pack(deferred_handoffs),
+        mailbox + model.handoff_bytes * core_index};
     for (const auto& [_, direction] : handoffs) {
         const auto& port_core = port_virtual_cores.at(
             {direction == ReduceScatterDirection::Forward ? XDirection::Forward : XDirection::Backward,
@@ -180,12 +188,8 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
         }
         return out;
     }
-    const std::vector<uint32_t> shard_order = model.shard_order(coord).first;
-    const uint32_t k_steps_per_shard = sizing.num_k_steps / u32(shard_order.size());
-    std::map<uint32_t, uint32_t> rank;
-    for (uint32_t k = 0; k < shard_order.size(); ++k) {
-        rank[shard_order[k]] = k;
-    }
+    const std::vector<uint32_t> segment_ranks = model.ranks(coord);  // (per K segment: its index in the order)
+    const uint32_t segment_steps = model.x_segment_steps;
     const uint32_t family0_slots = sizing.family0_slots(core_x), owned_slots = sizing.owned_slots(core_x);
     const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
     for (uint32_t owner_row = 0; owner_row < owner_row_tiles; ++owner_row) {
@@ -202,8 +206,9 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
             continue;
         }
         const uint32_t core_row_tile = local_row_tile % row_tiles_per_core;
-        for (uint32_t j = 0; j < shard_order.size() * k_steps_per_shard; ++j) {
-            const uint32_t k_step = rank.at(j / k_steps_per_shard) * k_steps_per_shard + j % k_steps_per_shard;
+        for (uint32_t j = 0; j < segment_ranks.size() * segment_steps; ++j) {
+            // (K step j's processing position)
+            const uint32_t k_step = segment_ranks.at(j / segment_steps) * segment_steps + j % segment_steps;
             const auto [column, family, _] = sizing.owner(k_step);
             if (column != core_x) {
                 continue;
@@ -229,13 +234,16 @@ std::vector<uint32_t> ChipProgram::prep_compute(
         rest(compute_args.begin() + 1 + num_operations, compute_args.end());
     uint32_t last_down_pass = 0;
     for (uint32_t i = 0; i < operations.size(); ++i) {
-        if ((operations[i] & 0xFF) == 0) {
+        if (moe_head_reduce_scatter_words::kOperationKind.get(operations[i]) == 0) {
             last_down_pass = i;
         }
     }
     const uint32_t prep_units_index = u32(num_prefix_args + 1 + num_operations + 1 + rest.size());
     const auto units = prep_units(core_x, core_y);
-    operations.insert(operations.begin() + last_down_pass + 1, 3 | (prep_units_index << 8));
+    operations.insert(
+        operations.begin() + last_down_pass + 1,
+        moe_head_reduce_scatter_words::kOperationKind.pack(3) |
+            moe_head_reduce_scatter_words::kOperationIndex.pack(prep_units_index));  // (DispatchPrep)
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
     std::vector<uint32_t> out = {num_operations + 1};
     out.insert(out.end(), operations.begin(), operations.end());
@@ -454,7 +462,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 u32(((core_x * engine_rows + core_y) / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
                 (core_x * engine_rows + core_y) % num_dram_banks};
             add(ncrisc_args, router_logits_args);
-            add(ncrisc_args, sizing.gate_up_pass_widths[core_x]);
+            add(ncrisc_args, sizing.gate_up_pass_words(core_x));
             add(ncrisc_args, sizing.down_pass_widths[core_x]);
             add(ncrisc_args,
                 Args{
@@ -507,13 +515,16 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kWTileBytes, sizing.w_tile_bytes},
         {names::kWValidSemaphoreId, kWValidSemaphore},
         {names::kWFreeSemaphoreId, kWFreeSemaphore},
+        // (the compute's accumulation units: the segments and their K steps)
         {names::kKShards, shard_order[1]},
         {names::kKStepsPerShard, shard_order[0]},
+        {names::kXSegmentsPerShard, model.x_segments_per_shard},
         // (the shared expert's sizes; global_row_tile's owner form - row chunks over TP shards - or its chunk-major
         // form, the other's values 0)
         {names::kSharedExpertHSlots, sizing.h_slots},
         {names::kSharedExpertAccumulatorPages, sizing.accumulator_pages},
         {names::kSharedExpertDestTiles, kDestTiles},
+        {names::kGateUpHoldsDest, sizing.args.gate_up_holds_dest},
         {names::kSharedExpertOwnerChunkRowTiles, owner_form ? sizing.chunk_row_tiles / sizing.shards : 0},
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
@@ -536,7 +547,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         // (the latent's all-to-all, the other values 0 without it)
         {names::kLatentEnabled, latent},
         {names::kLatentCb, latent ? kLatentCb : 0},
-        {names::kSharedExpertGateUpPasses, latent ? sizing.gate_up_passes_without_latent : 0},
         {names::kLatentMaxColumnTiles, latent ? sizing.max_latent_column_tiles : 0},
         {names::kLatentPages, latent ? sizing.latent_pages : 0},
         {names::kLatentReadyCb, latent ? kLatentReadyCb : 0},
@@ -558,6 +568,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterXReadyFlagId, kRouterXReadyFlag},
         {names::kRouterWReadyFlagId, kRouterWReadyFlag},
         {names::kRouterDoneCredit, sizing.router_overlay},
+        {names::kRouterOutDeferred, sizing.router_out_deferred},
         {names::kRouterXSentFlagId, kRouterXSentFlag},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
@@ -625,7 +636,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         ComputeConfigDescriptor compute_config{
             .math_fidelity = model.config.fidelity,
             .fp32_dest_acc_en = true,
-            .dst_full_sync_en = kDestTiles == 8,
+            .dst_full_sync_en = false,  // (half-sync DEST: head_sizing.hpp kDestTiles)
             .math_approx_mode = false,
         };
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);

@@ -15,6 +15,7 @@ import pandas as pd
 
 _PERF = pathlib.Path(__file__).parents[3] / "perf"
 sys.path.insert(0, str(_PERF))
+import placement_check  # noqa: E402
 from placement_check import (  # noqa: E402
     POSITIONS,
     _value,
@@ -183,6 +184,33 @@ def test_nodes_maps_candidates_to_their_test(tmp_path):
     assert nodes(_candidates(tmp_path), window_map, cap=0) == ([], [0])
 
 
+def test_nodes_maps_a_candidate_whose_derived_column_was_blanked(tmp_path, monkeypatch):
+    """Stage 1 leaves a derived column out of a point's key; the fingerprint file still carries it."""
+    monkeypatch.setattr(
+        placement_check,
+        "_naming_history",
+        lambda: ({}, {}, {}, {"perf_x": {"tile_cnt"}}),
+    )
+    _side(tmp_path / "cur", [_BASE] * 5)
+    window_map = read_window_map([tmp_path / "cur" / "p0" / "perf_x.1.windowhash"])
+    path = tmp_path / "blanked.regressions.csv"
+    pd.DataFrame(
+        {
+            "marker": ["TILE_LOOP"],
+            "run_type": ["L1_TO_L1"],
+            "current": [_BASE * 1.2],
+            "baseline": [_BASE],
+            "delta_pct": [20.0],
+            "delta_cycles": [400.0],
+            "test_module": ["perf_x"],
+            "tile_cnt": [""],
+            "dest_acc": ["False"],
+        }
+    ).to_csv(path, index=False)
+
+    assert nodes(read_candidates(path), window_map, cap=10) == ([_NODE], [])
+
+
 def test_the_cap_is_shared_across_modules():
     def cand(module, delta, tile):
         return {
@@ -214,16 +242,16 @@ def test_report_shows_every_outcome(tmp_path):
     report = render([confirmed] + others, "wormhole")
 
     assert report.startswith("## Wormhole stage 2: ❌ 2 slower at every code position")
-    assert "### Confirmed regressions: all 1" in report
+    assert "<summary>Confirmed regressions: all 1</summary>" in report
     assert (
-        "### Slower at every position, loop code unchanged: needs a look: all 1"
+        "<summary>Slower at every position, loop code unchanged: needs a look: all 1</summary>"
         in report
     )
     assert (
-        "### Loop code changed, slower at some positions only: needs a look: all 1"
+        "<summary>Loop code changed, slower at some positions only: needs a look: all 1</summary>"
         in report
     )
-    assert "### Code-placement effects (hardware): all 1" in report
+    assert "<summary>Code-placement effects (hardware): all 1</summary>" in report
     assert "<summary>Not reproduced: all 1</summary>" in report
     assert "+20.0% / +20.0% / +20.0% / +20.0% / +20.0%" in report
 
@@ -235,7 +263,7 @@ def test_placement_only_is_not_a_failure_but_is_reported(tmp_path):
     report = render(_decide(tmp_path, base, cur), "wormhole")
 
     assert "ℹ️ no confirmed regression, code-placement effects only" in report
-    assert "### Code-placement effects (hardware): all 1" in report
+    assert "<summary>Code-placement effects (hardware): all 1</summary>" in report
 
 
 def test_nothing_measured_is_not_called_clean(tmp_path):

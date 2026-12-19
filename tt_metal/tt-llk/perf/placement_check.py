@@ -39,6 +39,7 @@ from regression_compare import (  # noqa: E402
     MODULE_COL,
     _medians,
     _module_thresholds,
+    _naming_history,
     _params,
     _read_frames,
     _run_type_of,
@@ -67,7 +68,12 @@ def _config_key(module, run_type, pairs):
 
 
 def read_window_map(paths):
-    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files."""
+    """{(module, run type, config): {"nodeid": ..., thread: hash}} from the stage runs' .windowhash files.
+
+    A column the catalog marks as derived is left out, as it is in a point's key: with it the key of a module
+    that has one matches no candidate, and every regression of that module reads as not re-measured.
+    """
+    derived = _naming_history()[3]
     out = {}
     for path in paths:
         frame = pd.read_csv(path, low_memory=False)
@@ -81,10 +87,11 @@ def read_window_map(paths):
             and c != "nodeid"
         ]
         for rec in frame.to_dict("records"):
+            module = _module_of_node(rec["nodeid"])
             key = _config_key(
-                _module_of_node(rec["nodeid"]),
+                module,
                 rec["window_run_type"],
-                ((c, rec[c]) for c in config),
+                ((c, rec[c]) for c in config if c not in derived.get(module, ())),
             )
             entry = out.setdefault(key, {"nodeid": rec["nodeid"]})
             entry[rec["window_thread"]] = rec["window_hash"]
@@ -295,7 +302,7 @@ _SECTIONS = (
         "Slower at some code positions only: the move follows where the code sits, not what it does. For a "
         "TILE_LOOP row, the loop code also did not change. This is real hardware behaviour (branch predictor, "
         "instruction fetch or similar), reported so it is not hidden.",
-        False,
+        True,
     ),
     (
         "not-reproduced",
@@ -369,11 +376,9 @@ def render(results, arch, limit_note=""):
             + [head, rule]
             + [_row(r, fixed.get(r["module"], ())) for r in rows[:_TOP_N]]
         )
-        if folded:
-            lines += ["", "<details>", f"<summary>{caption}</summary>", ""] + table
-            lines += ["", "</details>"]
-        else:
-            lines += ["", f"### {caption}", ""] + table
+        details = "<details>" if folded else "<details open>"
+        lines += ["", details, f"<summary>{caption}</summary>", ""] + table
+        lines += ["", "</details>"]
     return "\n".join(lines)
 
 

@@ -9,8 +9,6 @@ from tests.ttnn.nightly.unit_tests.operations.moreh.test_moreh_matmul import mor
 
 pytestmark = pytest.mark.use_module_device
 
-# The dot route (1-D inputs) forwards to moreh_dot_backward, which #58420 deprecates, so it isn't covered here.
-
 
 @pytest.mark.merge_gate
 @pytest.mark.parametrize(

@@ -38,7 +38,7 @@ inline void llk_pack_program_bfd(const std::uint32_t output_id) {
     // llk_unpack_program_bfd). Tied to the DFB<->buffer-descriptor decouple work.
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0, MODE>(
         get_output_tensor_shape(output_id),
-        get_local_dfb_interface(output_id).tc_slots[0].base_addr,
+        dfb_ring_base_addr(get_local_dfb_interface(output_id)),
         static_cast<std::uint32_t>(pack_dst_format[output_id]));
 }
 
@@ -161,13 +161,14 @@ inline void llk_pack_dest_init() {
 /**
  * @brief Configure packer ReLU at runtime from a packed uint32.
  * @param config Packed uint32: bits [1:0] = ReluType, bits [31:16] = threshold.
+ * @note DST_ACCUM_MODE stands for a 32-bit pack src: true for every float output except Fp8_e4m3 (16-bit pack src).
  */
 TT_ALWAYS_INLINE void llk_pack_relu_config(const std::uint32_t config) {
-    _llk_pack_relu_config_<p_pacr::PACK0, false /* EN_32B_DEST */>(ckernel::ReluConfig::from_packed(config));
+    _llk_pack_relu_config_<p_pacr::PACK0, DST_ACCUM_MODE>(ckernel::ReluConfig::from_packed(config));
 }
 
 TT_ALWAYS_INLINE void llk_pack_relu_config(const ckernel::ReluConfig& relu_config) {
-    _llk_pack_relu_config_<p_pacr::PACK0, false /* EN_32B_DEST */>(relu_config);
+    _llk_pack_relu_config_<p_pacr::PACK0, DST_ACCUM_MODE>(relu_config);
 }
 
 /**

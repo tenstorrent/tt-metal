@@ -75,6 +75,9 @@ def test_geometry(R, C):
 def test_streams_and_audits(R, C, t):
     g = SP.Geometry(R, C)
     st = g.streams(t)
+    if R == 2:
+        with expect_error(AssertionError, "AG2 split: the 8x4 row all-gather"):
+            g.streams(t, ag2s=True)
     assert set(st) == {"ag1", "ag2", "rs1", "rs2"}
     assert st["ag2"]["chunks"] == g.P * g.ag_chunks(t)
     assert st["rs1"]["kind"] == ("rs2" if g.P == 2 else "scatter")
@@ -100,8 +103,105 @@ def test_streams_and_audits(R, C, t):
                 hb = g.header_budget(r, c, t, rs1s=True)
                 assert hb.pop(("rs1a", "brisc")) == hb[("rs1", "brisc")] and hb == g.header_budget(r, c, t)
                 SP.audit_headers(g.header_budget(r, c, t, rs1s=True))
+                # rev 83 AG2 split: AG2's lane 1 holds row link 1 (gated by AR lane 1, its release list), rs2 there
+                # chained behind AG2's waiter instead of gated; nothing else moves (knob off: the plan above)
+                d1 = g.directions(r, c, g.line_axis)
+                for rs1s_ in (False, True):
+                    hs0, hs2 = g.holders(r, c, t, rs1s=rs1s_), g.holders(r, c, t, rs1s=rs1s_, ag2s=True)
+                    assert sorted(set(hs2) - set(hs0)) == sorted(
+                        [("ag2", 1, d, "gated", "ar_lane1") for d in d1] + [("rs2", 1, d, "chained", "ag2") for d in d1]
+                    )
+                    assert sorted(set(hs0) - set(hs2)) == sorted(("rs2", 1, d, "gated", "ar_lane1") for d in d1)
+                    aud = SP.audit_links(hs2)
+                    assert all(sorted(v) == ["ag2 gated", "ar_lane1 late", "rs2 chained"]
+                               for k, v in aud.items() if k.startswith("1:a1")), aud  # fmt: skip
+                    assert all(
+                        sorted(v) == ["ag2 gated", "ar_lane0 late"] for k, v in aud.items() if k.startswith("0:a1")
+                    )
+                    hb = g.header_budget(r, c, t, rs1s=rs1s_, ag2s=True)
+                    assert hb.pop((SP.AG2S_NAME, "brisc")) == hb[("ag2", "brisc")] == 4 * len(d1)
+                    assert hb == g.header_budget(r, c, t, rs1s=rs1s_)
+                    SP.audit_headers(g.header_budget(r, c, t, rs1s=rs1s_, ag2s=True))
     if R == 8:
         assert g.release_lists(t, rs1s=True) == g.release_lists(t) == {0: ["ag1", "ag2"], 1: ["rs1", "rs2"]}
+        # rev 83: AR lane 1 releases AG2's lane 1 instead of rs2; tt/tp_dsa_shard.py's late lists (ar_release over the
+        # stream objects in kernel order, lane k on link_base + k, chained streams never) hold the same lanes
+        assert g.release_lists(t, rs1s=True, ag2s=True) == {0: ["ag1", "ag2"], 1: ["rs1", SP.AG2S_NAME]}
+        objs = [("ag1", 0, [(1, 2)], None), ("ag2", 0, [(2, 2), (9, 9)], None), ("rs1", 1, [(3, 2)], None),
+                ("rs2", 1, [(4, 2)], "ag2"), ("rs1a", 0, [(5, 2)], "ag1")]  # fmt: skip
+        rel = SP.ar_release(objs)
+        assert rel == {0: [("ag1", (1, 2)), ("ag2", (2, 2))], 1: [(SP.AG2S_NAME, (9, 9)), ("rs1", (3, 2))]}, rel
+        assert {h: sorted(n_ for n_, _ in v) for h, v in rel.items()} == {
+            h: sorted(v) for h, v in g.release_lists(t, rs1s=True, ag2s=True).items()
+        }
+        # knob off: one lane each, rs2 gated
+        off = [(n_, b_, x_[:1], None if n_ == "rs2" else r_) for n_, b_, x_, r_ in objs]
+        assert {h: [n_ for n_, _ in v] for h, v in SP.ar_release(off).items()} == g.release_lists(t, rs1s=True)
+        # rs2 still gated by AR lane 1 beside AG2's lane 1 = two gated connections on row link 1 (refused)
+        late1 = [("ar_lane1", 1, "a1+", "late", None), ("ag2", 1, "a1+", "gated", "ar_lane1")]
+        SP.audit_links(late1 + [("rs2", 1, "a1+", "chained", "ag2")])
+        with expect_error(ValueError, "link \\(1, 'a1\\+'\\): more than one late / gated connection"):
+            SP.audit_links(late1 + [("rs2", 1, "a1+", "gated", "ar_lane1")])
+        if t == 16:  # rev 83: the split's gate counts (ag2_split_gates) under random interleavings of every RISC and
+            # packet of a row (ag2_split_emulate): no two connections on a row link, y_ag complete at the consumers'
+            # signal, no hang -- knob on and off; each one-short count (DONE, ARR), a missing AG1 consumer, lane 1 on
+            # AR lane 0's release and the all-dense launch (refused) fail
+            gt = SP.ag2_split_gates(8)
+            assert (gt["arr"], gt["done"], gt["arr_words"], gt["lane_wait"]) == (4, 2, 6, 1), gt
+            assert gt["late"] == {0: ["ag2"], 1: [SP.AG2S_NAME]} and gt["ag1_cons"] == ["ag2", SP.AG2S_NAME]
+            assert SP.ag2_split_gates(8, split=False)["arr"] == 8 and SP.ag2_split_gates(8, split=False)["done"] == 1
+            for split in (True, False):
+                for s_ in range(150):
+                    res = SP.ag2_split_emulate(s_, split=split)
+                    assert not res["violations"] and not res["hang"], (split, s_, res)
+            hit = {m: next((s_ for s_ in range(600) if SP.ag2_split_emulate(s_, mutate=m)["violations"]), None)
+                   for m in ("done_minus1", "arr_minus1", "ag2a_ar0")}  # fmt: skip
+            assert all(v is not None for v in hit.values()), hit
+            assert any("rs2 opens while ['ag2a'] hold it" in v or "ar_lane1 opens while ['ag2a'] hold it" in v
+                       for v in SP.ag2_split_emulate(hit["done_minus1"], mutate="done_minus1")["violations"])  # fmt: skip
+            assert any(
+                "chunks in flight" in v
+                for v in SP.ag2_split_emulate(hit["arr_minus1"], mutate="arr_minus1")["violations"]
+            )
+            nc = SP.ag2_split_emulate(0, mutate="no_ag2a_cons")
+            assert nc["hang"] and not nc["violations"], nc
+            assert any("opens while ['ag2a'] hold it" in v for s_ in range(40)
+                       for v in SP.ag2_split_emulate(s_, dense=True)["violations"])  # fmt: skip
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: AG1's gate (ag1_ownerpack_gates = ag_producers: no count changes)
+            # under random interleavings of every producer's key / q writes, +1s and the lane's staging
+            # (ag1_ownerpack_emulate), t 8 and 16 on 8 lanes (the engaged builds): every staged q / key page complete,
+            # no hang; the gate one short, an owner's +1 before its key write landed and the last core without its
+            # zero tail each stage words of an earlier launch, one more never opens
+            for tt_, ln_ in SP.AG1P_SHAPES:
+                g1 = SP.ag1_ownerpack_gates(tt_, 64, ln_)
+                assert (g1["wait"], g1["per_token"], g1["key_writers"], g1["tail_core"]) == (9 * tt_ + 1, 9, 8, 7), g1
+                assert g1["wait"] == SP.ag_producers(tt_, 64, ln_)
+                for s_ in range(60):
+                    res = SP.ag1_ownerpack_emulate(s_, tt_, lanes=ln_)
+                    assert not res["violations"] and not res["hang"], (tt_, s_, res)
+            hit = {m: next((s_ for s_ in range(600) if SP.ag1_ownerpack_emulate(s_, mutate=m)["violations"]), None)
+                   for m in ("minus1", "no_barrier", "no_tail")}  # fmt: skip
+            assert all(v is not None for v in hit.values()), hit
+            assert all("words of an earlier launch" in SP.ag1_ownerpack_emulate(v, mutate=m)["violations"][0]
+                       for m, v in hit.items())  # fmt: skip
+            pl = SP.ag1_ownerpack_emulate(0, mutate="plus1")
+            assert pl["hang"] and pl["gate"] == pl["wait"] + 1, pl
+            # rev 85 GLM53_MLA_DSA_NOBATON (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the verify's index lanes without the
+            # baton under random interleavings over two back-to-back launches (ix_nobaton_emulate; idle slots and
+            # inactive rows) -- the lone 1 x 3 (4 rows, 4 lanes), the 4 x 3 (4 slots of 4 rows) and the 8 x 1 (8 slots
+            # of 2 rows) on 8 lanes, one 16-row slot: every pool's last row sees the baton's ring, the final ring rows
+            # and pooled keys are the baton's, no owner reads a closed pool before its key landed, the semaphores are
+            # back at 0 at each launch boundary; no overlay, the 4-row write-back, every row writing the pooled key, no
+            # wait, the increment before the key landed and no take-back each fail
+            nb_shapes = ((4, 0, 4), (16, 4, 8), (16, 2, 8), (16, 0, 8))
+            for rows_, gr_, ln_ in nb_shapes:
+                for s_ in range(100):
+                    res = SP.ix_nobaton_emulate(s_, rows_, gr_, ln_)
+                    assert not res["violations"], (rows_, gr_, ln_, s_, res)
+            for m in ("no_overlay", "full_writeback", "every_row_writes_pool", "no_wait", "inc_before_land",
+                      "no_takeback"):  # fmt: skip
+                assert all(any(SP.ix_nobaton_emulate(s_, rows_, gr_, ln_, mutate=m)["violations"] for s_ in range(60))
+                           for rows_, gr_, ln_ in nb_shapes[:3]), m  # fmt: skip
         # the chain rules: a chained holder follows the gated one of its key, one releaser each, no stray / loop
         late = [("ar_lane0", 0, "a0+", "late", None), ("ag1", 0, "a0+", "gated", "ar_lane0")]
         SP.audit_links(late + [("rs1a", 0, "a0+", "chained", "ag1"), ("x", 0, "a0+", "chained", "rs1a")])
@@ -168,6 +268,16 @@ def test_local_all_matches_the_rounds(lanes):
             got = SP.local_select_all(core_keys, 512)
             assert got["offsets"] == [SP.local_all_offset(n, c, cl) for c in range(cl)]
             assert got["messages"] == 0 and got["n_rec"] == n
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the owners' key-page writes (kept keys at the record offsets, the
+            # lane's last chunk core through 512 with zeros) in a random core order over a stale page = the page
+            # FS_KEYPACK packs from the x_ag chunk (stale words past the records), for the skip and both rounds
+            kpg = slice(SP.AG32_QPAGES * SP.WORDS, SP.AGK_PPC * SP.WORDS)
+            ref = SP.keypack_chunk(SP.x_ag_chunk(got["records"], n_rec=got["n_rec"], stale=_stale(rnd)))[kpg]
+            stale_k = [rnd.randrange(1, 1 << 32) for _ in range(SP.WORDS)]
+            kept = [[kk for kk, _ in got["kept"][c]] for c in range(cl)]
+            assert SP.ag1_ownerpack_page(kept, got["offsets"], stale_k, rnd.sample(range(cl), cl)) == ref, (n, lanes)
+            for m in (("no_tail", "tail_short") if n < 512 else ()) + (("off_plus1",) if n else ()):
+                assert SP.ag1_ownerpack_page(kept, got["offsets"], stale_k, mutate=m) != ref, (n, lanes, m)
             for bits in (4, 8):
                 want = SP.local_select(core_keys, 512, bits)
                 assert got["kept"] == want["kept"] and got["records"] == want["records"], (n, lanes, bits, heavy)
@@ -175,6 +285,9 @@ def test_local_all_matches_the_rounds(lanes):
                 assert SP.x_ag_chunk(got["records"], n_rec=got["n_rec"]) == SP.x_ag_chunk(
                     want["records"], n_rec=want["n_rec"]
                 )
+                kw = [[kk for kk, _ in want["kept"][c]] for c in range(cl)]
+                assert SP.ag1_ownerpack_page(kw, [o for _, o in want["qpair"]], stale_k,
+                                             rnd.sample(range(cl), cl)) == ref, (n, lanes, bits)  # fmt: skip
     with expect_error(ValueError, "513 keys > k = 512"):
         SP.local_select_all([[1] * 513], 512)
     # the boundary: p = 65535 -> every chip at 512 (the skip everywhere); 66000 -> chips 0..3 over 512 (the rounds)
@@ -274,8 +387,24 @@ def test_decode_probe_round_marks():
     assert sp["lat_q_sent_to_ag1_open"] == round(us(200 + 270) - out["lat1"]["q_sent"], 2)
     assert sp["rs1a_send"] == round(us(lane[2]) - us(lane[1]), 2)
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:  # (mk_mla imports ttnn: read its text)
-        rows = int(re.search(r"^PROBE_ROWS = (\d+)", fh.read(), re.M).group(1))
+        mk = fh.read()
+    rows = int(re.search(r"^PROBE_ROWS = (\d+)", mk, re.M).group(1))
     assert SP.PROBE_LANE_ROW[SP.RS1S_NAME] < rows <= 256  # inside the MkMla probe tensor and its layer block
+    # rev 83: AG2's link-1 lane (ag2a) on row 241 -- past the knob-off tensor (its decode: no ag2a), inside the knob-on
+    # one (mk_mla.py probe_rows: PROBE_ROWS_AG2S) and the layer block; one row per lane (fabric_stream.py parts)
+    rows2 = int(re.search(r"^PROBE_ROWS_AG2S = (\d+)", mk, re.M).group(1))
+    assert SP.PROBE_AG2S_ROW == rows < rows2 <= 256 and SP.AG2S_NAME not in out["lanes"]
+    assert SP.probe_lane_rows("ag2", 1) == (237,) and SP.probe_lane_rows("ag2", 2) == (237, SP.PROBE_AG2S_ROW)
+    assert SP.probe_lane_rows(SP.RS1S_NAME, 1) == (240,)
+    p = torch.cat([p, torch.zeros(rows2 - p.shape[0], 16, dtype=torch.int64)])
+    lane2 = [2100 + 270 * k for k in range(5)]
+    p[SP.PROBE_AG2S_ROW, :5] = torch.tensor(lane2)
+    out = SP.decode_probe(p, line=4)
+    assert list(out["lanes"][SP.AG2S_NAME].values()) == [us(v) for v in lane2]
+    assert out["span"][f"{SP.AG2S_NAME}_send"] == round(us(lane2[2]) - us(lane2[1]), 2)
+    with open(os.path.join(os.path.dirname(SP.KDIR), "fabric_stream.py")) as fh:
+        fsp = fh.read()
+    assert "pr = [[int(probe[0]), int(row)] for row in probe[1:]]" in fsp and "args + (pr[h] if pr else [])" in fsp
 
 
 def test_8x4_byte_formats_round_trip():
@@ -973,7 +1102,9 @@ def test_rs1_early_gates_two_fields():
     """rev 67, the RS1-early race (B 16 distinct users, 8 lanes x 2 tokens: user 0 moved at decode id 8): with one count
     of every root signal (rev 65 / 66) the first gate opens at t signals in total -- the fast lanes' pass-1 signals open
     it while a slow lane's pass-0 slices are unwritten; with two fields (rev 67) it opens exactly at the last pass-0
-    signal. Balanced lanes (B 4: 4 identical users x 1 token) never expose it, which is why B 4 stayed bit-identical."""
+    signal. Balanced lanes (B 4: 4 identical users x 1 token) never expose it, which is why B 4 stayed bit-identical.
+    Rev 82 RS1_PIPE: the per-half gates at 8 lanes x 2 tokens, and the roots' SEM_RSC waits (rs1 weight 2) against
+    every arrival order -- with the regressions they exist to prevent (unit weights, a stale round-2 wait, a hang)."""
     # 8 lanes x 2 tokens, lane 7 (more selected pools) slow in pass 0
     pass_us = [([40.0, 40.0], [50.0, 50.0])] * 7 + [([200.0, 200.0], [50.0, 50.0])]
     done0, done1 = SP.rs1_lane_ships(pass_us)
@@ -990,13 +1121,38 @@ def test_rs1_early_gates_two_fields():
     assert (
         SP.rs1_early_gates(done0, done1, 4, fields=False)[0] == 60.0 < 100.0 == SP.rs1_early_gates(done0, done1, 4)[0]
     )
+    # rev 82 GLM53_DSA_SHARD_RS1_PIPE (8 lanes x 2 tokens, ~31 us per token pass): rs1 carries every lane's first token
+    # (t 0..7) and opens at their last pass-0 ship, a token pass before rs1a and the knob-off gate; each gate = its
+    # half's last ship (sound). The knob-off increments (every signal to both lanes) with the halved waits open rs1a
+    # on half 0's signals while its own slices are unwritten (the regression the per-half signal prevents)
+    done0, done1 = SP.rs1_lane_ships([([28.0, 31.0], [31.0, 31.0])] * 8)
+    assert SP.rs1_early_gates(done0, done1, 16) == (59.0, 121.0)  # knob off: both lanes
+    assert SP.rs1_pipe_gates(done0, done1, 16) == {1: (28.0, 90.0, 28.0, 90.0), 0: (59.0, 121.0, 59.0, 121.0)}
+    bad = SP.rs1_pipe_gates(done0, done1, 16, mutate="both")
+    assert bad[0][0] == 28.0 < bad[0][2] == 59.0 and bad[0][1] == 90.0 < bad[0][3] == 121.0
+    # the roots' landing waits: every arrival order of rs1's two increments and rs1a's one -- half 0 only past rs1,
+    # half 1 past both, round 2 past rs2 too (rs2 sends only after every root's half-1 scatter)
+    for o in (["rs1", "rs1", "rs1a"], ["rs1", "rs1a", "rs1"], ["rs1a", "rs1", "rs1"]):
+        st = SP.rs1_pipe_root(o)
+        assert [s for s, _ in st] == ["half0", "half1", "round2"], st
+        assert "rs1" in st[0][1] and st[1][1] == ("rs1", "rs1a") and st[2][1] == ("rs1", "rs1a", "rs2"), (o, st)
+    # regressions: the knob-off unit weights with the ordinal waits let rs1a's landing release half 0; a round-2 wait
+    # left at 3 passes before rs2 landed; a half-1 wait at 4 waits for rs2, which waits for the half-1 scatters: a hang
+    unit = {"rs1": 1, "rs1a": 1, "rs2": 1}
+    st = SP.rs1_pipe_root(["rs1a", "rs1"], weights=unit, waits=(1, 2, 3))
+    assert st[0] == ("half0", ("rs1a",)), st
+    st = SP.rs1_pipe_root(["rs1", "rs1", "rs1a"], waits=(2, 3, 3))
+    assert st[2] == ("round2", ("rs1", "rs1a")), st
+    assert SP.rs1_pipe_root(["rs1", "rs1", "rs1a"], waits=(2, 4, 4))[1] == ("hang", ("rs1", "rs1a"))
 
 
 def test_rs1_early_gates_sound_random():
     """rev 67's two-field gates are sound for any lane skew (gate 1 at the last pass-0 signal, gate 2 at the last
-    pass-1 signal); the one-count gates of rev 65 / 66 are not"""
+    pass-1 signal); the one-count gates of rev 65 / 66 are not. Rev 82 RS1_PIPE (whole-token halves): each RS1 lane's
+    gates open exactly at its own half's last pass-0 / pass-1 ship; with every signal sent to both lanes (the knob-off
+    increments) and the halved waits they open early"""
     gen = torch.Generator().manual_seed(67)
-    unsound_old = 0
+    unsound_old = checked = unsound_both = 0
     for _ in range(200):
         lanes = int(torch.randint(1, 9, (1,), generator=gen))
         per = int(torch.randint(1, 5, (1,), generator=gen))
@@ -1010,7 +1166,14 @@ def test_rs1_early_gates_sound_random():
         assert SP.rs1_early_gates(done0, done1, t) == (need1, need2)
         g1_old, _ = SP.rs1_early_gates(done0, done1, t, fields=False)
         unsound_old += g1_old < need1
+        if SP.rs1_pipe_halves(t) is not None:  # rev 82 RS1_PIPE: each half's lane opens at its own last ship
+            checked += 1
+            for link, (g1, g2, n0, n1) in SP.rs1_pipe_gates(done0, done1, t).items():
+                assert (g1, g2) == (n0, n1), (lanes, per, link)
+            bad = SP.rs1_pipe_gates(done0, done1, t, mutate="both")  # (the knob-off increments, halved waits)
+            unsound_both += any(g1 < n0 or g2 < n1 for g1, g2, n0, n1 in bad.values())
     assert unsound_old > 20, unsound_old
+    assert checked > 50 and unsound_both > checked // 2, (checked, unsound_both)
 
 
 def test_rev65_knobs(monkeypatch):
@@ -1100,6 +1263,23 @@ def test_keypack_merge_matches_records(case):
         assert page[: len(lst)] == [kk for kk, _ in lst] and not any(page[len(lst) :])
         assert pk[: SP.WORDS] == ch[: SP.WORDS]  # the q page travels verbatim
         assert SP.agk_records(ch) == [tuple(r) for r in lst]
+        # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the owners' writes give the same key page -- core c's kept keys at its
+        # record offset (the prefix sums), the last of the 32 cores through 512 with zeros -- in any core order over a
+        # stale page; no tail / a tail one word short / every run one word late / the tail on core 0 (in some order)
+        # differ wherever they can
+        kept = [[kk for kk, cc in lst if cc == c] for c in range(32)]
+        offs = [sum(len(v) for v in kept[:c]) for c in range(32)]
+        stale_k = [rnd.randrange(1, 1 << 32) for _ in range(SP.WORDS)]
+        for _ in range(3):
+            assert SP.ag1_ownerpack_page(kept, offs, stale_k, rnd.sample(range(32), 32)) == pk[kp], case
+        if len(lst) < SP.CAND_MAX:
+            for m in ("no_tail", "tail_short"):
+                assert SP.ag1_ownerpack_page(kept, offs, stale_k, mutate=m) != pk[kp], (case, m)
+            if any(kept[1:]):
+                assert any(SP.ag1_ownerpack_page(kept, offs, stale_k, rnd.sample(range(32), 32), mutate="tail_core0")
+                           != pk[kp] for _ in range(20)), case  # fmt: skip
+        if lst:
+            assert SP.ag1_ownerpack_page(kept, offs, stale_k, mutate="off_plus1") != pk[kp], case
     pages, counts = [pk[kp] for pk in packed], [len(lst) for lst in lists]
     for rank in (0, 5, 7, 18, 31):
         ref = SP.serial_merge(lists, rank)
@@ -1166,13 +1346,16 @@ def test_agk_launch_matches_rev65(lanes, tl, case):
             assert r["got"][0]["k_rem"] > 0 and not r["got"][0]["done"]  # a real tie round on every token
 
 
-def test_agk_count_is_the_local_select_count():
+def test_agk_count_is_the_local_select_count(monkeypatch):
     """the AGK count (min(512, n_closed_local(p, q))) = the local top-512's record count on every chip at every lane
     count, across pool-page / unit boundaries, below / at / above 512 local pools (the key page carries no count); and
     the same DSA state under speculative verify + rollback (SP.spec_ring_emulate: ix_dm1.cpp MLA_DSA_ONE_SLOT /
     MLA_DSA_GROUP_ROWS ring rows + pooled keys, spec_ctl.cpp ACCEPT's per-group ring move, plain steps between verifies)
     == sequential decode of the committed tokens; Zoe Carver's regen trap (a rejected row closing a pool reused a stale
-    open-pool record) is the "save_if_open" control, ACCEPT without the move the "no_move" one -- both must fail"""
+    open-pool record) is the "save_if_open" control, ACCEPT without the move the "no_move" one -- both must fail.
+    GLM53_ACCEPT_BATCH (spec_ctl.cpp SPEC_ACCEPT_BATCH: every read of a batch before its first write) moves the same
+    rows: no ring piece's source overlaps a destination at any base / accepted count (K <= 7); the knob, SpecCtl's
+    scratch and the kernel's offsets agree"""
     for K, G in ((1, 1), (1, 4), (1, 8), (2, 1), (3, 1), (3, 4)):
         r = SP.spec_ring_emulate(K, G, 300, seed=10 * K + G, plain_p=0.05)
         assert r["checks"] > 1500 and not r["mismatches"], (K, G, r["mismatches"][:5])
@@ -1184,6 +1367,208 @@ def test_agk_count_is_the_local_select_count():
     assert not SP.spec_ring_emulate(1, 1, 3, **trap)["mismatches"]
     bad = SP.spec_ring_emulate(1, 1, 3, variant="save_if_open", **trap)["mismatches"]
     assert (0, 0, "open_row", 6) in bad and (1, 0, "scored_pool", 1) in bad, bad
+    disjoint = lambda ps: all(s + b <= d or d + bd <= s for s, _, b in ps for _, d, bd in ps)  # noqa: E731
+    for c in range(-1, 64):
+        for n in range(8):
+            pieces = SP.accept_ring_pieces(c, n)
+            assert (pieces == []) == (c < 0 or c % 4 + n + 1 < 4) and len(pieces) in (0, 2), (c, n)
+            assert disjoint(pieces), (c, n, pieces)
+            assert all(s % 64 == 0 and s + b <= 1024 and d in (0, 512) for s, d, b in pieces), (c, n, pieces)
+    # RING (SPEC_MODE 4): the move rows 4 grp -> 0..3, the save 0..3 -> 8..11, the restore 8..11 -> 0..3, each batched
+    # over the 8 tiles; the save reads the move's rows, so ring_rows ends with a write barrier
+    for src, dst in [(4, 0), (8, 0), (0, SP.SPEC_RING_SAVE_ROW), (SP.SPEC_RING_SAVE_ROW, 0)]:
+        assert disjoint(SP.ring_row_pieces(src, dst)), (src, dst)
+    assert SP.spec_ctl_scratch("accept", 8, 11, False) == (2048, None)
+    assert SP.spec_ctl_scratch("gather", 0, 0, True) == (1024, None)  # BOOT / GATHER never take the define
+    assert SP.spec_ctl_scratch("accept", 8, 11, True) == (2048 + 1024 + 11 * 2048, 11)
+    assert SP.spec_ctl_scratch("ring", 0, 1, True) == (1024 + 2048, 1)
+    with open(os.path.join(SP.KDIR, "spec", "spec_ctl.cpp")) as f:
+        src = f.read()
+    for line in ("constexpr uint32_t BATCH_OFF = 2048;", "constexpr uint32_t BATCH_OFF = 1024;",
+                 "constexpr uint32_t TB_BYTES = 1024;", "s_tb = scr + BATCH_OFF, s_rb = scr + BATCH_OFF + TB_BYTES;",
+                 "static_assert(2 * K + 1 <= 16,", "const uint32_t b = buf + (l * RING_TILES + i) * 256;",
+                 "noc_async_write(b, a, 128);", "noc_async_write(b + 128, a + 512, 128);",
+                 f"constexpr uint32_t RING_SAVE_ROW = {SP.SPEC_RING_SAVE_ROW};"):  # fmt: skip
+        assert line in src, line
+    monkeypatch.delenv("GLM53_ACCEPT_BATCH", raising=False)
+    assert not SP.accept_batch()
+    monkeypatch.setenv("GLM53_ACCEPT_BATCH", "0")
+    assert not SP.accept_batch()
+    monkeypatch.setenv("GLM53_ACCEPT_BATCH", "1")
+    assert SP.accept_batch()
+    monkeypatch.setenv("GLM53_ACCEPT_BATCH", "2")
+    with expect_error(ValueError, "GLM53_ACCEPT_BATCH=2: 0 or 1"):
+        SP.accept_batch()
+    # GLM53_HEAD_SELECT_FAST (topk_select.cpp TOPK_SEL_FAST): the kernel's heap merge (SP.topk_chip_merge mirrors it line
+    # for line: array heap, sift, ids decoded on demand) takes the linear scan's sequence (unique ids across the chips;
+    # key ties across chips included), and a load that keeps the previous head's id (the negative control) does not;
+    # the knob parses 0 / 1
+    rng, stale = random.Random(7), 0
+    for trial in range(200):
+        nchip, k = rng.choice([(32, 1), (32, 32), (8, 4), (32, 8)])
+        vocab = rng.sample(range(1 << 18), nchip * k)
+        lists = []
+        for q in range(nchip):
+            keys = [rng.randint(0, 3 if trial % 2 else 1 << 16) for _ in range(rng.randint(0, k))]
+            lists.append(sorted(((kk, vocab[q * k + j]) for j, kk in enumerate(keys)), key=lambda x: (-x[0], x[1])))
+        want = SP.topk_chip_merge(lists, k, heap=False)
+        assert SP.topk_chip_merge(lists, k, heap=True) == want, trial
+        stale += SP.topk_chip_merge(lists, k, heap=True, stale_id=True) != want
+    assert stale > 50, stale
+    monkeypatch.delenv("GLM53_HEAD_SELECT_FAST", raising=False)
+    assert not SP.head_select_fast()
+    monkeypatch.setenv("GLM53_HEAD_SELECT_FAST", "0")  # (an explicit 0: off)
+    assert not SP.head_select_fast()
+    monkeypatch.setenv("GLM53_HEAD_SELECT_FAST", "1")
+    assert SP.head_select_fast()
+    monkeypatch.setenv("GLM53_HEAD_SELECT_FAST", "2")
+    with expect_error(ValueError, "GLM53_HEAD_SELECT_FAST=2: 0 or 1"):
+        SP.head_select_fast()
+    # GLM53_KDA_VERIFY_FLAT (kda_pre reader.cpp KDA_VERIFY_FLAT, on PIPE): the readers' schedules over the DRAM history
+    # (SP.kda_verify_schedule) -- the knob-off GROUPS reader, PIPE and FLAT build the same windows and leave the same
+    # history for any selector (cross-group slots and inactive groups included); PIPE without its `late` deferral (the
+    # negative control) does not; the knob parses 0 / 1
+    rng, broken = random.Random(11), 0
+    for trial in range(400):
+        G, gp = rng.choice([(8, 1), (4, 1), (4, 2), (2, 2), (3, 2), (8, 2)])
+        rows = 2 * G * gp
+        selw = [rng.randrange(rows) if trial % 2 else 2 * gp * g + rng.randrange(2 * gp) for g in range(G)]
+        dead = {g for g in range(G) if rng.random() < 0.2}
+        active = [r // (2 * gp) not in dead for r in range(rows)]
+        ref = SP.kda_verify_schedule(G, gp, selw, "groups", active)
+        assert SP.kda_verify_schedule(G, gp, selw, "pipe", active) == ref, (G, gp, selw)
+        assert SP.kda_verify_schedule(G, gp, selw, "flat", active) == ref, (G, gp, selw)
+        broken += SP.kda_verify_schedule(G, gp, selw, "pipe_no_late", active) != ref
+    assert broken > 20, broken
+    monkeypatch.delenv("GLM53_KDA_VERIFY_FLAT", raising=False)
+    assert not SP.kda_verify_flat()
+    monkeypatch.setenv("GLM53_KDA_VERIFY_FLAT", "0")
+    assert not SP.kda_verify_flat()
+    monkeypatch.setenv("GLM53_KDA_VERIFY_FLAT", "1")
+    assert SP.kda_verify_flat()
+    monkeypatch.setenv("GLM53_KDA_VERIFY_FLAT", "2")
+    with expect_error(ValueError, "GLM53_KDA_VERIFY_FLAT=2: 0 or 1"):
+        SP.kda_verify_flat()
+    # GLM53_KDA_VERIFY_RSPLIT (kda_pre reader.cpp KDA_VERIFY_RSPLIT, on FLAT): the G groups on G row-group cores
+    # (SP.kda_verify_schedule "rsplit": each core's reads and builds on its local pages, every core's write-back after
+    # every core's reads -- the owner's P6) build the same windows and leave the same history as the knob-off GROUPS
+    # reader for any selector and any core order; a core writing back right after its own build ("rsplit_eager", the
+    # negative control) does not once a selector names an earlier core's rows, and never with own-group selectors.
+    # The pages: every pair on exactly one core, one whole group per core, its slot on the group's last page, selector
+    # word = the global group. The knob parses 0 / 1; kda_verify_rsplit_rows engages only verify-groups widths (G > 1)
+    rng, eager = random.Random(13), 0
+    for trial in range(400):
+        G, gp = rng.choice([(8, 1), (4, 2), (4, 1), (2, 2), (8, 2)])
+        rows = 2 * G * gp
+        selw = [rng.randrange(rows) if trial % 2 else 2 * gp * g + rng.randrange(2 * gp) for g in range(G)]
+        dead = {g for g in range(G) if rng.random() < 0.2}
+        active = [r // (2 * gp) not in dead for r in range(rows)]
+        ref = SP.kda_verify_schedule(G, gp, selw, "groups", active)
+        order = rng.sample(range(G), G)
+        assert SP.kda_verify_schedule(G, gp, selw, "rsplit", active, R=G, order=order) == ref, (G, gp, selw, order)
+        bad = SP.kda_verify_schedule(G, gp, selw, "rsplit_eager", active, R=G) != ref
+        assert not bad or trial % 2, (G, gp, selw)  # own-group selectors (the steady 8 x 1): no cross-core slot
+        eager += bad
+    assert eager > 20, eager
+    for G, gp in ((8, 1), (4, 2), (4, 1), (2, 2), (8, 2)):
+        seen = []
+        for rg in range(G):
+            pg = SP.kda_verify_rsplit_pages(G, gp, G, rg)
+            assert pg["ng"] == 1 and pg["p1"] - pg["p0"] == gp and pg["g0"] == rg, (G, gp, rg, pg)
+            assert [x[0] for x in pg["pages"]] == list(range(gp)), pg
+            assert all(u == pg["p0"] + lp and g == rg and land == gp - 1 for lp, u, g, land in pg["pages"]), pg
+            seen += [x[1] for x in pg["pages"]]
+        assert sorted(seen) == list(range(G * gp)), (G, gp)
+    monkeypatch.delenv("GLM53_KDA_VERIFY_RSPLIT", raising=False)
+    assert not SP.kda_verify_rsplit() and SP.kda_verify_rsplit_rows(8, 8, 64, pipe=True, flat=True) == 1
+    monkeypatch.setenv("GLM53_KDA_VERIFY_RSPLIT", "0")
+    assert not SP.kda_verify_rsplit()
+    monkeypatch.setenv("GLM53_KDA_VERIFY_RSPLIT", "1")
+    assert SP.kda_verify_rsplit()
+    on = dict(pipe=True, flat=True)
+    assert SP.kda_verify_rsplit_rows(8, 8, 64, **on) == 8  # the served 8 x 1 at TP 32: 8 groups x 8 column cores
+    assert SP.kda_verify_rsplit_rows(4, 8, 64, **on) == 4  # the 4 x 3
+    assert SP.kda_verify_rsplit_rows(1, 8, 64, **on) == SP.kda_verify_rsplit_rows(0, 8, 64, **on) == 1  # lone / plain
+    for kw, msg in ((dict(pipe=True), "needs GLM53_KDA_VERIFY_PIPE=1 and GLM53_KDA_VERIFY_FLAT=1"),
+                    (dict(rsplit=2, **on), "with GLM53_KDA_RSPLIT=2"),
+                    (dict(prefetch=True, **on), "with GLM53_KDA_PREFETCH=1"),
+                    (dict(n_cols=16, **on), "8 row groups x 16 column cores > 64 owner cores")):  # fmt: skip
+        args = dict(kw)
+        with expect_error(ValueError, msg):
+            SP.kda_verify_rsplit_rows(8, args.pop("n_cols", 8), 64, **args)
+    # KdaPre asks kda_verify_rsplit_rows before its verify's one-row-group assert: the knob with GLM53_KDA_RSPLIT > 1
+    # is the ValueError above, not that AssertionError (kda_pre.py imports ttnn: read its text)
+    with open(os.path.join(os.path.dirname(SP.KDIR), "kda_pre.py")) as fh:
+        src = fh.read()
+    assert src.index("self.vrsplit = kda_verify_rsplit_rows(") < src.index('"KDA_VERIFY: one row group"')
+    # the hand-off chain the deferred write-backs rely on (kernels/mk/owner_dm0.cpp), asserted where MkLayer /
+    # MkSparseLayer / MkStepB build it (kda_verify_rsplit_order_check) and where the TP wrappers route P6 through the
+    # all-reduce lanes (kda_verify_rsplit_lanes_check, through tp8_layer._hooked_rsplit_check in all four owner
+    # rewrites: the per-layer TP launches and tp_stack's layer_hooks, the stacks the served widths build), on the plans
+    # of the served shapes: KdaPre.consumers() (its body from kda_pre.py; TP 32 = 2 heads x kda_pre spread 4 = 8 column
+    # cores x G row groups, kda_rec spread 2 x G user groups), the o_proj readers' SEM_ON count and P6's wait. A mutated
+    # count, a quiet kda_pre core or a consumer past the kda_rec cores fails
+    import ast
+    import types
+
+    for name, fn, n in (("mk_layer.py", "kda_verify_rsplit_order_check", 1),
+                        ("mk_sparse.py", "kda_verify_rsplit_order_check", 1),
+                        ("mk_dense.py", "kda_verify_rsplit_order_check", 1),
+                        ("tp8_layer.py", "kda_verify_rsplit_lanes_check", 1),  # in _hooked_rsplit_check
+                        ("tp8_layer.py", "_hooked_rsplit_check", 2),  # its def + TPDenseKDALayer._hooked
+                        ("tp8_sparse.py", "_hooked_rsplit_check", 1),  # TPSparseKDALayer._hooked_sparse
+                        ("tp8_sparse.py", "kda_verify_rsplit_lanes_check", 0),
+                        ("tp_stack.py", "_hooked_rsplit_check", 2),  # TPStack / TPSparseStack.layer_hook
+                        ("tp_stack.py", "kda_verify_rsplit_lanes_check", 0)):  # fmt: skip
+        with open(os.path.join(os.path.dirname(SP.KDIR), name)) as fh:
+            assert fh.read().count(f"{fn}(") == n, (name, fn, n)
+    # MkStepB refuses kda_rec_ugroups > 1: its o_proj readers wait for one user group's kda_rec cores
+    with open(os.path.join(os.path.dirname(SP.KDIR), "mk_dense.py")) as fh:
+        assert "assert self.rec is None or self.rec.ug == 1" in fh.read()
+    tree = ast.parse(src)
+    kp = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "KdaPre")
+    body = [n for n in kp.body if isinstance(n, ast.FunctionDef) and n.name == "consumers"]
+    names = ("CONV_PER_CORE", "G_PER_CORE")
+    lit = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+           if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in names}  # fmt: skip
+    ns = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "kda_pre.py", "exec"), ns)
+    s_on, s_a, nr = 5, 6, 48  # (any ids / reader count)
+
+    def plan(G, ug):  # -> (consumers, active kda_pre cores, kda_rec cores)
+        pre = types.SimpleNamespace(heads=2, core_list=[None] * 64, n_cols=8, n_active=8 * G, rec_spread=2, rec_ug=ug,
+                                    conv=lit["CONV_PER_CORE"] // 4, gpc=lit["G_PER_CORE"] // 4)  # fmt: skip
+        return ns["consumers"](pre), 8 * G, 2 * 2 * ug
+
+    for G in (8, 4):  # the 8 x 1 and the 4 x 3
+        assert SP.kda_verify_rsplit_rows(G, 8, 64, **on) == G
+        cons, n_pre, n_rec = plan(G, G)
+        ok = dict(o_wait=(s_on, n_rec), o_signal=s_a, post_wait=(s_a, nr), readers=nr, sem_on=s_on, sem_a=s_a)
+        SP.kda_verify_rsplit_order_check(cons, n_pre, n_rec, **ok)
+        for cons_, n_rec_, kw, msg in (
+            (cons, n_rec, dict(ok, o_wait=(s_on, n_rec - 1)), "o_proj"),  # the o_proj readers one kda_rec core early
+            (cons, n_rec, dict(ok, o_wait=(s_on, n_rec // G)), "o_proj"),  # the count without the user groups
+            (cons, n_rec, dict(ok, o_signal=s_on), "o_proj"),
+            (cons, n_rec, dict(ok, post_wait=(s_a, nr - 1)), "P6 waits"),  # P6 one o_proj reader early
+            ({**cons, n_pre - 1: []}, n_rec, ok, "signal no kda_rec core"),  # the last row group's last core quiet
+            (cons, n_rec // 2, dict(ok, o_wait=(s_on, n_rec // 2)), "outside the kda_rec cores"),  # half the groups
+        ):
+            with expect_error(AssertionError, msg):
+                SP.kda_verify_rsplit_order_check(cons_, n_pre, n_rec_, **kw)
+    for mask in ((1 << 2) | (1 << 4), 1 << 2):  # tp8_layer.run_layer's o_proj + down all-reduces, tp8_sparse's o_proj
+        SP.kda_verify_rsplit_lanes_check((s_a, 2), s_a, 2, nr, nr, mask)
+    # P6 behind one of the 2 lanes, the lanes signalling another semaphore, a lane one o_proj reader early, o_proj off
+    # the all-reduce
+    for args, msg in ((((s_a, 1), s_a, 2, nr, nr, 1 << 2), "P6 waits"),
+                      (((s_a, 2), s_on, 2, nr, nr, 1 << 2), "P6 waits"),
+                      (((s_a, 2), s_a, 2, nr - 1, nr, 1 << 2), "producers"),
+                      (((s_a, 2), s_a, 2, nr, nr, 1 << 4), "all-reduce")):  # fmt: skip
+        with expect_error(AssertionError, msg):
+            SP.kda_verify_rsplit_lanes_check(*args)
+    monkeypatch.setenv("GLM53_KDA_VERIFY_RSPLIT", "2")
+    with expect_error(ValueError, "GLM53_KDA_VERIFY_RSPLIT=2: 0 or 1"):
+        SP.kda_verify_rsplit()
+    monkeypatch.delenv("GLM53_KDA_VERIFY_RSPLIT")
     gen = torch.Generator().manual_seed(66)
     for p in (2051, 2052, 4095, 4096 + 127, 4096 + 128 + 3, 32767, 65535 - 128, 65535, 65535 + 129, 262143):
         keys = torch.randint(1, 1 << 31, ((p + 1) // 4,), generator=gen, dtype=torch.int64)
@@ -1243,6 +1628,24 @@ def test_block_chunks_keep_pages(t):
         ag2 = SP.agb_ag2_sends(T, blk, nb)
         assert [pg for pg, _ in ag2] == [pg for pg, _ in sends] and [s_ for _, s_ in ag2] == [s_ for _, s_ in sends]
     assert sorted(seen) == list(range(32 * T * SP.AGK_PPC))
+    # rev 83 AG2 split: the two lanes (ag2_split_lanes' chunk ranges through fs_read / fs_send's loop, fs_ag_lane_sends)
+    # send exactly the one lane's page pairs (x = y: the bundle), each once, to the same y pages; every chunk's last
+    # pair signals (ag2_split_gates' arr per source and lane); a lane range one chunk off repeats / drops pairs
+    for p in range(4):  # the row positions = the columns' bundles
+        one = SP.fs_ag_lane_sends(yp, nb, 0, 8, 8 * p, 8 * p)
+        two = [SP.fs_ag_lane_sends(yp, nb, lo, cn, 8 * p, 8 * p) for lo, cn in SP.ag2_split_lanes(8)]
+        assert sorted(two[0] + two[1]) == sorted(one) and not set(two[0]) & set(two[1])
+        assert [(ys[0], sig) for _, ys, sig in one] == [
+            v for b in range(8 * p, 8 * p + 8) for v in SP.agb_ag2_sends(T, b, nb)
+        ]
+        assert all(xs == ys for xs, ys, _ in one) and [sum(sg for *_, sg in v) for v in two] == [4, 4]
+        assert (
+            sum(sg for *_, sg in one) == SP.ag2_split_gates(8, split=False)["arr"] == 2 * SP.ag2_split_gates(8)["arr"]
+        )
+    assert SP.ag2_split_lanes(8) == [(0, 4), (4, 4)]
+    for lo in (3, 5):  # off by one
+        bad = SP.fs_ag_lane_sends(yp, nb, 0, 4, 0, 0) + SP.fs_ag_lane_sends(yp, nb, lo, 4 if lo == 3 else 3, 0, 0)
+        assert sorted(bad) != sorted(SP.fs_ag_lane_sends(yp, nb, 0, 8, 0, 0))
     base, agb = SP.ag_stream_counts(t, agk=True), SP.ag_stream_counts(t, agk=True, agb=True, nb2=nb)
     assert (base["ag1_signals"], base["ag2_signals"], agb["ag1_signals"], agb["ag2_signals"]) == (t, 8 * t, 1, 8)
     assert agb["ag2_batches"] == 8 * SP.AGK_PPC * t // nb
@@ -1501,22 +1904,30 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     not bitwise -- ids move at near-ties -- gated on tau / coherence and the served 1 M / AgentX rows); an
     explicit environment value wins (an explicit AGK=0 drops the AGB default with it, an explicit RSB=0 the RSNP
     default, an explicit RS1_SPLIT=0 / RSB=0 / RSNP=0 the RS1_TSPLIT default, an explicit MFAST=0 (or R8 / AGK / PREFILTER
-    = 0) the MSPLIT default, an explicit GLM53_MLA_ATT_OBF16=1 the
-    COMB default); the speculative verify's step cuts and its kda_rec
-    value split (GLM53_REC_SPLIT_VERIFY: no default is a GLM53_SPEC_* name, so apply_spec's speculative defaults still
-    follow apply); the 1 M prefill window ladder; other meshes get nothing"""
+    = 0) the MSPLIT default, an explicit GLM53_MLA_ATT_OBF16=1 the COMB default, an explicit RS1_EARLY / RS1_SPLIT /
+    RS1_TSPLIT = 0 (or RSB / RSNP = 0, through TSPLIT) the RS1_PIPE default, an explicit KDA_VERIFY_PIPE / FLAT = 0,
+    GLM53_KDA_RSPLIT > 1 or GLM53_KDA_PREFETCH=1 (or any of them in a KDA kind's GLM53_STACK_KNOB_SET entry) the
+    KDA_VERIFY_RSPLIT default, PIPE = 0 the FLAT one, an explicit AGK / AGB = 0, GLM53_FS_ROW_BARRIER != 1 or
+    GLM53_DSA_DENSE_WINDOW=1 (also as a GLM53_STACK_KNOB_SET entry of any kind) the AG2_SPLIT default, an explicit
+    AGK / AGB = 0 or an AG2_SPLIT that is not 1 (the same ways) the AG1_OWNERPACK default, an explicit SEL2 / R8 = 0
+    the REXIT default); the speculative verify's
+    step cuts and its kda_rec value split
+    (GLM53_REC_SPLIT_VERIFY: no default is a GLM53_SPEC_* name, so apply_spec's speculative defaults still follow
+    apply); the 1 M prefill window ladder; other meshes get nothing"""
     import os
 
     from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults as GD
 
     assert GD.KNOBS["GLM53_DSA_SHARD_AGK"] == "1"
+    # rev 85: the verify's index lanes without the baton on by default; mk_mla.py swaps the define and the rev
+    assert GD.KNOBS["GLM53_MLA_DSA_NOBATON"] == "1"
     assert GD.KNOBS["GLM53_MKX_XROWS_COAL"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_RS1_EARLY"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_AGB"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_COMB"] == "1" and "GLM53_MLA_ATT_OBF16" not in GD.KNOBS
     assert GD.KNOBS["GLM53_DSA_SHARD_RSB"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_R8"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_RSNP"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_LOCAL_ALL"] == "1"
-    assert GD.KNOBS["GLM53_DSA_SHARD_SEL2"] == "1"
+    assert GD.KNOBS["GLM53_DSA_SHARD_SEL2"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_REXIT"] == "1"  # (rev 86 on SEL2)
     # rev 75 / 76 (6e2be954194): the exact merge pre-filter and RS1 over both fabric links
     assert GD.KNOBS["GLM53_DSA_SHARD_PREFILTER"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_RS1_SPLIT"] == "1"
     # the speculative verify's step cuts (abd539b80fc) and the 1 M window ladder (6c9e3c29f0b / 8bf49e5cddb)
@@ -1544,6 +1955,8 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     )
     keys = list(GD.KNOBS) + ["GLM53_MODEL_TRACE_MB", "GLM53_PF_SPARSE_T", "GLM53_PREFILL_BUCKETS"]
     keys += [v for v in KNOB_ENV.values() if v not in keys] + ["GLM53_DSA_SHARD_AGB", "GLM53_MLA_ATT_OBF16"]
+    keys += ["GLM53_KDA_RSPLIT", "GLM53_KDA_PREFETCH", "GLM53_STACK_KNOB_SET"]  # (drop the KDA_VERIFY_RSPLIT default)
+    keys += ["GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"]  # (drop the AG2_SPLIT default)
     _protect_env(monkeypatch, keys)
     assert GD.apply((2, 4), 4096) == {} and not SP.shard_agk(8)
     got = GD.apply((8, 4), 4096, 4096)
@@ -1614,6 +2027,9 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         src = fh.read()
     assert '("MLA_DSA_SHARD_MFAST", "1")' in src and "MLA_REV_MFAST = 77" in src
+    assert "MLA_REV_IX_NOBATON = 85" in src
+    assert 'os.environ.get("GLM53_MLA_DSA_NOBATON", "0") == "1"' in src  # the knob name the build reads
+    assert '("MLA_DSA_ONE_SLOT_NOBATON" if nobaton else "MLA_DSA_ONE_SLOT_BATON", "1")' in src
     # the one-tile round 1 at every width it fits (mhc_pre.ms1_on): the cap defaults to MS1_T_MAX = 16, is not a galaxy
     # knob, and a debug build keeps the (M, S) pair
     assert "GLM53_MHC_MS1_TMAX" not in GD.KNOBS
@@ -1633,7 +2049,191 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
         and "_akey_bytes(dsa_keys, dsa_cand, shard_t, shard_tl, shard_kph), AKEY_PAGES)" in src
     )
     assert got["GLM53_MLA_DSA_BATON_GROUPS"] == got["GLM53_KDA_VERIFY_PIPE"] == "1"
+    assert got["GLM53_MLA_DSA_NOBATON"] == "1"  # rev 85, applied (not only listed)
+    # rev 86: REXIT applied and read by the shard builds. It rides on SEL2 + R8: a value that is not 1 -- the
+    # environment's, or a GLM53_STACK_KNOB_SET entry of any kind ("K=-": the reader's 0) -- drops it; 1s keep it
+    rxk = "GLM53_DSA_SHARD_REXIT"
+    assert got[rxk] == "1" and SP.shard_rexit(8, SP.shard_sel2(8, SP.shard_r8(8)))
+    for k, v, keep in (
+        ("GLM53_DSA_SHARD_SEL2", "0", False),
+        ("GLM53_DSA_SHARD_R8", "0", False),
+        ("GLM53_DSA_SHARD_SEL2", "1", True),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_DSA_SHARD_SEL2=0", False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;a:GLM53_DSA_SHARD_R8=-", False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_SEL2=1", True),
+    ):
+        for d in (rxk, "GLM53_DSA_SHARD_SEL2", "GLM53_DSA_SHARD_R8", "GLM53_STACK_KNOB_SET", "GLM53_MK_OPT"):
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(k, v)
+        assert (rxk in GD.apply((8, 4), 4096, 4096)) == keep, (k, v)
+    for d in ("GLM53_STACK_KNOB_SET", "GLM53_MK_OPT"):
+        monkeypatch.delenv(d, raising=False)
+    for k in (rxk, "GLM53_DSA_SHARD_SEL2", "GLM53_DSA_SHARD_R8"):
+        monkeypatch.setenv(k, "1")
     assert got["GLM53_MK_READER_PLACE"] == "row" and got["GLM53_REC_SPLIT_VERIFY"] == "2"
+    # the bitwise decode-step knobs and their readers: SP.accept_batch / head_select_fast / kda_verify_flat, and
+    # mhc_pre.py's MSG_TRIM env read + define (a misspelled name would build knob-off silently)
+    for k in ("GLM53_MHC_MSG_TRIM", "GLM53_ACCEPT_BATCH", "GLM53_HEAD_SELECT_FAST", "GLM53_KDA_VERIFY_FLAT"):
+        assert GD.KNOBS[k] == got[k] == "1", k
+    assert SP.accept_batch() and SP.head_select_fast() and SP.kda_verify_flat()
+    assert 'os.environ.get("GLM53_MHC_MSG_TRIM") == "1"' in mhc_src and '("MHC_MSG_TRIM", "1")' in mhc_src
+    # GLM53_KDA_VERIFY_RSPLIT: a default on PIPE + FLAT; its reader sees it, and with the applied environment read as
+    # KdaPre reads it the verify-groups widths engage it (8 x 1 / 4 x 3 at TP 32: G row groups x 8 column cores)
+    assert GD.KNOBS["GLM53_KDA_VERIFY_RSPLIT"] == got["GLM53_KDA_VERIFY_RSPLIT"] == "1" and SP.kda_verify_rsplit()
+    kp = dict(
+        rsplit=int(os.environ.get("GLM53_KDA_RSPLIT", "1")),
+        pipe=os.environ.get("GLM53_KDA_VERIFY_PIPE", "0") == "1",
+        flat=SP.kda_verify_flat(),
+        prefetch=os.environ.get("GLM53_KDA_PREFETCH") == "1",
+    )
+    assert SP.kda_verify_rsplit_rows(8, 8, 64, **kp) == 8 and SP.kda_verify_rsplit_rows(4, 8, 64, **kp) == 4
+    # FLAT rides on PIPE: an explicit PIPE=0 drops the FLAT default (the others stay), and RSPLIT's (on FLAT) with it
+    monkeypatch.setenv("GLM53_KDA_VERIFY_PIPE", "0")
+    monkeypatch.delenv("GLM53_KDA_VERIFY_FLAT", raising=False)
+    monkeypatch.delenv("GLM53_KDA_VERIFY_RSPLIT", raising=False)
+    got_np = GD.apply((8, 4), 4096, 4096)
+    assert "GLM53_KDA_VERIFY_FLAT" not in got_np and not SP.kda_verify_flat()
+    assert "GLM53_KDA_VERIFY_RSPLIT" not in got_np and not SP.kda_verify_rsplit()
+    monkeypatch.delenv("GLM53_KDA_VERIFY_PIPE")
+    # the other values the build refuses RSPLIT with (SP.kda_verify_rsplit_rows) drop its default: an explicit FLAT=0,
+    # GLM53_KDA_RSPLIT > 1, GLM53_KDA_PREFETCH=1, or either of the last two in a dense_kda / sparse_kda
+    # GLM53_STACK_KNOB_SET entry (stack_model.set_knobs pops both per-kind knobs and sets those); the knob-off values,
+    # a sparse_dsa entry and a dropped (K=-) entry keep it
+    for k, v, drop in (
+        ("GLM53_KDA_VERIFY_FLAT", "0", True),
+        ("GLM53_KDA_RSPLIT", "2", True),
+        ("GLM53_KDA_PREFETCH", "1", True),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_KDA_PREFETCH=1", True),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;d:GLM53_KDA_RSPLIT=2", True),
+        ("GLM53_KDA_RSPLIT", "1", False),
+        ("GLM53_KDA_PREFETCH", "0", False),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_KDA_PREFETCH=1,s:GLM53_KDA_RSPLIT=-", False),
+    ):
+        monkeypatch.setenv("GLM53_KDA_VERIFY_PIPE", "1")
+        monkeypatch.setenv("GLM53_KDA_VERIFY_FLAT", "1")
+        monkeypatch.delenv("GLM53_KDA_VERIFY_RSPLIT", raising=False)
+        monkeypatch.setenv(k, v)
+        assert ("GLM53_KDA_VERIFY_RSPLIT" not in GD.apply((8, 4), 4096, 4096)) == drop, (k, v)
+        assert (os.environ.get("GLM53_KDA_VERIFY_RSPLIT") is None) == drop, (k, v)
+        monkeypatch.delenv(k)
+    # a GLM53_STACK_KNOB_SET entry for PIPE / FLAT counts like the environment's value ("K=-" leaves the builds it
+    # reaches on the readers' default 0): PIPE = 0 drops the FLAT and RSPLIT defaults, FLAT = 0 the RSPLIT one -- else
+    # a verify build refuses the knob-on FLAT / RSPLIT. Every kind's entry counts, sparse_dsa's too: neither knob is a
+    # per-kind one (stack_model.KNOB_KEYS), so the value a sparse_dsa entry sets stays for the KDA builds after it; 1s
+    # keep both
+    for spec, flat, rsplit in (
+        ("s:GLM53_KDA_VERIFY_PIPE=0", False, False),
+        ("d:GLM53_MK_OPT=O3,d:GLM53_KDA_VERIFY_PIPE=-", False, False),
+        ("d:GLM53_KDA_VERIFY_FLAT=0", True, False),
+        ("s:GLM53_KDA_VERIFY_FLAT=-", True, False),
+        ("a:GLM53_KDA_VERIFY_PIPE=0;a:GLM53_KDA_VERIFY_FLAT=0", False, False),
+        ("a:GLM53_KDA_VERIFY_FLAT=-", True, False),
+        ("a:GLM53_KDA_VERIFY_PIPE=-", False, False),
+        ("s:GLM53_KDA_VERIFY_PIPE=1;d:GLM53_KDA_VERIFY_FLAT=1", True, True),
+    ):
+        for k in ("GLM53_KDA_VERIFY_PIPE", "GLM53_KDA_VERIFY_FLAT", "GLM53_KDA_VERIFY_RSPLIT"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv("GLM53_STACK_KNOB_SET", spec)
+        got_ks = GD.apply((8, 4), 4096, 4096)
+        assert got_ks["GLM53_KDA_VERIFY_PIPE"] == "1", spec
+        kept = ("GLM53_KDA_VERIFY_FLAT" in got_ks, "GLM53_KDA_VERIFY_RSPLIT" in got_ks)
+        assert kept == (flat, rsplit), (spec, got_ks)
+    monkeypatch.delenv("GLM53_STACK_KNOB_SET")
+    monkeypatch.setenv("GLM53_KDA_VERIFY_FLAT", "1")
+    monkeypatch.setenv("GLM53_KDA_VERIFY_RSPLIT", "1")
+    # rev 82 GLM53_DSA_SHARD_RS1_PIPE: a default on the 8x4 (never the pair / 2x4); it rides on RS1_EARLY + RS1_SPLIT +
+    # RS1_TSPLIT: an explicit 0 on any of them drops the RS1_PIPE default (else shard_rs1_pipe refuses the build)
+    assert GD.KNOBS["GLM53_DSA_SHARD_RS1_PIPE"] == got["GLM53_DSA_SHARD_RS1_PIPE"] == "1"
+    assert SP.shard_rs1_pipe(8) and not SP.shard_rs1_pipe(2)
+    for k in ("GLM53_DSA_SHARD_RS1_EARLY", "GLM53_DSA_SHARD_RS1_SPLIT", "GLM53_DSA_SHARD_RS1_TSPLIT"):
+        monkeypatch.setenv(k, "0")
+        monkeypatch.delenv("GLM53_DSA_SHARD_RS1_PIPE", raising=False)
+        assert "GLM53_DSA_SHARD_RS1_PIPE" not in GD.apply((8, 4), 4096, 4096), k
+        assert os.environ.get("GLM53_DSA_SHARD_RS1_PIPE") is None, k
+        monkeypatch.setenv(k, "1")
+    # an explicit RSB=0 or RSNP=0 drops it through TSPLIT (whose default goes): the derived defaults cleared first, as
+    # in a fresh process (an RSNP / TSPLIT left in the environment by the apply above would count as explicit)
+    for k in ("GLM53_DSA_SHARD_RSB", "GLM53_DSA_SHARD_RSNP"):
+        for d in ("GLM53_DSA_SHARD_RSNP", "GLM53_DSA_SHARD_RS1_TSPLIT", "GLM53_DSA_SHARD_RS1_PIPE"):
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(k, "0")
+        got_k = GD.apply((8, 4), 4096, 4096)
+        assert "GLM53_DSA_SHARD_RS1_TSPLIT" not in got_k and "GLM53_DSA_SHARD_RS1_PIPE" not in got_k, (k, got_k)
+        assert os.environ.get("GLM53_DSA_SHARD_RS1_PIPE") is None, k
+        for d in ("GLM53_DSA_SHARD_RSB", "GLM53_DSA_SHARD_RSNP", "GLM53_DSA_SHARD_RS1_TSPLIT"):
+            monkeypatch.setenv(d, "1")
+    monkeypatch.setenv("GLM53_DSA_SHARD_RS1_PIPE", "1")
+    # rev 83 GLM53_DSA_SHARD_AG2_SPLIT: a default on the 8x4 (never the pair / 2x4), engaged on the t 8 / 16 builds at 8
+    # lanes only. It rides on AGK + AGB and the row barrier (GLM53_FS_ROW_BARRIER, on unless != 1) and is refused with
+    # GLM53_DSA_DENSE_WINDOW=1. A value that refuses the build drops the default -- the environment's, or a
+    # GLM53_STACK_KNOB_SET entry of any kind (no shard knob is per-kind: the value stays for the builds after it; "K=-"
+    # reads the readers' default) -- so the shard build, reading the environment as stack_model.set_knobs leaves it,
+    # takes the knob exactly where it stays and never refuses; 1s keep it. rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: a
+    # default on the 8x4 too (the same engaged builds). It needs AGK + AGB and is validated with the AG2 split on, so
+    # the AG2 split's prerequisites drop both defaults, and an AG2_SPLIT that is not 1 -- the environment's, or a
+    # GLM53_STACK_KNOB_SET entry of any kind ("K=-": the reader's 0) -- drops the owner pack's; an explicit value wins
+    ag2k, ag1k = "GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_DSA_SHARD_AG1_OWNERPACK"
+    assert GD.KNOBS[ag2k] == got[ag2k] == GD.KNOBS[ag1k] == got[ag1k] == "1"
+    assert SP.shard_ag2_split(8, SP.shard_agk(8), SP.shard_agb(8))
+    assert SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8))
+    assert not SP.shard_ag2_split(2, False, False)
+    eng = [(t, ln) for t in (1, 4, 8, 16, 32) for ln in (1, 2, 4, 8, 16) if SP.ag2_split_engaged(t, ln, True)]
+    assert eng == [(8, 8), (16, 8)], eng
+    shard = ("GLM53_DSA_SHARD_AGK", "GLM53_DSA_SHARD_AGB", "GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW")
+    pre = (  # the AG2 split's prerequisites: each keeps or drops both defaults
+        ("GLM53_DSA_SHARD_AGK", "0", False),
+        ("GLM53_DSA_SHARD_AGB", "0", False),
+        ("GLM53_FS_ROW_BARRIER", "0", False),
+        ("GLM53_FS_ROW_BARRIER", "2", False),
+        ("GLM53_DSA_DENSE_WINDOW", "1", False),
+        ("GLM53_FS_ROW_BARRIER", "1", True),
+        ("GLM53_DSA_DENSE_WINDOW", "0", True),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_DSA_SHARD_AGK=0", False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;s:GLM53_DSA_SHARD_AGB=-", False),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_FS_ROW_BARRIER=0", False),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_DSA_DENSE_WINDOW=1", False),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_FS_ROW_BARRIER=-,a:GLM53_DSA_DENSE_WINDOW=-", True),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_AGB=1;s:GLM53_FS_ROW_BARRIER=1", True),
+    )
+    # (k, v, the AG2_SPLIT default set, the build's AG2 split, the owner pack's default set = the build's owner pack)
+    for k, v, ag2, ag2b, ag1 in [(k, v, ag2, ag2, ag2) for k, v, ag2 in pre] + [
+        ("GLM53_DSA_SHARD_AG2_SPLIT", "0", False, False, False),
+        ("GLM53_DSA_SHARD_AG2_SPLIT", "1", False, True, True),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_DSA_SHARD_AG2_SPLIT=0", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_AG2_SPLIT=0", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;s:GLM53_DSA_SHARD_AG2_SPLIT=-", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_DSA_SHARD_AG2_SPLIT=1", True, True, True),
+    ]:
+        for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):  # (a fresh process: AGK / AGB set by this apply unless explicit)
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(k, v)
+        got_s = GD.apply((8, 4), 4096, 4096)
+        assert (ag2k in got_s, ag1k in got_s) == (ag2, ag1), (k, v, got_s)
+        for _, kk, vv in GD.knob_set_items():  # the shard build's environment (set_knobs: every kind's entries)
+            if vv == "-":
+                monkeypatch.delenv(kk, raising=False)
+            else:
+                monkeypatch.setenv(kk, vv)
+        agk, agb = SP.shard_agk(8), os.environ.get("GLM53_DSA_SHARD_AGB", "0").strip() == "1"
+        assert (SP.shard_ag2_split(8, agk, agb), SP.shard_ag1_ownerpack(8, agk, agb)) == (ag2b, ag1), (k, v)
+        monkeypatch.delenv(k)
+    for x in ("0", "1"):  # an explicit owner-pack value wins: apply leaves it, the build reads it (the AG2 split on)
+        for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(ag1k, x)
+        got_s = GD.apply((8, 4), 4096, 4096)
+        assert ag1k not in got_s and os.environ[ag1k] == x and got_s[ag2k] == "1", (x, got_s)
+        assert SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8)) == (x == "1") and SP.shard_ag2_split(8), x
+    for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):  # an explicit AG2 split does not keep it without AGB
+        monkeypatch.delenv(d, raising=False)
+    monkeypatch.setenv(ag2k, "1")
+    monkeypatch.setenv("GLM53_DSA_SHARD_AGB", "0")
+    got_s = GD.apply((8, 4), 4096, 4096)
+    assert ag1k not in got_s and not SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8)), got_s
+    for d in shard[2:] + (ag1k,):
+        monkeypatch.delenv(d, raising=False)
+    for d in shard[:2] + (ag2k, ag1k):
+        monkeypatch.setenv(d, "1")
     _protect_env(monkeypatch, [k for k in os.environ if k.startswith("GLM53_SPEC_")] + list(GD.SPEC_KNOBS_B16))
     spec_set, spec_mode, spec_why = GD.apply_spec((8, 4), 16, 4)  # (after apply, as test_mk_e2e runs them)
     assert spec_mode == "spec" and spec_set["GLM53_SPEC_K"] == "3", (spec_mode, spec_why)
@@ -1708,6 +2308,138 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     assert got["GLM53_DSA_SHARD_COMB"] == "1"
 
 
+def _dsa_stream_row_counts(B: int) -> tuple:
+    """the stream row counts of a B-row native-t build's sparse_dsa layers under the current environment -> (main, mtp):
+    main = a main layer's TPMlaShard stream_ts, mtp = the sparse MTP layer's (None: no MTP layer). A pure mirror of
+    tt/stack_model.py StackBackend (chunk = B, native_t = B > 4 as the e2e test and the vLLM adapter build; the narrow /
+    native widths; the sparse_dsa layers' ts = chunk + narrow + the spec steps' ts + the "own" native widths),
+    tt/spec_mtp.py SpecMTP (the MTP layer's ts: the catch-up / chain widths) and tt/tp_dsa_shard.py TPMlaShard (+ the
+    native widths' streams under a 32-row or "pad" top width, GLM53_DSA_SHARD_STREAM_TS); the mirrored source lines
+    are pinned in _ag2_split_sharee_pairs"""
+    from models.autoports.zai_org_glm_5_3_flash.tt import generator as GEN
+
+    env = os.environ
+    chunk, full = int(B), int(B) > 4
+    if full and B == 16:
+        GEN.spec_w8_env(max_batch=B)
+
+    def ints(k: str) -> list:  # a width list knob ("none" / "": empty)
+        return [int(v) for v in (env.get(k, "none") or "none").split(",") if v.strip() and v != "none"]
+
+    native = tuple(sorted(w for w in ints("GLM53_STACK_NATIVE_WIDTHS") if 4 < w < B)) if full else ()
+    narrow = tuple(sorted(w for w in ints("GLM53_STACK_NARROW_WIDTHS") if 1 <= w <= 4)) if full else ()
+    fab = env.get("GLM53_STACK_NATIVE_FAB", "own") or "own"
+    K, spec_ts, mts = int(env.get("GLM53_SPEC_K", "0") or 0), set(), None
+    if K > 0:
+        G, ws = GEN.spec_multi_groups(), narrow + native
+        sw = GEN.spec_widths(K, chunk, ws, groups=G)
+        spec_ts = set(sw["ts"])
+        alt = GEN.spec_multi_alt()
+        if alt is not None:
+            spec_ts |= set(GEN.spec_widths(alt[1], chunk, ws, groups=alt[0])["ts"])
+        for g_sub, k_sub in GEN.spec_multi_subs():
+            spec_ts |= set(GEN.spec_widths(k_sub, chunk, ws, groups=g_sub)["ts"])
+        drafter = env.get("GLM53_SPEC_KIND") or env.get("GLM53_SPEC_DRAFTER", "mtp")
+        if drafter == "mtp" and env.get("GLM53_SPEC_MTP_SPARSE", "0") == "1":
+            cu, ch = sw["cu"], sw["ch"]
+            mts = tuple(sorted({cu, ch})) if not G else tuple(sorted(t for t in {cu, ch} if t <= 4 or t == chunk))
+    nat_ts = set(native) if chunk <= 16 and native and fab == "own" else set()
+    ts = tuple(sorted({chunk} | set(narrow) | spec_ts | nat_ts))
+
+    def stream_ts(ts_):  # TPMlaShard.__init__'s wts
+        wts = set(ts_)
+        top = 32 if 32 in ts_ else (max(ts_) if max(ts_) > 4 and fab == "pad" else 0)
+        if top:
+            wts |= {w for w in ints("GLM53_STACK_NATIVE_WIDTHS") if 4 < w < top}
+        keep = env.get("GLM53_DSA_SHARD_STREAM_TS", "")
+        if keep.strip():
+            wts &= {int(v) for v in keep.split(",") if v.strip()}
+        return tuple(sorted(wts))
+
+    return stream_ts(ts), (stream_ts(mts) if mts is not None else None)
+
+
+def _ag2_split_sharee_pairs(monkeypatch) -> None:
+    """GLM53_DSA_SHARD_AG2_SPLIT on a main sparse_dsa layer and the sparse MTP layer that shares its stream sync words
+    (GLM53_DSA_SHARD_SHARE_SYNC, a galaxy default) at every default build width -- B 4 / 8 (the single-user spec step),
+    B 16 (the multi-user steps: 1 and 8 live users) -- plus the B 16 single-user step with and without the narrow width 4
+    (explicit GLM53_SPEC_* knobs): the MTP layer's stream row counts are a subset of the main layer's, both reserve ag2a
+    together at every free-core count (no lane-core mismatch: no refusal), and each shared row count engages the split
+    on both layers or on neither. At B 8 the MTP layer streams t 1 / 4 only: none of them is an engaged shape"""
+    from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults as GD
+
+    keys = list(GD.KNOBS) + list(GD.SPEC_KNOBS_B16) + ["GLM53_STACK_NATIVE_WIDTHS", "GLM53_STACK_NATIVE_FAB"]
+    keys += ["GLM53_DSA_SHARD_STREAM_TS", "GLM53_MLA_DSA_LANES", "GLM53_MLA_DSA_LANES_AT", "GLM53_SPEC_W8_VERIFY"]
+    keys += [k for k in os.environ if k.startswith("GLM53_SPEC_")] + ["GLM53_MODEL_TRACE_MB", "GLM53_PF_SPARSE_T"]
+    keys += ["GLM53_PREFILL_BUCKETS", "GLM53_SPEC_KIND", "GLM53_SPEC_DRAFTER"]
+    explicit_k3 = {"GLM53_SPEC_K": "3", "GLM53_SPEC_ON_SHARD": "1", "GLM53_SPEC_MTP_SPARSE": "1"}
+    cases = (
+        (4, 1, {}, ((4,), (4,))),
+        (8, 1, {}, ((1, 4, 8), (1, 4))),
+        (16, 1, {}, ((4, 16), (4, 16))),
+        (16, 8, {}, ((4, 16), (4, 16))),
+        (16, 1, dict(explicit_k3, GLM53_STACK_NARROW_WIDTHS="4"), ((4, 16), (4,))),
+        (16, 1, explicit_k3, ((1, 4, 16), (1, 4))),
+    )
+    at = lambda t: 1 << 30  # noqa: E731
+    for B, live, extra, want in cases:
+        with monkeypatch.context() as mp:
+            _protect_env(mp, keys)
+            for k, v in extra.items():
+                mp.setenv(k, v)
+            GD.apply((8, 4), 1 << 20)
+            _, mode, why = GD.apply_spec((8, 4), B, live)
+            assert mode == "spec", (B, live, why)
+            main, mtp = _dsa_stream_row_counts(B)
+            assert (main, mtp) == want and set(mtp) <= set(main), (B, live, extra, main, mtp)
+            assert SP.shard_ag2_split(8) and os.environ["GLM53_DSA_SHARD_SHARE_SYNC"] == "1"
+            # the 8x4 at KPH auto: 2 merge helpers per lane, 64 chunk cores (the stand-in recorder's build)
+            for n_free in range(0, 24):
+                r_main, _ = SP.ag2_split_reachable(main, n_free, 2, 64, at)
+                r_mtp, why = SP.ag2_split_reachable(mtp, n_free, 2, 64, at, shared=r_main)
+                assert r_mtp == r_main, (B, live, extra, n_free, why)
+                lanes = SP.dsa_lane_count(n_free + (not r_main), 2, 64)[0]  # (both layers: the same free cores)
+                for t in mtp:
+                    nl = min(lanes, 1 << (t.bit_length() - 1)) if t > 4 else 1
+                    assert SP.ag2_split_engaged(t, nl, r_mtp) == SP.ag2_split_engaged(t, nl, r_main), (B, t, n_free)
+                    pipe = SP.rs1_pipe_engaged(t, nl, True)  # (the knob on: the galaxy default)
+                    SP.share_sync_lanes_check(t, nl, nl, {"GLM53_DSA_SHARD_AG2_SPLIT": (SP.ag2_split_engaged(
+                        t, nl, r_mtp), SP.ag2_split_engaged(t, nl, r_main)), "GLM53_DSA_SHARD_RS1_PIPE": (pipe, pipe)})  # fmt: skip
+                if B == 8 and n_free >= 8:  # the case a sharee's own AG2S_SHAPES test refused: main 8 lanes at t 8
+                    assert r_main and not SP.ag2_split_reachable(mtp, n_free, 2, 64, at)[0], n_free
+    # negative control: the shared counters' guard (tp_dsa_shard.py, after the streams) -- a sharee whose token lanes at
+    # a shared t differ from its sharer's (the MTP layer capped to 4 at t 16 beside a main layer at 8) while either
+    # engages AG2_SPLIT or RS1_PIPE there, or whose engagement differs at equal lanes, is refused; unequal lanes with
+    # nothing engaged (the protocols' knob-off counts) and equal lanes engaged alike pass
+    chk, ag2k, pipek = SP.share_sync_lanes_check, "GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_DSA_SHARD_RS1_PIPE"
+    for t, lanes, share_lanes in ((16, 4, 8), (8, 4, 8), (16, 8, 4)):
+        e = {ag2k: (SP.ag2_split_engaged(t, lanes, True), SP.ag2_split_engaged(t, share_lanes, True)),
+             pipek: (SP.rs1_pipe_engaged(t, lanes, True), SP.rs1_pipe_engaged(t, share_lanes, True))}  # fmt: skip
+        on = ".*".join(k + "=1" for k in sorted(k for k, (a, b) in e.items() if a or b))
+        with expect_error(ValueError, f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {on}: at t {t} this layer runs {lanes} DSA"):
+            chk(t, lanes, share_lanes, e)
+    with expect_error(ValueError, f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {ag2k}=1: at t 16 this layer runs 8 DSA"):
+        chk(16, 8, 8, {ag2k: (False, True), pipek: (False, False)})
+    chk(16, 4, 2, {ag2k: (False, False), pipek: (False, False)})
+    chk(16, 8, 8, {ag2k: (True, True), pipek: (True, True)})
+    chk(4, 4, 4, {ag2k: (False, False), pipek: (False, False)})
+    assert tuple(k for k, _ in SP.SHARE_SYNC_SPLITS) == (ag2k, pipek)
+    # the mirrored source lines (a change there fails here: re-derive _dsa_stream_row_counts)
+    tt = os.path.dirname(SP.KDIR)
+    src = {n: open(os.path.join(tt, n)).read() for n in ("stack_model.py", "spec_mtp.py", "tp_dsa_shard.py")}
+    for n, line_ in (
+        ("stack_model.py", "self.chunk = max_batch if (native_t and max_batch > CHUNK) or max_batch < CHUNK else CHUNK"),
+        ("stack_model.py", "ts = tuple(sorted({self.chunk} | set(self.narrow_widths) | spec_ts | nat_ts))"),
+        ("stack_model.py", "self.native_widths = (tuple(sorted(w for w in nws if 4 < w < max_batch))"),
+        ("stack_model.py", "self.narrow_widths = (tuple(sorted(w for w in aws if 1 <= w <= CHUNK))"),
+        ("spec_mtp.py", "mts = tuple(sorted({cu, ch})) if not G else tuple(sorted(t for t in {cu, ch} if t <= 4 or t == be.chunk))"),
+        ("spec_mtp.py", "stream_share=share.mla)  # fmt: skip"),
+        ("tp_dsa_shard.py", 'top = 32 if 32 in ts else (max(ts) if max(ts) > 4 and FAR.native_fab_mode() == "pad" else 0)'),
+        ("tp_dsa_shard.py", 'only = os.environ.get("GLM53_DSA_SHARD_STREAM_TS", "")'),
+    ):  # fmt: skip
+        assert line_ in src[n], (n, line_)
+
+
 def test_rs1_split_build_refusals(monkeypatch):
     """rev 76 build-time refusals (tt/tp_dsa_shard.py, tt/mk_mla.py): GLM53_DSA_DENSE_WINDOW with the split RS1 (in an
     all-dense launch nothing orders rs1a's close of link 0 before the o_proj AR lane 0 reopens it: a hang class) -- the
@@ -1736,6 +2468,77 @@ def test_rs1_split_build_refusals(monkeypatch):
     monkeypatch.delenv("GLM53_DSA_SHARD_RS1_TSPLIT")
     SP.rs1_tsplit_header_check()
     assert SP.rs1_tsplit_spans(16) == {1: (0, 72), 0: (72, 72)} and SP.rs1_tsplit_spans(1) == {1: (0, 4), 0: (4, 6)}
+    # rev 82 GLM53_DSA_SHARD_RS1_PIPE (default 0; on in tt/galaxy_defaults.py): 0 / 1 only, the 8x4 only, needs
+    # RS1_EARLY + RS1_SPLIT + RS1_TSPLIT; the TSPLIT halves as tokens (None where a span splits a token's pages);
+    # engaged only at t 16 on 8 lanes (RS1_PIPE_SHAPES, the device-validated shape); each lane's gates count its half
+    monkeypatch.delenv("GLM53_DSA_SHARD_RS1_PIPE", raising=False)
+    assert not SP.shard_rs1_pipe(8, False, False, False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_RS1_PIPE", "1")
+    assert SP.shard_rs1_pipe(8) and not SP.shard_rs1_pipe(2, False, False, False)
+    for need in (dict(early=False), dict(rs1s=False), dict(rs1t=False)):
+        with expect_error(ValueError, "GLM53_DSA_SHARD_RS1_PIPE=1 needs"):
+            SP.shard_rs1_pipe(8, **need)
+    monkeypatch.setenv("GLM53_DSA_SHARD_RS1_PIPE", "2")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_RS1_PIPE=2: 0 or 1"):
+        SP.shard_rs1_pipe(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_RS1_PIPE")
+    assert SP.rs1_pipe_halves(16) == {1: list(range(8)), 0: list(range(8, 16))}
+    assert SP.rs1_pipe_halves(4) == {1: [0, 1], 0: [2, 3]} and SP.rs1_pipe_halves(32)[0] == list(range(16, 32))
+    assert all(SP.rs1_pipe_halves(t) is None for t in (1, 2, 3, 6, 10, 14))
+    for t in range(1, 33):  # the halves = the TSPLIT spans' pages, token by token
+        hv = SP.rs1_pipe_halves(t)
+        if hv is not None:
+            sp_ = SP.rs1_tsplit_spans(t)
+            assert all(sp_[k][1] == len(hv[k]) * SP.RS1_DATA_PAGES for k in (0, 1)), t
+    # every other shape keeps the knob-off build, without an error: one token per lane (t 8 at 8, t 4 at 4), t 1, and
+    # the whole-token shapes with >= 2 tokens per lane that have no device identity run -- t 32 at 8 lanes,
+    # GLM53_MLA_DSA_LANES=4 (t 8 / 16 on 4), GLM53_MLA_DSA_LANES_AT=16:2, GLM53_MLA_DSA_LANES_T4=1 / 2 (t 4 on 1 / 2)
+    assert SP.RS1_PIPE_SHAPES == ((16, 8),) and SP.rs1_pipe_engaged(16, 8, True)
+    assert not SP.rs1_pipe_engaged(16, 8, False)
+    untested = ((32, 8), (8, 4), (16, 4), (16, 2), (4, 1), (4, 2))
+    one_per_lane = ((8, 8), (4, 4), (1, 1), (16, 16), (6, 2), (12, 8))
+    assert not any(SP.rs1_pipe_engaged(t, ln, True) for t, ln in untested + one_per_lane)
+    eng = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.rs1_pipe_engaged(t, ln, True)]
+    # the protocol's domain: whole-token halves and >= 2 tokens per lane
+    dom = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if t >= 2 * ln and SP.rs1_pipe_halves(t)]
+    assert eng == [(16, 8)] and set(untested) <= set(dom) and (8, 8) not in dom, (eng, dom)
+    for t, ln in ((16, 8), (32, 8), (8, 4)):  # every lane holds tokens of both halves
+        hv = SP.rs1_pipe_halves(t)
+        assert all({k for k, v in hv.items() for x in range(l_, t, ln) if x in v} == {0, 1} for l_ in range(ln)), t
+    # the roots' second wait as the kernel runs it (rs1_pipe_root_waits; rs1_pipe_header_check ties its loop and
+    # condition to att_dsa_shard_dm1.cpp), over the protocol's domain (the engaged t 16 at 8 lanes and the shapes above
+    # that keep the knob-off build): each lane root waits exactly once, before its first half-1 token. The off-by-ones
+    # must fail: "le" a second wait wherever a lane holds > 2 tokens, "minus1" a wait before a half-0 token and a first
+    # half-1 token landed without it on every shape
+
+    def root_ok(t, ln, **kw):  # every lane: one wait, before its first half-1 token
+        waits, h1 = SP.rs1_pipe_root_waits(t, ln, **kw), set(SP.rs1_pipe_halves(t)[0])
+        return all(waits[l_] == [min(x for x in range(l_, t, ln) if x in h1)] for l_ in range(ln))
+
+    assert all(root_ok(t, ln) for t, ln in dom), [e for e in dom if not root_ok(*e)]
+    assert SP.rs1_pipe_root_waits(16, 8) == {l_: [8 + l_] for l_ in range(8)}
+    bad = {m: [e for e in dom if not root_ok(*e, mutate=m)] for m in ("le", "minus1")}
+    assert bad["le"] == [e for e in dom if e[0] > 2 * e[1]] and (32, 8) in bad["le"], bad["le"]
+    assert bad["minus1"] == dom, bad["minus1"]
+    assert SP.rs1_pipe_root_waits(16, 8, mutate="minus1")[7] == [7]  # half-0 token 7 waits, half-1 token 15 does not
+    assert SP.rs1_pipe_root_waits(32, 8, mutate="le")[0] == [16, 24]  # lane 0 waits twice
+    assert SP.rs1_pipe_waits(16) == {1: (8, 8), 0: (8, 8)} and SP.rs1_pipe_waits(16, 2) == {1: (16, 16), 0: (16, 16)}
+    SP.rs1_pipe_header_check()
+    with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
+        assert '"GLM53_DSA_SHARD_RS1_PIPE": "1"' in fh.read()  # a galaxy default (test_galaxy_defaults_shard_tail)
+    # the sizing model: knob off the root combines after both halves; with the knob half 0 behind rs1 alone -- the gain
+    # is min(rs1a - rs1 landing, the half-0 work), 0 when both land together (the probe of layer 3 at 32 K x 16 live:
+    # both lanes land 249.4 us after the merge, round-1 work 51.6 us for 2 tokens; rs1 a token pass (~31 us) earlier)
+    assert SP.rs1_pipe_round1_end({1: 249.4, 0: 249.4}, 25.8, 2, False) == SP.rs1_pipe_round1_end(
+        {1: 249.4, 0: 249.4}, 25.8, 2, True
+    )
+    off, on_ = (SP.rs1_pipe_round1_end({1: 218.4, 0: 249.4}, 25.8, 2, k) for k in (False, True))
+    assert abs(off - on_ - 25.8) < 1e-9 and abs(off - 301.0) < 1e-9
+    gen = random.Random(82)
+    for _ in range(100):
+        l1, l0, w, n = gen.uniform(0, 300), gen.uniform(0, 300), gen.uniform(1, 40), gen.choice((2, 4))
+        off, on_ = (SP.rs1_pipe_round1_end({1: l1, 0: l0}, w, n, k) for k in (False, True))
+        assert -1e-9 <= off - on_ <= max(0.0, min(l0 - l1, w * (n // 2))) + 1e-9, (l1, l0, w, n)
     env = {}
     # want = GLM53_MLA_DSA_LANES (8) as a power of two <= chunks / helpers; p also <= the free cores
     assert SP.dsa_lane_count(20, 4, 32, env) == (8, 8) and SP.dsa_lane_count(7, 4, 32, env) == (4, 8)
@@ -1747,16 +2550,222 @@ def test_rs1_split_build_refusals(monkeypatch):
         SP.rs1_split_lane_check(7, 4, 32, env)  # (the knob-off build's 8th free core taken: 8 -> 4 lanes)
     with expect_error(ValueError, "3 free cores"):
         SP.rs1_split_lane_check(3, 4, 32, env)
+    # rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0; on in tt/galaxy_defaults.py): 0 / 1 only, the 8x4 only, needs AGK +
+    # AGB and the row barrier (GLM53_FS_ROW_BARRIER), refused with the dense window; engaged on t 8 / 16 at 8 lanes
+    # only (one off in t or lanes: not); its lane core may never lower the DSA token-lane count
+    for k in ("GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"):
+        monkeypatch.delenv(k, raising=False)
+    assert not SP.shard_ag2_split(8, False, False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "1")
+    assert SP.shard_ag2_split(8) and not SP.shard_ag2_split(2, False, False)
+    for need in (dict(agk=False), dict(agb=False), dict(agk=False, agb=False)):
+        with expect_error(
+            ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1"
+        ):
+            SP.shard_ag2_split(8, **need)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 needs the row barrier"):
+        SP.shard_ag2_split(8, row_barrier=False)
+    for v in ("0", "2"):  # (fabric_stream.py row_barrier_defines: the barrier only at "1")
+        monkeypatch.setenv("GLM53_FS_ROW_BARRIER", v)
+        with expect_error(ValueError, "needs the row barrier"):
+            SP.shard_ag2_split(8)
+    monkeypatch.setenv("GLM53_FS_ROW_BARRIER", "1")
+    assert SP.shard_ag2_split(8)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 .* GLM53_DSA_DENSE_WINDOW=1"):
+        SP.shard_ag2_split(8, dense_window=True)
+    monkeypatch.setenv("GLM53_DSA_DENSE_WINDOW", "1")
+    with expect_error(ValueError, "row link 1"):
+        SP.shard_ag2_split(8)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 .* GLM53_DSA_DENSE_WINDOW=1"):
+        SP.ag2_split_window_check(True)
+    SP.ag2_split_window_check(False)  # (the window alone: as before)
+    for k in ("GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"):
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "2")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=2: 0 or 1"):
+        SP.shard_ag2_split(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG2_SPLIT")
+    eng = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag2_split_engaged(t, ln, True)]
+    assert eng == [(8, 8), (16, 8)] == list(SP.AG2S_SHAPES) and not SP.ag2_split_engaged(16, 8, False), eng
+    assert not any(SP.ag2_split_engaged(t, ln, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16)))
+    # the stream lanes' own cores (rs1a, ag2a) against the free cores of the build with both off, in one check: 6 free
+    # cores pass each core's check alone (7 with it off: 4 lanes either way) but run 4 lanes where both off run 8
+    lc = SP.lane_cores_check
+    assert lc(8, 4, 32, False, True, env) == 8 and lc(5, 4, 32, False, True, env) == 4
+    with expect_error(ValueError, "the ag2a lane core leaves 7 free cores .* 4 lanes vs 8 with the split off"):
+        lc(7, 4, 32, False, True, env)
+    assert (
+        lc(6, 4, 32, True, False, env) == lc(6, 4, 32, False, True, env) == SP.rs1_split_lane_check(6, 4, 32, env) == 4
+    )
+    with expect_error(
+        ValueError, "the rs1a \\+ ag2a lane cores leave 6 free cores .* 4 lanes vs 8 with both splits off"
+    ):
+        lc(6, 4, 32, True, True, env)
+    assert (
+        lc(4, 4, 32, True, True, env) == 4
+        and lc(8, 4, 32, True, True, env) == 8
+        and lc(9, 4, 32, False, False, env) == 8
+    )
+    # ag2a is reserved only where an engaged shape is reachable (ag2_split_reachable): t 8 or 16 among the stream row
+    # counts at 8 token lanes -- not with GLM53_MLA_DSA_LANES=4, nor streams of neither row count, nor lanes capped
+    # below 8 at both (GLM53_MLA_DSA_LANES_AT, chunks / helpers)
+    at = lambda caps: (lambda t: caps.get(t, 1 << 30))  # noqa: E731
+
+    def rch(ts, helpers, chunks, lanes_at, env_, n_free=16, shared=None):  # (16 free cores: no cap)
+        ok, why = SP.ag2_split_reachable(ts, n_free, helpers, chunks, lanes_at, shared, env_)
+        assert ok == (why == ""), (ok, why)
+        return ok
+
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env) and rch((1, 8), 4, 32, at({}), env) and rch((16,), 4, 32, at({}), env)
+    assert rch((1, 4, 8, 16), 4, 32, at({16: 2}), env) and rch((8,), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "16"})
+    assert not rch((1, 4), 4, 32, at({}), env) and not rch((1, 4, 32), 4, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "4"}) and not rch((8, 16), 8, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({8: 1, 16: 2}), env) and not rch((16,), 4, 32, at({16: 4}), env)
+    # capped: the token lanes MkMla.reserve_lane_cores takes from the free cores left once ag2a is taken decide, not
+    # GLM53_MLA_DSA_LANES' want (8 here): 7 left -> 4 lanes (8 without ag2a: lane_cores_check would refuse the
+    # build), 4 left -> 4 lanes either way (ag2a would be reserved and never engage)
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 7, 4, 32, at({}), env=env)
+    assert not ok and "would leave 7 free cores for the DSA token lanes: 4 lanes vs 8 without it" in why, why
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 4, 4, 32, at({}), env=env)
+    assert not ok and "at 4 DSA token lanes (capped by 4 free cores from 8)" in why, why
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=8) and not rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=7)
+    # tp_dsa_shard.py's reservation over n_spare free cores after the stream lanes (and rs1a): wherever the knob-off
+    # build builds, the knob-on one builds too (no ValueError) with its lanes, and takes no ag2a core (= the knob-off
+    # build) unless the split engages at 8 lanes (9+ spare cores)
+    capped = []  # (the 8-lane t 8 / 16 builds without ag2a: rev 84's owner pack takes the knob-off build there)
+    for n_spare in range(14):
+        for rs1s in (False, True):
+            try:
+                off = lc(n_spare, 4, 32, rs1s, False, env)  # the AG2-knob-off build's token lanes
+            except ValueError:
+                continue  # (rs1a alone lowers them: the knob-off build is refused as well)
+            for ts in ((1, 4, 8, 16), (1, 8), (16,), (1, 4), (1, 4, 32)):
+                ag2s = SP.ag2_split_reachable(ts, n_spare - 1, 4, 32, at({}), env=env)[0]
+                on = lc(n_spare - ag2s, 4, 32, rs1s, ag2s, env)
+                assert on == off and ag2s == (n_spare >= 9 and bool({8, 16} & set(ts))), (n_spare, rs1s, ts, on, off)
+                for t in {8, 16} & set(ts):  # rev 84 rides on it per layer: the owner pack engages where AG2 does
+                    e2 = SP.ag2_split_engaged(t, on, ag2s)
+                    assert SP.ag1_ownerpack_engaged(t, on, True, e2) == e2 == (ag2s and on == 8), (n_spare, ts, t)
+                    if (t, on) in SP.AG1P_SHAPES and not e2:  # capped: 8 lanes, no ag2a core -> the knob-off build
+                        capped.append((n_spare, rs1s, t))
+    assert {n for n, _, _ in capped} == {8}, capped  # (7 free cores once ag2a is taken: 4 lanes vs 8 without it)
+    # a sharee (GLM53_DSA_SHARD_SHARE_SYNC: the same lane cores): ag2a exactly where the layer it shares with reserved
+    # its own -- engaged at its own row counts or not (t 1 / 4: the B 8 spec build's MTP layer) -- unless ag2a caps its
+    # token lanes (7 left: 4 lanes vs 8)
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env, shared=True) and rch((1, 4), 4, 32, at({}), env, shared=True)
+    assert rch((4,), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "4"}, shared=True) and not rch((1, 4), 4, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=7, shared=True)
+    assert rch((1, 4), 4, 32, at({}), env, n_free=4, shared=True)  # (4 lanes either way: no cap by ag2a)
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 16, 4, 32, at({}), shared=False, env=env)
+    assert not ok and why == "the layer whose stream sync words this one shares reserved no ag2a lane core", why
+    _ag2_split_sharee_pairs(monkeypatch)
+    SP.ag2_split_header_check()
+    with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
+        assert '"GLM53_DSA_SHARD_AG2_SPLIT": "1",' in fh.read()  # (its drop rules: test_galaxy_defaults_shard_tail)
     # the builders call them where the protocol is built (a refactor that drops a call fails here)
     with open(os.path.join(os.path.dirname(SP.KDIR), "tp_dsa_shard.py")) as fh:
         tds = fh.read()
     assert (
         "SP.rs1_split_window_check(True)" in tds
-        and "SP.rs1_split_lane_check(len(rest), helpers, self.mk.chunks)" in tds
+        and "SP.lane_cores_check(len(rest), helpers, self.mk.chunks, self.rs1s, self.ag2s)" in tds
     )
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         mk = fh.read()
     assert "SP.rs1_split_window_check(True, True)" in mk and "SP.dsa_lane_count(len(free), helpers, self.chunks)" in mk
+    # rev 83: the AG2 split's builder calls (tt/tp_dsa_shard.py) and MkMla's rev / dense-window refusal / probe rows
+    for line_ in ("self.ag2s = SP.shard_ag2_split(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))",
+                  "SP.ag2_split_header_check()", "n_rest = sum(tuple(v) not in taken for v in free) - 1",
+                  "if stream_share.lane_core != self.lane_core:", 'f"GLM53_DSA_SHARD_SHARE_SYNC=1: this layer\'s stream lane cores',
+                  "SP.share_sync_lanes_check(t, st[\"lanes\"], sh_st[\"lanes\"], engaged)",
+                  "SP.share_sync_lanes_check(t, nl, sh_st[\"lanes\"], {k: (mine[key], bool(sh_st.get(key)))",
+                  "return dict(ag2_split=SP.ag2_split_engaged(t, nl, self.ag2s), rs1_pipe=SP.rs1_pipe_engaged(t, nl, pipe_on))",
+                  "pipe = SP.rs1_pipe_engaged(t, nl, SP.shard_rs1_pipe(self.P, early, rs1s, rs1t))",
+                  "shared = None if stream_share is None else SP.AG2S_NAME in stream_share.lane_core",
+                  "self.stream_ts, n_rest, helpers, self.mk.chunks, MK._dsa_lanes_at, shared=shared",
+                  "ag2s = SP.ag2_split_engaged(t, nl, self.ag2s)", "rs2.released_by = SP.AG2S_RS2_RELEASED_BY",
+                  "after=MK.SEM_AGC if ag2s else MK.SEM_FSA", "gt = SP.ag2_split_gates(ag2.chunks, geo.axis_len(geo.line_axis))",
+                  "plan = geo.holders(r, c, st[\"t\"], rs1s=rs1s, ag2s=ag2s)", "rel_ = SP.ar_release(",
+                  "if budget != geo.header_budget(r, c, st[\"t\"], rs1s=rs1s, ag2s=ag2s):",
+                  "assert rs2.after == (MK.SEM_AGC if ag2s else MK.SEM_FSA) != MK.SEM_RSC, (rs2.after, ag2s)",
+                  "assert not ag2s or (ag2.cons[0] != MK.SEM_RSC and not set(ag2.cons[1]) & set(roots)), ag2.cons"):  # fmt: skip
+        assert line_ in tds, line_
+    assert "assert stream_share.lane_core == self.lane_core" not in tds  # (a ValueError: python -O keeps it)
+    for line_ in ("MLA_REV_AG2_SPLIT = 83", 'if shard and shard.get("ag2_split"):', "SP.ag2_split_window_check(True, True)",
+                  "torch.zeros(probe_rows(), 16, dtype=torch.int32)"):  # fmt: skip
+        assert line_ in mk, line_
+    assert re.search(r"^PROBE_ROWS_AG2S = 242\b", mk, re.M) and SP.AG2S_REV == 83
+    # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0; on in tt/galaxy_defaults.py): 0 / 1 only, the 8x4 only, needs AGK
+    # + AGB; engaged on t 8 / 16 at 8 lanes only (the AG2 split's builds; one off in t or lanes: not); stacks with the
+    # AG2 split (each reads its own variable; an engaged build of both carries rev 84); the write ranges; the kernels' /
+    # builders' text
+    for k in (
+        "GLM53_DSA_SHARD_AG1_OWNERPACK",
+        "GLM53_DSA_SHARD_AG2_SPLIT",
+        "GLM53_FS_ROW_BARRIER",
+        "GLM53_DSA_DENSE_WINDOW",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert not SP.shard_ag1_ownerpack(8, False, False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG1_OWNERPACK", "1")
+    assert SP.shard_ag1_ownerpack(8) and not SP.shard_ag1_ownerpack(2, False, False) and not SP.shard_ag2_split(8)
+    for need in (dict(agk=False), dict(agb=False), dict(agk=False, agb=False)):
+        with expect_error(
+            ValueError, "GLM53_DSA_SHARD_AG1_OWNERPACK=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1"
+        ):
+            SP.shard_ag1_ownerpack(8, **need)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "1")
+    assert SP.shard_ag2_split(8) and SP.shard_ag1_ownerpack(8)  # both on: they compose
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    assert SP.shard_ag2_split(8) and not SP.shard_ag1_ownerpack(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG2_SPLIT")
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG1_OWNERPACK", "2")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG1_OWNERPACK=2: 0 or 1"):
+        SP.shard_ag1_ownerpack(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    eng1 = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag1_ownerpack_engaged(t, ln, True, True)]
+    assert eng1 == [(8, 8), (16, 8)] == eng == list(SP.AG1P_SHAPES), eng1
+    assert not SP.ag1_ownerpack_engaged(16, 8, False, True)
+    assert not any(
+        SP.ag1_ownerpack_engaged(t, ln, True, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16))
+    )
+    # it rides on the AG2 split per layer: an AG1P_SHAPES build of a layer that does not engage the split there (the
+    # AG2 knob off; no ag2a lane core -- capped free cores, a sharer whose layer reserved none) is the knob-off build,
+    # the reason logged once (ag1_ownerpack_skip; the capped reservations: the ag2a loop above)
+    assert not any(SP.ag1_ownerpack_engaged(t, ln, True, False) for t, ln in SP.AG1P_SHAPES)
+    assert SP.ag1_ownerpack_skip(16, 8, True, True) == SP.ag1_ownerpack_skip(16, 8, False, False) == ""
+    assert SP.ag1_ownerpack_skip(16, 4, True, False) == SP.ag1_ownerpack_skip(32, 8, True, False) == ""
+    for ok, why in (
+        SP.ag2_split_reachable((1, 4, 8, 16), 7, 4, 32, at({}), env=env),
+        SP.ag2_split_reachable((1, 4, 8, 16), 16, 4, 32, at({}), shared=False, env=env),
+    ):
+        e2 = SP.ag2_split_engaged(16, 8, ok)
+        assert not ok and not SP.ag1_ownerpack_engaged(16, 8, True, e2), why
+        want = f"the layer does not engage the AG2 split (no ag2a lane core: {why})"
+        assert SP.ag1_ownerpack_skip(16, 8, True, e2, why) == want, why
+    want = "the layer does not engage the AG2 split (GLM53_DSA_SHARD_AG2_SPLIT off)"
+    assert SP.ag1_ownerpack_skip(8, 8, True, False) == want
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3]) == [(0, 0, 3, 3), (2, 3, 512, 2)]
+    assert SP.ag1_ownerpack_writes([0] * 8, [0] * 8) == [(7, 0, 512, 0)]  # a dense token: the last core zero-fills
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="no_tail")[-1] == (2, 3, 5, 2)
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="tail_short")[-1] == (2, 3, 511, 2)
+    SP.ag1_ownerpack_header_check()
+    with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
+        assert '"GLM53_DSA_SHARD_AG1_OWNERPACK": "1",' in fh.read()  # (its drop rules: test_galaxy_defaults_shard_tail)
+    for line_ in ("self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))",
+                  "SP.ag1_ownerpack_header_check()", "ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p, ag2s)",
+                  "why1 = SP.ag1_ownerpack_skip(t, nl, self.ag1p, ag2s, self.ag2s_why)", "self.ag2s_why = why",
+                  "TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK=1, not engaged at t {t}, {nl} lanes: {why1}; ",
+                  "kp1 = dict(kp, kp_owner=True) if ag1p else kp", "g1 = SP.ag1_ownerpack_gates(t, self.mk.chunks, nl)",
+                  "objs=objs, x=xs, **rs1s_keys, **ag2s_keys, **ag1p_keys)",
+                  'k0, want = o1.kp_owner_page(row1, 0), SP.agk_key_page(st["t"], geo.ag_blk(rank), 0)',
+                  "TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK active"):  # fmt: skip
+        assert line_ in tds, line_
+    for line_ in ("MLA_REV_AG1_OWNERPACK = 84", '+ ([("MLA_DSA_SHARD_AG1_OWNERPACK", "1")] if ag1p else [])',
+                  'ag1p = bool((shard or {}).get("ag1_ownerpack"))'):  # fmt: skip
+        assert line_ in mk, line_
+    assert SP.AG1P_REV == 84 and mk.index('if shard and shard.get("ag1_ownerpack"):') < mk.index(
+        'if shard and shard.get("ag2_split"):'
+    )  # (mla_rev: an engaged build of both knobs carries 84)
 
 
 def test_sel2_capacity_bound():
@@ -1784,9 +2793,14 @@ def test_sel2_matches_the_rounds(lanes):
     cores count the keys their compactions drop upward and report them in the tie round) and per-owner quota chunks
     gives R8's prefixes, k_rem, both levels' sums per round, (quota, offset) pairs, header count, kept pairs and records
     bitwise -- the cores' upward drops equal the rounds' above counts -- for random, heavy-tie, all-equal (the bare
-    probe's unwritten pool) and fp32-clustered keys, past 512 local pools up to 1 M's 8192 and at the edges"""
+    probe's unwritten pool) and fp32-clustered keys, past 512 local pools up to 1 M's 8192 and at the edges.
+    GLM53_DSA_SHARD_REXIT (the rounds end once the picked bucket is exactly the keys still needed): the same kept
+    pairs, records, record offsets and header count with fewer messages, exits seen in rounds 0-2; the negative
+    controls (the bucket left out of the reported counts -- caught on every exit --, an exit when the bucket holds one
+    key more than needed, an exit on a base-0 bucket whose T wraps) change the records"""
     gen = torch.Generator().manual_seed(73 + lanes)
     rnd = random.Random(73 + lanes)
+    exits, n_exits, caught = set(), 0, {"no_bucket": 0, "off_by_one": 0, "no_guard": 0}
     sizes = [0, 1, 511, 512, 513, 600, 1024, 2047, 4096, 8192] + rnd.sample(range(514, 8192), 10)
     for n in sizes:
         lq = torch.arange(n)
@@ -1805,9 +2819,27 @@ def test_sel2_matches_the_rounds(lanes):
             for key in ("T", "k_rem", "qpair", "n_rec", "kept", "records", "hists", "messages"):
                 assert got[key] == want[key], (n, lanes, mode, key)
             assert got["gt"] == want["above"], (n, lanes, mode)
+            rx = SP.local_select_sel2(core_keys, 512, rexit=True)
+            for key in ("n_rec", "kept", "records"):
+                assert rx[key] == got[key], (n, lanes, mode, key, rx["exit_round"])
+            assert [o for _, o in rx["qpair"]] == [o for _, o in got["qpair"]], (n, lanes, mode)
+            if rx["exit_round"] is not None:
+                exits.add(rx["exit_round"])
+                n_exits += 1
+                assert rx["messages"] == rx["exit_round"] + 2 < got["messages"] and rx["k_rem"] == 0, (n, lanes, mode)
+                assert all(q == 0 for q, _ in rx["qpair"]), (n, lanes, mode)
+            for mut in caught:
+                bad = SP.local_select_sel2(core_keys, 512, rexit=True, mut=mut)
+                caught[mut] += (bad["records"], bad["n_rec"], bad["qpair"]) != (
+                    got["records"],
+                    got["n_rec"],
+                    rx["qpair"],
+                )
             assert SP.x_ag_chunk(got["records"], n_rec=got["n_rec"]) == SP.x_ag_chunk(
                 want["records"], n_rec=want["n_rec"]
             )
+    assert exits == {0, 1, 2}, exits
+    assert caught["no_bucket"] == n_exits > 0 and all(caught.values()), (caught, n_exits)
     with expect_error(ValueError, "keys on the lane > 65535"):
         SP.local_select_sel2([[1] * 65536], 512)
 
@@ -1831,7 +2863,8 @@ def test_sel2_packed_sums_and_quota_chunks():
 
 
 def test_sel2_knobs(monkeypatch):
-    """GLM53_DSA_SHARD_SEL2: default off, the 8x4 only, 0 / 1 only, needs R8; the kernels and mk_mla.py carry the same
+    """GLM53_DSA_SHARD_SEL2: default off, the 8x4 only, 0 / 1 only, needs R8; GLM53_DSA_SHARD_REXIT (rev 86): default
+    off, the 8x4 only, needs SEL2, reaches the stream dict; the kernels, mk_mla.py and tp_dsa_shard.py carry the same
     define / helper names (a renamed define would silently build knob-off)"""
     monkeypatch.delenv("GLM53_DSA_SHARD_SEL2", raising=False)
     assert not SP.shard_sel2(8)
@@ -1842,12 +2875,28 @@ def test_sel2_knobs(monkeypatch):
     monkeypatch.setenv("GLM53_DSA_SHARD_SEL2", "on")
     with expect_error(ValueError, "GLM53_DSA_SHARD_SEL2=on: 0 or 1"):
         SP.shard_sel2(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_REXIT", raising=False)
+    assert not SP.shard_rexit(8)
+    monkeypatch.setenv("GLM53_DSA_SHARD_REXIT", "1")
+    assert SP.shard_rexit(8, sel2=True) and not SP.shard_rexit(2, sel2=False)
+    with expect_error(ValueError, "needs GLM53_DSA_SHARD_SEL2=1"):
+        SP.shard_rexit(8, sel2=False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_REXIT", "on")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_REXIT=on: 0 or 1"):
+        SP.shard_rexit(8)
+    assert SP.REXIT_REV == 86
     import os
 
     kd = os.path.join(SP.KDIR, "mla")
     for f, names in (
         ("ix_dm0.cpp", ("MLA_DSA_SHARD_SEL2", "sel2_sum", "send_own", "sel2_fine")),
         ("att_dsa_shard_dm1.cpp", ("MLA_DSA_SHARD_SEL2", "r8_hist_packed", "hist[1] = gt")),
+        # rev 86 REXIT: the lines local_select_sel2(rexit=True) emulates (exit test, flag word, the owners' T and counts)
+        (
+            "ix_dm0.cpp",
+            ("MLA_DSA_SHARD_REXIT", "rx_hb = h[e]", "k_rem == rx_hb && prefix != 0", "msg[2] = rx ? 1u : 0u"),
+        ),
+        ("att_dsa_shard_dm1.cpp", ("MLA_DSA_SHARD_REXIT", "[2] != 0", "prefix -= 1;", "gt += nsrc", "nsrc = 0;")),
         ("dsa_shard.hpp", ("MLA_DSA_SHARD_SEL2", "r8_hist_packed", "sel2_sum")),
     ):
         with open(os.path.join(kd, f)) as fh:
@@ -1856,6 +2905,11 @@ def test_sel2_knobs(monkeypatch):
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         src = fh.read()
     assert '("MLA_DSA_SHARD_SEL2", "1")' in src
+    assert '("MLA_DSA_SHARD_REXIT", "1")] if rexit' in src and "MLA_REV_REXIT = 86" in src
+    assert "max(MLA_REV_IX_NOBATON, mla_rev(shard)) if nobaton" in src  # (a NOBATON verify build with REXIT: rev 86)
+    with open(os.path.join(os.path.dirname(SP.KDIR), "tp_dsa_shard.py")) as fh:
+        src = fh.read()
+    assert "SP.shard_rexit(self.P, sel2)" in src and "rexit=rexit" in src
 
 
 _NATIVE_FAB_CHILD = r"""

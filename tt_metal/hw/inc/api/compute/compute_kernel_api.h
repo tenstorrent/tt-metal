@@ -101,6 +101,13 @@
 #define PACK(...)
 #endif
 
+// Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
+#if defined(ARCH_QUASAR) && defined(TRISC_ISOLATE_SFPU)
+#define SFPU(...) __VA_ARGS__
+#else
+#define SFPU(...)
+#endif
+
 #ifdef TRISC_UNPACK
 #include "llk_unpack_common_api.h"
 #include "llk_unpack_AB_matmul_api.h"
@@ -138,7 +145,9 @@ ALWI void sigmoid_tile_init() {
  * available on the compute engine.
  *
  * Call sigmoid_tile_init immediately before: another SFPU op's init in between overwrites the programmable
- * constants (vConstFloatPrgm0..2) this op reads.
+ * constants (vConstFloatPrgm0..2) this op reads. On Quasar the op reads no programmable constants; the init
+ * programs SFPLOADMACRO sequence 0, macro templates 4 and 5 and MACRO_CTRL, which the signbit and exp inits
+ * overwrite.
  *
  * Return value: None
  *
@@ -180,6 +189,9 @@ ALWI void sigmoid_tile(uint32_t idst) {
  * Silu[x] = x*Sigmoid[x]
  *
  * Ref: https://pytorch.org/docs/stable/generated/torch.nn.SiLU.html?highlight=silu#torch.nn.SiLU
+ *
+ * Call silu_tile_init immediately before. On Quasar the init programs SFPLOADMACRO sequence 0, macro templates 4 and
+ * 5 and MACRO_CTRL, which another SFPU op's init (signbit, exp) in between overwrites.
  *
  * Return value: None
  *
@@ -975,9 +987,9 @@ ALWI void sfpu_add_top_row_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(add_top_ro
  * Return value: None
  */
 ALWI void dbg_halt() {
-    PACK(dbg_thread_halt<PackThreadId>());
-    UNPACK(dbg_thread_halt<UnpackThreadId>());
-    MATH(dbg_thread_halt<MathThreadId>());
+    PACK(dbg_thread_halt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_halt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_halt<ThreadId::MathThreadId>());
 }
 
 /**
@@ -986,9 +998,9 @@ ALWI void dbg_halt() {
  * Return value: None
  */
 ALWI void dbg_unhalt() {
-    PACK(dbg_thread_unhalt<PackThreadId>());
-    UNPACK(dbg_thread_unhalt<UnpackThreadId>());
-    MATH(dbg_thread_unhalt<MathThreadId>());
+    PACK(dbg_thread_unhalt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_unhalt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_unhalt<ThreadId::MathThreadId>());
 }
 
 // clang-format off
