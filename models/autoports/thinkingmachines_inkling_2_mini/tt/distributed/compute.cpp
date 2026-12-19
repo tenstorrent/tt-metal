@@ -10,14 +10,19 @@
 void kernel_main() {
     const ink::distributed::Job p;
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
+#ifdef INK_HALF_QKV
+    constexpr bool half_qkv = true;
+#else
+    constexpr bool half_qkv = false;
+#endif
     for (unsigned slot = p.first(); p.own(slot); ++slot) {
         for (unsigned half = 0; half < 2; ++half) {
 #if defined(INK_LOCAL_CTRL) && defined(INK_CTRL_REUSE)
             const bool initialize = slot == p.first() && half == 0;
-            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true, 0, 0, false, false, initialize);
 #else
-            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true);
+            constexpr bool initialize = true;
 #endif
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true, 0, 0, false, half_qkv, initialize);
         }
     }
 #ifndef INK_ROW_PRODUCER
@@ -38,6 +43,11 @@ void kernel_main() {
     // Both streams consume full two-slot rings.
     reconfig_data_format<SrcOrder::Reverse>(0, 60);
     matmul_block_init(0, 60);
+#ifdef INK_HALF_QKV
+    // CB20 contains the same raw 16-bit words as the replicated path.
+    // Switch formats only after all controller products have retired.
+    ink::attn::half_inputs();
+#endif
     bool init_masks = true;
 #elif defined(INK_ROW_BLOCK)
 #ifdef INK_ROW_PULL
@@ -96,7 +106,7 @@ void kernel_main() {
             pack_tile(0, 18);
             pack_tile(1, 18);
             tile_regs_release();
-            ink::wide::combine(pair, out, 1);
+            ink::wide::combine<true>(pair, out, 1);
             out.push_back(1);
         }
         x.pop_front(144);

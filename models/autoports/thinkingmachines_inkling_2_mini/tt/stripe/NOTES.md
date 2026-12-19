@@ -962,3 +962,43 @@ by default. A host check verified exact K order on all eight
 destinations and buffer wrap at every size. Five RISC checks passed
 for each of the three wide modes, decode and standalone WO without
 whole-vector PACK spills. Offline work took 0.09 agent h.
+
+## Distributed masks with BF16 and scaled binary16 operands
+
+On `abef090614-1797639017` (0.0199 device h), INK_ROW_LOCAL with
+INK_LOCAL_CTRL, INK_LOCAL_QKV and the six corrected options passed
+all 24 rank comparisons plus instrumented replays at 128, 512 and
+2048 rows. Transfers used INK_ROW_STREAM, INK_ROW_PULL, INK_ROW_SPLIT,
+INK_ROW_BLOCK and INK_ROW_ACK. The 2048-row controlled visit gain
+averaged 15.13 ms, equivalent to 5.81 s over 24 visits and 16 chunks
+at 32K before interactions with the rest of the graph. At 128 rows
+the controlled MLP was roughly 79 µs slower with row exchange, so
+retain the existing minimum of 512 rows for that case.
+
+| Visit | Replicated front µs | Distributed front µs | Replicated MLP µs | Distributed MLP µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | 18908 | 6803 | 4320 | 1377 |
+| 23 | 19271 | 6997 | 4304 | 1372 |
+| 5 | 9479 | 4504 | 943 | 474 |
+| 47 | 10744 | 4805 | 1470 | 657 |
+
+The controlled critical workers spent 3047–3245 µs in controller work
+and 3147–3180 µs in the projection plus writes. The QKV FPU lower
+bound for 48 outputs × 72 K tiles × 8 masks × 2 terms is 2621 µs at
+64 clocks per HiFi4 product. Pulls took 203–239 µs. A 512-row owner
+prefetch layout passed 15 offline builds and host checks over 64
+lengths in 0.055 agent h, including 1320 KiB with profile and small
+L1. Its best possible savings on pulls are below 0.1 s over the
+controlled visits at 32K, before costs for twice as many launches.
+Keep this layout offline.
+
+Allow 0.06 agent h and 0.05 device h to extend INK_ROW_LOCAL to
+INK_HALF_QKV and INK_SIX_QKV. The same two 16-bit terms fit the
+existing transfer. Preserve raw words across the fabric and apply
+the projection's scale correction only after the two FP32 sums.
+Time each format against its own replicated path, targeting the same
+8–12 ms per 2048 controlled rows as BF16. The guard checks that the
+weight format matches the kernel and requires local masks. Split
+pull, planar read, single and six-bit leading formats, plain visits
+and the original BF16 path passed 25 offline RISC builds without
+whole-vector PACK spills. Offline work took 0.04 agent h.

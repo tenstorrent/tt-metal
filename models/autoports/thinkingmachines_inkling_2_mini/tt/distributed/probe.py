@@ -149,6 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("--rows", nargs="+", type=int, default=[512, 128, 1024, 2048])
     parser.add_argument("--extra", nargs="*", default=[])
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--additional", nargs="+", action="append", default=[])
     args = parser.parse_args()
     torch.manual_seed(718)
     torch.set_num_threads(3)
@@ -159,12 +160,28 @@ if __name__ == "__main__":
     )
     try:
         exchange = RowExchange(mesh, multicast="INK_ROW_CAST" in args.extra)
-        for visit in args.visits:
-            w = load(mesh, ckpt, VISITS[visit])
-            for rows in args.rows:
-                for mlp in (True, False):
-                    check(exchange, ckpt, visit, w, rows, mlp, (*BASE, *args.extra), args.profile)
-            del w
+        # Each format has a separate replicated reference. Reset the
+        # random perturbations to compare timings at the same inputs.
+        for extra in ([], *args.additional):
+            torch.manual_seed(718)
+            flags = (*BASE, *args.extra, *extra)
+            print("row_options", extra, flush=True)
+            for visit in args.visits:
+                index = VISITS[visit]
+                w = load(mesh, ckpt, index)
+                if "INK_HALF_QKV" in flags:
+                    from ..decoder.planes import half_weights
+                    from ..packing import projection
+
+                    params = ckpt.layer(index, experts=None)
+                    w["qkv"] = put(mesh, [half_weights(projection(params, rank)) for rank in range(4)], tile=True)
+                    w["half_qkv"] = True
+                    if not 6 <= index < 18:
+                        w["controllers"] = w["qkv"]
+                for rows in args.rows:
+                    for mlp in (True, False):
+                        check(exchange, ckpt, visit, w, rows, mlp, flags, args.profile)
+                del w
         del exchange
     finally:
         ttnn.close_mesh_device(mesh)

@@ -115,8 +115,12 @@ class RowExchange:
         flags = [(v, "1") for v in variant if v != "INK_LOW_QKV" or not mlp]
         local_qkv = "INK_LOCAL_QKV" in variant and not mlp
         local_ctrl = "INK_LOCAL_CTRL" in variant and controlled
-        if "INK_HALF_QKV" in variant and not mlp:
-            raise ValueError("The distributed projection requires BF16 input terms")
+        if "INK_SIX_QKV" in variant and "INK_HALF_QKV" not in variant:
+            raise ValueError("Six-bit QKV leading terms need binary16 operands")
+        if "INK_HALF_QKV" in variant or "half_qkv" in w:
+            from ..decoder.planes import validate_half
+
+            validate_half(w, variant)
         if local_qkv or local_ctrl:
             if "INK_ROW_LOCAL" not in variant:
                 raise ValueError("Select INK_ROW_LOCAL to exchange locally masked projections")
