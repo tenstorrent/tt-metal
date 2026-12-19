@@ -3,6 +3,7 @@
 """Profile the TP4 graph on scattered text history, with private continuation pages."""
 
 import argparse
+import json
 import logging
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import torch
 
 import ttnn
 
+from ..reference.metrics import compare
 from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.decoder.bench import telemetry
@@ -269,6 +271,38 @@ def run(mesh, options):
             suffix(seq.prompts[n], start, elapsed, result, plans[1][0], records)
         return elapsed
 
+    def score_suffix():
+        # Take the first logits directly from the measured prompt, before
+        # the extra suffix profile touches the next page. No new weights,
+        # physical leases or trace programs intervene between measurements.
+        directory = root / "long"
+
+        def load(name):
+            return torch.load(directory / (name + ".pt"), weights_only=True, map_location="cpu")
+
+        positions, mask = load("positions"), load("mask")
+        start = options.length
+        assert torch.equal(positions, torch.arange(start - 1, len(text)))
+        plan = plans[1][0]
+        outputs = [net.tail.to_host(out).clone()]
+        t = perf_counter()
+        for pos in range(start, len(text)):
+            plan.update(text[pos : pos + 1], torch.tensor([pos], dtype=torch.int32), pages(pos, pos + 1))
+            plan.execute()
+            outputs.append(net.tail.to_host(plan.logits).clone())
+        logits = torch.cat(outputs)
+        assert torch.isfinite(logits).all()
+        print("suffix decode s", perf_counter() - t, flush=True)
+        scores = compare(load("logits"), logits, positions, mask)
+        print("scored suffix", json.dumps(scores), flush=True)
+        # Re-enter the same suffix from its aligned boundary. A prompt
+        # replay at each complete page must equal the original B1 decode.
+        for lo in range(start, len(text) - BLOCK + 1, BLOCK):
+            hi = lo + BLOCK
+            batched = seq.forward(text[lo:hi], lo, pages(lo, hi)[0], None, out)
+            torch.testing.assert_close(batched, outputs[hi - start], rtol=0, atol=0)
+            print("suffix page exact", hi, flush=True)
+
     def point(n, duration):
         fpu = fpu_s(prefill_macs(n).total(), 1350, 4)
         print(
@@ -349,6 +383,8 @@ def run(mesh, options):
             elapsed += prompt(start, CHUNK)
             if start + CHUNK in (4096, 32768, options.length, context):
                 point(start + CHUNK, elapsed)
+        if options.score_suffix:
+            score_suffix()
         if options.length < context:
             prompt(options.length, CHUNK)
     finally:
@@ -365,6 +401,7 @@ if __name__ == "__main__":
     parser.add_argument("--all-buckets", action="store_true")
     parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--chunk-trace", action="store_true")
+    parser.add_argument("--score-suffix", action="store_true", help="Score the 32K teacher suffix on the timed plans")
     limits = (65536, 131072, 262144, 524288, 786432, CONTEXT)
     parser.add_argument("--length", type=int, choices=(4096, 32768, *limits), default=32768)
     parser.add_argument("--capacity", type=int, choices=limits, default=CONTEXT)
@@ -372,6 +409,8 @@ if __name__ == "__main__":
         parser.add_argument(f"--{name}-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"), required=True)
     args = parser.parse_args()
+    if args.score_suffix and args.length != 32768:
+        parser.error("The scored suffix follows exactly 32768 tokens")
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
