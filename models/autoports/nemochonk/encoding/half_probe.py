@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test Blackhole pack and convolution input separately on the fused GDP path's formats."""
 
+import argparse
 from pathlib import Path
 
 import torch
@@ -34,7 +35,7 @@ def put(mesh, tensor):
     )
 
 
-def run(mesh, mode, *, tiny=False):
+def run(mesh, mode, *, tiny=False, product=0):
     x, y, t = operands()
     if tiny:
         # The smallest measured tap after scaling by 32768 is 400 binary16 ulps.
@@ -74,7 +75,7 @@ def run(mesh, mode, *, tiny=False):
             ttnn.KernelDescriptor(
                 kernel_source=str(Path(__file__).with_name(f"half_{name}.cpp")),
                 core_ranges=grid,
-                compile_time_args=[mode],
+                compile_time_args=[mode, product],
                 runtime_args=args,
                 config=config,
             )
@@ -114,13 +115,20 @@ def run(mesh, mode, *, tiny=False):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    kinds = ("hardware", "reverse", "sfpu")
+    parser.add_argument(
+        "--product", choices=kinds, default=kinds[0], help="Hardware or RNE pack with reversed FPU or SFPU convolution"
+    )
+    product = kinds.index(parser.parse_args().product)
+    print("half probe product", kinds[product], flush=True)
     torch.set_num_threads(1)
     bridge()
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        baseline, native, explicit = [run(mesh, mode) for mode in range(3)]
-        tiny = [run(mesh, mode, tiny=True) for mode in range(3)]
+        baseline, native, explicit = [run(mesh, mode, product=product) for mode in range(3)]
+        tiny = [run(mesh, mode, tiny=True, product=product) for mode in range(3)]
         print("subnormal controls and candidates", tiny, flush=True)
         assert tiny[0]
     finally:

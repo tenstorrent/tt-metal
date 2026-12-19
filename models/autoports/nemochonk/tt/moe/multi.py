@@ -562,6 +562,8 @@ def bind_moe(
         assert 0 < transfer < 16 and transfer & 3 != 3
         assert parallel and layer.dual and striped and reuse and pipeline
         assert layer.batch_networks == 14 and layer.shared_depth == 3
+        # The BRISC must fill all three expansion stripes before their consumer can run.
+        assert not (transfer & 8) or layer.tail_tiles
         assert not (layer.half_row or layer.first_stripe or layer.publish_activation)
     if positions is not None:
         assert parallel and reuse and tuple(positions.shape) == (1, 32)
