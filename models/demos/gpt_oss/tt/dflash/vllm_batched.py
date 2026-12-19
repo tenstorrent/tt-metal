@@ -376,9 +376,6 @@ LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "8"))  # the shortest suffi
 LOOKUP_BACK = 64
 # a second index on a longer key: a common 4-token key's latest occurrences may all miss the long match further back
 LOOKUP_N2 = int(os.environ.get("DFLASH_LOOKUP_N2", "0"))
-# one live row on the batch-1 runner: queue the round after the queued-ahead one at once (its inputs are the ones the
-# queued-ahead round's verify pass writes on the device), so the device never waits for the host between rounds
-CHAIN = os.environ.get("DFLASH_CHAIN", "0") == "1"
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
 
@@ -730,9 +727,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         # window's target features are recomputed and tapped), floored to APC_ALIGN (the chunked SDPA's chunks)
         "supports_prefix_caching": os.environ.get("DFLASH_APC", "0") == "1",
         "resumed_prefill_token_alignment": int(os.environ.get("DFLASH_APC_ALIGN", "1024")),
-        # DFLASH_CPF=1: vLLM chunked prefill (a long prompt in max_num_batched_tokens pieces, decode steps between them
-        # by the plugin's decode interleave policy); a later piece resumes like a prefix-cache hit
-        "supports_chunked_prefill": os.environ.get("DFLASH_CPF", "0") == "1",
+        "supports_chunked_prefill": False,
     }
 
     @classmethod
@@ -2607,20 +2602,11 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if self._ahead is not None:
             k_ = f"drop_{why}_{'b1' if self._ahead.get('b1') else 'L%d' % len(self._ahead.get('rows') or ())}"
             self._lstat[k_] = self._lstat.get(k_, 0) + 1
-            ch = self._ahead.get("chain")
-            ev = ch["event"] if ch is not None else self._ahead["event"]
+            ev = self._ahead["event"]
             if ev is not None:
                 ttnn.event_synchronize(ev)
             self._ahead = None
             self._bstats["ahead_dropped"] += 1
-
-    def _launch_b1_chain(self, u):
-        """Queue row u's next batch-1 round behind the queued one, from the inputs that round writes on the device."""
-        self._b1_dev = None
-        self._b1_seq += 1
-        self._bstats["rounds"] += 1
-        host, event = self._b1._enqueue_round()
-        return dict(u=u, host=host, event=event, seq=self._b1_seq)
 
     def _allocated_drafts(self, row, position):
         """How many of the round's drafts at `position` have their KV slots allocated: the anchor (position) and the
@@ -3380,7 +3366,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 if (
                     ah is not None
                     and (ah.get("b1") or lane_ok_)
-                    and ah.get("chain") is None
                     and all(u in inv for u in ah["rows"])
                     and os.environ.get("DFLASH_AHEAD_REMAP", "1") == "1"
                 ):
@@ -3445,8 +3430,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 f"{dict(sorted(s.get('lane_rounds', {}).items()))}; host between calls {s['t_gap'] / n * 1e3:.2f} ms "
                 f"per step, {s['prefills']} prefill calls {s['t_prefill']:.2f} s; lookup rounds {self._lstat['lr']} "
                 f"({self._lstat['la'] / max(1, self._lstat['lr']):.2f} tokens/round), drafter rounds {self._lstat['dr']} "
-                f"({self._lstat['da'] / max(1, self._lstat['dr']):.2f}) {self._lstat} chain used {s.get('chain_used', 0)} "
-                f"dropped {s.get('chain_dropped', 0)}; lane early launched {s.get('early_launched', 0)} used "
+                f"({self._lstat['da'] / max(1, self._lstat['dr']):.2f}) {self._lstat}; lane early launched {s.get('early_launched', 0)} used "
                 f"{s.get('early_used', 0)} dropped {s.get('early_dropped', 0)} skip_look {s.get('early_skip_look', 0)} "
                 f"look_block {s.get('early_look_block', 0)} inskip {s.get('inskip', 0)} "
                 f"inskip_chk {s.get('inskip_chk', 0)} inskip_bad {s.get('inskip_bad', 0)}"
@@ -3706,7 +3690,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 EARLY
                 and got is None
                 and ahead.get("b1")
-                and not ahead.get("chain")
                 and not ahead.get("fold")
                 and keep == set(round_rows)
                 and self._b1 is not None
@@ -3746,7 +3729,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._bstats["early"] = self._bstats.get("early", 0) + 1
             elif got is None:
                 got = self._collect(ahead)
-            self._chain_pending = ahead.get("chain")
             props = {u: got[u] for u in keep}
             for u in keep:
                 offer[u] = min(offer[u], ahead["alloc"][u])
@@ -3794,7 +3776,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             out[u, : offer[u]] = torch.tensor(p.drafts[: offer[u]], dtype=torch.int32)
             valid[u] = offer[u]
         if early is not None:  # (already queued row by row inside the collect)
-            self._chain_pending = None
             if early["subs"]:
                 self._ahead = dict(
                     rows=early["rows"],
@@ -3867,7 +3848,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             or ahead.get("kcap") is None
             or ahead is not self._last_launch
             or ahead.get("col2")
-            or ahead.get("chain") is not None
             or ahead.get("fold")
             or ahead.get("pf") != self._pf_n
         ):
@@ -3988,7 +3968,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         device's greedy walk accepts, so the device runs it while the host finishes this step. Skipped when a row's
         next anchor has no KV block yet."""
         nxt, alloc = {}, {}
-        chain, self._chain_pending = getattr(self, "_chain_pending", None), None
         for u, p in props.items():
             # (a withheld row commits only the target's first argmax)
             tok, pos = (p.posterior[0], p.anchor_position + 1) if self._withheld[u] else p.device_next()
@@ -3997,38 +3976,14 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._hist_set(u, p.anchor_position, [p.anchor_token] + list(p.drafts[:k]) + [tok])
             n = min(KQ, self._allocated_drafts(u, pos), max_len - 1 - pos)
             if n <= 0:
-                if chain is not None:
-                    ttnn.event_synchronize(chain["event"])
-                    self._bstats["chain_dropped"] = self._bstats.get("chain_dropped", 0) + 1
                 return
             nxt[u], alloc[u] = (tok, pos), n
         for u, (rp, n) in (extra or {}).items():  # (lv FOLD) rows that join from their current (anchor, position)
             nxt[u], alloc[u] = rp, n
-        if chain is not None and len(nxt) == 1 and chain["u"] in nxt and not self._withheld[chain["u"]]:
-            # (the chained round started from the queued round's device-written next inputs: exactly nxt)
-            u = chain["u"]
-            pending = dict(rows=dict(nxt), subs=[(u, chain["host"], chain["event"], chain["seq"], False)],
-                           event=chain["event"], users=1, b1=True)  # fmt: skip
-            self._bstats["chain_used"] = self._bstats.get("chain_used", 0) + 1
-        else:
-            if chain is not None:
-                ttnn.event_synchronize(chain["event"])
-                self._bstats["chain_dropped"] = self._bstats.get("chain_dropped", 0) + 1
-            pending = self._launch(nxt)
+        pending = self._launch(nxt)
         pending["alloc"] = alloc
         if extra:
             pending["fold"] = set(extra)
-        if (
-            CHAIN
-            and B1_DEVIN
-            and pending.get("b1")
-            and len(nxt) == 1
-            and self._b1.round_trace is not None
-            and not any(sb[4] for sb in pending["subs"])
-        ):  # (after a lookup round the next may be a lookup too)
-            ((u, (tok, pos)),) = nxt.items()
-            if not self._withheld[u] and pos + 2 * K + 2 < max_len and self._allocated_drafts(u, pos + K + 1) >= K:
-                pending["chain"] = self._launch_b1_chain(u)
         self._ahead = pending
 
     def _swr_copy(self, src, dst):
