@@ -3,6 +3,23 @@
 `ttnn.experimental.moe_block.routed_experts_combine`: the MoE block's routed experts and its combine, fused into one
 op that runs both at the same time.
 
+## Packed input
+
+Pass the `PackedExpertRows` handle from `sparse_dispatch_2d`. Each expert's token index
+selects a slot in the head's original DRAM allocation. A full segment uses 64 bytes of
+exponents and 1,024 bytes of mantissas. A half segment reads the aligned 64-byte exponent
+plane and 512 mantissas. The unpacker starts at column 0 or 16 according to the segment.
+A gather puts the exponent planes of 32 rows before the mantissa planes in L1. Fast tilize
+then produces the same BFP8 compute tiles as the standalone expert's BF16 reader.
+
+The activation and gate/up weight readers share DRAM. When both multiple row tiles and
+multiple weight reads are in flight, the activation reader limits outstanding reads within
+each 32-row gather and hands it off immediately when complete. For half-width
+segments the reader overlaps two groups using separate NoC transaction IDs. This
+lets the unpacker consume one group while the next is still arriving. Full-width
+gathers with a single weight read use one completion barrier per batch.
+The gate/up, down and combine computations are unchanged.
+
 ## What it does
 
 After the dispatch, every chip holds the token rows routed to its experts. This op:

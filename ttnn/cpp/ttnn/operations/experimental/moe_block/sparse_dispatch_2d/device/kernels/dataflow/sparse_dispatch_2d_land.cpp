@@ -47,7 +47,7 @@ void kernel_main() {
     // Keep one wave in flight. Publish the preceding wave while the first
     // piece of the next one is coming from DRAM, then drain the last wave.
     for (uint32_t i = 0; i < waves; i++) {
-        const uint32_t row = sparse_dispatch::prefix + first + relay::kWorkers * i;
+        const uint32_t row = first + relay::kWorkers * i;
         const uint32_t slot = home * S + (row < S ? row : 0);
         for (uint32_t part = 0; part < pieces; ++part) {
             cb_reserve_back(cb_input, piece_tiles);

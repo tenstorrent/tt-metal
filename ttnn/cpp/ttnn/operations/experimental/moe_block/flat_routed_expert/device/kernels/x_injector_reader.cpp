@@ -2,16 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Gather packed rows by expert index into the input CB.
-// Two 512-element Kimi rows share one physical tile. DRAM reads need 64-byte alignment,
-// so gather their exponent blocks separately and splice the relevant two halves in L1.
-// A 1024-element row segment already fills a whole tile.
+// Gather one super-block of indexed packed dispatch rows, or standalone BF16 rows.
+// RT arguments are the input base, this relay's stride and offset, then the schedule.
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/packed_expert_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
 #include "expert_schedule.hpp"
+
+namespace rows = packed_expert_rows;
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -21,9 +22,13 @@ void kernel_main() {
     constexpr uint32_t xr = flat_options::x_row_tiles;  // (the x path's sub-blocks: to_x_schedule)
     constexpr uint32_t nsb = flat_options::super_blocks_per_sub_block;
     constexpr uint32_t sbt = flat_options::super_block_tiles;
-    constexpr uint32_t tile = flat_options::x_tile_bytes;
-    constexpr uint32_t gathered_tiles = 32;
-    static_assert(flat_options::x_indexed && tile == 1088 && (sbt == 32 || sbt == 16));
+    constexpr bool packed = flat_options::x_packed;
+    constexpr uint32_t gathered_tiles = rows::kRows;
+    constexpr uint32_t segment_bytes = sbt * rows::kColumns * sizeof(uint16_t);
+    constexpr uint32_t page_bytes = packed ? rows::kBfpTile : segment_bytes;
+    static_assert(
+        !packed || (flat_options::x_indexed && flat_options::x_tile_bytes == rows::kBfpTile &&
+                    (sbt == rows::kColumns || 2 * sbt == rows::kColumns)));
     const auto xg = TensorAccessor(flat_acc::x, moe_block_args::arg(0), row_bytes);
     // x_indexed: one page holds the whole [1, rows] index row: address it as bank 0's page 0 plus a byte offset
     uint64_t idx_base = 0;
@@ -33,18 +38,33 @@ void kernel_main() {
     }
     // (XR x 32 words, <= 512 B: within this RISC's schedule scratch)
     const uint32_t idx_l1 = schedule_scratch(ScratchOwner::Brisc);
-    constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
     // Multi-row activation blocks compete with the gate/up prefetch when it can issue
     // multiple reads per core. In that configuration, break up each 32-row gather.
     // Two waits at rows 12 and 24 suppressed long combine stalls on Blackhole.
     // With one weight read in flight the same waits increase block latency.
-    constexpr bool limit_read_bursts = xr > 1 && flat_options::gate_up_reads_in_flight > 1;
+    constexpr bool limit_read_bursts = packed && xr > 1 && flat_options::gate_up_reads_in_flight > 1;
     constexpr uint32_t rows_per_burst = 12;
-    uint32_t in_batch = 0, l1 = 0;
-    const auto flush = [&]() {
-        noc_async_read_barrier();
-        cb_push_back(rm_cb, gathered_tiles * in_batch);
-        in_batch = 0;
+    // Two independent read groups let the unpacker consume the first while the
+    // second is landing. The paced reader already drains at rows 12 and 24,
+    // so hand off each tile row as soon as its final eight rows arrive.
+    constexpr bool pipeline = packed && sbt < rows::kColumns && !limit_read_bursts;
+    constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
+    constexpr uint32_t capacity = 2 * batch;  // same size as the host's input CB in 32-row chunks
+    constexpr uint32_t step = limit_read_bursts ? 1 : (pipeline ? batch / 2 : batch);
+    constexpr uint32_t depth = pipeline ? 2 : 1;
+    static_assert(step > 0 && capacity % step == 0);
+    constexpr uint32_t index_trid = 1;
+    const auto data_trid = [](uint32_t chunk) { return 2 + (chunk / step) % depth; };
+    uint32_t issued = 0, retired = 0, l1 = 0;
+    const auto publish = [&]() {
+        if constexpr (pipeline) {
+            noc_async_read_barrier_with_trid(data_trid(retired));
+        } else {
+            noc_async_read_barrier();
+        }
+        const uint32_t n = issued - retired < step ? issued - retired : step;
+        cb_push_back(rm_cb, gathered_tiles * n);
+        retired += n;
     };
     uint32_t stride = moe_block_args::arg(1), soff = moe_block_args::arg(2);
     uint32_t g = 0;  // super-block index in stream order
@@ -56,8 +76,13 @@ void kernel_main() {
     {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
         cb_reserve_back(tt::CBIndex::c_6, 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tt::CBIndex::c_6)) =
-            (tot > soff ? (tot - soff + stride - 1) / stride : 0) | (soff << 16) | (stride << 24);
+        auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tt::CBIndex::c_6));
+        meta[0] = tot > soff ? (tot - soff + stride - 1) / stride : 0;
+        if constexpr (packed && sbt < rows::kColumns) {
+            // The unpacker needs the segment number to select the correct half.
+            meta[1] = soff;
+            meta[2] = stride;
+        }
         cb_push_back(tt::CBIndex::c_6, 1);
     }
     for (uint32_t a = 0; a < schedule.entries; ++a) {
@@ -73,9 +98,17 @@ void kernel_main() {
                 if (mine) {
                     const uint32_t rows = count - s * xr * 32 < xr * 32 ? count - s * xr * 32 : xr * 32;
                     // whole 32-row groups: the region is padded to 32 rows, so the read stays inside it
+                    if constexpr (pipeline) {
+                        noc_async_read_set_trid(index_trid);
+                    }
                     noc_async_read(
                         idx_base + (off + s * xr * 32) * 4, reinterpret_cast<uint32_t>(idx), (rows + 31) / 32 * 128);
-                    noc_async_read_barrier();
+                    if constexpr (pipeline) {
+                        noc_async_read_set_trid(data_trid(issued));
+                        noc_async_read_barrier_with_trid(index_trid);
+                    } else {
+                        noc_async_read_barrier();
+                    }
                 }
             }
             for (uint32_t j = 0; j < nsb; ++j, ++g) {
@@ -83,58 +116,92 @@ void kernel_main() {
                     continue;
                 }
                 for (uint32_t m = 0; m < xr; ++m) {
-                    if (in_batch == 0) {
-                        cb_reserve_back(rm_cb, gathered_tiles * batch);
-                        l1 = get_write_ptr(rm_cb);
+                    if (issued % step == 0) {
+                        if (issued - retired == depth * step) {
+                            publish();
+                        }
+                        // The CB write pointer advances only on publish. Include all
+                        // unpublished chunks in the reservation and wrap by capacity.
+                        cb_reserve_back(rm_cb, gathered_tiles * (issued - retired + step));
+                        if (issued == 0) {
+                            l1 = get_write_ptr(rm_cb);
+                        }
+                        if constexpr (pipeline) {
+                            noc_async_read_set_trid(data_trid(issued));
+                        }
                     }
-                    const uint32_t dst = l1 + in_batch * gathered_tiles * tile;
+                    const uint32_t dst = l1 + (issued % capacity) * gathered_tiles * page_bytes;
                     const uint32_t r0 = s * xr * 32 + m * 32;
                     const uint32_t live = r0 >= count ? 0 : (count - r0 < 32 ? count - r0 : 32);
-                    const uint32_t start = j * sbt;
-                    const uint32_t at = (start / gathered_tiles) * tile;
-                    const uint32_t half = (start % gathered_tiles) * 32;
-                    if constexpr (limit_read_bursts) {
-                        const auto* rows = idx + m * 32;
-                        for (uint32_t r = 0; r < live; ++r) {
-                            if (r != 0 && r % rows_per_burst == 0) {
-                                noc_async_read_barrier();
-                            }
-                            const auto addr = xg.get_noc_addr(rows[r], at);
-                            noc_async_read_one_packet(addr, dst + r * 64, 64);
+                    const auto* indices = idx + m * gathered_tiles;
+                    if constexpr (packed) {
+                        // The NoC requires aligned 64 B exponent reads even for a half tile.
+                        // Lay out the planes separately so the unpacker can step through columns.
+                        const uint32_t start = j * sbt;
+                        const uint32_t at = (start / rows::kColumns) * rows::kBfpTile;
+                        const uint32_t half = (start % rows::kColumns) * rows::kColumns;
+                        const uint32_t mantissas = dst + gathered_tiles * rows::kBfpExponents + half;
+                        const auto fetch = [&](uint32_t r, uint64_t addr) {
+                            noc_async_read_one_packet(addr, dst + r * rows::kBfpExponents, rows::kBfpExponents);
                             noc_async_read_one_packet(
-                                addr + 64 + half, dst + gathered_tiles * 64 + r * 1024 + half, sbt * 32);
+                                addr + rows::kBfpExponents + half,
+                                mantissas + r * rows::kMantissas,
+                                sbt * rows::kColumns);
+                        };
+                        if constexpr (limit_read_bursts) {
+                            for (uint32_t r = 0; r < live; ++r) {
+                                if (r != 0 && r % rows_per_burst == 0) {
+                                    noc_async_read_barrier();
+                                }
+                                fetch(r, xg.get_noc_addr(indices[r], at));
+                            }
+                        } else {
+                            // Hide address-generation latency across four independent tokens.
+                            uint32_t r = 0;
+                            for (; r + 4 <= live; r += 4) {
+                                const auto a = xg.get_noc_addr(indices[r], at);
+                                const auto b = xg.get_noc_addr(indices[r + 1], at);
+                                const auto c = xg.get_noc_addr(indices[r + 2], at);
+                                const auto d = xg.get_noc_addr(indices[r + 3], at);
+                                fetch(r, a);
+                                fetch(r + 1, b);
+                                fetch(r + 2, c);
+                                fetch(r + 3, d);
+                            }
+                            for (; r < live; ++r) {
+                                fetch(r, xg.get_noc_addr(indices[r], at));
+                            }
                         }
                     } else {
-                        const auto fetch = [&](uint32_t r, uint64_t addr) {
-                            noc_async_read_one_packet(addr, dst + r * 64, 64);
-                            noc_async_read_one_packet(
-                                addr + 64 + half, dst + gathered_tiles * 64 + r * 1024 + half, sbt * 32);
-                        };
-                        uint32_t r = 0;
-                        for (; r + 4 <= live; r += 4) {
-                            const uint64_t a = xg.get_noc_addr(idx[m * 32 + r], at);
-                            const uint64_t b = xg.get_noc_addr(idx[m * 32 + r + 1], at);
-                            const uint64_t c = xg.get_noc_addr(idx[m * 32 + r + 2], at);
-                            const uint64_t d = xg.get_noc_addr(idx[m * 32 + r + 3], at);
-                            fetch(r, a);
-                            fetch(r + 1, b);
-                            fetch(r + 2, c);
-                            fetch(r + 3, d);
-                        }
-                        for (; r < live; ++r) {
-                            fetch(r, xg.get_noc_addr(idx[m * 32 + r], at));
+                        constexpr uint32_t pages =
+                            flat_options::hidden_tiles * rows::kColumns * sizeof(uint16_t) / row_bytes;
+                        constexpr uint32_t bytes = row_bytes < segment_bytes ? row_bytes : segment_bytes;
+                        for (uint32_t r = 0; r < live; ++r) {
+                            const uint32_t row = flat_options::x_indexed ? indices[r] : off + r0 + r;
+                            for (uint32_t q = 0; q < segment_bytes; q += bytes) {
+                                const uint32_t pos = j * segment_bytes + q;
+                                noc_async_read(
+                                    xg.get_noc_addr(row * pages + pos / row_bytes, pos % row_bytes),
+                                    dst + r * segment_bytes + q,
+                                    bytes);
+                            }
                         }
                     }
-                    if (++in_batch == batch) {
-                        flush();
+                    ++issued;
+                    if constexpr (!pipeline) {
+                        if (issued - retired == step) {
+                            publish();
+                        }
                     }
                 }
             }
         }
     }
-    if (in_batch) {
-        flush();
+    while (retired < issued) {
+        publish();
     }
-    // leave no NoC transaction in flight (reads, writes, atomics, posted writes): the next program starts clean
+    if constexpr (pipeline) {
+        noc_async_read_set_trid(0);
+    }
     noc_async_full_barrier();
 }

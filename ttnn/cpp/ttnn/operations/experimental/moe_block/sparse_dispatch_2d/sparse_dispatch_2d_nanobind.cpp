@@ -16,6 +16,7 @@
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
 void bind_sparse_dispatch_2d(nb::module_& mod) {
+    nb::class_<PackedExpertRows>(mod, "PackedExpertRows", "In-place BFP8 dispatch result for routed_experts_combine.");
     ttnn::bind_function<"sparse_dispatch_2d", "ttnn.experimental.moe_block.">(
         mod,
         R"doc(
@@ -30,32 +31,24 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
             every row sent to that chip has landed. Port placement, links and torus wrap come from ``resources``.
 
             Args:
-                xbuf: [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; filled in place and returned.
+                xbuf: [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; BF16 owner rows overwritten in place.
                 route: [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words.
                 resources: the block's MoEBlockResources (port cores, semaphore words, plan key).
 
-            The block's L1 plan caps the group size. Wide rows on an 8x4 torus can use smaller groups.
-            Packet count follows row width and fabric payload. With a suitable Blackhole L1 arena,
-            workers can pack rows with the routed expert's native BFP8 rounding.
-            Manifest batches range from 8 to 96 entries depending on row width, row count and available arena.
-
             Keyword Args:
-                arena: the block's L1 arena, height-sharded over the worker grid. Dispatch uses its first
-                    bytes on each port core and, when encoding, scratch space on 64 additional workers.
-                    Without an arena the ports use static CBs and send raw rows.
-                expert_bfp8: enable only for a downstream BFP8 expert injector. Received
-                    rows may be quantized and cannot be consumed as exact BF16 activations.
+                arena: the block's L1 arena, height-sharded over the worker grid.
 
             Returns:
-                xbuf.
+                PackedExpertRows for routed_experts_combine. The result aliases xbuf. Each valid
+                row starts with packed BFP8 tiles in its original slot. Refresh the BF16 owner
+                rows before dispatching again. The storage is not a BF16 activation tensor.
         )doc",
         &sparse_dispatch_2d,
         nb::arg("xbuf").noconvert(),
         nb::arg("route").noconvert(),
         nb::arg("resources"),
         nb::kw_only(),
-        nb::arg("arena") = nb::none(),
-        nb::arg("expert_bfp8") = false);
+        nb::arg("arena").noconvert());
 
     mod.def(
         "sparse_dispatch_2d_wiring",
@@ -90,15 +83,6 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
             Host-only: each port's wiring on mesh_plan_uniform, {(r, c): {dir: (ring_mask, [(on, target, ring)] x 3)}}
             (see PortWiring).
         )doc");
-
-    mod.def(
-        "sparse_dispatch_2d_defaults",
-        [](uint32_t row_bytes, size_t max_payload_bytes) {
-            return nb::make_tuple(kGroups.back(), default_pack(row_bytes, max_payload_bytes));
-        },
-        nb::arg("row_bytes"),
-        nb::arg("max_payload_bytes"),
-        "Host-only: (group, pack) the op picks on its own (no block L1 plan) for rows of `row_bytes` a page.");
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

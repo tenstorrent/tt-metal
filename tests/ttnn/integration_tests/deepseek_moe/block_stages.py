@@ -169,7 +169,7 @@ class BlockStages:
     and the kept head's shared expert output."""
 
     def __init__(self, mesh, case, cache, layout=None):
-        """layout: the flat expert's FlatLayoutOptions (e.g. x_bf16 / h_bf16), None: the block's default."""
+        """layout: the flat expert's FlatLayoutOptions (e.g. h_bf16), None: the block's default."""
         self.mesh, self.case = mesh, case
         model = MODELS[case.model]
         self.dims, self.act = moe_block_dims(model.cfg)
@@ -229,6 +229,8 @@ class BlockStages:
             self.x, self.head_w[routing], resources=self.res, dtypes=self.dtypes, accumulators=blk.accumulators,
             arena=arena,
         )  # fmt: skip
+        # Dispatch replaces every owner's BF16 rows in place, including local destinations.
+        self.head_rows = ttnn.from_device(self.head.dispatch_buffer)
         self.xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
             self.head.dispatch_buffer, self.head.route_words, self.res, arena=arena
         )
@@ -242,11 +244,12 @@ class BlockStages:
     def dispatch(self):
         """sparse_dispatch_2d again on the kept head's xbuf + route (in a call's own arena): xbuf filled in place."""
         arena = self._arena()
-        xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
+        ttnn.copy_host_to_device_tensor(self.head_rows, self.head.dispatch_buffer)
+        self.xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
             self.head.dispatch_buffer, self.head.route_words, self.res, arena=arena
         )
         ttnn.deallocate(arena)
-        return xg
+        return self.head.dispatch_buffer
 
     def tail(self, y_own):
         """moe_tail on y_own and the kept head's shared expert output (no arena: MoEBlock runs it after the arena is
@@ -284,8 +287,12 @@ class BlockStages:
         ids = rows[:, :K] & 0xFFFF
         ws = ((rows[:, K:] & 0xFFFF) << 16).to(torch.int32).view(torch.float32)
         xin = []
-        for me, t in enumerate(ttnn.get_device_tensors(self.xg)):
-            xin.append(ttnn.to_torch(t).reshape(-1, self.Hr)[me * S : (me + 1) * S].float())
+        buf = self.head_rows.host_buffer()
+        for me in range(self.N):
+            shard = buf.get_shard(ttnn.MeshCoordinate(*divmod(me, self.mesh.shape[1])))
+            xin.append(
+                torch.from_dlpack(shard).view(torch.bfloat16).reshape(-1, self.Hr)[me * S : (me + 1) * S].float()
+            )
         return ids, ws, torch.cat(xin)
 
     def log_load(self, ids):

@@ -28,7 +28,7 @@ def test_sparse_dispatch_2d_determinism(case, routing, mesh_device, device_param
     try:
         st.route(routing)  # (the head, then a first dispatch)
         det = DeterminismMarker(mesh_device)
-        det.add({"xbuf": st.xg})  # (the route's dispatch: the baseline the later calls must match)
+        det.add({"xbuf": st.head.dispatch_buffer})  # (the route's dispatch: the baseline the later calls must match)
         for _ in range(CALLS):
             det.add({"xbuf": st.dispatch()})  # (the same buffer, filled again)
         det.assert_identical(f"sparse_dispatch_2d {case.id} {routing}")

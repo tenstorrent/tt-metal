@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Host math of the sparse 2D dispatch that is not shared with the other ops: each port's input rings and output
-// streams (wiring), and the program geometry (CB sizes, the row group / packing defaults). Device-free.
+// streams (wiring), and the program geometry (CB sizes, the row group limits). Device-free.
 
 #pragma once
 
@@ -58,32 +58,10 @@ uint32_t axis_hops(uint32_t size, bool wrap, const std::vector<uint8_t>& ring);
 // The row groups the dispatch supports (rows a reader -> sender hand-off; its port cores hold 2 x group rows). In the
 // MoE block the block's L1 plan picks one (BlockL1Plan.dispatch_group: the largest that leaves the block's plan as
 // the smallest does). This is an upper bound, as is the standalone default of eight.
-// Powers of two, 2 .. 8: with pack 2 (default_pack) a group of at least 2 lets the sender pair adjacent rows into one
-// fabric packet (a group of 1 works but sends every row alone). A larger group keeps the reader further ahead of the
-// sender, at 2 x group rows of CB_ROWS an L1 cost per port core.
 inline constexpr std::array<uint32_t, 3> kGroups = {2, 4, 8};
 // Default entries per fused write and counter increment. With a Blackhole arena
 // the factory may tune this limit. Each stream reserves one batch in CB_STAGE.
 inline constexpr uint32_t kManifestBatch = 16;
-// Rows a fabric packet: 2 when two rows fit the payload.
-inline uint32_t default_pack(uint32_t row_bytes, size_t max_payload_bytes) {
-    return 2 * static_cast<size_t>(row_bytes) <= max_payload_bytes ? 2 : 1;
-}
-// Fabric packets a row: 1 when a row fits the payload, else the fewest equal 64 B-multiple pieces that do (split rows:
-// a mesh opened with a payload below a row, e.g. a 10240 B row at the default 4352 B payload: 4 x 2560 B, not 3). No
-// such count: ceil(row / payload), which the validation rejects.
-inline uint32_t row_pieces(uint32_t row_bytes, size_t max_payload_bytes) {
-    const auto fewest = static_cast<uint32_t>((row_bytes + max_payload_bytes - 1) / max_payload_bytes);
-    if (fewest <= 1) {
-        return 1;  // (a row fits: unchanged)
-    }
-    for (uint32_t p = fewest; p <= row_bytes / 64; ++p) {
-        if (row_bytes % p == 0 && (row_bytes / p) % 64 == 0 && row_bytes / p <= max_payload_bytes) {
-            return p;
-        }
-    }
-    return fewest;
-}
 
 // CB sizes in bytes on every port core.
 struct CbSizes {

@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <tuple>
 
 #include <tt_stl/reflection.hpp>
@@ -28,14 +27,12 @@ struct SparseDispatch2dParams {
     // payload): it determines `ports`.
     ttsl::hash::hash_t plan_key = 0;
     uint32_t group = 8;  // L1 ceiling for a reader -> sender hand-off
-    uint32_t pack = 1;   // rows a fabric packet (1 or 2)
-    bool expert_bfp8 = false;
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
 
     // (reflection / logging: the structural fields; `ports` follows from them)
-    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "pack", "expert_bfp8");
-    auto attribute_values() const { return std::forward_as_tuple(plan_key, group, pack, expert_bfp8); }
+    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group");
+    auto attribute_values() const { return std::forward_as_tuple(plan_key, group); }
 };
 
 struct SparseDispatch2dInputs {
@@ -46,8 +43,8 @@ struct SparseDispatch2dInputs {
     Tensor sems;
     // The block's L1 arena of the call (height-sharded over the worker grid, one address on every core and chip): the
     // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
-    // 64 B aligned. Codec workers use separate cores in this arena. Absent: static port CBs only.
-    std::optional<Tensor> arena;
+    // 64 B aligned. Codec workers use separate cores in this arena.
+    Tensor arena;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

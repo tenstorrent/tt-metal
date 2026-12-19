@@ -40,24 +40,17 @@ uint32_t dispatch_group(const MoEBlockResources& resources) {
     return l1 ? l1->dispatch_group : kGroups.back();
 }
 
-Tensor sparse_dispatch_2d(
-    const Tensor& xbuf,
-    const Tensor& route,
-    MoEBlockResources& resources,
-    const std::optional<Tensor>& arena,
-    bool expert_bfp8) {
+PackedExpertRows sparse_dispatch_2d(
+    const Tensor& xbuf, const Tensor& route, MoEBlockResources& resources, const Tensor& arena) {
     ZoneScopedN("sparse_dispatch_2d: entry");
     using namespace sparse_dispatch_2d_detail;
     const State& state = state_of(resources);
-    const uint32_t row_bytes = xbuf.buffer()->aligned_page_size();
     const SparseDispatch2dParams params{
         .plan_key = resources.plan_key(),
         .group = dispatch_group(resources),
-        .pack = default_pack(row_bytes, resources.fabric_max_payload_bytes()),
-        .expert_bfp8 = expert_bfp8,
         .ports = state.ports,
     };
-    return ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, params, arena);
+    return {ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, params, arena)};
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

@@ -376,27 +376,12 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
 @PARAMS
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
-def test_moe_block_determinism(case, mesh_device, device_params, monkeypatch):
+def test_moe_block_determinism(case, mesh_device, device_params):
     # (with the combine's snap: every routed term an int32 count of q, so its integer sums do not depend on the order
     # the rows land in - without it they do, and runs differ in the last bits)
     run = _setup(case, mesh_device, combine_snap=COMBINE_SNAP)
     det = DeterminismMarker(mesh_device)
-    if case.id == "glm53-8x4-5120":
-        # Reuse the warmup as an exact BF16 transport reference for the two-packet path.
-        # The production calls below must give identical bits after the expert injector and tail.
-        dispatch = ttnn.experimental.moe_block.sparse_dispatch_2d
-
-        def raw_dispatch(*args, expert_bfp8, **kwargs):
-            assert expert_bfp8
-            return dispatch(*args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(ttnn.experimental.moe_block, "sparse_dispatch_2d", raw_dispatch)
-            y = run()
-            det.add({"y": y})
-            ttnn.deallocate(y)
-    else:
-        ttnn.deallocate(run())  # (weights, programs)
+    ttnn.deallocate(run())  # Warm the weights and programs.
     for _ in range(case.calls):
         y = run()
         det.add({"y": y})

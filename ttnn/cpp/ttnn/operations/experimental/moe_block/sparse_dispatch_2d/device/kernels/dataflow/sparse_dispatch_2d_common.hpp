@@ -33,9 +33,6 @@ constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_
 static_assert(
     waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
 
-// Every hop uses the same split between direct DRAM rows and staged BFP8 rows.
-constexpr bool is_encoded(uint32_t slot) { return use_bfp8 && slot % S >= prefix; }
-
 constexpr uint32_t relay_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelaySem);
 constexpr uint32_t relay_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelayReadSem);
 constexpr uint32_t wave_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWaveSem);
@@ -47,9 +44,9 @@ FORCE_INLINE uint64_t wave_counter(uint32_t wave) {
 }
 
 // Encoder and destination use the same worker permutation. Each worker holds only
-// complete waves of the suffix, one landing page per (source chip, wave, piece).
+// complete waves, one landing page per (source chip, wave, piece).
 FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece) {
-    const uint32_t t = slot % S - prefix;
+    const uint32_t t = slot % S;
     const uint32_t worker = t % relay::kWorkers;
     const uint32_t x = relay::x(worker);
     const uint32_t wave = t / relay::kWorkers;

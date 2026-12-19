@@ -4,7 +4,7 @@
 
 // The sparse 2D dispatch's packed words and argument layouts that the host writes and the kernels read: one definition
 // for the host (plan, factory, device operation), the ports and the codec workers. Plain constexpr only (no
-// includes but <cstdint>): the kernels include it as is.
+// host dependencies): the kernels include it as is.
 //
 // The route word's layout (route_word) is also written by the MoE head's router (moe_head/device/kernels/
 // router_common.hpp, route_words::put), and the ring tie bit (kRingTieBit) is the one its tie_break reads. That header
@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../../../common/kernels/packed_expert_rows.hpp"
 
 namespace sparse_dispatch_2d_layout {
 
@@ -69,12 +70,12 @@ constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave count
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
 // A piece contains whole or half tiles. Each BFP8_b tile starts with
 // 64 shared exponents, even when only the first two faces are sent.
-constexpr uint32_t kTileBytes = 32 * 32 * sizeof(uint16_t);
+constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t);
 constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
 // Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
 constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
-constexpr uint32_t kBfpExponents = 32 * 32 / 16;
-constexpr uint32_t kBfpTile = kBfpExponents + 32 * 32;
+using packed_expert_rows::kBfpExponents;
+using packed_expert_rows::kBfpTile;
 constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
 constexpr uint32_t wire_bytes(uint32_t half_tiles) {
     return tiles(half_tiles) * kBfpExponents + half_tiles * (kHalfTileBytes / sizeof(uint16_t));
@@ -193,17 +194,16 @@ inline constexpr uint32_t kOut = 0, kWorker = 1, kHome = 2, kPorts = 3;
 inline constexpr uint32_t kIdlePort = 0xFFFFFFFFu;
 
 namespace reader_arg {
-// out, plan, words (the port's semaphore words: addresses), then the values the factory appends in this order
-inline constexpr uint32_t kOut = 0, kPlan = 1, kWords = 2, kRingOffsets = 3, kRingMask = 4, kMyRow = 5, kMyCol = 6,
-                          kDir = 7, kLink = 8, kCount = 9;
+// Route plan and port semaphore addresses followed by the routing parameters.
+inline constexpr uint32_t kPlan = 0, kWords = 1, kRingOffsets = 2, kRingMask = 3, kMyRow = 4, kMyCol = 5, kDir = 6,
+                          kLink = 7, kCount = 8;
 }  // namespace reader_arg
 
 namespace sender_arg {
-// out, words (addresses), then the tail the factory builds in this order, then the fabric connection's values
-inline constexpr uint32_t kOut = 0, kWords = 1, kReadyX = 2, kReadyY = 3, kDstMeshId = 4, kDstChipId = 5,
-                          kRingOffsets = 6;
+// Port semaphore address, routing parameters and fabric connection.
+inline constexpr uint32_t kWords = 0, kReadyX = 1, kReadyY = 2, kDstMeshId = 3, kDstChipId = 4, kRingOffsets = 5;
 // per output stream (0: continue, 1 / 2: turn + / -): on, x, y, ring
-inline constexpr uint32_t kStreams = 7, kStreamCount = 3, kStreamWords = 4;
+inline constexpr uint32_t kStreams = 6, kStreamCount = 3, kStreamWords = 4;
 inline constexpr uint32_t kStreamOn = 0, kStreamX = 1, kStreamY = 2, kStreamRing = 3;
 inline constexpr uint32_t kNeighbourRow = kStreams + kStreamCount * kStreamWords, kNeighbourCol = kNeighbourRow + 1,
                           kDir = kNeighbourCol + 1;

@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""sparse_dispatch_2d host math, no device: each port's input rings and output streams (C++ `wiring`) and the
-group / pack defaults.
+"""sparse_dispatch_2d host math, no device: each port's input rings and output streams (C++ `wiring`).
 
-    pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py
+pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py
 """
 
 import itertools
@@ -68,10 +67,3 @@ def test_ring_table_limit():
     for rows, cols in ((2, 12), (12, 2)):
         with pytest.raises(RuntimeError, match="chips per ring"):
             moe_block_utils.sparse_dispatch_2d_wiring(rows, cols, True, True, 1)
-
-
-def test_defaults():
-    # (on its own: 8 rows a group - in the MoE block its L1 plan picks the group; pack 2 when two rows fit a packet)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(7168, 7232) == (8, 1)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(12288, 12352) == (8, 1)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(4096, 8192) == (8, 2)

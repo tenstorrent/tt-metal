@@ -346,7 +346,6 @@ class MoEBlock:
                 head.route_words,
                 self.resources,
                 arena=arena,
-                expert_bfp8=not self.expert_kw["layout"].x_bf16,
             )
         with _zone("MoEBlock routed_experts_combine"):
             y_own = ttnn.experimental.moe_block.routed_experts_combine(

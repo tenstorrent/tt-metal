@@ -101,20 +101,36 @@ def xbuf_inputs(R, C, S, W, gen):
         row_bias = torch.randn(1, 1, N * S, 1, generator=gen).bfloat16()
         torch.add(row_bias, torch.randn(W, generator=gen).bfloat16(), out=x)
         x.view(torch.int16)[..., 1] = tags
-        x[..., i * S : (i + 1) * S, :] = torch.randn(S, W, generator=gen)
+        # These integers are exact for any shared exponent within the group.
+        x[..., i * S : (i + 1) * S, :].random_(-127, 128, generator=gen)
     return result
 
 
+def unpack_rows(rows, width):
+    # BFP8_b stores a shared exponent for 16 sign-magnitude mantissas. The
+    # final partial tile retains its 64-byte exponent plane in the BF16 slot.
+    tiles = (width + 1023) // 1024
+    data = rows.view(torch.uint8)[:, : tiles * 1088].reshape(len(rows), tiles, 1088)
+    exp = data[:, :, :64].reshape(len(rows), -1)[:, : width // 16].int() - (127 + 6)
+    mantissa = data[:, :, 64:].reshape(len(rows), -1)[:, :width]
+    signed = (mantissa & 127).float() * torch.where(mantissa < 128, 1, -1)
+    return torch.ldexp(signed.view(len(rows), -1, 16), exp.unsqueeze(-1)).reshape(len(rows), width).bfloat16()
+
+
 def assert_dispatched(out, xbuf_in, route, S):
-    """Destinations require the exact owner bits. Other slots may be relays or remain untouched."""
-    N = len(xbuf_in)
-    homes = torch.cat([x[..., i * S : (i + 1) * S, :] for i, x in enumerate(xbuf_in)], dim=-2).view(torch.int16)
-    # Word zero holds the destination mask. Only the low N bits matter.
+    """Decode owners once, then compare the packed bytes at every destination."""
+    N, width = len(out), xbuf_in.shape[-1]
+    actual = [x.view(torch.int16).reshape(N * S, width) for x in out]
+    original = xbuf_in.view(torch.int16).reshape(N, N * S, width)
+    packed = torch.cat([x[i * S : (i + 1) * S] for i, x in enumerate(actual)])
+    owners = torch.cat([x[i * S : (i + 1) * S] for i, x in enumerate(original)])
+    assert torch.equal(unpack_rows(packed, width), owners.view(torch.bfloat16)), "owner row mismatch"
     masks = route.reshape(N * S, -1)[:, 0]
-    for i in range(N):
-        actual = out[i].view(torch.int16)
+    words = (width + 64 * ((width + 1023) // 1024)) // 2
+    for i, shard in enumerate(actual):
         required = ((masks >> i) & 1).bool()
-        matches = (actual == homes).all(-1)
-        unchanged = (actual == xbuf_in[i].view(torch.int16)).all(-1)
+        required[i * S : (i + 1) * S] = True
+        matches = (shard[:, :words] == packed[:, :words]).all(-1)
+        unchanged = (shard == original[i]).all(-1)
         ok = matches | (~required & unchanged)
-        assert torch.all(ok), f"dispatch: width {xbuf_in.shape[-1]}, chip {i}: {int((~ok).sum())} rows != model"
+        assert torch.all(ok), f"dispatch: width {width}, chip {i}: {int((~ok).sum())} rows != model"

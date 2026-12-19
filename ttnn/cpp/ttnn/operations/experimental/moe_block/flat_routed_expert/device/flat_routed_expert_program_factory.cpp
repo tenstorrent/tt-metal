@@ -297,6 +297,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_block_k_tiles"] = kKBlk;
     options["x_arrived_sem"] = XARR;
     options["x_slot_free_sem"] = SFREE;
+    // The standalone op reads BF16. Only the combined op consumes PackedExpertRows.
+    options["x_packed"] = cfg.cmb_rt != 0;
     options["x_indexed"] = t.token_index.has_value() ? 1 : 0;
     options["x_chain_pieces"] = x_pieces;
     // x (the primaries' writes into the snake heads, the snake's forwarding) gets unicast VC 3 to itself, so it does
@@ -477,32 +479,35 @@ FlatProgramHandles add_flat_routed_expert_program(
         // indexed mode: the token index address is the relay reader's last runtime arg (after dyn)
         const bool indexed = t.token_index.has_value();
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
-        // the relay reads x in segments of sbt x 32 bf16 (one super-block row): a segment must not straddle two x
-        // pages (they sit in different banks), so the page is a multiple of the segment or divides it
-        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes, seg_bytes = p.row_segment_bytes;
-        TT_FATAL(
-            x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
-            "flat_routed_expert: x page of {} B (hidden {} / x_pages_per_row {}) must be a multiple or a divisor of "
-            "the {} B read segment",
-            x_page_bytes,
-            p.hidden,
-            p.hidden / t.x.logical_shape()[-1],
-            seg_bytes);
-        TT_FATAL(p.super_block_tiles == 16 || p.super_block_tiles == 32, "Unsupported packed reader width");
+        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes;
+        if (cfg.cmb_rt) {
+            TT_FATAL(
+                !cfg.layout.x_bf16 && indexed && x_page_bytes == p.hidden * kBf16Bytes,
+                "routed_experts_combine requires indexed packed rows with one slot per token");
+            TT_FATAL(
+                2 * p.super_block_tiles == tt::constants::TILE_WIDTH ||
+                    p.super_block_tiles == tt::constants::TILE_WIDTH,
+                "Unsupported packed reader width");
+        } else {
+            // Standalone flat experts also accept BF16 rows striped across DRAM pages.
+            const uint32_t seg_bytes = p.row_segment_bytes;
+            TT_FATAL(
+                x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
+                "flat_routed_expert: incompatible BF16 page {} and segment {} sizes",
+                x_page_bytes,
+                seg_bytes);
+        }
         // x reads on NOC1, the relays' sends on NOC0 (one RISC per NoC on a relay: dedicated-NoC mode)
         const std::vector<CoreCoord> x_helper_cores(p.relay_cores.begin() + NR, p.relay_cores.end());
         // the CB the reader fills with row-major chunks and the tilizer empties (x_row_major_cb), the CB of the tilized
         // super-blocks (x_super_block_cb)
         constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1;
-        TT_FATAL(!cfg.layout.x_bf16 && t.token_index.has_value() && x_page_bytes == p.hidden * kBf16Bytes,
-            "Packed expert trial requires indexed BFP8 inputs");
         const Options x_reader_options = with_added(
             options,
             {{"x_row_major_cb", X_ROW_MAJOR_CB},
              {"x_page_bytes", x_page_bytes},
-             {"row_chunks_per_read_barrier", p.gather_batch()},
-             {"token_index_arg", idx_arg},
-             {"x_pages_per_row", p.hidden / t.x.logical_shape()[-1]}});
+             {"row_chunks_per_read_barrier", cfg.cmb_rt ? p.gather_batch() : kRmChunks / 2},
+             {"token_index_arg", idx_arg}});
         // (the helpers read / tilize all of x; the primaries only multicast it)
         const auto k_x_reader =
             dm("x_injector_reader.cpp", x_helper_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_reader_options);
@@ -799,8 +804,17 @@ FlatProgramHandles add_flat_routed_expert_program(
     };
     // (the read / tilize CBs on the helper relays only: the primaries read nothing - their arena there is free)
     const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
-    TT_FATAL(p.gather_bytes() <= p.super_block_offset, "Packed reader exceeds its planned space");
-    arena_cb(0, 0, p.gather_bytes(), helper_relays, xf, x_tile);
+    if (cfg.cmb_rt) {
+        arena_cb(0, 0, p.gather_bytes(), helper_relays, xf, x_tile);
+    } else {
+        arena_cb(
+            0,
+            0,
+            kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
+            helper_relays,
+            tt::DataFormat::Float16_b,
+            p.row_segment_bytes);
+    }
     arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, helper_relays, xf, x_tile);
     arena_cb(1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, wf, w_tile);
     arena_cb(0, p.x_ring_offset, x_ring_bytes, p.gate_up_cores, xf, x_tile);

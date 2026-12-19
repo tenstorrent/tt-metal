@@ -5,8 +5,8 @@
 // sparse_dispatch_2d_port_writer: the dispatch port's fabric sender, one hop over its link into the neighbour chip
 // Runs on: dispatch port cores (one per direction with a neighbour and per link), RISCV_0 (BRISC), NoC 1
 // Responsibilities:
-//  - consumes rows and entries from the reader. Reloads original BF16 bits if any piece fails the range check.
-//  - sends pieces to the peer's L1 or DRAM, then publishes the row's forwarding entries.
+//  - consumes rows and entries from the reader.
+//  - sends pieces to the peer's L1, then publishes the row's forwarding entries.
 //  - fabric fused write + atomic inc: entry batches into the neighbour ports' manifest rings and ring counters
 //  - start fence: atomic inc on the neighbour's opposite port's READY word, waits for its own READY from it
 //
@@ -18,8 +18,8 @@
 //  1. Start fence: tell the neighbour's opposite port this chip has started the op, wait for the same from it, and take
 //     the word back to zero. The neighbour's earlier ops are then done with the L1 and the xbuf (and the manifest
 //     rings and counters) this sender is about to write.
-//  2. Per group from the reader (cb_wait_front on both CBs): send each row as a fabric write (two rows a packet when
-//     rows_per_packet is 2), and after every sent row `follow` what the neighbour does with it, which `stage`s entries
+//  2. Per group from the reader (cb_wait_front on both CBs): send each row as a fabric write, and after every sent row
+//  `follow` what the neighbour does with it, which `stage`s entries
 //     for its ports; an END entry is staged on every stream that carries it. A staged batch is sent by `send` when it
 //     is full. After the group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
 //  3. Before blocking on the reader for the next group, send every partial staged batch (`flush_all`).
@@ -36,9 +36,8 @@
 //  - Each stream closes independently. A link without outgoing streams still participates in the delivery fence.
 //
 // Compile-time args: named (sparse_dispatch_2d_names.hpp): manifest_cb (see the reader), rows_cb, meta_cb, stage_cb,
-// row_bytes, group, manifest_batch, rows_per_packet and the mesh constants; then the TensorAccessorArgs of out after
-// the span tables.
-// Runtime args (sparse_dispatch_2d_layout.hpp sender_arg): out, words (this port's semaphore words; the neighbours' sit
+// row_bytes, group, manifest_batch and the mesh constants.
+// Runtime args (sparse_dispatch_2d_layout.hpp sender_arg): words (this port's semaphore words; the neighbours' sit
 // at the same address), ready_x, ready_y (the neighbour's opposite port, NoC coordinates), dst_mesh_id, dst_chip_id,
 // ring_offs, per output stream (0: continue, 1 / 2: turn + / -) stream_on (0 off, 1 on),
 // stream_x, stream_y, stream_ring (the ring there); then the neighbour's coordinates neighbour_row, neighbour_col and
@@ -50,17 +49,15 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-#include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
 
 namespace sparse_dispatch {
 
-// Reserve the adapter's NoC command buffers between the two fences. Rows and manifests use the
-// same connection and slot credits. The linear helpers resolve the router's DRAM endpoint (SYS-1419).
+// Reserve the adapter's NoC command buffers between the start and completion signals. Rows and manifests use the
+// same connection and slot credits.
 namespace fabric_mesh = tt::tt_fabric::mesh::experimental;
 
 struct SenderArgs {
-    uint32_t out_addr;
     uint32_t man_addr;  // the manifest rings' address (the same on every port core of every chip)
     uint32_t ready_addr;
     uint32_t ready_x;
@@ -78,7 +75,6 @@ struct SenderArgs {
 FORCE_INLINE SenderArgs sender_args(uint32_t man_addr) {
     namespace sender_arg = lay::sender_arg;
     SenderArgs s{};
-    s.out_addr = moe_block_args::arg(sender_arg::kOut);
     const uint32_t words = moe_block_args::arg(sender_arg::kWords);
     s.man_addr = man_addr;
     s.ready_addr = words + READY_SEM * SEM_STRIDE;
@@ -195,21 +191,12 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t row_bytes = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t manifest_batch = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kManifestBatch);
-    constexpr uint32_t ROWS_PER_PKT = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerPacket);
-    constexpr uint32_t raw_packets = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRawPackets);
-    constexpr uint32_t raw_bytes = row_bytes / raw_packets;
-    static_assert(raw_packets == 1 || ROWS_PER_PKT == 1, "a split row cannot be paired");
-    constexpr uint32_t encoded_packets = packet.packets;
-    static_assert(!use_bfp8 || encoded_packets == 1 || encoded_packets == pieces);
-    static_assert(
-        !use_bfp8 || (encoded_packets <= raw_packets && pieces * piece_size == row_bytes && ROWS_PER_PKT == 1));
-    constexpr uint32_t encoded_bytes = encoded_packets == 1 ? pieces * wire : wire;
-    constexpr auto out_args = TensorAccessorArgs<accessor_offset>();
-
+    static_assert(packet.packets == 1 || packet.packets == pieces);
+    static_assert(pieces * piece_size == row_bytes);
+    constexpr uint32_t encoded_bytes = packet.packets == 1 ? pieces * wire : wire;
     const uint32_t ready_addr = args.ready_addr;
     const bool axis_x = args.dir < 2;
     const uint32_t hops = axis_x ? x_hops : y_hops;
-    const auto out = TensorAccessor(out_args, args.out_addr, row_bytes);
 
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[group];
     for (uint32_t h = 0; h < group; ++h) {
@@ -218,12 +205,10 @@ void send(const SenderArgs& args, CONN& conn) {
     }
     volatile tt_l1_ptr PACKET_HEADER_TYPE* mhdr = PacketHeaderPool::allocate_header();
     (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
-    if constexpr (use_bfp8) {
-        // Delay the peer handshake until all receive slots have been initialised.
-        do {
-            noc_async_read(relay_counter(), get_semaphore(relay_read_sem), 4);
-        } while (poll_counter() < relay::kWorkers);
-    }
+    // Delay the peer handshake until all receive slots have been initialised.
+    do {
+        noc_async_read(relay_counter(), get_semaphore(relay_read_sem), 4);
+    } while (poll_counter() < relay::kWorkers);
     // READY is additive. A peer can finish before we consume its start signal.
     const auto fence = [&]() {
         hdrs[0]->to_noc_unicast_atomic_inc(
@@ -251,7 +236,7 @@ void send(const SenderArgs& args, CONN& conn) {
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
         const uint32_t rows_l1 = get_read_ptr(cb_rows);
-        uint32_t used = 0;  // (headers of this group's packets, a row in pieces)
+        uint32_t used = 0;  // (headers of this group's packets, one or two packets per row)
         for (uint32_t i = 0; i < group; ++i) {
             const uint32_t w0 = meta[i * META_WORDS];
             const uint32_t m = meta[i * META_WORDS + 1];
@@ -275,50 +260,29 @@ void send(const SenderArgs& args, CONN& conn) {
                 continue;
             }
             volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
-            if constexpr (ROWS_PER_PKT == 2) {
-                const uint32_t next_w0 = i + 1 < group ? meta[(i + 1) * META_WORDS] : END;
-                if ((next_w0 & (END | SKIP)) == 0) {
-                    const uint32_t next_mask = meta[(i + 1) * META_WORDS + 1];
-                    linear::to_noc_unicast_scatter_write(
-                        row_bytes, hdr, lay::kSlot.get(w0), lay::kSlot.get(next_w0), out);
-                    conn.wait_for_empty_write_slot();
-                    conn.send_current_slot_stateful_non_blocking(
-                        rows_l1 + i * row_bytes, 2 * row_bytes, reinterpret_cast<uint32_t>(hdr));
-                    follow(stager, neighbour, w0, m);
-                    follow(stager, neighbour, next_w0, next_mask);
-                    ++i;
-                    continue;
-                }
-            }
             const uint32_t slot = lay::kSlot.get(w0);
             const uint32_t src = rows_l1 + i * row_bytes;
-            const bool encoded = is_encoded(slot);
-            const uint32_t len = encoded ? encoded_bytes : raw_bytes;
-            const uint32_t packets = encoded ? encoded_packets : raw_packets;
-            for (uint32_t p = 0; p < packets; ++p) {
-                if constexpr (raw_packets > 1) {
+            for (uint32_t p = 0; p < packet.packets; ++p) {
+                if constexpr (packet.packets > 1) {
                     if (used == group) {
                         noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
                         used = 0;
                     }
                     hdr = hdrs[used++];
                 }
-                if (encoded) {
-                    const uint64_t dst = packet_address(args.man_addr, slot, false, p);
-                    if constexpr (encoded_packets < pieces) {
-                        // The reader has gathered both pieces contiguously. One Ethernet packet
-                        // scatters into the two tile-aligned L1 pages at every hop.
-                        hdr->to_noc_unicast_scatter_write(
-                            NocUnicastScatterCommandHeader({dst, dst + landing_stride}, {static_cast<uint16_t>(wire)}),
-                            encoded_bytes);
-                    } else {
-                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, encoded_bytes);
-                    }
+                const uint64_t dst = packet_address(args.man_addr, slot, false, p);
+                if constexpr (packet.packets < pieces) {
+                    // The reader has gathered both pieces contiguously. One Ethernet packet
+                    // scatters into the two tile-aligned L1 pages at every hop.
+                    hdr->to_noc_unicast_scatter_write(
+                        NocUnicastScatterCommandHeader({dst, dst + landing_stride}, {static_cast<uint16_t>(wire)}),
+                        encoded_bytes);
                 } else {
-                    linear::to_noc_unicast_write(raw_bytes, hdr, slot, out, p * raw_bytes);
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, encoded_bytes);
                 }
                 conn.wait_for_empty_write_slot();
-                conn.send_current_slot_stateful_non_blocking(src + p * len, len, reinterpret_cast<uint32_t>(hdr));
+                conn.send_current_slot_stateful_non_blocking(
+                    src + p * encoded_bytes, encoded_bytes, reinterpret_cast<uint32_t>(hdr));
             }
             follow(stager, neighbour, w0, m);
         }
@@ -327,15 +291,11 @@ void send(const SenderArgs& args, CONN& conn) {
         cb_pop_front(cb_meta, group);
     }
     stager.flush_all();
-    if constexpr (use_bfp8) {
-        // One flushed increment per incoming link. The peer opened this connection
-        // only after all its workers initialised their pages and reported readiness.
-        hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
-        fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
-        noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
-    } else {
-        fence();
-    }
+    // One flushed increment per incoming link. The peer opened this connection
+    // only after all its workers initialised their pages and reported readiness.
+    hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
+    fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
+    noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
 }
 
 }  // namespace sparse_dispatch

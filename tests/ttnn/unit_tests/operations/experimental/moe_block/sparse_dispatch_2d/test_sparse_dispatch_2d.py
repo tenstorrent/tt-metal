@@ -3,22 +3,17 @@
 
 """ttnn.experimental.moe_block.sparse_dispatch_2d on device.
 
-- test_dispatch: random rows and uniform routing on the system mesh (LoudBox 2x4 on FABRIC_2D, Galaxy 8x4 on
-  FABRIC_2D_TORUS_XY), bit-exact against the torch model of the result (sparse_dispatch_2d_inputs.assert_dispatched: the
-  destinations' rows; pass-through chips may keep the home's row);
-  a second call on new buffers must hit the program cache and patch the addresses.
+Check packed rows on Blackhole, then move the inputs and arena and check cache reuse.
 """
-
-import sys
-from pathlib import Path
 
 import pytest
 import torch
 
 import ttnn
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sparse_dispatch_2d_inputs as inputs  # noqa: E402
+from tests.ttnn.unit_tests.operations.experimental.moe_block.sparse_dispatch_2d import (
+    sparse_dispatch_2d_inputs as inputs,
+)
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -103,77 +98,52 @@ def _arena(mesh_device, tiles_per_core):
 
 def _dispatch_and_check(mesh_device, resources, arena, width, *, cache_hit=False):
     # The arena cache hit uses only link 0, with both physical links still configured.
-    rows, x, words = _inputs(
-        mesh_device, resources, width, seed=99 if cache_hit else 1234, single_link=cache_hit and arena is not None
-    )
-    expert_bfp8 = arena is not None and ttnn.device.is_blackhole()
-    if expert_bfp8:
-        # Restrict owner rows to values exact under any shared exponent in
-        # the group. This isolates routing and page addressing from rounding.
-        gen = torch.Generator().manual_seed(99 if cache_hit else 1234)
-        for chip, shard in enumerate(x):
-            shard[..., chip * rows : (chip + 1) * rows, :].random_(-127, 128, generator=gen)
-    elif cache_hit:
-        # Standalone dispatch must preserve all BF16 bits, including NaN payloads.
-        x.view(torch.int16)[..., 1::5, -1] = -1
-
+    rows, x, words = _inputs(mesh_device, resources, width, seed=99 if cache_hit else 1234, single_link=cache_hit)
     xbuf = _to_mesh(x, mesh_device, ttnn.bfloat16)
     route = _to_mesh(words, mesh_device, ttnn.uint32)
-    out = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena, expert_bfp8=expert_bfp8)
-    inputs.assert_dispatched(_from_mesh(out, tuple(mesh_device.shape)), x, words, rows)
+    ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena)
+    inputs.assert_dispatched(_from_mesh(xbuf, tuple(mesh_device.shape)), x, words, rows)
     return xbuf, route
 
 
 _MESH = _system_mesh()
 
 
-def _case(name, payload, *, raw=None, arena=(), chunk=CHUNK):
-    return pytest.param(_MESH, _device_params(_MESH, payload), raw, arena, chunk, id=name)
+def _case(name, payload, widths, chunk=CHUNK):
+    return pytest.param(_MESH, _device_params(_MESH, payload), widths, chunk, id=name)
 
 
-def _cases():
-    # Reuse each fabric setup where the payload preserves packing and packet counts.
-    yield _case("raw-one-piece", 7232, raw=3584, arena=(3584,))
-    if not ttnn.device.is_blackhole():
-        yield _case("paired", 8256, raw=2048)
-        yield _case("wide", 12352, raw=6144)
-        return
-
-    # The 5,120 and 7,168 widths end each piece with half a tile.
-    yield _case("paired-scatter-5k-6k", 10304, raw=2048, arena=(5120, 6144))
-    yield _case("wide-scatter-7k", 14400, raw=6144, arena=(7168,))
-    # Two packets even when encoded, with the production GLM payload.
-    yield _case("split", 6208, arena=(6144,), chunk=10240 if _MESH == (8, 4) else CHUNK)
-
-
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Packed dispatch requires Blackhole")
 @pytest.mark.parametrize(
-    "mesh_device, device_params, raw_width, arena_widths, chunk",
-    list(_cases()),
+    "mesh_device, device_params, widths, chunk",
+    [
+        _case("one-piece", 7232, (3584,)),
+        _case("scatter", 10304, (5120, 6144)),
+        _case("wide", 14400, (7168,)),
+        _case("split", 6208, (6144,), chunk=10240 if _MESH == (8, 4) else CHUNK),
+    ],
     indirect=["mesh_device", "device_params"],
 )
-def test_dispatch(mesh_device, raw_width, arena_widths, chunk):
-    if raw_width is not None:
-        _check_case(mesh_device, raw_width, chunk, use_arena=False)
-    for width in arena_widths:
-        _check_case(mesh_device, width, chunk, use_arena=True)
+def test_dispatch(mesh_device, widths, chunk):
+    for width in widths:
+        _check_case(mesh_device, width, chunk)
 
 
-def _check_case(mesh_device, width, chunk, *, use_arena):
+def _check_case(mesh_device, width, chunk):
     # Allocate the spacer first so the persistent port semaphores sit below both
     # allocations. Removing it shifts the cache-hit arena by one tile per core.
-    spacer = _arena(mesh_device, 1) if use_arena else None
-    arena = _arena(mesh_device, 640) if use_arena else None
+    spacer = _arena(mesh_device, 1)
+    arena = _arena(mesh_device, 640)
     resources = _resources(mesh_device, width, chunk)
     # Keep the old DRAM buffers alive so the cache hit must patch their addresses.
     first_buffers = _dispatch_and_check(mesh_device, resources, arena, width)
     entries = mesh_device.num_program_cache_entries()
 
-    if use_arena:
-        old_address = arena.buffer_address()
-        ttnn.deallocate(arena)
-        ttnn.deallocate(spacer)
-        arena = _arena(mesh_device, 640)
-        assert arena.buffer_address() != old_address
+    old_address = arena.buffer_address()
+    ttnn.deallocate(arena)
+    ttnn.deallocate(spacer)
+    arena = _arena(mesh_device, 640)
+    assert arena.buffer_address() != old_address
     _dispatch_and_check(mesh_device, resources, arena, width, cache_hit=True)
     assert mesh_device.num_program_cache_entries() == entries, "the second call missed the program cache"
     del first_buffers
