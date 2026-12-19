@@ -12,6 +12,14 @@
 #endif
 #endif
 
+#if defined(INK_BYTE_KV) || defined(INK_BYTE_REFERENCE)
+#ifndef INK_FLOAT_ATTN
+#error "Byte corrections require paired scaled half control"
+#endif
+#if defined(INK_BYTE_KV) && (defined(INK_BURST_PAIR) || defined(INK_TAGGED_KV) || defined(INK_BYTE_REFERENCE))
+#error "Byte corrections use the ordinary packet order"
+#endif
+#endif
 namespace ink::attn {
 constexpr uint32_t workers = 72;
 constexpr uint32_t max_users = 16;
@@ -106,7 +114,13 @@ inline uint32_t state_row(uint32_t page, uint32_t head, uint32_t offset) {
 // A paired physical page holds four high matrices followed by the same
 // four low matrices. The page table and the raw ring keep their original IDs.
 inline uint32_t kv_tile(uint32_t page, uint32_t head, uint32_t offset, uint32_t term = 0) {
+#ifdef INK_BYTE_KV
+    // The high tile indices remain ordinary. Pairs of low tiles share
+    // a physical tile after the four high matrices.
+    return page * 96 + (term ? 64 + head * 8 : head * 16) + (offset % 128 / 32) * (term ? 2 : 4);
+#else
     return ((page * kv_terms + term) * 4 + head) * 16 + (offset % 128 / 32) * 4;
+#endif
 }
 inline uint32_t tile_offset(uint32_t row, uint32_t half) {
     return ((row % 32) / 16 * 2 + half) * 256 + (row % 16) * 16;

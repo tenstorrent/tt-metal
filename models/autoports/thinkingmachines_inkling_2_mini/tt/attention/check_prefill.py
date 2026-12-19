@@ -14,7 +14,7 @@ import ttnn
 from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
-from . import edge, spread
+from . import edge, packing, spread
 from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
 from .work import costs
@@ -83,6 +83,9 @@ def check(
     direct=(),
     float_options=(),
     precise_tau=False,
+    byte_kv=False,
+    byte_reference=False,
+    cache_capture=None,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -139,7 +142,21 @@ def check(
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(
         mesh,
-        [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired, float_attn=float_attn) for r in range(4)],
+        [
+            paged_kv(
+                g,
+                r,
+                [start],
+                page_ids,
+                n_pages,
+                fp16_kv,
+                paired,
+                float_attn=float_attn,
+                byte_kv=byte_kv,
+                byte_reference=byte_reference,
+            )
+            for r in range(4)
+        ],
         layout=ttnn.TILE_LAYOUT,
     )
     compact = kv
@@ -184,6 +201,8 @@ def check(
             direct=direct,
             float_options=float_options,
             precise_tau=precise_tau,
+            byte_kv=byte_kv,
+            byte_reference=byte_reference,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
@@ -281,7 +300,14 @@ def check(
     assert torch.count_nonzero(result[valid:]) == 0
     if physical_kv:
         spread.transfer(kv, compact, n_pages, n_pages)
-    cached = host(compact).reshape(4, n_pages, 8 if paired else 4, 128, 128)
+    if byte_kv:
+        cached = torch.stack(
+            [packing.decompress(ttnn.to_torch(a).contiguous()) for a in ttnn.get_device_tensors(compact)]
+        ).float()
+    else:
+        cached = host(compact).reshape(4, n_pages, 8 if paired else 4, 128, 128)
+    if cache_capture is not None:
+        cache_capture["cache"] = cached.bfloat16().view(torch.int16)
     ring = host(raw).reshape(4, n_pages, 4, 3, 128)
     for pos in range(start, length):
         physical = int(page_ids[0, pos // 128])
@@ -328,6 +354,7 @@ def check(
                     grouped or shared_pages,
                     paired=paired,
                     float_attn=float_attn,
+                    byte_kv=byte_kv,
                     low_wo=low_wo,
                     float_ring=float_ring,
                     dynamic=dynamic,

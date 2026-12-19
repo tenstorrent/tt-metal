@@ -14,7 +14,7 @@ from ...reference.weights import Checkpoint
 from ..layer import buffer, kernel, workers
 from ..platform_probe import traced_us
 from ..rectangles import cover
-from . import edge, spread
+from . import edge, packing, spread
 from .buffers import attention_buffers
 from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 
@@ -169,7 +169,14 @@ def check(
     physical_kv=False,
     paired_physical=False,
     float_attn=False,
+    byte_kv=False,
+    byte_reference=False,
+    cache_capture=None,
 ):
+    if byte_kv or byte_reference:
+        if not float_attn or (byte_kv and byte_reference) or paired_physical:
+            raise ValueError("The compact cache and its expanded control require the paired precision kernel")
+        extra = (*extra, "INK_BYTE_KV" if byte_kv else "INK_BYTE_REFERENCE")
     if float_attn:
         if not all((fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo, poly_exp)):
             raise ValueError("Precision control requires paired scaled half inputs, full history and all low terms")
@@ -255,7 +262,21 @@ def check(
         print("physical paired KV pages", logical.unique().numel(), flush=True)
     table = upload(logical, ttnn.int32)
     kv = upload(
-        [paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired, float_attn=float_attn) for r in range(4)],
+        [
+            paged_kv(
+                g,
+                r,
+                prefix,
+                pages,
+                n_pages,
+                fp16_kv,
+                paired,
+                float_attn=float_attn,
+                byte_kv=byte_kv,
+                byte_reference=byte_reference,
+            )
+            for r in range(4)
+        ],
         layout=ttnn.TILE_LAYOUT,
     )
     compact = kv
@@ -301,7 +322,15 @@ def check(
         spread.transfer(kv, compact, n_pages, n_pages)
     if paired_physical:
         spread.transfer(kv, compact, n_pages, n_pages, paired=True)
-    cached = host(compact).view(4, n_pages, 8 if paired else 4, 128, 128)
+    if byte_kv:
+        # Preserve every code bit, including BF16 NaN payloads.
+        cached = torch.stack(
+            [packing.decompress(ttnn.to_torch(a).contiguous()) for a in ttnn.get_device_tensors(compact)]
+        ).float()
+    else:
+        cached = host(compact).view(4, n_pages, 8 if paired else 4, 128, 128)
+    if cache_capture is not None:
+        cache_capture["cache"] = cached.bfloat16().view(torch.int16)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
     inactive = [i for i in range(batch) if i not in rows]
     if not contiguous:
@@ -412,7 +441,10 @@ def check(
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = (
-            batch * (measured_position if full else min(measured_position, 1023)) * (2048 if paired else 1024) / 512000
+            batch
+            * (measured_position if full else min(measured_position, 1023))
+            * (1536 if byte_kv else 2048 if paired else 1024)
+            / 512000
         )
         print("timing", visit, batch, measured_position, us, "us", floor, "us useful KV floor", flush=True)
         if clocks:

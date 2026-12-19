@@ -243,7 +243,13 @@ inline void prologue_write(
                 for (unsigned j = 0; j < 8; ++j) {
                     auto dest = kv.get_noc_addr(tile + j / 2, tile_offset(pos, j % 2) * 2);
                     noc_async_write(reinterpret_cast<uint32_t>(&y->y[i][16 * j]), dest, 32);
-#ifdef INK_PAIRED_ATTN
+#ifdef INK_BYTE_KV
+                    noc_async_write(
+                        reinterpret_cast<uint32_t>(&y->low[i][16 * j]),
+                        kv.get_noc_addr(
+                            kv_tile(page, head, pos, 1) + j / 4, (j / 2 % 2) * 1024 + tile_offset(pos, j % 2)),
+                        16);
+#elif defined(INK_PAIRED_ATTN)
                     noc_async_write(
                         reinterpret_cast<uint32_t>(&y->low[i][16 * j]),
                         kv.get_noc_addr(tile + 64 + j / 2, tile_offset(pos, j % 2) * 2),

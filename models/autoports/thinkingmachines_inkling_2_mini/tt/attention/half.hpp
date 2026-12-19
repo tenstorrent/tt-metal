@@ -72,6 +72,11 @@ inline void half_store(uint16_t* dst, Vec v) {
     }
     __riscv_vse16_v_u16m2(dst, half, lanes);
 }
+#if defined(INK_BYTE_KV) || defined(INK_BYTE_REFERENCE)
+}  // namespace ink::attn
+#include "byte_kv.hpp"
+namespace ink::attn {
+#endif
 #ifdef INK_FLOAT_ATTN
 // Encode a signed residual at the same power-of-two scale. Rounding
 // before the split gives E5M10 + E5M10 on the left and E5M9 + E5M9
@@ -88,6 +93,12 @@ inline void store_half_pair(uint16_t* high, uint16_t* low, Vec x) {
     bits = __riscv_vmerge_vxm_u32m4(bits, 0, __riscv_vmseq_vx_u32m4_b8(mag, 0, lanes), lanes);
     auto sign = __riscv_vsll_vx_u32m4(__riscv_vand_vx_u32m4(words, 0x8000, lanes), 16, lanes);
     auto rounded = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vor_vv_u32m4(bits, sign, lanes));
+#if defined(INK_BYTE_KV) || defined(INK_BYTE_REFERENCE)
+    if constexpr (Right) {
+        store_byte_term(low, high, sub(x, rounded));
+        return;
+    }
+#endif
     half_store<Right>(low, sub(x, rounded));
 }
 #endif

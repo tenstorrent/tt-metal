@@ -237,6 +237,23 @@ void kernel_main() {
 #else
                     unsigned j = tile;
 #endif
+#ifdef INK_BYTE_KV
+                    if (term) {
+                        if (copy_key) {
+                            noc_async_read(
+                                kv.get_noc_addr(kv_tile(physical, head, 0, term) + j / 2, (j % 2) * 1024),
+                                k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
+                                1024);
+                        }
+                        if (copy_value) {
+                            noc_async_read(
+                                kv.get_noc_addr(kv_tile(physical, head + 2, 0, term) + j / 2, (j % 2) * 1024),
+                                v.get_write_ptr() + j * 2048,
+                                1024);
+                        }
+                        continue;
+                    }
+#endif
                     if (copy_key) {
                         noc_async_read(
                             kv.get_noc_addr(kv_tile(physical, head, 0, term) + j),
@@ -260,27 +277,33 @@ void kernel_main() {
                     limit = ink::segments::page_end(state->pad, page * 128);
                 }
 #endif
-                if (page == limit / 128 && limit % 128) {
-                    for (unsigned j = (limit % 128) / 32 * 4; j < 16; ++j) {
-                        for (unsigned half = 0; half < 4; ++half) {
-                            unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
-                            unsigned n = first >= limit ? 0 : limit - first;
-                            if (n < 16) {
-                                unsigned offset = half * 512 + n * 32;
-                                if (copy_key) {
-                                    noc.async_write_zeros(
-                                        CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
-                                        (16 - n) * 32);
-                                }
-                                if (copy_value) {
-                                    noc.async_write_zeros(
-                                        CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+#ifdef INK_BYTE_KV
+                // Blank high rows force zero low words in the decoder.
+                if (!term)
+#endif
+                    if (page == limit / 128 && limit % 128) {
+                        for (unsigned j = (limit % 128) / 32 * 4; j < 16; ++j) {
+                            for (unsigned half = 0; half < 4; ++half) {
+                                unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
+                                unsigned n = first >= limit ? 0 : limit - first;
+                                if (n < 16) {
+                                    unsigned offset = half * 512 + n * 32;
+                                    if (copy_key) {
+                                        noc.async_write_zeros(
+                                            CoreLocalMem<uint32_t>(
+                                                k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
+                                            (16 - n) * 32);
+                                    }
+                                    if (copy_value) {
+                                        noc.async_write_zeros(
+                                            CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset),
+                                            (16 - n) * 32);
+                                    }
                                 }
                             }
                         }
+                        noc.write_zeros_l1_barrier();
                     }
-                    noc.write_zeros_l1_barrier();
-                }
 #ifdef INKLING_GROUPED
                 noc_semaphore_wait_min(counter, 2 * epoch);
 #ifdef INK_SPLIT_PAGES

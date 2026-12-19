@@ -107,9 +107,72 @@ def decode_half(storage):
     return storage.bfloat16().view(torch.float16).float() / 512
 
 
-def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=False, *, float_attn=False):
+def byte_unit(high):
+    """Code spacing in unscaled KV units, derived from the high half exponent."""
+    exp = (high.contiguous().view(torch.int16).int() >> 10) & 31
+    return ((exp + 127 - 41) << 23).view(torch.float)
+
+
+def byte_code(x, high):
+    """Signed nearest-even error, with the upper endpoint clipped by one unit."""
+    base = high.float() / 512
+    return torch.round((x - base) / byte_unit(high)).masked_fill_(base == 0, 0).clamp_(-128, 127).to(torch.int8)
+
+
+def byte_low(high, code):
+    return half_rhs(code.float() * byte_unit(high))
+
+
+def _faces(x):
+    # Convert each rank's row-major host matrices to consecutive device faces.
+    return x.reshape(-1, 4, 2, 16, 4, 2, 16).permute(0, 1, 4, 2, 5, 3, 6).contiguous()
+
+
+def _matrices(x):
+    return x.reshape(-1, 4, 4, 2, 2, 16, 16).permute(0, 1, 3, 5, 2, 4, 6).reshape(-1, 128, 128)
+
+
+def pack_codes(code):
+    """Each BF16 tile holds the bytes of two successive high tiles."""
+    return _matrices(_faces(code).view(torch.bfloat16)).view(-1, 2, 128, 128)
+
+
+def unpack_codes(storage):
+    return _matrices(_faces(storage).view(torch.int8)).view(-1, 4, 128, 128)
+
+
+def decompress(storage):
+    """Expose a six-matrix page as high and low halves for the ordinary checks."""
+    pages = storage.view(-1, 6, 128, 128)
+    high = pages[:, :4].contiguous()
+    codes = unpack_codes(pages[:, 4:])
+    unused = high.isnan()
+    if (codes[unused] != 85).any():
+        raise AssertionError("Correction payload changed on a poisoned cache row")
+    low = byte_low(high.view(torch.float16), codes).view(torch.bfloat16)
+    low[unused] = torch.nan
+    return torch.cat((high, low), dim=1)
+
+
+def paged_kv(
+    golden,
+    rank,
+    positions,
+    pages,
+    n_pages,
+    fp16_kv=False,
+    paired=False,
+    *,
+    float_attn=False,
+    byte_kv=False,
+    byte_reference=False,
+):
     # Poison unallocated rows to detect leakage past the causal boundary.
-    kv = torch.full((n_pages, 8 if paired else 4, 128, 128), torch.nan, dtype=torch.bfloat16)
+    if byte_kv or byte_reference:
+        assert float_attn and paired and fp16_kv and not (byte_kv and byte_reference)
+    kv = torch.full((n_pages, 8 if paired and not byte_kv else 4, 128, 128), torch.nan, dtype=torch.bfloat16)
+    if byte_kv:
+        corrections = torch.full((n_pages, 4, 128, 128), 85, dtype=torch.int8)
     for i, pos in enumerate(positions):
         for start in range(0, pos, 128):
             physical = int(pages[i, start // 128])
@@ -119,8 +182,11 @@ def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=Fals
                 if float_attn:
                     assert paired and fp16_kv
                     high = half_rhs(x)
-                    low = half_rhs(x - high.float() / 512)
                     kv[physical, group : group + 2, : end - start] = high.view(torch.bfloat16)
+                    if byte_kv:
+                        corrections[physical, group : group + 2, : end - start] = byte_code(x, high)
+                        continue
+                    low = byte_low(high, byte_code(x, high)) if byte_reference else half_rhs(x - high.float() / 512)
                     kv[physical, group + 4 : group + 6, : end - start] = low.view(torch.bfloat16)
                 elif paired:
                     high = x.bfloat16()
@@ -128,4 +194,6 @@ def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=Fals
                     kv[physical, group + 4 : group + 6, : end - start] = x - high.float()
                 else:
                     kv[physical, group : group + 2, : end - start] = half_rhs(x).view(torch.bfloat16) if fp16_kv else x
+    if byte_kv:
+        kv = torch.cat((kv, pack_codes(corrections)), dim=1)
     return kv.flatten(0, 1)

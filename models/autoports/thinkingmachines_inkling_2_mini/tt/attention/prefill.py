@@ -59,6 +59,8 @@ def run(
     direct=(),
     float_options=(),
     precise_tau=False,
+    byte_kv=False,
+    byte_reference=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -75,7 +77,9 @@ def run(
     mode. The second tensor receives the BF16 remainder of the WO input.
 
     With paired=True, pass a KV tensor with eight [128,128] BF16 matrices
-    per physical page (four high and four low). Each user of this cache
+    per physical page (four high and four low). With byte_kv=True and
+    float_attn=True use six matrices per page instead. The last two
+    contain one signed byte for each high element. Each user of this cache
     must agree on the paired mode. The raw ring and page table are unchanged.
     Supplying a float32 raw ring selects lossless convolution history. Keep
     the same [12 * physical_pages, 128] row-major shape.
@@ -137,6 +141,11 @@ def run(
         and tuple(capture.shape)[-2:] == tuple(out.shape)[-2:]
     ):
         raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
+    if byte_kv or byte_reference:
+        if not float_attn or (byte_kv and byte_reference) or direct:
+            raise ValueError("Compact cache and its expanded reference require paired precision GEMMs")
+        if tuple(kv.shape[-2:]) != (128, 128) or kv.shape[-3] % (6 if byte_kv else 8):
+            raise ValueError("Unexpected page geometry for byte corrections")
     if float_attn:
         if sfpu_exp or not all(
             (fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo is not None, poly_exp)
@@ -250,6 +259,8 @@ def run(
             direct=direct,
             float_options=float_options,
             precise_tau=precise_tau,
+            byte_kv=byte_kv,
+            byte_reference=byte_reference,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -281,6 +292,8 @@ def run(
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_FLOAT_ATTN", "1")] if float_attn else [])
+            + ([("INK_BYTE_KV", "1")] if byte_kv else [])
+            + ([("INK_BYTE_REFERENCE", "1")] if byte_reference else [])
             + ([("INK_PRECISE_TAU", "1")] if precise_tau else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])

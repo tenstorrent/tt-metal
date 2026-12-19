@@ -11,6 +11,7 @@ def costs(
     *,
     paired=False,
     float_attn=False,
+    byte_kv=False,
     low_wo=False,
     float_ring=False,
     dynamic=False,
@@ -33,16 +34,20 @@ def costs(
     # useful MAC count independent of representation and padding.
     if float_attn and not paired:
         raise ValueError("The high precision control requires paired operands")
+    if byte_kv and not float_attn:
+        raise ValueError("Byte corrections require the paired precision control")
     terms = 11 if float_attn else 3 if paired else 1
     matmuls = 32 * (kv_pages * terms + q_blocks * (8 if float_attn else 1))
-    kv_bytes = kv_pages * (2 if paired else 1) * 2 * 128 * 128 * 2 // (3 if grouped else 1)
+    kv_bytes = kv_pages * (3 if byte_kv else 4 if paired else 2) * 128 * 128 * 2 // (3 if grouped else 1)
     # One task reads Q, gate, relative and sink, plus 32 transposed relative profiles.
     # It also loads two coefficient sticks and writes four gated tiles per output tensor.
     query_bytes = q_blocks * (10 * 4096 + 32 * 2048 + 2 * 256 + (4 * (1 + low_wo) + profile) * 2048)
     groups = (valid_rows + 7) // 8
     projected = valid_rows + (groups - 1) * 3
     # Four cache heads per rank. Groups read three extra raw rows after the first.
-    cache_bytes = 4 * (groups * 4 * 256 + projected * (512 + 64 * full) + valid_rows * (512 if paired else 256))
+    cache_bytes = 4 * (
+        groups * 4 * 256 + projected * (512 + 64 * full) + valid_rows * (384 if byte_kv else 512 if paired else 256)
+    )
     # One write per surviving history slot. Include prefix reads and all page-table loads.
     stop = start + valid_rows
     ring_rows = sum(min(3, min(stop, page + 128) - max(start, page)) for page in range(start // 128 * 128, stop, 128))

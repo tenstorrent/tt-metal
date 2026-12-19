@@ -143,6 +143,18 @@ inline void read_page_values(
         values.reserve_back(16);
         unsigned v = values.get_write_ptr();
         unsigned first_tile = kv_tile(p, group + 2, 0, term);
+#ifdef INK_BYTE_KV
+        if (term) {
+            for (unsigned idx = 0; idx < 16; ++idx) {
+                unsigned j = (idx + worker + 4) % 16;
+                noc_async_read(kv.get_noc_addr(first_tile + j / 2, (j % 2) * 1024), v + j * 2048, 1024);
+            }
+            // Masked high rows are zero, so every signed byte decodes to zero.
+            noc_async_read_barrier();
+            values.push_back(16);
+            continue;
+        }
+#endif
         if (burst::values(full, pos, absolute_page)) {
             for (unsigned i = 0; i < 8; ++i) {
 #ifdef INK_ROTATE_KV
@@ -339,7 +351,17 @@ inline void sdpa_read(
         for (unsigned term = 0; term < kv_terms; ++term) {
             keys.reserve_back(16);
             unsigned k = keys.get_write_ptr();
-            if (burst::keys(full)) {
+#ifdef INK_BYTE_KV
+            if (term) {
+                unsigned first = kv_tile(p, group, 0, term);
+                for (unsigned idx = 0; idx < 16; ++idx) {
+                    unsigned j = (worker + idx) % 16;
+                    noc_async_read(
+                        kv.get_noc_addr(first + j / 2, (j % 2) * 1024), k + (j % 4 * 4 + j / 4) * 2048, 1024);
+                }
+            } else
+#endif
+                if (burst::keys(full)) {
                 unsigned first = kv_tile(p, group, 0, term);
                 for (unsigned i = 0; i < 8; ++i) {
 #ifdef INK_ROTATE_KV

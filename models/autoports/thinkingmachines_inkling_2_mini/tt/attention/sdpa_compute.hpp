@@ -61,7 +61,23 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
 #endif
     pack_reconfig_data_format(Out);
-    b.wait_front(K * 4);
+#ifdef INK_BYTE_KV
+    if constexpr (K == 4) {
+        b.wait_front(32);
+        [[maybe_unused]] auto high = b.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        const auto& layout = get_local_cb_interface(B);
+        auto low = high + 32768;
+        if (low == (layout.fifo_limit << 4)) {
+            low -= layout.fifo_size << 4;
+        }
+        expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));
+#endif
+    } else
+#endif
+    {
+        b.wait_front(K * 4);
+    }
     if constexpr (!direct_store && !Keep) {
         out.reserve_back(4);
     }
@@ -117,6 +133,15 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
         }
+#endif
+#ifdef INK_BYTE_KV
+        // Do not release the high operand until PACK has used its exponents.
+        // This also fences the in-place conversion before unpack reads low.
+        DataflowBuffer completed(59);
+        completed.reserve_back(8);
+        completed.push_back(8);
+        completed.wait_front(8);
+        completed.pop_front(8);
 #endif
         b.pop_front(16);
         b.wait_front(16);
