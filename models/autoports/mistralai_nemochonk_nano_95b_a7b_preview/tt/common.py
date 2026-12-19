@@ -95,16 +95,18 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
 _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
 # NEMOCHONK_AR_SEMS=1 (opt-in; l1s_bound1): the ring all-reduce above as the same two programs with caller-owned
 # semaphores (reduce_scatter_minimal_async: the ring program ttnn.reduce_scatter builds; all_gather_async), created
-# once per mesh in L1_SMALL and cycled over 2 sets per op. The stock ops create theirs at every program build and keep
+# once per mesh in L1_SMALL and rotated over 3 sets per op (a call may start before the previous one's semaphores
+# are back at 0; the in-tree async callers rotate too). The stock ops create theirs at every program build and keep
 # them for the process lifetime: 256 + 128 B per bank per prefill T bucket and dtype, 11 KB of the 20.2 KB after the
 # served warm-up. With fixed semaphores L1_SMALL no longer grows with the number of T buckets.
 AR_SEMS = os.environ.get("NEMOCHONK_AR_SEMS", "0") != "0"
 _CCL_SEMS = {}
+_NSETS = 3
 
 
 def _ccl_sems(mesh):
-    """Per mesh: 2 sets of (3 op semaphores + barrier) for reduce_scatter_minimal_async and 2 of (2 + barrier) for
-    all_gather_async, on every worker core (the stock ops' core set), in L1_SMALL; a cursor per op."""
+    """Per mesh: NSETS sets of (3 op semaphores + barrier) for reduce_scatter_minimal_async and of (2 + barrier) for
+    all_gather_async, on every worker core (the stock ops' core set), in L1_SMALL; a rotating cursor per op."""
     st = _CCL_SEMS.get(id(mesh))
     if st is None or st["mesh"] is not mesh:
         g = mesh.compute_with_storage_grid_size()
@@ -113,15 +115,15 @@ def _ccl_sems(mesh):
         def mk():
             return ttnn.create_global_semaphore(mesh, crs, 0, ttnn.BufferType.L1_SMALL)
 
-        st = {"mesh": mesh, "rs": [([mk() for _ in range(3)], mk()) for _ in range(2)],
-              "ag": [([mk() for _ in range(2)], mk()) for _ in range(2)], "i": {"rs": 0, "ag": 0}}
+        st = {"mesh": mesh, "rs": [([mk() for _ in range(3)], mk()) for _ in range(_NSETS)],
+              "ag": [([mk() for _ in range(2)], mk()) for _ in range(_NSETS)], "i": {"rs": 0, "ag": 0}}
         _CCL_SEMS[id(mesh)] = st
     return st
 
 
 def _next_sems(st, op):
     i = st["i"][op]
-    st["i"][op] = i ^ 1
+    st["i"][op] = (i + 1) % _NSETS
     return st[op][i]
 
 

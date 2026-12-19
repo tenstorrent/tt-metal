@@ -4,11 +4,13 @@ ttnn.reduce_scatter + ttnn.all_gather, semaphores created per program build in L
 the ring program: [T, 3072] bf16 and [T, 768] fp32 per chip partials.
 Per variant: L1_SMALL per bank grown over the whole sweep (variants that share programs with the current path run
 before it), ms per call (median of 10 warm, synchronized), and the output's digest on all 4 chips vs the current path
-(bit-identical expected for SEMS: the same ring reduce_scatter program and a gather). Then SEMS again: a mixed-shape
-stress (every case back to back, 20 rounds, no synchronize between calls) whose digests must equal the first SEMS run
-(semaphore reuse across shapes), and L1_SMALL + 0.
-FAIL if SEMS differs from the current path on any case or chip, the stress differs, or SEMS grows L1_SMALL by more than
-its fixed semaphores (1024 B) over the sweep.
+(bit-identical expected for SEMS: the same ring reduce_scatter program and a gather). Then SEMS again, the race
+check (lead): back-to-back calls with no synchronize, (1) every case in turn, 100 rounds (~3000 all-reduces = 6000
+CCLs, mixed shapes), and (2) a layer-like chain y = all_reduce(y) * 0.25 on [8192, 3072] bf16 and [2048, 768] fp32,
+1000 calls each (each call starts right behind the previous one on the same tensors' successors); digests of (1) every
+10th round vs the current (stock) path, and of (2)'s result vs the same chain on the stock path; L1_SMALL + 0.
+FAIL if SEMS differs from the current path on any case or chip, either stress differs, or SEMS grows L1_SMALL by more
+than its fixed semaphores (2048 B) over the sweep.
 Run (snapjob, lane all): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.ar_sems
 """
 import hashlib
@@ -132,27 +134,55 @@ def main():
         print(f"RES sum over cases: current {tot['current']:.2f} ms, sems {tot['sems']:.2f} "
               f"({(tot['sems'] / tot['current'] - 1) * 100:+.2f} %), pieces {tot['pieces']:.2f} "
               f"({(tot['pieces'] / tot['current'] - 1) * 100:+.2f} %)", flush=True)
-        if res[("sems", "l1s")] > 1024:
-            fails.append(f"sems L1_SMALL +{res[('sems', 'l1s')]} > 1024")
+        if res[("sems", "l1s")] > 2048:
+            fails.append(f"sems L1_SMALL +{res[('sems', 'l1s')]} > 2048")
 
-        # stress: mixed shapes back to back on the cycled semaphores, no synchronize between calls
+        # race check (1): mixed shapes back to back on the rotated semaphores, no synchronize between calls
         common.AR_SEMS = True
         a0 = l1s(mesh)
-        bad = 0
-        for rnd in range(20):
+        bad = checked = 0
+        for rnd in range(100):
             ys = [(T, D, common.all_reduce(t)) for T, D, _, t in cases]
             for T, D, y in ys:
-                if rnd % 5 == 4 and digest(y) != res[("sems", T, D)][0]:
-                    bad += 1
+                if rnd % 10 == 9:
+                    checked += 1
+                    bad += digest(y) != res[("current", T, D)][0]
                 ttnn.deallocate(y)
         ttnn.synchronize_device(mesh)
         a1 = l1s(mesh)
-        print(f"RES stress: 20 rounds x {len(cases)} mixed shapes, {bad} digest mismatches (checked every 5th round); "
-              f"L1_SMALL +{a1 - a0}", flush=True)
+        print(f"RES stress 1: 100 rounds x {len(cases)} mixed shapes back to back, {bad} of {checked} checked outputs "
+              f"differ from the stock path; L1_SMALL +{a1 - a0}", flush=True)
         if bad:
-            fails.append(f"stress: {bad} mismatches")
+            fails.append(f"stress 1: {bad} mismatches")
         if a1 != a0:
-            fails.append(f"stress grew L1_SMALL by {a1 - a0}")
+            fails.append(f"stress 1 grew L1_SMALL by {a1 - a0}")
+
+        # race check (2): a dependent chain, each all-reduce right behind the previous one
+        for T, D, dt in ((8192, 3072, ttnn.bfloat16), (2048, 768, ttnn.float32)):
+            x = torch.randn(4, 1, T, D, generator=g)
+            dg = {}
+            for mode in (False, True):
+                common.AR_SEMS = mode
+                y = ttnn.from_torch(x, dtype=dt, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                t0 = time.perf_counter()
+                for _ in range(1000):
+                    z = common.all_reduce(y)
+                    ttnn.deallocate(y)
+                    y = ttnn.multiply(z, 0.25)
+                    ttnn.deallocate(z)
+                ttnn.synchronize_device(mesh)
+                dt_s = time.perf_counter() - t0
+                dg[mode] = digest(y)
+                ttnn.deallocate(y)
+                print(f"RES stress 2 [{T},{D}] {dt} sems={int(mode)}: 1000 chained all-reduces in {dt_s:.2f} s",
+                      flush=True)
+            same = dg[True] == dg[False]
+            print(f"RES stress 2 [{T},{D}]: sems chain {'bit-equal to' if same else 'DIFFERS from'} the stock chain",
+                  flush=True)
+            if not same:
+                fails.append(f"stress 2 [{T},{D}] differs")
     finally:
         close_mesh(mesh)
     print("FAILS", fails, flush=True)
