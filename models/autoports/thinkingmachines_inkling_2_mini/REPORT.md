@@ -1,4 +1,4 @@
-Current item: test one expanded bank and seven paired KV groups | started 2026-12-19 04:26:58 UTC | next: compare wide QKV throughput and late-bank routing | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: integrate masked row distribution and the 108-worker output projection | started 2026-12-19 04:28:46 UTC | next: choose cache and expert precision from scored continuations | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2969,3 +2969,27 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 | 736 | 838.36 | 566.18 | 485.12 | 572.91 | 490.30 | 550.54 | 476.52 |
 | 1024 | 1090.29 | 715.79 | 598.96 | 741.00 | 595.79 | 717.57 | 582.87 |
 | 2048 | 2145.23 | 1355.88 | 1031.57 | 1402.28 | 1065.87 | 1348.24 | 1040.17 |
+
+### Grouped input projection at 5b9a526c6d3
+
+Device .0332 h. All output comparisons passed on all four chips, maximum QKV relative error 1.737 ppm on the fp32 control rows. Each replicated grouped result was measured alongside its single-column reference. Distributed single-column trials ran first on the same seeded inputs. Times in µs.
+
+| Rows | Visit | Replicated | Replicated four columns | Distributed | Distributed four columns |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 0 | 427.62 | 427.42 | 420.52 | 415.15 |
+| 128 | 5 | 844.17 | 832.35 | 490.7 | 490.24 |
+| 128 | 18 | 1419.74 | 1405.2 | 699.85 | 704.73 |
+| 128 | 23 | 1434.78 | 1442.12 | 714.32 | 747.31 |
+| 128 | 47 | 910.7 | 912.07 | 524.24 | 531.25 |
+| 512 | 0 | 1365.7 | 1375.7 | 1068.6 | 1070.52 |
+| 512 | 5 | 2950.11 | 2954.86 | 1263.23 | 1294.99 |
+| 512 | 18 | 5208.17 | 5198.03 | 1878.08 | 1883.12 |
+| 512 | 23 | 5305.06 | 5296.63 | 1910.45 | 1916.53 |
+| 512 | 47 | 3223.97 | 3205.38 | 1375.44 | 1381.06 |
+| 2048 | 0 | 5054.3 | 5047.3 | 3871.5 | 3934.46 |
+| 2048 | 5 | 11398.1 | 11347.8 | 4654.48 | 4705.1 |
+| 2048 | 18 | 20378.8 | 20338.67 | 6960.75 | 7021.17 |
+| 2048 | 23 | 20785.99 | 20686.66 | 7151.3 | 7214.9 |
+| 2048 | 47 | 12341.36 | 12276.71 | 5052.63 | 5095.88 |
+
+Weighting the 2048-row front by 20 single-input, 4 plain final and 24 refinement visits, the projection goes from 314.50 to 315.62 ms per chunk. The 0.4–0.7 s forecast at 32K was wrong. Reject the grouped switch. Retain the exact measurements and test distributed rows on ordinary masked visits, where masking changes the tradeoff relative to 0531c68f956. Current observed saves per 2048-row visit are 1.18 ms with one input and 6.74–7.29 ms on three. Forecast .82 s across 32K. At 128 apply it only to the three-input plain visits given the 7 µs margin for single input. Also take the balanced WO change worth .64 s. Estimate .03 h setup plus .09 h device. Compare stage clocks with 1ba3bf043c8 but expect six ordered expert visits to add some time and the ordinary router signs to change the selected experts.

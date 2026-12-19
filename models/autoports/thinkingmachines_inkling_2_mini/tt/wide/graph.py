@@ -56,6 +56,10 @@ class Workspace:
             raise ValueError("Choose one TP reduction width")
         if "INK_WO_SUM" in variant and (not groups or "INKLING_LOW_WO" not in variant):
             raise ValueError("Overlapped projection needs grouped reduction and two input planes")
+        if "INK_ROW_MASKED" in variant:
+            required = {"INK_LOCAL_QKV", "INK_ROW_LOCAL", "INK_DISTRIBUTE_ROWS", "INK_ROW_PULL"}
+            if not required.issubset(variant) or {"INK_ROW_CAST", "INK_ROW_PLAIN"}.intersection(variant):
+                raise ValueError("Masked row distribution requires local masks and unicast row pulls")
         if "INK_ROW_PLAIN" in variant and ("INK_DISTRIBUTE_ROWS" not in variant or "INK_ROW_CAST" in variant):
             raise ValueError("Plain three-input projection needs the unicast row exchange")
         self.reduce = WideReduce(
@@ -146,9 +150,10 @@ class Workspace:
             plain = (
                 not prior
                 and not mlp
-                and self.rows >= 1024
-                and index % 6 == 5
-                and "INK_ROW_PLAIN" in self.variant
+                and (
+                    (self.rows >= 1024 and index % 6 == 5 and "INK_ROW_PLAIN" in self.variant)
+                    or ("INK_ROW_MASKED" in self.variant and (self.rows >= 256 or index % 6 == 5))
+                )
                 and "qkv_planes" not in w
             )
             share = self.exchange is not None and (

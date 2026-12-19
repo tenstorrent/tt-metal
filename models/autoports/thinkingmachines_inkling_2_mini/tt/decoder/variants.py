@@ -174,6 +174,7 @@ VARIANTS = (
     "INK_ROUTER_BLOCK",
     "INK_DISTRIBUTE_ROWS",
     "INK_ROW_PLAIN",
+    "INK_ROW_MASKED",
     "INK_ROW_LOCAL",
     "INK_PACK_PROMPTS",
     "INK_PROMPT_SLOTS",
@@ -753,6 +754,7 @@ def visit_schedule(variant, visit):
                 "INK_WIDE_QKV_TILE",
                 "INK_QKV_LOAD",
                 "INK_ROW_LOCAL",
+                "INK_ROW_MASKED",
             }
         )
     if dense:
