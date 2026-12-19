@@ -8,6 +8,7 @@ grid); grammar-masked rows (-inf except 1 / 40 tokens); constant rows; all-negat
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 
@@ -69,6 +70,71 @@ def cases():
     return out
 
 
+def fold_cases(mesh, h):
+    """Grammar fold (FoldedMask -> LocalTopK with TK_MASK): LocalTopK on the raw logits with the pending packed mask ==
+    torch.topk of the masked shards; the logits in DRAM stay unmasked."""
+    comp = ttnn.ConcatMeshToTensor(mesh, dim=3)
+    topk = LocalTopK(mesh)
+    g = torch.Generator().manual_seed(29)
+    masks = {}
+    a = torch.ones(ROWS, V, dtype=torch.bool)
+    a[:16, torch.randperm(V, generator=g)[:2000]] = False
+    masks["llguidance-like (2000 excluded, 16 rows)"] = a
+    masks["dense (30% excluded, every row)"] = torch.rand(ROWS, V, generator=g) >= 0.3
+    a = torch.zeros(ROWS, V, dtype=torch.bool)
+    for r in range(ROWS):
+        a[r, torch.randperm(V, generator=g)[:1 if r % 2 == 0 else 40]] = True
+    masks["1 / 40 allowed tokens"] = a
+    a = torch.ones(ROWS, V, dtype=torch.bool)
+    a[:, : V // 2] = False  # chips 0 and 1 fully excluded
+    masks["whole shards excluded"] = a
+    masks["all allowed"] = torch.ones(ROWS, V, dtype=torch.bool)
+    x = torch.randn(ROWS, V, generator=g) * 2.0
+    for name, allowed in masks.items():
+        h.set_logits(x)
+        h.s.update_grammar_bitmask(pack(allowed))
+        topk.pending_mask = h.s.grammar_bitmask_tensor
+        v, i = topk(h.logits)
+        xb = x.to(torch.bfloat16).float()
+        masked = torch.where(allowed, xb, torch.tensor(float("-inf"))).reshape(ROWS, 4, W)
+        want = torch.topk(masked, K, dim=-1).values
+        vv = ttnn.to_torch(v, mesh_composer=comp).reshape(ROWS, 4, K).float()
+        ii = ttnn.to_torch(i, mesh_composer=comp).reshape(ROWS, 4, K).to(torch.int64) & 0xFFFF
+        ttnn.deallocate(v)
+        ttnn.deallocate(i)
+        vals = torch.equal(vv, want)
+        ptr = torch.equal(torch.gather(masked, -1, ii), vv)
+        distinct = all(len(set(ii[r, c].tolist())) == K for r in range(ROWS) for c in range(4))
+        raw = ttnn.to_torch(h.logits, mesh_composer=comp).reshape(ROWS, V).float()
+        check(vals and ptr and distinct and torch.equal(raw, xb),
+              f"fold {name}: values == torch.topk of the masked shards {vals}, indices point at them {ptr}, distinct "
+              f"{distinct}, logits unmasked in DRAM {torch.equal(raw, xb)}")
+        if not vals:
+            bad = (vv != want).nonzero().tolist()[:4]
+            print("   first mismatches (row, chip, rank):", bad,
+                  [(vv[b[0], b[1], b[2]].item(), want[b[0], b[1], b[2]].item()) for b in bad])
+    check(topk.pending_mask is None, "pending mask consumed by the call")
+
+    # traced step: GrammarMask program + LocalTopK vs the fold (llguidance-like and dense masks)
+    from ..tt.sampler_fast import FoldedMask, GrammarMask
+
+    s = h.s
+    h.set_params([32] * ROWS, [1.0] * ROWS, [1.0] * ROWS, [0.005] * ROWS, list(range(ROWS)), watch=[1.0] * ROWS)
+    saved = s.__dict__.get("_apply_grammar_bitmask")
+    for name in ("llguidance-like (2000 excluded, 16 rows)", "dense (30% excluded, every row)"):
+        h.set_logits(x)
+        s.update_grammar_bitmask(pack(masks[name]))
+        res = {}
+        for label, cls in (("GrammarMask", GrammarMask), ("fold", FoldedMask)):
+            s._apply_grammar_bitmask = cls(mesh, s)
+            res[label] = timed(mesh, lambda: s(h.logits, tt_out_tok=h.tok, apply_grammar=True))
+        print(f"TIME step with grammar, {name}: " + "  ".join(f"{k} {us:.1f} us" for k, us in res.items()), flush=True)
+    if saved is not None:
+        s._apply_grammar_bitmask = saved
+    else:
+        del s._apply_grammar_bitmask
+
+
 def main():
     mesh = open_mesh()
     try:
@@ -111,6 +177,8 @@ def main():
 
         h = Harness(mesh, cand=32)
         s = h.s
+        if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "3") == "3":
+            fold_cases(mesh, h)
         g = torch.Generator().manual_seed(3)
         h.set_logits(torch.randn(ROWS, V, generator=g) * 2.0)
         allowed = torch.ones(ROWS, V, dtype=torch.bool)

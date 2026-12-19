@@ -6,7 +6,10 @@
 //   top-32  BRISC posts the final 32 groups and T (MB_BR, semaphore 2 := 1); BRISC reads and scans groups 0..15,
 //           NCRISC 16..31 (MB_NC, semaphore 1 >= 2); merge; outputs
 // Semaphores: 0 = senders landed (G), 1 = NCRISC -> BRISC, 2 = BRISC -> NCRISC; all reset at the end.
-// Common args: n, G, logits address, out values address, out indices address. Per-core args: core index, then the
+// TK_MASK (grammar fold): the merge applies the mask words of groups 0..15 to their rows (topk_reader3.cpp masks the
+// tiles the FPU reduces).
+// Common args: n, G, logits address, out values address, out indices address (+ mask address with TK_MASK).
+// Per-core args: core index, then the
 // NoC x, y of the merge cores of rows 0..31.
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
@@ -103,11 +106,22 @@ void kernel_main() {
     {
         DeviceZoneScopedN("TK-TOP");
         read_groups(lg, scr, r, tile, 0, K / 2);
+#ifdef TK_MASK
+        const InterleavedAddrGen<true> gm = {.bank_base_address = get_common_arg_val<uint32_t>(5),
+                                             .page_size = G * n * 4};
+        read_mask_words(gm, scr, r, tile, 0, K / 2);
+#endif
         noc_async_read_barrier();
         barrier();
         uint32_t mine[K];
         uint32_t tc = 0;
+#ifdef TK_MASK
+        uint32_t mw[K];
+        mask_words(scr, tile, 0, K / 2, mw);
+        top_runs(scr, r, tile, 0, K / 2, T, mine, tc, mw);
+#else
         top_runs(scr, r, tile, 0, K / 2, T, mine, tc);
+#endif
         noc_semaphore_wait_min(s1, 2);
         barrier();
         merge(mine, tc, mb, mb[K], top);  // >= K values have key >= T: the merge fills K

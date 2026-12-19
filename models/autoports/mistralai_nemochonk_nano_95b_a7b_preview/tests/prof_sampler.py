@@ -62,6 +62,8 @@ def segments(h, t):
 
     def grammar_mask():
         s._apply_grammar_bitmask(h.logits)
+        if getattr(s.local_topk, "pending_mask", None) is not None:  # GMASK=fold: the mask is inside LocalTopK
+            s.local_topk.pending_mask = None
 
     def topk():
         v, i = ttnn.topk(h.logits, k=s.max_top_k, dim=-1, stable=False)

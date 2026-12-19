@@ -182,8 +182,15 @@ class LocalTopK:
         self.G = self.cx * self.cy
         assert self.G >= ROWS
         self._pd = {}
+        # merge version: 1 topk_writer.cpp, 2 topk_writer2.cpp (job topk2), 3 topk_writer3.cpp + topk_reader3.cpp (both
+        # merge scans split between BRISC and NCRISC; default since job topk3 at b6ad78b3eda: exact, test_sampler_card
+        # and test_draw PASS, LocalTopK 76.8 -> 62.5 us)
+        self.version = int(os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "3"))
+        assert self.version in (1, 2, 3), self.version
+        # grammar fold (FoldedMask, version 3 only): the packed mask the next call applies (consumed by that call)
+        self.pending_mask = None
 
-    def _program(self, tiles):
+    def _program(self, tiles, masked=False):
         G = self.G
         n = tiles // G
         assert tiles % G == 0 and n % 8 == 0, (tiles, G)
@@ -197,12 +204,11 @@ class LocalTopK:
 
         stage = -(-ROWS * n * 2 // TILE)
         land = -(-G * n * 2 // TILE)
-        cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 3)]
-        # merge version: 1 topk_writer.cpp, 2 topk_writer2.cpp (job topk2), 3 topk_writer3.cpp + topk_reader3.cpp (both
-        # merge scans split between BRISC and NCRISC; default since job topk3 at b6ad78b3eda: exact, test_sampler_card
-        # and test_draw PASS, LocalTopK 76.8 -> 62.5 us)
-        self.version = int(os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "3"))
-        assert self.version in (1, 2, 3), self.version
+        assert not masked or self.version == 3
+        # TK_MASK: merge scratch + 2 KB of mask chunks (4 pages), CB 6 = the reader's mask block (32 rows x n words)
+        cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 4 if masked else 3)]
+        if masked:
+            cbs.append(cb(6, -(-ROWS * n * 4 // TILE)))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0)
                 for i in range(3 if self.version == 3 else 1)]
         merge = []
@@ -210,20 +216,22 @@ class LocalTopK:
             merge += [v.x, v.y]
         dm = ttnn.DataMovementConfigDescriptor
 
-        def kd(name, rt, ncommon, config):
+        def kd(name, rt, ncommon, config, defines=()):
             return ttnn.KernelDescriptor(
                 kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=rs, compile_time_args=[], named_compile_time_args=[], defines=[], runtime_args=rt,
-                common_runtime_args=[0] * ncommon, config=config)
+                core_ranges=rs, compile_time_args=[], named_compile_time_args=[], defines=list(defines),
+                runtime_args=rt, common_runtime_args=[0] * ncommon, config=config)
 
-        rd = kd("topk_reader3.cpp", [(c, [i * n, i]) for i, c in enumerate(cores)], 3,
+        mdef = [("TK_MASK", "1")] if masked else []
+        rd = kd("topk_reader3.cpp", [(c, [i * n, i]) for i, c in enumerate(cores)], 3 + masked,
+                dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0), mdef) if self.version == 3 else kd(
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)) if self.version == 3 else kd(
                 "topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
         # NEMOCHONK_SAMPLER_TOPK_WRITER=2 / 1 select the earlier merges
         writer = {1: "topk_writer.cpp", 2: "topk_writer2.cpp", 3: "topk_writer3.cpp"}[self.version]
-        wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5,
-                dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
+        wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5 + masked,
+                dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1), mdef)
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
                                           math_approx_mode=False)
         cp = kd("topk_compute.cpp", [(c, []) for c in cores], 1, cc)
@@ -237,16 +245,25 @@ class LocalTopK:
         assert mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
         assert W <= 65536
         tiles = W // 32
-        if tiles not in self._pd:
-            self._pd[tiles] = self._program(tiles)
-        (rd, wr, cp), cbs, sems, n = self._pd[tiles]
+        mask, self.pending_mask = self.pending_mask, None
+        if mask is not None:
+            assert mask.shape[-1] * 32 == W and mask.shape[-2] == ROWS, (mask.shape, W)
+            assert mask.dtype == ttnn.int32 and mask.layout == ttnn.ROW_MAJOR_LAYOUT
+            mmc = mask.memory_config()
+            assert mmc.buffer_type == ttnn.BufferType.DRAM and mmc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        key = (tiles, mask is not None)
+        if key not in self._pd:
+            self._pd[key] = self._program(tiles, masked=mask is not None)
+        (rd, wr, cp), cbs, sems, n = self._pd[key]
         shape = ttnn.Shape([1, 1, ROWS, 32])
         out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        rd.common_runtime_args = [x.buffer_address(), n] + ([self.G] if self.version == 3 else [])
-        wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), out_i.buffer_address()]
+        madd = [mask.buffer_address()] if mask is not None else []
+        rd.common_runtime_args = [x.buffer_address(), n] + ([self.G] if self.version == 3 else []) + madd
+        wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), out_i.buffer_address()] + madd
         cp.common_runtime_args = [n]
-        ttnn.generic_op([x, out_v, out_i], ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=sems, cbs=cbs))
+        ttnn.generic_op([x, out_v, out_i] + ([mask] if mask is not None else []),
+                        ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=sems, cbs=cbs))
         return out_v, out_i
 
 
@@ -257,8 +274,36 @@ def topk_enabled() -> bool:
 
 
 def enabled() -> bool:
-    # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS
-    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fused"
+    # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS.
+    # NEMOCHONK_SAMPLER_GMASK=fold: the mask folded into LocalTopK (FoldedMask), opt-in until its device check passes
+    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") in ("fused", "fold")
+
+
+def fold_enabled() -> bool:
+    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fold"
+
+
+class FoldedMask(GrammarMask):
+    """The grammar mask folded into LocalTopK (topk_reader3/topk_writer3 built with TK_MASK): called where
+    TTSampling applies the mask, it hands the packed mask to the sampler's LocalTopK for its next call and returns the
+    logits unchanged (they stay unmasked in DRAM). Only when that call is certain to be the next consumer of the
+    logits: LocalTopK version 3 on the per-shard path, no forced argmax, no multi-step reduction, no logprobs (the
+    logprob logits would be unmasked). Otherwise GrammarMask runs as before."""
+
+    def __call__(self, logits):
+        s = self.sampler
+        lt = getattr(s, "local_topk", None)
+        mask = s.grammar_bitmask_tensor
+        if mask is None:
+            raise RuntimeError("device grammar buffers were not enabled before sampling")
+        W = logits.padded_shape[-1]
+        if (isinstance(lt, LocalTopK) and lt.version == 3 and s.max_top_k == 32 and logits.dtype == ttnn.bfloat16
+                and mask.shape[-1] * 32 == W and W & (W - 1) == 0 and W // 32 % (8 * lt.G) == 0  # no pad before topk
+                and not getattr(s, "_force_argmax_sampling", True) and not getattr(s, "multi_step_reduction", True)
+                and not s.log_probs_calculator.enable_log_probs):
+            lt.pending_mask = mask
+            return logits
+        return super().__call__(logits)
 
 
 def draw_enabled() -> bool:
@@ -275,6 +320,7 @@ def cand_enabled() -> bool:
 
 
 def install(mesh, sampler):
-    """Route the sampler's grammar mask through GrammarMask (instance attribute; models/common is unchanged)."""
-    sampler._apply_grammar_bitmask = GrammarMask(mesh, sampler)
+    """Route the sampler's grammar mask through GrammarMask, or FoldedMask with NEMOCHONK_SAMPLER_GMASK=fold (instance
+    attribute; models/common is unchanged)."""
+    sampler._apply_grammar_bitmask = (FoldedMask if fold_enabled() else GrammarMask)(mesh, sampler)
     return sampler
