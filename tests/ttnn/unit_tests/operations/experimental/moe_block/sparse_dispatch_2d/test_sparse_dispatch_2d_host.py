@@ -8,8 +8,6 @@ pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2
 
 import itertools
 
-import pytest
-
 import ttnn
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -62,8 +60,8 @@ def test_streams_land_in_inputs():
                     assert bool((ring_mask >> k) & 1) == ((chip, d, k) in fed), (R, C, tx, ty, chip, d, k)
 
 
-def test_ring_table_limit():
+def test_ring_table_limit(expect_error):
     # A line uses no table. The same 12-chip axis as a ring would need 8 KiB.
     for rows, cols in ((2, 12), (12, 2)):
-        with pytest.raises(RuntimeError, match="chips per ring"):
+        with expect_error(RuntimeError, "chips per ring"):
             moe_block_utils.sparse_dispatch_2d_wiring(rows, cols, True, True, 1)

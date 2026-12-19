@@ -11,9 +11,7 @@ import torch
 
 import ttnn
 
-from tests.ttnn.unit_tests.operations.experimental.moe_block.sparse_dispatch_2d import (
-    sparse_dispatch_2d_inputs as inputs,
-)
+from tt_py_test_utils_common import sparse_dispatch_2d_inputs as inputs
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

@@ -10,9 +10,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.moe_block import test_moe_block_models as bench
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
-from tests.ttnn.unit_tests.operations.experimental.moe_block.sparse_dispatch_2d import (
-    sparse_dispatch_2d_inputs as inputs,
-)
+from tt_py_test_utils_common import sparse_dispatch_2d_inputs as inputs
 
 
 def _mesh(mesh_device, t, dtype, *, host=False):
