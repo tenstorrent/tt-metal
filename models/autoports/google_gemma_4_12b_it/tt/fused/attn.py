@@ -119,6 +119,22 @@ def build_program(
     gfull = mesh.compute_with_storage_grid_size()
     wcrs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gfull.x - 1, gfull.y - 1))})
     v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+
+    def row_runs(cores):
+        runs = []
+        for x, y in sorted(cores, key=lambda c: (c[1], c[0])):
+            if runs and runs[-1][1] == y and runs[-1][2] == x - 1:
+                runs[-1][2] = x
+            else:
+                runs.append([x, y, x])
+        return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(a, y), ttnn.CoreCoord(b, y)) for a, y, b in runs])
+
+    # avoid: P2's own buffers only on the cores that are not P4's workers (the CB allocator places per core range, so
+    # they start at the L1 base there); on P4's workers only the "pre" buffer over P4's ring (preloaded blocks)
+    p4set = set(map(tuple, p4ws))
+    own_crs = (
+        row_runs([(x, y) for y in range(gfull.y) for x in range(gfull.x) if (x, y) not in p4set]) if avoid else wcrs
+    )
     kv_df = k_cache.dtype
     ktb = TB[kv_df]
     MAXE = 256  # page-table scratch (int32 entries, incl. 64 B alignment slack)
@@ -130,7 +146,7 @@ def build_program(
 
     tdesc = ttnn.TileDescriptor(TH, 32)
 
-    def cb(name, ntiles, df=bf, page=None, tiny=True):
+    def cb(name, ntiles, df=bf, page=None, tiny=True, crs=None):
         """tiny: a q-row buffer ([TH, 32] bf16 tiles: rows = this chip's q heads)."""
         i = len(ids)
         ids[name] = i
@@ -140,12 +156,18 @@ def build_program(
         else:
             pg = page or TB[df]
             fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)
-        cbs.append(ttnn.CBDescriptor(total_size=pg * ntiles, core_ranges=wcrs, format_descriptors=[fmt]))
+        cbs.append(ttnn.CBDescriptor(total_size=pg * ntiles, core_ranges=crs or own_crs, format_descriptors=[fmt]))
 
     if avoid:  # first: the L1 address of P4's weight ring
         p4tb, p4bt, _, p4page, _ = p4.ring_geometry(pre[0].wdtype if pre is not None else ttnn.bfloat8_b)
         pre_tag_off = pre[3] * p4bt * p4tb if pre is not None else 0
-        cb("pre", (max(pre_tag_off + 64, keep_blocks * p4bt * p4tb) + 63) // 64, ttnn.uint32, page=64)
+        cb(
+            "pre",
+            (max(pre_tag_off + 64, keep_blocks * p4bt * p4tb) + 63) // 64,
+            ttnn.uint32,
+            page=64,
+            crs=row_runs(p4set),
+        )
     cb("q", DHt)  # one (user, kv head) per worker: q is read once
     cb("k", 2 * CK * DHt, kv_df, tiny=False)
     cb("v", 2 * CK * DHt, kv_df, tiny=False)
