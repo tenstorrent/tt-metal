@@ -65,6 +65,14 @@ UNPACK_TILIZE_TILE_SIZES = [
 # first starts at a nonzero l1_tile_idx.
 MULTI_RUN_BLOCK_CT_DIM = {2: 1, 4: 2, 8: 4, 16: 8}
 
+# Unpack-to-dest rows whose last run is shorter than the others (block_ct_dim does not divide the row), per sync
+# mode, as (tile rows, tiles per row, block_ct_dim): a 32-bit Dest holds 4 tiles per Half section and 8 per Full
+# section, and all tiles of the input stay in the section. The last run has 1 to 3 tiles here.
+UNPACK_TO_DEST_REMAINDER_RUNS = {
+    DestSync.Half: [(1, 3, 2), (1, 4, 3)],
+    DestSync.Full: [(1, 5, 4), (1, 6, 4), (1, 7, 4), (1, 7, 5), (1, 8, 3), (2, 3, 2)],
+}
+
 
 def generate_unpack_tilize_combinations(
     formats_list: List[FormatConfig],
@@ -81,7 +89,7 @@ def generate_unpack_tilize_combinations(
 
     Returns: List of (format, dest_acc, dest_sync, unpacker_sel, input_dimensions,
              tile_dimensions, block_ct_dim) tuples; block_ct_dim is None for a run per row,
-             otherwise the SrcA/SrcB run length, a divisor of the row
+             otherwise the run length: a divisor of the row for SrcA/SrcB, any length up to the row for unpack-to-dest
     """
     combinations = []
 
@@ -184,6 +192,31 @@ def generate_unpack_tilize_combinations(
                                             MULTI_RUN_BLOCK_CT_DIM[cols],
                                         )
                                     )
+
+    # Unpack-to-dest rows that end with a shorter run (Float32 for perf, every 32-bit format otherwise), for the sync
+    # modes of the sweep, so perf gets the Half rows only.
+    tile_dims = (32, 32)
+    tile_shape = construct_tile_shape(tile_dims)
+    for fmt in formats_list:
+        in_fmt = fmt.input_format
+        if not in_fmt.is_32_bit() or (is_perf and in_fmt != DataFormat.Float32):
+            continue
+        for dest_sync in dest_sync_modes:
+            for rows, cols, block in UNPACK_TO_DEST_REMAINDER_RUNS[dest_sync]:
+                combinations.append(
+                    (
+                        fmt,
+                        DestAccumulation.Yes,
+                        dest_sync,
+                        UnpackerEngine.UnpDest,
+                        [
+                            rows * tile_shape.total_row_dim(),
+                            cols * tile_shape.total_col_dim(),
+                        ],
+                        tile_dims,
+                        block,
+                    )
+                )
 
     return combinations
 
