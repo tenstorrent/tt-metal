@@ -5,6 +5,22 @@
 
 namespace pf::retained {
 #ifdef TRISC_MATH
+#ifdef PAIR_STREAM
+// The rest of the attention kernel clears DST on PACK. Switch ownership
+// only after prior packs have retired, keeping the current half selected.
+ALWI void drain() {
+    tensix_sync();
+    while (semaphore_read(semaphore::MATH_PACK) > 0) {
+    }
+}
+
+ALWI void stop() {
+    drain();
+    _llk_math_clear_dest_section_<DstSync::SyncFull, DST_ACCUM_MODE>();
+    tensix_sync();
+}
+#endif
+
 ALWI void clear_scores() {
     static_assert(DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
     // Destination section flips leave the base of the acquired half

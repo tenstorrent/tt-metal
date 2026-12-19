@@ -108,6 +108,7 @@ class DSA:
     relay_prefetch = False
     relay_pilot = False
     mask_pairs = False
+    retained_pairs = False
     window_stream = False
     pilot_bins = False
     balance_tail = False
@@ -306,6 +307,7 @@ class DSA:
                     relay_prefetch=self.relay_prefetch,
                     relay_pilot=self.relay_pilot,
                     mask_pairs=self.mask_pairs,
+                    retained_pairs=self.retained_pairs,
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,
                     balance_tail=self.balance_tail,

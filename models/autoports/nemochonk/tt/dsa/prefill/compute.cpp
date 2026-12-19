@@ -323,6 +323,24 @@ inline void score_maxima() {
 #endif
 #endif
 
+#ifdef PAIR_STREAM
+#ifdef RETAINED_PAIRS
+}  // namespace pf
+#include "retained.hpp"
+namespace pf {
+#endif
+
+ALWI void score_pages(uint32_t source) {
+    for (uint32_t tile = 0; tile < 2; ++tile) {
+        cb_wait_front(source, 4);
+        for (uint32_t d = 0; d < 4; ++d) {
+            matmul_tiles(IQ, source, d, d, tile);
+        }
+        cb_pop_front(source, 4);
+    }
+}
+#endif
+
 // Input Q and IQ share the first sixteen rows of each full tile
 // through CB53. CB54 provides the same view of PROBS. A full tile
 // advances the half-height descriptor by two pages. Only srcB changes
@@ -407,7 +425,8 @@ ALWI void rank_scores(
     for (; k < count; k += 32) {
 #ifdef KEY_MASKS
         const bool masked = mask_total && k >= pilot;
-        if (masked && (k == pilot || key_filter::update(mask_total, k - pilot, !from_ring))) {
+        const bool refresh = masked && (k == pilot || key_filter::update(mask_total, k - pilot, !from_ring));
+        if (refresh) {
             if (k != pilot) {
                 cb_pop_front(key_filter::FIRST, 1);
                 cb_pop_front(key_filter::SECOND, 1);
@@ -435,18 +454,38 @@ ALWI void rank_scores(
         // Unpack each page in turn, retaining both results in DST.
         if (tiled && !(k & 32u) && k + 64 <= shared_hi) {
             static_assert(QUERIES == 8 && SPLIT_INDEX_ROWS);
+#ifdef RETAINED_PAIRS
+            // The shared span follows the pilot. Complete even-aligned
+            // pairs form one interval, possibly between two single pages.
+            // Threshold changes occur only before an even page.
+            if (masked) {
+                const bool first = k < shared_lo + 64;
+                if (first) {
+                    MATH((retained::drain()));
+                }
+                if (first || refresh) {
+                    retained::start(source, key_filter::FIRST, 0);
+                }
+                cb_reserve_back(LOGITS, 2);
+                cb_reserve_back(SECOND_LOGITS, 2);
+                retained::acquire();
+                score_pages(source);
+                retained::finish_pair();
+                if (k + 128 > shared_hi) {
+                    MATH((retained::stop()));
+                }
+                cb_push_back(LOGITS, 2);
+                cb_push_back(SECOND_LOGITS, 2);
+                k += 32;
+                continue;
+            }
+#endif
             configure(source, IQ, LOGITS);
             cb_reserve_back(LOGITS, 2);
             cb_reserve_back(SECOND_LOGITS, 2);
             tile_regs_acquire();
             matmul_init(IQ, source, 1);
-            for (uint32_t tile = 0; tile < 2; ++tile) {
-                cb_wait_front(source, 4);
-                for (uint32_t d = 0; d < 4; ++d) {
-                    matmul_tiles(IQ, source, d, d, tile);
-                }
-                cb_pop_front(source, 4);
-            }
+            score_pages(source);
             copy_init(WEIGHTS);
             copy_tile(WEIGHTS, 0, 2);
 #ifdef KEY_MASKS

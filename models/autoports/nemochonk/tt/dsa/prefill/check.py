@@ -207,6 +207,7 @@ def run(
     relay_prefetch,
     relay_pilot,
     mask_pairs,
+    retained_pairs,
     window_stream,
     pilot_bins,
     handoff_tail,
@@ -441,6 +442,7 @@ def run(
         relay_prefetch=relay_prefetch,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
+        retained_pairs=retained_pairs,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
@@ -964,6 +966,7 @@ def check_case(mesh, args, ckpt, path):
                 a.relay_prefetch,
                 a.relay_pilot,
                 a.mask_pairs,
+                a.retained_pairs,
                 a.window_stream,
                 a.pilot_bins,
                 a.handoff_tail,
@@ -1067,6 +1070,7 @@ def main():
     parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
+    parser.add_argument("--retained-pairs", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")

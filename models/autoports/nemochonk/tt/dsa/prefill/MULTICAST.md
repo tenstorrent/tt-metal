@@ -1282,3 +1282,34 @@ the new define. Use the relay prefetch command above with
 and optionally combine with `--mask-pairs` in a separate run.
 
 Estimated 0.18–0.32 h. Actual CPU work was 0.08 h (00:10–00:15 UTC).
+
+### Retaining metadata across masked score pairs
+
+Replay 1797639473 matched all eight layers. The paired-mask scan
+reduced host time from 14.151 to 13.777 µs/query at P811008. Its
+consume time fell from 2.744 to 1.897 and the exposed wait for scores
+grew from 0.895 to 1.743. The relay-pilot trial 1797640049 measured
+14.231 against the 14.151 control, so keep it separate.
+
+The resident probe 1797638775 measured 695.53 vs 650.17 cycles/page
+with retained metadata. Saving 45.36 cycles on 4160 pages per window
+would recover 0.273 µs/query at 1.35 GHz before overlap. The paired
+mask trial now accepts `--retained-pairs`. Use the command from
+1797639473 plus that flag and require all existing replay checks.
+
+The shared interval starts after the pilot. Complete pairs start on
+even pages and form a contiguous run. Before it, MATH drains all
+outstanding PACK work via the Blackhole destination reconfiguration
+barrier. On entry and each threshold change the kernel replaces
+metadata on both halves. Only score faces need clearing between
+pairs. To restore normal PACK clearing, MATH drains the last pack
+and clears both halves before the next operation. Neither barrier
+changes the active half. Partial windows, unmasked scores and single
+pages keep their existing operations.
+
+CPU descriptors matched in 256 comparisons apart from the compute
+define. Host C++ mocks under UBSan simulated 16282 schedules per
+pilot setting, including partial windows, isolated pairs and odd
+boundaries. Each run covered 10440580 retained pages, 3382 entries
+and 3382 exits. Hardware ordering still needs device validation.
+Estimate 0.17–0.30 h. Actual CPU work 0.14 h (00:25–00:33 UTC).
