@@ -55,6 +55,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_matmul_model_selector.cpp
     test_sparse_matmul_fp32.cpp
     test_normalization.cpp
+    ../operations/data_movement/test_pad_shard_placement.cpp
     test_noc_bw_perf_model.cpp
     test_op_performance_model.cpp
     test_program_cache_l1.cpp
