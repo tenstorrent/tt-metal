@@ -137,7 +137,8 @@ def _pack_kernel(config: FuserConfig) -> str:
 
 
 def _sfpu_kernel(config: FuserConfig) -> str:
-    if config.global_config.architecture != ChipArchitecture.QUASAR:
+    global_config = config.global_config
+    if global_config.architecture != ChipArchitecture.QUASAR:
         return ""
     headers = {"llk_sfpu_common.h"}
     for op in config.pipeline:
@@ -172,10 +173,20 @@ class FusedKernelGenerator:
 
         kernels = generate_kernels(self.config)
 
+        global_config = self.config.global_config
         profiler_include = ""
-        if self.config.global_config.profiler_enabled:
+        if global_config.profiler_enabled:
             profiler_include += '#include "profiler.h"\n'
             profiler_include += '#include "perf.h"\n'
+            if (
+                global_config.architecture == ChipArchitecture.QUASAR
+                and global_config.counters_enabled
+            ):
+                profiler_include += '#include "counters.h"\n'
+                profiler_include += (
+                    "constexpr auto PERF_RUN_TYPE = "
+                    f"PerfRunType::{global_config.perf_run_type.name};\n"
+                )
 
         if self.config.global_config.architecture == ChipArchitecture.QUASAR:
             operands = ""
