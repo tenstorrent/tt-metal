@@ -127,6 +127,7 @@ def check(mesh, ckpt, args):
             pair.stage.quick_pull = False
             pair.stage.short_packet = False
             pair.stage.pack_blend = False
+            pair.stage.fold_mask = False
             pair.stage.relay_prefetch = False
             pair.stage.pilot_burst = False
             pair.stage.pilot_pair = False
@@ -224,8 +225,9 @@ def check(mesh, ckpt, args):
         variants = [setup(piece, True), setup(rows, False)]
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
-    if args.paired_pack:
-        with patch.object(DSA, "pack_blend", False):
+    if args.paired_pack or args.paired_fold:
+        attr = "fold_mask" if args.paired_fold else "pack_blend"
+        with patch.object(DSA, attr, False):
             sibling.append(setup(rows, False))
     if args.paired_order:
         with patch.object(DSA, "source_order", False):
@@ -289,7 +291,14 @@ def check(mesh, ckpt, args):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
-            if args.roll_six or args.paired_hits or args.paired_window or args.paired_order or args.paired_pack:
+            if (
+                args.roll_six
+                or args.paired_hits
+                or args.paired_window
+                or args.paired_order
+                or args.paired_pack
+                or args.paired_fold
+            ):
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
                 )
@@ -335,6 +344,7 @@ def check(mesh, ckpt, args):
                             or args.paired_window
                             or args.paired_order
                             or args.paired_pack
+                            or args.paired_fold
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
@@ -380,6 +390,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_fold:
+                tests.append(("independent masks", rows))
             elif args.paired_pack:
                 tests.append(("MATH blend", rows))
             elif args.paired_order:
@@ -473,8 +485,9 @@ def main():
     p.add_argument("--paired-window", action="store_true", help="Also time the locally trimmed tail")
     p.add_argument("--paired-order", action="store_true", help="Also time unconditional chronological sorting")
     p.add_argument("--paired-pack", action="store_true", help="Time MATH and PACK blending on identical inputs")
+    p.add_argument("--paired-fold", action="store_true", help="Time independent and interleaved SFPU masks")
     args = p.parse_args()
-    if args.paired_pack and (
+    if (args.paired_pack or args.paired_fold) and (
         args.paired_order
         or args.paired_window
         or args.paired_hits
@@ -491,10 +504,13 @@ def main():
         or args.compressed
         or args.rows != 4096
         or args.piece != 512
-        or not DSA.pack_blend
+        or (args.paired_pack and (args.paired_fold or not DSA.pack_blend))
+        or (args.paired_fold and not DSA.fold_mask)
         or not DSA.mask_pairs
         or DSA.long_shards != 6
     ):
+        if args.paired_fold:
+            p.error("--paired-fold requires --fold-mask on the six-shard BF16 T4096 path without other probes")
         p.error("--paired-pack requires --pack-blend on the six-shard BF16 T4096 path without other probes")
     if args.paired_order and (args.paired_window or not DSA.source_order):
         p.error("--paired-order needs --source-order and cannot be combined with --paired-window")

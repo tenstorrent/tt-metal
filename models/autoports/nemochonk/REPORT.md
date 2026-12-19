@@ -1,4 +1,4 @@
-Current item: Publish audited SWE100 scores and pin the verified r2 environments | Started 2026-12-19T06:40:40Z | Next: Review layer and router measurements since verifier completion | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Test interleaved mask arithmetic on real long DSA packets | Started 2026-12-19T06:42:50Z | Next: Measure paired prompt helper cores and direct relay traffic | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1720,3 +1720,9 @@ Paired columns extension, .24 agent h vs 1–1.8 planned, .04 h device estimate.
 #### 06:37–06:42 UTC • r1 and r2 separation
 
 1797655417 verifier completed all 94 submissions without timeout or error. The final scikit-learn 14710 solve used 26 replies and 54 local calls, including local git history, indexing the train/validation classes and single-thread pytest. The timing was close to the verifier's 1800 s timeout, leave limits unchanged. R1 audit and pin .08 h vs .10 estimate plus concurrent image preparation .32 vs .75–1.50 h. The ten no-patch controls recovered 2651 PASS_TO_PASS with all 22 required FAIL_TO_PASS still failing. R2 strict checks, separate inventories and tests in eval. 335 CPU checks, eight image checks and 13 combined harness checks passed. R2 is the default for the next SWE100.
+
+#### 06:42 UTC • Interleaved DSA masks and paired direct reads
+
+1797662338 resident paired masks measured 660.45 cycles/page between controls 694.74 and 693.64. 24 and 264 rounds exact packets on all ranks with the same 0.0003233 relative score error. This clears the 670 cycle gate. At P811008 the stream saves .203 µs/query, up to 3.9 s for a 1M prefill across 28 sparse layers if proportional to prefix length and fully exposed. Test --fold-mask with real replay and paired fused layers at seven prefixes. Estimated .06 h to connect the real path, actual .015 h. Keep release off pending output and speed.
+
+1797662158 T4096 all 28 expert layers. Draining at 6/5/4 groups took 213.220/212.985/213.042 ms vs 212.367/212.406 ms controls on the same hidden states. Drop. 1797662349 direct_ahead 60.04–60.07 µs DSA, 85.66–85.74 in the second stage, 6.323–6.375 ms vs 6.436–6.439 controls. 1797662490 paired_direct was slower on marked stages (60.79–61.93, 85.58–85.81 µs), unsteady 6.292–6.420 ms. Keep direct for unmarked comparison with the relay baseline. Analysis .014 h vs .02 estimated, device time in ledger.

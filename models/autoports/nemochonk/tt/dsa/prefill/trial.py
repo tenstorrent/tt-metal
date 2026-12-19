@@ -103,6 +103,7 @@ def main():
         "quick_pull",
         "short_packet",
         "pack_blend",
+        "fold_mask",
         "relay_prefetch",
         "pilot_burst",
         "pilot_pair",

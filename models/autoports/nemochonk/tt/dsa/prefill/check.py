@@ -215,6 +215,7 @@ def run(
     quick_pull,
     short_packet,
     pack_blend,
+    fold_mask,
     relay_prefetch,
     pilot_burst,
     pilot_pair,
@@ -482,6 +483,7 @@ def run(
         quick_pull=quick_pull,
         short_packet=short_packet,
         pack_blend=pack_blend,
+        fold_mask=fold_mask,
         relay_prefetch=relay_prefetch,
         pilot_burst=pilot_burst,
         pilot_pair=pilot_pair,
@@ -745,6 +747,7 @@ def run(
                     "sparse_table": False,
                     "hit_path": False,
                     "pack_blend": False,
+                    "fold_mask": False,
                     "team_refine": False,
                     "lane_cutoff": False,
                     "rank_window": False,
@@ -1052,6 +1055,7 @@ def check_case(mesh, args, ckpt, path):
                 a.quick_pull,
                 a.short_packet,
                 a.pack_blend,
+                a.fold_mask,
                 a.relay_prefetch,
                 a.pilot_burst,
                 a.pilot_pair,
@@ -1183,6 +1187,7 @@ def main():
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--pack-blend", action="store_true")
+    parser.add_argument("--fold-mask", action="store_true")
     parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--pilot-burst", action="store_true")
     parser.add_argument("--pilot-pair", action="store_true")

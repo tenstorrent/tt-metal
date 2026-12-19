@@ -113,6 +113,7 @@ class DSA:
     quick_pull = False
     short_packet = False
     pack_blend = False
+    fold_mask = False
     relay_prefetch = False
     pilot_burst = False
     pilot_pair = False
@@ -326,6 +327,7 @@ class DSA:
                     quick_pull=self.quick_pull,
                     short_packet=self.short_packet,
                     pack_blend=self.pack_blend,
+                    fold_mask=self.fold_mask,
                     relay_prefetch=self.relay_prefetch,
                     pilot_burst=self.pilot_burst,
                     pilot_pair=self.pilot_pair,

@@ -170,6 +170,7 @@ def bind(
     quick_pull=False,
     short_packet=False,
     pack_blend=False,
+    fold_mask=False,
     relay_prefetch=False,
     pilot_burst=False,
     pilot_pair=False,
@@ -257,7 +258,9 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
-    if pack_blend:
+    if fold_mask:
+        assert not pack_blend
+    if pack_blend or fold_mask:
         assert mask_pairs and peer_signals and lookahead and prefetch_index
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert pilot_bins and sample_threshold == 4 and not pilot_histogram
@@ -1110,6 +1113,8 @@ def bind(
             defines.append(("NEMO_QUICK_PULL", "1"))
         if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):
             defines.append(("NEMO_SHORT_PACKET", "1"))
+        if fold_mask and name == "compute.cpp":
+            defines.append(("NEMO_FOLD_MASK", "1"))
         if pack_blend and name == "compute.cpp":
             defines.append(("NEMO_PACK_BLEND", "1"))
         if retained_pairs and name == "compute.cpp":
