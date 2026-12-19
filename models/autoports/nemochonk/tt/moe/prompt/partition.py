@@ -50,7 +50,7 @@ def expert_channel(mode, previous, core, bank, lane, k):
     return (bank + lane + shift) % 4
 
 
-def dual_weights(workers, projection):
+def dual_weights(workers, projection, compact=False):
     # Keep the production 208896-byte region. Before routing the BF16
     # projection takes 72 and 24 pages across the two buffers. Afterwards
     # each holds two complete expert payloads (CB1 slots pad to 128 tiles).
@@ -58,7 +58,10 @@ def dual_weights(workers, projection):
 
     high = ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat4_b, page_size=576)
     low = bridge().bfp2(2)
-    for size, descriptor, alias in [(256 * 576, high, 26), (192 * 320, low, 3)]:
+    # Three exact 96-tile slots cover the same single-use projection
+    # aliases (72 and 30 BF16 pages) with 81 and 45 pages respectively.
+    pages = (288, 288) if compact else (256, 192)
+    for size, descriptor, alias in [(pages[0] * 576, high, 26), (pages[1] * 320, low, 3)]:
         formats = [descriptor]
         if projection:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=alias, data_format=BF16, page_size=2048))
@@ -204,7 +207,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
         ]:
             if index == 1 and layer.dual:
-                cbs.extend(dual_weights(workers, True))
+                cbs.extend(dual_weights(workers, True, compact=bool(full.short_dma)))
                 continue
             cbs.append(
                 ttnn.CBDescriptor(
@@ -433,6 +436,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_DUAL_EXPERT", "1")]
                 if full and full.plane_issue:
                     kernels[-2].defines = [*kernels[-2].defines, ("NEMO_PLANE_ISSUE", str(full.plane_issue))]
+                    if full.short_dma:
+                        assert rows == 128 and full.plane_issue == 2 and not (full.lane_reuse or full.slot_reuse)
+                        kernels[-2].defines = [*kernels[-2].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
             if full and full.reader_store and k == 32:
                 for op in kernels[-2:]:
                     op.defines = [
@@ -494,6 +500,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_ROWS", "1")]
         if layer.dual:
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_EXPERT", "1")]
+            if full and full.short_dma:
+                kernels[-1].defines = [*kernels[-1].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
             if Pipeline.fast_dual:
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_FAST_DUAL", "1")]
     if readback is not None:

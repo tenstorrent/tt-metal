@@ -1,4 +1,4 @@
-Current item: Integrate paired GDP read timing as an opt-in B1 adapter schedule | Started 2026-12-19T02:13:56Z | Next: Compare the two uncluttered timing controls with all delays | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Verify T128 quarter panels on the weighted expert output and TP links | Started 2026-12-19T02:15:26Z | Next: Select B1 staged schedule for served trials | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1875,3 +1875,13 @@ Preemptions 0, recomputed prompt tokens 0.
 pending the unmarked sweep and HTTP checks. Launch,
 recording, round-trip and negative tests .009 h. 287+7
 CPU tests passed.
+
+02:15 UTC. 1797646444 c0569c3cc1, 51 s. Streaming,
+visible answer, tool invocation and JSON probes passed.
+Host sampling 115/345 across deliberately mixed controls.
+Allow .03 h board to check 32-row TP and 16-row weighted
+release on T128. See [pipeline](tt/moe/prompt/pipeline.md)
+for bounds 65–82 µs/layer plus ~25 µs from deeper DMA,
+host work .18 h of .20–.30 estimated within .5 h study.
+ASan and UBSan, 64 arrival schedules and three plane modes
+passed locally as well as 287+7 CPU regressions.

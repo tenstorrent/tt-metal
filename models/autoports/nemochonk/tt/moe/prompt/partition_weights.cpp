@@ -136,8 +136,9 @@ void kernel_main() {
 #endif
         const uint64_t src =
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 896;
-        // CB1 has 128 tiles per slot to alias the first 72 BF16 pages
-        // during projection. The padding is never fetched or unpacked.
+        // CB1 aliases the first 72 BF16 pages during projection. Three
+        // compact slots cover them without padding. Two slots need
+        // 128 pages each, of which only 96 are fetched and unpacked.
 #ifdef NEMO_PLANE_ISSUE
         plane_dma::submit(i, src, fetch, waits);
 #else

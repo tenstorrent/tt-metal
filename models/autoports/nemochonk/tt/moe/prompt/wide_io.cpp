@@ -335,7 +335,7 @@ void kernel_main() {
             events::stamp(last + 2);
         }
         if (first == 0) {
-            if constexpr (panel == 128) {
+            if constexpr (panel == 128 || (rows == 128 && panel == 32)) {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
@@ -373,7 +373,7 @@ void kernel_main() {
 #endif
         }
         if (first == 1) {
-            if constexpr (panel == 128) {
+            if constexpr (panel == 128 || (rows == 128 && panel == 32)) {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
@@ -454,7 +454,7 @@ void kernel_main() {
             cb_pop_front(12, 9);
         }
         if (first == 2) {
-            if constexpr (panel == 128) {
+            if constexpr (panel == 128 || (rows == 128 && panel == 32)) {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }

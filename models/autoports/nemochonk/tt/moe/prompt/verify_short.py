@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Host checks for T128 projection aliases, dual weight queues and TP arrivals."""
+
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+from random import Random
+
+HERE = Path(__file__).resolve().parent
+DRIVER = r"""
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include "sum_panels.hpp"
+
+constexpr int noc_mode = 1, DM_DEDICATED_NOC = 1, noc_index = 0;
+constexpr int NOC_CLEAR_OUTSTANDING_REQ_MASK = 0xffff;
+constexpr uint32_t tile[] = {0, 576, 320}, base[] = {0, 0x10000, 0x40000};
+static_assert(288 * 576 == 81 * 2048 && 288 * 320 == 45 * 2048);
+constexpr unsigned panels = 128 / sum_panels::rows;
+static_assert((panels == 4 || panels == 8) && sum_panels::stamp(panels - 1) == 11);
+static_assert(sum_panels::mark(128) + panels <= 48 && sum_panels::credit(panels - 1) == 0);
+uint64_t expert(uint32_t g) { return (1ull << 36) + (317 * g % 512) * 96 * 896; }
+
+struct State {
+    uint32_t used[3]{}, pushed[3]{}, reserved[3]{}, live[3][3]{}, issued[3][3]{};
+    uint32_t tag = 0, next = 1;
+    struct Packet { uint32_t cb, group, offset; };
+    std::vector<Packet> pending[5];
+    void pop() {
+        const auto g = used[next]++;
+        assert(g < pushed[next] && live[next][g % 3] == g + 1);
+        live[next][g % 3] = 0;
+        next = 3 - next;
+    }
+} s;
+
+void reset_noc_trid_barrier_counter(int, int) { assert(!s.tag); }
+void noc_async_read_set_trid(uint32_t tag) { assert(tag <= 4); s.tag = tag; }
+void cb_reserve_back(uint32_t cb, uint32_t n) {
+    assert(n == 96 * (s.reserved[cb] + 1) && n <= 192);
+    while (s.pushed[cb] - s.used[cb] + n / 96 > 3) s.pop();
+    s.reserved[cb]++;
+}
+uint32_t get_write_ptr(uint32_t cb) {
+    assert(s.reserved[cb]);
+    return base[cb] + (s.pushed[cb] % 3) * 96 * tile[cb];
+}
+void noc_async_read_one_packet(uint64_t src, uint32_t dst, uint32_t bytes) {
+    auto cb = dst >= base[2] ? 2u : 1u;
+    assert(s.reserved[cb]);
+    auto g = s.pushed[cb] + s.reserved[cb] - 1;
+    auto &off = s.issued[cb][g % 3];
+    assert(off < 96 && bytes == 8 * tile[cb] && !s.live[cb][g % 3]);
+    assert(s.tag == cb + (NEMO_COMPACT_DMA == 2 ? 2 * (g % 2) : 0));
+    assert(src == expert(g) + (cb == 2 ? 96 * 576 : 0) + off * tile[cb]);
+    assert(dst == base[cb] + (96 * (g % 3) + off) * tile[cb]);
+    s.pending[s.tag].push_back({cb, g, off});
+    off += 8;
+}
+void noc_async_read_barrier_with_trid(uint32_t tag) {
+    auto &q = s.pending[tag];
+    while (!q.empty()) {
+        const auto pkt = q.back();
+        q.pop_back();
+        assert(s.reserved[pkt.cb] && pkt.group == s.pushed[pkt.cb]);
+        if (!pkt.offset) s.live[pkt.cb][pkt.group % 3] = pkt.group + 1;
+    }
+}
+void noc_async_read_barrier() {
+    for (uint32_t tag = 1; tag <= 4; ++tag) noc_async_read_barrier_with_trid(tag);
+}
+void cb_push_back(uint32_t cb, uint32_t n) {
+    const auto g = s.pushed[cb]++;
+    assert(n == 96 && s.reserved[cb] && s.live[cb][g % 3] == g + 1);
+    assert(s.issued[cb][g % 3] == 96);
+    for (auto& q : s.pending) for (auto pkt : q) assert(pkt.cb != cb || pkt.group != g);
+    s.issued[cb][g % 3] = 0;
+    --s.reserved[cb];
+}
+struct Waits { void charge(int) {} };
+#include "plane_dma.hpp"
+
+int main() {
+    Waits waits;
+    for (uint32_t n = 0; n <= 179; ++n) {
+        for (uint32_t eager = 0; eager <= 2; ++eager) {
+            s = {};
+            plane_dma::start();
+            for (uint32_t g = 0; g < n; ++g) {
+                plane_dma::submit(g, expert(g), true, waits);
+                for (uint32_t i = 0; i < eager && s.pushed[s.next] > s.used[s.next]; ++i) s.pop();
+            }
+            plane_dma::finish(n, waits);
+            assert(!s.tag && !s.reserved[1] && !s.reserved[2] && s.pushed[1] == n && s.pushed[2] == n);
+            while (s.used[2] < n) s.pop();
+            assert(s.used[1] == n);
+        }
+    }
+}
+"""
+
+
+def dma():
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = str(Path(tmp) / "verify")
+        for mode in (1, 2):
+            flags = [
+                "-std=c++17",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-pie",
+                "-no-pie",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-DMOE_PACKET_TILES=4",
+                "-DNEMO_PLANE_ISSUE=2",
+                f"-DNEMO_QUARTER_SUM={mode + 1}",
+                f"-DNEMO_COMPACT_DMA={mode}",
+            ]
+            subprocess.run(
+                ["g++", *flags, "-I", str(HERE), "-x", "c++", "-", "-o", binary],
+                input=DRIVER,
+                text=True,
+                check=True,
+                env=dict(os.environ, TMPDIR=tmp),
+            )
+            subprocess.run([binary], check=True)
+
+
+def panels(seed):
+    rng = Random(seed)
+    counts = [0] * 512
+    records = []
+    latest = {}
+    for row in range(128):
+        for expert in rng.sample(range((10, 32, 128, 512)[seed % 4]), 10):
+            if not counts[expert] % 32:
+                records.append([])
+                latest[expert] = records[-1]
+            latest[expert].append(row)
+            counts[expert] += 1
+    for end in range(16, 129, 16):
+        mark = sum(group[0] < end for group in records)
+        assert sum(row < end for group in records[:mark] for row in group) == 10 * end
+        assert all(len(group) <= 32 for group in records)
+    # Four independent arrival counters per helper. A local row gives
+    # one completion and every other rank sends two packets for it.
+    for window in (32, 64):
+        events = [(r, rank, pkt) for r in range(128) for rank in range(4) for pkt in range(1 if rank == 0 else 2)]
+        rng.shuffle(events)
+        seen, slots = set(), {}
+        for row, rank, pkt in events:
+            helper = row % 16
+            offset = row // 16 * 32768 + rank * 8192 + pkt * 4096
+            for at in range(offset, offset + (4096 if rank else 8192), 4096):
+                assert at < 262144 and (helper, at) not in seen
+                seen.add((helper, at))
+            key = helper, row // window
+            slots[key] = slots.get(key, 0) + 1
+        assert len(seen) == 16 * 64
+        assert slots == {(lane, p): window // 16 * 7 for lane in range(16) for p in range(128 // window)}
+
+
+def fences():
+    # W2 -> weighted sum uses four bytes. The eight sum workers
+    # release each pull through one of eight independent nibbles.
+    for fields, bits, senders in ((4, 8, 24), (8, 4, 8)):
+        step = [1 << (bits * i) for i in reversed(range(fields))]
+        for last in range(fields):
+            threshold = senders * sum(step[: last + 1])
+            for late in range(last + 1):
+                assert senders * sum(step) - step[late] < threshold
+        assert senders * sum(step) < 2**32
+
+
+if __name__ == "__main__":
+    fences()
+    dma()
+    for seed in range(64):
+        panels(seed)
+    print("Three-slot queues passed all lengths 0–179 and 64 routing and arrival schedules")

@@ -423,3 +423,65 @@ For 28-layer comparisons set `split_expand=1` for immediate or
 reader schedule, optionally adding `norm_prefix=64`.
 Engineering estimate 0.24–0.35 h, host implementation and checks
 0.14 h, device estimate 0.03 h.
+
+## T128 releases and compact plane queues
+
+Job 1797643178 measured 35.599 ms on 28 expert layers at 149 KiB
+with `full64_late2`. It beat `full64_one` by 10.2 µs per layer and
+`gate64_late2` by 17.7 µs. Keep both input mixes in parallel,
+64-row input panels, 56/56/16 gate releases, planner 4, lagged W1
+gathers, PACK activation and explicit late2 with restoration.
+
+In job 1797642538, L5/L27 finished the last scatter at 1437/813 µs
+and the final residual at 1590/960 µs. The last weighted sum followed
+scatter by 35 µs. The first 64-row TP receipt followed its sum by
+55–58 µs. Across 28 sets of first-128 FP32 router IDs, the last 32
+rows require 4–11 additional groups per lane, mean 6.75 groups,
+or about 65 µs at the observed 9.7 µs/group. The last 16 rows
+require 3.5 extra groups on average.
+
+Replay each scatter at the group watermark times 9.7 µs, allowing
+1 µs per additional release. The sum, TP and final stages start
+after their input and the prior release have finished. Model their
+durations as `3 + 0.5 × rows`, `4 + 0.8125 × rows` and
+`7 + 0.825 × rows` µs. At 64 rows they sum to 150.8 µs. The replay
+projects 39 µs for 32-row sums, 65 µs for 32-row sums and receives,
+and 82 µs for 16-row sums with 32-row receives. A 75 µs gain per
+layer would save 2.1 ms on a 128-row prompt.
+
+Each expert group reads 16 × 96 × 896 B across eight banks. The
+228.68 groups per layer cost 614.7 µs at 512 GB/s. Measured cadence
+times 76.5 groups on the longest lane gives 742 µs. Closing 20%
+of that difference would save another 25 µs per layer. All settings
+retain the 24 or 32 K tiles in order and the high plane before the low.
+
+* `sum32` sets `tail=1` for four sums. `quarter` sets `tail=2`
+  for four independent TP arrivals too. Each helper receives two
+  consecutive local rows, covering 32 across 16 workers. Counters
+  0–3 each cover a single generation and all four rank payloads.
+* `quarter-pack` sets `tail=3` to pack shared results into triplets
+  and use the existing pairwise sum and residual gain functions.
+  `tail16` sets `tail=4` to start each link after just 16 summed
+  rows, exactly eight on each link. The eight nibbles of semaphore
+  0 on each pull worker count eight sum workers apiece. The helper
+  release still covers a complete 32-row expansion.
+* `third` sets `dma=1` to fit three 96-tile weights per plane.
+  CB26 and CB3 use their own cursors for a single 72- and 30-page
+  projection in 81 and 45 pages. `deep` sets `dma=2` and issues the
+  next read on each plane before publishing the previous one.
+  A cumulative reservation protects both unpublished slots, even
+  at wrap. The third slot can always drain because it has already
+  been published. Four alternating transaction IDs separate both
+  planes of both groups. The profiled peak is 691,072 B.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_short.py` for both DMA
+loops under ASan and UBSan, all lane lengths 0–179, credit fields,
+route watermarks and shuffled TP arrivals. Scratch tests ran the C++
+planner on all 28 FP32 route sets with mocked NoC, checked both
+pull loops and counted every high and low dot on 179 groups. The
+232 earlier descriptor cases were unchanged. Engineering estimate
+0.20–0.30 h, host implementation and checks 0.18 h, device estimate
+0.03 h. Use the T128 payload above with
+`--short-pipeline full64-late2 sum32 quarter quarter-pack tail16 third deep quarter-third quarter-deep packed-third packed-deep tail16-third tail16-deep`.
+For paired full-model comparisons add the same `tail` and `dma`
+options to `full64_late2` in `Prompt.short_reads`.

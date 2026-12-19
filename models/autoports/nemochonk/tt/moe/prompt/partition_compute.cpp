@@ -47,6 +47,12 @@ void kernel_main() {
     }
 #endif
     constexpr uint32_t k = get_compile_time_arg_val(0);
+#ifdef NEMO_COMPACT_DMA
+    static_assert(get_compile_time_arg_val(2) == 128 && MOE_GROUP == 32);
+    constexpr uint32_t high_pages = 96;
+#elif defined(NEMO_DUAL_EXPERT)
+    constexpr uint32_t high_pages = 128;
+#endif
     constexpr uint32_t y = k == 24 ? 16 : 17, cols = 96 / k;
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, y);
 #ifdef MOE_PAYLOAD
@@ -142,7 +148,7 @@ void kernel_main() {
         cb_wait_front(x, k);
 #ifdef NEMO_DUAL_EXPERT
         static_assert(NEMO_INPUT_GROUPS && !MOE_BLOCK && !MOE_PAIRS && !stream_columns && MOE_GROUP == 32);
-        cb_wait_front(1, 128);
+        cb_wait_front(1, high_pages);
 #else
         if constexpr (!stream_columns) {
             cb_wait_front(1, 96);
@@ -182,7 +188,7 @@ void kernel_main() {
 #ifdef NEMO_DUAL_EXPERT
         // Retain the high products in DST across the source change. All
         // low products contribute before activation or BF16 packing.
-        cb_pop_front(1, 128);
+        cb_pop_front(1, high_pages);
         cb_wait_front(2, 96);
 #ifdef NEMO_FAST_DUAL
         // Transposed matmul routes the weight operand through srcA.

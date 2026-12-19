@@ -13,6 +13,12 @@ constexpr uint32_t high_tiles = coalesce ? 24 : 2 * MOE_PACKET_TILES;
 constexpr uint32_t low_tiles = coalesce ? 48 : 2 * MOE_PACKET_TILES;
 static_assert(96 % high_tiles == 0 && high_tiles * 576 <= 16384);
 static_assert(96 % low_tiles == 0 && low_tiles * 320 <= 16384);
+#ifdef NEMO_COMPACT_DMA
+static_assert(NEMO_PLANE_ISSUE == 2 && (NEMO_COMPACT_DMA == 1 || NEMO_COMPACT_DMA == 2));
+constexpr uint32_t high_pages = 96;
+#else
+constexpr uint32_t high_pages = 128;
+#endif
 
 inline void start() {
     if constexpr (overlap) {
@@ -20,9 +26,41 @@ inline void start() {
     }
 }
 
+#if NEMO_COMPACT_DMA == 2
+// The previous group is in flight and unpublished. Reserve both it
+// and this group before issuing one slot beyond the current write
+// pointer. Three slots suffice because g-2 has already been published.
+template <uint32_t cb, uint32_t tile, typename Stalls>
+inline void queue(uint32_t group, uint64_t src, Stalls& waits) {
+    static_assert(cb == 1 || cb == 2);
+    constexpr uint32_t span = 96 * tile;
+    const auto tag = cb + 2 * (group & 1);
+    cb_reserve_back(cb, group ? 192 : 96);
+    const auto head = get_write_ptr(cb);
+    const auto dst = group == 0 ? head : (group % 3 ? head + span : head - 2 * span);
+    waits.charge(0);
+    noc_async_read_set_trid(tag);
+    for (uint32_t t = 0; t < 96; t += high_tiles) {
+        noc_async_read_one_packet(src + t * tile, dst + t * tile, high_tiles * tile);
+    }
+    waits.charge(1);
+    if (group) {
+        noc_async_read_barrier_with_trid(cb + 2 * ((group - 1) & 1));
+        cb_push_back(cb, 96);
+    }
+    waits.charge(2);
+}
+#endif
+
 template <typename Stalls>
 inline void submit(uint32_t group, uint64_t src, bool fetch, Stalls& waits) {
-    cb_reserve_back(1, 128);
+#if NEMO_COMPACT_DMA == 2
+    // T128 has no plane reuse. Both queues advance in group order.
+    (void)fetch;
+    queue<1, 576>(group, src, waits);
+    queue<2, 320>(group, src + 96 * 576, waits);
+#else
+    cb_reserve_back(1, high_pages);
     if constexpr (!overlap) {
         cb_reserve_back(2, 96);
     }
@@ -56,13 +94,14 @@ inline void submit(uint32_t group, uint64_t src, bool fetch, Stalls& waits) {
     waits.charge(1);
     if constexpr (overlap) {
         noc_async_read_barrier_with_trid(1);
-        cb_push_back(1, 128);
+        cb_push_back(1, high_pages);
     } else {
         noc_async_read_barrier();
-        cb_push_back(1, 128);
+        cb_push_back(1, high_pages);
         cb_push_back(2, 96);
     }
     waits.charge(2);
+#endif
 }
 
 template <typename Stalls>
@@ -71,6 +110,9 @@ inline void finish(uint32_t groups, Stalls& waits) {
         noc_async_read_set_trid(0);
         noc_async_read_barrier();
         if (groups) {
+#if NEMO_COMPACT_DMA == 2
+            cb_push_back(1, high_pages);
+#endif
             cb_push_back(2, 96);
         }
         waits.charge(2);

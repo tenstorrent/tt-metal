@@ -224,7 +224,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 print("W1 placement", [(c.x, c.y) for i, c in enumerate(up) if i % 4 < 3])
                 print("W2 placement", [(c.x, c.y) for c in down])
                 for lane in range(3):
-                    lane_times = times[8 + lane : 32 : 3, 8 : 8 + min(16, (n + 127) // 128)]
+                    samples = 4 if n == 128 and prompt.window == 32 else min(16, (n + 127) // 128)
+                    lane_times = times[8 + lane : 32 : 3, 8 : 8 + samples]
                     if Prompt.profile_stalls:
                         for start, label in [(32, "W1"), (8, "W2")]:
                             data = ticks[:, start + lane : start + 24 : 3, 24:31].float()
@@ -267,6 +268,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             # final one can release the sum, so reduce before taking the
             # median across ranks. Line 3 is just one representative.
             interval = 256 if n > 2048 else 128
+            if n == 128 and prompt.window == 32:
+                interval = 32
             panels = (n + interval - 1) // interval
             scatter = rank_times[:, 8:32, 8 : 8 + panels].amax(1)
             if prompt.fourth_start:

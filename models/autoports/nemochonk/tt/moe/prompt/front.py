@@ -201,6 +201,7 @@ class Prompt:
         self.short_lag = self.short_pack = False
         self.short_panel = 0
         self.short_gate = False
+        self.short_tail = self.short_dma = 0
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -219,6 +220,8 @@ class Prompt:
                 "panel",
                 "gate",
                 "channel",
+                "tail",
+                "dma",
             }
             if "channel" in self.short_reads:
                 assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
@@ -235,6 +238,19 @@ class Prompt:
                 assert self.l1 and self.partitioned and not (self.diagonals or self.gate_readers or self.early_shared)
             if self.short_reads.get("parallel_input"):
                 self.paired_shared, self.stage_mix = 2, 6
+            self.short_tail = self.short_reads.get("tail", 0)
+            self.short_dma = self.short_reads.get("dma", 0)
+            if self.short_tail or self.short_dma:
+                assert self.short_tail in (0, 1, 2, 3, 4) and self.short_dma in (0, 1, 2)
+                assert self.short_lag and self.short_pack and self.short_panel == 64 and self.short_gate
+                assert self.expert_channel == "late2" and self.plane_issue == 2 and self.paired_shared == 2
+                assert self.stage_mix == 6 and self.precise_read and self.precise_stat
+                assert not (self.stage_shared or self.sum_ahead or self.sum_triplets or self.pair_tail)
+                assert self.publish_rows == 1 and self.pull_rows == 8 and not self.expand_rows
+                if self.short_tail >= 2:
+                    self.window = 32
+                if self.short_tail >= 3:
+                    self.packed_shared = True
         if self.plane_issue:
             assert self.plane_issue in (1, 2, 3) and rows in (128, 4096)
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.packet_tiles == 4
@@ -725,7 +741,7 @@ class Prompt:
             # Their private CB18 and CB19 remain in place.
             assert self.overlap_sum and self.stream_tail and not shortcut
             sizes = [(i, count) for i, count in sizes if i not in (18, 19)]
-        if self.combine_gains:
+        if self.combine_gains or self.short_tail >= 3:
             ks[1].defines = [*ks[1].defines, ("NEMO_PROMPT_GAINS", "1")]
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         if self.precise_stat:
@@ -791,7 +807,10 @@ class Prompt:
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan])
         # Distinct arrival counters protect overlapping receive slots.
         window = self.window if self.panels else 256
-        assert window in (64, 128, 256)
+        if self.short_tail >= 2:
+            assert window == 32 and self.rows == 128 and self.h == 16 and self.links == 2
+        else:
+            assert window in (64, 128, 256)
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
@@ -960,7 +979,7 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_GATE_PANELS", "1")]
         tail = self.stream_tail and self.panels
         if tail:
-            if window == 64:
+            if window == 64 or self.short_tail >= 2:
                 assert self.half_sum and self.overlap_sum and self.partitioned and not self.pair_tail
             else:
                 assert window == 128
@@ -987,6 +1006,9 @@ class Prompt:
                 for k in ks:
                     if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
                         k.defines = [*k.defines, ("NEMO_HALF_SUM", "1")]
+                        if self.short_tail:
+                            release = {1: "1", 2: "2", 3: "2", 4: "3"}[self.short_tail]
+                            k.defines = [*k.defines, ("NEMO_QUARTER_SUM", release)]
         if self.rows == 128 and self.fourth_start:
             assert self.short_fourth == self.fourth_start and self.paired_shared == 2 and len(self.spares) == 16
             assert not (self.stage_shared or self.early_shared or self.half_credit)

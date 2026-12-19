@@ -2,12 +2,19 @@
 #pragma once
 // Record timestamps at equal intervals for both readiness granularities.
 namespace sum_panels {
-#if defined(NEMO_HALF_SUM) || defined(NEMO_SUM_SUBPANELS)
+#ifdef NEMO_QUARTER_SUM
+// The T128 header has space for four or eight marks. Each link
+// pulls eight rows per burst, so no burst crosses a release.
+constexpr uint32_t rows = NEMO_QUARTER_SUM == 3 ? 16 : 32;
+static_assert(128 / rows <= 8);
+#elif defined(NEMO_HALF_SUM) || defined(NEMO_SUM_SUBPANELS)
 constexpr uint32_t rows = 64;
 #else
 constexpr uint32_t rows = 128;
 #endif
-#ifdef NEMO_MOE_LARGE
+#if NEMO_QUARTER_SUM >= 2
+constexpr uint32_t stamp(uint32_t p) { return 8 + p / (32 / rows); }
+#elif defined(NEMO_MOE_LARGE)
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (256 / rows); }
 #else
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (128 / rows); }
@@ -25,7 +32,7 @@ constexpr uint32_t extra = 128, counters = 16;
 constexpr uint32_t credit(uint32_t p) { return p / 8 + (p >= 32 ? 4 : 0); }
 static_assert(credit(31) == 3 && credit(32) == 8 && credit(63) == 11);
 #else
-constexpr uint32_t mark(uint32_t n) { return 1; }
+constexpr uint32_t mark(uint32_t) { return 1; }
 constexpr uint32_t extra = 0, counters = 8;
 constexpr uint32_t credit(uint32_t p) { return p / 8; }
 #endif
