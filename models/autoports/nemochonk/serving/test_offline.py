@@ -61,6 +61,14 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                ordered = mode in ("ordered_adjacent", "ordered_rolling_adjacent")
+                self.assertEqual(getattr(stage, "source_order", False), ordered)
+                self.assertEqual(getattr(stage, "fused_window", False), ordered)
+                if ordered:
+                    mode = {
+                        "ordered_adjacent": "skew_team_adjacent",
+                        "ordered_rolling_adjacent": "skew_rolling_adjacent",
+                    }[mode]
                 rolling = mode in ("rolling_adjacent", "skew_rolling_adjacent")
                 self.assertEqual(getattr(stage, "rolling_tail", 0), 16 if rolling else 0)
                 if rolling:

@@ -1,4 +1,4 @@
-Current item: Audit B16 expert timing, validate complete session scorer and compare long rank pilots | Started 2026-12-19T10:03:15Z | Next: Check the altered GDP and attention overlap in a real prompt | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
+Current item: Combine ordered candidate selection with projection overlap at long context | Started 2026-12-19T10:06:13Z | Next: Evaluate B1 projection replicas in full prompt traces | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2318,3 +2318,9 @@ FP32 agent_33811 replay, .974 h vs 1.15 h estimate. Every one of 512 × 262144 l
 A dedicated report_sessions.py for the three supplementary tool continuations plus the original three fixed teachers verifies logged metrics against logits in 128-token position buckets. Enforce all prompt and teacher IDs, mask counts, expected position spans, actual prefix restoration, bitwise cold comparisons and the same .003/.010/97% limits (96% long). The standard 512-position report stays unchanged. 1797673408 independent recomputation failed agent_33811, tool-control, stagger-0, matching the original analysis. .007 h CPU and .024 h development against .05 h estimate.
 
 1797674388 (.0483 h) batch 16 C32768, eight-step samples, three trials. Baseline feedback 19.8837 and 19.9196 ms. Selection only 19.5244. Priming only 19.7797. Both 19.5101 (68.42%), .392 ms improvement vs .3–.45 estimated. Eight DSA→E pairs contribute .1164 ms, twenty GDP→E .2734 ms. Forward marked expert improvement .3602 ms. Confirm on longer unmarked samples, because the feedback floor varies with selected expert count and this job uses a 13.3488 ms floor.
+
+#### 10:06 UTC • Ordered long attention and staged pilot keys
+
+28204bcd46c 391 + 8 tests. Rechecking 1797673408 through the committed report_sessions.py returned 1 for the same three failures. 1797674562 (.0389 h) eight captured P811008 layers exact against single-reader selection. Relative to 1797652907, direct span +.336 µs/query and selector +.322 µs/query saved on all eight, shared −.015 and through +.298. Host lost 1.019 µs/query on all eight. Check full-window paired measurements and rolling projections before accepting. Estimated .16 h device.
+
+Enable the already tested ordered cutoff and fused selection together with skewed relay on the million path only by explicit option. Estimate .04 h integration plus .04 h for first paired device test. 1797674034 projects 2.11 s for ordering alone. Measure the effect of alternating projection workspaces in this configuration and check the combined outputs, ordered IDs and caches.

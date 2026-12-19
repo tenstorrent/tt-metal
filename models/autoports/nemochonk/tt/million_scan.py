@@ -25,6 +25,8 @@ EXTRA = {
     "pilot": (True, False),
     "paired_adjacent": (False, True),
     "rolling_adjacent": (False, True),
+    "ordered_adjacent": (False, True),
+    "ordered_rolling_adjacent": (False, True),
     "skew_rolling_adjacent": (False, True),
     "pilot_adjacent": (True, True),
     "team_adjacent": (False, True),
@@ -52,6 +54,11 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode in ("ordered_adjacent", "ordered_rolling_adjacent"):
+        # The paired source-order path requires the team cutoff and
+        # ranked window. Leave the full chronological fallback in place.
+        stage.source_order = stage.fused_window = True
+        mode = "skew_team_adjacent" if mode == "ordered_adjacent" else "skew_rolling_adjacent"
     if mode in ("rolling_adjacent", "skew_rolling_adjacent"):
         # Only full T4096 chunks use the two alternating buffers. Partial
         # buckets retain the ordinary adjacent window schedule.
