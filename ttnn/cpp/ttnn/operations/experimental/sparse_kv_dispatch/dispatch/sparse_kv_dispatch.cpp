@@ -14,7 +14,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const std::optional<Tensor>& rank_table,
+    const Tensor& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,
@@ -34,10 +34,7 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program,
-    const std::optional<Tensor>& chunk_start_tensor,
-    uint32_t active_from,
-    bool natural_landing) {
+    bool single_program) {
     return ttnn::prim::sparse_kv_dispatch(
         input_tensor,
         output_tensor,
@@ -62,10 +59,7 @@ Tensor sparse_kv_dispatch(
         replay,
         replay_buffer,
         replay_generation,
-        single_program,
-        chunk_start_tensor,
-        active_from,
-        natural_landing);
+        single_program);
 }
 
 bool is_sparse_kv_dispatch_supported(

@@ -876,7 +876,16 @@ class Model:
             )
             n = self.nqkv // self.tp
             reshape(ctx, s("x.reshape([1, 1, batch_size, -1]),"), [B, n], [1, 1, B, n], count=lc)
-            qh = {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"}
+
+            # nlp_create_qkv_heads_decode's default output: HEIGHT shards [round_up(heads, 32), head_dim], one per
+            # batch row (nlp_create_qkv_heads_decode_device_operation.cpp compute_output_specs)
+            def qhm(t):
+                return {
+                    "layout": "HEIGHT_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"shape": [p32(t[2]), t[3]], "cores": t[1]},
+                }
+
             q, k = [1, B, p32(self.Hl), hd], [1, B, self.KVl, hd]
             op(
                 ctx,
@@ -884,7 +893,7 @@ class Model:
                 s("q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode("),
                 [T([1, 1, B, n])],
                 {"num_heads": lit(self.Hl), "num_kv_heads": lit(self.KVl)},
-                [T(q, m=qh), T(k, m=qh), T(k, m=qh)],
+                [T(q, m=qhm(q)), T(k, m=qhm(k)), T(k, m=qhm(k))],
                 lc,
             )
             if c.get("qk_norm"):
@@ -893,7 +902,7 @@ class Model:
                         ctx,
                         "ttnn.to_memory_config",
                         s("x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)", 2),
-                        [T(t, m=qh), M(DRAM)],
+                        [T(t, m=qhm(t)), M(DRAM)],
                         {},
                         [T(t)],
                         lc,
@@ -910,9 +919,9 @@ class Model:
                         ctx,
                         "ttnn.to_memory_config",
                         s("return ttnn.to_memory_config(x, memory_config)"),
-                        [T(t), M(qh)],
+                        [T(t), M(qhm(t))],
                         {},
-                        [T(t, m=qh)],
+                        [T(t, m=qhm(t))],
                         lc,
                     )
             for t in (q, k):
@@ -920,9 +929,9 @@ class Model:
                     ctx,
                     "ttnn.experimental.rotary_embedding_hf",
                     s("q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)"),
-                    [T(t, m=qh), T([1, B, 1, hd], m=hs), T([1, B, 1, hd], m=hs)],
+                    [T(t, m=qhm(t)), T([1, B, 1, hd], m=hs), T([1, B, 1, hd], m=hs)],
                     {"is_decode_mode": lit(True)},
-                    [T(t, m=qh)],
+                    [T(t, m=qhm(t))],
                     lc,
                 )
             kc = [B, self.KVl, size, hd]
@@ -931,7 +940,7 @@ class Model:
                     ctx,
                     "ttnn.experimental.paged_update_cache",
                     s("ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=self._position)"),
-                    [T(kc), T(k, m=qh)],
+                    [T(kc), T(k, m=qhm(k))],
                     {"update_idxs_tensor": T([B], I32, RM)},
                     [],
                     lc,
@@ -943,7 +952,7 @@ class Model:
                 ctx,
                 "ttnn.transformer.scaled_dot_product_attention_decode",
                 s("x = ttnn.transformer.scaled_dot_product_attention_decode("),
-                [T(q, m=qh), T(kc), T(kc)],
+                [T(q, m=qhm(q)), T(kc), T(kc)],
                 {
                     "cur_pos_tensor": T([B], I32, RM),
                     "attn_mask": T([B, 1, self.Hl, size]) if dbias else None,

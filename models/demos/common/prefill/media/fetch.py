@@ -27,6 +27,17 @@ def image_rows(media_format: ModuleType, hidden: int) -> Callable:
     return decode
 
 
+def media_rows(media_format: ModuleType, hidden: int) -> Callable:
+    """``decode`` for fetch_media: a stored value's rows, an image's or a video segment's (they share the row format),
+    read with the model's ``media_format`` module, whose ``Header.read`` refuses any other kind."""
+
+    def decode(key: bytes, buf) -> np.ndarray:
+        media_format.Header.read(buf)
+        return media_format.embeddings(buf, hidden)
+
+    return decode
+
+
 def _decoded(decode, key: bytes, buf):
     try:
         return decode(key, buf)

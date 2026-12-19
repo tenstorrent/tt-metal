@@ -8,8 +8,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Indexer
+from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig, DeepseekV4Indexer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric_1d_plain_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtCsaIndexer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
@@ -17,7 +16,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
 
 def _config(max_seq_len):
-    return DeepseekV4Config(
+    return AttentionConfig(
         hidden_size=256,
         q_lora_rank=128,
         head_dim=512,
@@ -27,7 +26,6 @@ def _config(max_seq_len):
         max_position_embeddings=max_seq_len,
         num_hidden_layers=1,
         layer_types=["compressed_sparse_attention"],
-        mlp_layer_types=["moe"],
     )
 
 
