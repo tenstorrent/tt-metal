@@ -22,7 +22,7 @@ while QKV runs) with the rows sharing the reads:
     (kv head, slice) on one core (ba_compute_ba3.cpp): each K / V tile is read once and unpacked once for both tiles (no
     partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 chunks per group
     (BA3_G, default 8).
-  - BA_PIPE=1 (with BA_FIXM and BA_LMM): the compute kernel issues group g + 1's scores / exps before group g's P . V,
+  - BA_PIPE (with BA_FIXM): the compute kernel issues group g + 1's scores / exps before group g's P . V,
     so the pack thread's SFPU exps overlap the P . V matmuls (cb_p holds 2 groups); the same results bit for bit.
 """
 
@@ -118,7 +118,7 @@ class BlockAttention:
         assert len(cores) == users * self.cores_needed(n_kv, rows, slices, tq2)
         self.users = users
         # (img_b1att) per-instance kernel settings (verify.py sets it on the batch-1 4-row verify's instance with
-        # DFLASH_B1ATT=1): dict(G=, cap=): the pipelined fixed-reference loop (BA_LMM + BA_FIXM + BA_PIPE + the ba3
+        # DFLASH_B1ATT=1): dict(G=, cap=): the pipelined fixed-reference loop (BA_FIXM + BA_PIPE + the ba3
         # overflow guard) with G chunks per group and cap groups in flight, whatever the global BA_* settings
         self.b1att = None
         # (DFLASH_TREE, set by dflash/verify.py on the 4-row batch-1 verify) row 3's position word may carry bit 30
@@ -219,12 +219,11 @@ class BlockAttention:
         lane_pipe = getattr(
             self, "lane_pipe", False
         )  # (DFLASH_BA_LANE_PIPE: narrow lanes use the FIXM / PIPE base kernel)
-        fixm = os.environ.get("BA_FIXM", "0") == "1" or lane_pipe  # (fixed score reference after group 0: needs BA_LMM)
+        fixm = os.environ.get("BA_FIXM", "0") == "1" or lane_pipe  # (fixed score reference after group 0)
         # (img_ba3) BA_FIXM_GUARD: the ba3 overflow guard (BA3_MARGIN, BA3_NORM) on the base kernel's FIXM / PIPE path
         fixm_guard = os.environ.get("BA_FIXM_GUARD", "0") == "1" or (
             lane_pipe and os.environ.get("DFLASH_BA_LANE_PIPE_GUARD", "1") == "1"
         )
-        lmm = os.environ.get("BA_LMM", "1") == "1"  # (row sum of P as P . ones, with the P . V matmuls)
         # (tq2: always pipelined; img_ba3: the windowed / drafter instances ignore BA_PIPE instead of asserting)
         pipe = (
             (os.environ.get("BA_PIPE", "0") == "1" or lane_pipe) and not self.tq2 and not self.swin and not self.uniform
@@ -232,9 +231,8 @@ class BlockAttention:
         if self.b1att is not None:  # (img_b1att, DFLASH_B1ATT=1)
             assert not self.tq2 and not self.swin and not self.uniform and not self.tt_users and user is None
             cap, G = self.b1att["cap"], self.b1att["G"]
-            fixm = fixm_guard = lmm = pipe = True
-        assert not pipe or (fixm and lmm), "BA_PIPE: needs BA_FIXM and BA_LMM"
-        assert not self.tq2 or lmm, "tq2: needs BA_LMM"
+            fixm = fixm_guard = pipe = True
+        assert not pipe or fixm, "BA_PIPE: needs BA_FIXM"
         # DFLASH_BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
         # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
         # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
@@ -282,8 +280,8 @@ class BlockAttention:
                 cb(cb_k, kv_dtype, kv_tile, 2 * G * cap),
                 cb(cb_v, kv_dtype, kv_tile, 2 * G * cap),
                 cb(
-                    cb_aux, bf16, 2048, (8 if self.swin else 6) + (1 if lmm else 0)
-                ),  # [scaler, NM masks, sink mask, sink, zero]
+                    cb_aux, bf16, 2048, (8 if self.swin else 6) + 1
+                ),  # [scaler, NM masks, sink mask, sink, zero, ones] (the row sum of P as P . ones)
                 cb(cb_scr, bf16, 256 + max(pt_page, 64), 1),
                 cb(cb_qs, bf16, 2048, 2),
                 # 2 groups: the next group's scores while P of this one runs (BA_PIPE, FIXM: group 0's scores only)
@@ -294,7 +292,7 @@ class BlockAttention:
                 cb(cb_send, f32, 4096, partial),
                 cb(cb_recv, f32, 4096, partial * rounds),
                 cb(cb_scr2, bf16, max(64, pos_page), 1),
-                cb(cb_lacc, f32, 4096, 1),
+                cb(cb_lacc, f32, 4096, 1),  # (unused by the kernel; kept so the CB layout in L1 does not move)
                 # the running state, double-buffered (the update pushes before it pops)
                 cb(cb_m, f32, 4096, 2),
                 cb(cb_l, f32, 4096, 2),
@@ -438,8 +436,6 @@ class BlockAttention:
             writer_ct += ttnn.TensorAccessorArgs(q).get_compile_time_args()
         if dyn:
             defines += [("BA_DYN", "1"), ("BA_DYN_N", str(self.users)), ("BA_DYN_CAP", str(dyn_cap))]
-        if lmm:
-            defines.append(("BA_LMM", "1"))
         if self.window:  # one window for all rows
             defines.append(("BA_WINDOW", str(self.window)))
         if self.swin:
@@ -472,7 +468,7 @@ class BlockAttention:
                 defines=[
                     (k, v)
                     for k, v in defines
-                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_LMM", "BA_TREE_TILE")
+                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_TREE_TILE")
                 ]
                 + ([("BA_FIXM", "1")] if fixm else [])
                 + ([("BA_PIPE", "1")] if pipe else [])

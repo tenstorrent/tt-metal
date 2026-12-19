@@ -60,7 +60,6 @@ constexpr uint32_t cb_ab = get_compile_time_arg_val(10);   // merge factors a, b
 constexpr uint32_t cb_out = get_compile_time_arg_val(11);  // BF16 output tiles (root)
 constexpr uint32_t cb_send = get_compile_time_arg_val(12);
 constexpr uint32_t cb_recv = get_compile_time_arg_val(13);
-constexpr uint32_t cb_lacc = get_compile_time_arg_val(14);  // the group's P tiles summed (FP32)
 constexpr uint32_t scale_bits = get_compile_time_arg_val(15);
 constexpr uint32_t M = get_compile_time_arg_val(16);
 constexpr uint32_t G = get_compile_time_arg_val(17);
@@ -76,14 +75,7 @@ constexpr uint32_t NM = 4;  // causal masks (tiles 1, 2), the window's first 2 c
 constexpr uint32_t NM = 2;
 #endif
 constexpr uint32_t mask_sink = NM * Tt + 1, tile_sink = NM * Tt + 2, tile_zero = NM * Tt + 3;  // cb_aux tiles
-#ifdef BA_LMM
-constexpr uint32_t tile_ones = NM * Tt + 4, n_aux_c = NM * Tt + 5;  // (BA_LMM: a BF16 ones tile)
-#else
-constexpr uint32_t n_aux_c = NM * Tt + 4;
-#endif
-#if defined(BA_FIXM) && !defined(BA_LMM)
-#error "BA_FIXM needs BA_LMM (the row sum from the P . V pass)"
-#endif
+constexpr uint32_t tile_ones = NM * Tt + 4, n_aux_c = NM * Tt + 5;  // (a BF16 ones tile: the row sum of P as P . ones)
 #if defined(BA_PIPE) && !defined(BA_FIXM)
 #error "BA_PIPE pipelines the BA_FIXM loop (cb_p sized for 2 groups by the host)"
 #endif
@@ -390,14 +382,10 @@ void kernel_main() {
         if (jb == 0) {
             cb_wait_front(cm, 1);
             cb_reserve_back(cb_p, G + 1);
-#ifndef BA_LMM
-            cb_reserve_back(cb_lacc, 1);
-#endif
         }
         cfg(cb_s, cm, cb_p);
         sub_bcast_cols_init(cb_s, cm);
-        if (jb == 0)
-        {  // (BA_SMAX: qk_block's max runs SFPU inits between the P blocks: init every block)
+        if (jb == 0) {
             exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         }
         const uint32_t nb = jb + 4 < ns ? 4 : ns - jb;
@@ -417,59 +405,11 @@ void kernel_main() {
         for (uint32_t b = 0; b < nb; ++b) {
             pack_tile(b, cb_p);
         }
-#ifndef BA_LMM
-        pack_reconfig_data_format(cb_lacc);
-        uint32_t b0 = 0;
-        if (jb == 0) {
-            pack_tile<true>(0, cb_lacc, 0);  // the group's first tile overwrites, the others accumulate
-            b0 = 1;
-        }
-        if (b0 < nb) {
-            pack_reconfig_l1_acc(1);
-            for (uint32_t b = b0; b < nb; ++b) {
-                pack_tile<true>(b, cb_lacc, 0);
-            }
-            pack_reconfig_l1_acc(0);
-        }
-#endif
         tile_regs_release();
         if (jb + 4 >= ns) {
             cb_push_back(cb_p, G + 1);
-#ifndef BA_LMM
-            cb_push_back(cb_lacc, 1);
-#endif
             cb_pop_front(cb_s, G + 1);
         }
-    };
-    // l' = a l + rowsum P (math: the reduce, a l; pack: the add)
-    auto l_upd = [&](bool first) {
-        cb_wait_front(cb_lacc, 1);
-        cfg(cb_aux, cb_lacc, cl);
-        tile_regs_acquire();
-        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_lacc, cb_aux, cl);
-        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_lacc, cb_aux, 0, 0, 0);
-        reduce_uninit(cb_lacc);
-        if (!first) {
-            cb_wait_front(cl, 1);
-            cb_wait_front(cb_ab, 1);
-            reconfig_data_format(cl, cb_ab);
-            mul_init(cl, cb_ab);
-            mul_tiles(cl, cb_ab, 0, 0, 1);
-        }
-        tile_regs_commit();
-        if (!first) {
-            cb_pop_front(cl, 1);
-        }
-        cb_reserve_back(cl, 1);
-        tile_regs_wait();
-        if (!first) {
-            pk_add(0, 1, 0);
-            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-        }
-        pack_tile(0, cl);
-        tile_regs_release();
-        cb_push_back(cl, 1);
-        cb_pop_front(cb_lacc, 1);
     };
     // O' = a O + sum_j P_j . V_j (FPU only)
     auto pv = [&](uint32_t n, uint32_t ns, bool first) {
@@ -495,12 +435,10 @@ void kernel_main() {
             mul_bcast_cols_init(co, cb_ab);
             mul_tiles_bcast_cols(co, cb_ab, 0, 0, 0);
             mul_tiles_bcast_cols(co, cb_ab, 1, 0, 1);
-#ifdef BA_LMM
             cb_wait_front(cl, 1);
             cfg(cl, cb_ab, cl);
             mul_init(cl, cb_ab);
             mul_tiles(cl, cb_ab, 0, 0, 2);  // a l
-#endif
         }
         cfg(cb_v, cb_p, co);
         matmul_init(cb_p, cb_v, 0);
@@ -508,39 +446,29 @@ void kernel_main() {
             matmul_tiles(cb_p, cb_v, j, 2 * j, 0);
             matmul_tiles(cb_p, cb_v, j, 2 * j + 1, 1);
         }
-#ifdef BA_LMM
         // new l = a l + P . ones (the sink tile included: in the sum, not in O)
         cfg(cb_aux, cb_p, cl);
         matmul_init(cb_p, cb_aux, 0);
         for (uint32_t j = 0; j < ns; ++j) {
             matmul_tiles(cb_p, cb_aux, j, tile_ones, 2);
         }
-#endif
         tile_regs_commit();
         if (!first) {
             cb_pop_front(co, 2);
 #ifndef BA_FIXM
             cb_pop_front(cb_ab, 1);
 #endif
-#ifdef BA_LMM
             cb_pop_front(cl, 1);
-#endif
         }
         cb_reserve_back(co, 2);
-#ifdef BA_LMM
         cb_reserve_back(cl, 1);
-#endif
         tile_regs_wait();
         pack_tile(0, co);
         pack_tile(1, co);
-#ifdef BA_LMM
         pack_tile(2, cl);
-#endif
         tile_regs_release();
         cb_push_back(co, 2);
-#ifdef BA_LMM
         cb_push_back(cl, 1);
-#endif
         cb_pop_front(cb_p, G + 1);
         cb_pop_front(cb_v, 2 * G);
     };
@@ -705,9 +633,6 @@ void kernel_main() {
         if (nxt) {
             mx(group_n(gi + 1), false);
         }
-#ifndef BA_LMM
-        l_upd(gi == 0);
-#endif
         pv(n, ns, gi == 0);
     }
 #endif

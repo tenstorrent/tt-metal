@@ -5,7 +5,7 @@
 // (tile t = block rows 4 t .. 4 t + 3 x query heads 8 g .. 8 g + 7, t = 0, 1) on one core over this slice's chunks:
 // each K / V tile is read from DRAM, and unpacked for QK, once for both tiles (ba_compute.cpp runs one tile per core,
 // the other tile's core copying the leader's K / V over the NOC), and the freed cores take more history slices.
-// The math is BA_FIXM + BA_LMM's, per tile bitwise the same as ba_compute.cpp with those flags:
+// The math is BA_FIXM's, per tile bitwise the same as ba_compute.cpp with that flag:
 //   group 0 (per tile t): S = Qs_t . K^T (+ causal masks, + the sink "chunk" on slice 0), m_t = rowmax S rounded to
 //   BF16 (the fixed reference of every later group), P = exp(S - m_t), O_t = P . V, l_t = P . ones;
 //   group g > 0: S + (mask - m_t) in DST (QK for both tiles: one matmul_block per inner tile d, K unpacked once for
@@ -77,8 +77,8 @@ constexpr uint32_t cb_maskm = get_compile_time_arg_val(19);
 constexpr uint32_t cb_mr = get_compile_time_arg_val(20);
 constexpr uint32_t Tt = 2;  // Q tiles on this core
 static_assert(M == 8, "BA_TQ2: the 8-row block's 2 packed Q tiles");
-#if !defined(BA_LMM) || defined(BA_SWIN) || defined(BA_UNIFORM)
-#error "BA_TQ2: the verify's full-attention layers (BA_LMM; no window, not the drafter)"
+#if defined(BA_SWIN) || defined(BA_UNIFORM)
+#error "BA_TQ2: the verify's full-attention layers (no window, not the drafter)"
 #endif
 constexpr uint32_t NM = 2;                                 // causal masks per tile (aux tiles 1 + NM t + e)
 constexpr uint32_t mask_sink = NM * Tt + 1, tile_sink = NM * Tt + 2, tile_zero = NM * Tt + 3, tile_ones = NM * Tt + 4;

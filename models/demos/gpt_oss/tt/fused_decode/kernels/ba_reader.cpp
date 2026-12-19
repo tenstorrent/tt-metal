@@ -330,11 +330,7 @@ void kernel_main() {
 
     // aux: scaler, causal masks, sink-column mask, sink tile, zero tile
     constexpr uint32_t NMT = NM * TQC;  // the core's mask tiles (tile tq's at 1 + NM tq ..)
-#ifdef BA_LMM
     constexpr uint32_t n_aux = NMT + 5;  // (+ a ones tile: the row sum of P as P . ones)
-#else
-    constexpr uint32_t n_aux = NMT + 4;
-#endif
     cb_reserve_back(cb_aux, n_aux);
     const uint32_t aux = get_write_ptr(cb_aux);
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
@@ -474,14 +470,12 @@ void kernel_main() {
             sc[f * 256 + c] = 0x3F80;
         }
     }
-#ifdef BA_LMM
     {
         volatile tt_l1_ptr uint32_t* on = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(aux + (NMT + 4) * tile);
         for (uint32_t i = 0; i < 512; ++i) {
             on[i] = 0x3F803F80;
         }
     }
-#endif
     cb_push_back(cb_aux, n_aux);
 
     // K / V groups pipelined (up to cap_groups in flight, NOC transaction id 1 + slot), pushed in order as each
