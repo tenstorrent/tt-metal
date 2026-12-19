@@ -80,13 +80,24 @@ def _stub_modules():
 
 
 MODS = ("models.demos.gpt_oss.tt.dflash.vllm", "models.demos.gpt_oss.tt.dflash.vllm_batched")
+# vllm_batched's settings and mixin modules (vllm_batched_*.py): imported afresh with it, on the stubs
+BATCHED_PARTS = tuple(
+    f"{MODS[1]}_{p}" for p in ("config", "build", "b1", "rounds", "steps", "lookup", "prefill", "swr")
+)
+
+
+def _reimport_batched():
+    """vllm_batched imported again with its parts, so their DFLASH_* settings are read again from the environment."""
+    for m in (MODS[1],) + BATCHED_PARTS:
+        sys.modules.pop(m, None)
+    return importlib.import_module(MODS[1])
 
 
 @pytest.fixture
 def dflash(monkeypatch):
     for name, mod in _stub_modules().items():
         monkeypatch.setitem(sys.modules, name, mod)
-    saved = {m: sys.modules.pop(m, None) for m in MODS}
+    saved = {m: sys.modules.pop(m, None) for m in MODS + BATCHED_PARTS}
     vllm = importlib.import_module(MODS[0])
     batched = importlib.import_module(MODS[1])
     yield vllm, batched
@@ -193,7 +204,7 @@ def test_batched_has_no_sampled_ids_capability(dflash, monkeypatch):
     assert not batched.GptOssBatchedDFlashForCausalLM.model_capabilities.get("spec_ids_are_sampled", False)
     # DFLASH_SAMPLE: the rounds' verify ids are the device's draws
     monkeypatch.setenv("DFLASH_SAMPLE", "1")
-    sampled = importlib.reload(batched)
+    sampled = _reimport_batched()
     assert sampled.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
 
 
@@ -215,7 +226,7 @@ def test_batched_sample_rounds_answer_a_sampled_row(dflash, monkeypatch):
     """DFLASH_SAMPLE: the rounds draw a temperature row's tokens; a penalty still runs the plain decode."""
     monkeypatch.setenv("DFLASH_SAMPLE", "1")
     vllm, batched = dflash
-    batched = importlib.reload(batched)
+    batched = _reimport_batched()
     m, _ = _batched((vllm, batched))
     monkeypatch.setattr(
         m,
