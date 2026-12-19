@@ -181,7 +181,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         bf = lambda index, tiles: _cb(index, tiles, ttnn.bfloat16, BF16_TILE, cores)  # noqa: E731
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
         cbs = [bf(CB_X, 2 * cc * n), bf(CB_Y, 2 * cc), bf(CB_RAW, 2), bf(CB_COL, 2 * (n + 1)), f32(CB_PHI, kc * wt),
-               bf(CB_SN, kc), bf(CB_SKEEP, 3 * kc), f32(CB_GP, nq * u), f32(CB_CC, COEF_CONSTS), f32(CB_FIN, 2),
+               bf(CB_SKEEP, 3 * kc), f32(CB_GP, nq * u), f32(CB_CC, COEF_CONSTS), f32(CB_FIN, 2),
                f32(CB_CRS, 2), bf(CB_HP, 2), f32(CB_HR, 2), bf(CB_HPRE, 3), bf(CB_PCOL, 2), bf(CB_OUT2, 2 * n * cc),
                bf(CB_XKEEP, 3 * cc), bf(CB_XSEND, 2 * cc), bf(CB_GX, ct), f32(CB_SS, 1), f32(CB_RB, 1),
                f32(CB_RSOUT, 1), f32(CB_RS, 3), f32(CB_W, 2 * cc), _cb(CB_FLAG, 2, ttnn.uint32, 32, cores),
@@ -196,7 +196,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         for t in outs[:4] + [hc_next]:
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct += [CB_RAW, post_off]
-        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI, CB_SN, CB_OUT2, CB_PART, n, cc, wt, jg, 0, CB_SKEEP, nq,
+        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI, 0, CB_OUT2, CB_PART, n, cc, wt, jg, 0, CB_SKEEP, nq,
                       CB_GP, CB_CC, CB_FIN, CB_CRS, CB_HP, CB_HR, COEF_CONSTS, CB_PCOL, 0, CB_XKEEP, CB_XSEND,
                       CB_GX, ct, CB_SS, CB_RB, CB_RSOUT, f32_bits(inv_dim), f32_bits(eps), CB_RS, CB_W, CB_FLAG,
                       CB_OUTN, rt]  # fmt: skip
