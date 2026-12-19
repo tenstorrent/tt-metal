@@ -20,6 +20,57 @@ constexpr unsigned products = 61;
 #else
 constexpr unsigned products = 53;
 #endif
+#ifdef INK_MOE_FOLD_OVERLAP
+// The last W13 activation frees both product rings. Each W2 packet
+// occupies one complete ring so a new reservation acknowledges the
+// last pair before the vector unit reads it. The second ring holds
+// the current result while PACK accumulates its predecessor.
+struct ProductQueue {
+#ifdef INK_MOE_FOLD_COLUMNS
+    static constexpr unsigned pages = 4;
+#else
+    static constexpr unsigned pages = 2;
+#endif
+    static constexpr unsigned ready = 62;
+    unsigned next = products;
+    unsigned other() const { return products + ready - next; }
+    void begin() const {
+        pack_reconfig_data_format(products);
+        DataflowBuffer(products).reserve_back(pages);
+        DataflowBuffer(ready).reserve_back(pages);
+    }
+    void submit() const {
+        tile_regs_commit();
+        tile_regs_wait();
+        if (next == products) {
+            pack_tile(0, products);
+            pack_tile(1, products);
+        } else {
+            pack_tile(0, ready);
+            pack_tile(1, ready);
+        }
+        tile_regs_release();
+        DataflowBuffer(next).push_back(pages);
+    }
+    uint32_t prior() const {
+        DataflowBuffer previous(other());
+        previous.wait_front(pages);
+        previous.pop_front(pages);
+        previous.reserve_back(pages);
+        return previous.get_write_ptr() << 4;
+    }
+    void advance() { next = other(); }
+    void finish() const {
+        for (unsigned i = 0; i < 2; ++i) {
+            DataflowBuffer free_ring(i ? ready : products);
+            free_ring.push_back(pages);
+            free_ring.wait_front(pages);
+            free_ring.pop_front(pages);
+        }
+    }
+};
+#endif
+
 inline unsigned length(unsigned code) {
 #ifdef INK_MOE_QUADS
     if (code >> 15) {
@@ -386,6 +437,25 @@ inline void emit_activation([[maybe_unused]] unsigned code) {
     scratch.pop_front(8);
 }
 #endif
+#ifdef INK_MOE_FOLD_JOIN
+inline void apply_pair(
+    [[maybe_unused]] const volatile uint32_t* codes,
+    [[maybe_unused]] DataflowBuffer& out,
+    [[maybe_unused]] unsigned slot,
+    [[maybe_unused]] unsigned n,
+    [[maybe_unused]] uint32_t src) {
+#ifdef TRISC_PACK
+    auto* dest = reinterpret_cast<float*>(out.get_write_ptr() << 4);
+    for (unsigned i = 0; i < n; ++i) {
+        const auto code = codes[slot + i];
+        const auto* values = reinterpret_cast<const float*>(src + 4096 * i);
+        for (unsigned t = 0; t < length(code); ++t) {
+            accumulate(values, dest, 16 * row(code, t), t);
+        }
+    }
+#endif
+}
+#endif
 inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     DataflowBuffer meta(50), wt(48), out(16);
 #ifndef INK_MOE_FOLD_ACT
@@ -412,11 +482,27 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     matmul_block_init<true>(60, 48, 0, 1, 1, 3);
 #endif
 #endif
+#ifdef INK_MOE_FOLD_OVERLAP
+#ifndef INK_MOE_FOLD_JOIN
+#error "Delayed W2 capture requires two output slots"
+#endif
+    ProductQueue queue;
+    queue.begin();
+#endif
 #ifdef INK_MOE_FOLD_KEEP
     const unsigned keep = meta.read_tile_value<uint32_t>(0, 35 + wave);
 #endif
+#ifdef INK_MOE_FOLD_JOIN
+    // Obtain the row-code table once on all three TRISCs. PACK may
+    // inspect entries again when retiring the preceding pair.
+    const auto* codes = reinterpret_cast<const volatile uint32_t*>(meta.get_tile_address(0)) + 64 + 8 * wave;
+#endif
     for (unsigned slot = 0; slot < live; ++slot) {
+#ifdef INK_MOE_FOLD_JOIN
+        [[maybe_unused]] const unsigned code = codes[slot];
+#else
         [[maybe_unused]] const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
+#endif
 #ifdef INK_MOE_FOLD_PUSH
         // The first ordered stripes came from direct writes. W2 can
         // consume them while the writer fetches the remaining rows.
@@ -430,9 +516,17 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
         }
 #endif
         wt.wait_front(9);
+#ifdef INK_MOE_FOLD_JOIN
+        const unsigned dst = slot & 1;
+        if (!dst) {
+            tile_regs_acquire();
+        }
+#else
+        constexpr unsigned dst = 0;
         tile_regs_acquire();
+#endif
 #ifdef INK_MOE_FOLD_ACT
-        matmul_block_k<true>(47, 48, slot * 9, 0, 0, 0, 1, 1, 9, 9, 1);
+        matmul_block_k<true>(47, 48, slot * 9, 0, dst, 0, 1, 1, 9, 9, 1);
 #else
 #if defined(INK_MOE_FOLD_LINE) && (defined(INK_MOE_ROWSEND) || defined(INK_MOE_FOLD_FAN))
         constexpr unsigned stride = 128 * INK_MOE_LINE_ROWS;
@@ -443,14 +537,14 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
         // Each projection occupies one half of CB60. Use the whole
         // ring for the final projection of a wave with an odd tail.
         const unsigned pages = (slot + 1 == live && live % 2) ? 24 : 12;
-        product<true, 9, 1, 48>(addr + stride * 9 * slot, code, 0, 0, pages);
+        product<true, 9, 1, 48>(addr + stride * 9 * slot, code, 0, dst, pages);
 #else
             for (unsigned k = 0; k < 9; k += 3) {
 #ifdef INK_MOE_FOLD_LINE
                 const unsigned pages = (slot + 1 == live && live % 2) ? 8 : 4;
-                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0, pages);
+                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, dst, pages);
 #else
-                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0);
+                product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, dst);
 #endif
             }
 #endif
@@ -462,6 +556,21 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
 #else
         wt.pop_front(9);
 #endif
+#ifdef INK_MOE_FOLD_JOIN
+        if (dst || slot + 1 == live) {
+            const unsigned first = slot - dst;
+#ifdef INK_MOE_FOLD_OVERLAP
+            queue.submit();
+            if (first) {
+                apply_pair(codes, out, first - 2, 2, queue.prior());
+            }
+            queue.advance();
+#else
+            apply_pair(codes, out, first, dst + 1, capture<2>());
+            DataflowBuffer(products).pop_front(2);
+#endif
+        }
+#else
         [[maybe_unused]] uint32_t src = capture<1>();
 #ifdef TRISC_PACK
         for (unsigned t = 0; t < length(code); ++t) {
@@ -473,7 +582,13 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
         }
 #endif
         DataflowBuffer(products).pop_front(1);
+#endif
     }
+#ifdef INK_MOE_FOLD_OVERLAP
+    const unsigned last = (live - 1) & ~1u;
+    apply_pair(codes, out, last, live - last, queue.prior());
+    queue.finish();
+#endif
     if (wave + 1 == waves) {
         out.push_back(1);
     }

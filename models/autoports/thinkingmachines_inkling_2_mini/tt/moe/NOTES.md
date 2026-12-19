@@ -156,6 +156,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:49 | Token-balanced spans and ordered prefill controls | 0.08 | 0.08 | 635,280 CPU span checks. All five baseline instruction streams match. |
 | 03:53 | W2 lane layout and double capture | 0.07 | 0.054 | 3b11dc806a passed 384 comparisons. Neither W2 option improved overall time. |
 | 03:57 | Defer W2 result reduction by one triple | 0.08 | 0.07 | Host emulation verified 3,919,560 ordered scatters and both ring lifetimes. Baseline machine words unchanged. |
+| 04:02 | Pair consecutive decoder W2 products | 0.07 | 0.06 | Ordered host checks passed for 1,320,547 additions under both schedules. Ordinary narrow and wide instruction streams unchanged. |
 
 ### Device results on 8f3296e606b
 
@@ -1017,3 +1018,9 @@ The 2048-row PACK counters on the worker with the most total ticks measured 2.84
 The ordinary 2048-row measurements leave about 2.16 ms outside the measured 2.85 ms reduction on the busiest PACK worker, subject to variation in the final worker. The matrix floor is 1.81 ms. The optional lagged probe alternates two complete product rings. PACK queues the current result and releases DEST before reducing the preceding pair. A full-ring reservation still waits for the previous UNPACK acknowledgement before PACK touches its data. The last product drains before output publication. All scatters run on the same processor in their original block, token and column order.
 
 The paired-column path carries four pages through both rings, with only two outputs required by W2. The ordinary path uses two pages. A host emulation of the actual queue methods checked all block counts from zero through 480 for each size and verified 1,959,780 column scatters in each case. No extra memory is required. Target 0.6–1.0 ms saved per 2048-token visit.
+
+### Two decoder products per capture
+
+The FOLD_JOIN diagnostic keeps consecutive W2 outputs in separate FP32 destinations until they can be packed as a pair. The last odd product uses only the first result. The optional FOLD_OVERLAP uses the same alternating ring protocol as prefill. CB53 and CB62 are both two-page FP32 buffers. The W13 restore has consumed the last CB62 tile before the down projection starts. Every wave drains its final W2 result before W13 starts again. All three processors obtain one common row table address at the start of each wave. PACK then reads the corresponding row codes directly during reduction.
+
+With eight live slots the original schedule issues eight captures and the new one issues four. Saving even 250 cycles per eliminated acknowledgement would recover 0.74 µs per wave. Target 1–3 µs with the reduction overlap. The matrix floor remains 72 tile products or 3.41 µs per W2 wave. A CPU emulation executed the actual queue and scatter control flow for every occupied slot count 1–128 across 80 random trials each. The direct and delayed paths matched all 1,320,547 expected additions per mode, including the tail and W2 retention controls. Rechecking the shared prefill queue maintained the same 3,919,560 ordered scatters. Disabling the experiments retained the five compiled instruction streams for both shapes.

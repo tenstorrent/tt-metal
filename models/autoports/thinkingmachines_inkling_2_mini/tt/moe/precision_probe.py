@@ -317,6 +317,12 @@ def main():
             if not args.fold or not need.issubset(flags) or unsafe.intersection(flags):
                 ap.error("Repeated expert weights require the ordinary grouped row-send path")
             allowed.update({"FOLD_KEEP", "FOLD_MATES"})
+        if "FOLD_JOIN" in flags:
+            if not args.fold or "FOLD_PAIR" not in flags or "PUSH" in flags:
+                ap.error("FOLD_JOIN needs complete folded waves")
+            allowed.update({"FOLD_JOIN", "FOLD_OVERLAP"})
+        if "FOLD_OVERLAP" in flags and "FOLD_JOIN" not in flags:
+            ap.error("FOLD_OVERLAP requires FOLD_JOIN")
         if "FOLD_BLEND" in flags and "FOLD_BOTH" not in flags:
             ap.error("FOLD_BLEND requires FOLD_BOTH")
         if "FOLD_SHORT" in flags:
@@ -412,6 +418,8 @@ def main():
                 "FOLD_ROLL",
                 "FOLD_BOTH",
                 "FOLD_BLEND",
+                "FOLD_JOIN",
+                "FOLD_OVERLAP",
                 "FOLD_KEEP",
                 "FOLD_MATES",
                 "FOLD_LINE",

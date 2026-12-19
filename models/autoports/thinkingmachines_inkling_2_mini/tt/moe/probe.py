@@ -97,6 +97,10 @@ def program(
         }
         if not early or not need.issubset(diagnostic) or incompatible.intersection(diagnostic):
             raise ValueError("Repeated weights require early grouped row sends and ordinary W2 stripes")
+    if "FOLD_JOIN" in diagnostic and (not {"FOLD", "FOLD_PAIR"}.issubset(diagnostic) or "PUSH" in diagnostic):
+        raise ValueError("Dual output slots require complete folded waves")
+    if "FOLD_OVERLAP" in diagnostic and "FOLD_JOIN" not in diagnostic:
+        raise ValueError("Alternating ring capture needs dual down slots")
     if "FOLD_BLEND" in diagnostic and "FOLD_BOTH" not in diagnostic:
         raise ValueError("Blended rows need shared gate and up streams")
     if "FOLD_BOTH" in diagnostic and (
