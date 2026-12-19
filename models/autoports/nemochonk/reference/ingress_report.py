@@ -31,9 +31,19 @@ def rows(reference, measured, positions):
     return kl, p.argmax(-1), q.argmax(-1)
 
 
-def expert_report(ckpt, source, routes, positions):
-    if list(routes) != positions:
+def capture_order(routes, positions):
+    # The replay emits observations as the tokens arrive. The hidden
+    # states and KLs use decreasing divergence order instead.
+    if list(routes) != sorted(positions):
+        raise ValueError("Expected one chronological capture per observed position")
+    ordered = {p: routes[p] for p in positions}
+    if list(ordered) != positions:
         raise ValueError("Expert capture was reordered")
+    return ordered
+
+
+def expert_report(ckpt, source, routes, positions):
+    routes = capture_order(routes, positions)
     per_row = [dict(layers=[], changes=[0, 0, 0], first_margin=None) for _ in positions]
     layers = 0
     for file in sorted(source.glob("layer_*.pt")):

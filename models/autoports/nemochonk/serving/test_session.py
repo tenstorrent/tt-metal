@@ -38,6 +38,17 @@ class TestTeacherSession(unittest.TestCase):
         with self.assertRaises(ValueError):
             largest(ref, test, torch.zeros_like(mask), 2)
 
+    def test_capture_order(self):
+        from ..reference.ingress_report import capture_order
+
+        routes = {2: 22, 4: 44, 9: 99}
+        self.assertEqual(list(capture_order(routes, [4, 9, 2]).items()), [(4, 44), (9, 99), (2, 22)])
+        for bad in ([4, 4, 9, 2], [4, 9], [9, 2, 3], [9, 4, 2, 12]):
+            with self.assertRaises(ValueError):
+                capture_order(routes, bad)
+        with self.assertRaises(ValueError):
+            capture_order({9: 99, 2: 22}, [9, 2])
+
     def test_ingress_stats(self):
         from ..reference.ingress_report import rows
 

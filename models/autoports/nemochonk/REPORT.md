@@ -1,4 +1,4 @@
-Current item: Control recurrent source rounding on the served path | Started 2026-12-19T09:29:26Z | Next: Compare ingress captures against FP32 layer states | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Find the first expert mismatch for each high-KL prediction | Started 2026-12-19T09:31:28Z | Next: Run 1024- and 2048-row expert schedules on FP32 fixtures | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2221,3 +2221,15 @@ At T4096, 1797671948 (.015 h) retained W2 plus tiled W1 550.46→468.46 µs on t
 1797672224 (.088 h) versus 1797653286. With inline snapshots, all 80 warm and 80 cold prompt digests, lengths, cache counts and 6480 tokens identical, peak 16. Warm 53.273→51.073 s (369152 cached tokens), cold 104.678→102.573 s. No host draws among 3424 decode steps, vs 0/3425 in the control. 346 saves each. Retain for further stagger and full conversation trials.
 
 For GDP nearest pack rounding, CPU residual trials reduced tool-reply cutoff RMS .00095420→.00088740 and routing changes 273→234 of 18320. Stagger-0 214→209 of 12800, but near ties there 178→182. Add an explicit launcher setting to isolate prompt from decode and ensure an inherited diagnostic variable cannot enable the experiment in a normal launch. Projection and DRAM work unchanged. Estimate .04 h integration plus .09 h per full replay.
+
+#### 09:31 UTC • First expert switches at high KL
+
+e4e3a3bc2e6, 381 + 8 host tests and launch wiring .037 h. 1797672542 .0436 h. New CPU diagnostic first tried to match the KL-ranked keys to chronological observation keys in insertion order. Added a chronological check, map by absolute position, then verify the resulting order, including negative tests for missing, repeated, unexpected and out-of-order captures. No change to the measurement.
+
+| History | Cold mean / p95 / top-1 % | Only first token prefilled | Cold layer from first differing route, four worst positions | Changes at residual / normalization / score |
+|---|---|---|---|---|
+| Complete prompt, FP32 continuation | .004900/.025881/98.44 | .004422/.024557/97.66 | 31, 35, 37, 44 | 24/0/0 |
+| Complete prompt, HTTP continuation | .001965/.010138/98.33 | .001952/.010694/98.75 | 53, 35, 37, 67 | 22/0/0 |
+| Truncated tool result | .240306/1.483885/89.30 | .198332/.971924/89.88 | 28, 26, 19, 26 | 72/0/2 |
+
+All 1362 cold rows exactly reproduced under instrumentation. At each observed row use FP32 gate calculations starting from either the true residual or the measured one, then substitute normalized shortcut, then actual scores. The changes column counts transitions at each substitution over 4 × 28 expert decisions. For the shared inputs 255 and 258 the layer residual feeding the first different expert set already differs by 3.496% and 3.989% respectively. At the expert output this grows to 8.289% and 9.040%. First changed routes remained at layers 35 and 37 even with one-token prefill. The earliest large errors usually predate the local switch and can include other positions through recurrence. Higher precision for the gate alone cannot fix this. Analysis .026 h after first complete capture.
