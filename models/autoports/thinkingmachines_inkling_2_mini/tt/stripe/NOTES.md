@@ -1060,3 +1060,48 @@ and compares with all 16 original pairs from the four-sum kernel.
 Host checks passed every rotation at visits 18, 23, 41, 0 and 47
 and both ring layouts. All 20 stage builds passed without whole-vector
 PACK spills. About 0.09 agent h through stage setup and offline tests.
+
+## Scaled distributed checks and grouped controller results
+
+Log `f446f78709-1797640649`, 0.0546 device h. The distributed
+path matched the same-format replicated program on all 72 cases,
+including instrumented replays and all four ranks at 128, 512 and
+2048 rows. The table shows 2048-row front time. The error is the
+largest rank-relative norm on the first 32 rows against injected
+FP32 projections. Remaining rows received distinct perturbations
+for the exact checks.
+
+| Visit | BF16 distributed ms | Half distributed ms | Six replicated ms | Six distributed ms | BF16 ppm | Half ppm | Six ppm |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 18 | 6.815 | 7.334 | 20.461 | 7.330 | 2.185 | 3.105 | 1.562 |
+| 23 | 7.005 | 7.489 | 20.722 | 7.467 | 2.481 | 3.607 | 1.901 |
+| 5 | 4.465 | 4.939 | 11.408 | 4.913 | 2.005 | 3.200 | 0.742 |
+| 47 | 4.839 | 5.308 | 12.279 | 5.319 | 2.164 | 3.542 | 0.844 |
+
+INK_SIX_QKV with INK_HALF_QKV added 0.45–0.52 ms to distributed
+BF16. It also lowered error on all four visits. Ordinary half had
+similar latency with higher error.
+
+Log `651a644499-1797641763`, 0.0248 device h. On the replicated
+local-mask path, all 60 comparisons and 72 instrumented replays
+agreed exactly across four ranks. Each number below is the median
+paired saving at visits 18, 23 and 41 in µs. Grouped means REUSE,
+BLOCK and UP_BLOCK together. Add SPLIT_DOWN for the final column.
+
+| Rows and phase | REUSE | BLOCK | UP_BLOCK | Grouped | Grouped and split |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 front | 33.83 | 13.97 | -8.42 | 31.21 | 94.12 |
+| 128 MLP | 10.67 | 1.53 | -0.42 | 15.02 | 29.84 |
+| 2048 front | 605.85 | 90.30 | 6.54 | 712.87 | 1496.40 |
+| 2048 MLP | 230.35 | 28.79 | -5.24 | 267.66 | 523.49 |
+
+The 2048-row front has 96 serial mixes on each active worker. Its
+median saving of 15.59 µs per mix plus 16.36 µs on the MLP projects
+to 0.19 s over 32K with four-way row distribution. The last down
+product on workers 0–7 went from 36.11 to 17.53 µs vs math floors
+13.65 and 6.83. The split also increased input scatter from 5.96 to
+10.03 µs on those workers. End-to-end timings included all 16 owners.
+The initial stamp 7–8 report used the original eight participants.
+Include all sixteen with the paired flags from now on. A synthetic
+counter test checked both masks and excluded worker 16. About 0.02
+agent h for the two analyses and instrumentation change.

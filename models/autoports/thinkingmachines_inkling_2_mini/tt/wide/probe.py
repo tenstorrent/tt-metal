@@ -19,7 +19,11 @@ from ..roofline import VISITS
 from .program import front
 
 
-def timeline(counters, visit, rows, mlp, blocks):
+def timeline(counters, visit, rows, mlp, blocks, variant):
+    # Only down producers populate stamps 7 and 8. The paired lane
+    # schedule gives the second half of the sums to workers 8–15.
+    paired = {"INK_WIDE_PIPE", "INK_LOCAL_CTRL", "INK_CTRL_SPLIT_DOWN"}.issubset(variant)
+    producers = 16 if paired else 8
     data = ttnn.to_torch(ttnn.get_device_tensors(counters)[0]).long().view(-1, 24, 16)
     indices = (
         [14, 0, 1, 2, 3]
@@ -29,7 +33,8 @@ def timeline(counters, visit, rows, mlp, blocks):
     )
     for group, d in enumerate(data):
         peak = [
-            ((d[: 8 if i in (7, 8) else 24, i] - d[0, 14] + 2**31) % 2**32 - 2**31).max().item() for i in indices
+            ((d[: producers if i in (7, 8) else 24, i] - d[0, 14] + 2**31) % 2**32 - 2**31).max().item()
+            for i in indices
         ]
         print(
             "wide_timeline",
@@ -109,7 +114,7 @@ def check(mesh, ckpt, w, visit, rows, mlp, pipe, modes, compare, profile):
                 print("wide_profile", variant, flush=True)
                 fn()
                 ttnn.synchronize_device(mesh)
-                timeline(counters, visit, rows, mlp, len(xs))
+                timeline(counters, visit, rows, mlp, len(xs), variant)
                 for x, y in zip(base, outputs(), strict=True):
                     torch.testing.assert_close(x, y, atol=0, rtol=0)
             counters = None
