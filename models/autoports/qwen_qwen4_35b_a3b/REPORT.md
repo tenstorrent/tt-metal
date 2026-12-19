@@ -754,7 +754,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   Wall 8185 s, 2.04M completion tokens (250 tok/s mean, ≈700 while 32 ran); 0 host-sampled steps. KV pool (395K
   tokens) filled with 4–5 long answers: 50 preemptions, ≈1.25M recomputed prefill tokens (95 % of prefill, ≈780 s,
   9.5 % of wall). Answers > 20K tokens scored 15/25 vs 159/173, confounded with difficulty (they are the hard ones).
-- 19:10Z owner request: (1) all 22 API spec tests must pass or carry a clear waiver reason; (2) once speed with proven
+- 18:04Z owner request: (1) all 22 API spec tests must pass or carry a clear waiver reason; (2) once speed with proven
   accuracy is mostly done, spend remaining time on more card-scored evals rather than minor improvements or long
   unscored checks. Plan: after deepswe113, serve the eval root with MOE_RT_STATIC=1 (fixed expert→core map, batched
   rows bit-identical to solo; +1.9 % B=32 step) and rerun the full API suite plus an accuracy check; keep it on if
