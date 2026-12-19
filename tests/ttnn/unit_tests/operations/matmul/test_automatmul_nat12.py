@@ -560,6 +560,45 @@ def test_rm_untilize_out(device, case, odt, out):
     assert p >= 0.999, (case, odt, out, p, info.get("mode"))
 
 
+RM_NATW = {"m1024": (1024, 2560, 4096), "m512": (512, 2048, 2048), "m200": (200, 1024, 2048)}
+
+
+@pytest.mark.parametrize("natw", ["1", "0"])
+@pytest.mark.parametrize("epi", ["none", "bias_silu", "fp32", "l1"])
+@pytest.mark.parametrize("case", list(RM_NATW))
+def test_rm_natw(device, case, epi, natw):
+    """NAT20: a row-major 2D output with an in-place interleaved weight (raw ttnn tensor, N % 256 == 0: strips with the
+    output column map) is also planned with R2D's natural-column read (natw: whole row segments); debug hook 2D_NATW=0
+    keeps the strips (one request per tile and datum row). Both correct, every epilogue / dtype / buffer"""
+    from ttnn._experimental.automatmul import _debug
+
+    M, K, N = RM_NATW[case]
+    torch.manual_seed(11)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    b_t = torch.randn(N) * 0.1
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    kw = dict(program_config=_pc1d_untilize(device, M, N, K), plan="2D")
+    if epi == "bias_silu":
+        kw.update(bias=ttnn.from_torch(b_t.reshape(1, 1, 1, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+                  activation="silu")
+    if epi == "fp32":
+        kw.update(dtype=ttnn.float32)
+    if epi == "l1":
+        kw.update(memory_config=ttnn.L1_MEMORY_CONFIG)
+    with _debug.force(**{"2D_NATW": natw}):
+        y = amm.matmul(a, w, **kw)
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    io = (amm.last_info(w) or {}).get("io") or []
+    assert not any("to_layout" in s for s in io), io
+    ref = a_t.float() @ ttnn.to_torch(w).float()
+    if epi == "bias_silu":
+        ref = F.silu(ref + b_t.float())
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    assert p >= 0.999, (case, epi, natw, p)
+
+
 RM_EPI = {"2d": (256, 2048, 2048, "2D"), "1d": (128, 2048, 4096, "1D"), "bands": (32, 2048, 2048, "BANDS"),
           "bands_spill": (64, 2560, 4160, "P1c1k1"), "rows": (4096, 2560, 256, "ROWS")}
 RM_ACT = {None: lambda x: x, "relu": torch.relu, "silu": torch.nn.functional.silu, "exp": torch.exp}
