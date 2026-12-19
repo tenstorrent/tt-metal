@@ -153,16 +153,19 @@ class ProjectionPair:
     short_w1_choices = (0, 4, 8, 12)
     tp_plan = "control"
     tp_profile = False
-    # Rows per pull, rows per publication barrier, W2 destination in CB4.
+    # Pull and publication group sizes, direct W2, heartbeat lead in sender rows.
     tp_plans = {
-        "control": (None, 1, False),
-        "pull4": (4, 1, False),
-        "pull8": (8, 1, False),
-        "batch4": (4, 4, False),
-        "batch8": (8, 8, False),
-        "direct": (1, 1, True),
-        "direct4": (4, 4, True),
-        "direct8": (8, 8, True),
+        "control": (None, 1, False, 0),
+        "pull4": (4, 1, False, 0),
+        "pull8": (8, 1, False, 0),
+        "batch4": (4, 4, False, 0),
+        "batch8": (8, 8, False, 0),
+        "direct": (1, 1, True, 0),
+        "direct4": (4, 4, True, 0),
+        "direct8": (8, 8, True, 0),
+        "lead4": (None, 1, False, 4),
+        "lead8": (None, 1, False, 8),
+        "direct8lead8": (8, 8, True, 8),
     }
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
@@ -839,7 +842,7 @@ class ProjectionPair:
                         edge.extra_lag = (self.mode >> 47) & 3
                         edge.entry_ahead = bool(self.mode & (1 << 49))
                         if rows in (2048, 4096, 8192) and (self.tp_plan != "control" or self.tp_profile):
-                            pull, edge.publish_rows, edge.local_w2 = self.tp_plans[self.tp_plan]
+                            pull, edge.publish_rows, edge.local_w2, edge.heartbeat_lead = self.tp_plans[self.tp_plan]
                             edge.pull_rows = pull or edge.pull_rows
                             edge.tp_profile = self.tp_profile
                     edge.lagged_output = bool(self.mode & 8192)

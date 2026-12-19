@@ -1,4 +1,4 @@
-Current item: Replay on-chip shared W1 and W2 panels at T4096 | Started 2026-12-19T00:42:16Z | Next: Check combined DSA window and profile standard decode | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Check GDP heartbeat overlap and diagnose retained-pair replay | Started 2026-12-19T00:44:27Z | Next: Time release decode with standard rings | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1997,3 +1997,26 @@ trials matched every recorded tensor, 8161/8038 µs vs prefer4
 Static maximum 747648 B with or without panel pipelining. Check
 28 layers including the effect of moving W1 activation to PACK
 without panel pipelining, estimate .04 h code and .04 h board.
+
+00:43 UTC. 1797640911 662b50e0d0, 84 s. Paired masks + projection
+overlap saved .308/.290/.276/.276/.375/.372/.467 µs/query at
+32768/81920/196608/200704/262144/811008/1044480 vs 1797638037.
+All 35 updates and all seven caches exact. At 811008 shortfall
+.318 µs vs prediction. Select paired_adjacent to save about 3 s
+over all eight attention layers if average .36 µs persists. Full
+profile budget .10 h carry, .035 h accuracy, .05 h decode,
+.2 h prompt, .2 h HTTP, plus .04 h retained metadata replay.
+T4096 hidden comparison setup .015 h and 262+7 CPU checks.
+
+00:44 UTC. Retained-pair probe 1797640995 entered first attention
+replay at 00:43:25 with no progress in 55 s, watchdog running.
+This changes clearing during PACK and is disabled in service.
+Paired_adjacent selects only data movement and overlap, as in
+1797640911. CPU release checks passed 262+7. GDP early signaling
+prototype .083 h, 304 sanitizer cases, 48 controls, 144 candidate
+descriptors, 1,075,200 reordered notifications. Stale CB test over
+800 consecutive programs counted 6,761 early global arrivals and
+384,000 odd arrivals on initialized senders. Lead4/8 timing bounds
+4.95/9.28 µs per wave before contention, W1 caps expected gain
+at 3.3 µs. Device estimate .03 h. All 32 local registrations,
+buffer ownership and heartbeat waits remain required.

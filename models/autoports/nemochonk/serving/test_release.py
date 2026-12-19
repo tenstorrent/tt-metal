@@ -65,7 +65,7 @@ class Release(unittest.TestCase):
             self.assertEqual(bool(opt.retain_batch), profile.users == 16)
             self.assertEqual(opt.batch_projection, "row12" if profile.users == 16 else None)
             self.assertEqual(opt.protect_gdp, "half" if profile == MILLION else None)
-            self.assertEqual(opt.million_scan, "peers_hand" if profile == MILLION else None)
+            self.assertEqual(opt.million_scan, "paired_adjacent" if profile == MILLION else None)
             self.assertEqual((opt.users, opt.context, opt.kv_tokens), (profile.users, profile.context, profile.kv))
             self.assertEqual(opt.prefix_slots, profile.snapshots)
             self.assertEqual(bool(opt.bf16_million), profile == MILLION)

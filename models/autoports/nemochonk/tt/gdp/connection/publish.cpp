@@ -51,28 +51,44 @@ void kernel_main() {
 #endif
     uint64_t local[batch];
 #endif
+    constexpr uint32_t burst = 32;
+#ifdef NEMO_HEARTBEAT_LEAD
+    static_assert(workers == 32 && links == 2 && payload_pages == 3);
+    static_assert(NEMO_HEARTBEAT_LEAD > 0 && NEMO_HEARTBEAT_LEAD < burst);
+#ifdef NEMO_BATCH_PUBLISH
+    static_assert(NEMO_HEARTBEAT_LEAD % batch == 0);
+#endif
+    // Only helpers receive row notifications, in the first 16 lines of
+    // CB53. Initialize a separate line on each sender before announcing
+    // global registration. Odd epochs cannot reach it before registration.
+    const uint32_t alternate = get_write_ptr(53) + 16 * 64;
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(alternate), 0);
+#endif
     for (uint32_t i = link; i < rows; i += links) {
-        // Reusing peer static CBs requires every rank to have entered
-        // this operation. Further heartbeats bound continuous multicast
-        // bursts to 32 local rows. Reset only after all epochs arrived.
-        constexpr uint32_t burst = 32;
-        if ((i / links) % burst == 0) {
+        // Every burst waits before its first row. Optionally send the next
+        // heartbeat while the previous burst still has a few rows to send.
+#ifdef NEMO_HEARTBEAT_LEAD
+        const uint32_t signal_row = i < links ? i : i + NEMO_HEARTBEAT_LEAD * links;
+#else
+        const uint32_t signal_row = i;
+#endif
+        if (signal_row < rows && (signal_row / links) % burst == 0) {
 #ifdef NEMO_GDP_CADENCE
             static_assert(links == 2 && workers == 32);
-            stamps.wave(0, i);
+            stamps.wave(0, signal_row);
 #endif
 #ifdef NEMO_PROFILE
             // First and last quarters include startup and drain.
-            if (i % (rows / 4) < links) {
-                stamps.mark(8 + i / (rows / 4));
+            if (signal_row % (rows / 4) < links) {
+                stamps.mark(8 + signal_row / (rows / 4));
             }
             const uint32_t begin = stamps.cycles();
 #endif
 #ifdef NEMO_GDP_STREAM
             // Only enter the heartbeat for the next 128-row stripe after
             // every local receiver has consumed its previous generation.
-            if (i >= 512 && i % 128 < links) {
-                noc_semaphore_wait_min(registered, workers * (2 + (i - 512) / 128));
+            if (signal_row >= 512 && signal_row % 128 < links) {
+                noc_semaphore_wait_min(registered, workers * (2 + (signal_row - 512) / 128));
             }
 #elif defined(MOE_PAYLOAD)
             // Pair the existing cross-rank heartbeat with local credits.
@@ -109,20 +125,45 @@ void kernel_main() {
 #endif
 #endif
 #ifdef NEMO_GDP_CADENCE
-            stamps.wave(1, i);
+            stamps.wave(1, signal_row);
+#endif
+#ifdef NEMO_HEARTBEAT_LEAD
+            const uint32_t barrier = (signal_row / links / burst) % 2 ? alternate : sync;
+#else
+            const uint32_t barrier = sync;
 #endif
             for (uint32_t j = 0; j < 2; ++j) {
                 hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
                 hdr[j]->to_noc_unicast_atomic_inc(
-                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, sync, 0), 1, true});
+                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, barrier, 0), 1, true});
             }
             fwd.wait_for_empty_write_slot();
             fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
             bwd.wait_for_empty_write_slot();
             bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
-            uint32_t epoch = (i / links) / burst + 1;
-            noc_semaphore_wait_min(ready, 3 * epoch);
-            if (epoch * burst * links + link >= rows) {
+#ifdef NEMO_HEARTBEAT_LEAD
+#ifdef NEMO_PROFILE
+            stamps.data[4] = stamps.data[4] + (stamps.cycles() - begin);
+#endif
+        }
+        if ((i / links) % burst == 0) {
+#ifdef NEMO_PROFILE
+            const uint32_t begin = stamps.cycles();
+#endif
+            // A peer can issue p+1 before our wait for p finishes.
+            // It cannot issue p+2 until it has received p+1 from us,
+            // which requires our wait for p. Count each parity separately.
+            const uint32_t epoch = i / links / burst;
+            ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(epoch % 2 ? alternate : sync);
+            const uint32_t arrived = 3 * (1 + epoch / 2);
+            const bool last = (epoch + 2) * burst * links + link >= rows;
+#else
+            const uint32_t epoch = (i / links) / burst + 1;
+            const uint32_t arrived = 3 * epoch;
+            const bool last = epoch * burst * links + link >= rows;
+#endif
+            noc_semaphore_wait_min(ready, arrived);
+            if (last) {
                 noc_semaphore_set(ready, 0);
             }
 #ifdef NEMO_PROFILE

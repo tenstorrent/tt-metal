@@ -106,6 +106,7 @@ class Boundary:
         self.publish_rows = 1
         self.local_w2 = False
         self.tp_profile = False
+        self.heartbeat_lead = 0
         self.dsa_exit64 = False
         self.next_entry = False
         self.extra_lag = 0
@@ -199,7 +200,10 @@ class Boundary:
             stream_flags.append(("NEMO_WAVE128", "1"))
         if self.dsa_exit64:
             assert n == 64 and self.exit and not self.entry and not self.streaming and self.panels
-        if self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
+        if self.heartbeat_lead:
+            assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
+            assert self.heartbeat_lead % self.publish_rows == 0
+        if self.heartbeat_lead or self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
             assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
             assert n == 32 and len(self.senders) == 2 and self.depth == 16 and rows % 128 == 0
             assert self.lagged_output and not self.wave128 and not self.extra_lag and not self.entry_ahead
@@ -333,6 +337,8 @@ class Boundary:
         if self.exit:
             stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
             program = ttnn.MeshProgramDescriptor()
+            if self.heartbeat_lead:
+                stream_flags.append(("NEMO_HEARTBEAT_LEAD", str(self.heartbeat_lead)))
             destinations = coords(self.mesh, self.helpers)
             if self.local_w2:
                 stream_flags.append(("NEMO_LOCAL_W2", "1"))

@@ -65,7 +65,15 @@ class Profile:
                 "row12",
             ]
         if self.name == "million":
-            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "peers_hand", "--protect-gdp", "half"]
+            args += [
+                "--bf16-million",
+                "--page-order",
+                "xor",
+                "--million-scan",
+                "paired_adjacent",
+                "--protect-gdp",
+                "half",
+            ]
         elif self.snapshots:
             args += ["--conversation-pool", "--prefill-1024"]
         elif self.users == 16:
