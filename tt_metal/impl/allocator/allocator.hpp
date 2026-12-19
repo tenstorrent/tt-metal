@@ -159,16 +159,37 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(
         BankManager::AllocatorDependencies::AllocatorID allocator_id) const;
 
-    // An L1 allocation found where an allocation at a caller-given address was refused (addressed_allocation).
+    // An L1 allocation: one this allocator holds, or, in a refusal at a caller-given address (addressed_allocation),
+    // one found there.
     struct L1Occupant {
+        enum class Kind {
+            // A buffer this allocator placed at one address on every bank.
+            Lockstep,
+            // A lockstep allocation this allocator holds for a MeshBuffer, mirrored from the mesh allocator.
+            Mirrored,
+            PerCore,
+            // Persistent L1, coalesced over the queried cores.
+            Persistent,
+            // A per-core allocation on a device a co-owning rank drives.
+            CoOwnerPerCore,
+        };
         DeviceAddr begin = 0;
         DeviceAddr end = 0;
-        std::string what;
-        // A lockstep allocation this allocator holds for a MeshBuffer, mirrored from the mesh allocator.
-        bool mirrored = false;
+        Kind kind = Kind::Lockstep;
+        // The bank manager allocator holding it: 0 for Lockstep and Mirrored, the core's bank id + 1 for PerCore.
+        std::optional<uint32_t> allocator_id;
+        // Buffer::unique_id() of the buffer holding it, when this allocator knows the buffer.
+        std::optional<size_t> buffer_id;
+        // That buffer's device, for a PerCore one.
+        std::optional<ChipId> device_id;
+        // The core of a PerCore allocation.
+        std::optional<CoreCoord> core;
+
+        // The occupant as a refusal message names it.
+        std::string describe() const;
     };
-    // The L1 allocations overlapping [begin, end), the lockstep ones and the per-core ones on `cores` (on every core
-    // when nullopt).
+    // The L1 allocations this allocator holds overlapping [begin, end): the lockstep ones, and the per-core ones and
+    // persistent L1 on `cores` (on every core when nullopt).
     std::vector<L1Occupant> get_l1_occupants(
         DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
 
@@ -227,11 +248,24 @@ private:
         const std::optional<std::vector<CoreCoord>>& scoped_cores);
     std::unordered_map<CoreCoord, DeviceAddr> allocate_per_core_l1_at(
         const Buffer& buffer, const std::vector<CoreCoord>& cores, DeviceAddr size_per_core, DeviceAddr page_size);
-    // get_l1_occupants with mutex_ held, plus, on a mesh allocator, the occupants on its devices and co-owners.
+    // get_l1_occupants with mutex_ held. With `persistent_on_every_core`, persistent L1 on every core, as a lockstep
+    // placement checks it.
+    std::vector<L1Occupant> own_l1_occupants(
+        DeviceAddr begin,
+        DeviceAddr end,
+        const std::optional<std::vector<CoreCoord>>& cores,
+        bool persistent_on_every_core = false) const;
+    // own_l1_occupants, plus, on a mesh allocator, the occupants on its devices and co-owners. Called with mutex_ held.
     std::vector<L1Occupant> l1_occupants(
-        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
+        DeviceAddr begin,
+        DeviceAddr end,
+        const std::optional<std::vector<CoreCoord>>& cores,
+        bool persistent_on_every_core = false) const;
     std::string describe_l1_occupants(
-        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
+        DeviceAddr begin,
+        DeviceAddr end,
+        const std::optional<std::vector<CoreCoord>>& cores,
+        bool persistent_on_every_core = false) const;
 
     mutable std::mutex mutex_;
 

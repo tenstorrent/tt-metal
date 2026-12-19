@@ -434,7 +434,7 @@ DeviceAddr AllocatorImpl::allocate_lockstep_l1_at(
         address,
         placement.begin,
         placement.end,
-        this->describe_l1_occupants(placement.begin, placement.end, scoped_cores));
+        this->describe_l1_occupants(placement.begin, placement.end, scoped_cores, /*persistent_on_every_core=*/true));
     return address;
 }
 
@@ -494,14 +494,41 @@ std::unordered_map<CoreCoord, DeviceAddr> AllocatorImpl::allocate_per_core_l1_at
     return addresses;
 }
 
+std::string AllocatorImpl::L1Occupant::describe() const {
+    switch (kind) {
+        case Kind::Lockstep:
+            return fmt::format("buffer {} at [{:#x}, {:#x}) on every bank", buffer_id.value(), begin, end);
+        case Kind::Mirrored: return fmt::format("a MeshBuffer's lockstep allocation at [{:#x}, {:#x})", begin, end);
+        case Kind::PerCore:
+            if (buffer_id.has_value()) {
+                return fmt::format(
+                    "per-core buffer {} at [{:#x}, {:#x}) on device {} core {}",
+                    *buffer_id,
+                    begin,
+                    end,
+                    device_id.value(),
+                    core.value().str());
+            }
+            return fmt::format("a per-core allocation at [{:#x}, {:#x}) on core {}", begin, end, core.value().str());
+        case Kind::Persistent: return fmt::format("persistent L1 at [{:#x}, {:#x})", begin, end);
+        case Kind::CoOwnerPerCore:
+            return fmt::format(
+                "a per-core allocation at [{:#x}, {:#x}) on a device a co-owning rank drives", begin, end);
+    }
+    TT_THROW("Unknown L1 occupant kind {}", static_cast<int>(kind));
+}
+
 std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::get_l1_occupants(
     DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return this->l1_occupants(begin, end, cores);
+    return this->own_l1_occupants(begin, end, cores);
 }
 
-std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
-    DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const {
+std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::own_l1_occupants(
+    DeviceAddr begin,
+    DeviceAddr end,
+    const std::optional<std::vector<CoreCoord>>& cores,
+    bool persistent_on_every_core) const {
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     const auto overlaps = [&](const std::pair<DeviceAddr, DeviceAddr>& range) {
         return range.first < end && begin < range.second;
@@ -513,7 +540,11 @@ std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
             continue;
         }
         if (!buffer->impl().per_core_allocation_) {
-            lockstep_buffers.emplace(buffer->address(), buffer);
+            // The buffer takes its address once allocate_buffer returns, so one another thread is allocating has none
+            // yet; its range is reported unnamed.
+            if (buffer->is_allocated()) {
+                lockstep_buffers.emplace(buffer->address(), buffer);
+            }
             continue;
         }
         for (const auto& [core, address] : buffer->impl().per_core_addresses_) {
@@ -531,19 +562,14 @@ std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
         const auto buffer = lockstep_buffers.find(range.first);
         if (buffer != lockstep_buffers.end()) {
             found.push_back(
-                {range.first,
-                 range.second,
-                 fmt::format(
-                     "buffer {} at [{:#x}, {:#x}) on every bank",
-                     buffer->second->unique_id(),
-                     range.first,
-                     range.second)});
+                {.begin = range.first,
+                 .end = range.second,
+                 .kind = L1Occupant::Kind::Lockstep,
+                 .allocator_id = 0,
+                 .buffer_id = buffer->second->unique_id()});
         } else {
             found.push_back(
-                {range.first,
-                 range.second,
-                 fmt::format("a MeshBuffer's lockstep allocation at [{:#x}, {:#x})", range.first, range.second),
-                 /*mirrored=*/true});
+                {.begin = range.first, .end = range.second, .kind = L1Occupant::Kind::Mirrored, .allocator_id = 0});
         }
     }
     const uint32_t num_banks = l1.manager->num_banks();
@@ -563,26 +589,22 @@ std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
                 const auto it = on_core->second.find(range.first);
                 buffer = it != on_core->second.end() ? it->second : nullptr;
             }
-            found.push_back(
-                {range.first,
-                 range.second,
-                 buffer != nullptr ? fmt::format(
-                                         "per-core buffer {} at [{:#x}, {:#x}) on device {} core {}",
-                                         buffer->unique_id(),
-                                         range.first,
-                                         range.second,
-                                         buffer->device()->id(),
-                                         core->str())
-                                   : fmt::format(
-                                         "a per-core allocation at [{:#x}, {:#x}) on core {}",
-                                         range.first,
-                                         range.second,
-                                         core->str())});
+            L1Occupant occupant{
+                .begin = range.first,
+                .end = range.second,
+                .kind = L1Occupant::Kind::PerCore,
+                .allocator_id = bank_id + 1,
+                .core = *core};
+            if (buffer != nullptr) {
+                occupant.buffer_id = buffer->unique_id();
+                occupant.device_id = buffer->device()->id();
+            }
+            found.push_back(std::move(occupant));
         }
     }
 
     std::vector<std::pair<DeviceAddr, DeviceAddr>> persistent;
-    if (cores.has_value()) {
+    if (cores.has_value() && !persistent_on_every_core) {
         for (const auto& core : *cores) {
             const auto ranges = persistent_l1_.occupied_ranges(core);
             persistent.insert(persistent.end(), ranges.begin(), ranges.end());
@@ -592,36 +614,49 @@ std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
     }
     for (const auto& range : allocator::coalesce(persistent)) {
         if (overlaps(range)) {
-            found.push_back(
-                {range.first, range.second, fmt::format("persistent L1 at [{:#x}, {:#x})", range.first, range.second)});
+            found.push_back({.begin = range.first, .end = range.second, .kind = L1Occupant::Kind::Persistent});
         }
     }
+    return found;
+}
 
-    for (const AllocatorImpl* dev_alloc : hybrid_device_allocators_) {
-        for (auto& occupant : dev_alloc->get_l1_occupants(begin, end, cores)) {
-            // This allocator's own allocations, mirrored there, are named above.
-            if (!occupant.mirrored || !lockstep_buffers.contains(occupant.begin)) {
-                found.push_back(std::move(occupant));
+std::vector<AllocatorImpl::L1Occupant> AllocatorImpl::l1_occupants(
+    DeviceAddr begin,
+    DeviceAddr end,
+    const std::optional<std::vector<CoreCoord>>& cores,
+    bool persistent_on_every_core) const {
+    std::vector<L1Occupant> found = this->own_l1_occupants(begin, end, cores, persistent_on_every_core);
+    if (!hybrid_device_allocators_.empty()) {
+        std::unordered_set<DeviceAddr> lockstep_buffers;
+        for (const Buffer* buffer : allocated_buffers_) {
+            if (buffer->buffer_type() == BufferType::L1 && !buffer->impl().per_core_allocation_ &&
+                buffer->is_allocated()) {
+                lockstep_buffers.insert(buffer->address());
+            }
+        }
+        for (const AllocatorImpl* dev_alloc : hybrid_device_allocators_) {
+            for (auto& occupant : dev_alloc->get_l1_occupants(begin, end, cores)) {
+                // This allocator's own allocations, mirrored there, are named above.
+                if (occupant.kind != L1Occupant::Kind::Mirrored || !lockstep_buffers.contains(occupant.begin)) {
+                    found.push_back(std::move(occupant));
+                }
             }
         }
     }
     for (const auto& range : hybrid_remote_occupied_ranges_) {
-        if (overlaps(range)) {
-            found.push_back(
-                {range.first,
-                 range.second,
-                 fmt::format(
-                     "a per-core allocation at [{:#x}, {:#x}) on a device a co-owning rank drives",
-                     range.first,
-                     range.second)});
+        if (range.first < end && begin < range.second) {
+            found.push_back({.begin = range.first, .end = range.second, .kind = L1Occupant::Kind::CoOwnerPerCore});
         }
     }
     return found;
 }
 
 std::string AllocatorImpl::describe_l1_occupants(
-    DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const {
-    const std::vector<L1Occupant> occupants = this->l1_occupants(begin, end, cores);
+    DeviceAddr begin,
+    DeviceAddr end,
+    const std::optional<std::vector<CoreCoord>>& cores,
+    bool persistent_on_every_core) const {
+    const std::vector<L1Occupant> occupants = this->l1_occupants(begin, end, cores, persistent_on_every_core);
     if (occupants.empty()) {
         const BankManager& l1 = *region(BufferType::L1).manager;
         return fmt::format(
@@ -633,7 +668,7 @@ std::string AllocatorImpl::describe_l1_occupants(
     }
     std::string text = "Held by:";
     for (const L1Occupant& occupant : occupants) {
-        text += fmt::format(" {};", occupant.what);
+        text += fmt::format(" {};", occupant.describe());
     }
     text.pop_back();
     return text;

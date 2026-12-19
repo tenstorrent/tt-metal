@@ -5,6 +5,7 @@
 // L1 allocation at caller-given addresses (experimental::addressed_allocation). Needs a device in slow dispatch; the
 // fixture opens it with the HYBRID allocator.
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
@@ -25,6 +27,7 @@
 #include <tt-metalium/observability/capture_hooks.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 
@@ -314,6 +317,74 @@ TEST_F(AddressedAllocationTest, BuffersWithoutAddressesUseFirstFit) {
         first_fit = probe->address();
     }
     EXPECT_EQ(create(device, args, 2)->address(), first_fit);
+}
+
+namespace {
+
+// The allocations on `core` that start at `start`.
+std::vector<per_core::L1Allocation> allocations_at(
+    const distributed::MeshDevice& mesh, const CoreCoord& core, DeviceAddr start) {
+    std::vector<per_core::L1Allocation> at_start;
+    for (const per_core::L1Allocation& allocation : per_core::get_l1_allocations(mesh, kDevice, core)) {
+        if (allocation.start == start) {
+            at_start.push_back(allocation);
+        }
+    }
+    return at_start;
+}
+
+}  // namespace
+
+// Each allocation is reported with its allocator and buffer, a MeshBuffer's once, and leaves the report when freed.
+TEST_F(AddressedAllocationTest, L1AllocationsNameTheirAllocatorAndBuffer) {
+    auto& mesh = *this->devices_[0];
+    auto* device = mesh.impl().get_devices()[0];
+    const DeviceAddr base = free_l1(device, 4);
+
+    auto per_core_args = one_core_args(kCore1, /*per_core_allocation=*/true);
+    addressed::set_per_core_allocation_addresses(per_core_args, {{kCore1, base}});
+    auto per_core_buffer = create(device, per_core_args, 1);
+
+    auto lockstep_args = two_core_args(/*per_core_allocation=*/false);
+    addressed::set_allocation_address(lockstep_args, base + kPage);
+    auto lockstep_buffer = create(device, lockstep_args, 2);
+
+    auto mesh_args = two_core_args(/*per_core_allocation=*/false);
+    addressed::set_allocation_address(mesh_args, base + 2 * kPage);
+    auto mesh_buffer = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 2 * kPage},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = kPage, .buffer_type = BufferType::L1, .sharding_args = mesh_args},
+        &mesh);
+
+    const auto per_core = allocations_at(mesh, kCore1, base);
+    ASSERT_EQ(per_core.size(), 1u);
+    EXPECT_EQ(per_core[0].kind, per_core::L1AllocationKind::PerCore);
+    EXPECT_EQ(
+        per_core[0].allocator_id,
+        device->allocator_impl()->get_bank_ids_from_logical_core(BufferType::L1, kCore1)[0] + 1);
+    EXPECT_EQ(per_core[0].buffer_id, per_core_buffer->unique_id());
+    EXPECT_TRUE(allocations_at(mesh, kCore0, base).empty());
+
+    const auto lockstep = allocations_at(mesh, kCore0, base + kPage);
+    ASSERT_EQ(lockstep.size(), 1u);
+    EXPECT_EQ(lockstep[0].kind, per_core::L1AllocationKind::Lockstep);
+    EXPECT_EQ(lockstep[0].allocator_id, 0u);
+    EXPECT_EQ(lockstep[0].buffer_id, lockstep_buffer->unique_id());
+
+    // The mesh allocator's own record of it is not reported again.
+    const auto mirror = allocations_at(mesh, kCore0, base + 2 * kPage);
+    ASSERT_EQ(mirror.size(), 1u);
+    EXPECT_EQ(mirror[0].kind, per_core::L1AllocationKind::MeshBufferMirror);
+    EXPECT_EQ(mirror[0].allocator_id, 0u);
+    EXPECT_EQ(mirror[0].buffer_id, mesh_buffer->unique_id());
+
+    per_core_buffer->impl().deallocate(*per_core_buffer);
+    lockstep_buffer->impl().deallocate(*lockstep_buffer);
+    mesh_buffer->deallocate();
+    EXPECT_TRUE(allocations_at(mesh, kCore1, base).empty());
+    EXPECT_TRUE(allocations_at(mesh, kCore0, base + kPage).empty());
+    EXPECT_TRUE(allocations_at(mesh, kCore0, base + 2 * kPage).empty());
 }
 
 namespace {
