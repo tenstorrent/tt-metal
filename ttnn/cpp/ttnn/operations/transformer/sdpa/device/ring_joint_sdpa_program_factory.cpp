@@ -2569,6 +2569,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         qk_tiles = fifo_rows * Sk_chunk_t;
         defines["SDPA_FIXED_MAX_STREAM"] = "1";
     }
+    if (args.program_config.has_value() && args.program_config->matmul_row_sums) {
+        TT_FATAL(args.program_config->score_bound.has_value(), "matmul_row_sums needs score_bound");
+        defines["SDPA_FIXED_MAX_MM_SUMS"] = "1";
+        if (const char* diag = std::getenv("TT_SDPA_MMS_DIAG")) {  // DEV ONLY
+            defines["SDPA_MMS_DIAG"] = diag;
+        }
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";
