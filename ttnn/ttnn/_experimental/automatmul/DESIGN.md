@@ -15359,6 +15359,28 @@ Orders, new / old measured (296146 | 296287) against priced (offline rmr, harnes
 after our op, until the row assembly (NAT20 job 5 / 6) makes the native writes cheaper. Known misses: q27's to_layout
 +2.1 us; m1000's native +19 % (61.7 priced, 51.8 measured on the head's pick); the BANDS 27 % over-price (§4 NAT17-1).
 
+**Landing (b) (NAT20 / NAT21, 2026-12-19): the natural-column read for row-major outputs; no row assembly.** A row-major
+2D output with an in-place weight (out_perm) is also planned with R2D's natural-column read (Planner::plan2d_kw:
+(out_sg || rm), NAT20 cb106cd4472): a core's block is one run of consecutive output columns, one row segment per datum
+row (pcn x 64 B), where the strips' column map writes one 64 B request per tile and datum row; the cheaper plan wins.
+NAT19's row assembly (each block row's cores assemble whole rows on an owner core by posted L1 writes + semaphore,
+RM_GATHER) is NOT landed:
+- it hangs: rm_m2048 with the assembly on, the chunked 2D plan, hung on every attempt, with and without natw (Galaxy
+  296517 natw tree 3505d401ecc: zone probe + ABBA; 296592 assembly-only tree c1908545880: zone probe + ABBA; 296670:
+  natw + assembly hung again, natw without it ran (new_ng, the 2-chunk plan, PCC 0.99999)); one-chunk plans with it ran;
+- it is slower where it ran (zone spans, ticks, 296592): dt_up 215.9 k on vs 196.1 k off, m1000 62.6 k vs 47.5 k;
+- the race harness misses its free-side plant (296592: RM_GPLANT=2 rm_d2_big not caught; plant 1 caught).
+natw itself: rm tests (296517: 131 passed; test_rm_natw), races rm_d2_big (the dt_up shape, natw) and rm_d2 clean,
+plant 1 caught; the forced-natw door audit (scratchpad/nat21/krn/cases_natw.txt, hook 2D_NATW=force) builds every natw
+program OK. Zones (spans, ticks): dt_up natw 157.5 k (296517, with the assembly) against the strips' 190.7 k (296287),
+m2048 natw 2-chunk 188.1 k + 219.8 k = 407.9 k (296670) against the strips' 1-chunk 452.6 k (same job, gather off). §4 NAT21-3.
+Device (landing (b) tree c3f7ecfd1d7, Galaxy 296897 a09u14): rm tests 131 passed, races rm_d2_big / rm_d2 clean; ABBA us,
+new / the head's route (old_to_layout) / best tt: m32 41.56 / 41.70 / 48.23, m256 111.17 / 118.35 / 125.39, m2048
+489.81 / 529.55 / 695.68 (0.925 of the route), m1000 49.33 / 66.14 / 74.67, q27 59.66 / 59.82 / 81.58, notra 14.12 /
+14.23 / 18.79, dt_up 181.84 / 234.68 / 250.14 (0.775), il_head 725.80 / 744.15 / 903.96, il_head prep 695.98 / 715.78 /
+903.97: every cell below the route and below tt. Priced new / route: m2048 0.959, dt_up 0.887, m1000 0.831 (orders
+right); q27 1.005 against 0.997 measured (a 0.3 % tie: the route is planned, the head's behaviour).
+
 ### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
 
 Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
@@ -18287,6 +18309,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
   term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
   per core, so its 64 B perm writes are likely under-priced the same way).
+- **NAT21-3 (2026-12-19, §2.82 "Landing (b)"): NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
+  nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
+  is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
+  cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
 - **NAT21-2 (2026-12-19): the tiled route's ttnn.to_layout is bimodal across trace captures** (m2048 62.6 / 117.9 us in
   one run; dt_up 27.4 / 62.2 across runs), while ttnn's to_layout alone and our calls are stable. Likely its input /
   output addresses against each other (GDDR bank conflicts between its reads and writes); not priced (the planner has
