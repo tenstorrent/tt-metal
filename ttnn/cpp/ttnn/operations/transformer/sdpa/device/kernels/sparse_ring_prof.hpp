@@ -11,6 +11,11 @@
 
 // DEV ONLY timing ablations (outputs wrong): 1 no Q@K^T matmuls, 2 no exp, 4 no P@V matmuls, 8 no row-sum matmuls,
 // 16 no S1 score packs, 32 no S5 packs. From TT_SPARSE_RING_ABLATE.
+#ifndef SRP_SCAN_OLD
+#define SRP_SCAN_OLD 0
+#endif
+inline uint32_t sr_prof_pass = 0;  // DEV: the compute kernel's current pass
+
 #ifndef SRP_ABLATE
 #define SRP_ABLATE 0
 #endif

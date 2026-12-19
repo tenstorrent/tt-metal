@@ -157,6 +157,7 @@ void kernel_main() {
     // The key-bias CB's read position in pages, carried the same way (the reader tracks the same).
     uint32_t kb_pos = 0;
     for (uint32_t q_pass = 0; q_pass < num_q_passes; ++q_pass) {
+        sr_prof_pass = q_pass;
         const uint32_t pass_q_start = global_q_start + (q_pass * q_per_core) / num_q_passes;
         const uint32_t pass_q_end = global_q_start + ((q_pass + 1) * q_per_core) / num_q_passes;
         RingSDPAOpIndexer fused_op_indexer(

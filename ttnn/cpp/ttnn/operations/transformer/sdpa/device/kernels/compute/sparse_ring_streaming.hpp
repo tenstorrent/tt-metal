@@ -1608,8 +1608,7 @@ void sdpa_ring_resident(
             step_pieces(all, ks, pair ? 2u : 1u);
             k0 = pair ? next_piece(k1 + 1) : k1;
         }
-    } else {
-#if defined(SRP_SCAN_OLD)
+    } else if (SRP_SCAN_OLD == 1 || (SRP_SCAN_OLD == 2 && sr_prof_pass == 0)) {
         for (uint32_t k = 0; k < num_local_k_chunks; ++k) {
             if (!piece_live(k)) {
                 continue;
@@ -1633,7 +1632,7 @@ void sdpa_ring_resident(
                 step_pieces(head_mask, &k16, 1);
             }
         }
-#else
+    } else {
         // Head segments, once per call: segment j is every resident chunk of the head of its first chunk seg_first[j]
         // (the chunks of earlier segments excluded), in order of first chunk.
 #if defined(SPARSE_RING_L1_TABLES)
@@ -1688,7 +1687,6 @@ void sdpa_ring_resident(
                 }
             }
         }
-#endif
     }
 
     SRP_END(13);
