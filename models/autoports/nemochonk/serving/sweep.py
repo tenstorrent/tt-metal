@@ -87,6 +87,8 @@ def flags(args):
         result.extend(["--gate-fraction", str(args.gate_fraction)])
     if getattr(args, "batch_route", None):
         result.extend(["--batch-route", args.batch_route])
+    if getattr(args, "tp_history", None) is not None:
+        result.extend(["--tp-history", str(args.tp_history)])
     if getattr(args, "million_scan", None) is not None:
         result.extend(["--million-scan", args.million_scan])
     if getattr(args, "device_prefill", None) is not None:
@@ -367,6 +369,7 @@ def run(base, args, stats, ids):
                 "dual",
                 "bf16_million",
                 "million_scan",
+                "tp_history",
                 "shadow_v",
             ):
                 if getattr(args, key, None) is not None:

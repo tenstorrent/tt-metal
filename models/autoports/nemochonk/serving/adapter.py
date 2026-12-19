@@ -158,6 +158,7 @@ def configure_weights():
             if Model.bf16_million:
                 # B1 with a 32-token block and TP bitmap search. Keep
                 # projection VCs intact and split index reads by X parity.
+                Attention.tp_history = int(os.getenv("NEMO_TP_HISTORY", "0"))
                 Attention.key_network = 4
                 Attention.pull_exchange = True
             else:

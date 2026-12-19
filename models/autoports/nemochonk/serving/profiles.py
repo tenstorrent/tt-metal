@@ -76,6 +76,8 @@ class Profile:
         if self.name == "million":
             args += [
                 "--bf16-million",
+                "--tp-history",
+                "8",
                 "--page-order",
                 "xor",
                 "--million-scan",

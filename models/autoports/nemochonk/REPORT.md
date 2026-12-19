@@ -1,4 +1,4 @@
-Current item: Check shared expert expansion on idle down-projection workers | Started 2026-12-19T01:59:20Z | Next: Review TP history buffer and early prefix transfers | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Compare expert prefix transfers on 28 layers | Started 2026-12-19T02:01:19Z | Next: Concurrent accuracy and B16 expansion timing | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1685,3 +1685,21 @@ slow-worker schedules passed and deliberate count errors
 were caught. CPU 282+7 pass. Compare 0/256 row delay with
 full-panel or 64-row prefix publication against the current
 28-layer control with matched allocations.
+
+02:00 UTC. 1797645458 112cad059a (168 s). Unmarked B1 C1048576
+decode sampled 8.3612/8.3559 ms controls. Prefetch 12/8 historical
+pages per worker ahead of IQ gives 8.3438/8.3426 ms (68.11%).
+Forward 8.3261/8.3211 controls vs 8.3118/8.3102. All token,
+logit and 23520 routing entries identical on forward and feedback.
+Agreement with the marked 1797643341 test at eight pages,
+8.3546 to 8.3383. Choose eight for smaller active CBs and
+.016 ms paired gain vs .04–.10 ms expected. This applies only to
+TP bitmap scans including history longer than the switch. Budget
+.04 h integration, .05 h decode and .1 h fp32 checks. Verify on
+full 1M HTTP before final selection. Additional .02 agent h for
+shared expansion sanitizer recheck (152 total builds).
+
+02:01 UTC. Eight-page history prefetch integration .011 h.
+Only the single-user million-token profile sets the switch.
+Old worker groups clear inherited overrides. 282+7 CPU checks
+pass. Remeasure cold and seeded decode before keeping it.

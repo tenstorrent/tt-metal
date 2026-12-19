@@ -71,6 +71,8 @@ class Release(unittest.TestCase):
             self.assertEqual(opt.batch_projection, "row12" if profile.users == 16 else None)
             self.assertEqual(opt.protect_gdp, "half" if profile == MILLION else None)
             self.assertEqual(opt.million_scan, "paired_adjacent" if profile == MILLION else None)
+            self.assertEqual(opt.tp_history, 8 if profile == MILLION else None)
+            self.assertEqual(launch.weight_environment(opt).get("NEMO_TP_HISTORY"), "8" if profile == MILLION else None)
             self.assertEqual((opt.users, opt.context, opt.kv_tokens), (profile.users, profile.context, profile.kv))
             self.assertEqual(opt.prefix_slots, profile.snapshots)
             self.assertEqual(bool(opt.bf16_million), profile == MILLION)
