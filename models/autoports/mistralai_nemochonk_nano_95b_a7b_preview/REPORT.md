@@ -438,6 +438,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   core of the EPB16=4 layout. The same replays at EPB16=2 ran clean: 9,175+1,500 and 1,649+4,500 steps, plus 2.5 h
   served in rc_served3. EPB16=2 stays the default. Next, at low priority: an EPB16=4 layout with the CCL role moved off
   (8,0), to tell "this core or route" from "the EPB16=4 configuration" (worth ~1.09 ms/step at B=16).
+- 16:4xZ Owner message: (1) the release needs the 22 API spec tests passing, or a clear reason to waive each one;
+  (2) once speed with proven accuracy is mostly done, remaining time goes to a few evals that have a score on the
+  model card, not to minor improvements or long checks without a reference. Done:
+  (1) the per-test waiver table is under "API spec tests: waivers".
+  (2) An agentic-evals agent is preparing Terminal-Bench 4.1 with the Vibe harness (card 25.8) as served-job phases,
+      and is checking which other card benchmarks can run without an external judge key. SWE-Atlas-QnA-AA needs an LLM
+      judge we don't have. The MoE agent wraps up after its all-flips measurement; the B=1 MoE options left are each
+      under ~0.05 ms/step. Kept, since they aren't minor:
+      - batched prefill (B=16 TTFT 1.7 s -> ~0.5 s expected);
+      - SEL32 (an accuracy defect fix);
+      - the >128K combine defect.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
