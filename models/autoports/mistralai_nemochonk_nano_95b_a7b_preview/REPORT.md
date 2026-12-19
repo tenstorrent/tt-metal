@@ -256,6 +256,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   the whole path gives 1.0006, with lower rel err (1.136e-1 vs 1.150e-1). Past 128K keys the whole-key path would
   need 2.25 GiB per chip at 1M (OOM).
 - **Penalties** (presence / frequency / repetition) run on the host sampler.
+- **Tool limit, tt-triage on a served process**: the Inspector RPC server
+  (`tt_metal/impl/debug/inspector/rpc_server_controller.cpp:88`, `capnp::TwoPartyServer` with default ReaderOptions)
+  refuses to send a getPrograms reply over capnp's 8M-word message limit (8.69M words in pbatch_rt2: every kernel's
+  runtime args). Triage serves getPrograms from the inspector logs instead (25266735913); kernel lookups stay on RPC.
+  Raising the server's limit needs a tt-metal C++ rebuild, not done while jobs share the checkout.
 - **The model always reasons**: reasoning_effort accepts only low / high / max.
 - **fp32 reference**: CPU, layer-streamed; long-context references are limited by CPU time.
 
