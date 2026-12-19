@@ -406,6 +406,16 @@ host dry-run):
   EPB16=4 MoE CCL role (new since served_b16, which served B=16 cleanly); GDP not excluded. EPB16 default back to 2
   (9f798fb7e57). served_hang_bis (EPB16=2 vs 4, inspector RPC on) and rc_served3 (EPB16=2) decide.
 
+* served_hang_bis (stalled in the prefill warm-up, chip 1 op RUNNING, no stuck CB) was not a hang: its filter
+  (`python ... | grep -vE ...`) block-buffers into the log, and in a new snapshot path every kernel compiles cold
+  (warm_p0_shapes ~95 s per T0 bucket vs ~0.6 s hot), so the log looked silent and the stall killer fired. mqaf16_e3's
+  soak died the same way (triage: all chips idle). Job filters are line-buffered since (grep --line-buffered,
+  stdbuf -oL). rc_served3 (interim, EPB16=2) served 2.5 h without a device hang; it ended on a host RuntimeError in
+  prefix.prepare_rows ("prefix hit at 8192 without a GDP snapshot", fixed in fad8742fa3f).
+* mqaf16_e3 (00fd8d1a642, fused B=16 default): teacher-forced KL max vs interim fused 0.563 (step 6 row 4), fused +
+  qlnx 0.018, so B=16 fused goes with qlnx (mqa/decode.mqa_exp; side commit f1af3eef5ab); with qlnx test_decode_step
+  B=16 KL max 0.020, top-1 64/64, 17.6 ms/step; buckets at 1M PASS (B=16 17.14 ms/step at 32K). Soaks: mqaf16_e4.
+
 ## Post-warm-up compiles in serving (rc_served step log)
 After the warm-up, 32 prefill calls (fresh prompts of 21-43 tokens, 1-5 rows per call) added 0 programs, so
 served_warm's classes (b) and (c) do not appear, as warmcheck predicted. Still present: 37 programs at the first B=16
