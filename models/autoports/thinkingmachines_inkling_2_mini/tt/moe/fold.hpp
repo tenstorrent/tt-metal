@@ -52,12 +52,23 @@ __attribute__((noinline)) void expand(
         const unsigned base = (t >> 1) * 256 + (t & 1) * 64;
         for (unsigned off = 0; off < tiles * 512; off += 512) {
             for (unsigned f = 0; f < 256; f += 128) {
+#ifdef INK_MOE_FOLD_COOP
+#if !defined(INK_MOE_FOLD_GRID) || !defined(INK_MOE_FOLD_LOCAL) || INK_MOE_FOLD_COOP < 1 || INK_MOE_FOLD_COOP > 3
+#error "Local row-major expansion needs a private input and a separate down projection"
+#endif
+                // Each face starts eight words after its predecessor.
+                // An unexpanded row is 1,152 words in the private cache.
+                const uint32_t* p = src + off / 32 + f / 16 + 1152 * input;
+                constexpr unsigned low_offset = 16 * 1152;
+#else
                 const uint32_t* p = src + off + f + 8 * input;
+                constexpr unsigned low_offset = 256;
+#endif
                 uint32_t* q = dst + off + f;
 #ifndef INK_MOE_FOLD_SPARSE
                 const auto v = __riscv_vle32_v_u32m2(p, vl);
 #ifndef INK_MOE_QUADS
-                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+                const auto lo = __riscv_vle32_v_u32m2(p + low_offset, vl);
 #endif
                 auto put = [&](unsigned k, vuint32m2_t m) {
                     __riscv_vse32_v_u32m2(q + base + 8 * k, __riscv_vand_vv_u32m2(v, m, vl), vl);
@@ -85,14 +96,14 @@ __attribute__((noinline)) void expand(
                 __riscv_vsse16_v_u16m1(b, 34, __riscv_vle16_v_u16m1(a, 8), 8);
                 __riscv_vsse16_v_u16m1(b + 8, 34, __riscv_vle16_v_u16m1(a + 8, 8), 8);
 #ifndef INK_MOE_QUADS
-                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+                const auto lo = __riscv_vle32_v_u32m2(p + low_offset, vl);
 #endif
 #endif
 #ifdef INK_MOE_QUADS
                 if (length(code) == 4) {
                     continue;
                 }
-                const auto lo = __riscv_vle32_v_u32m2(p + 256, vl);
+                const auto lo = __riscv_vle32_v_u32m2(p + low_offset, vl);
 #endif
                 __riscv_vse32_v_u32m2(q + 320 + 8 * t, lo, vl);
             }

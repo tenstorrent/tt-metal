@@ -140,6 +140,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:36 | Acknowledge two-tile captures without sending their address through MATH | 0.060 | 0.046 | Checked 121,064 ring rotations including 16-bit counter rollover. Native triple and shared input builds passed. Disabled instructions match across all five RISCs. |
 | 02:53 | 72e789bd45, six approaches to sharing folded inputs | 0.05 | 0.0304 | All 144 wide comparisons and 264 grouped decoder calls passed. Shared W2 at 2048 rows took 5.02 ms against 11.48 ms with private inputs. |
 | 02:55 | Broadcast expanded W13 stripes over worker-only rectangles | 0.12 | 0.119 | Host emulation passed 432,432 mappings across two NoCs and two transfer modes. Four alias layouts and native builds passed. All five disabled instruction streams matched. |
+| 03:01 | Split private W13 row expansion among PACK and both data movers | 0.10 | 0.073 | Four CB layouts passed. Host emulation checked 20,307,456 coefficient pairs, 1–3 producer builds passed and the control matched all five native instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -884,3 +885,9 @@ At 1328 KiB per worker and 24 KiB small buffer reserve, 72e789bd45 tested visits
 In visit 5 the first and final schedules took 27.995 and 24.722 ms. The disjoint W2 teams cut W2 time to 5.014 ms from 11.511 ms. Retaining private W13 and sharing W2 suggests 21.9 ms at visit 0.
 
 In shared W13 each receiver gets 563 × 144 KiB of expanded tiles or 83.0 MB, with an endpoint floor of 1.92 ms and an independent matrix floor of 3.84 ms. The measured 17.35 ms is consistent with nine nearly collinear peers traversing a shared link. The optional write and cast modes push nine separate copies or one multicast per contiguous rectangle. They send only to the nine coordinates already present in each team's route map. Two independent cumulative counts fence slot availability and write completion. The receiver rotates a new CB57 alias over the retired 144-page CB7 to preserve alignment for partial router rows. The multicast target is 9 ms or lower for W13.
+
+### Parallel local expansion
+
+The solo, duo and trio diagnostics read a private row-major block of high and low activations into a 72-page alias of the retired tilized input. PACK directly expands the first 72, 36 or 24 horizontal tiles. In duo, BRISC expands the remaining 36 tiles into a 4-slot ring over the retired router buffer. In trio, BRISC and NCRISC each write 24 tiles into disjoint halves of the same 3-slot ring. The existing arrival counters let BRISC publish complete intervals to UNPACK and are cleared before the shared down pass.
+
+The scalar path does 288 loads and stores per complete triple and input tile. For 563 products, one data mover handling 36 tiles needs at least 4.32 ms of issue time. Two data movers each handling 24 tiles need at least 2.88 ms concurrently. These estimates omit pointer arithmetic, reads of the weights and row data, group tails and synchronization. The 3.84 ms matrix floor remains, with the same eight K classes and reduction order. Target W13 times are 10 ms for duo and 8 ms for trio, compared with 14.82 ms using only PACK on tilized data.

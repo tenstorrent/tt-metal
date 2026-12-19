@@ -35,7 +35,13 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
 #else
     DataflowBuffer(62).reserve_back(2);
 #endif
-#ifdef INK_MOE_FOLD_GRID
+#ifdef INK_MOE_FOLD_COOP
+    DataflowBuffer raw(59);
+    raw.wait_front(72);
+    const auto input = raw.get_tile_address(0);
+    reconfig_data_format<SrcOrder::Reverse>(60, 1);
+    matmul_block_init<true>(60, 1, 0, 2, 1, 12);
+#elif defined(INK_MOE_FOLD_GRID)
 #ifdef INK_MOE_FOLD_PUBLISH
     constexpr unsigned input = 57;
 #else
@@ -80,7 +86,23 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
 #else
         const unsigned code = triple(first, n);
 #endif
-#ifdef INK_MOE_FOLD_GRID
+#ifdef INK_MOE_FOLD_COOP
+        tile_regs_acquire();
+        if (load && !first) {
+            weights.wait_front(144);
+        }
+        constexpr unsigned count = 72 / INK_MOE_FOLD_COOP;
+        for (unsigned k = 0; k < count; k += 12) {
+            fold::product<false, 12, 2, 1>(input + k * 64, code, 2 * k, 0);
+        }
+#if INK_MOE_FOLD_COOP > 1
+        constexpr unsigned tail = 72 - count;
+        DataflowBuffer expanded(57);
+        expanded.wait_front(tail);
+        matmul_block_k<true>(57, 1, 0, 2 * count, 0, 0, 2, 1, tail, tail, 2);
+        expanded.pop_front(tail);
+#endif
+#elif defined(INK_MOE_FOLD_GRID)
         expanded.wait_front(72);
         tile_regs_acquire();
         if (load && !first) {
@@ -100,6 +122,9 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
         fold::gate_ready(code, first);
         first += step;
     } while (first < n);
+#ifdef INK_MOE_FOLD_COOP
+    raw.pop_front(72);
+#endif
     if (flags & 256) {
         weights.pop_front(144);
     }

@@ -122,7 +122,10 @@ inline uint32_t write(
         source.pop_front(1);
         mark(21 + 6 * i);
     };
-#ifdef INK_MOE_FOLD_GRID
+#ifdef INK_MOE_FOLD_COOP
+    LocalInputs input{.noc = {}, .worker = worker};
+    input.init();
+#elif defined(INK_MOE_FOLD_GRID)
     FoldGrid input{.noc = {}, .worker = worker};
     input.init();
 #endif
@@ -131,7 +134,9 @@ inline uint32_t write(
         const uint32_t n = plan->length[b];
 #ifdef INK_MOE_FOLD_GRID
         mark(18 + 6 * i);
-#ifdef INK_MOE_FOLD_PUBLISH
+#ifdef INK_MOE_FOLD_COOP
+        input.gather(plan, b, blocks, cache);
+#elif defined(INK_MOE_FOLD_PUBLISH)
         DataflowBuffer expanded(57);
         input.gather(expanded, plan, b, blocks, cache);
 #else

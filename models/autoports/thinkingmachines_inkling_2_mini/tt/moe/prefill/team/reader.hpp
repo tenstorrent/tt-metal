@@ -3,6 +3,9 @@
 #pragma once
 
 #include "layout.hpp"
+#if defined(INK_MOE_FOLD_COOP) && INK_MOE_FOLD_COOP == 3
+#include "expansion.hpp"
+#endif
 
 namespace ink::moe::prefill::resident {
 #ifdef INK_MOE_DISJOINT
@@ -71,6 +74,9 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         f[flags_base + g / 4] = mask;
     }
     factors.push_back(1);
+#if defined(INK_MOE_FOLD_COOP) && INK_MOE_FOLD_COOP == 3
+    unsigned triples = 0;
+#endif
     for (uint32_t i = 0; i < waves; ++i) {
         const uint32_t b = start + wave_index(i, worker, waves);
         const uint32_t e = plan->expert[b];
@@ -134,6 +140,22 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             noc.async_read_barrier();
             Semaphore<>(4).set(i + 1);
         }
+#endif
+#if defined(INK_MOE_FOLD_COOP) && INK_MOE_FOLD_COOP == 3
+        // The first semaphore hands over an already reserved slot.
+        // Fill its final 24 pages using the same three-slot rotation
+        // as BRISC. The completed write precedes publication to UNPACK.
+        const auto source = DataflowBuffer(59).get_write_ptr() + 48 * 64;
+        const auto destination = DataflowBuffer(57).get_write_ptr();
+        const auto n = plan->length[b];
+        unsigned first = 0;
+        do {
+            const unsigned slot = triples % 3;
+            Semaphore<>(3).wait_min(++triples);
+            expand_rows<false, 24>(source, destination + (slot * 48 + 24) * 2048, first, n);
+            Semaphore<>(4).set(triples);
+            first += 3;
+        } while (first < n);
 #endif
         mark(17 + 6 * i);
     }

@@ -2,71 +2,77 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "expansion.hpp"
 namespace ink::moe::prefill::resident {
 #if defined(INK_MOE_QUADS) || defined(INK_MOE_FOLD_SPARSE) || !defined(INK_MOE_FOLD)
 #error "Worker-expanded inputs require folded triples"
 #endif
 
-// Keep the unused lanes zero across trips through the ring. At each
-// valid token only the diagonal K-lane coefficients are nonzero.
-// Each low face contains the same 16 consecutive values as before.
-template <bool Tile, unsigned Cells = Tile ? 9 : 8>
-__attribute__((noinline)) void expand_rows(uint32_t source, uint32_t target, uint32_t first, uint32_t n) {
-    auto* high = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(source);
-    auto* dest = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(target);
-    constexpr uint32_t length = Cells;
-    for (uint32_t t = 0; t < 3 && first + t < n; ++t) {
-        const uint32_t slot = t / 2 * 512 + t % 2 * 128;
-        const unsigned row = first + t;
-        for (unsigned k = 0; k < length; ++k) {
-            for (unsigned f = 0; f < 2; ++f) {
-                const unsigned origin = Tile ? k * 1024 + 256 * f + 16 * row : row * 256 + k * 32 + 16 * f;
-                auto* p = high + origin;
-                auto* q = dest + k * 1024 + 256 * f;
-#ifdef INK_MOE_FOLD_ISSUE
-                // Issue unrelated loads before the first dependent
-                // store. Each half-word is still copied bit for bit.
-                uint16_t v[8];
-#pragma GCC unroll 2
-                for (unsigned i = 0; i < 16; i += 8) {
-#pragma GCC unroll 8
-                    for (unsigned j = 0; j < 8; ++j) {
-                        v[j] = p[i + j];
-                    }
-#pragma GCC unroll 8
-                    for (unsigned j = 0; j < 8; ++j) {
-                        q[slot + i + j * 17] = v[j];
-                    }
-                }
-#else
-#pragma GCC unroll 16
-                for (unsigned j = 0; j < 16; ++j) {
-                    q[slot + (j % 8) * 16 + j] = p[j];
-                }
+#ifdef INK_MOE_FOLD_COOP
+// One compact activation block for all local RISCs. PACK handles the
+// leading K interval directly from row-major data. The BRISC produces
+// the next interval in CB57. With three producers, the NCRISC also
+// fills the final interval once its weights are available.
+struct LocalInputs {
+    const Noc noc;
+    const uint32_t worker;
+    [[maybe_unused]] uint32_t step = 0;
+    void init() const {
+#if INK_MOE_FOLD_COOP > 1
+        noc.async_write_zeros(DataflowBuffer(57), 144 * 2048);
+        noc.write_zeros_l1_barrier();
 #endif
-                auto* lo = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(p + (Tile ? 512 : 4096));
-                auto* bottom = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(q + 640 + t * 16);
-#ifdef INK_MOE_FOLD_ISSUE
-                uint32_t u[8];
-#pragma GCC unroll 8
-                for (unsigned j = 0; j < 8; ++j) {
-                    u[j] = lo[j];
-                }
-#pragma GCC unroll 8
-                for (unsigned j = 0; j < 8; ++j) {
-                    bottom[j] = u[j];
-                }
-#else
-#pragma GCC unroll 8
-                for (unsigned j = 0; j < 8; ++j) {
-                    bottom[j] = lo[j];
-                }
-#endif
+    }
+    void gather(const volatile tt_l1_ptr Compact* plan, uint32_t b, uint32_t blocks, uint32_t cache) {
+        const uint32_t n = plan->length[b];
+        DataflowBuffer raw(59);
+        raw.reserve_back(72);
+        if (!n) {
+            // Padding slots still issue a one-row product.
+            noc.async_write_zeros(raw, 4608);
+            noc.async_write_zeros(raw, 4608, {.offset_bytes = 16 * 4608});
+            noc.write_zeros_l1_barrier();
+        }
+        for (unsigned j = 0; j < n; ++j) {
+            const unsigned index = (j + worker) % n;
+            const unsigned token = unpack_token(plan->token[b][index], blocks);
+            const auto peer = xy(token % workers);
+            const unsigned source = cache + token / workers * 9216;
+            for (unsigned half = 0; half < 2; ++half) {
+                noc.async_read(
+                    UnicastEndpoint{},
+                    raw,
+                    4608,
+                    {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = source + 4608 * half},
+                    {.offset_bytes = (index + 16 * half) * 4608});
             }
         }
+        noc.async_read_barrier();
+#if INK_MOE_FOLD_COOP > 1
+        const unsigned origin = raw.get_write_ptr();
+#endif
+        raw.push_back(72);
+#if INK_MOE_FOLD_COOP > 1
+        constexpr unsigned count = 72 / INK_MOE_FOLD_COOP;
+        constexpr unsigned tail = 72 - count;
+        DataflowBuffer expanded(57);
+        unsigned first = 0;
+        do {
+            expanded.reserve_back(tail);
+#if INK_MOE_FOLD_COOP == 3
+            Semaphore<>(3).set(++step);
+#endif
+            expand_rows<false, count>(origin + count * 64, expanded.get_write_ptr(), first, n);
+#if INK_MOE_FOLD_COOP == 3
+            Semaphore<>(4).wait_min(step);
+#endif
+            expanded.push_back(tail);
+            first += 3;
+        } while (first < n);
+#endif
     }
-}
-
+};
+#endif
 #ifdef INK_MOE_FOLD_GRID
 #if defined(INK_MOE_ROTATE) || defined(INK_MOE_ROUTER_PAIR)
 #error "The nine-column exchange needs synchronized team stripes"
