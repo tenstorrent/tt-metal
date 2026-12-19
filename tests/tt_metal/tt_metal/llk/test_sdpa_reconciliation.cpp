@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -273,7 +274,8 @@ void run_sdpa_tail(
 
 // Run the chunk API through its partial-output path, including online softmax
 // across chunks. Layout 0 preserves the original shared K/V defaults; layout 1
-// preserves separate V; layout 2 stores [K, padding, V, padding] in each row.
+// preserves separate V; layout 2 stores [K, padding, V, padding] in each row;
+// layout 3 is separate V in Bfp8_b while K stays Float16_b (reconfig_v_srca).
 // chunk_tiles is the K-chunk length in tiles, which is also the OV matmul's kt_dim.
 template <bool test_correction_fidelity = false, std::uint32_t chunk_tiles = 2>
 void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, bool full_sync) {
@@ -289,7 +291,9 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
     constexpr std::uint32_t full_tile_bytes = 1024 * sizeof(bfloat16);
     const std::uint32_t row_tiles = layout == 2 ? 6 : qk_tiles;
     const std::uint32_t v_offset = layout == 2 ? 3 : 0;
-    const bool separate_v = layout == 1;
+    const bool separate_v = layout == 1 || layout == 3;
+    const auto v_format = layout == 3 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+    const std::uint32_t v_tile_bytes = Tile().get_tile_size(v_format);
     Program program = CreateProgram(mesh);
     auto make_buffer = [&](std::uint32_t bytes) {
         return distributed::MeshBuffer::create(
@@ -299,7 +303,7 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
     };
     auto input_q = make_buffer(rounds * qk_tiles * short_tile_bytes);
     auto input_k = make_buffer(rounds * chunks * chunk_tiles * row_tiles * full_tile_bytes);
-    auto input_v = make_buffer(rounds * chunks * chunk_tiles * v_tiles * full_tile_bytes);
+    auto input_v = make_buffer(rounds * chunks * chunk_tiles * v_tiles * v_tile_bytes);
     auto output = make_buffer(rounds * v_tiles * short_tile_bytes);
     auto output_stats = make_buffer(rounds * short_tile_bytes);
     for (const auto cb : {tt::CBIndex::c_0, tt::CBIndex::c_16, tt::CBIndex::c_17}) {
@@ -312,12 +316,12 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
                 .set_tile_dims(cb, Tile({sdpa_tail_rows, sdpa_tail_cols})));
     }
     for (const auto cb : {tt::CBIndex::c_1, tt::CBIndex::c_2}) {
-        const auto tiles = chunk_tiles * (cb == tt::CBIndex::c_1 ? row_tiles : v_tiles);
+        const bool is_v = cb == tt::CBIndex::c_2;
+        const auto tiles = chunk_tiles * (is_v ? v_tiles : row_tiles);
+        const auto format = is_v ? v_format : tt::DataFormat::Float16_b;
+        const auto tile_bytes = is_v ? v_tile_bytes : full_tile_bytes;
         CreateCircularBuffer(
-            program,
-            core,
-            CircularBufferConfig(tiles * full_tile_bytes, {{cb, tt::DataFormat::Float16_b}})
-                .set_page_size(cb, full_tile_bytes));
+            program, core, CircularBufferConfig(tiles * tile_bytes, {{cb, format}}).set_page_size(cb, tile_bytes));
     }
     const std::vector<std::uint32_t> args{
         rounds, chunks, layout, row_tiles, v_offset, test_correction_fidelity, chunk_tiles};
@@ -443,7 +447,9 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
     distributed::EnqueueWriteMeshBuffer(cq, input_q, pack_bfloat16_vec_into_uint32_vec(q), true);
     distributed::EnqueueWriteMeshBuffer(cq, input_k, pack_bfloat16_vec_into_uint32_vec(k), true);
     if (separate_v) {
-        distributed::EnqueueWriteMeshBuffer(cq, input_v, pack_bfloat16_vec_into_uint32_vec(v), true);
+        const auto packed_v =
+            layout == 3 ? pack_as_bfp8_tiles<bfloat16>(v, false, false) : pack_bfloat16_vec_into_uint32_vec(v);
+        distributed::EnqueueWriteMeshBuffer(cq, input_v, packed_v, true);
     }
     SetRuntimeArgs(program, reader, core, {input_q->address(), input_k->address(), input_v->address()});
     SetRuntimeArgs(program, writer, core, {output->address(), output_stats->address()});
@@ -551,6 +557,16 @@ TEST_F(LLKBlackholeSingleCardFixture, SdpaChunkMergedKvAndDefaultLayouts) {
             SCOPED_TRACE(::testing::Message() << "layout=" << layout << ", full_sync=" << full_sync);
             run_sdpa_merged_kv(*devices_.at(0), layout, full_sync);
         }
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, SdpaChunkSeparateVDataFormat) {
+    // V in Bfp8_b and K in Float16_b: V values are exact in Bfp8_b, so the attention tolerances hold
+    // only if the OV matmul unpacks V in its own format. An odd chunk length covers the replay tail too.
+    for (const bool full_sync : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "full_sync=" << full_sync);
+        run_sdpa_merged_kv(*devices_.at(0), 3, full_sync);
+        run_sdpa_merged_kv<false, 3>(*devices_.at(0), 3, full_sync);
     }
 }
 
