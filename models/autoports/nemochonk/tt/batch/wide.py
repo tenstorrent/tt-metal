@@ -100,8 +100,14 @@ class Boundary:
             self._extra[slot] = self.alloc(pages)
         return self._extra[slot]
 
-    def tensors(self, site, moe=False):
-        result = [self.x, self.update, self.partial, self.sites[site][0]]
+    @property
+    def gdp_input(self):
+        if not hasattr(self, "_gdp_input"):
+            self._gdp_input = self.alloc(3, dtype=ttnn.float32)
+        return self._gdp_input
+
+    def tensors(self, site, moe=False, *, gdp_input=False):
+        result = [self.gdp_input if gdp_input else self.x, self.update, self.partial, self.sites[site][0]]
         if moe:
             result += [self.routed, self.normed]
         return result
@@ -122,6 +128,7 @@ class Boundary:
         routed_tp=False,
         ffn_tp=False,
         gdp_tp=False,
+        gdp_input=False,
     ):
         """Add one row-local wide compute and NCRISC per active row. BRISCs run the senders."""
         if batch not in (2, 4, 8, 16) or batch > self.capacity:
@@ -158,7 +165,7 @@ class Boundary:
             cb(7, 3, dtype=ttnn.float32 if wide.precise else BF16),
             cb(8, 1, dtype=ttnn.float32),
             cb(9, 1, dtype=ttnn.float32),
-            cb(10, 3, self.x),
+            cb(10, 3, self.gdp_input, ttnn.float32) if gdp_input else cb(10, 3, self.x),
             cb(11, 3, dtype=ttnn.float32),
             cb(12, 9, None if outgoing else out, out.dtype),
             cb(13, 3, self.update),
@@ -212,6 +219,7 @@ class Boundary:
             + wide.formats(res, out)
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
             + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
+            + ([("NEMO_GDP_INPUT", "1")] if gdp_input else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
         )
         return cbs, [reader, mix]

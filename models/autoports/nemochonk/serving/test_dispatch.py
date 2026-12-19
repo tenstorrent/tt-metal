@@ -294,6 +294,16 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.gdp_history, mode)
             self.assertEqual(weight_environment(cfg)["NEMO_GDP_HISTORY"], mode)
 
+    def test_gdp_input(self):
+        from .launch import weight_environment
+
+        with patch.dict(os.environ, NEMO_GDP_INPUT="both"):
+            self.assertEqual(weight_environment(options([]))["NEMO_GDP_INPUT"], "off")
+        for mode in ("off", "decode", "prompt", "both"):
+            cfg = options(flags(options(["--gdp-input", mode])))
+            self.assertEqual(cfg.gdp_input, mode)
+            self.assertEqual(weight_environment(cfg)["NEMO_GDP_INPUT"], mode)
+
     def test_gdp_wide_gate(self):
         from .launch import weight_environment
 

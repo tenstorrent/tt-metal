@@ -72,9 +72,9 @@ void kernel_main() {
         const uint32_t weight = pass ? 19 : 1;
 #else
         constexpr uint32_t weight = 1;
-#ifdef NEMO_GDP_WIDE_GATE
-        // Full BF16 W1 uses the same weight CB for W2. The activation
-        // switches to FP32 on the second pass even on these workers.
+#if defined(NEMO_GDP_WIDE_GATE) || defined(NEMO_GDP_INPUT)
+        // Full BF16 W1 uses the same weight CB for W2. Either activation
+        // can be FP32, independently of the weight format.
         if (pass) {
             reconfig_data_format<SrcOrder::Reverse>(x, weight);
             matmul_init(x, weight);

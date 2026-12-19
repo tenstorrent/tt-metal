@@ -53,7 +53,8 @@ class Exchange:
         capacity = self.capacity if limit is None else min(limit, self.capacity)
         size = max(capacity, rows) * pages
         if key not in self._scratch or self._scratch[key].shape[-2] < size:
-            self._scratch[key] = allocate(self.mesh_device, size, width)
+            dtype = FP32 if role == "gdp_input" else BF16
+            self._scratch[key] = allocate(self.mesh_device, size, width, dtype=dtype)
         return self._scratch[key]
 
     def plan(
@@ -91,6 +92,7 @@ class Boundary:
         self.tiled = tiled
         self.profile = None
         self.local_x = None
+        self.x_workers = []
         self.panels = False
         self.blocks = False
         self.rowwise = False
@@ -165,8 +167,12 @@ class Boundary:
         assert res.dtype in (BF16, FP32) and (out is None or out.dtype == res.dtype)
         assert not wide or b.precise
         stride = 6 if wide else 3
+        # Wide GDP X records each normalized value in FP32, including
+        # disjoint row ranges of packed diagnostics.
+        x_advance = 2 if self.x_workers else 1
         io = [
-            t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (stride, 0, 1, 1, stride))
+            t.buffer_address() + n * delta if t is not None else 0
+            for t, n in zip(self.io, (stride, 0, x_advance, 1, stride))
         ]
         previous = 256 if self.dsa_first256 else rows
         first_flags = []
@@ -189,7 +195,7 @@ class Boundary:
                 len(self.senders) if self.exit else 0,
                 *(coords(self.mesh, self.senders) if self.exit else []),
                 *([self.tiled.buffer_address()] if self.tiled is not None else []),
-                *(coords(self.mesh, self.helpers) if self.blocks else []),
+                *(coords(self.mesh, self.x_workers or self.helpers) if self.blocks else []),
                 *self.sync(c, "entry"),
             ]
             wts[c.x][c.y] = [
@@ -214,8 +220,14 @@ class Boundary:
             if b.direct_update and self.exit:
                 precision.append(("NEMO_DIRECT_UPDATE", "1"))
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
+        if self.x_workers:
+            assert self.entry and self.exit and self.blocks and self.helper_down and not self.tiled
+            assert len(self.x_workers) == n == 32 and self.depth <= 16
+            assert self.skip_diagnostics or self.io[2].dtype == FP32
+            fp32 += (10,)
+            stream_flags.append(("NEMO_GDP_INPUT", "1"))
         if self.skip_diagnostics:
-            assert self.streaming and self.helper_down and self.blocks and self.local_x is not None
+            assert self.streaming and self.helper_down and self.blocks and (self.local_x is not None or self.x_workers)
         if self.extra_lag or self.entry_ahead:
             assert self.streaming and self.helper_down and self.lagged_output and not self.wave128
             assert self.rows > 512 and 0 <= self.extra_lag <= 3
@@ -390,7 +402,13 @@ class Boundary:
                 cbs.extend(cb(self.sender_grid, [i], 1, BF16) for i in (51, 55))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
-        if self.local_x is not None:
+        if self.x_workers:
+            # X lives on the W1 grid. Helpers only need a pointer to
+            # the base of the scan workers' CB52 for W2 operand reads.
+            cbs.insert(0, cb(self.reserved, [52], 1, BF16))
+            if self.local_x is not None:
+                cbs.insert(0, cb(self.local_x, [52], 3 * self.depth, BF16))
+        elif self.local_x is not None:
             # Allocate before any per-role buffers to give both roles the same address.
             # Adjacent DSA projections need a 32-row tilization buffer
             # on W1 even though CB4 only holds 12 or 16 rows per helper.

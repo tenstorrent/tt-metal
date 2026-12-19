@@ -276,6 +276,9 @@ class ProjectionPair:
         half_flags = projection_history.flags() if not self.dsa and first == 0 else []
         if half_flags and not (ordered and stop == 1):
             raise ValueError("Binary16 GDP history requires ordered W1 with separate W2 helpers")
+        wide_x = first == 0 and not self.dsa and projection_history.wide_input("prompt")
+        if wide_x and not (ordered and stop == 1 and up_cols == 4):
+            raise ValueError("Wide GDP input requires ordered four-column W1 with separate W2 helpers")
         shadow = ordered and pair.shadow_v and stop == 1
         dedicated = ordered and (not pair.bfp8 or shadow) and stop == 1
         # Bits 64–65 select 64-row waves on the shadow-V prompt path.
@@ -307,8 +310,12 @@ class ProjectionPair:
             if shadow:
                 wave_w1 = short_depth - 31
             short_depth = 8
-        sliced = short_depth or wave_w1
-        cached = dedicated and rows >= 512 and bool(self.mode & 262144) and not wave_w1
+        if wide_x:
+            # Retain low weights at T4096, with one FP32 activation slice.
+            # Otherwise double-buffer slices and stream both weight types.
+            wave_w1 = 1 if wave_w1 else 0
+        sliced = short_depth or wave_w1 or wide_x
+        cached = dedicated and rows >= 512 and bool(self.mode & 262144) and not (wave_w1 or wide_x)
         assert up_layout is None or cached or sliced
         if short_depth:
             assert rows == 128 and dedicated and not cached and up_cols == 4 and sync.direct_groups
@@ -371,20 +378,28 @@ class ProjectionPair:
                         ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
                     ],
                 ),
-                cb(grid, [2], (4 if preload_k2 else 3) * block_m * chunk, BF16),
+                (
+                    cb(grid, [2], block_m * chunk, ttnn.float32)
+                    if wide_x
+                    else cb(grid, [2], (4 if preload_k2 else 3) * block_m * chunk, BF16)
+                ),
                 cb(grid, [16], 2 * block_m * up_cols, BF16),
             ]
         elif dedicated:
             # The helper cores own all of the down-projection storage.
-            depth = short_depth or (3 if shadow else 4)
+            depth = (short_depth or 8) if wide_x else short_depth or (3 if shadow else 4)
             cbs = [
                 *(
                     [layout._cb(1, ttnn.bfloat8_b, 1088, depth * chunk), cb(grid, [19], depth * chunk, BF16)]
                     if shadow
                     else [cb(grid, [1], depth * chunk, BF16)]
                 ),
-                cb(grid, [2], 2 * block_m * chunk if cached or short_depth else 2 * 96, BF16),
-                cb(grid, [16], block_m * up_cols * (2 if short_depth else 1), BF16),
+                (
+                    cb(grid, [2], 2 * block_m * chunk, ttnn.float32)
+                    if wide_x
+                    else cb(grid, [2], 2 * block_m * chunk if cached or short_depth else 2 * 96, BF16)
+                ),
+                cb(grid, [16], block_m * up_cols * (2 if short_depth or wide_x else 1), BF16),
             ]
             if cached:
                 # First 12 K tiles of the 48-tile cache use local CB52.
@@ -433,6 +448,11 @@ class ProjectionPair:
                 cb(grid, [2, 3] if i == 2 and local_gate else [i], n, BF16)
                 for i, n in [(0, 96), (1, chunk * (4 if tagged else 2)), (2, 96 * m), (16, m * 2)]
             ]
+        if wide_x:
+            # The first 32 readers hold the normalized X ring. All
+            # readers use the same base for remote X and direct outputs.
+            assert dedicated and sliced and not cached
+            cbs.insert(0, cb(grid, [52], 3 * min(rows // 32, 16), ttnn.float32))
         if half_flags:
             # CB16 holds only W1 on this grid. W2 has its own packer on the helpers.
             (index,) = [i for i, c in enumerate(cbs) if c.format_descriptors[0].buffer_index == 16]
@@ -549,6 +569,7 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
+                + ([("NEMO_GDP_INPUT", "1")] if wide_x and name in ("short", "io") else [])
                 + (half_flags if name in ("ordered", "short") else [])
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
@@ -564,8 +585,8 @@ class ProjectionPair:
                 # Short W1 reuses the sliced activation reader in io.cpp.
                 + ([("NEMO_ORDERED_K", "1")] if ordered and not (sliced and name == "io") else [])
                 + (
-                    [("NEMO_SHORT_W1", str(short_depth))]
-                    if short_depth and not wave_w1 and name == "block_read"
+                    [("NEMO_SHORT_W1", str(short_depth or 8))]
+                    if (short_depth or wide_x) and not wave_w1 and name == "block_read"
                     else []
                 )
                 + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
@@ -614,7 +635,11 @@ class ProjectionPair:
                     if name == "io" and (cached or sliced) and sync.direct_groups
                     else []
                 )
-                + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
+                + (
+                    [("NEMO_DIRECT_CACHE", "1")]
+                    if name == "io" and sync.direct_groups and (cache_xy or (wide_x and sync.weight_cache))
+                    else []
+                )
                 + ([("NEMO_W1_PACKETS", "1")] if name == "io" and cached and sync.w1_packets else [])
                 + (
                     [("NEMO_W1_PREFETCH", "1")]
@@ -699,7 +724,10 @@ class ProjectionPair:
         and layer cache. For GDP the cache holds (history, state). Mode
         bit 51 returns None for both diagnostic tensors on streamed GDP.
         """
-        x = exchange.scratch("mixer_input", rows, 3072)
+        if not self.dsa and projection_history.wide_input("prompt"):
+            x = exchange.scratch("gdp_input", rows, 3072)
+        else:
+            x = exchange.scratch("mixer_input", rows, 3072)
         update = exchange.scratch("mixer_update", rows, 3072)
 
         def piece(offset, count):
@@ -758,6 +786,26 @@ class ProjectionPair:
             if wide is not None:
                 return wide[0].scratch(tag, rows, width, pages, limit=WINDOW)
             return allocate(self.mesh, rows * pages, width)
+
+        wide_x = not self.dsa and projection_history.wide_input("prompt")
+        if wide_x:
+            # Packed callers pass a generic BF16 placeholder. Use the
+            # same full-capacity FP32 diagnostic as ordinary launches.
+            normal = 5658840892669947
+            rolling = normal | (1 << 36) | (1 << 62)
+            modes = (normal, rolling, rolling | (3 << 64)) if rows == 4096 else (normal,)
+            if (
+                self.mode not in modes
+                or wide is None
+                or rows not in (128, 256, 512, 1024, 2048, 4096)
+                or self.up_layout is None
+                or len(self.up_layout.assignments) != 38
+                or self.short_w1_depth not in (0, 8)
+                or self.profile is not None
+            ):
+                raise ValueError("Wide GDP input requires the unprofiled ordered 38-reader prompt schedule")
+            if x.dtype != ttnn.float32:
+                x = wide[0].scratch("gdp_input", rows + row_offset, 3072)
 
         projected = temp("projected", stage.in_width // self.pages, self.pages)
         mixed = temp("mixed", 32 * stage.out_k // self.pages, self.pages)
@@ -904,6 +952,8 @@ class ProjectionPair:
             helpers = None
             helper_outputs = None
             up_layout, short_depth = self.up_plan(rows) if wide is not None else (None, 0)
+            if wide_x:
+                up_layout = self.up_layout
             trial = self.short_pipeline if rows == 128 and short_depth else "control"
             if trial != "control":
                 if trial not in self.short_pipelines or short_depth != 8 or self.mode != 5658840892669947:
@@ -987,8 +1037,13 @@ class ProjectionPair:
                 if self.mode & 8:
                     assert tiled is None
                     if rows <= 512 or streaming:
-                        edge.local_x = grid
-                        helpers = edge.helpers
+                        if wide_x:
+                            # Preserve the helper synchronization grid. Only
+                            # the 32 X storage destinations move to W1.
+                            edge.x_workers = helpers = up_workers[:32]
+                        else:
+                            edge.local_x = grid
+                            helpers = edge.helpers
                 grid = grid.merge(edge.reserved)
             history, memory = (stage.history, stage.state) if cache is None else cache
             state = [stage.packed, history, memory]
@@ -1054,7 +1109,7 @@ class ProjectionPair:
                 edge.blocks = bool(self.mode & 512) and edge.panels
                 edge.wide_gate = use_wide_gate
                 if not use_wide_gate:
-                    edge.local_x = edge.local_x.merge(core_set(local_gate))
+                    edge.local_x = core_set(local_gate) if wide_x else edge.local_x.merge(core_set(local_gate))
                 if remote_gate:
                     # Put CB52 first on all gate workers so each scanner
                     # can address their input ring immediately after it.

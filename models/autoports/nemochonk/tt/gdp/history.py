@@ -9,6 +9,15 @@ INPUT_SHIFT = 6
 TAP_SHIFT = 15
 
 
+def wide_input(path):
+    if path not in ("prompt", "decode"):
+        raise ValueError("Unknown GDP path")
+    mode = os.getenv("NEMO_GDP_INPUT", "off")
+    if mode not in ("off", "prompt", "decode", "both"):
+        raise ValueError("Unknown GDP input precision")
+    return mode in (path, "both")
+
+
 def flags():
     mode = os.getenv("NEMO_GDP_HISTORY", "off")
     if mode not in ("off", "native", "explicit"):

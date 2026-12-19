@@ -34,7 +34,8 @@ def add_helpers(mode, b, wide, res, recv, update, out, occupied, kernels, extra,
     source = str(KERNELS / "parallel_gains.cpp")
     tp_flags = [("NEMO_FFN_TP", "1")] if gdp_tp else []
     local.kernel_source = source
-    local.defines = [*wide.formats(res, out), ("NEMO_LOCAL_GAINS", "1"), *tp_flags]
+    input_flags = [flag for flag in local.defines if flag[0] == "NEMO_GDP_INPUT"]
+    local.defines = [*wide.formats(res, out), ("NEMO_LOCAL_GAINS", "1"), *tp_flags, *input_flags]
     local.config = wide.compute(res, retain=7)
     # Local tile zero owns only these four pages. The two other
     # disjoint pages of each stream come directly from the helpers.

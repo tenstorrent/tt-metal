@@ -28,7 +28,7 @@ void kernel_main() {
 #ifdef NEMO_GDP_HALF
     half_untilize<up>();
 #endif
-#ifdef NEMO_WAVE_W1
+#if defined(NEMO_WAVE_W1) || defined(NEMO_GDP_INPUT)
     const uint32_t waves = get_arg_val<uint32_t>(0) / 64;
 #else
     constexpr uint32_t waves = 2;

@@ -132,6 +132,7 @@ class Wide:
         routed_tp=False,
         ffn_tp=False,
         gdp_tp=False,
+        gdp_input=False,
     ):
         assert not (mixer and ffn_tp)
         assert not gdp_tp or (mixer and not moe)
@@ -145,7 +146,7 @@ class Wide:
             cb(7, 3 * 4096, ttnn.float32) if self.precise else cb(7, 3 * 2048),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
-            cb(10, 3 * 2048, tensor=x),
+            cb(10, 3 * 4096, ttnn.float32, tensor=x) if gdp_input else cb(10, 3 * 2048, tensor=x),
             cb(11, 3 * 4096, ttnn.float32),
             cb(12, 9 * (4096 if out.dtype == ttnn.float32 else 2048), out.dtype, tensor=out),
             cb(13, 3 * 2048, tensor=update),
@@ -190,6 +191,7 @@ class Wide:
             + ([("MOE", "1")] if moe else [])
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
             + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
+            + ([("NEMO_GDP_INPUT", "1")] if gdp_input else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
             config=self.compute(res, moe=bool(moe), retain=retain),
         )
@@ -296,6 +298,12 @@ class Exchange:
     bwd_hops = 1
     mc = False
     payload = 6144
+
+    @property
+    def gdp_input(self):
+        if not hasattr(self, "_gdp_input"):
+            self._gdp_input = flat(self.mesh_device, 3, dtype=ttnn.float32)
+        return self._gdp_input
 
     def scratch(self, *pages):
         """Reuse temporaries on the same queue. Negative sizes require initial zero padding."""

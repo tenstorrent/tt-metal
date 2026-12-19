@@ -32,7 +32,11 @@ void kernel_main() {
         auto dst = get_noc_addr(x, y, get_arg_val<uint32_t>(3 + 2 * pass));
         cb_reserve_back(input, k);
         noc_semaphore_wait(ready, pass + 1);
-#ifdef NEMO_GDP_WIDE_GATE
+#if defined(NEMO_GDP_INPUT) && defined(NEMO_GDP_WIDE_GATE)
+        noc_async_read(src, get_write_ptr(input), k * 128);
+#elif defined(NEMO_GDP_INPUT)
+        noc_async_read(src, get_write_ptr(input), k * (pass ? 64 : 128));
+#elif defined(NEMO_GDP_WIDE_GATE)
         noc_async_read(src, get_write_ptr(input), k * (pass ? 128 : 64));
 #else
         noc_async_read(src, get_write_ptr(input), k * 64);

@@ -17,6 +17,7 @@ from .cache_size import BF16_SLOTS, conversation_pool
 from .dense import BF16, Dense, Exchange, flat
 from .dispatch import HEAD_PRECISION
 from .dsa import cache as dsa_cache
+from .gdp import history as history_format
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
 from .moe.multi import bind_moe
@@ -102,6 +103,8 @@ class Model:
                 reserve_mixed(b, shortcut_pages)
             else:
                 b.mixed = flat(mesh, b.capacity)
+            if history_format.wide_input("decode"):
+                self.exchange._gdp_input = b.gdp_input
             self.exchange._buffers.update(
                 {
                     (0, 3): b.x,

@@ -26,6 +26,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     excluded = stage.excluded_batch if sparse else ()
     tp = not sparse and gdp.tp_decode()
     striped = not sparse and stage.striped
+    wide_input = not sparse and history_format.wide_input("decode")
+    if wide_input and not striped:
+        raise ValueError("Wide GDP input requires striped batched projections")
+    x = b.gdp_input if wide_input else b.x
+    input_flags = [("NEMO_GDP_INPUT", "1")] if wide_input else []
     wide = striped and gdp.wide_gate("decode")
     wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
     gather = sparse and stage.batch_mode >= 1
@@ -247,7 +252,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
         wt = ttnn.RuntimeArgs()
         for c, bank, r, vc in workers.assignments:
             idx = layer.logical_stripe(bank * layer.readers + r)
-            src = normalized if sparse and 16 <= idx < 22 else b.x
+            src = normalized if sparse and 16 <= idx < 22 else x
             gates = []
             if waves:
                 # Only notify the users of one or two affected heads.
@@ -315,7 +320,9 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
         )
         cbs = [
             *([down_input] if scatter else []),
-            activation(0, 96),
+            workers._cb(0, ttnn.float32, 128 * projection_rows, 96 * groups, tiny=True, rows=projection_rows)
+            if wide_input
+            else activation(0, 96),
             *wcbs,
             *([] if scatter else [down_input]),
             activation(16, up) if sparse else history_format.storage(activation(16, up)),
@@ -337,7 +344,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             # Match the remote write address on recurrent and projection workers.
             cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, ttnn.float32 if wide else BF16))
         if striped:
-            cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
+            cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down * (2 if wide_input else 1) / 32)))
         if timing:
             cbs.append(workers._cb(51, BF16, 2048, 1))
         writer = ttnn.KernelDescriptor(
@@ -360,6 +367,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
                 + divide
                 + readout
                 + wide_flags
+                + input_flags
                 + prefix
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
@@ -381,6 +389,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             runtime_args=layer.projection_args(workers, rebalance=rebalance),
             defines=layer.projection_defines
             + ([] if sparse else history_format.flags())
+            + input_flags
             + flush
             + divide
             + grouped
@@ -391,7 +400,9 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack else []),
             config=compute(),
         )
-        extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done, gdp_tp=tp)
+        extra, kernels = b.program(
+            layer.wide, site, peers, res, out, batch, ready, done, gdp_tp=tp, gdp_input=wide_input
+        )
         if ahead is not None:
             assert not sparse
             readers, bufs = ahead.producer(workers, gdp_workers)
@@ -413,11 +424,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     plan = boundary.sending_program(build, site, workers.cores, batch, release=release)
     if exchange is not None:
         plan = exchange.program(existing=plan)
-    tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
+    tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site, gdp_input=wide_input), *state, mixed]
     if ahead is not None:
         assert projected is ahead.buf
         tensors.extend(ahead.weights)
     if projected is not res:
         tensors.append(projected)
     tensors.append(out)
-    return lambda keepalive=exchange: ttnn.generic_op(tensors, plan), b.x, b.update
+    return lambda keepalive=exchange: ttnn.generic_op(tensors, plan), x, b.update

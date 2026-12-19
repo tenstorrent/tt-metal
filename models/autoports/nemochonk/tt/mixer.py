@@ -344,6 +344,10 @@ class Mixer(stream._BankStreamOp):
         chunk = math.gcd(96, down_k)
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
+        wide_input = not indexer and history_format.wide_input("decode")
+        input_flags = [("NEMO_GDP_INPUT", "1")] if wide_input else []
+        if wide_input:
+            x = b.gdp_input
         if indexer:
             assert self.readers == 3
         early = None
@@ -500,7 +504,7 @@ class Mixer(stream._BankStreamOp):
                 ring_flags = [("NEMO_BATCH_RING", "3")]
                 reader.defines = [*reader.defines, *ring_flags]
             cbs = [
-                cb(0, BF16, 64, 96, tiny=True),
+                cb(0, ttnn.float32, 128, 96, tiny=True) if wide_input else cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
                 cb(2, ttnn.float32 if wide else BF16, 128 if wide else 64, down_k, tiny=True),
                 cb(16, BF16, 64, self.cols, tiny=True),
@@ -516,20 +520,21 @@ class Mixer(stream._BankStreamOp):
                 defines=(
                     [("INDEXER", "1")]
                     if indexer
-                    else divide + wide_flags + ([("NEMO_BANK_TIMER", "1")] if bank_profile else [])
+                    else divide + wide_flags + input_flags + ([("NEMO_BANK_TIMER", "1")] if bank_profile else [])
                 ),
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
                 kernel_source=str(
                     gdp.HERE.parent / "batch/project.cpp"
-                    if self.bfp8 or early is not None or wide or history_flags or tp
+                    if self.bfp8 or early is not None or wide or history_flags or tp or wide_input
                     else KERNELS / "mixer_compute.cpp"
                 ),
                 core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
                 defines=self.projection_defines
                 + history_flags
+                + input_flags
                 + divide
                 + ring_flags
                 + ([("NEMO_GDP_TP_ROWS", "1")] if tp else [])
@@ -541,7 +546,17 @@ class Mixer(stream._BankStreamOp):
                 ),
             )
             extra, kernels = self.wide.program(
-                b, site, targets, res, x, out, update, self.stage.ready, self.stage.done, gdp_tp=tp
+                b,
+                site,
+                targets,
+                res,
+                x,
+                out,
+                update,
+                self.stage.ready,
+                self.stage.done,
+                gdp_tp=tp,
+                gdp_input=wide_input,
             )
             if notify:
                 for desc in (writer, fragment[0], kernels[0]):

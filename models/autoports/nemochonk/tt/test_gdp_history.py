@@ -37,6 +37,17 @@ class HistoryTest(unittest.TestCase):
         self.assertTrue(torch.equal(packed[:, :2816].view(torch.float16).float() / 32768, x[:, :2816].float()))
         self.assertTrue(torch.equal(packed[:, 2816:], x[:, 2816:]))
 
+    def test_input_switch(self):
+        for mode in ("decode", "prompt", "both", "off"):
+            with patch.dict(os.environ, NEMO_GDP_INPUT=mode):
+                self.assertEqual(history.wide_input("decode"), mode in ("decode", "both"))
+                self.assertEqual(history.wide_input("prompt"), mode in ("prompt", "both"))
+                with self.assertRaises(ValueError):
+                    history.wide_input("prefill")
+        with patch.dict(os.environ, NEMO_GDP_INPUT="native"):
+            with self.assertRaises(ValueError):
+                history.wide_input("prompt")
+
     def test_switch(self):
         with patch.dict(os.environ, NEMO_GDP_HISTORY="off"):
             t = torch.tensor([19.0])

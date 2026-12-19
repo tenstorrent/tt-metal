@@ -49,8 +49,11 @@ void kernel_main() {
         const uint32_t src = get_arg_val<uint32_t>(1 + pass * 2);
         const uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
         const uint32_t count = pass ? 1 : down;
-#ifdef NEMO_GDP_WIDE_GATE
-        // W1 inputs and all projection outputs remain BF16.
+#if defined(NEMO_GDP_INPUT) && defined(NEMO_GDP_WIDE_GATE)
+        constexpr uint32_t face_row = 64;
+#elif defined(NEMO_GDP_INPUT)
+        const uint32_t face_row = pass ? 32 : 64;
+#elif defined(NEMO_GDP_WIDE_GATE)
         const uint32_t face_row = pass ? 64 : 32;
 #else
         constexpr uint32_t face_row = 32;
@@ -156,6 +159,11 @@ void kernel_main() {
                 const uint32_t sem = get_semaphore(2);
                 auto arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
                 constexpr uint32_t cluster = NEMO_PAIRED_STRIPES;
+#ifdef NEMO_GDP_INPUT
+                constexpr uint32_t w1_row = 128;
+#else
+                constexpr uint32_t w1_row = 64;
+#endif
                 static_assert(cluster == 2 || cluster == 4 || cluster == 8 || cluster == peers);
                 for (uint32_t n = 1; n < cluster; n *= 2) {
                     // Each worker owns n adjacent stripes in their final
@@ -167,19 +175,19 @@ void kernel_main() {
                     if (n >= 4) {
                         // The whole transmitted interval contains adjacent
                         // K panels for both user groups.
-                        const uint32_t p = x_base + begin * groups * rows * 64;
-                        noc_async_write(p, remote(peer, p), n * down * groups * rows * 64);
+                        const uint32_t p = x_base + begin * groups * rows * w1_row;
+                        noc_async_write(p, remote(peer, p), n * down * groups * rows * w1_row);
                     } else {
                         for (uint32_t g = 0; g < groups; ++g) {
-                            const uint32_t p = x_base + (begin / 12 * 24 + g * 12 + begin % 12) * rows * 64;
-                            noc_async_write(p, remote(peer, p), n * down * rows * 64);
+                            const uint32_t p = x_base + (begin / 12 * 24 + g * 12 + begin % 12) * rows * w1_row;
+                            noc_async_write(p, remote(peer, p), n * down * rows * w1_row);
                         }
                     }
 #else
                     const uint32_t peer = first + (slot ^ n);
                     for (uint32_t g = 0; g < groups; ++g) {
-                        const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * 64;
-                        noc_async_write(p, remote(peer, p), n * down * rows * 64);
+                        const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * w1_row;
+                        noc_async_write(p, remote(peer, p), n * down * rows * w1_row);
                     }
 #endif
                     noc_async_write_barrier();
@@ -205,8 +213,8 @@ void kernel_main() {
                     for (uint32_t d = cluster; d < peers; d += cluster) {
                         const uint32_t peer = first + (slot + d) % peers;
                         for (uint32_t g = 0; g < groups; ++g) {
-                            const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * 64;
-                            noc_async_write(p, remote(peer, p), cluster * down * rows * 64);
+                            const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * w1_row;
+                            noc_async_write(p, remote(peer, p), cluster * down * rows * w1_row);
                         }
                     }
                     noc_async_write_barrier();

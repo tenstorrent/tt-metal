@@ -588,14 +588,20 @@ void kernel_main() {
                         }
                         uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
                         uint32_t xy = get_arg_val<uint32_t>(7 + helper);
-                        auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + (page % 16) * 6144);
+#ifdef NEMO_GDP_INPUT
+                        static_assert(slices == 8 && first == 0 && stop == 1);
+                        constexpr uint32_t x_page = 12288;
+#else
+                        constexpr uint32_t x_page = 6144;
+#endif
+                        auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + (page % 16) * x_page);
 #ifdef NEMO_ORDERED_K
                         // Consecutive groups of 3 K tiles per M row.
                         const uint32_t dst = (i / 4) * 32 + 4 * block + i % 4;
 #else
                         const uint32_t dst = i;
 #endif
-                        noc_async_read(addr, get_write_ptr(2) + dst * 6144, 6144);
+                        noc_async_read(addr, get_write_ptr(2) + dst * x_page, x_page);
                     }
 #endif
 #ifndef NEMO_ORDERED_K

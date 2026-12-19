@@ -386,6 +386,11 @@ ALWI void normalize_residual() {
             }
 #endif
             pack_reconfig_data_format(cb_x);
+#if defined(NEMO_GDP_INPUT) && defined(TRISC_PACK)
+            // The subsequent FP32 unpack feeds ten fraction bits to the FPU.
+            // Round them here. The next pack reconfiguration restores full width.
+            ckernel::cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1);
+#endif
             for (uint32_t t = 0; t < tiles; ++t) {
                 pack_tile(t, cb_x);
             }

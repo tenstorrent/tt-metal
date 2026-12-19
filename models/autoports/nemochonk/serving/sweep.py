@@ -103,6 +103,7 @@ def flags(args):
         "short_read",
         "gdp_transport",
         "gdp_pack_round",
+        "gdp_input",
         "gdp_history",
         "gdp_wide_gate",
     ):
@@ -391,6 +392,7 @@ def run(base, args, stats, ids):
                 "rolling_gdp",
                 "gdp_transport",
                 "gdp_pack_round",
+                "gdp_input",
                 "gdp_history",
                 "gdp_wide_gate",
                 "local_plans",

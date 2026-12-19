@@ -114,7 +114,11 @@ ALWI void mix() {
     for (uint32_t t = 0; t < 3; ++t) {
         mul_tiles_bcast_scalar(scaled, inv, t, 0, t);
     }
+#ifdef NEMO_GDP_INPUT
+    emit<false, true>(x, 3);
+#else
     emit(x, 3);
+#endif
     cb_push_back(x, 3);
     cb_pop_front(scaled, 3);
     cb_pop_front(inv, 1);

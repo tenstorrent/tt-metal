@@ -20,10 +20,17 @@ void kernel_main() {
     constexpr uint32_t entry = get_compile_time_arg_val(0), exit = get_compile_time_arg_val(1);
     constexpr uint32_t workers = get_compile_time_arg_val(2), packets = get_compile_time_arg_val(3);
     constexpr auto a = TensorAccessorArgs<4>();
+#ifdef NEMO_GDP_INPUT
+    static_assert(entry && exit && workers == 32);
+    constexpr uint32_t face_row = 64;
+#else
+    constexpr uint32_t face_row = 32;
+#endif
+    constexpr uint32_t x_page = 192 * face_row;
     const auto res = TensorAccessor(a, get_arg_val<uint32_t>(0), residual_bytes);
     const auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(1), 6144);
 #ifndef NEMO_SKIP_DIAGNOSTICS
-    const auto x = TensorAccessor(a, get_arg_val<uint32_t>(2), 6144);
+    const auto x = TensorAccessor(a, get_arg_val<uint32_t>(2), x_page);
     const auto update = TensorAccessor(a, get_arg_val<uint32_t>(3), 6144);
 #else
     static_assert(entry && exit && workers == 32);
@@ -159,13 +166,13 @@ void kernel_main() {
 #endif
             stamps.accumulate(12, [&]() { cb_wait_front(10, 3); });
 #ifndef NEMO_SKIP_DIAGNOSTICS
-            noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
+            noc_async_write(get_read_ptr(10), x.get_noc_addr(i), x_page);
 #endif
 #ifdef NEMO_GDP_K_BLOCK
             // Consecutive groups of three K tiles live on different helpers.
             // Offset by eight helpers along M for balanced slice reads.
             uint32_t page = i / 32;
-            uint32_t dest = get_write_ptr(52) + (page % 16) * 6144 + (i / 16 % 2) * 1024 + (i % 16) * 32;
+            uint32_t dest = get_write_ptr(52) + (page % 16) * x_page + ((i / 16 % 2) * 32 + i % 16) * face_row;
             for (uint32_t r = 0; r < 32; ++r) {
                 const uint32_t j = (r + first) % 32;
 #ifdef NEMO_X_STRIPES
@@ -178,7 +185,7 @@ void kernel_main() {
 #endif
                 auto dst = get_noc_addr(xy >> 16, xy & 65535, dest);
 #ifdef NEMO_STATEFUL_X
-                noc_async_write_one_packet_set_state(dst, 32);
+                noc_async_write_one_packet_set_state(dst, face_row);
 #endif
                 for (uint32_t k = 0; k < 3; ++k) {
 #ifdef NEMO_X_STRIPES
@@ -188,14 +195,14 @@ void kernel_main() {
                     const uint32_t group = (j + 32 - 4 * stripe) % 32;
                     const uint32_t src = get_read_ptr(10) + group * 192 + k * 64;
 #else
-                    uint32_t src = get_read_ptr(10) + j * 192 + k * 64;
+                    uint32_t src = get_read_ptr(10) + (j * 6 + k * 2) * face_row;
 #endif
 #ifdef NEMO_STATEFUL_X
-                    noc_async_write_one_packet_with_state(src, dest + k * 2048);
-                    noc_async_write_one_packet_with_state(src + 32, dest + k * 2048 + 512);
+                    noc_async_write_one_packet_with_state(src, dest + k * 64 * face_row);
+                    noc_async_write_one_packet_with_state(src + face_row, dest + (k * 64 + 16) * face_row);
 #else
-                    noc_async_write(src, dst + k * 2048, 32);
-                    noc_async_write(src + 32, dst + k * 2048 + 512, 32);
+                    noc_async_write(src, dst + k * 64 * face_row, face_row);
+                    noc_async_write(src + face_row, dst + (k * 64 + 16) * face_row, face_row);
 #endif
                 }
             }
