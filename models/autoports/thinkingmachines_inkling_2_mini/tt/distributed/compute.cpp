@@ -42,7 +42,11 @@ void kernel_main() {
     // CB60 belongs to controller masks until every local task retires.
     // Both streams consume full two-slot rings.
     reconfig_data_format<SrcOrder::Reverse>(0, 60);
+#if defined(INK_QKV_PAIR) && defined(INK_ROW_PULL)
+    matmul_block_init<true>(0, 60, 0, 1, 2, 1);
+#else
     matmul_block_init(0, 60);
+#endif
 #ifdef INK_HALF_QKV
     // CB20 contains the same raw 16-bit words as the replicated path.
     // Switch formats only after all controller products have retired.
