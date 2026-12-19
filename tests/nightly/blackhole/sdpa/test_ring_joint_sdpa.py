@@ -8379,9 +8379,11 @@ def run_ring_joint_non_causal(
     check_rows=None,
     timed_iterations=0,
     ccl_row=False,
+    compute_kernel_config=None,
 ):
     """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call).
-    ccl_row: the all-gather runs row-major on the last core row below a full-width SDPA grid, not on the CCL column."""
+    ccl_row: the all-gather runs row-major on the last core row below a full-width SDPA grid, not on the CCL column.
+    compute_kernel_config: in place of the runtime's."""
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
@@ -8437,7 +8439,7 @@ def run_ring_joint_non_causal(
             p_buf_k=gather_k,
             p_buf_v=gather_v,
             program_config=program_config,
-            compute_kernel_config=runtime.compute_kernel_config,
+            compute_kernel_config=compute_kernel_config or runtime.compute_kernel_config,
             ccl_semaphore_handles=runtime.ccl_semaphore_handles,
             num_links=runtime.num_links,
             sp_axis=runtime.sp_axis,
@@ -8681,6 +8683,53 @@ def test_ring_joint_attention_score_bound_interleave_pv(
             run_ring_joint_non_causal(
                 runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "stream_scores": True}, **case
             )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi], ids=["hifi2", "lofi"])
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"bf16": (ttnn.bfloat16, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            {**NON_CAUSAL_SHAPE_AXIS, "q384": (1536, 0, 384, 256), "q384_padded": (1536, 45, 384, 256)},
+        ],
+        {"bf16-padded", "bf8_kv_sink-q384"},
+    ),
+)
+def test_ring_joint_attention_score_bound_matmul_row_sums(
+    fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
+):
+    """matmul_row_sums: the row sums from P x a column of ones on the math thread. The outputs match the pack-thread
+    sums' up to the sums' rounding, at HiFi2 and LoFi, alone and with interleave_pv / stream_scores (each also checked
+    against torch inside run_ring_joint_non_causal)."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    bound = float(math.ceil(score_bound(*inputs[:2])))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                runtime.mesh_device.arch(), math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=False
+            ),
+        )
+        pack, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
+        for extra in ({}, {"interleave_pv": True}, {"interleave_pv": True, "stream_scores": True}):
+            kwargs = {"score_bound": bound, "matmul_row_sums": True, **extra}
+            out, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=kwargs, **case)
+            assert_pcc_rmse(pack, out, 0.9999, None, f"matmul_row_sums {extra} vs pack-thread sums")
+        with expect_error(RuntimeError, "matmul_row_sums needs score_bound"):
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"matmul_row_sums": True}, **case)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
@@ -11348,3 +11397,4 @@ def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
         if trace_id is not None:
             ttnn.release_trace(mesh_device, trace_id)
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
