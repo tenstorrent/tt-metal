@@ -149,6 +149,18 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
         variants = short_schedules()
+        if short == "packets":
+            from .read_channels import short_carry, short_packets
+
+            control = variants["carry-low"]
+            variants = {
+                "carry-low": control,
+                "hold-early": variants["hold-early"],
+                "flow-16": variants["flow-16"],
+                "carry-full": short_carry()["carry-full"],
+                **short_packets(),
+                "low_repeat": control.copy(),
+            }
         if short == "carry":
             from .read_channels import short_carry, short_hold
 

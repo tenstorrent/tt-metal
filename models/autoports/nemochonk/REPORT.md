@@ -1,4 +1,4 @@
-Current item: Check short panel read sizes and routed precision compatibility | Started 2026-12-19T15:39:42Z | Next: Measure dense teacher accuracy and sampler regions | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Qualify combined two-network short reads and dense accuracy | Started 2026-12-19T15:41:34Z | Next: Check direct mixed-rank expert delivery and instrumentation | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1974,3 +1974,9 @@ Reviewed the generated kernels and integrated the nine synthetic source files wi
 1797694715 (.0028 h). Region 128 with penalties passed the exact steps, B4/8/16 47.66/249.71/366.26 µs vs compulsory reads 4.096/8.192/16.384 µs. Penalty-free timings decide the greedy default.
 
 Routed precision review .016 h estimated, .013 actual. Both variants already passed isolated L5/27/66 at B1/2/4/8/16. The six teachers have only seen other changes to date. The lead-stripe variant precludes this experiment, and is disabled here. Bit 1 splits the latent, 2 widens expert inputs, 4 adds scaled FP16 transport. Compare 7 then 3 with the same conversation flags, .04 h board each. This tests decode, leaving the prompt fixed.
+
+### Combine short read bursts with route reuse
+
+Correction to the preliminary progress note. The unit of flow-16 is KiB per packet, not tiles. Per 96-tile expert read each worker fetches 55296 and 30720 bytes. The split-reader loop in plane_transfer.hpp uses twelve packets per plane when packet sizing is absent. The 16 KiB configuration uses four then three including seam handling. The .601 ± .076 ms gain and .395 ± .104 ms for slot reuse are upper estimates before overlap. Try both, separately with the existing two-network low and high plane variants, with 8 KiB as intermediate. Project 0–.60 ms over reuse alone, at most about 1.25% of B1 48.19 ms TTFT. Estimate .025 h implementation and .037 h board.
+
+1797694726 (.0411 h). The wide dense teacher run restored all 2770 positions bit for bit against cold. Short, long and agent pass, p95 .0038424/.0062695/.0080532. Tool-control .0052272/.0262639, tool-reply .0022583/.0117906, and clipped stress .2393828/1.1278685 all fail. Reject this remedy. 1797694874 (.003 h) dense TP at L1/3/69/71 takes 98.713–99.109 µs with 74.39–74.69% DRAM. 1797694885 (.002 h) region 128 penalties again passed exact, B16 366.39 µs. Packet implementation .015 h plus tests.

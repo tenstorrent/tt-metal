@@ -254,6 +254,18 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(schedules["carry-low"], short_carry()["carry-low"])
         self.assertNotIn("planes", schedules["hold-early"])
 
+    def test_short_packets(self):
+        from .read_channels import short_carry, short_schedules
+
+        schedules = short_schedules()
+        self.assertEqual(schedules["flow-16"], dict(schedules["hold-early"], burst=(16, 16)))
+        for n in (8, 16):
+            for label, original in (("low", "carry-low"), ("high", "carry-full")):
+                self.assertEqual(schedules[f"packet-{label}-{n}"], dict(short_carry()[original], burst=(n, n)))
+            self.assertEqual(
+                schedules[f"packet-joint-{n}"], dict(schedules["hold-early"], burst=(n, n), fast_rank=True, reuse=True)
+            )
+
     def test_medium_schedules(self):
         from .read_channels import available, medium_schedules, prefix_schedules
 

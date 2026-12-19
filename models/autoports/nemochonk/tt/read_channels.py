@@ -267,6 +267,19 @@ def short_carry():
     }
 
 
+def short_packets():
+    """Size contiguous plane reads with either one or two issuing RISCs."""
+    paired = short_carry()
+    bases = {
+        "joint": dict(short_hold()["hold-early"], fast_rank=True, reuse=True),
+        "low": paired["carry-low"],
+        "high": paired["carry-full"],
+    }
+    return {
+        f"packet-{name}-{size}": dict(config, burst=(size, size)) for name, config in bases.items() for size in (8, 16)
+    }
+
+
 def active_schedules():
     active = short_active()
     return {
@@ -298,6 +311,8 @@ def short_schedules():
         "hold-early": short_hold()["hold-early"],
         "planes-all": short_planes()["planes-all"],
         "carry-low": short_carry()["carry-low"],
+        "flow-16": short_flow()["flow-16"],
+        **short_packets(),
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 

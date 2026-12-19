@@ -487,6 +487,7 @@ def main():
             "pulse",
             "planes",
             "carry",
+            "packets",
         ),
         help="Compare T128 planner, W1 lag, PACK and response channels",
     )
