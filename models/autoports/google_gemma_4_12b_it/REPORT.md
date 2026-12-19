@@ -1,4 +1,4 @@
-Status: current item: final measurements on ab8a44d1adb (new prefill package + installed SDPA build 79b1364e21d): decode, prefill, long accuracy, served bench + check, GPQA-10 | started: 2026-12-19T08:26Z | next item: GPQA subset with all-bf16 weights (does weight precision explain the gap to the card?) | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
+Status: current item: GPQA subset with all-bf16 weights on 71997481125 (does weight precision explain the gap to the card?) | started: 2026-12-19T09:41Z | next item: REPORT final pass on release commit ab8a44d1adb, then the item furthest from its goal | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -437,6 +437,15 @@ chips). Target: p150 = chip 2 of a p300c card (TT_VISIBLE_DEVICES=2; card 2,3 re
 next to this file.
 
 ## Choices and why (running list)
+- Prefill package (sliding K-loop narrowing, fused q/k/v epilogue, HiFi3 SDPA) on by default: kept by accuracy
+  against fp32 first (agentic, the served workload closest to its bound, KL 0.0265 → 0.0195; reasoning better; code
+  p95/top-1 better, mean worse from one position; window1536 top-1 −0.3 point; long32k 0.0089 → 0.0116, within bounds)
+  and speed second (−5% at 4096, −2% at 32768, +4% at 262144). The narrowing alone is bit-exact; HiFi3 alone is the
+  best at long context; the fused epilogue alone at HiFi2 is worse (it removes a q/k gain bias that offset an SDPA
+  bias), so it ships only with HiFi3.
+- The release commit is ab8a44d1adb. The long evals (GPQA-198 ×2, tau2) ran on 8a9995326e1 / 71997481125 /
+  3aba253de15, before the prefill package; the package's effect on them is bounded by the KL tables in section 4,
+  and GPQA-10 on the release commit (7/10) is within the interval of the earlier GPQA-10 runs.
 - Decode: one fused program per layer (M engine on 16 cores in two columns streaming weights at the DRAM rate +
   an attention stage on the other ~90 cores), batch buckets TH 2/4/8/16 rows. One step = 48 layer programs + LM head.
 - KV cache bf16 by default (GEMMA4_KV_DTYPE=bfp8 for the compressed cache): bfp8 K/V was the largest single source of
