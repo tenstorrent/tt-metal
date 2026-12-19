@@ -309,3 +309,16 @@ Updates bit-identical to ILV 0. B=16 upc2 105.91 -> 103.57 us/program; landing -
 (recurrence for 2 items 8.3 vs 10.2 us). Less than the -6..-8 estimated: the sections are SFPU bound, so there is little
 pack / unpack latency to hide. Item 1's gate waits for the x build (0x604, 3.5 us after the landing). CBs +60 KB per
 core at upc 2 (359 -> 419 KB). B=1 (one item) unchanged: 48.96 us.
+
+**Padding vs the fp32 golden** (gdp_padgold2, 93604ef, test_gdp_rt 3b; final state from zero, max over heads of the
+state rel err vs reference/model.py): [0,288) unpadded 7.649e-3, padded to 320 / 640 / 1280 rows 7.629e-3 / 7.629e-3 /
+7.606e-3; [0,64) 8.487e-3 -> 8.446e-3 at every padding; [0,300) at 320 rows 8.488e-3, 640 / 1280 8.175e-3. Legacy (host
+row mask) and RT (kernel zeroing) identical; conv state identical. Pad rows change the state at the 1e-4..5e-4 level
+(rounding: the padded state is never further from fp32), they do not leak into it. The CPU chunked model (tf32 operands,
+conv-tail k / v in the first 3 pad tokens, g = beta = 0) gives bit-identical states at T = n, 320, 640. So greedy decode
+diverging after a padded prefill compares two equally accurate states (rel diff ~5e-4 against an error of ~8e-3 each);
+judge it by KL against the fp32 golden, not by padded vs unpadded agreement.
+
+**Prefill conv chunk** (gdp_convchunk2, 2ffc067; default 64 since c9937d3): qkv_causal_conv1d_silu outputs bit-identical
+for every channel_chunk_size; ms at 8192 / 2048: 384 0.563 / 0.171, 192 0.550 / 0.152, 128 0.527 / 0.147, 96 0.519 /
+0.144, 64 0.483 / 0.135; 704..1408 slower, 2112 does not fit L1.
