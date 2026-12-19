@@ -273,18 +273,28 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 (greedy, no min_tokens) 0; during GPQA-198 0 of 171857. The adapter prints `host_sampled_steps` / `total_steps` every 60 s and at exit.
 
 ## Choices and why
-- Decode (before P2; P2 now replaces SDPA decode + reshard + concat, see Outcome 1): each layer is two fused programs (P1, P4) plus stock ops for KV update, SDPA decode and concat-heads; the LM
-  head, embedding and top-64 candidate selection are fused programs; the final 64-of-2048 merge + sampling are stock.
-  Stock ops kept (reason): paged_update_cache, paged SDPA decode, nlp_concat_heads_decode (paged KV + sliding window
-  + GQA attention in a custom kernel not yet built; ~70 µs/layer of the gap), topk/sampling merge (171 µs; fusing into
-  the LM writer is next on the sampler side).
-  Stock SDPA decode measured (ablation, `DM_ABLATE` in tt/decode.py): removing it saves 2.3 ms of 19.4 at b1/4K and
-  17.4 ms of 38.7 at b16/32K (global layers 71 µs/layer at b1/4K vs a ~4 µs floor, 1.54 ms at b16/32K vs 1.11;
-  sliding 46 µs/layer at b1, 124 µs at b16/32K vs 70); removing concat-heads saves ~0, KV update 0.6 ms. Its knobs
-  (cores per head 1/2/4/16, k chunk 64-512, kernel-config ring size) gave no gain anywhere (grid in
-  `logs/sdpa_grid.sh`, all within +-3%; ring32/kcg512/cg32 do not fit L1). The remaining time is the op's own fixed
-  cost per call, so only a fused attention kernel closes it: est. -1.4 ms at b1 (~7%), -3.7 ms at b16/32K (~10%), ~8-10 h.
-- Prefill: stock ttnn ops (minimal_matmul, chunked SDPA, rms_norm, all_reduce); fusing has not started.
+- Decode, per layer: three fused programs, P1 (QKV + q/k/v norms + rope), P2 (paged attention for both layer kinds,
+  plus the new K/V rows for B <= 8), P4 (O + all-reduce + norms + residual + GeGLU MLP + all-reduce + norms); per step:
+  the embedding, rope tables and LM head (final norm + matmul + softcap + per-core top-64) are fused programs too. The
+  traced b16 step has 146 fused programs and these stock ops, each with its reason:
+  - paged_update_cache x2 per layer at B = 16 only: the bfp8 cache needs a read-modify-write of each row's tile; the
+    same write inside P2 is faster up to B=8 and slower at B=16 (21.16 vs 21.11 ms), so the 16-user bucket keeps the
+    stock op (0.63 ms per step, `logs/kvab.log`).
+  - the step's tail (top-k merge of the two chips' candidates: typecast, all_gather x2, reduce, binary ops, untilize;
+    then manual_seed, sampling, plus_one x2 for positions; 0.12-0.16 ms per step together): vLLM's sampling semantics
+    (temperature / top-k / top-p / per-request seeds) live in the stock sampling op and the cross-chip merge needs a
+    fabric exchange; fusing them could save at most ~0.1 ms per step (<1%), not worth a new kernel.
+- Prefill, per layer: fused programs PQ (q/k/v head split + norms + rope) and PN x2 (norm + residual [+ norm / layer
+  scale]); stock ops, each with its reason:
+  - matmuls (qkv, o, down; gate/up as one minimal_matmul with fused GeGLU from 512 rows, changed outside the folder):
+    FPU-bound at long chunks, where the stock blocked matmul is the best measured kernel (per-shape blocking tried, no
+    gain); at <= 256 rows the 1D matmul beats every stock alternative but sits 2.5-3.7x above its floor (Not done).
+  - chunked paged SDPA (two opt-ins added to the op, outside the folder): the op already has the paged, causal,
+    sliding-window chunked algorithm; a fused prefill attention would duplicate it for ~10% of prefill time.
+  - all_reduce (reduce-scatter + all-gather) x2: a fused matmul + reduce-scatter was tried and gave no gain; bfp8
+    partials no gain and less accurate (attempts).
+  - nlp_concat_heads (3.5 ms per 4096 chunk, <1%), paged_fill_cache x2 and their typecasts (~4 ms): writing heads
+    straight from SDPA was tried (no gain); the cache fill keeps the paged layout's stock writer.
 - Embedding scale: exact sqrt(3840) = 61.9677 in decode and prefill (the fp32 reference's value); HF's bf16 checkpoint
   rounds it to 62.0 (up to ~1e-3 KL difference).
 - Prefill programs do not depend on positions or block ids (device start tensors for slices and chunked SDPA, masks
