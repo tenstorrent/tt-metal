@@ -33,6 +33,12 @@ void kernel_main() {
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t ring_index = get_named_compile_time_arg_val("ring_index");
     constexpr uint32_t cb_progress = get_named_compile_time_arg_val("cb_progress");
+    // staged: the rows go to the reduce-scatter's L1 staging buffer (moe_routing_device_operation.hpp, CombineSignal)
+    constexpr bool staged = get_named_compile_time_arg_val("staged") != 0;
+    constexpr uint32_t staging_buffers = get_named_compile_time_arg_val("staging_buffers");
+    constexpr uint32_t staging_group_pages = get_named_compile_time_arg_val("staging_group_pages");
+    constexpr uint32_t staging_progress_page = get_named_compile_time_arg_val("staging_progress_page");
+    constexpr uint32_t num_readers = get_named_compile_time_arg_val("num_readers");
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     Noc noc;
@@ -69,9 +75,19 @@ void kernel_main() {
                 ++forwarded;
             }
         };
+        // staged: the readers' progress (groups done), read here from the staging buffer's progress page
+        const uint32_t poll = slots + num_cores * 16;
         if (me == 0) {
             for (uint32_t c = 0; c < num_cores; ++c) {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + c * 16)[0] = 0;
+            }
+            if constexpr (staged) {
+                for (uint32_t w = 0; w < num_readers * 4; ++w) {
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(poll)[w] = 0;
+                }
+                asm volatile("fence" ::: "memory");
+                noc_async_write(poll, out_acc.get_noc_addr(staging_progress_page), num_readers * 16);
+                noc_async_write_barrier();  // zeroed before any core polls it (they wait for the release)
             }
             asm volatile("fence" ::: "memory");
             for (uint32_t c = 0; c < num_cores; ++c) {
@@ -80,16 +96,46 @@ void kernel_main() {
             }
         }
         const uint64_t my_slot = get_noc_addr(master & 0xFFFF, master >> 16, slots + me * 16);
+        // staged: group k's buffer is free once every reader is past group k - staging_buffers
+        const auto wait_free = [&](uint32_t k) {
+            noc_semaphore_wait_min(release, 1);
+            const uint64_t progress = out_acc.get_noc_addr(staging_progress_page);
+            while (true) {
+                noc_async_read(progress, poll, num_readers * 16);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                uint32_t done = 0xFFFFFFFF;
+                for (uint32_t r = 0; r < num_readers; ++r) {
+                    const uint32_t v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(poll + r * 16)[0];
+                    done = v < done ? v : done;
+                }
+                if (done + staging_buffers > k) {
+                    return;
+                }
+                if (me == 0) {
+                    forward();
+                }
+            }
+        };
         for (uint32_t k = 0; k < Order::G; ++k) {
             uint32_t start, count;
             Order::share(me, k, start, count);
+            if constexpr (staged) {
+                if (k >= staging_buffers && count > 0) {
+                    wait_free(k);
+                }
+            }
             for (uint32_t j = start; j < start + count; ++j) {
                 const uint32_t u = Order::unit(ring_index, k, j);
+                // staged: slice j / US of the group at its half of buffer k % staging_buffers
+                const uint32_t first = staged ? (k % staging_buffers) * staging_group_pages +
+                                                    (j / Order::US) * (staging_group_pages / 2) + (j % Order::US) * DT
+                                              : u * DT;
                 for (uint32_t b = 0; b < DT / DB; ++b) {
                     cbo.wait_front(DB);
                     for (uint32_t i = 0; i < DB; ++i) {
                         noc.async_write(
-                            cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
+                            cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = first + b * DB + i});
                     }
                     noc.async_write_barrier();
                     cbo.pop_front(DB);

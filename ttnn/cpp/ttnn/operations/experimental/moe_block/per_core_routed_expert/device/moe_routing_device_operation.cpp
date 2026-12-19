@@ -896,16 +896,26 @@ ProgramDescriptor routed_combine_descriptor(
     // tile (top_k at most) one fp32 tile, double-buffered.
     const uint32_t row_chunks = std::min(top_k, 4u);  // K tiles of rows the reader may run ahead
     const bool step_order = signal.has_value();
-    const uint32_t progress_bytes = step_order ? grid.num_cores * 16 : 0;  // the master's progress slots
+    const bool staged = step_order && signal->staging.has_value();
+    // the master's progress slots; with staging after them the reduce-scatter readers' progress as last read
+    const uint32_t poll_bytes = staged ? tt::round_up(signal->num_readers * 16, 64) : 0;
+    const uint32_t progress_bytes = step_order ? grid.num_cores * 16 + poll_bytes : 0;
+    // the staging buffer's share of each core's L1 (an L1 interleaved buffer: its pages dealt over the L1 banks)
+    const uint64_t staging_bytes =
+        staged ? tt::div_up(signal->staging->buffer()->num_pages(),
+                            signal->staging->device()->allocator()->get_num_banks(BufferType::L1)) *
+                     uint64_t{signal->staging->buffer()->aligned_page_size()}
+               : 0;
     const auto footprint = [&](uint64_t block_tiles) -> uint64_t {
         return (2ull * row_chunks + top_k) * block_tiles * BF16_TILE + 2ull * top_k * FP32_TILE +
                2ull * block_tiles * out_tile_bytes + scratch_bytes + progress_bytes + 128;
     };
     uint32_t block_tiles = MAX_BLOCK_TILES;
-    while (block_tiles > 1 && (d_tiles % block_tiles != 0 || footprint(block_tiles) > l1_budget(y))) {
+    const uint64_t budget = l1_budget(y) > staging_bytes ? l1_budget(y) - staging_bytes : 0;
+    while (block_tiles > 1 && (d_tiles % block_tiles != 0 || footprint(block_tiles) > budget)) {
         --block_tiles;
     }
-    TT_FATAL(footprint(block_tiles) <= l1_budget(y), "moe_routed_combine: top-k {} does not fit in a core's L1", top_k);
+    TT_FATAL(footprint(block_tiles) <= budget, "moe_routed_combine: top-k {} does not fit in a core's L1", top_k);
 
     enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
@@ -966,6 +976,11 @@ ProgramDescriptor routed_combine_descriptor(
         {"o_pairs", o_pairs},
         {"o_zero", o_zero},
         {"zero_bytes", ZERO_BYTES},
+        {"staged", staged ? 1u : 0u},
+        {"staging_buffers", staged ? signal->staging_buffers : 1u},
+        {"staging_group_pages", staged ? signal->staging_group_pages : 0u},
+        {"staging_progress_page", staged ? signal->staging_progress_page : 0u},
+        {"num_readers", staged ? signal->num_readers : 0u},
     };
 
     auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});
@@ -975,9 +990,10 @@ ProgramDescriptor routed_combine_descriptor(
     reader.emplace_common_runtime_args({t.combine_row_index.buffer(), t.weights.buffer(), y.buffer()});
 
     auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, WriterConfigDescriptor{});
-    TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
+    Buffer* const destination = staged ? signal->staging->buffer() : out.buffer();
+    TensorAccessorArgs(destination).append_to(writer.compile_time_args);
     KernelDescriptor::RTArgList writer_args;
-    writer_args.push_back(out.buffer());
+    writer_args.push_back(destination);
     if (signal.has_value()) {
         const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
         writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
