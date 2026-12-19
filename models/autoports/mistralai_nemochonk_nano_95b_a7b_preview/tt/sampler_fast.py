@@ -198,9 +198,10 @@ class LocalTopK:
         stage = -(-ROWS * n * 2 // TILE)
         land = -(-G * n * 2 // TILE)
         cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 3)]
-        # merge version: 1 topk_writer.cpp, 2 topk_writer2.cpp (default since job topk2), 3 topk_writer3.cpp +
-        # topk_reader3.cpp (both merge scans split between BRISC and NCRISC; opt-in until its device check passes)
-        self.version = int(os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "2"))
+        # merge version: 1 topk_writer.cpp, 2 topk_writer2.cpp (job topk2), 3 topk_writer3.cpp + topk_reader3.cpp (both
+        # merge scans split between BRISC and NCRISC; default since job topk3 at b6ad78b3eda: exact, test_sampler_card
+        # and test_draw PASS, LocalTopK 76.8 -> 62.5 us)
+        self.version = int(os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "3"))
         assert self.version in (1, 2, 3), self.version
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0)
                 for i in range(3 if self.version == 3 else 1)]
@@ -219,8 +220,7 @@ class LocalTopK:
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)) if self.version == 3 else kd(
                 "topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
-        # the faster merge (topk_writer2.cpp) by default since job topk2 (a00619cfb0b: exact vs torch.topk, test_sampler_card
-        # and test_draw PASS, LocalTopK 143 -> 76.8 us); NEMOCHONK_SAMPLER_TOPK_WRITER=1 keeps topk_writer.cpp
+        # NEMOCHONK_SAMPLER_TOPK_WRITER=2 / 1 select the earlier merges
         writer = {1: "topk_writer.cpp", 2: "topk_writer2.cpp", 3: "topk_writer3.cpp"}[self.version]
         wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
