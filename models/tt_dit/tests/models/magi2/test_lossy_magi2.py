@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 
 import numpy as np
 import pytest
@@ -51,18 +52,7 @@ def _cache(**kw) -> PreviewCacheConfig:
 # name -> Magi2Config overrides
 CANDIDATES = {
     "base": {},
-    # step caching: F1B0, the threshold on the relative L1 change of layer 0's output, warmup steps, at most
-    # `mc` cached steps in a row, TaylorSeer order
-    **{
-        f"c{thr}_w{w}_mc{mc}_t{o}": {
-            "preview_cache": _cache(residual_diff_threshold=thr, max_warmup_steps=w, max_continuous_cached_steps=mc,
-                                    taylorseer_order=o)  # fmt: skip
-        }
-        for thr in (0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.2)
-        for w in (4, 10)
-        for mc in (1, 2, 3)
-        for o in (0, 1, 2)
-    },
+    # step caching: see _cache_candidate
     # fewer preview steps
     "s70": {"num_inference_steps": 70},
     "s50": {"num_inference_steps": 50},
@@ -75,13 +65,33 @@ CANDIDATES = {
 }
 
 
+_CACHE_KEYS = {"w": "max_warmup_steps", "mc": "max_continuous_cached_steps", "t": "taylorseer_order",
+               "f": "Fn_compute_blocks", "b": "Bn_compute_blocks", "m": "max_cached_steps"}  # fmt: skip
+
+
+def _cache_candidate(name: str) -> dict | None:
+    """Step caching from its name: "c<threshold>" then "_<key><value>" fields, keys w (warmup steps), mc (most cached
+    steps in a row), t (TaylorSeer order), f / b (leading / trailing layers always computed), m (most cached steps),
+    a (audio threshold); e.g. "c0.05_w10_mc2_t0_b2". Defaults: DBCacheConfig's."""
+    m = re.fullmatch(r"c([0-9.]+)((?:_[a-z]+[0-9.]+)*)", name)
+    if m is None:
+        return None
+    kw, audio = {"residual_diff_threshold": float(m.group(1))}, None
+    for key, value in re.findall(r"_([a-z]+)([0-9.]+)", m.group(2)):
+        if key == "a":
+            audio = float(value)
+        else:
+            kw[_CACHE_KEYS[key]] = int(value)
+    return {"preview_cache": _cache(**kw, audio=audio)}
+
+
 def _settings(names: str) -> dict:
     """The overrides of '+'-joined candidate names, merged (e.g. "c0.08_w4_mc2_t1+ru0")."""
     out = {"refiner": {}}
     for name in names.split("+"):
-        if name not in CANDIDATES:
+        spec = dict(CANDIDATES[name]) if name in CANDIDATES else _cache_candidate(name)
+        if spec is None:
             raise KeyError(f"unknown candidate {name}")
-        spec = dict(CANDIDATES[name])
         out["refiner"].update(spec.pop("refiner", {}))
         out.update(spec)
     return out
