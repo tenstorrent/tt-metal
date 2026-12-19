@@ -25,12 +25,12 @@ class TtTrainMetricsData(BaseModel):
     model_name: str = Field(
         ...,
         min_length=1,
-        description="Display name of the model, e.g. Linear Regression TP+DP.",
+        description="Display name of the model, e.g. Llama 8B TP=8 DDP=4 Shakespeare.",
     )
     model_filename: str = Field(
         ...,
         min_length=1,
-        description="Base filename of the model binary, e.g. linear_regression_tp_dp.",
+        description="Base filename of the model binary, e.g. llama_8b_tp8_ddp4_shakespeare.",
     )
     binary_name: str = Field(
         ...,

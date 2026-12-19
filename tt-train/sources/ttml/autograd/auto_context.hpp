@@ -6,7 +6,9 @@
 
 #include <core/ttnn_all_includes.hpp>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -127,6 +129,14 @@ public:
 
     [[nodiscard]] GradMode get_gradient_mode() const;
 
+    // Tensor::backward() calls enter_backward() before its node loop and exit_backward() after it. They count rather
+    // than set a flag because a grad function can run a backward of its own: the memory-efficient runner recomputes a
+    // block's forward inside the backward and backpropagates through it. A forward that runs with gradients enabled
+    // while a backward is in progress is such a recompute, and ttml.fsdp keeps the weights it gathered for it.
+    void enter_backward();
+    void exit_backward();
+    [[nodiscard]] bool is_backward_in_progress() const;
+
     ~AutoContext() = default;  // to make it work with unique_ptr.
 
     [[nodiscard]] ttnn::distributed::MeshDevice& get_device();
@@ -151,7 +161,8 @@ public:
     core::TTProfiler& get_profiler();
     void close_profiler();
 
-    [[nodiscard]] core::distributed::CCLResources& get_ccl_resources();
+    // One CCLResources per cluster axis; see CCLResources for why they must not be shared.
+    [[nodiscard]] core::distributed::CCLResources& get_ccl_resources(std::optional<uint32_t> cluster_axis);
 
     // A device tensor an op needs on every call but never changes (e.g. a constant index), made on first use with
     // `make` and kept until close_device, so forwards do no host writes for it.
@@ -182,15 +193,17 @@ private:
     std::mt19937 m_generator;
 
     GradMode m_grads_mode = GradMode::ENABLED;
+    uint32_t m_backward_depth = 0U;
 
     Graph m_graph;
     tt::tt_metal::distributed::MeshShape m_mesh_shape = tt::tt_metal::distributed::MeshShape(1, 1);
     std::unique_ptr<core::MeshDevice> m_device;
 
-    std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> m_distributed_context;
+    // Whether initialize_distributed_context ran: the context itself is DistributedContext's current world.
+    bool m_initialized_distributed_context = false;
     std::unique_ptr<core::TTProfiler> m_profiler;
 
-    std::unique_ptr<core::distributed::CCLResources> m_ccl_resources;
+    std::map<std::optional<uint32_t>, core::distributed::CCLResources> m_ccl_resources;
     std::unordered_map<std::string, ttnn::Tensor> m_device_constants;
 
     std::unique_ptr<core::distributed::SocketManager> m_socket_manager;

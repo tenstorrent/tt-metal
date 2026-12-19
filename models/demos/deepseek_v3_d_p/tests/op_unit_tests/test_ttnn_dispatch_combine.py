@@ -18,16 +18,12 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -382,14 +378,11 @@ def run_dispatch_combine(
 DISPATCH_COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, False),
     ("glm_53", GLM53Config, True),
-    ("kimi_k2_7", KimiK27Config, True),
-    ("minimax_m27", MiniMaxM27Config, True),
-    ("dsv4_pro", DeepSeekV4ProConfig, True),
-    ("dsv4_flash", DeepSeekV4FlashConfig, True),
+    ("moe_7168x2048", Moe7168x2048, True),
+    ("moe_3072x1536", Moe3072x1536, True),
+    ("dsv4_pro", ProShape, True),
+    ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
-    # Mistral-Small-4-119B. Only emb_dim (4096) is model-dependent here; its 128 routed experts
-    # land on the same // 4 count as gptoss_120b (32), well inside the fixed capacity tuning above.
-    ("mistral4", MistralSmall4Config, True),
 ]
 
 

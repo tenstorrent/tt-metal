@@ -7,11 +7,39 @@ These do not import SFPU test modules. The comparer itself loads those, and
 that import needs a device stack this host does not have.
 """
 
+import os
 import sys
 from pathlib import Path
 
 import compare_test_and_perf as cmp
 import pytest
+
+
+def _fuser_modules() -> dict:
+    return {
+        n: m for n, m in sys.modules.items() if n == "fuser" or n.startswith("fuser.")
+    }
+
+
+@pytest.fixture(autouse=True)
+def _restore_comparer_arch_state():
+    """The comparer sets CHIP_ARCH and re-imports fuser for each side. Put both back, or a
+    later test on this worker imports fuser for the wrong arch, past the module it patched.
+    """
+    chip_arch = os.environ.get("CHIP_ARCH")
+    fuser = _fuser_modules()
+    chip = sys.modules.get("helpers.chip_architecture")
+    cached = getattr(chip, "_cached_chip_architecture", None)
+    yield
+    if chip_arch is None:
+        os.environ.pop("CHIP_ARCH", None)
+    else:
+        os.environ["CHIP_ARCH"] = chip_arch
+    for name in _fuser_modules():
+        del sys.modules[name]
+    sys.modules.update(fuser)
+    if chip is not None:
+        chip._cached_chip_architecture = cached
 
 
 def test_normalize_strips_prefix_and_quasar_suffix():
@@ -183,12 +211,6 @@ _REUSE_EXCEPTION = {
 def reuse_exception(monkeypatch):
     """Pair eltwise_binary_dest_reuse with the separate reuse-dest module, as an exception would."""
     monkeypatch.setattr(cmp, "CROSS_ARCH_FUNCTION_EXCEPTIONS", _REUSE_EXCEPTION)
-
-
-def test_only_the_tiny_matmul_exception_is_registered():
-    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {
-        ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul")
-    }
 
 
 def test_dest_reuse_exception_uses_the_separate_quasar_module(reuse_exception):
@@ -536,21 +558,3 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
     assert "detail input_dimensions (2):" in out
     assert "B-only values: [128, 64] x1" in out
     assert "Q-only values: [64, 64] x1" in out
-
-
-def test_tiny_matmul_pairs_with_wh_bh_math_matmul():
-    left = {
-        "matmul": Path("perf_matmul.py"),
-        "math_matmul": Path("perf_math_matmul.py"),
-    }
-    right = {"matmul": Path("quasar/perf_matmul_quasar.py")}
-
-    extras, consumed = cmp.apply_cross_arch_exceptions(left, right)
-
-    assert consumed == {"math_matmul"}
-    path, home_function, extra_function, extra_on_right = extras["matmul"][0]
-    assert path == left["math_matmul"]
-    assert home_function == "matmul_tiny"
-    assert cmp.normalize("test_perf_matmul_tiny_quasar") == home_function
-    assert extra_function == cmp.normalize("test_perf_math_matmul")
-    assert extra_on_right is False

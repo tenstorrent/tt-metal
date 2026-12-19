@@ -176,16 +176,18 @@ class DFlashDraft:
         r.deallocate(True)
         return y
 
-    def add_prompt_context(self, features, chunk):
-        """Context of prompt positions 0 .. n - 1 (prefill-style: [1, heads, rows, head_dim] K / V, paged_fill_cache of
-        block-aligned chunks; positions past n in the last chunk are rewritten before they are read). features: host
-        [n, 5 * hidden] target hidden states (target_layer_ids order)."""
-        n = features.shape[0]
+    def add_prompt_context(self, features, chunk, start=0):
+        """Context of prompt positions start .. start + n - 1 (prefill-style: [1, heads, rows, head_dim] K / V,
+        paged_fill_cache of block-aligned chunks; positions past them in the last chunk are rewritten before they are
+        read). features: host [n, 5 * hidden] target hidden states (target_layer_ids order) of those positions; start:
+        a multiple of block_size (a drafter with an attention window needs only the prompt's last window positions)."""
+        assert start % self.block_size == 0, f"add_prompt_context: start {start} is not block aligned"
+        n = start + features.shape[0]
         mesh = self.mesh_device
-        for s0 in range(0, n, chunk):
+        for s0 in range(start, n, chunk):
             rows = min(chunk, -(-(n - s0) // self.block_size) * self.block_size)
             x = torch.zeros(1, 1, rows, self.ctx_in)
-            x[0, 0, : min(rows, n - s0)] = features[s0 : s0 + rows].float()
+            x[0, 0, : min(rows, n - s0)] = features[s0 - start : s0 - start + rows].float()
             tx = ttnn.from_torch(
                 x,
                 dtype=ttnn.bfloat16,

@@ -58,6 +58,8 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["column_groups_per_weight_slot"] = p.column_groups_per_weight_slot;
     d["units_per_core"] = p.units_per_core;
     d["gate_up_k_blocks"] = p.gate_up_k_blocks;
+    d["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
+    d["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     d["down_core_count"] = p.down_cores.size();
     d["down_columns_per_core"] = p.down_columns_per_core;
     d["down_first_columns"] = p.down_first_columns;

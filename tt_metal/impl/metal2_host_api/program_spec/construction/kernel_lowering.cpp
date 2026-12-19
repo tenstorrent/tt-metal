@@ -15,7 +15,7 @@
 #include <variant>
 #include <vector>
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
@@ -214,6 +214,11 @@ experimental::quasar::QuasarComputeConfig MakeGen2ComputeConfig(
     std::vector<UnpackToDestMode> unpack_dst_modes =
         BuildUnpackToDestModeVector(compute_config.unpack_modes, dfb_name_to_slot, hal);
 
+    // The same two lists RegisterDataflowBuffers turns into a DFB's unpack_on_trisc3 / pack_on_trisc3.
+    const bool uses_sfpu_pipeline_dfbs =
+        compute_config.config_2xx.has_value() && (!compute_config.config_2xx->sfpu_pipeline_consumed_dfbs.empty() ||
+                                                  !compute_config.config_2xx->sfpu_pipeline_produced_dfbs.empty());
+
     return experimental::quasar::QuasarComputeConfig{
         .num_threads_per_cluster = kernel_spec.num_threads,
         .math_fidelity = compute_config.fpu_math_fidelity,
@@ -222,6 +227,7 @@ experimental::quasar::QuasarComputeConfig MakeGen2ComputeConfig(
         .unpack_to_dest_mode = unpack_dst_modes,
         .math_approx_mode = (compute_config.sfpu_precision_mode == Precision::Approximate),
         .enable_trisc0_rvv = compute_config.config_2xx.has_value() && compute_config.config_2xx->enable_unpack_rvv,
+        .uses_sfpu_pipeline_dfbs = uses_sfpu_pipeline_dfbs,
         .compile_args = {},  // Compile args are passed via named_compile_args
         .defines = to_defines_map(kernel_spec.compiler_options.defines),
         .named_compile_args = to_named_compile_args_map(kernel_spec.compile_time_args),
@@ -406,6 +412,19 @@ LoweredKernel LowerKernel(
     ta_bindings.crta_layout.global_semaphore_section_words =
         static_cast<uint32_t>(kernel_spec.global_semaphore_bindings.size());
 
+    // MeshSocket bindings: one config address word each, after the GlobalSemaphore section.
+    std::vector<MeshSocketBindingHandle> mesh_socket_handles;
+    mesh_socket_handles.reserve(kernel_spec.advanced_options.mesh_socket_bindings.size());
+    for (const auto& binding : kernel_spec.advanced_options.mesh_socket_bindings) {
+        mesh_socket_handles.push_back(MeshSocketBindingHandle{
+            .accessor_name = binding.accessor_name,
+            .mesh_socket_parameter_name = binding.mesh_socket_parameter_name.get(),
+            .addr_crta_word = ta_bindings.crta_layout.vararg_section_offset});
+        ++ta_bindings.crta_layout.vararg_section_offset;
+    }
+    ta_bindings.crta_layout.mesh_socket_section_words =
+        static_cast<uint32_t>(kernel_spec.advanced_options.mesh_socket_bindings.size());
+
     // Fabric connection bindings: their per-node RTA section follows the per-node TensorBinding section and
     // precedes the RTA varargs.
     FabricConnectionBindingsForKernel fc_bindings = ResolveFabricConnectionBindingsForKernel(
@@ -423,6 +442,16 @@ LoweredKernel LowerKernel(
     std::shared_ptr<Kernel> kernel;
 
     // Kernel creation APIs accept a "is_metal2_kernel" bool, which fences Metal 2.0 JIT machinery
+    const auto inject_fabric_defines = [&](auto& defines) {
+        for (const auto& [name, value] :
+             MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
+            defines.emplace(name, value);
+        }
+        if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
+            MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
+            defines.emplace("FABRIC_2D", "1");
+        }
+    };
     constexpr bool is_metal2_kernel = true;
 
     if (is_gen2_arch(hal)) {
@@ -430,6 +459,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeQuasarDataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
+            inject_fabric_defines(config.defines);
             auto processors = GetDMProcessorSet(DMProcessorMask{static_cast<uint8_t>(risc_mask & 0xFF)});
             kernel = std::make_shared<experimental::quasar::QuasarDataMovementKernel>(
                 context_id,
@@ -469,16 +499,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeGen1DataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
-            // As CreateKernel: fabric routing mode and packet-header sizing, for kernels that talk to the fabric.
-            for (const auto& [name, value] :
-                 MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
-                config.defines.emplace(name, value);
-            }
-            // A kernel that binds a fabric connection compiles its 2D fabric code exactly when the fabric is 2D.
-            if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
-                MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
-                config.defines.emplace("FABRIC_2D", "1");
-            }
+            inject_fabric_defines(config.defines);
             kernel = std::make_shared<DataMovementKernel>(
                 context_id,
                 kernel_src,
@@ -518,6 +539,7 @@ LoweredKernel LowerKernel(
     kernel->set_scratchpad_binding_handles(std::move(sp_bindings.handles));
 
     kernel->set_global_semaphore_binding_handles(std::move(global_semaphore_handles));
+    kernel->set_mesh_socket_binding_handles(std::move(mesh_socket_handles));
     kernel->set_fabric_connection_binding_handles(std::move(fc_bindings.handles));
 
     // PrefetcherPipe accessors -> program slot ids (also part of the kernel cache key).
