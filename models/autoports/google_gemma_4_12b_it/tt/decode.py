@@ -128,12 +128,13 @@ def preload_k(B):
 
 
 # weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
-# P4's O -> gate/up exchange and P1's wait for x. P4's 35 (the most that fits L1 next to its other buffers) holds
+# P4's O -> gate/up exchange and P1's wait for x. P4's 32 (the most that fits L1 next to the served buffers) holds
 # the blocks P1 and P2 preload plus the reads during the O exchange: with a 28-block ring the ring was already full
-# at gate/up's start and the P1 -> P4 preload gained nothing (b1/4K 16.03 -> 15.97). 33: served, the prefill traces'
-# L1 buffers (1D matmul outputs, ~47 KB on every core) start at 1328704 and a 33-block ring ends at 1328576 (35 does
-# not fit there); 33 and 35 time the same (b1/4K 15.75, b16/4K 20.91 / 20.90), 32: 15.87 / 21.02.
-P4_RING = int(os.environ.get("GEMMA4_P4_RING", "33"))
+# at gate/up's start and the P1 -> P4 preload gained nothing (b1/4K 16.03 -> 15.97). 32: in the vLLM server the
+# persistent L1 buffers (prefill traces' 1D matmul outputs and the server's own) start at 1322688 on every core and a
+# 32-block ring ends at 1306816 (33 ends at 1328576, 35 at 1372096: they fit only offline). b1/4K, b16/4K ms:
+# 35 15.75 / 20.90, 33 15.75 / 20.91, 32 15.87 / 21.02, 28 15.97 / 21.24.
+P4_RING = int(os.environ.get("GEMMA4_P4_RING", "32"))
 # P2 of a sliding layer at B <= PRE2_MAXB reads the first PRE2_K blocks of the same layer's P4 weights into P4's ring
 # on its 24 cores (P2 workers avoid them then), starting GEMMA4_PRE2_DELAY_US (default 14, fused/attn.py) into P2 so
 # P2's own KV reads go first: P2 leaves DRAM mostly idle there (window-bounded KV reads). Sweep (b1/4K, ms): off
