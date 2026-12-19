@@ -153,6 +153,17 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
     return samples
 
 
+def probe_variant(args, visit, batch, candidate=()):
+    trial = (*args.variant, *candidate)
+    if args.half_qkv:
+        from .variants import schedule, visit_schedule
+
+        # Match the graph's width and precision boundary for the scaled
+        # signed bank, including folded B1 products and late light visits.
+        return visit_schedule(schedule(trial, batch), visit)
+    return trial
+
+
 if __name__ == "__main__":
     from .variants import VARIANTS
 
@@ -176,6 +187,7 @@ if __name__ == "__main__":
     ap.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--half-wo", action="store_true", help="Upload the scaled binary16 WO bank")
+    ap.add_argument("--half-qkv", action="store_true", help="Upload scaled QKV and apply the graph schedule")
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
         "--stripe-profile-space",
@@ -183,6 +195,8 @@ if __name__ == "__main__":
         help="Reserve another 16 KiB for code in unpaired, fixed, resident stripe profiles",
     )
     args = ap.parse_args()
+    if args.half_qkv and "INK_HALF_QKV" not in args.variant:
+        args.variant = (*args.variant, "INK_HALF_QKV")
     if args.half_wo:
         if "INK_HALF_WO" not in args.variant:
             args.variant = (*args.variant, "INK_HALF_WO")
@@ -227,6 +241,19 @@ if __name__ == "__main__":
                 paired="INK_LOW_REL" in args.variant,
                 signs="INK_TP_SIGNS" in args.variant,
             )
+            if args.half_qkv:
+                from ..packing import projection
+                from .planes import half_weights, signed_projection
+
+                params = ckpt.layer(VISITS[visit], experts=None)
+                banks = [projection(params, rank) for rank in range(4)]
+                if "INK_QKV_SIGNS" in args.variant:
+                    banks = [signed_projection(bank) for bank in banks]
+                    weights["qkv_signs"] = True
+                weights["qkv"] = put(mesh, [half_weights(bank) for bank in banks], tile=True)
+                weights["half_qkv"] = True
+                if not 6 <= VISITS[visit] < 18:
+                    weights["controllers"] = weights["qkv"]
             if args.half_wo:
                 from .planes import configure_output_layer
 
@@ -246,7 +273,14 @@ if __name__ == "__main__":
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
             samples = [
-                check(fabric, weights, golden, visit, args.variant, stripe_profile=args.stripe_profile)
+                check(
+                    fabric,
+                    weights,
+                    golden,
+                    visit,
+                    probe_variant(args, visit, fabric.valid_rows),
+                    stripe_profile=args.stripe_profile,
+                )
                 for fabric in fabrics
             ]
             for a, b in zip(samples[0], samples[-1]):
@@ -263,7 +297,7 @@ if __name__ == "__main__":
                         weights,
                         golden,
                         visit,
-                        (*args.variant, *candidate),
+                        probe_variant(args, visit, fabric.valid_rows, candidate),
                         stripe_profile=args.stripe_profile,
                     )
                     for a, b in zip(original, result):

@@ -70,6 +70,8 @@ VARIANTS = (
     "INK_CTRL_FOLD",
     "INK_WO_FOLD",
     "INK_CTRL_UP_BLOCK",
+    "INK_CTRL_UP_INPUT",
+    "INK_CTRL_UP_VECTOR",
     "INK_CTRL_REUSE",
     "INK_LOCAL_WO",
     "INK_WO_MASK_BLOCK",
@@ -283,6 +285,10 @@ def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     variant = expert_schedule(variant)
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
+    if "INK_CTRL_UP_VECTOR" in variant and "INK_CTRL_UP_INPUT" not in variant:
+        raise ValueError("Vectorized gate masks require masked controller inputs")
+    if "INK_CTRL_UP_INPUT" in variant and "INK_LOCAL_CTRL" not in variant:
+        raise ValueError("Gate input masks require local controller weights")
     if expansion and ("INK_FOLD_QKV" not in variant or len(expansion) > 1):
         raise ValueError("Select a single expansion for folded QKV")
     if "INK_HEAD_SEND" in variant and "INK_HEAD_ARRIVAL" not in variant:
@@ -541,6 +547,8 @@ def visit_schedule(variant, visit):
         return variant
     drop = {
         "INK_CTRL_FOLD",
+        "INK_CTRL_UP_INPUT",
+        "INK_CTRL_UP_VECTOR",
         "INK_WO_FOLD",
         "INK_LOCAL_CTRL",
         "INK_LOCAL_WO",
@@ -566,7 +574,7 @@ def visit_schedule(variant, visit):
     if "INK_POST_WO" in variant:
         drop.difference_update(("INK_LOCAL_WO", "INK_WO_FOLD"))
     if "INK_POST_CTRL" in variant:
-        drop.difference_update(("INK_LOCAL_CTRL", "INK_CTRL_FOLD"))
+        drop.difference_update(("INK_LOCAL_CTRL", "INK_CTRL_FOLD", "INK_CTRL_UP_INPUT", "INK_CTRL_UP_VECTOR"))
     if not retain or dense:
         drop.update(
             {

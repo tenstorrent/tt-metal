@@ -13,7 +13,7 @@ from ..stripe.program import buffers
 PER_LINK = 48
 
 
-def _banks(cores, participants, owner=False, prefetch=False, *, producer=False):
+def _banks(cores, participants, owner=False, prefetch=False, *, producer=False, up_input=False):
     def alias(kib, a, b, dtype, size):
         return ttnn.CBDescriptor(
             total_size=kib * 1024,
@@ -30,6 +30,10 @@ def _banks(cores, participants, owner=False, prefetch=False, *, producer=False):
     stripes[0] = alias(176 if producer else 352 if owner else 440, 1, 6, ttnn.float32, 8192)
     stripes[-1] = alias(72 if producer else 576 if prefetch else 288, 0, 15, ttnn.bfloat16, 2048)
     stripes[-3] = buffer(cores, 13, ttnn.bfloat16, 6)
+    if up_input:
+        from ..stripe.program import alias_up_inputs
+
+        alias_up_inputs(cores, stripes)
     return [
         fp32_cb(20, 96 if producer else 36 if prefetch else 72, participants),
         *stripes,
@@ -177,7 +181,8 @@ class RowExchange:
         if mlp:
             flags = [f for f in flags if f[0] != "INK_ROW_SPLIT"]
         chunk = 512 if prefetch else 1024
-        cbs = _banks(self.cores, self.participants, owner, prefetch)
+        up_input = local_ctrl and "INK_CTRL_UP_INPUT" in variant
+        cbs = _banks(self.cores, self.participants, owner, prefetch, up_input=up_input)
         if local_qkv or local_ctrl:
             cbs.append(buffer(self.cores, 60, ttnn.bfloat16, 16))
         if split:

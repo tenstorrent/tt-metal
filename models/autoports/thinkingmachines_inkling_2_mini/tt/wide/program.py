@@ -94,6 +94,10 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         from ..controller.planes import validate_local_controller
 
         validate_local_controller(w, variant)
+        if "INK_CTRL_UP_INPUT" in variant:
+            from ..stripe.program import alias_up_inputs
+
+            alias_up_inputs(cores, strips)
     else:
         flags = [f for f in flags if f[0] != "INK_LOCAL_CTRL"]
     if controlled and "ctrl_planes" in w:

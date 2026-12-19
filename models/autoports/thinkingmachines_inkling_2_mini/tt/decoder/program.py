@@ -31,6 +31,7 @@ def buffers(
     prefetch_heads=False,
     expert_planes=False,
     local_wo=False,
+    up_input=False,
     fold=False,
     expert_rows=False,
 ):
@@ -117,6 +118,11 @@ def buffers(
             for i in ((3, 60) if expert_planes else (3,))
         ],
     )
+    if up_input:
+        from ..stripe.program import alias_up_inputs
+
+        assert stripe and not tiny
+        alias_up_inputs(cores, front)
     experts = moe_buffers(cores, fold=fold)
     # The complete QKV input retires before SDPA. Its next producer
     # waits for WO and the attention TP reduction before the MLP.
@@ -425,6 +431,7 @@ def descriptor(
             prefetch_heads="INK_PREFETCH_HEAD_PLANES" in variant,
             expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
             local_wo=local_wo,
+            up_input=local_ctrl and "INK_CTRL_UP_INPUT" in variant,
             fold=fold,
             expert_rows=expert_rows,
         ),

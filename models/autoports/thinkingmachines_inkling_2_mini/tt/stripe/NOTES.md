@@ -1279,3 +1279,54 @@ mask words and untouched slots at every width and checked all six
 columns and K lanes on random matrices. About 0.07 agent h through
 these checks. The probe-local mask modes now use INK_MASK_FOLD_*
 to keep them independent of QKV's INK_FOLD_ROWS count.
+
+## Ordinary folded replay and up-projection integration
+
+Log `93906cfac5-1797646570`, 0.0117 device h. All thirty BF16
+decoder comparisons matched across ranks and traces at B1 and B16.
+At visits 18 and 23, the two B1 folds saved 66.65 and 69.35 µs.
+Visits 0, 5 and 47 saved 17.95, 17.01 and 20.14 µs. With GROUP_AHEAD
+the same visits saved 69.84, 72.78, 21.95, 28.71 and 23.02 µs.
+The complete schedule strips both fold options above one row.
+
+A separate signed scaled QKV run, `e1d2907e9e-1797646173`, stalled
+on all 288 active workers while computing the second up half. The
+UNPACK RISC was waiting for an available context in masked_up_half.
+PACK had filled all three CB60 slots and MATH had reached the mailbox
+for the result. The counters on the first eight workers included 72
+additional pages from the down fold. The same stall hit every other
+worker with zero down pages. Inspection of the compiled MATH kernel
+showed two complete half loops, six tiles per half, eight updates
+per tile. The origin of the stall is unresolved.
+
+Estimate 0.12 agent h and 0.025 device h for the isolated signed
+scaled replay with INK_CTRL_UP_INPUT. It replaces the per-weight
+CB60 updates and the two weight address mailboxes. Both sets of
+six directly indexed weights remain live in CB15. Initialize the
+matmul state before each half, including the half following tanh.
+After the down operation retires, CB14 turns the entire 36-page
+CB9 allocation once. It holds two raw tiles followed by sixteen
+masked inputs. The alias saves 4 KiB. The --half-qkv probe option
+uses the same signed projection and binary16 scaling helpers and
+applies the graph's width and visit schedule before each comparison.
+
+Host checks passed for the signed scaled QKV words at visits 18 and
+23, descriptor indices, every width and all 48 visits including both
+precision segments, and invalid option checks. Thirty-five offline
+RISC builds passed without whole-vector PACK spills. About 0.09
+agent h through stall analysis, implementation and offline checks.
+
+Stage log `1ca3707970-1797647997`, 0.0057 device h. All sixty
+comparisons at visits 18, 23 and 41 passed for every rotation and
+all four ranks. The reference term error was below 0.090 ppm. The
+following medians include DRAM input and output. UP_BLOCK with the
+single-row bit masks was best at one and sixteen rows, saving 8.67
+and 4.58 µs against the 25.45 µs weight-mask stage.
+
+| Rows | Input masks µs | Vector masks µs | Input + block µs | Vector + block µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 17.48 | 17.43 | 16.78 | 16.85 |
+| 2 | 16.92 | 16.98 | 16.96 | 16.80 |
+| 4 | 16.89 | 17.05 | 16.73 | 17.16 |
+| 8 | 18.00 | 19.05 | 17.50 | 18.61 |
+| 16 | 21.45 | 22.39 | 20.87 | 22.31 |

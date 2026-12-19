@@ -34,6 +34,19 @@ def buffers(cores, *, tiny=False):
     return cbs
 
 
+def alias_up_inputs(cores, cbs):
+    """The complete CB9 down operation retires before PACK starts CB14."""
+    assert len(cbs) == 10
+    cbs[3] = ttnn.CBDescriptor(
+        total_size=36 * 2048,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (9, 14)
+        ],
+    )
+    del cbs[8]
+
+
 def probe_descriptor(
     mesh,
     states,
@@ -84,6 +97,10 @@ def probe_descriptor(
     if paired_local:
         assert "INK_LOCAL_CTRL" in variant and controlled and mlp and rows == 16
         flags.append(("INK_LOCAL_CTRL_PROBE", "1"))
+    strips = buffers(cores)
+    if "INK_CTRL_UP_INPUT" in variant:
+        assert paired_local
+        alias_up_inputs(cores, strips)
     cargs = [(c, [i, blocks, int(controlled), rows]) for i, c in enumerate(coords)]
     return ttnn.ProgramDescriptor(
         kernels=[
@@ -99,7 +116,7 @@ def probe_descriptor(
             kernel("../stripe/probe_compute.cpp", cores, [], cfg, cargs, flags),
         ],
         cbs=[
-            *buffers(cores),
+            *strips,
             *([buffer(cores, 60, ttnn.bfloat16, 24)] if paired_local else []),
             buffer(cores, 16, ttnn.float32, 1),
             *([buffer(cores, 39, ttnn.uint32, 1)] if counters is not None else []),

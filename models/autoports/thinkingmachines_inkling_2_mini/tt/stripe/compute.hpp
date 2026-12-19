@@ -8,6 +8,9 @@
 #include "../controller/down.hpp"
 #ifdef INK_LOCAL_CTRL
 #include "../controller/local.hpp"
+#if defined(INK_CTRL_UP_INPUT) && !defined(INK_TINY_DOWN)
+#define INK_INPUT_UP
+#endif
 #if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
 #include "../controller/fold.hpp"
 #endif
@@ -535,14 +538,14 @@ inline void compute(
     // per tile. Full rotations preserve every zero row in CB60. At the
     // first up projection only the sixteen non-down owners need a fill.
     const bool fill_down = initialize;
-    bool fill_up = initialize && local >= control::down_workers;
+    [[maybe_unused]] bool fill_up = initialize && local >= control::down_workers;
 #if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
     // The folded down operands use a different zero pattern. Each
     // owner must clear its up masks before the first up product.
     fill_up |= count == 1 && local < 8;
 #endif
 #elif defined(INK_LOCAL_CTRL)
-    constexpr bool fill_down = true, fill_up = true;
+    [[maybe_unused]] constexpr bool fill_down = true, fill_up = true;
 #endif
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
 #if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_COMPUTE)
@@ -762,7 +765,14 @@ inline void compute(
         gather.wait_front(8);
         auto parts = gather.get_tile_address(0);
         pack_mark(7);
-        low.reserve_back(2);
+#ifdef INK_INPUT_UP
+        // All local or remote consumers have retired the down operand
+        // before this gather. CB14 shares CB9 and turns all 36 pages.
+        constexpr unsigned low_pages = 36;
+#else
+        constexpr unsigned low_pages = 2;
+#endif
+        low.reserve_back(low_pages);
 #if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
         if (count == 16) {
             if (local < fragment::owners) {
@@ -799,9 +809,12 @@ inline void compute(
 #endif
         }
         pack_mark(8);
-        low.push_back(2);
+#if defined(INK_INPUT_UP) && defined(TRISC_PACK) && defined(__riscv_vector)
+        control::mask_up_input(low.get_write_ptr() << 4, low.get_write_ptr() << 4, count);
+#endif
+        low.push_back(low_pages);
         gather.pop_front(8);
-        low.wait_front(2);
+        low.wait_front(low_pages);
 #ifndef INK_CTRL_PLANES
         weights.wait_front(12);
 #endif
@@ -812,7 +825,10 @@ inline void compute(
         reconfig_data_format<SrcOrder::Reverse>(14, 15);
         pack_reconfig_data_format(11);
 #endif
-#ifdef INK_LOCAL_CTRL
+#ifdef INK_INPUT_UP
+        // CB15 stays live for both sets of gate weights. Initialize
+        // each multiplication after the preceding SFPU work.
+#elif defined(INK_LOCAL_CTRL)
         reconfig_data_format<SrcOrder::Reverse>(14, 60);
 #ifdef INK_CTRL_UP_BLOCK
         matmul_block_init<true>(14, 60, 0, 1, 1, 8);
@@ -824,8 +840,17 @@ inline void compute(
 #endif
         for (unsigned half = 0; half < 2; ++half) {
             up.reserve_back(3);
+#ifdef INK_INPUT_UP
+#ifdef INK_CTRL_UP_BLOCK
+            matmul_block_init<true>(14, 15, 0, 1, 1, 8);
+#else
+            matmul_block_init(14, 15);
+#endif
+#endif
             tile_regs_acquire();
-#ifdef INK_LOCAL_CTRL
+#ifdef INK_INPUT_UP
+            control::input_up_half<14, 15>(half);
+#elif defined(INK_LOCAL_CTRL)
             control::masked_up_half<14, 60, mask_slots>(weights.get_tile_address(half * 6), half, fill_up);
 #elif defined(INK_CTRL_PLANES)
             // Six tiles per pass fit the same weight ring as the down
@@ -874,7 +899,9 @@ inline void compute(
             up.push_back(3);
 #ifdef INK_APPLY_SFPU
             if (staged && !half) {
-#ifdef INK_LOCAL_CTRL
+#ifdef INK_INPUT_UP
+                reconfig_data_format<SrcOrder::Reverse>(14, 15);
+#elif defined(INK_LOCAL_CTRL)
                 reconfig_data_format<SrcOrder::Reverse>(14, 60);
 #ifdef INK_CTRL_UP_BLOCK
                 matmul_block_init<true>(14, 60, 0, 1, 1, 8);
@@ -889,7 +916,7 @@ inline void compute(
 #endif
             pack_mark(9 + half);
         }
-        low.pop_front(2);
+        low.pop_front(low_pages);
 #ifndef INK_CTRL_PLANES
         weights.pop_front(12);
 #endif
