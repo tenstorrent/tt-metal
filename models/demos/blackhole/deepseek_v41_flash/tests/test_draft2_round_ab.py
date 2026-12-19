@@ -530,6 +530,29 @@ def test_draft2_round_ab(mesh_device):
                             ok_all &= chk["pass"]
                         chk["sha"] = _digest(lg)
                         checks.append(chk)
+                        stress_s = float(os.environ.get("FZT_STRESS_S", "0"))
+                        if v == "on" and stress_s > 0 and i == 2 * ALT - 1 and (k, s) in ref:
+                            # FZT_STRESS_S (fz_tail): the ON verify trace replayed back to back for that many seconds, then one more
+                            # replay from the restored state must give the reference logits bit for bit (a stale or lost hand-over
+                            # shows as a hang or a difference)
+                            n_rep, t_s0 = 0, time.time()
+                            while time.time() - t_s0 < stress_s:
+                                for _ in range(50):
+                                    _xt(md, r.tid_a)
+                                ttnn.synchronize_device(md)
+                                n_rep += 50
+                            fresh()
+                            _xt(md, r.tid_a)
+                            ttnn.synchronize_device(md)
+                            ok_s = _eq(_logits(r.cur_logits), ref[(k, s)][0])
+                            n_a = progs["on"].get("tid_a", -1) if isinstance(progs.get("on"), dict) else -1
+                            n_ch = int(md.shape[0]) * int(md.shape[1])
+                            _log(
+                                f"STACK_STRESS set={name} k={k} s={s} replays={n_rep} programs_per_replay={n_a} "
+                                f"programs_total={n_rep * n_a * n_ch if isinstance(n_a, int) and n_a > 0 else -1} "
+                                f"seconds={time.time() - t_s0:.0f} logits_bitexact={ok_s}"
+                            )
+                            ok_all &= ok_s
                         fresh()
                         w = {}
                         for nm, tid in (("M", r.tid), ("A", r.tid_a), ("B1", r.tid_b1), ("B2", r.tid_b2)):
