@@ -13,6 +13,7 @@
 #include "core/compute_kernel_config.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/common/tensor_validation.hpp"
+#include "metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_shapes.hpp"
 #include "ttnn/operations/data_movement/repeat_interleave/repeat_interleave.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp"
 #include "ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.hpp"
@@ -106,7 +107,7 @@ ttnn::DeviceComputeKernelConfig prep_kernel_config() {
     return config;
 }
 
-void validate(
+metal::ops::chunk_gated_delta_rule_common::Dims validate(
     const Tensor& q,
     const Tensor& k,
     const Tensor& v,
@@ -134,49 +135,18 @@ void validate(
         metal::check_same_device(*h0, q, kOp, "initial_state", "q");
     }
 
-    for (const auto* t : {&q, &k, &v, &g, &beta}) {
-        TT_FATAL(t->logical_shape().rank() == 4U, "chunk_gated_delta_rule: inputs must be rank 4");
-    }
-    TT_FATAL(C == 32U || C == 64U, "chunk_gated_delta_rule: chunk_size must be 32 or 64, got {}", C);
     TT_FATAL(
         output_dtype == kF32 || output_dtype == kBF16,
         "chunk_gated_delta_rule: the output dtype must be FLOAT32 or BFLOAT16, got {}",
         output_dtype);
-    TT_FATAL(
-        K > 0U && K % 32U == 0U, "chunk_gated_delta_rule: key_head_dim must be a positive multiple of 32, got {}", K);
 
-    const auto& qs = q.logical_shape();
-    const auto& vs = v.logical_shape();
-    const auto& gs = g.logical_shape();
-    const uint32_t B = qs[0], T = qs[2], HV = gs[3], V = vs[3] / std::max(HV, 1U);
-    TT_FATAL(
-        B >= 1U && T >= C && T % C == 0U,
-        "chunk_gated_delta_rule: T={} must be a multiple of chunk_size={} and >= it",
-        T,
-        C);
-    TT_FATAL(qs[1] == 1U && qs[3] % K == 0U, "chunk_gated_delta_rule: q must be [B,1,T,HK*K], got {}", qs);
-    TT_FATAL(k.logical_shape() == qs, "chunk_gated_delta_rule: k {} must match q {}", k.logical_shape(), qs);
-    const uint32_t HK = qs[3] / K;
-    TT_FATAL(HV >= 1U && HV % HK == 0U, "chunk_gated_delta_rule: HK={} must divide HV={}", HK, HV);
-    TT_FATAL(
-        vs[0] == B && vs[1] == 1U && vs[2] == T && vs[3] == V * HV && V % 32U == 0U,
-        "chunk_gated_delta_rule: v must be [B,1,T,HV*V] with V a multiple of 32, got {}",
-        vs);
-    TT_FATAL(
-        gs == ttnn::Shape({B, 1U, T, HV}) && beta.logical_shape() == gs,
-        "chunk_gated_delta_rule: g and beta must be [B,1,T,HV], got {} and {}",
-        gs,
-        beta.logical_shape());
+    namespace common = metal::ops::chunk_gated_delta_rule_common;
+    const auto dims = common::check_input_shapes(
+        kOp, q.logical_shape(), k.logical_shape(), v.logical_shape(), g.logical_shape(), beta.logical_shape(), K, C);
     if (h0.has_value()) {
-        TT_FATAL(
-            h0->logical_shape() == ttnn::Shape({B, HV, K, V}),
-            "chunk_gated_delta_rule: initial_state must be [B,HV,K,V]=[{},{},{},{}], got {}",
-            B,
-            HV,
-            K,
-            V,
-            h0->logical_shape());
+        common::check_state_shape(kOp, "initial_state", dims, h0->logical_shape());
     }
+    return dims;
 }
 
 }  // namespace
@@ -193,15 +163,14 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     std::optional<float> scale,
     tt::tt_metal::DataType output_dtype,
     bool return_intermediates) {
-    const uint32_t K = key_head_dim;
-    const uint32_t C = chunk_size;
-    validate(q, k, v, g, beta, K, initial_state, C, output_dtype);
-
-    const uint32_t B = q.logical_shape()[0];
-    const uint32_t T = q.logical_shape()[2];
-    const uint32_t HK = q.logical_shape()[3] / K;
-    const uint32_t HV = g.logical_shape()[3];
-    const uint32_t V = v.logical_shape()[3] / HV;
+    const auto dims = validate(q, k, v, g, beta, key_head_dim, initial_state, chunk_size, output_dtype);
+    const uint32_t B = dims.B;
+    const uint32_t T = dims.T;
+    const uint32_t HK = dims.HK;
+    const uint32_t HV = dims.HV;
+    const uint32_t K = dims.K;
+    const uint32_t V = dims.V;
+    const uint32_t C = dims.C;
     const uint32_t G = HV / HK;
     const uint32_t BH = B * HV;
     const uint32_t NC = T / C;

@@ -36,11 +36,12 @@ inline volatile tt_l1_ptr uint32_t* get_sem_ptr(uint32_t sem_id) {
 }
 
 // IEEE 754 bit representations for compile-time template parameters
-constexpr uint32_t FP32_ONE_BITS = 0x3F800000;    // 1.0f
-constexpr uint32_t FP32_ZERO_BITS = 0x00000000;   // 0.0f
-constexpr uint16_t BF16_ONE_BITS = 0x3F80;        // 1.0 in bfloat16
-constexpr uint16_t BF16_ZERO_BITS = 0x0000;       // 0.0 in bfloat16
-constexpr uint32_t BF16_ONE_PACKED = 0x3f803f80;  // BF16(1.0) packed twice into u32
+constexpr uint32_t FP32_ONE_BITS = 0x3F800000;      // 1.0f
+constexpr uint32_t FP32_NEG_ONE_BITS = 0xBF800000;  // -1.0f
+constexpr uint32_t FP32_ZERO_BITS = 0x00000000;     // 0.0f
+constexpr uint16_t BF16_ONE_BITS = 0x3F80;          // 1.0 in bfloat16
+constexpr uint16_t BF16_ZERO_BITS = 0x0000;         // 0.0 in bfloat16
+constexpr uint32_t BF16_ONE_PACKED = 0x3f803f80;    // BF16(1.0) packed twice into u32
 
 // Large-negative bit patterns used by SDPA pre-transformed masks (mask values directly add to
 // pre-softmax scores so a "masked" entry must dominate any plausible Q@K^T magnitude).
@@ -189,18 +190,16 @@ void generate_tile_with_bfloat16_value(const uint32_t cb_id, const uint16_t bf16
 }
 
 // Helper template for generating matmul row reduce tile with specific type and one value.
-// The tile pattern has 1.0 in the first column of even faces (left faces) and 0 elsewhere.
+// The tile pattern has 1.0 in column 0 (the first column of the left faces) and 0 elsewhere: the tile is zero-filled
+// over the NoC, then only the 32 ones are stored.
 template <typename T, T one_value>
 inline void fill_matmul_row_reduce_tile(uint32_t cb_id) {
-    T* tile_ptr = reinterpret_cast<T*>(get_write_ptr(cb_id));
-
-    for (uint32_t face = 0; face < 4; ++face) {
-        for (uint32_t h = 0; h < 16; ++h) {
-            for (uint32_t w = 0; w < 16; ++w) {
-                // Set to 'one' only in first column (w==0) of even faces (left faces)
-                *tile_ptr++ = (!(face & 1U) && (w == 0)) ? one_value : static_cast<T>(0);
-            }
-        }
+    const uint32_t write_addr = get_write_ptr(cb_id);
+    fill_tile_zeros(write_addr, get_tile_size(cb_id));
+    noc_async_read_barrier();
+    volatile tt_l1_ptr T* tile_ptr = reinterpret_cast<volatile tt_l1_ptr T*>(write_addr);
+    for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+        tile_ptr[get_tilized_idx(r, 0)] = one_value;
     }
 }
 
@@ -307,6 +306,14 @@ inline uint16_t float_to_bfloat16(const float value) {
     uint32_t tmp;
     std::memcpy(&tmp, &value, sizeof(tmp));
     return static_cast<uint16_t>(tmp >> 16);
+}
+
+// The bfloat16 nearest to the fp32 value with bits `bits` (ties to even), as its 16 bits; a NaN stays a NaN.
+inline uint16_t fp32_bits_to_bfloat16_rne(const uint32_t bits) {
+    if ((bits & 0x7FFFFFFFU) > 0x7F800000U) {
+        return static_cast<uint16_t>((bits >> 16) | 0x40U);
+    }
+    return static_cast<uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
 }
 
 // Converts a uint32_t bit pattern to a float (bitwise reinterpretation)
@@ -750,6 +757,41 @@ inline void read_batched_rows_with_padding(
     }
 }
 
+/**
+ * Write a 2D batch of tiles (num_rows × tiles_per_row), packed row-major in L1, to DRAM: the write counterpart of
+ * read_batched_rows_with_padding, without the padding. Caller must wait on the CB (or have readable L1) and call
+ * cb_pop_front() after when using a CB.
+ *
+ * @param UseBarrier If true, call noc_async_write_barrier() at the end. If false, caller must call it later.
+ * @param addr_gen Address generator for DRAM (get_noc_addr(tile_idx))
+ * @param l1_addr L1 address to read from (contiguous region of num_rows * tiles_per_row * tile_bytes)
+ * @param first_row_start Tile index of the first row start
+ * @param row_stride Tile stride between rows (e.g. full row length)
+ * @param num_rows Number of rows to write
+ * @param tiles_per_row Number of tiles per row
+ * @param tile_bytes Bytes per tile
+ */
+template <bool UseBarrier = true, typename AddrGen>
+inline void write_batched_rows(
+    const AddrGen& addr_gen,
+    uint32_t l1_addr,
+    const uint32_t first_row_start,
+    const uint32_t row_stride,
+    const uint32_t num_rows,
+    const uint32_t tiles_per_row,
+    const uint32_t tile_bytes) {
+    for (uint32_t row = 0U; row < num_rows; ++row) {
+        const uint32_t row_tile_start = first_row_start + row * row_stride;
+        for (uint32_t t = 0U; t < tiles_per_row; ++t) {
+            noc_async_write(l1_addr, addr_gen.get_noc_addr(row_tile_start + t), tile_bytes);
+            l1_addr += tile_bytes;
+        }
+    }
+    if constexpr (UseBarrier) {
+        noc_async_write_barrier();
+    }
+}
+
 // ----- Printing helper functions -----
 
 void print_tile(const uint32_t cb_idx, const uint32_t tile_idx, const bool untilize = false) {
@@ -843,8 +885,7 @@ inline void all_gather_tile(
     if (in_one_column) {
         noc_async_write_multicast_loopback_src(
             src_addr,
-            get_noc_multicast_addr(
-                peer_noc_x[first], peer_noc_y[first], peer_noc_x[last], peer_noc_y[last], dst_addr),
+            get_noc_multicast_addr(peer_noc_x[first], peer_noc_y[first], peer_noc_x[last], peer_noc_y[last], dst_addr),
             tile_bytes,
             num_peers);
     } else {
@@ -858,8 +899,7 @@ inline void all_gather_tile(
     if (in_one_column) {
         // Without loopback, so this core's own counter is left out.
         noc_semaphore_inc_multicast(
-            get_noc_multicast_addr(
-                peer_noc_x[first], peer_noc_y[first], peer_noc_x[last], peer_noc_y[last], sem_addr),
+            get_noc_multicast_addr(peer_noc_x[first], peer_noc_y[first], peer_noc_x[last], peer_noc_y[last], sem_addr),
             1U,
             num_peers - 1U);
     } else {
