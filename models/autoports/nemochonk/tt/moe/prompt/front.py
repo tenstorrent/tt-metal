@@ -97,6 +97,7 @@ class Prompt:
     lane_plan = 0
     lane_reuse = 0
     lane_drain = 0
+    partial_rows = 0
     peer_reads = ()
     stream_groups = ()
     triple_queue = 0
@@ -221,6 +222,7 @@ class Prompt:
         for name in (
             "lane_reuse",
             "lane_drain",
+            "partial_rows",
             "peer_reads",
             "stream_groups",
             "triple_queue",
@@ -653,6 +655,16 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.partial_rows:
+            # Bits 0 and 1 select W1 and W2. Bit 2 narrows peer transfers too.
+            assert self.partial_rows in (1, 2, 3, 5, 6, 7) and rows == 4096
+            assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.prompt_activation == 1
+            assert self.peer_reads == (3, 3, 2) and self.lane_reuse == 96 and self.prefer_lane == 4
+            assert self.local_pack or Pipeline.pack_activation == 2
+            assert not (Pipeline.block or Pipeline.dual_rows or self.group_batch or self.triple_queue)
+            assert not (self.stream_groups or self.overlap_scatter or self.cast_layout or self.peer_guard)
+            # Inline W2 tilization resets the UNPACK and MATH geometry.
+            assert not (self.partial_rows & 2) or self.lane_tilers == (16, 1)
         if self.peer_guard:
             assert self.peer_reads
         if self.peer_reads:

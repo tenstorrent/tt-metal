@@ -376,8 +376,23 @@ void kernel_main() {
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
 #endif
 #ifdef NEMO_DOT_ROWS
+#ifdef NEMO_PANEL_DOT
+    static_assert(rows == 4096 && NEMO_DOT_ROWS == 2 && NEMO_PEER_READS == 2);
+    static_assert(NEMO_LANE_PLAN == 3 && MOE_GROUP == 32 && NEMO_LANE_REUSE == 96);
+    auto mask_for = [&](uint32_t first) {
+        uint32_t bits = 0;
+        for (uint32_t j = 0; j < 16 && first + j < groups; ++j) {
+            // Use the same permuted index as the weight and scatter paths.
+            const auto n = records[order[first + j] + 1];
+            bits |= uint32_t(n <= 16) << j;
+        }
+        return bits;
+    };
+    const auto initial = groups | (mask_for(0) << 16);
+#else
     static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && NEMO_LANE_PLAN == 3 && MOE_GROUP == 32);
     const auto initial = groups | (lane_plan::dot_mask(records, 0, groups) << 16);
+#endif
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, NEMO_DOT_ROWS == 2 ? initial : groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, initial);
 #else
@@ -1000,7 +1015,11 @@ void kernel_main() {
             // first output of the preceding 16 could be retired.
             static_assert(lag == 1);
             if (g && g % 16 == 0) {
+#ifdef NEMO_PANEL_DOT
+                const auto mask = mask_for(g);
+#else
                 const auto mask = lane_plan::dot_mask(records, g, groups);
+#endif
                 if constexpr (NEMO_DOT_ROWS == 2) {
                     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, mask);
                 }

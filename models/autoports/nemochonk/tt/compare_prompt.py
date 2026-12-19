@@ -255,6 +255,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import cast_schedules
 
             p.expert_schedules = cast_schedules()
+        elif hidden == "partial":
+            from .read_channels import partial_schedules
+
+            p.expert_schedules = partial_schedules()
         elif hidden == "triple":
             from .read_channels import triple_schedules
 

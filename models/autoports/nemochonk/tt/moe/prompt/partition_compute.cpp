@@ -73,8 +73,13 @@ void kernel_main() {
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
 #ifdef NEMO_DOT_ROWS
+#ifdef NEMO_PANEL_DOT
+    static_assert(get_compile_time_arg_val(2) == 4096 && MOE_GROUP == 32 && NEMO_EXPERT_PHASES == 2);
+    static_assert(!MOE_BLOCK && !MOE_PAIRS && !NEMO_TIMING_MASK && NEMO_FAST_DUAL && NEMO_DOT_ROWS == 2);
+#else
     static_assert(get_compile_time_arg_val(2) == 128 && MOE_GROUP == 32 && NEMO_EXPERT_PHASES == 2);
     static_assert(!MOE_BLOCK && !MOE_PAIRS && !NEMO_TIMING_MASK && NEMO_FAST_DUAL && NEMO_COMPACT_DMA == 1);
+#endif
     static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
 #if defined(NEMO_DUAL_ROWS) || defined(NEMO_TILIZE_LATENT)
 #error "Short dot products require the standard dual-plane per-tile matmul"

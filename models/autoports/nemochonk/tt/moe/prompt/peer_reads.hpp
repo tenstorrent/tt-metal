@@ -51,6 +51,14 @@ inline void reserve(uint32_t g) {
 template <bool reader>
 inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
     const uint32_t src = base + (g % slots) * stripe;
+#ifdef NEMO_TOP_FACES
+    static_assert(get_compile_time_arg_val(2) == 4096 && NEMO_PEER_READS == 2);
+    // CB31 is immutable from the semaphore-2 handoff to the final read.
+    // Both movers see the same permuted group at CB20[order[g]].
+    const auto order_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
+    const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
+    const bool half = records[order_ptr[g] + 1] <= 16;
+#endif
 #ifdef NEMO_LANE_TILER
     if constexpr (width == 24) {
         // One lane tiler advertises all eight W2 stripes in counter 0.
@@ -69,6 +77,17 @@ inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
 #else
         auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
         noc_semaphore_wait_min(count, g + 1);
+#endif
+#ifdef NEMO_TOP_FACES
+        if (half) {
+            // Retain every 2048-byte tile stride. UNPACK consumes the
+            // two upper faces only. No lower face can reach a live row.
+            const auto origin = get_noc_addr(xy >> 16, xy & 65535, src);
+            for (uint32_t off = 0; off < stripe; off += 2048) {
+                noc_async_read_one_packet(origin + off, dst + c * stripe + off, 1024);
+            }
+            continue;
+        }
 #endif
         noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
     }

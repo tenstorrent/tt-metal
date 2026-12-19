@@ -436,6 +436,27 @@ def half_schedules():
     }
 
 
+def partial_schedules():
+    """Keep the lane permutation and full tile stride for 1–16 live rows."""
+    base = peer_schedules()["front_peer"]
+    single = dict(base, lane_tilers=(16, 1))
+    half = half_schedules()["half_both"]
+    return {
+        "front_peer": base,
+        "partial_up": dict(base, partial_rows=1),
+        "partial_up_faces": dict(base, partial_rows=5),
+        "tiler_single": single,
+        "partial_down": dict(single, partial_rows=2),
+        "partial_dots": dict(single, partial_rows=3),
+        "partial_faces": dict(single, partial_rows=7),
+        "half_both": half,
+        "partial_half_up": dict(half, partial_rows=5),
+        "partial_half_dots": dict(half, lane_tilers=(16, 1), partial_rows=3),
+        "partial_half_faces": dict(half, lane_tilers=(16, 1), partial_rows=7),
+        "front_peer_repeat": base.copy(),
+    }
+
+
 def triple_schedules():
     controls = half_schedules()
     base = controls["front_peer"]
@@ -570,6 +591,7 @@ def available():
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),
+        **partial_schedules(),
         **triple_schedules(),
         **split_expansion_schedules(),
     }

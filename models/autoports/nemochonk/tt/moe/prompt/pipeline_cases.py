@@ -92,6 +92,31 @@ def schedules():
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
+        **{
+            f"partial-{name}": (dict(replica, **opts), 2, 128)
+            for name, opts in (
+                ("base", {}),
+                ("up", dict(partial_rows=1)),
+                ("up-faces", dict(partial_rows=5)),
+                ("single", dict(lane_tilers=(16, 1))),
+                ("down", dict(lane_tilers=(16, 1), partial_rows=2)),
+                ("dots", dict(lane_tilers=(16, 1), partial_rows=3)),
+                ("faces", dict(lane_tilers=(16, 1), partial_rows=7)),
+            )
+        },
+        **{
+            f"partial-half-{name}": (
+                dict(replica, early_odd=16, half_transport=3, norm_prefix=64, **opts),
+                2,
+                128,
+            )
+            for name, opts in (
+                ("base", {}),
+                ("up", dict(partial_rows=5)),
+                ("dots", dict(lane_tilers=(16, 1), partial_rows=3)),
+                ("faces", dict(lane_tilers=(16, 1), partial_rows=7)),
+            )
+        },
         "cast-control": (columns, 2, 128),
         **{
             f"cast{layout}-{name}": (

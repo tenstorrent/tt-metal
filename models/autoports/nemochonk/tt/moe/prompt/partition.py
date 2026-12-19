@@ -759,6 +759,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     assert len(movers) == 1
                 for op in [*activation_movers, kernels[-1]]:
                     op.defines = [*op.defines, ("NEMO_ACTIVE_ROWS", str(full.short_activation))]
+        if full and full.partial_rows & (1 if k == 24 else 2):
+            assert split and len(movers) == 1 and rows == 4096 and pack_activation == 2
+            for op in kernels[-2:]:
+                op.defines = [*op.defines, ("NEMO_PANEL_DOT", "1"), ("NEMO_DOT_ROWS", "2")]
+            if full.partial_rows & 4:
+                for op in kernels[-3:-1]:
+                    op.defines = [*op.defines, ("NEMO_TOP_FACES", "1")]
         if full and (full.short_dot == 4 or full.short_dot & (1 if k == 24 else 2)):
             assert rows == 128 and lane_plan == 3 and full.short_list == 2
             if full.weight_noc1:

@@ -279,6 +279,18 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(lane_order(experts, 96, slots=3), (list(range(6)), 3))
         self.assertEqual(lane_order(experts, 96, slots=2), (list(range(6)), 0))
 
+    def test_partial_schedules(self):
+        from .read_channels import available, partial_schedules
+
+        cases = partial_schedules()
+        self.assertEqual(cases["front_peer"], cases["front_peer_repeat"])
+        self.assertEqual(cases["partial_half_up"], dict(cases["half_both"], partial_rows=5))
+        self.assertEqual(cases["partial_dots"], dict(cases["tiler_single"], partial_rows=3))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            if value.get("partial_rows", 0) & 2:
+                self.assertEqual(value["lane_tilers"], (16, 1))
+
     def test_half_transport(self):
         from .read_channels import available, half_schedules
 

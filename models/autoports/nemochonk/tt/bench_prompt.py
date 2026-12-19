@@ -422,6 +422,7 @@ def main():
             "residual",
             "half",
             "triple",
+            "partial",
             "columns",
             "cast",
         ),
