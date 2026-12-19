@@ -88,6 +88,27 @@ the pass count (stable_rows). Measured:
   families = 958 calls, 3569 programs: 20.6 s with the on-disk kernel cache, 1068 s cold (first JIT build); then 40
   random continuations: 0 new programs.
 
+## Row cap (`NEMOCHONK_MQA_ST_ELEMS`, prefill.stable_row_cap / stable_plan) and test_st_cap
+- The cap lowers R (rows per chip per pass) so R x Lb <= cap; more passes, rows independent. Row ownership inside a
+  pass is (row % (nd R)) // R, so the chip that holds a row's partial moves with R; only the sum of the partials (the
+  caller's all-reduce) is invariant.
+- stcap_t1 (7c7bc4a7522) compared the partials chip by chip and failed on exactly the moved rows (2 x 3072 elements
+  each: 28311552 predicted / 28311550 observed at 59392+6144, 37748736 / 37748734, 23592960 / 23592960, 14155776 /
+  14155776; caches identical). The check was wrong, not the path; 73a136faa9c fixes it (not a loosening): chip sum
+  bit-identical, plus every chip's partial bit-identical on the rows it owns in both runs, plus caches.
+- Cost: 8M cap at Lb 64K +83-90 % per layer (59392+6144 79.8 -> 151.6 ms, 57344+8192 109.6 -> 200.5), +11-14 % at
+  Lb 20-48K. About 7 ms per extra pass at 64K: small R leaves the SDPA / indexer with 16-32 work units on 110 cores
+  (a row split inside the pass would keep this, so no fallback built).
+- stcap_t2 (73a136faa9c) PASS: chip sum, owned-row partials and caches bit-identical in all 5 cases at 8M and 32M.
+  Warm ms per layer uncapped / 8M / 32M: 59392+6144 79.4 / 151.6 / 96.6 (R 768 / 128 / 512); 57344+8192 109.6 /
+  201.1 / 127.2 (R 1024 / 128 / 512); 40000+5000 55.9 / 61.9 / 55.9; 16397+3000 20.0 / 22.5 / 19.9; 3037+263 7.5 /
+  7.3 / 7.3. Its peak lines read 0 ops (memwatch hooks dead in fast runtime mode; fixed in bfd4af40096), so no
+  measured peak yet.
+- Default 64M elements (lead's bound: <= +12 % at 64K; 32M is +16-22 %): no change at Lb <= 64K (R <= 1024 gives
+  R x Lb <= 64M there), R 512 at Lb 128K; Lb > 128K goes to the key-chunked path once KCHUNK flips. Peak at 64M
+  elements estimated ~0.5-0.6 GiB per chip (4 bf16 [R, Lb] temporaries of 128 MiB + K / V / kI) vs >= 1.17 GiB free
+  after the pool; to be measured (peaks job after rc_served).
+
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
   fidelity hifi2/hifi2 gain 0.98465 PCC 0.999929; hifi2/hifi4 0.99329; hifi4/hifi2 0.99136; hifi4/hifi4 1.00034
