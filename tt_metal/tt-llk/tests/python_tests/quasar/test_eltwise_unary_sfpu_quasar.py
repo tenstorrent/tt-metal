@@ -57,7 +57,9 @@ from helpers.sfpu_dispatch_constants import (
 )
 from helpers.sfpu_domains import (
     QUASAR_MAIN_UNARY_OPS,
+    exclude_undefined,
     for_op,
+    for_op_pipeline,
     op_edge_points,
     sfpu_unary_ops,
 )
@@ -336,6 +338,47 @@ ROUNDING_OPS = [
     MathOperation.Trunc,
     MathOperation.Frac,
     MathOperation.Round,
+]
+
+# Ops the harness runs with the fixed parameters of sfpu_operations_quasar.h (celu / elu alpha 1,
+# hardtanh [-1, 1], prelu slope 0.25, softshrink / hardshrink lambda 0.5, xielu alpha 1, rpow base 2,
+# polygamma order 1, fmod / remainder divisor 2, unary comparisons against 0.5), the values
+# sfpu_dispatch_constants and the goldens use. Their stimuli are the op's sfpu_domains range, as on
+# Wormhole/Blackhole. sigmoid_appx is left out: it is a coarse approximation that Wormhole/Blackhole
+# hold to its own accuracy contract (atol 0.13), and this suite gates on the per-format tolerance.
+DOMAIN_STIMULI_OPS = [
+    MathOperation.Celu,
+    MathOperation.Elu,
+    MathOperation.Selu,
+    MathOperation.Hardsigmoid,
+    MathOperation.Hardtanh,
+    MathOperation.Exp2,
+    MathOperation.Expm1,
+    MathOperation.Log1p,
+    MathOperation.Cbrt,
+    MathOperation.I1,
+    MathOperation.GeluTanh,
+    MathOperation.Sinh,
+    MathOperation.Cosh,
+    MathOperation.Sign,
+    MathOperation.Add1,
+    MathOperation.Prelu,
+    MathOperation.Softshrink,
+    MathOperation.Hardshrink,
+    MathOperation.Xielu,
+    MathOperation.Rpow,
+    MathOperation.Lgamma,
+    MathOperation.Polygamma,
+    MathOperation.GeluDerivative,
+    MathOperation.UnaryGt,
+    MathOperation.UnaryLt,
+    MathOperation.UnaryGe,
+    MathOperation.UnaryLe,
+    MathOperation.Identity,
+    MathOperation.Fmod,
+    MathOperation.Remainder,
+    MathOperation.Rdiv,
+    MathOperation.TanhDerivative,
 ]
 
 # Int32 only: Quasar has no UInt32 format, so the uint32 variants are not registered.
@@ -2016,6 +2059,7 @@ OP_CONFIGS = [
         OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True)
         for op in ROUNDING_OPS
     ],
+    *[OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES) for op in DOMAIN_STIMULI_OPS],
 ] + [OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES) for op in COMP_FORMAT_OPS]
 
 OP_CONFIG_BY_MATHOP = {cfg.mathop: cfg for cfg in OP_CONFIGS}
@@ -2304,6 +2348,13 @@ def run_eltwise_unary_sfpu_quasar(
         )
         scalar = default_scalar if max_min_scalar is None else max_min_scalar
         spec = unary_max_min_stimuli_spec(mathop, scalar)
+    if mathop in DOMAIN_STIMULI_OPS:
+        spec = exclude_undefined(
+            mathop,
+            for_op_pipeline(
+                mathop, formats.input_format, formats.output_format, approx_mode
+            ).spec_A,
+        )
     if int32_case is not None:
         spec = StimuliSpec.custom(values=[float(v) for v in int32_case.values], seed=0)
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
