@@ -46,6 +46,13 @@ void kernel_main() {
     PacketHeaderPool::reset();
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
     tt::tt_fabric::fabric_set_unicast_route(hdr, (uint16_t)peer_chip);  // 1D low-latency header: route by device id
+#ifdef P4_2LINK
+    // second connection (link 1): odd packets of each all-reduce go there, with their own header
+    auto conn1 = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
+    conn1.open();
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr1 = PacketHeaderPool::allocate_header();
+    tt::tt_fabric::fabric_set_unicast_route(hdr1, (uint16_t)peer_chip);
+#endif
 
     const uint32_t me_x = my_x[0];
     const uint32_t me_y = my_y[0];
@@ -79,8 +86,21 @@ void kernel_main() {
         }
         const uint32_t src = x_base;  // staging reused by round 2 (workers wait for sem_sf)
         const uint32_t dst = a_base + r * AR_BYTES;
-        for (uint32_t off = 0; off < AR_BYTES; off += MAX_PAYLOAD) {
+        uint32_t pkt = 0;
+        for (uint32_t off = 0; off < AR_BYTES; off += MAX_PAYLOAD, ++pkt) {
             const uint32_t sz = (AR_BYTES - off) < MAX_PAYLOAD ? (AR_BYTES - off) : MAX_PAYLOAD;
+#ifdef P4_2LINK
+            if (pkt & 1) {
+                hdr1->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        safe_get_noc_addr(me_x, me_y, dst + off, 0), peer_rd, 1, true},
+                    sz);
+                conn1.wait_for_empty_write_slot();
+                conn1.send_payload_without_header_non_blocking_from_address(src + off, sz);
+                conn1.send_payload_flush_blocking_from_address((uint32_t)hdr1, sizeof(PACKET_HEADER_TYPE));
+                continue;
+            }
+#endif
             hdr->to_noc_fused_unicast_write_atomic_inc(
                 tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                     safe_get_noc_addr(me_x, me_y, dst + off, 0), peer_rd, 1, true},
@@ -100,6 +120,9 @@ void kernel_main() {
         }
     }
     conn.close();
+#ifdef P4_2LINK
+    conn1.close();
+#endif
     noc_async_full_barrier();
 #ifdef P4_PROF
     prof[63] = 0xabcd1234u;

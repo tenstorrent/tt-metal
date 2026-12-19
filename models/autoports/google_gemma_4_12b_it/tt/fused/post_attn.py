@@ -54,6 +54,9 @@ G_CORE = (10, 6)
 # x1 / h multicasts split over both NoCs (a second gather kernel on G's NCRISC, NOC0): -0.17 to -0.21 ms/step, but
 # hung once served (val22: the NOC0 half stuck mid-multicast on one chip); off by default
 GSPLIT = os.environ.get("GEMMA4_P4_GSPLIT", "0") == "1"
+# F sends the all-reduce packets alternately over two fabric connections (Ethernet links 0 and 1): the same bytes and
+# the same per-packet semaphore increments, half the link time per all-reduce (123 KB at B=16 took ~4.6 us on one link)
+P4_2LINK = os.environ.get("GEMMA4_P4_2LINK", "0") == "1"
 
 (
     CB_A,
@@ -528,7 +531,7 @@ def build_program(
                 core_ranges=fcrs,
                 compile_time_args=fab_ct,
                 runtime_args=fab_rt,
-                defines=pdef,
+                defines=pdef + ([("P4_2LINK", "1")] if P4_2LINK else []),
                 config=DM(processor=P1, noc=N0),
             ),
             ttnn.KernelDescriptor(
@@ -583,6 +586,16 @@ def build_program(
             worker_core=ttnn.CoreCoord(*F_CORE),
         )
         prog.kernels[4].runtime_args[F_CORE[0]][F_CORE[1]].extend(fab_args)
+        if P4_2LINK:
+            fab_args1 = ttnn.setup_fabric_connection(
+                mesh_device=mesh,
+                src_fabric_node_id=mesh.get_fabric_node_id(coord),
+                dst_fabric_node_id=peer_id,
+                link_idx=1,
+                program_descriptor=prog,
+                worker_core=ttnn.CoreCoord(*F_CORE),
+            )
+            prog.kernels[4].runtime_args[F_CORE[0]][F_CORE[1]].extend(fab_args1)
         mesh_prog[ttnn.MeshCoordinateRange(coord, coord)] = prog
     return mesh_prog
 
