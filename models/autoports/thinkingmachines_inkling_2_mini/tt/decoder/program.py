@@ -284,7 +284,13 @@ def descriptor(
         raise ValueError("The row exchange and expert planes need the same workspace")
     if expert_rows and not (fold and batch > 1):
         raise ValueError("The extra row buffer is reserved for folded multirow experts")
-    compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    # The fused four-tile wave uses the wide WO kernel exclusively.
+    # Leave the narrow control masks on the original accumulation order.
+    compute_flags = [
+        (name, "8" if name == "INK_MOE_PLANES" else "1")
+        for name in variant
+        if not (name == "INK_WO_MASK_WAVE" and "INK_WO_FUSE" in variant)
+    ]
     # With contiguous input, the DM is the sole producer of CB2.
     # fold_tiled requires PACK ownership of a previously unused CB2.
     if {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant) and "INK_FOLD_COMPACT" not in variant:

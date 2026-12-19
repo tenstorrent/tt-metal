@@ -594,9 +594,9 @@ def visit_schedule(variant, visit):
         if (
             not {"INK_MOE_FOLD", "INK_PROMPT_SLOTS"}.issubset(variant)
             or paired_visits(variant) < 24
-            or ("INK_BYTE_KV" in variant and expanded_prefix(variant) != 12)
+            or ("INK_BYTE_KV" in variant and expanded_prefix(variant) not in (12, 18))
         ):
-            raise ValueError("Ordered experts require two initial expanded banks and folded later banks")
+            raise ValueError("Ordered experts require at least two initial expanded banks and folded later banks")
         # Limit changes to a whole number of six-visit banks.
         drop = ordered
         restore = ()

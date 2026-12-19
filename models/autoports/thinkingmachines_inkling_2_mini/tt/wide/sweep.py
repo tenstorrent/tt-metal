@@ -49,7 +49,7 @@ TRANSITIONS = {
         for visits, bank in ((18, "FIVE"), (12, "SIX"), (6, "SEVEN"))
     },
 }
-for _base in ("mixed12", "split24"):
+for _base in ("mixed18", "mixed12", "split24"):
     TRANSITIONS[_base + "_first"] = (*TRANSITIONS[_base], "INK_ORDERED_EXPERTS_6")
     TRANSITIONS[_base + "_ordered"] = (*TRANSITIONS[_base], "INK_ORDERED_EXPERTS_12")
 

@@ -73,7 +73,18 @@ CASES = {
         for suffix, dense in (("", ()), ("_dense", ("INK_DENSE_POST",)))
     },
 }
-for _name in ("split24", "mixed12_scaled", "mixed12", "mixed12_scaled_router", "split24_scaled_router"):
+CASES["mixed18_scaled"] = CASES["mixed18"] + QKV
+CASES["mixed18_scaled_router"] = CASES["mixed18_scaled"] + ("INK_ROUTE_SIGNS",)
+for _name in (
+    "split24",
+    "mixed12_scaled",
+    "mixed12",
+    "mixed12_scaled_router",
+    "split24_scaled_router",
+    "mixed18",
+    "mixed18_scaled",
+    "mixed18_scaled_router",
+):
     for _n in (6, 12):
         CASES[f"{_name}_order{_n}"] = (*CASES[_name], f"INK_ORDERED_EXPERTS_{_n}")
 

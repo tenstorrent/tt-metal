@@ -33,7 +33,7 @@ class MixedCache(unittest.TestCase):
     )
 
     def test_early_experts(self):
-        for mode in (("INK_PAIR_SIX",), ("INK_PAIR_FOUR", "INK_LIGHT_POST")):
+        for mode in (("INK_PAIR_FIVE",), ("INK_PAIR_SIX",), ("INK_PAIR_FOUR", "INK_LIGHT_POST")):
             base = (
                 self.base
                 if len(mode) == 1
