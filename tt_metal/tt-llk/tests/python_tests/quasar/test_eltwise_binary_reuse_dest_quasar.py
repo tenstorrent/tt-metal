@@ -516,12 +516,27 @@ REUSE_DEST_WIDE_DEST_FORMATS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
 
+#: Elwmul at the fidelities whose phase schedule the 32-bit Dest changes. Add and sub run no
+#: fidelity phases, so they take LoFi; they cover the plain 32-bit Dest add/sub, which the
+#: 16-bit sweeps above cannot reach for Float32 -> Float32.
+REUSE_DEST_WIDE_DEST_MUL_FIDELITIES = [
+    MathFidelity.HiFi2,
+    MathFidelity.HiFi3,
+    MathFidelity.HiFi4,
+]
+
+
+def wide_dest_math_fidelities(formats, mathop) -> list:
+    if mathop == MathOperation.Elwmul:
+        return REUSE_DEST_WIDE_DEST_MUL_FIDELITIES
+    return get_valid_math_fidelities(formats, mathop)
+
 
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_WIDE_DEST_FORMATS,
-    mathop=[MathOperation.Elwmul],
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    mathop=REUSE_DEST_MATH_OPS,
+    math_fidelity=wide_dest_math_fidelities,
     reuse_dest_type=[
         EltwiseBinaryReuseDestType.DEST_TO_SRCA,
         EltwiseBinaryReuseDestType.DEST_TO_SRCB,

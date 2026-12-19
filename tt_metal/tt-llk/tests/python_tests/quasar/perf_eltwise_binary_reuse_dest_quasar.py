@@ -6,6 +6,7 @@ from helpers.constraints import REUSE_DEST_MATH_OPS, get_valid_math_fidelities
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
+    DestAccumulation,
     EltwiseBinaryReuseDestType,
 )
 from helpers.param_config import (
@@ -16,7 +17,9 @@ from helpers.param_config import (
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, MAX_FACE_R_DIM
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
+    BASELINE_TILE_DIMENSIONS,
     REUSE_DEST_FORMATS,
+    REUSE_DEST_WIDE_DEST_FORMATS,
     reuse_dest_input_dimensions,
     reuse_dest_tile_dimensions,
 )
@@ -25,6 +28,9 @@ from quasar.test_eltwise_binary_reuse_dest_quasar import (
 )
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
     valid_output_dimensions,
+    wide_dest_input_dimensions,
+    wide_dest_math_fidelities,
+    wide_dest_output_dimensions,
 )
 
 
@@ -92,4 +98,57 @@ def test_perf_eltwise_binary_reuse_dest_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+    )
+
+
+# The 32-bit Dest slice of the sweep (test_eltwise_binary_reuse_dest_wide_dest_quasar), the only
+# place Float32 -> Float32 runs through reuse_dest; the 16-bit sweep above cannot time it.
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=REUSE_DEST_MATH_OPS,
+    math_fidelity=wide_dest_math_fidelities,
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_eltwise_binary_reuse_dest_wide_dest_quasar(
+    perf_report,
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    run_eltwise_binary_reuse_dest(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        dest_acc=dest_acc,
     )
