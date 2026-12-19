@@ -1434,6 +1434,7 @@ ProgramDescriptor build_program_descriptor(
             num_chunks_per_device,
             arrival_sem_id,
             go_sem_id,
+            0u,  // page_offset
         };
         TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
         // DIT_NORM_RUNTIME_ROWS: rounds and present counts come from the common row count and

@@ -18,7 +18,14 @@
 
 namespace ttnn::experimental::prim {
 
-// Mirrors GroupNormParams, plus CCL fields for stats all-gather on cluster_axis.
+// One all-gather of the per-group stats over a mesh axis wider than 1.
+struct DitFusedDistributedGroupnormGather {
+    uint32_t cluster_axis = 0;
+    uint32_t ring_size = 1;
+    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear;
+};
+
+// Mirrors GroupNormParams, plus the stats all-gathers.
 struct DitFusedDistributedGroupnormParams {
     float eps = 0.0f;
     uint32_t num_groups = 0;
@@ -28,9 +35,11 @@ struct DitFusedDistributedGroupnormParams {
     // output tile still in DEST). nullopt = plain GroupNorm.
     std::optional<ttnn::operations::unary::UnaryWithParam> fused_activation;
 
-    uint32_t cluster_axis = 0;
-    uint32_t ring_size = 1;
-    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear;
+    // The all-gathers in the order they run, at most two. Each merges the
+    // stats gathered so far over its axis, so after the last every device has
+    // the stats of all of them. Empty: local, no fabric.
+    std::vector<DitFusedDistributedGroupnormGather> gathers;
+    // [i] serves gathers[i].
     std::vector<GlobalSemaphore> multi_device_global_semaphore;
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
@@ -42,9 +51,7 @@ struct DitFusedDistributedGroupnormParams {
         attrs.emplace_back("output_mem_config", output_mem_config);
         attrs.emplace_back("compute_kernel_config", compute_kernel_config);
         attrs.emplace_back("fused_activation", fused_activation);
-        attrs.emplace_back("cluster_axis", cluster_axis);
-        attrs.emplace_back("ring_size", ring_size);
-        attrs.emplace_back("topology", topology);
+        attrs.emplace_back("gathers", gathers);
         return attrs;
     }
 };
@@ -69,23 +76,29 @@ struct DitFusedDistributedGroupnormInputs {
 // (64 on Blackhole) because each master NoC-reads its own sub-stick at DRAM offset slot*stick_bytes,
 // and non-64-aligned offsets read back as zero on BH. A single forwarder coalesces all masters'
 // sub-sticks into one packet (num_groups*4 B ≤ one fabric packet), so num_chunks_per_device = 1,
-// total_pages = ring_size, and the DRAM page = num_masters * stick_bytes.
+// total_pages = ring_size, and the DRAM page = num_masters * stick_bytes. With two gathers,
+// gather 1's forwarder lands its sticks in the pages after gather 0's.
 struct DitFusedDistributedGroupnormSizing {
     bool is_local = false;
     uint32_t num_groups = 0;
     uint32_t num_masters = 1;            // mcast-group senders per device = num_virtual_cols
     uint32_t num_groups_per_core = 0;    // groups owned by each master
-    uint32_t num_forwarders = 0;         // single coalescing forwarder (optimal for the tiny stick)
-    uint32_t num_chunks_per_device = 0;  // = num_forwarders (max_rounds == 1)
+    uint32_t num_forwarders = 0;         // one coalescing forwarder per gather
+    uint32_t num_chunks_per_device = 0;  // pages per device per gather (max_rounds == 1)
     uint32_t stick_bytes = 0;            // per-master, 64 B-aligned
-    uint32_t total_pages = 0;            // = ring_size
+    uint32_t total_pages = 0;            // = sum of the gathers' ring sizes
     uint32_t page_size_bytes = 0;        // = num_masters * stick_bytes
 };
 
+// The gathers over cluster_axes, in order, leaving out axes of width 1.
+std::vector<DitFusedDistributedGroupnormGather> gn_make_gathers(
+    const Tensor& input_tensor, const std::vector<uint32_t>& cluster_axes, ttnn::ccl::Topology topology);
+
 // Single source of truth for the stats-buffer geometry. Used by create_stats_buffer (host
 // allocation), compute_output_specs, validate, and the program factory so they cannot drift.
+// ring_sizes holds the gathers' ring sizes, in order.
 DitFusedDistributedGroupnormSizing gn_make_sizing(
-    uint32_t num_groups, uint32_t ring_size, uint32_t channels, uint32_t grid_x);
+    uint32_t num_groups, const std::vector<uint32_t>& ring_sizes, uint32_t channels, uint32_t grid_x);
 
 DitFusedDistributedGroupnormSizing compute_sizing(const DitFusedDistributedGroupnormParams& args, const Tensor& input);
 
