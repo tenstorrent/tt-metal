@@ -102,28 +102,28 @@ fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit ba572dbacc8 (`logs/bench_g20.log`), scheduler step 4096 tokens. Columns: c2c050196d2
-(`logs/bench_g19.log`), f328ed13f5a (`logs/bench_g16b.log`).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | c2c050196d2: TTFT / ms per token / tok/s total | f328ed13f5a |
+Latest: commit 6d7c75cce00 (`logs/bench_g21.log`), scheduler step 4096 tokens. Columns: ba572dbacc8
+(`logs/bench_g20.log`), f328ed13f5a (`logs/bench_g16b.log`).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | ba572dbacc8: TTFT / ms per token / tok/s total | f328ed13f5a |
 |---|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 58.5 ms | 15.57 | 64.2 | 62.9 | 57.2 ms / 15.67 / 62.5 | 57.4 ms / 17.53 / 56.0 |
-| 4 users, 128/128 cold | 179 ms | 16.17 | 61.8 | 229.2 | 179 ms / 16.58 / 224.9 | 174 ms / 18.51 / 202.8 |
-| 16 users, 128/128 cold | 783 ms | 18.34 | 54.6 | 659.2 | 796 ms / 17.94 / 664.8 | 794 ms / 19.07 / 635.7 |
-| 1 user, 2048 in cold | 297 ms | 15.70 | 63.7 | | 282 ms / 16.24 | 281 ms / 18.03 |
-| 1 user, 8192 in cold | 1063 ms | 15.88 | 63.0 | | 1069 ms / 16.59 | 1080 ms / 18.20 |
-| 1 user, 32768 in cold | 5268 ms | 16.34 | 61.2 | | 5283 ms / 16.84 | 5316 ms / 19.24 |
+| 1 user, 128 in / 128 out, warm | 56.4 ms | 15.40 | 64.9 | 63.6 | 58.5 ms / 15.57 / 62.9 | 57.4 ms / 17.53 / 56.0 |
+| 4 users, 128/128 cold | 176 ms | 16.00 | 62.5 | 231.7 | 179 ms / 16.17 / 229.2 | 174 ms / 18.51 / 202.8 |
+| 16 users, 128/128 cold | 758 ms | 17.81 | 56.2 | 677.6 | 783 ms / 18.34 / 659.2 | 794 ms / 19.07 / 635.7 |
+| 1 user, 2048 in cold | 284 ms | 16.31 | 61.5 | | 297 ms / 15.70 | 281 ms / 18.03 |
+| 1 user, 8192 in cold | 1089 ms | 16.36 | 61.2 | | 1063 ms / 15.88 | 1080 ms / 18.20 |
+| 1 user, 32768 in cold | 5318 ms | 16.05 | 62.3 | | 5268 ms / 16.34 | 5316 ms / 19.24 |
 
 The 16-user point's ms/token moves by ~0.4 between runs of the same build (requests join and leave at different
 steps); the generator's b16 step is 21.35 ms at 4K context.
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors (ba572dbacc8): decode floor at ~256 context 12.42 ms -> 0.798 of floor (15.57
-ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.42 of
-floor (58.5 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
-chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.2 tok/s = 137% of ceiling
-(COMPLETE bar >= 50%); TTFT 58.5 ms = 1.37x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
-convention; TTFT is the weaker of the two (0.42 of its floor).
+128/128 at 1 user against its floors (6d7c75cce00): decode floor at ~256 context 12.42 ms -> 0.806 of floor (15.40
+ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.44 of
+floor (56.4 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
+chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.9 tok/s = 138% of ceiling
+(COMPLETE bar >= 50%); TTFT 56.4 ms = 1.32x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
+convention; TTFT is the weaker of the two (0.44 of its floor).
 
 Served decode ms/token at 1 user (17.5-19.2) equals the generator's traced step: async decode leaves no host gap.
 
@@ -247,6 +247,7 @@ measured -2.73 ms.
 | 9064e748ec4 (fused KV-cache row write for B <= 4, P4 all-reduces carry rows < B) | 21/22 (`serving/api_results/9064e748ec4_*`): the repetition_penalty=1.5 natural_repetition case with the same numbers as 0c011a21318 (0.7527 -> 0.7487), classified as above | 4/4 PASS (`logs/probe_g18.log`) | served accuracy identical to f328ed13f5a on all five texts to every printed digit (`logs/v18_sa.log`); GPQA-10 70% (7/10) in 393 s, no cap hits; bench 16.50 ms/token at 1x128 (TTFT 110 ms measured while another run's 12-thread CPU reference held the host at load 37 on 16 CPUs: short-prompt prefill is host-bound; the next build's bench on a quieter host is back to 57 ms) |
 | c2c050196d2 (28-block weight rings in P1 and P4, P4 preloads 8 blocks of the next P1's ring) | 21/22 (`serving/api_results/c2c050196d2_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g19.log`) | served accuracy identical on all five texts (`logs/v19_sa.log`); GPQA-10 70% (7/10) in 467 s, no cap hits or missing answers; bench (`logs/bench_g19.log`) 1x128 TTFT 57.2 ms, 15.67 ms/token; 16x128 664.8 tok/s |
 | ba572dbacc8 (+ P2 -> P4 ring preload at B <= 2) | 21/22 (`serving/api_results/ba572dbacc8_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g20.log`) | served accuracy identical on all five texts (`logs/v20_sa.log`); GPQA-10 70% (7/10) in 578 s, one reply at the 32768 cap without an answer (coherent unfinished reasoning on isotope sums, no loop); bench (`logs/bench_g20.log`) 1x128 TTFT 58.5 ms, 15.57 ms/token; 16x128 659.2 tok/s |
+| 6d7c75cce00 (+ P1 -> P4 preload, P4 ring 32, q/k/v and attention-output buffers off the P4 workers) | 21/22 (`serving/api_results/6d7c75cce00_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g21.log`; batched == solo with 10 users runs the B=16 bucket: stock KV-update programs on the moved cores) | served accuracy identical on all five texts (`logs/v21_sa.log`); GPQA-10 80% (8/10) in 397 s, all replies end with an answer, no cap; bench (`logs/bench_g21.log`) 1x128 TTFT 56.4 ms, 15.40 ms/token; 16x128 677.6 tok/s |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -377,3 +378,4 @@ tt-inference-server test suite 560d03fc50f8.
 | P1 -> P4 ring preload: once P1's own weight blocks are in, its reader reads the first K1 blocks of the same layer's P4 weights into the ring (DRAM idles in P1's head-norm / rope tail, 13 µs from the profile zones); at B <= 2 P2's preload stacks after them (second tag); PRE_EARLY: P4's preload of the next P1 starts once its target ring blocks are free (expected -0.4 to -0.5 ms) | 1.0 | 2.1 | at 28-block P4 rings no gain (b1/4K 16.03 -> 15.97, b16 21.36 -> 21.24): P4's ring was already full when gate/up started; at 35 blocks (the most that fits next to the per-user L1 buffers) b1/4K 15.99 -> 15.76, b16/4K 21.36 -> 20.92 (K1 12, P4 -> P1 12 at B > 4); K1 14 / 16 / 20: 15.84 / 15.87 / 15.97 at b1 (longer P1). The first build gave wrong output (KL 6.7): P2 on global layers and at B > 2, and the stock KV-update programs at B > 4 (q/k/v on cores 0..B-1, three of them P4 workers), ran on P4's cores between P1 and P4 with buffers over the preloaded blocks while the tag survived. Fixed: P2 then keeps its workers and buffers off P4's cores and holds a placeholder buffer over the ring there; q/k/v user cores skip the 24 P4 workers. New check `DM_TEXT_B=16`: every user's logits equal user 0's (max difference 0.000000 over 300 steps) and match the preload-off build. Kept: b1/4K 15.75, b1/32K 16.30, b4/32K 18.71, b16/4K 20.96, b16/32K 29.47 |
 | P2 global-layer splits per (user, kv head) 32 / 16 / 8 (`tests/test_attn.py` AT_SPLITS; profile at b1/4K: q wait 6 µs, leaf 22, five merge rounds ~27, output write 11, so fewer rounds might pay at small B) | 0.3 | 0.3 | B=1 4K 64.2 / 59.9 / 63.1 µs, B=1 32K 134.0 / 168.3 / 284.8, B=16 4K 198.0 / 187.2 / 187.5, B=16 32K 1236.6 / 1232.6 / 1230.6: kept 32 (b1/32K loses 0.27 ms per step at 16) |
 | P4 ring depth vs L1: the per-user q/k/v buffers moved off the 24 P4 workers (rows 2, 5, 8) and the attention outputs to cores 3..10 of row 0, so only buffers on every core limit P4's ring there | 0.3 | 0.6 | offline (decode test) 35 blocks fit, served the persistent L1 buffers sit lower (test_served_accuracy 1328704, vLLM server 1322688: prefill traces' 1D matmul outputs and the server's buffers): 32 blocks (ends 1306816) is the served maximum; 32 vs 35: b1/4K 15.87 vs 15.75, b16/4K 21.02 vs 20.90 |
+| P2 writes the new K/V rows at B = 8 / 16 too (`GEMMA4_P2_KVUPD_MAXB=16`; the two stock update programs cost 0.63 ms per step at b16 in the profile) | 0.2 | 0.2 | b16/4K 21.07 vs 21.01, b16/32K 29.58 vs 29.56, b8/4K 18.13 vs 18.25: the update lands on P2's critical path at B=16; kept 4 |
