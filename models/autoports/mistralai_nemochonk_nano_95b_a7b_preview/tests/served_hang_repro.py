@@ -52,6 +52,7 @@ class Watchdog:
 
     def beat(self, what):
         self.what, self.t = what, time.time()
+        self.fired = False  # re-arm: a slow cold-compile warm-up must not use up the one report of a later hang
 
     def run(self):
         while True:
