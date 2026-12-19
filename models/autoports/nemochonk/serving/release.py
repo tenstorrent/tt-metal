@@ -22,6 +22,7 @@ SESSIONS = ("conversation", "extended")
 ACTIONS = {
     "serve": tuple(PROFILES),
     "http": ("standard", "million"),
+    "http-queue": ("million",),
     "routes": ("standard",),
     "layers": ("standard", "million"),
     "decode": ("standard", "million"),
@@ -93,13 +94,14 @@ def command(a):
         replay = ["--load-log", str(a.load_log.resolve()), "--task-id", a.task_id, "--turn-count", "5"]
     if action == "serve":
         return "launch", profile.server(**schedule) + cache + (["--port", str(a.port)] if a.port is not None else [])
-    if action == "http":
+    if action in ("http", "http-queue"):
         return "spec_sweep", [
             str(gold / "short"),
             "--profile",
             a.profile,
             "--release-pool",
-            "--record-routes",
+            *(["--record-routes"] if profile.users > 1 else []),
+            *(["--queued-clients"] if action == "http-queue" else []),
             *(["--verify-ids"] if a.verify_ids else []),
             *profile.model(**schedule),
             *cache,

@@ -1,4 +1,4 @@
-Current item: Qualify combined two-network short reads and dense accuracy | Started 2026-12-19T15:41:34Z | Next: Check direct mixed-rank expert delivery and instrumentation | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Validate million-client admission accounting and T128 route placement | Started 2026-12-19T15:48:00Z | Next: Measure B16 expert lead and sparse attention windows | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1980,3 +1980,21 @@ Routed precision review .016 h estimated, .013 actual. Both variants already pas
 Correction to the preliminary progress note. The unit of flow-16 is KiB per packet, not tiles. Per 96-tile expert read each worker fetches 55296 and 30720 bytes. The split-reader loop in plane_transfer.hpp uses twelve packets per plane when packet sizing is absent. The 16 KiB configuration uses four then three including seam handling. The .601 ± .076 ms gain and .395 ± .104 ms for slot reuse are upper estimates before overlap. Try both, separately with the existing two-network low and high plane variants, with 8 KiB as intermediate. Project 0–.60 ms over reuse alone, at most about 1.25% of B1 48.19 ms TTFT. Estimate .025 h implementation and .037 h board.
 
 1797694726 (.0411 h). The wide dense teacher run restored all 2770 positions bit for bit against cold. Short, long and agent pass, p95 .0038424/.0062695/.0080532. Tool-control .0052272/.0262639, tool-reply .0022583/.0117906, and clipped stress .2393828/1.1278685 all fail. Reject this remedy. 1797694874 (.003 h) dense TP at L1/3/69/71 takes 98.713–99.109 µs with 74.39–74.69% DRAM. 1797694885 (.002 h) region 128 penalties again passed exact, B16 366.39 µs. Packet implementation .015 h plus tests.
+
+67fdff4b413. 455+8 host controls passed. 1797694892 (.0259 board h) reproduced 24 snapshots at T4096. Control L5/L27 7221.467/6723.230 µs versus hop changes 7235.756/6701.494 and ranking on the peer 7230.127/6665.709. Mixed paths, including both rank variants, took 8030.797–8807.137 µs. Individual path changes cost at least 717.68 µs. Await the full sequence before retaining a ranking change. Host comparison .006 h estimated, .005 actual.
+
+### B16 timing controls
+
+Measure whole-program instrumentation cost at 4096 and 32768 with standard pool and seven 16-step trials. Expected timing spread within .2 ms on a 20 ms step, estimate .08 h board. Compare unmarked feedback to full sampled measurements.
+
+1797694985 (.0375 h), pool-b16. All four replays match, each 501760 route IDs, 4194304 final logits, 32 token values. At C4096/32768 forward 15.3324/16.0582 ms. Feedback 18.9983/19.8869 ms against 13.4544/14.1114 ms, 70.819%/70.958%. Forward marker changes −.0020/−.0019 ms, feedback +.0070/−.0017. These are measured at different expert unions than the 8-step tests. No marker correction applied to unmarked times.
+
+### Sixteen long-document arrivals
+
+One independent million-token prompt with output budget needs 1048608 × 10240 bytes including one guard page per chip (10.0003 GiB). Sixteen require 160.005 GiB per chip before weights. The capacity substitution in the speed skill uses B1 for seeded decode. For HTTP additionally time sixteen simultaneous clients against the single-slot worker, and include waiting in TTFT. Project 16 × 190 s, .85–1.05 h on device. The server admission limit stays at one. The service cannot serve 1048576 input plus 128 output within its context. Test 1048448 plus 128 over HTTP.
+
+Found a launch error during review. The release command for the million profile asked for a multi-row route audit which requires at least two worker slots. A pre-existing queued experimental script has this flag too. Leave the recorder's arity guard intact. Use it for standard traffic and use the known union of exactly ten distinct expert IDs at each physical B1 step for million. Independently verify each actual slot, context in order, payload length, active count, preemption, and number of physical steps. Forecast .08 h development and control replay.
+
+458+8 CPU controls passed. The new single-slot accounting validates saved 1797629800 at T128/32768/1048448, 127 steps each, reconstructing 4.371200/4.532220/5.449407 ms DRAM time for those older weights. Missing steps, incorrect position, stale metadata, multi-row submissions, and host fallback all trigger errors in new tests. The tuned dry run for http-queue resolved 16 clients at 1048448 + 128 with a single 10737745920-byte pool per chip. .046 h host through validation. Measure the queue when release settings are fixed.
+
+1797695121 (.0408 h), local-split delivered a .825 ± .030 ms T128 gain over dot-five-all with its repeat (paired t, 28/28 wins). Route-only .285 ± .045, 27 wins. 31.142 ms vs 31.967 midpoint control. The later flow, plane and packet probes already include local-split.

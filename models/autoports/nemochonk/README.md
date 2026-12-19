@@ -175,6 +175,7 @@ run_nemochonk prompt --profile million
 run_nemochonk http
 run_nemochonk routes
 run_nemochonk http --profile million
+python "$MODEL_DIR/job.py" --timeout 7200 --stall 600 serving.release http-queue
 run_nemochonk api
 run_nemochonk gpqa10
 run_nemochonk swe-short
@@ -191,6 +192,11 @@ batch with twelve additional users. Request order changes during decode.
 The standard HTTP sweep launches at full service capacity. The million
 HTTP prompt uses 1,048,448 tokens to leave room for 128 outputs. The
 separate cold prompt measurement includes all 1,048,576 input tokens.
+The additional `http-queue` run starts 16 independent requests together
+against the same single-slot million-token worker. It counts queueing
+time in TTFT and validates the 2,032 physical decode steps one by one.
+A single slot reads exactly ten routed experts per layer per step.
+The standard sweep also records distinct expert IDs across active rows.
 `decode-one` selects the one-row trace with the standard weights.
 Use `carry` with the saved long FP32 state for an additional final-window
 accuracy check.

@@ -41,6 +41,45 @@ class TestServedRoutes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overflow"):
             parse(blob)
 
+    def test_queued_solo_floor(self):
+        from ..report_http import single_slot_floor
+
+        point = dict(
+            context=1048576,
+            capacity=1,
+            kv_tokens=1048576,
+            bf16_million=True,
+            head_precision="bfp8",
+            length=1048573,
+            outputs=3,
+            users=2,
+            repeats=1,
+            decode_steps=4,
+            stats_offset=0,
+            host_steps=0,
+            preemptions=0,
+            recomputed_prompt_tokens=0,
+        )
+        steps = [
+            dict(step="decode", active=1, bucket=1, context_min=i, context_max=i, host=False)
+            for i in (1048573, 1048574) * 2
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            job = Path(temp)
+
+            def cost(records):
+                (job / "steps.jsonl").write_text("".join(json.dumps(x) + "\n" for x in records))
+                return single_slot_floor(job, point)
+
+            self.assertGreater(cost(steps), 0)
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                cost(steps[:-1])
+            for error in (dict(active=2), dict(bucket=2), dict(context_min=1), dict(host=True), dict(contexts=[1])):
+                with self.assertRaises(ValueError):
+                    cost([*steps[:-1], dict(steps[-1], **error)])
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                cost(steps[1:] + steps[:1])
+
     def test_full_synchronized(self):
         routes = torch.arange(160).reshape(16, 10).repeat(28, 1, 1)
         point = dict(context=32896, capacity=16, kv_tokens=526336, head_precision="bfp8")

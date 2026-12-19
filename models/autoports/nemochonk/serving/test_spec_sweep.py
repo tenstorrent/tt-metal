@@ -32,6 +32,18 @@ class SpecSweep(unittest.TestCase):
                 self.assertLessEqual(row["minimum_kv_bytes_per_chip"], profile["kv_bytes_per_chip"])
                 self.assertLessEqual(row["length"] + row["outputs"], profile["context"])
 
+    def test_queue_capacity(self):
+        options = dict(dual=True, shadow_v=True, bf16_million=True, release_pool=True, queued_clients=True)
+        profile = plan("million", **options)
+        self.assertEqual(profile["users"], 1)
+        (point,) = profile["points"]
+        self.assertEqual((point["users"], point["resident"], point["length"] + point["outputs"]), (16, 1, 1048576))
+        self.assertEqual(point["minimum_kv_bytes_per_chip"], 1048608 * 10240)
+        with self.assertRaisesRegex(ValueError, "Queued clients"):
+            plan("standard", **options)
+        with self.assertRaisesRegex(ValueError, "Queued clients"):
+            plan("million", queued_clients=True)
+
     def test_shared_layout(self):
         from .adapter import verify_shared
 

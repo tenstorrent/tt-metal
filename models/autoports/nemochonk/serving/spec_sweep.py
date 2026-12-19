@@ -20,9 +20,20 @@ OUTPUTS = 128
 LIMIT = 1048576
 
 
-def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, protect_gdp=None, release_pool=False):
+def plan(
+    profile,
+    *,
+    dual=False,
+    bf16_million=False,
+    shadow_v=False,
+    protect_gdp=None,
+    release_pool=False,
+    queued_clients=False,
+):
     if bf16_million and not dual:
         raise ValueError("--bf16-million requires split experts")
+    if queued_clients and not (profile == "million" and release_pool):
+        raise ValueError("Queued clients need the million-token release pool")
     short = [n for n in SPEC["decode_contexts"] if n < LIMIT]
     if profile == "standard":
         lengths = sorted((set(SPEC["prefill_lengths"]) | set(short) | {2048, 8192}) - {LIMIT})
@@ -34,7 +45,7 @@ def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, protect_gdp
         users, context = 1, LIMIT
         # vLLM limits prompt plus completion. A full 1M-token input is a
         # separate prompt-only generator measurement, without an HTTP reply.
-        points = [(1, LIMIT - OUTPUTS, 1)]
+        points = [(max(SPEC["batch_sizes"]) if queued_clients else 1, LIMIT - OUTPUTS, 1)]
     else:
         raise ValueError(profile)
     requested = users * context
@@ -53,10 +64,14 @@ def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, protect_gdp
         raise ValueError("Profile does not fit the intended KV precision")
     cases = []
     for batch, n, repeats in points:
-        minimum = CacheSize(batch * (n + OUTPUTS), batch)
+        # Queueing changes arrival count only. One prompt at a time can
+        # be admitted to the million-token worker, even with 16 arrivals.
+        resident = users if queued_clients else batch
+        minimum = CacheSize(resident * (n + OUTPUTS), resident)
         cases.append(
             dict(
                 users=batch,
+                resident=resident,
                 length=n,
                 repeats=repeats,
                 outputs=OUTPUTS,
@@ -150,6 +165,9 @@ def main():
     service_options(p)
     p.add_argument("--release-pool", action="store_true", help="Use the deployment context and shared capacity")
     p.add_argument("--verify-ids", action="store_true", help="Include token IDs for separate correctness runs")
+    p.add_argument(
+        "--queued-clients", action="store_true", help="Send a full client burst to the single-slot million profile"
+    )
     p.add_argument("--record-routes", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
@@ -162,6 +180,7 @@ def main():
             shadow_v=bool(args.shadow_v),
             protect_gdp=args.protect_gdp,
             release_pool=args.release_pool,
+            queued_clients=args.queued_clients,
         )
     except ValueError as exc:
         p.error(str(exc))
@@ -208,9 +227,13 @@ def main():
             # preserving the existing HTTP sweep's seeded prompts and outputs.
             run(base, args, stats, ids)
             row = json.loads(output.read_text().splitlines()[-1])
-            window = intervals(stats, row["stats_offset"], row["users"])
+            window = intervals(stats, row["stats_offset"], point["resident"])
+            if args.queued_clients:
+                from ..report_http import single_slot_floor
+
+                point["physical_decode_floor_ms"] = single_slot_floor(Path.cwd(), row)
             point.update(window)
-            print("Full concurrency", row["users"], row["length"], window, flush=True)
+            print("Clients and slots", row["users"], point["resident"], row["length"], window, flush=True)
             manifest.write_text(json.dumps(profile, indent=2) + "\n")
             if row["preemptions"] or row["recomputed_prompt_tokens"] or row["host_steps"]:
                 raise RuntimeError(f"Unexpected preemption, prompt replay or host fallback at {point}")

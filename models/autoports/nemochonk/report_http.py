@@ -85,6 +85,43 @@ def contribution(point, batch, step, route):
     return unions, 1000 * sum(parts.values()) / floors.BANDWIDTH
 
 
+def single_slot_floor(job, point):
+    """A serial worker has exactly ten selected experts per layer per token."""
+    expected = point["users"] * point["repeats"] * (point["outputs"] - 1)
+    if not (point["capacity"] == 1 and expected > 0 and point["decode_steps"] == expected):
+        raise ValueError("Expected one physical slot and one step per generated token after the first")
+    if point["preemptions"] or point["recomputed_prompt_tokens"] or point["host_steps"]:
+        raise ValueError("Single-slot admission replayed or sampled on host")
+    choices = torch.arange(10).expand(floors.MOE, 1, 10)
+    costs = {}
+    total = 0
+    count = 0
+    with (job / "steps.jsonl").open("rb") as log:
+        log.seek(point["stats_offset"])
+        for line in log:
+            step = json.loads(line)
+            if step["step"] != "decode":
+                continue
+            c = point["length"] + count % (point["outputs"] - 1)
+            if (step["bucket"], step["active"], step["context_min"], step["context_max"], step["host"]) != (
+                1,
+                1,
+                c,
+                c,
+                False,
+            ):
+                raise ValueError(f"Unexpected single-slot step {count} at context {c}: {step}")
+            if step.get("contexts", [c]) != [c]:
+                raise ValueError("Incorrect slot context list")
+            if c not in costs:
+                _, costs[c] = contribution(point, 1, dict(step, contexts=[c]), choices)
+            total += costs[c]
+            count += 1
+            if count == expected:
+                return total / count
+    raise ValueError(f"Incomplete single-slot decode log {count}/{expected}")
+
+
 def summarize(job):
     records = join(job)
     previous = -1

@@ -109,8 +109,14 @@ def render(job, limits, counts, route_job=None):
                         f"Missed {name} by {miss.get('additional_tokens_per_s',0):.3f} tokens/s and {miss.get('reduce_ttft_s_by',0)*1000:.3f} ms."
                     )
         else:
-            record = recorded[b, n]
-            step = record["user_floor_ms"]
+            if row["capacity"] == 1:
+                step = report_http.single_slot_floor(job, row)
+                notes.append(
+                    f"{b} simultaneous arrivals shared one slot. Each physical step reads ten experts per layer. TTFT includes time in the queue."
+                )
+            else:
+                record = recorded[b, n]
+                step = record["user_floor_ms"]
             # Even under perfect sharing, by the i-th completed prompt at
             # least i prompts' useful FPU work has occurred. Correct for
             # arrival skew relative to the first issued request.
@@ -123,8 +129,10 @@ def render(job, limits, counts, route_job=None):
         )
     if any(r["users"] > 1 for r in rows):
         notes.append(
-            f"Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in {route_job.name}."
+            "Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt."
         )
+        if any(r["users"] > 1 and r["capacity"] > 1 for r in rows):
+            notes.append(f"Batched DRAM time weights measured step floors by active users in {route_job.name}.")
     notes.append(
         f"Preemptions {sum(r['preemptions'] for r in rows):g}, recomputed prompt tokens {sum(r['recomputed_prompt_tokens'] for r in rows)}."
     )

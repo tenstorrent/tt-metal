@@ -357,6 +357,19 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(base + ["--kv-phase"])
 
+    def test_queue_worker(self):
+        for action, profile, recorder, queue in (
+            ("http", "million", False, False),
+            ("http", "standard", True, False),
+            ("http-queue", "million", False, True),
+        ):
+            mod, command = release.command(release.options([action, "--profile", profile]))
+            args = parsed(mod, command)
+            self.assertEqual(args.record_routes, recorder)
+            self.assertEqual(args.queued_clients, queue)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            release.options(["http-queue", "--profile", "standard"])
+
     def test_verify_ids(self):
         for profile in ("standard", "million"):
             base = ["http", "--profile", profile]
@@ -551,6 +564,7 @@ class Release(unittest.TestCase):
                                 shadow_v=obj.shadow_v,
                                 bf16_million=bool(obj.bf16_million),
                                 release_pool=obj.release_pool,
+                                queued_clients=obj.queued_clients,
                             )
                             for attr in ("users", "context", "kv_tokens"):
                                 setattr(obj, attr, plan[attr])
