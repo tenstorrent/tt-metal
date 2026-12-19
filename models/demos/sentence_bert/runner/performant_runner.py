@@ -72,11 +72,6 @@ class SentenceBERTPerformantRunner:
         self.runner_infra.ttnn_pos_ids = ttnn.to_memory_config(self.tt_pos, self.input_mem_config)
         self.runner_infra.ttnn_ext_att_mask = ttnn.to_memory_config(self.tt_ext_att_mask, self.input_mem_config)
         self.runner_infra.ttnn_att_mask = ttnn.to_memory_config(self.tt_att_mask, self.input_mem_config)
-        spec_input = self.runner_infra.ttnn_input_ids.spec
-        spec_token = self.runner_infra.ttnn_token_ids.spec
-        spec_pos = self.runner_infra.ttnn_pos_ids.spec
-        spec_att = self.runner_infra.ttnn_ext_att_mask.spec
-        spec_att_2 = self.runner_infra.ttnn_att_mask.spec
         self.op_event = ttnn.record_event(self.device, 0)
         self.runner_infra.run()
         self.runner_infra.validate()
@@ -115,25 +110,16 @@ class SentenceBERTPerformantRunner:
         self.runner_infra.ttnn_att_mask = ttnn.to_memory_config(self.tt_att_mask, self.input_mem_config)
         self.op_event = ttnn.record_event(self.device, 0)
         self.runner_infra.dealloc_output()
-        trace_input_addr = self.runner_infra.ttnn_input_ids.buffer_address()
-        trace_input_addr2 = self.runner_infra.ttnn_token_ids.buffer_address()
-        trace_input_addr3 = self.runner_infra.ttnn_pos_ids.buffer_address()
-        trace_input_addr4 = self.runner_infra.ttnn_ext_att_mask.buffer_address()
-        trace_input_addr5 = self.runner_infra.ttnn_att_mask.buffer_address()
+        # Keep the captured input buffers alive for every replay.
+        self.ttnn_input_ids = self.runner_infra.ttnn_input_ids
+        self.ttnn_token_ids = self.runner_infra.ttnn_token_ids
+        self.ttnn_pos_ids = self.runner_infra.ttnn_pos_ids
+        self.ttnn_ext_att_mask = self.runner_infra.ttnn_ext_att_mask
+        self.ttnn_att_mask = self.runner_infra.ttnn_att_mask
         self.tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-        self.runner_infra.run()
-        self.ttnn_input_ids = ttnn.allocate_tensor_on_device(spec_input, self.device)
-        self.ttnn_token_ids = ttnn.allocate_tensor_on_device(spec_token, self.device)
-        self.ttnn_pos_ids = ttnn.allocate_tensor_on_device(spec_pos, self.device)
-        self.ttnn_ext_att_mask = ttnn.allocate_tensor_on_device(spec_att, self.device)
-        self.ttnn_att_mask = ttnn.allocate_tensor_on_device(spec_att_2, self.device)
+        self.runner_infra.run(preserve_inputs=True)
         ttnn.end_trace_capture(self.device, self.tid, cq_id=0)
         ttnn.synchronize_device(self.device)
-        assert trace_input_addr == self.ttnn_input_ids.buffer_address()
-        assert trace_input_addr2 == self.ttnn_token_ids.buffer_address()
-        assert trace_input_addr3 == self.ttnn_pos_ids.buffer_address()
-        assert trace_input_addr4 == self.ttnn_ext_att_mask.buffer_address()
-        assert trace_input_addr5 == self.ttnn_att_mask.buffer_address()
 
     def _execute_sentencebert_trace_2cqs_inference(
         self, tt_inputs_host=None, tt_tokens=None, tt_posids=None, tt_ext_att_mask=None, tt_att_mask=None

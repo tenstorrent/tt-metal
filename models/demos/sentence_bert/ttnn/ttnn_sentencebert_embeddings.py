@@ -20,10 +20,19 @@ class TtnnSentenceBertEmbeddings:
         self.token_type_embeddings = ttnn.embedding
         self.LayerNorm = ttnn.layer_norm
 
-    def __call__(self, input_ids: ttnn.Tensor, token_type_ids: ttnn.Tensor, position_ids: ttnn.Tensor, device):
+    def __call__(
+        self,
+        input_ids: ttnn.Tensor,
+        token_type_ids: ttnn.Tensor,
+        position_ids: ttnn.Tensor,
+        device,
+        *,
+        preserve_inputs=False,
+    ):
         if input_ids.is_sharded():
             input_ids_interleaved = ttnn.sharded_to_interleaved(input_ids, ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(input_ids)
+            if not preserve_inputs:
+                ttnn.deallocate(input_ids)
         else:
             input_ids_interleaved = input_ids
         word_embeddings = self.word_embeddings(
@@ -36,7 +45,8 @@ class TtnnSentenceBertEmbeddings:
 
         if token_type_ids.is_sharded():
             token_type_ids_interleaved = ttnn.sharded_to_interleaved(token_type_ids, ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(token_type_ids)
+            if not preserve_inputs:
+                ttnn.deallocate(token_type_ids)
         else:
             token_type_ids_interleaved = token_type_ids
 
@@ -48,7 +58,8 @@ class TtnnSentenceBertEmbeddings:
         )
         if position_ids.is_sharded():
             position_ids_interleaved = ttnn.sharded_to_interleaved(position_ids, ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(position_ids)
+            if not preserve_inputs:
+                ttnn.deallocate(position_ids)
         else:
             position_ids_interleaved = position_ids
 

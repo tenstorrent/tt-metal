@@ -174,7 +174,7 @@ class SentenceBERTPerformanceRunnerInfra:
             ttnn_attention_mask,
         )
 
-    def run(self):
+    def run(self, *, preserve_inputs=False):
         self.ttnn_output_tensor = self.ttnn_sentencebert_model(
             self.ttnn_input_ids,
             extended_attention_mask=self.ttnn_ext_att_mask,
@@ -182,6 +182,7 @@ class SentenceBERTPerformanceRunnerInfra:
             token_type_ids=self.ttnn_token_ids,
             position_ids=self.ttnn_pos_ids,
             device=self.device,
+            preserve_inputs=preserve_inputs,
         )
 
     def validate(self, output_tensor=None, torch_output_tensor=None):
