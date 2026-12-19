@@ -41,7 +41,7 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     qkv_heads_norm_rope,
     swiglu7,
 )
-from models.tt_dit.models.transformers.magi2.mhc_boundary import mhc_boundary, mhc_sinkhorn
+from models.tt_dit.models.transformers.magi2.mhc_boundary import mhc_boundary, mhc_compact, mhc_sinkhorn
 from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from models.tt_dit.models.transformers.magi2.mhc_stats import (
     coef_consts,
@@ -885,9 +885,10 @@ def _boundary_case(mesh_device, gen, t, nm):
 
 
 def _boundary(b):
-    s_new, hp, hr, xn = mhc_boundary(b.xs, b.res, b.ys, b.hps, b.phi, b.consts, b.norm._weight_bcast(), b.masks,
-                                     post_off=b.n, inv_dim=1.0 / b.c, eps=b.norm.eps)  # fmt: skip
-    return s_new, hp, hr, xn, mhc_sinkhorn(hr, b.sk)
+    hc = mhc_compact(b.res, b.hps, post_off=b.n)
+    s_new, hp, hr, xn, hc2 = mhc_boundary(b.xs, hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.masks,
+                                          inv_dim=1.0 / b.c, eps=b.norm.eps)  # fmt: skip
+    return s_new, hp, hr, xn, mhc_sinkhorn(hr, b.sk, hc2), hc2
 
 
 @GALAXY
@@ -907,7 +908,9 @@ def test_mhc_boundary(mesh_device, nm):
         h_res = mhc_mix_sk(s2, hp, b.n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, b.n * b.n,
                            tm.SINKHORN_CORES)[1]  # fmt: skip
         logger.info(f"MHC BOUNDARY t={t} nm={nm}: comparing")
-        _bitwise(_boundary(b), (s2, hp, hr, xn, h_res))
+        got = _boundary(b)
+        _bitwise(got[:5], (s2, hp, hr, xn, h_res))
+        _bitwise(got[5], mhc_compact(h_res, hp, post_off=b.n))  # the next boundary's compact coefficients
 
 
 @GALAXY
@@ -977,12 +980,14 @@ def test_mhc_speed(mesh_device):
     }
     for nm in (1, 3):
         bc = _boundary_case(mesh_device, gen, t, nm)
+        bc.hc = mhc_compact(bc.res, bc.hps, post_off=n)
         cases[f"boundary nm={nm}"] = lambda bc=bc: mhc_boundary(
-            bc.xs, bc.res, bc.ys, bc.hps, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks, post_off=n,
-            inv_dim=1.0 / c, eps=bc.norm.eps)
-    hr_sk = mhc_boundary(bc.xs, bc.res, bc.ys, bc.hps, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks,
-                         post_off=n, inv_dim=1.0 / c, eps=bc.norm.eps)[2]  # fmt: skip
-    cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk)]
+            bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks, inv_dim=1.0 / c,
+            eps=bc.norm.eps)
+    hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks,
+                                inv_dim=1.0 / c, eps=bc.norm.eps)[2::2]  # fmt: skip
+    cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk, hc_sk)]
+    cases["compact op"] = lambda: [mhc_compact(bc.res, bc.hps, post_off=n)]
     for skc in (16, 29):
         cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),

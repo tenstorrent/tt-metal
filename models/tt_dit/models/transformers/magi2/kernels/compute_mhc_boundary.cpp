@@ -6,20 +6,22 @@
 // column tiles of each stream) of the row tiles of group j (r = j + i J, iteration i); per row the group's leader is
 // core i % NQ. Iteration i runs, in this order (the stages of rows i, i - 1, ... so that every cross-core wait is on
 // work of an earlier iteration):
-//   P(i)      post mix + partial statistics of the chunk (compute_mhc_post_stats.cpp, verbatim): the new stream tiles
-//             to CB_OUT2 (DRAM), CB_SN (statistics) and CB_SKEEP (kept for M); the partials to CB_PART (the writer
-//             sends them to the row's leader).
+//   P(i)      post mix + partial statistics of the chunk: compute_mhc_post_stats.cpp's arithmetic, the mix as two
+//             SFPI passes per column from 5 compact coefficient tiles (h_res rows 0..3, h_post: element (t, c) =
+//             coefficient 2 (c / 16) + c % 2 of row t; bit-identical to mode 0), the sums of squares as SFPI passes
+//             over 7 tiles: the new stream tiles to CB_OUT2 (DRAM), CB_SN (statistics) and CB_SKEEP (kept for M); the
+//             partials to CB_PART (the writer sends them to the row's leader).
 //   C(i - 1)  leader only: the NQ chunks' partials (gathered in CB_GP) summed in chunk order, the lanes folded, the
 //             coefficients (compute_mhc_fincoef.cpp, verbatim): h_pre | h_post (CB_HP) and the Sinkhorn logits
 //             (CB_HR); the writer sends h_pre to the group.
-//   M(i - 2)  pre mix of the chunk from the kept new streams (compute_mhc_mix.cpp mode 0, n_out 1; the reader turns
-//             h_pre into column tiles): CB_XKEEP (kept for A) and CB_XSEND (the writer sends it to the leader).
+//   M(i - 2)  pre mix of the chunk from the kept new streams (compute_mhc_mix.cpp mode 4, h_pre as a compact tile
+//             from the leader): CB_XKEEP (kept for A) and CB_XSEND (the writer sends it to the leader).
 //   S(i - 3)  leader only: the row's sum of squares over the CT gathered tiles (CB_GX) in tile order and the lane fold
 //             (eltwise_kernel.row_sumsq's sequence) -> CB_SS; the writer broadcasts it (CB_RB); rs = rsqrt(ss INV + EPS)
 //             (compute_norm_apply.cpp) -> CB_RSOUT, sent to the group by the writer.
 //   A(i - 4)  the norm apply of the kept chunk: (x * rs) * w (mhc_mix_norm's fp32 multiplies), rounded -> CB_OUTN.
 // Every stage keeps the arithmetic and order of the separate ops: bit-identical to mhc_post_stats(defer) ->
-// mhc_fincoef -> mhc_mix_norm. Dest: fp32, half sync (4 tiles).
+// mhc_fincoef -> mhc_mix_norm. Dest: fp32, full sync (8 tiles).
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -49,8 +51,72 @@
 
 namespace ckernel::sfpu {
 
-// the per-lane sum of squares over dest tiles 1 .. NT into tile 0, in tile order; FIRST (CODE odd): tile 0 starts as
-// x_1^2, else tile 0 holds the sum so far; NT = CODE / 2 (compute_mhc_mix_norm.cpp)
+// P: outputs OA and OA + 1 of one column position of the post mix (compute_mhc_post_stats.cpp at 8334d10d5f,
+// bit-identical to mode 0): dest 0..3 = x_0..3, 4 = y, 5 / 6 = the compact coefficient tiles of h_res rows OA / OA + 1,
+// 7 = the compact h_post tile; out_OA -> slot OA, out_OA+1 -> slot OA + 1. The dest pointer walks the 4-row groups
+// (base entries 0, 2, 4, 6 of faces 0 / 2); entries {0, 1, 8, 9} of a compact tile hold coefficients 0 .. 3 of the
+// group's rows.
+template <int OA>
+inline void mhc_b_post_mix_sfpu() {
+    constexpr int PT = 32;
+    constexpr int Y = 4 * PT, CA = 5 * PT, CB = 6 * PT, P = 7 * PT;
+    constexpr int PA = (OA & 1) + 8 * (OA >> 1), PB = ((OA + 1) & 1) + 8 * ((OA + 1) >> 1);
+#pragma GCC unroll 1
+    for (int h = 0; h < 2; h++) {
+#pragma GCC unroll 1
+        for (int g = 0; g < 4; g++) {
+#pragma GCC unroll 4
+            for (int s = 0; s < 4; s++) {
+                const int p = 8 * (s >> 1) + (s & 1);
+                sfpi::vFloat a = sfpi::dst_reg[p] * sfpi::dst_reg[CA];
+                a = a + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CA + 1];
+                a = a + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CA + 8];
+                a = a + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CA + 9];
+                a = a + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + PA];
+                sfpi::vFloat b = sfpi::dst_reg[p] * sfpi::dst_reg[CB];
+                b = b + sfpi::dst_reg[PT + p] * sfpi::dst_reg[CB + 1];
+                b = b + sfpi::dst_reg[2 * PT + p] * sfpi::dst_reg[CB + 8];
+                b = b + sfpi::dst_reg[3 * PT + p] * sfpi::dst_reg[CB + 9];
+                b = b + sfpi::dst_reg[Y + p] * sfpi::dst_reg[P + PB];
+                sfpi::dst_reg[OA * PT + p] = a;
+                sfpi::dst_reg[(OA + 1) * PT + p] = b;
+            }
+            sfpi::dst_reg += 2;
+        }
+        sfpi::dst_reg += 3;  // + 8 in all (one increment moves at most 3)
+        sfpi::dst_reg += 3;
+        sfpi::dst_reg += 2;
+    }
+}
+
+// M: the pre mix of one column tile (compute_mhc_mix.cpp mode 4): dest 0..3 = s_0..3, 4 = the compact h_pre tile;
+// out -> dest 0
+inline void mhc_b_pre_mix_sfpu() {
+    constexpr int PT = 32;
+    constexpr int X0 = 0, X1 = PT, X2 = 2 * PT, X3 = 3 * PT, C = 4 * PT;
+#pragma GCC unroll 1
+    for (int h = 0; h < 2; h++) {
+#pragma GCC unroll 1
+        for (int g = 0; g < 4; g++) {
+#pragma GCC unroll 4
+            for (int s = 0; s < 4; s++) {
+                const int p = 8 * (s >> 1) + (s & 1);
+                sfpi::vFloat acc = sfpi::dst_reg[X0 + p] * sfpi::dst_reg[C];
+                acc = acc + sfpi::dst_reg[X1 + p] * sfpi::dst_reg[C + 1];
+                acc = acc + sfpi::dst_reg[X2 + p] * sfpi::dst_reg[C + 8];
+                acc = acc + sfpi::dst_reg[X3 + p] * sfpi::dst_reg[C + 9];
+                sfpi::dst_reg[X0 + p] = acc;
+            }
+            sfpi::dst_reg += 2;
+        }
+        sfpi::dst_reg += 3;
+        sfpi::dst_reg += 3;
+        sfpi::dst_reg += 2;
+    }
+}
+
+// P / S: the per-lane sum of squares over dest tiles 1 .. NT into tile 0, in tile order; FIRST (CODE odd): tile 0
+// starts as x_1^2, else tile 0 holds the sum so far; NT = CODE / 2 (addcmul's acc + x * x, compute_sumsq.cpp's order)
 template <int CODE>
 inline void mhc_b_sumsq_sfpu() {
     constexpr int PT = 32;
@@ -65,7 +131,7 @@ inline void mhc_b_sumsq_sfpu() {
         } else {
             acc = sfpi::dst_reg[0] + x * x;
         }
-#pragma GCC unroll 3
+#pragma GCC unroll 7
         for (int k = 2; k <= NT; k++) {
             sfpi::vFloat v = sfpi::dst_reg[k * PT];
             acc = acc + v * v;
@@ -75,13 +141,18 @@ inline void mhc_b_sumsq_sfpu() {
     }
 }
 
-// the norm apply of one column tile: dest 0 = rs, 1 = x, 2 = the weight; x = (x * rs) * w
+// A: the norm apply of NB column tiles: dest 0 = rs, 1 .. NB = x, NB + 1 .. 2 NB = the weights; x = (x * rs) * w
+template <int NB>
 inline void mhc_b_apply_sfpu() {
     constexpr int PT = 32;
 #pragma GCC unroll 1
     for (int e = 0; e < PT; e++) {
-        sfpi::vFloat v = sfpi::dst_reg[PT] * sfpi::dst_reg[0];
-        sfpi::dst_reg[PT] = v * sfpi::dst_reg[2 * PT];
+        sfpi::vFloat r = sfpi::dst_reg[0];
+#pragma GCC unroll 3
+        for (int j = 1; j <= NB; j++) {
+            sfpi::vFloat v = sfpi::dst_reg[j * PT] * r;
+            sfpi::dst_reg[j * PT] = v * sfpi::dst_reg[(NB + j) * PT];
+        }
         sfpi::dst_reg++;
     }
 }
@@ -137,10 +208,9 @@ constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
-constexpr uint32_t D_COEF = 1, D_OPND = 2;
 constexpr uint32_t D_T = U;  // C: the partial sums' scratch tile
 constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4, C_SRES = 5, C_BRES = 6;
-constexpr uint32_t SQ_BATCH = 3;  // S: tiles per sum-of-squares pass (dest 1 .. 3)
+constexpr uint32_t AB = (CC % 3 == 0) ? 3 : (CC % 2 == 0 ? 2 : 1);  // A: column tiles per pass (dest 1 + 2 AB)
 static_assert(WT == 1, "one projection tile (mhc_fincoef)");
 }  // namespace
 // (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names do not parse as template arguments)
@@ -178,96 +248,87 @@ FORCE_INLINE uint32_t read_flag() {
     return value;
 }
 
-// column tiles (coefficient in column 0) broadcast over the columns into `dst` (exact: bf16 values)
-FORCE_INLINE void bcast_columns(uint32_t src, uint32_t dst, uint32_t count) {
-    CircularBuffer cs(src), cd(dst);
-    cs.wait_front(count);
-    unary_bcast_init<BroadcastType::COL>(src);
-    for (uint32_t k = 0; k < count; ++k) {
-        tile_regs_acquire();
-        unary_bcast<BroadcastType::COL>(src, k, D_ACC);
-        tile_regs_commit();
-        tile_regs_wait();
-        cd.reserve_back(1);
-        pack_tile(D_ACC, dst);
-        cd.push_back(1);
-        tile_regs_release();
+// ---- P: the post mix as SFPI passes from the compact coefficient tiles + the partial statistics
+// outputs OA, OA + 1 of the current column position (CB_X / CB_Y fronts) into dest OA, OA + 1, rounded to bf16
+template <int OA>
+FORCE_INLINE void post_pair() {
+    copy_init(CB_X);
+    for (uint32_t i = 0; i < N; ++i) {
+        copy_tile(CB_X, i, i);
     }
-    unary_bcast_uninit<BroadcastType::COL>(src);
-    cs.pop_front(count);
+    copy_tile(CB_Y, 0, 4);
+    copy_tile(CB_COL, OA, 5);
+    copy_tile(CB_COL, OA + 1, 6);
+    copy_tile(CB_COL, N, 7);
+    MATH((SFPU_UNARY_INIT(unused)));
+    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_post_mix_sfpu<OA>, 0,
+                                           VectorMode::RC_custom)));
+    typecast_tile_init<TC_F32, TC_BF16>();
+    typecast_tile<TC_F32, TC_BF16>(OA);
+    typecast_tile<TC_F32, TC_BF16>(OA + 1);
 }
 
-// ---- P: compute_mhc_post_stats.cpp's unit, verbatim, + the kept copy of the new tiles
-FORCE_INLINE void post_output_o(uint32_t o) {
-    for (uint32_t i = 0; i < N; ++i) {
-        copy_tile(CB_BCAST, o * N + i, D_COEF);
-        copy_tile(CB_X, i, D_OPND);
-        mul_binary_tile_init();
-        if (i == 0) {
-            mul_binary_tile(D_COEF, D_OPND, D_ACC);
-        } else {
-            mul_binary_tile(D_COEF, D_OPND, D_COEF);
-            add_binary_tile_init();
-            add_binary_tile(D_ACC, D_COEF, D_ACC);
+template <uint32_t CB, uint32_t TOTAL, uint32_t BATCH, uint32_t K0>
+FORCE_INLINE void sumsq_batches() {
+    if constexpr (K0 < TOTAL) {
+        constexpr uint32_t NT = (TOTAL - K0 < BATCH) ? TOTAL - K0 : BATCH;
+        copy_init(CB);
+        for (uint32_t t = 0; t < NT; ++t) {
+            copy_tile(CB, K0 + t, 1 + t);
         }
+        constexpr int CODE = 2 * NT + (K0 == 0 ? 1 : 0);
+        MATH((SFPU_UNARY_INIT(unused)));
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_sumsq_sfpu<CODE>, 0,
+                                               VectorMode::RC_custom)));
+        sumsq_batches<CB, TOTAL, BATCH, K0 + NT>();
     }
-    copy_tile(CB_BCAST, N_COMB + o, D_COEF);
-    copy_tile(CB_Y, 0, D_OPND);
-    mul_binary_tile_init();
-    mul_binary_tile(D_COEF, D_OPND, D_COEF);
-    add_binary_tile_init();
-    add_binary_tile(D_ACC, D_COEF, D_ACC);
-    typecast_tile_init<TC_F32, TC_BF16>();
-    typecast_tile<TC_F32, TC_BF16>(D_ACC);
 }
 
 FORCE_INLINE void stage_post() {
     DeviceZoneScopedN("MB-P");
-    CircularBuffer cbx(CB_X), cby(CB_Y), cbsn(CB_SN), cbo(CB_OUT2), cbp(CB_PART), cbb(CB_BCAST), cbk(CB_SKEEP);
-    reconfig_data_format(CB_X, CB_COL);
-    pack_reconfig_data_format(CB_BCAST);
-    bcast_columns(CB_COL, CB_BCAST, N_COEF);
-    cbb.wait_front(N_COEF);
-    copy_init(CB_X);
+    CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbsn(CB_SN), cbo(CB_OUT2), cbp(CB_PART), cbk(CB_SKEEP);
+    reconfig_data_format(CB_X, CB_X);
+    pack_reconfig_data_format(CB_OUT2);
+    cbcol.wait_front(N + 1);
     cbsn.reserve_back(KC);
     cbk.reserve_back(KC);
     for (uint32_t cl = 0; cl < CC; ++cl) {
         cbx.wait_front(N);
         cby.wait_front(1);
-        for (uint32_t o = 0; o < N; ++o) {
-            tile_regs_acquire();
-            post_output_o(o);
-            tile_regs_commit();
-            tile_regs_wait();
-            cbo.reserve_back(1);
-            pack_tile(D_ACC, CB_OUT2);
-            cbo.push_back(1);
-            pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
-            pack_tile<true>(D_ACC, CB_SKEEP, o * CC + cl);
-            tile_regs_release();
+        cbo.reserve_back(N);
+        tile_regs_acquire();
+        post_pair<0>();
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t o = 0; o < 2; ++o) {
+            pack_tile(o, CB_OUT2);
+            pack_tile<true>(o, CB_SN, o * CC + cl);
+            pack_tile<true>(o, CB_SKEEP, o * CC + cl);
         }
+        tile_regs_release();
+        tile_regs_acquire();
+        post_pair<2>();
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t o = 2; o < N; ++o) {
+            pack_tile(o, CB_OUT2);
+            pack_tile<true>(o, CB_SN, o * CC + cl);
+            pack_tile<true>(o, CB_SKEEP, o * CC + cl);
+        }
+        tile_regs_release();
+        cbo.push_back(N);
         cbx.pop_front(N);
         cby.pop_front(1);
     }
     cbsn.push_back(KC);
     cbk.push_back(KC);
-    cbb.pop_front(N_COEF);
+    cbcol.pop_front(N + 1);
 
     cbsn.wait_front(KC);
     cbp.reserve_back(U);
     pack_reconfig_data_format(CB_OUT2, CB_PART);
     tile_regs_acquire();
-    for (uint32_t k = 0; k < KC; ++k) {
-        copy_init(CB_SN);
-        copy_tile(CB_SN, k, D_X);
-        if (k == 0) {
-            mul_binary_tile_init();
-            mul_binary_tile(D_X, D_X, D_ACC);
-        } else {
-            addcmul_tile_init();
-            addcmul_tile<DataFormat::Float32>(D_ACC, D_X, D_X, D_ACC, ONE);
-        }
-    }
+    sumsq_batches<CB_SN, KC, 7, 0>();
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(D_ACC, CB_PART, 0);
@@ -402,32 +463,25 @@ FORCE_INLINE void stage_coef() {
     cbin.pop_front(2);
 }
 
-// ---- M: compute_mhc_mix.cpp mode 0 with one output (the pre mix) over the chunk's kept new tiles
+// ---- M: the pre mix (compute_mhc_mix.cpp mode 4) over the chunk's kept new tiles, h_pre as a compact tile
 FORCE_INLINE void stage_pre() {
     DeviceZoneScopedN("MB-M");
-    CircularBuffer cbpb(CB_PBCAST), cbk(CB_SKEEP), cbxk(CB_XKEEP), cbxs(CB_XSEND);
-    reconfig_data_format(CB_PCOL, CB_PCOL);
-    pack_reconfig_data_format(CB_PBCAST);
-    bcast_columns(CB_PCOL, CB_PBCAST, N);
-    cbpb.wait_front(N);
+    CircularBuffer cbpc(CB_PCOL), cbk(CB_SKEEP), cbxk(CB_XKEEP), cbxs(CB_XSEND);
+    reconfig_data_format(CB_SKEEP, CB_SKEEP);
+    pack_reconfig_data_format(CB_XKEEP);
+    cbpc.wait_front(1);
     cbk.wait_front(KC);
-    copy_init(CB_SKEEP);
     for (uint32_t cl = 0; cl < CC; ++cl) {
         tile_regs_acquire();
+        copy_init(CB_SKEEP);
         for (uint32_t i = 0; i < N; ++i) {
-            copy_tile(CB_PBCAST, i, D_COEF);
-            copy_tile(CB_SKEEP, i * CC + cl, D_OPND);
-            mul_binary_tile_init();
-            if (i == 0) {
-                mul_binary_tile(D_COEF, D_OPND, D_ACC);
-            } else {
-                mul_binary_tile(D_COEF, D_OPND, D_COEF);
-                add_binary_tile_init();
-                add_binary_tile(D_ACC, D_COEF, D_ACC);
-            }
+            copy_tile(CB_SKEEP, i * CC + cl, i);
         }
-        typecast_tile_init<TC_F32, TC_BF16>();
-        typecast_tile<TC_F32, TC_BF16>(D_ACC);
+        copy_tile(CB_PCOL, 0, N);
+        MATH((SFPU_UNARY_INIT(unused)));
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_pre_mix_sfpu, 0,
+                                               VectorMode::RC_custom)));
+        round_to_bf16(D_ACC);
         tile_regs_commit();
         tile_regs_wait();
         cbxk.reserve_back(1);
@@ -439,33 +493,17 @@ FORCE_INLINE void stage_pre() {
         tile_regs_release();
     }
     cbk.pop_front(KC);
-    cbpb.pop_front(N);
+    cbpc.pop_front(1);
 }
 
 // ---- S: eltwise_kernel.row_sumsq over the gathered row, then rs (compute_norm_apply.cpp)
-template <uint32_t K0>
-FORCE_INLINE void sumsq_batches() {
-    if constexpr (K0 < CT) {
-        constexpr uint32_t NT = (CT - K0 < SQ_BATCH) ? CT - K0 : SQ_BATCH;
-        copy_init(CB_GX);
-        for (uint32_t t = 0; t < NT; ++t) {
-            copy_tile(CB_GX, K0 + t, 1 + t);
-        }
-        constexpr int CODE = 2 * NT + (K0 == 0 ? 1 : 0);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_sumsq_sfpu<CODE>, 0,
-                                               VectorMode::RC_custom)));
-        sumsq_batches<K0 + NT>();
-    }
-}
-
 FORCE_INLINE void stage_sumsq() {
     DeviceZoneScopedN("MB-S");
     CircularBuffer cbgx(CB_GX), cbss(CB_SS), cbrb(CB_RB), cbro(CB_RSOUT);
     reconfig_data_format(CB_GX, CB_GX);
     cbgx.wait_front(CT);
     tile_regs_acquire();
-    sumsq_batches<0>();
+    sumsq_batches<CB_GX, CT, 7, 0>();
     fold_lanes<D_ACC, 1>();
     tile_regs_commit();
     tile_regs_wait();
@@ -496,7 +534,7 @@ FORCE_INLINE void stage_sumsq() {
     tile_regs_release();
 }
 
-// ---- A: the norm apply of the kept chunk (mhc_mix_norm's arithmetic)
+// ---- A: the norm apply of the kept chunk (mhc_mix_norm's arithmetic), AB column tiles per pass
 FORCE_INLINE void stage_apply() {
     DeviceZoneScopedN("MB-A");
     CircularBuffer cbrs(CB_RS), cbf(CB_FLAG), cbw(CB_W), cbxk(CB_XKEEP), cbo(CB_OUTN);
@@ -506,33 +544,44 @@ FORCE_INLINE void stage_apply() {
     cbf.wait_front(1);
     const uint32_t mixed = read_flag();
     cbxk.wait_front(CC);
-    for (uint32_t cl = 0; cl < CC; ++cl) {
-        cbw.wait_front(1);
+    for (uint32_t c0 = 0; c0 < CC; c0 += AB) {
+        cbw.wait_front(AB);
         tile_regs_acquire();
         reconfig_data_format_srca(CB_RS);
         copy_init(CB_RS);
         copy_tile(CB_RS, 0, 0);
         if (mixed) {
             copy_init(CB_W);
-            copy_tile(CB_W, 0, 2);
+            for (uint32_t b = 0; b < AB; ++b) {
+                copy_tile(CB_W, b, 1 + AB + b);
+            }
         } else {
             unary_bcast_init<BroadcastType::ROW>(CB_W);
-            unary_bcast<BroadcastType::ROW>(CB_W, 0, 2);
+            for (uint32_t b = 0; b < AB; ++b) {
+                unary_bcast<BroadcastType::ROW>(CB_W, b, 1 + AB + b);
+            }
             unary_bcast_uninit<BroadcastType::ROW>(CB_W);
         }
         reconfig_data_format_srca(CB_XKEEP);
         copy_init(CB_XKEEP);
-        copy_tile(CB_XKEEP, cl, 1);
+        for (uint32_t b = 0; b < AB; ++b) {
+            copy_tile(CB_XKEEP, c0 + b, 1 + b);
+        }
         MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_apply_sfpu, 0,
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_b_apply_sfpu<AB>, 0,
                                                VectorMode::RC_custom)));
-        round_to_bf16(1);
+        typecast_tile_init<TC_F32, TC_BF16>();
+        for (uint32_t b = 0; b < AB; ++b) {
+            typecast_tile<TC_F32, TC_BF16>(1 + b);
+        }
         tile_regs_commit();
-        cbw.pop_front(1);
+        cbw.pop_front(AB);
         tile_regs_wait();
-        cbo.reserve_back(1);
-        pack_tile(1, CB_OUTN);
-        cbo.push_back(1);
+        cbo.reserve_back(AB);
+        for (uint32_t b = 0; b < AB; ++b) {
+            pack_tile(1 + b, CB_OUTN);
+        }
+        cbo.push_back(AB);
         tile_regs_release();
     }
     cbxk.pop_front(CC);
@@ -543,7 +592,7 @@ FORCE_INLINE void stage_apply() {
 }  // namespace
 
 void kernel_main() {
-    compute_kernel_hw_startup(CB_X, CB_COL, CB_OUT2);
+    compute_kernel_hw_startup(CB_X, CB_X, CB_OUT2);
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
     const uint32_t rows = RT > j ? (RT - j + J - 1) / J : 0;  // the group's row tiles

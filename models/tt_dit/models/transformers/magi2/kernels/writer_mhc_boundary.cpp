@@ -7,8 +7,9 @@
 //   P(i)      the chunk's new stream tiles (CB_OUT2) to s' (pages (r N + o) CT + c); its U partial tiles (CB_PART) into
 //             the leader's CB_GP at slot q, then the leader's GP semaphore + 1.
 //   C(i - 1)  leader: h_pre | h_post (CB_HP, bf16) and the Sinkhorn logits (CB_HR, fp32, moved to columns 0-15 as
-//             writer_mhc_coef.cpp) to page r of hp / hr; the hp
-//             tile into every group core's CB_HPRE ring slot (i - 1) % 3, then their HP semaphore of that slot + 1.
+//             writer_mhc_coef.cpp) to page r of hp / hr; h_post as a compact tile to page r (N + 1) + N of hc (the
+//             next boundary's coefficients; mhc_sinkhorn writes the h_res tiles); h_pre as a compact tile into every
+//             group core's CB_HPRE ring slot (i - 1) % 3, then their HP semaphore of that slot + 1.
 //   M(i - 2)  the chunk's CC pre-mix tiles (CB_XSEND) into the leader's CB_GX at tiles q CC ..., GX semaphore + 1.
 //   S(i - 3)  leader: the row sums of squares (CB_SS, column 0) broadcast over the columns into CB_RB; then rs
 //             (CB_RSOUT) into every group core's CB_RS ring slot (i - 3) % 3, their RS semaphore of that slot + 1.
@@ -27,6 +28,24 @@ namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
     return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
 }
+
+// a compact coefficient tile (element (t, c) = coefficient 2 (c / 16) + c % 2 of row t) from columns off .. off + 3 of
+// the bf16 tile at src (off % 4 == 0, off + 3 < 16): per row two aligned words, each stored 8 times
+FORCE_INLINE void compact_tile(uint32_t src_addr, uint32_t dst_addr, uint32_t off) {
+    volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_addr);
+    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
+    for (uint32_t t = 0; t < 32; ++t) {
+        volatile tt_l1_ptr uint32_t* row = src + (((t >> 4) * 2 * 256 + (t & 15) * 16 + off) >> 1);
+        const uint32_t w0 = row[0], w1 = row[1];
+        volatile tt_l1_ptr uint32_t* d0 = dst + ((t >> 4) * 2) * 128 + (t & 15) * 8;
+        volatile tt_l1_ptr uint32_t* d1 = d0 + 128;
+#pragma GCC unroll 8
+        for (uint32_t w = 0; w < 8; ++w) {
+            d0[w] = w0;
+            d1[w] = w1;
+        }
+    }
+}
 }  // namespace
 
 void kernel_main() {
@@ -34,6 +53,7 @@ void kernel_main() {
     const uint32_t hp_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t hr_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t xn_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t hc_addr = get_common_arg_val<uint32_t>(4);
 
     constexpr uint32_t cb_out2 = get_compile_time_arg_val(0);
     constexpr uint32_t cb_part = get_compile_time_arg_val(1);
@@ -63,6 +83,9 @@ void kernel_main() {
     constexpr auto hp_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto hr_args = TensorAccessorArgs<hp_args.next_compile_time_args_offset()>();
     constexpr auto xn_args = TensorAccessorArgs<hr_args.next_compile_time_args_offset()>();
+    constexpr auto hc_args = TensorAccessorArgs<xn_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_cmp = get_compile_time_arg_val(hc_args.next_compile_time_args_offset());
+    constexpr uint32_t POST_OFF = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t U = 1 + WT;
 
     const uint32_t core_i = core_index();
@@ -80,6 +103,11 @@ void kernel_main() {
     const auto s_hp = TensorAccessor(hp_args, hp_addr);
     const auto s_hr = TensorAccessor(hr_args, hr_addr);
     const auto s_xn = TensorAccessor(xn_args, xn_addr);
+    const auto s_hc = TensorAccessor(hc_args, hc_addr);
+    // private scratch (reserved once): the compact h_pre and h_post tiles of the led row
+    CircularBuffer cbcmp(cb_cmp);
+    cbcmp.reserve_back(2);
+    const uint32_t cmp_base = get_write_ptr(cb_cmp);
 
     // the receive buffers' base addresses (identical on every core of the program)
     const uint32_t gp_base = get_write_ptr(cb_gp);
@@ -146,7 +174,11 @@ void kernel_main() {
             }
             noc.async_write(cbhp, s_hp, hp_page, {.offset_bytes = 0}, {.page_id = r});
             noc.async_write(cbhr, s_hr, hr_page, {.offset_bytes = 0}, {.page_id = r});
-            const uint32_t src = get_read_ptr(cb_hp);
+            // compact h_pre (to the group) and h_post (tile N of the next boundary's hc row)
+            compact_tile(get_read_ptr(cb_hp), cmp_base, 0);
+            compact_tile(get_read_ptr(cb_hp), cmp_base + hp_page, POST_OFF);
+            noc_async_write(cmp_base + hp_page, s_hc.get_noc_addr(r * (N + 1) + N), hp_page);
+            const uint32_t src = cmp_base;
             for (uint32_t g = 0; g < NQ; ++g) {
                 noc_async_write(src, get_noc_addr(gx[g], gy[g], hpre_base + slot * hp_page), hp_page);
             }

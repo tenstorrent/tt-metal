@@ -4,12 +4,12 @@
 
 // MAGI-2 mHC sublayer boundary in one op (mhc_boundary.mhc_boundary), reader. Feeds compute_mhc_boundary.cpp's
 // stages in its order, per iteration i of the group's rows (r(i) = j + i J):
-//   P(i)      reader_mhc_post_stats.cpp's unit: the coefficient column tiles of h_res / h_post (CB_COL), the N stream
-//             tiles and y of the chunk's columns (CB_X / CB_Y). Once: phi's chunk (CB_PHI) and the coefficient
-//             constants (CB_CC).
+//   P(i)      the row's N + 1 compact coefficient tiles (hc pages r (N + 1) ..., mhc_compact's layout) into CB_COL,
+//             the N stream tiles and y of the chunk's columns (CB_X / CB_Y). Once: phi's chunk (CB_PHI) and the
+//             coefficient constants (CB_CC).
 //   C(i - 1)  leader: waits until the NQ chunks' partials have landed in CB_GP (sem GP), pushes them.
-//   M(i - 2)  waits for the row's h_pre | h_post tile from its leader (ring slot (i - 2) % 3 of CB_HPRE, sem HP),
-//             turns columns 0 .. N - 1 into column tiles (coefficient in column 0) in CB_PCOL.
+//   M(i - 2)  waits for the row's compact h_pre tile from its leader (ring slot (i - 2) % 3 of CB_HPRE, sem HP),
+//             copies it into CB_PCOL.
 //   S(i - 3)  leader: waits until the CT gathered pre-mix tiles have landed in CB_GX (sem GX), pushes them.
 //   A(i - 4)  waits for the row's rs tile in its CB_RS slot (sem RS), pushes it; the row's modality flag (CB_FLAG)
 //             and per column the weight tile (CB_W) as reader_norm_apply.cpp.
@@ -36,15 +36,14 @@ constexpr uint32_t S_MASK = 0, S_W = 3, S_ZERO = 6, S_COUNT = 7;
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t y_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t comb_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t post_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t phi_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t cc_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t wb_addr = get_common_arg_val<uint32_t>(6);
+    const uint32_t hc_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t phi_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t cc_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t wb_addr = get_common_arg_val<uint32_t>(5);
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_raw = get_compile_time_arg_val(2);
+    // compile-time args 2 and 11 unused
     constexpr uint32_t cb_col = get_compile_time_arg_val(3);
     constexpr uint32_t cb_phi = get_compile_time_arg_val(4);
     constexpr uint32_t N = get_compile_time_arg_val(5);
@@ -53,7 +52,6 @@ void kernel_main() {
     constexpr uint32_t WT = get_compile_time_arg_val(8);
     constexpr uint32_t RT = get_compile_time_arg_val(9);
     constexpr uint32_t J = get_compile_time_arg_val(10);
-    constexpr uint32_t POST_OFF = get_compile_time_arg_val(11);
     constexpr uint32_t NQ = get_compile_time_arg_val(12);
     constexpr uint32_t cb_cc = get_compile_time_arg_val(13);
     constexpr uint32_t NC = get_compile_time_arg_val(14);
@@ -74,16 +72,14 @@ void kernel_main() {
     constexpr uint32_t SEM_RS = get_compile_time_arg_val(29);  // 3 consecutive ids
     constexpr auto x_args = TensorAccessorArgs<30>();
     constexpr auto y_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-    constexpr auto comb_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
-    constexpr auto post_args = TensorAccessorArgs<comb_args.next_compile_time_args_offset()>();
-    constexpr auto phi_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
+    constexpr auto hc_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+    constexpr auto phi_args = TensorAccessorArgs<hc_args.next_compile_time_args_offset()>();
     constexpr auto cc_args = TensorAccessorArgs<phi_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<cc_args.next_compile_time_args_offset()>();
     constexpr auto m0_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
     constexpr auto m1_args = TensorAccessorArgs<m0_args.next_compile_time_args_offset()>();
     constexpr auto m2_args = TensorAccessorArgs<m1_args.next_compile_time_args_offset()>();
-    constexpr uint32_t N_COMB = N * N;
-    constexpr uint32_t N_COEF = N_COMB + N;
+    constexpr uint32_t N_COL = N + 1;
     constexpr uint32_t U = 1 + WT;
 
     const uint32_t core_i = core_index();
@@ -92,25 +88,22 @@ void kernel_main() {
 
     const uint32_t x_page = get_local_cb_interface(cb_x).fifo_page_size;
     const uint32_t y_page = get_local_cb_interface(cb_y).fifo_page_size;
-    const uint32_t raw_page = get_local_cb_interface(cb_raw).fifo_page_size;
     const uint32_t col_page = get_local_cb_interface(cb_col).fifo_page_size;
     const uint32_t phi_page = get_local_cb_interface(cb_phi).fifo_page_size;
     const uint32_t hpre_page = get_local_cb_interface(cb_hpre).fifo_page_size;
-    const uint32_t pcol_page = get_local_cb_interface(cb_pcol).fifo_page_size;
 
     const auto s_x = TensorAccessor(x_args, x_addr);
     const auto s_y = TensorAccessor(y_args, y_addr);
-    const auto s_comb = TensorAccessor(comb_args, comb_addr);
-    const auto s_post = TensorAccessor(post_args, post_addr);
+    const auto s_hc = TensorAccessor(hc_args, hc_addr);
     const auto s_phi = TensorAccessor(phi_args, phi_addr);
     const auto s_cc = TensorAccessor(cc_args, cc_addr);
     const auto s_wb = TensorAccessor(wb_args, wb_addr);
-    const auto s_m0 = TensorAccessor(m0_args, get_common_arg_val<uint32_t>(7));
-    const auto s_m1 = TensorAccessor(m1_args, get_common_arg_val<uint32_t>(8));
-    const auto s_m2 = TensorAccessor(m2_args, get_common_arg_val<uint32_t>(9));
+    const auto s_m0 = TensorAccessor(m0_args, get_common_arg_val<uint32_t>(6));
+    const auto s_m1 = TensorAccessor(m1_args, get_common_arg_val<uint32_t>(7));
+    const auto s_m2 = TensorAccessor(m2_args, get_common_arg_val<uint32_t>(8));
 
     Noc noc;
-    CircularBuffer cbx(cb_x), cby(cb_y), cbraw(cb_raw), cbcol(cb_col), cbphi(cb_phi), cbcc(cb_cc), cbgp(cb_gp),
+    CircularBuffer cbx(cb_x), cby(cb_y), cbcol(cb_col), cbphi(cb_phi), cbcc(cb_cc), cbgp(cb_gp),
         cbhpre(cb_hpre), cbpcol(cb_pcol), cbgx(cb_gx), cbrs(cb_rs), cbflag(cb_flag), cbw(cb_w), cbmraw(cb_mraw);
 
     // once: phi's chunk in the compute kernel's order (o, cl, w), the coefficient constants
@@ -131,12 +124,7 @@ void kernel_main() {
     cbphi.push_back(N * CC * WT);
     cbcc.push_back(NC);
 
-    // private scratch (reserved once, never pushed): the raw coefficient tiles, the h_pre ring (written by the
-    // leaders), the mask / weight tiles
-    cbraw.reserve_back(2);
-    const uint32_t raw_base = get_write_ptr(cb_raw);
-    volatile tt_l1_ptr uint16_t* comb_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base);
-    volatile tt_l1_ptr uint16_t* post_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + raw_page);
+    // private scratch (reserved once, never pushed): the h_pre ring (written by the leaders), the mask / weight tiles
     cbhpre.reserve_back(3);
     const uint32_t hpre_base = get_write_ptr(cb_hpre);
     cbmraw.reserve_back(S_COUNT);
@@ -148,12 +136,6 @@ void kernel_main() {
         }
     }
     const uint64_t zero_noc = get_noc_addr(mraw + S_ZERO * FP);
-    // the column-tile CBs: columns other than 0 zero once (written per row in column 0 only)
-    cbcol.reserve_back(N_COEF);
-    noc.async_write_zeros(cbcol, N_COEF * col_page);
-    cbpcol.reserve_back(N);
-    noc.async_write_zeros(cbpcol, N * pcol_page);
-    noc.write_zeros_l1_barrier();
 
     volatile tt_l1_ptr uint32_t* sem_gp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GP));
     volatile tt_l1_ptr uint32_t* sem_gx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GX));
@@ -167,21 +149,10 @@ void kernel_main() {
         // ---- P(i)
         if (i < rows) {
             const uint32_t r = j + i * J;
-            noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
-            noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
-            noc.async_read_barrier();
-            cbcol.reserve_back(N_COEF);
-            const uint32_t col_base = get_write_ptr(cb_col);
-            for (uint32_t k = 0; k < N_COEF; ++k) {
-                volatile tt_l1_ptr uint16_t* src = (k < N_COMB) ? comb_w : post_w;
-                const uint32_t kc = (k < N_COMB) ? k : k - N_COMB + POST_OFF;
-                volatile tt_l1_ptr uint16_t* dst =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(col_base + k * col_page);
-                for (uint32_t t = 0; t < 32; ++t) {
-                    dst[tile_word(t, 0)] = src[tile_word(t, kc)];
-                }
+            cbcol.reserve_back(N_COL);
+            for (uint32_t k = 0; k < N_COL; ++k) {
+                noc.async_read(s_hc, cbcol, col_page, {.page_id = r * N_COL + k}, {.offset_bytes = k * col_page});
             }
-            cbcol.push_back(N_COEF);
             cbx.reserve_back(CC * N);
             cby.reserve_back(CC);
             for (uint32_t cl = 0; cl < CC; ++cl) {
@@ -193,6 +164,7 @@ void kernel_main() {
                 noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
             }
             noc.async_read_barrier();
+            cbcol.push_back(N_COL);
             cbx.push_back(CC * N);
             cby.push_back(CC);
         }
@@ -209,18 +181,10 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* sem_hp =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_HP + slot));
             noc_semaphore_wait_min(sem_hp, m / 3 + 1);
-            volatile tt_l1_ptr uint16_t* hp =
-                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hpre_base + slot * hpre_page);
-            cbpcol.reserve_back(N);
-            const uint32_t pcol_base = get_write_ptr(cb_pcol);
-            for (uint32_t k = 0; k < N; ++k) {
-                volatile tt_l1_ptr uint16_t* dst =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(pcol_base + k * pcol_page);
-                for (uint32_t t = 0; t < 32; ++t) {
-                    dst[tile_word(t, 0)] = hp[tile_word(t, k)];
-                }
-            }
-            cbpcol.push_back(N);
+            cbpcol.reserve_back(1);
+            noc_async_read(get_noc_addr(hpre_base + slot * hpre_page), get_write_ptr(cb_pcol), hpre_page);
+            noc_async_read_barrier();
+            cbpcol.push_back(1);
         }
         // ---- S(i - 3): the gathered pre-mix row
         if (i >= 3 && i - 3 < rows && (i - 3) % NQ == q) {
