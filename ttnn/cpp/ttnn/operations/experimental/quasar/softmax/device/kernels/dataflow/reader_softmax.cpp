@@ -6,11 +6,11 @@
 //
 // Ring geometry (host): dfb::in has R producers and C consumers, so producer hart p owns entries p, p+R, ...
 // and its k-th push lands with consumer (p + (k mod C/R) * R). Hart p therefore feeds NEOs p, p+R, ... in
-// strict rotation, one tile each, and keeps those NEOs' streams in lock-step. Every NEO runs
-// rounds = ceil(NCHt / C) rows; NEO t's round-k row is row_start + k*C + t when that is a real row of this
-// core, else NEO 0's row of the same round (a duplicate the writer stores again).
+// strict rotation, one tile each, and keeps those NEOs' streams in lock-step. The host deals rows in groups of
+// C, so NCHt is a multiple of C and NEO t's round-k row is row_start + k*C + t.
 //
-// Per row: tiles 0..Nt-1, streamed once per compute pass (3 passes, 2 without NUMERIC_STABLE).
+// Per row: tiles 0..Nt-1, streamed `passes` times: once per compute stage that consumes the input (see the
+// compute kernels: 3 or 2 for the streamed kernel, 2 or 1 for the staged one).
 // SOFTMAX_DIM_H (softmax over dim -2): a "row" is one tile-column instead: row u is column u % Wt of the
 // u / Wt-th [Ht, Wt] matrix, and its Nt = Ht tiles are Wt pages apart. The pad mask then marks padded rows.
 // MASK_PADDED_DATA (softmax dim not tile-aligned): the padded tile Nt-1 is streamed first in every pass, then
@@ -21,8 +21,8 @@
 // the reduce-scaler and pad-mask tiles are filled by the RISC and pushed explicitly, so the host opts them out
 // of implicit sync.
 //
-// Compile-time args: Nt, Wt, compute_threads, num_pad   Runtime args: row_start, NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, SOFTMAX_DIM_H
+// Compile-time args: Nt, Wt, compute_threads, num_pad, passes   Runtime args: row_start, NCHt
+// Defines: MASK_PADDED_DATA, SOFTMAX_DIM_H
 
 #include <cstdint>
 
@@ -42,10 +42,10 @@
 template <typename DFB>
 FORCE_INLINE void generate_reduce_scaler_one(DFB& dfb) {
     dfb.reserve_back(1);
+    // Zero the tile with memset, not a store loop through the volatile pointer: a DM hart's single-word L1
+    // stores are slow, and nothing computes until this tile is pushed.
+    __builtin_memset(reinterpret_cast<void*>(dfb.get_write_ptr()), 0, 512 * sizeof(uint32_t));
     volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb.get_write_ptr());
-    for (uint32_t i = 0; i < 512; ++i) {
-        ptr[i] = 0;
-    }
     for (uint32_t face = 0; face < 4; ++face) {
         for (uint32_t j = 0; j < 8; ++j) {
             ptr[face * 128 + j] = 0x3f803f80u;
@@ -87,27 +87,21 @@ void kernel_main() {
     constexpr uint32_t tile_stride = 1;
     auto first_page = [](uint32_t row) __attribute__((always_inline)) { return row * Nt; };
 #endif
-#ifdef NUMERIC_STABLE
-    constexpr uint32_t passes = 3;
-#else
-    constexpr uint32_t passes = 2;
-#endif
+    constexpr uint32_t passes = get_arg(args::passes);
 
     const uint32_t p = get_my_thread_id();
     const uint32_t R = get_num_threads();
     const uint32_t group = C / R;  // NEOs fed by this hart: p, p+R, ...
-    const uint32_t rounds = (NCHt + C - 1) / C;
+    // Every NEO has a row of its own in every round (NCHt is a multiple of C).
+    const uint32_t rounds = NCHt / C;
 
     Noc noc;
     const auto in_acc = TensorAccessor(tensor::input);
     DataflowBuffer in(dfb::in);
     DataflowBuffer scaler(dfb::scaler);
 
-    // Row of NEO t in round k: its own row when real, else NEO 0's row of that round.
-    auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) {
-        const uint32_t local = k * C + t;
-        return row_start + (local < NCHt ? local : k * C);
-    };
+    // Row of NEO t in round k.
+    auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) { return row_start + k * C + t; };
 
     // One scaler tile per NEO in this hart's group (explicit sync, pushed in rotation order).
     for (uint32_t j = 0; j < group; ++j) {
