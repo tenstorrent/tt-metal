@@ -9,9 +9,11 @@
 #include "ttnn/operations/experimental/quasar/pad/device/pad_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
-#include "ttnn/operations/experimental/quasar/typecast/typecast.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operation.hpp"
+#include <bit>
 #include <numeric>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/types.hpp>
 
 #include "pad.hpp"
@@ -253,10 +255,10 @@ ttnn::Tensor pad_impl(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
     if (input_tensor.dtype() == DataType::BFLOAT8_B && input_tensor.layout() == Layout::TILE) {
-        auto bfloat16_tensor = ttnn::operations::experimental::quasar::typecast(input_tensor, DataType::BFLOAT16);
+        auto bfloat16_tensor = ttnn::typecast(input_tensor, DataType::BFLOAT16);
         auto padded_tensor =
             pad_impl(bfloat16_tensor, padding, value, use_multicore, memory_config_arg, sub_core_grids);
-        return ttnn::operations::experimental::quasar::typecast(padded_tensor, DataType::BFLOAT8_B);
+        return ttnn::typecast(padded_tensor, DataType::BFLOAT8_B);
     }
     const int original_rank = input_tensor.logical_shape().rank();
 
@@ -404,6 +406,18 @@ ttnn::Tensor invoke_tile(
         return input_tensor.pad(requested_padded_shape, zeros, value);
     }
 
+    // Encoding to block float zeroes the tile padding of a tensor whose width is not a multiple of a face, so a
+    // nonzero fill of the input's padding would not survive. Pad a bfloat16 copy and encode once at the requested
+    // shape, where only lanes outside the result are padding.
+    if (is_block_float(input_tensor.dtype()) && std::bit_cast<uint32_t>(value) != 0 &&
+        input_logical_shape[-1] % tt::constants::FACE_WIDTH != 0) {
+        const ttnn::Tensor decoded =
+            typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        const ttnn::Tensor padded =
+            invoke_tile(decoded, padding_vec, value, use_multicore, memory_config_arg, sub_core_grids);
+        return typecast(padded, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+    }
+
     const bool pad_upper_dims = requested_rank > 2 && !std::equal(
                                                           requested_logical_shape.view().rbegin() + 2,
                                                           requested_logical_shape.view().rend(),
@@ -414,7 +428,35 @@ ttnn::Tensor invoke_tile(
         return requested_padded_shape[i] == input_padded_shape[i];
     };
 
-    ttnn::Tensor output_tensor = ttnn::fill_implicit_tile_padding(input_tensor, value, memory_config_arg);
+    const bool is_mx_input = tt::tt_metal::is_mx(input_tensor.dtype());
+    if (is_mx_input) {
+        // Only whole zero tiles are MX-correct: fill_implicit_tile_padding and the partial-tile pad write
+        // per-element values, which an MX tile (32-element blocks with a shared scale) cannot take.
+        const auto tile_aligned = [](const ttnn::Shape& shape) {
+            return shape[-1] % tt::constants::TILE_WIDTH == 0 &&
+                   (shape.rank() < 2 || shape[-2] % tt::constants::TILE_HEIGHT == 0);
+        };
+        TT_FATAL(
+            !input_tensor.is_sharded() && !(memory_config_arg.has_value() && memory_config_arg->is_sharded()),
+            "ttnn.pad on MX tensors supports only interleaved input and output.");
+        TT_FATAL(
+            value == 0.0f && tile_aligned(input_logical_shape) && tile_aligned(requested_logical_shape),
+            "ttnn.pad on MX tensors ({}) supports only pad_value 0 with a tile-aligned input and tile-multiple "
+            "padding on the last two dims (whole zero tiles); fill values and sub-tile padding need an MX-aware "
+            "kernel. Got value {}, input shape {}, padded shape {}.",
+            input_tensor.dtype(),
+            value,
+            input_logical_shape,
+            requested_logical_shape);
+    }
+
+    ttnn::Tensor output_tensor = input_tensor;
+    if (!is_mx_input) {
+        output_tensor = ttnn::fill_implicit_tile_padding(input_tensor, value, memory_config_arg);
+    } else if (memory_config_arg.has_value() && memory_config_arg.value() != input_tensor.memory_config()) {
+        output_tensor = ttnn::operations::experimental::quasar::to_memory_config(
+            input_tensor, memory_config_arg.value(), std::nullopt);
+    }
     if (requested_rank == 1 || (!pad_upper_dims && pad_current_tile_dim(-1) && pad_current_tile_dim(-2))) {
         output_tensor = ttnn::experimental::view(output_tensor, requested_logical_shape, requested_padded_shape);
 
@@ -490,6 +532,11 @@ ttnn::Tensor pad(
         })) {
         return input_tensor;
     }
+
+    TT_FATAL(
+        !(original_rank > 4 && tt::tt_metal::is_mx(input_tensor.dtype())),
+        "ttnn.pad on MX tensors supports rank <= 4 only: the leading-dimension padding of higher ranks goes "
+        "through reshape / concat paths that do not take MX tiles.");
 
     ttnn::Tensor working_tensor = input_tensor;
     if (original_rank > 4) {

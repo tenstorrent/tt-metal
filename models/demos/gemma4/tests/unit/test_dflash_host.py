@@ -88,6 +88,10 @@ def test_declares_the_contract_rail(adapter):
     assert caps["supports_chunked_prefill"] is True
     assert caps["supports_async_decode"] is False
     assert caps["supports_async_spec_decode"] is False
+    # Device grammar is the plain class's; neither spec rail takes a grammar mask.
+    assert adapter.Gemma4ForCausalLM.model_capabilities["supports_device_grammar"] is True
+    assert caps["supports_device_grammar"] is False
+    assert adapter.Gemma4MTPContractForCausalLM.model_capabilities["supports_device_grammar"] is False
 
     # -- the MTP rail: declares the contract rail
     caps = adapter.Gemma4MTPContractForCausalLM.model_capabilities
@@ -688,9 +692,8 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
     mh._start_solo(mtp)
     assert _names(mtp, "refresh") == [("refresh", [[[10, 11, 0, 0]], [[10, 11, 0, 0]]])]
     mh._verify(mtp, [mh._block(150, [101, 102, 103, 104, 105])], [mh._positions(3, 6)], [5], [10])
-    # the change check reads no table whose storage and version the last install already saw, and compares a
-    # new object of the same content once per distinct object (both layers share the step's one table): an
-    # unchanged step costs a key check per layer, not a compare per layer
+    # the change check compares each distinct (installed, new) table pair once (both layers share the step's one
+    # table): an unchanged step costs one compare, not one per layer
     equal_calls = []
     real_equal = torch.equal
 
@@ -703,15 +706,30 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
         mh._propose(mtp, [[150, 151, 152, 153, 154, 155]], [mh._positions(4, 6)], counts=[6])
         assert len(equal_calls) <= 1, equal_calls  # the harness hands a new tensor object each step
         _full, layers = mtp._mtp_step_page_tables()
-        assert not mtp._mtp_tables_changed(layers) and len(equal_calls) <= 1, "the same objects again: a key check"
-        layers[0][0, 2] = 12  # a block appended in place: the version moves, the content is read and differs
-        assert mtp._mtp_tables_changed(layers) and len(equal_calls) == 2
+        n = len(equal_calls)
+        assert not mtp._mtp_tables_changed(layers) and len(equal_calls) == n + 1, "one compare per distinct table"
+        layers[0][0, 2] = 12  # a block appended in place: the content is read and differs
+        assert mtp._mtp_tables_changed(layers) and len(equal_calls) == n + 2
         layers[0][0, 2] = 0
     finally:
         torch.equal = real_equal
     assert len(_names(mtp, "refresh")) == 1, "an unchanged table is not re-installed"
     assert len({id(t) for t in mtp._mtp_installed_tables}) == 1 and len(mtp._mtp_installed_tables) == 2
-    assert mtp._mtp_installed_keys[0] == mtp._mtp_installed_keys[1] and mtp._mtp_installed_keys[0][2] == (1, 4)
+    # Neither the storage nor the version says a table is unchanged: a table released with its step can be followed
+    # by a new one in the same storage at the same version with other content (the allocator reuses the address),
+    # and vLLM writes its block tables through numpy, which moves no tensor version.
+    _full, layers = mtp._mtp_step_page_tables()
+    assert not mtp._mtp_tables_changed(layers)
+    layers[0].numpy()[0, 2] = 12  # the same object, written through numpy: no version moves
+    assert mtp._mtp_tables_changed(layers), "a table written without a version bump is read"
+    layers[0].numpy()[0, 2] = 0
+    reused = torch.from_numpy(layers[0].numpy())  # the same storage under a version counter of its own
+    while reused._version < layers[0]._version:
+        reused.add_(0)  # an in-place no-op: only the version moves
+    reused.numpy()[0, 2] = 12  # other content, written outside torch: no version moves
+    assert reused.data_ptr() == layers[0].data_ptr() and reused._version == layers[0]._version
+    assert mtp._mtp_tables_changed([reused] * len(layers)), "a new object in a reused storage is read"
+    reused.numpy()[0, 2] = 0
     # The block table grew by one block: the full per-layer tables are re-installed and the
     # record's flat row follows.
     mh._verify(
@@ -2518,6 +2536,8 @@ def test_sampled_request_after_greedy_completion_uses_the_real_decode_contract(
     monkeypatch.setattr(model, "_clear_sequential_batch_page_tables", lambda: None, raising=False)
     monkeypatch.setattr(model, "mode", "prefill", raising=False)
     monkeypatch.setattr(model, "data_parallel", 1, raising=False)
+    monkeypatch.setattr(model, "_deferred_decode_sampling_failed", False, raising=False)
+    monkeypatch.setattr(model, "_pending_deferred_decode_sampling", None, raising=False)
     monkeypatch.setattr(model.model[0], "switch_mode", lambda mode: None, raising=False)
     monkeypatch.setattr(model, "_decode_forward_trace_text", trace, raising=False)
     monkeypatch.setattr(model, "sample_decode_on_device", sample, raising=False)

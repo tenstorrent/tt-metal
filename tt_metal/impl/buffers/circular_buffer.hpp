@@ -4,12 +4,25 @@
 
 #pragma once
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/circular_buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <cstdint>
 
 namespace tt::tt_metal {
+
+// What a cache-hit rebind needs to know about a buffer, read once for all the circular buffers bound to it.
+struct BufferPlacement {
+    explicit BufferPlacement(const Buffer& buffer);
+
+    const Buffer* buffer = nullptr;
+    // L1 and not per-core: address() is the address on every core.
+    bool lockstep_l1 = false;
+    DeviceAddr address = 0;
+    DeviceAddr aligned_size = 0;
+    DeviceAddr aligned_size_per_bank = 0;
+};
 
 class CircularBufferImpl {
 public:
@@ -30,6 +43,9 @@ public:
     void set_total_size(uint32_t total_size);
     void set_page_size(uint8_t buffer_index, uint32_t page_size);
     void set_global_buffer(const Buffer& buffer, uint32_t total_size, uint32_t address_offset);
+    // Binds `placement.buffer` on a program-cache hit. A lockstep L1 buffer at the CB's address, with the sizes of the
+    // buffer the CB is bound to, leaves the CB as it is: no validation and no rewrite of its dispatch config.
+    void rebind_global_buffer_on_cache_hit(const BufferPlacement& placement, uint32_t address_offset);
 
     const std::unordered_set<uint8_t>& buffer_indices() const { return config_.buffer_indices(); }
     const std::unordered_set<uint8_t>& local_buffer_indices() const { return config_.local_buffer_indices(); }
@@ -37,7 +53,7 @@ public:
 
     uint32_t page_size(uint32_t buffer_index) const;
 
-    bool globally_allocated() const { return this->config_.globally_allocated_address().has_value(); }
+    bool globally_allocated() const { return this->config_.dynamic_cb(); }
     bool is_global_circular_buffer() const { return this->shadow_global_circular_buffer_ != nullptr; }
 
     uint32_t size() const { return this->config_.total_size(); }
@@ -51,6 +67,9 @@ public:
     const std::optional<FaceGeometry>& unpack_face_geometry(uint32_t buffer_index) const;
 
     uint32_t address() const;
+    // Whether address() has an answer yet: a global buffer, or a local allocation the program has made.
+    bool is_allocated() const { return this->globally_allocated() || this->locally_allocated_address_.has_value(); }
+    void check_bound() const;
 
     bool is_on_logical_corerange(const CoreRange& logical_cr) const;
 
@@ -90,5 +109,12 @@ private:
     const experimental::GlobalCircularBuffer* shadow_global_circular_buffer_ = nullptr;
     // add a callback to invalidate circular buffer allocation
 };
+
+// A CB bound later (globally_allocated_bound_later) whose buffer is not bound yet.
+bool cb_buffer_is_unbound(const CircularBufferConfig& config);
+
+bool cb_descriptor_is_backed(const CBDescriptor& descriptor);
+
+void validate_cb_descriptor_backing(const CBDescriptor& descriptor);
 
 }  // namespace tt::tt_metal

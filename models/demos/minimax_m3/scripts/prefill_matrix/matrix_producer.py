@@ -48,8 +48,10 @@ from loguru import logger  # noqa: E402
 from matrix_math import AckLedger, steady_state, ttft_stats  # noqa: E402  (same directory)
 
 import ttnn  # noqa: E402
+from models.demos.common.prefill.prefill_chunk import PrefillChunk  # noqa: E402
 from models.demos.common.prefill.runners import prefill_producer as pp  # noqa: E402  (reads PREFILL_* env at import)
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (  # noqa: E402
+    CHUNK_FAILED,
     Completion,
     chunk_key,
     connect_layer_completion_channel,
@@ -115,11 +117,15 @@ def main() -> int:
 
     def drain() -> None:
         while not stop_drain.is_set():
-            raw = channel.try_pop()
+            raw = channel.try_pop_with_flags()
             if raw is None:
                 time.sleep(0.0005)
                 continue
-            c = Completion(*raw)
+            *fields, flags = raw
+            c = Completion(*fields)
+            if flags == CHUNK_FAILED:
+                logger.warning(f"[matrix] chunk {chunk_key(c)} failed")
+                continue
             ledger.ack(chunk_key(c), c.layer_start, c.layer_end, time.perf_counter())
 
     threading.Thread(target=drain, name="matrix-ack-drain", daemon=True).start()
@@ -133,7 +139,7 @@ def main() -> int:
         assert arr.nbytes == payload_bytes
         ledger.push(next_c, (slot, actual_start, actual_end))
         t = time.perf_counter()
-        service.forward_to_tensor_bytes(arr, metadata=pp._pack_metadata(slot, actual_start, actual_end))
+        service.forward_to_tensor_bytes(arr, metadata=pp._pack_metadata([PrefillChunk(slot, actual_start, actual_end)]))
         new_tokens[next_c] = actual_end - actual_start
         next_c += 1
         return t

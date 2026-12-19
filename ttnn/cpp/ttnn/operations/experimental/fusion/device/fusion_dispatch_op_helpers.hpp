@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::fusion {
@@ -188,8 +188,8 @@ inline void patch_stale_descriptor(
         }
     }
     for (const auto& slot : slots.cb_slots) {
-        desc.cbs[slot.cb_idx].tensor = nullptr;
-        desc.cbs[slot.cb_idx].buffer = io_tensors[slot.io_tensor_index].buffer();
+        desc.cbs[slot.cb_idx].buffer = nullptr;
+        desc.cbs[slot.cb_idx].tensor = &io_tensors[slot.io_tensor_index].mesh_tensor();
     }
 }
 

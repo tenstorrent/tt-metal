@@ -10,7 +10,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 
 using namespace tt::tt_metal;
@@ -57,6 +57,22 @@ uint32_t per_core_extent(uint32_t total, uint32_t cores, uint32_t tile) {
 
 uint32_t shard_extent_or(uint32_t derived, uint32_t base, bool input_is_empty) {
     return (input_is_empty && derived == 0) ? base : derived;
+}
+
+// Legacy 2D HEIGHT_SHARDED and WIDTH_SHARDED writers index input slabs linearly across all batch
+// slices without remapping cropped leading dimensions, so leading dims must stay unchanged.
+void validate_leading_dims_unchanged(const Tensor& input_tensor_a, const Shape& output_shape) {
+    // Batch dims only, so nothing to check below rank 3. The rank is unsigned, so
+    // i + 2 < rank rather than i < rank - 2, which underflows at rank 1.
+    for (uint32_t i = 0; i + 2 < output_shape.rank(); i++) {
+        TT_FATAL(
+            input_tensor_a.padded_shape()[i] == output_shape[i],
+            "Input tensor padded shape[{}] ({}) must equal output shape[{}] ({})",
+            i,
+            input_tensor_a.padded_shape()[i],
+            i,
+            output_shape[i]);
+    }
 }
 
 }  // namespace
@@ -124,6 +140,9 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands need to be allocated in buffers on device!");
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
     TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Can only untilize tile major data");
 
     TT_FATAL(
@@ -256,11 +275,14 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         "Output memory config layout must be INTERLEAVED but got {}",
                         operation_attributes.output_mem_config.memory_layout());
                     // The height-sharded -> interleaved writer walks each core's absolute rows and
-                    // maps every row to its (matrix, row-in-matrix), so it handles any batch and any
-                    // alignment of matrices to core boundaries (whole matrices per core, a single
-                    // matrix split across cores, or a batch whose matrices straddle cores). It only
-                    // requires that each shard span the full padded matrix width, which height
-                    // sharding always satisfies.
+                    // maps every input matrix m linearly to output page m * matrix_h_logical + rr
+                    // (writer_unary_unpad_sharded_to_interleaved.cpp). Provided the leading batch
+                    // dims are unchanged (enforced by validate_leading_dims_unchanged() below), it
+                    // handles any batch size and any alignment of matrices to core boundaries (whole
+                    // matrices per core, a single matrix split across cores, or a batch whose
+                    // matrices straddle cores); cropping a leading dim would misroute rows or write
+                    // past the output buffer. It also requires each shard to span the full padded
+                    // matrix width, which height sharding always satisfies.
                     TT_FATAL(
                         input_tensor_a.shard_spec().value().shape[1] == input_tensor_a.padded_shape()[-1],
                         "Height-sharded untilize to interleaved output requires the shard width ({}) to equal the "
@@ -268,20 +290,14 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         input_tensor_a.shard_spec().value().shape[1],
                         input_tensor_a.padded_shape()[-1]);
                 }
-                // What else?
+                // Both HEIGHT_SHARDED -> INTERLEAVED (linear m * H_logical + rr indexing) and
+                // HEIGHT_SHARDED -> HEIGHT_SHARDED (in-place per-core batch packing) assume
+                // leading dimensions are unchanged.
+                validate_leading_dims_unchanged(
+                    input_tensor_a, compute_output_specs(operation_attributes, input).padded_shape());
             } else if (input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
                 auto output_shape = compute_output_specs(operation_attributes, input).padded_shape();
-                // Batch dims only, so nothing to check below rank 3. The rank is unsigned, so
-                // i + 2 < rank rather than i < rank - 2, which underflows at rank 1.
-                for (uint32_t i = 0; i + 2 < output_shape.rank(); i++) {
-                    TT_FATAL(
-                        input_tensor_a.padded_shape()[i] == output_shape[i],
-                        "Input tensor padded shape[{}] ({}) must equal output shape[{}] ({})",
-                        i,
-                        input_tensor_a.padded_shape()[i],
-                        i,
-                        output_shape[i]);
-                }
+                validate_leading_dims_unchanged(input_tensor_a, output_shape);
                 if (operation_attributes.output_mem_config.is_sharded()) {
                     // WIDTH_SHARDED -> BLOCK_SHARDED (matching column shard width) is supported via
                     // the same TensorAccessor page-id-routed writer as the BLOCK_SHARDED -> WIDTH_SHARDED
@@ -394,7 +410,8 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         operation_attributes.output_mem_config.nd_shard_spec().has_value(),
                     "Output memory config is sharded but no shard spec or nd shard spec is provided");
                 uint32_t output_dtype_size = input_tensor_a.element_size();
-                if (input_tensor_a.dtype() == tt::tt_metal::DataType::BFLOAT8_B) {
+                if (input_tensor_a.dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
+                    tt::tt_metal::is_mx(input_tensor_a.dtype())) {
                     output_dtype_size = 2;
                 }
                 uint32_t output_shard_width;
@@ -624,6 +641,16 @@ Tensor untilize_with_unpadding(
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids},
         input_tensor);
+}
+
+tt::DataFormat get_untilize_with_unpadding_dfb_data_format(tt::tt_metal::DataType dtype, tt::ARCH arch) {
+    const tt::DataFormat format = tt::tt_metal::cb_dataformat_for(dtype);
+    // Quasar rejects UInt16 as a DFB format. The untilize kernels only move the 16-bit values, so Int16 holds
+    // them bit for bit.
+    if (arch == tt::ARCH::QUASAR && format == tt::DataFormat::UInt16) {
+        return tt::DataFormat::Int16;
+    }
+    return format;
 }
 
 }  // namespace ttnn::prim

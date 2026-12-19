@@ -92,8 +92,9 @@ ALWI void matmul_block_no_mop(
     uint32_t rt_dim,
     uint32_t kt_dim) {
     UNPACK((llk_unpack_AB_matmul(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
-    // Pass the operand cb ids so the math execute can re-derive the tile geometry and replay the
-    // geometry-correct length (16x32 tiny tiles use a shorter replay than full 32x32 tiles).
+    // Pass the operand cb ids so the math execute replays the geometry-correct length (16x32 tiny tiles use a
+    // shorter replay than full 32x32 tiles). Quasar derives it from the tile shapes when they are compile-time
+    // constants and otherwise uses the window llk_math_matmul_init_no_mop recorded.
     MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, idst, ct_dim, rt_dim)));
 }
 

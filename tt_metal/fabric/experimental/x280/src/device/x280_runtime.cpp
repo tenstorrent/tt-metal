@@ -11,12 +11,13 @@
 
 #include "x280_hart_protocol.h"
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 
 #include <llrt/tt_cluster.hpp>
-#include <mesh_device.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 #include <algorithm>
 #include <array>
@@ -670,7 +671,7 @@ TranslatedCoord X280Runtime::virtual_core_from_logical_core(
     if (!scope.is_initialized()) {
         fail("cannot resolve coordinates: the MeshDevice scope is closed");
     }
-    auto* device = scope.get_device(chip);
+    auto* device = scope.impl().get_device(chip);
     if (device == nullptr) {
         fail("cannot resolve coordinates: the scope has no local chip at the requested mesh coordinate");
     }

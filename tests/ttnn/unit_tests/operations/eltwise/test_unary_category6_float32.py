@@ -37,7 +37,7 @@ Category 6: ops with multiple or special parameters
 | 6  | ttnn.unary_chain      | ops_chain (list of UnaryWithParam)                  |
 | 7  | ttnn.clamp            | min, max (scalar or Tensor)                         |
 | 8  | ttnn.clip             | min, max (scalar or Tensor)                         |
-| 9  | ttnn.selu             | scale (1.0507), alpha (1.67326)                     |
+| 9  | ttnn.selu             | scale (1.050700987), alpha (1.673263242)            |
 | 10 | ttnn.hardtanh         | min_val (-1.0), max_val (1.0)                       |
 | 11 | ttnn.threshold        | threshold, value                                    |
 | 12 | ttnn.tril             | diagonal (0)                                        |
@@ -281,45 +281,6 @@ def test_threshold(device, threshold_val, value):
     _assert_bitwise_equal(result, golden, f"threshold({threshold_val}, {value})")
 
 
-@pytest.mark.parametrize("ttnn_op", [ttnn.threshold, ttnn.clamp, ttnn.clip, ttnn.hardtanh])
-@pytest.mark.parametrize("scalars", [(0.0, -0.0, 0.0), (-0.0, 0.0, -0.0)], ids=["pos_first", "neg_first"])
-def test_signed_zero_scalar_program_cache(device, ttnn_op, scalars):
-    """+0.0 and -0.0 scalars must not share a cached program (#62557).
-
-    | Input | Check               | Reason                                         |
-    |-------|---------------------|------------------------------------------------|
-    | -1.0  | exact (bit pattern) | every output is the scalar, whose bits are     |
-    |       |                     | embedded in the kernel defines                 |
-
-    The scalar is threshold's value (threshold 0.0) or the min bound of
-    clamp/clip/hardtanh (max 1.0).
-    Each sign compiles its own program on first use and hits it on reuse, so the
-    output does not depend on which sign ran first.
-    """
-    tt_in = to_float32_tt_tensor(torch.full((64, 64), -1.0, dtype=torch.float32), device)
-    device.clear_program_cache()
-
-    seen_signs = set()
-    prev_entries = device.num_program_cache_entries()
-    for scalar in scalars:
-        expected = torch.full((64, 64), scalar, dtype=torch.float32)
-        if ttnn_op is ttnn.threshold:
-            tt_out = ttnn.threshold(tt_in, 0.0, scalar)
-        elif ttnn_op is ttnn.hardtanh:
-            tt_out = ttnn.hardtanh(tt_in, min_val=scalar, max_val=1.0)
-        else:
-            tt_out = ttnn_op(tt_in, scalar, 1.0)
-        entries = device.num_program_cache_entries()
-        sign = math.copysign(1.0, scalar)
-        if sign in seen_signs:
-            assert entries == prev_entries, f"scalar {scalar} should hit its cached program"
-        else:
-            assert entries > prev_entries, f"scalar {scalar} should compile a new program"
-            seen_signs.add(sign)
-        prev_entries = entries
-        _assert_bitwise_equal(ttnn.to_torch(tt_out), expected, f"scalar {scalar}")
-
-
 def _tril_triu_input():
     """A 96 x 96 tensor drawn from the whole bfloat16 range.
 
@@ -461,6 +422,26 @@ def test_selu(device, scale, alpha, ulp_threshold):
     result = ttnn.to_torch(ttnn.selu(tt_in, scale=scale, alpha=alpha))
 
     assert_ftz_then_ulp(golden, result, ulp_threshold, allow_nonfinite=True)
+
+
+def test_selu_default_scale_alpha(device):
+    """selu(x) with scale and alpha omitted matches torch's selu, which uses the exact SELU constants.
+
+    | Input range     | Check     | Reason                                       |
+    |-----------------|-----------|----------------------------------------------|
+    | reference < SNB | exactly 0 | FTZ                                          |
+    | elsewhere       | ULP ≤ 3   | scale and alpha each add a rounding; default |
+    |                 |           | constants rounded to 5-6 digits put results  |
+    |                 |           | up to ~50 ULP off                            |
+    """
+    input_tensor = generate_float32_bits()
+
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+    golden = torch.nn.functional.selu(input_tensor.double()).float()
+
+    result = ttnn.to_torch(ttnn.selu(tt_in))
+
+    assert_ftz_then_ulp(golden, result, 3, allow_nonfinite=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

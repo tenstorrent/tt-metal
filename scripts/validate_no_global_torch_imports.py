@@ -2,10 +2,29 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Reject a module-level torch import under ttnn/ttnn.
+
+Function, class, and lambda bodies may import torch. examples/ and two files stay exempt.
+With filenames, only those files are checked. This is what pre-commit passes.
+With no filenames, or when this script or the shared loader is among them, the whole ttnn/ttnn tree is scanned.
+"""
+
 import ast
-import os
 import sys
 from pathlib import Path
+
+from python_imports import SCRIPT as _SHARED_LOADER
+from python_imports import parse_failure, parse_python, read_python_bytes, requests_full_audit, select_python_files
+
+_SCRIPT = Path(__file__).resolve()
+_REPO_ROOT = _SCRIPT.parents[1]
+TTNN_DIR = _REPO_ROOT / "ttnn" / "ttnn"
+# Allowed to import torch at module scope, relative to TTNN_DIR.
+EXCEPTION_DIRS = ("examples",)
+EXCEPTION_FILES = (
+    "model_preprocessing.py",
+    "torch_tracer.py",
+)
 
 
 class TorchImportVisitor(ast.NodeVisitor):
@@ -43,56 +62,89 @@ class TorchImportVisitor(ast.NodeVisitor):
         self.scope_level -= 1
 
 
-def check_file(filepath):
-    with open(filepath, "r", encoding="utf-8") as file:
-        try:
-            code = file.read()
-            tree = ast.parse(code)
-            visitor = TorchImportVisitor()
-            visitor.visit(tree)
-            return visitor.global_torch_imports
-        except SyntaxError:
-            return [(0, f"Failed to parse {filepath}")]
+def ttnn_relative(path):
+    """The path relative to TTNN_DIR, or None when it lies outside."""
+    try:
+        return path.resolve().relative_to(TTNN_DIR)
+    except ValueError:
+        return None
 
 
-def main():
-    ttnn_dir = Path(__file__).parent.parent / "ttnn" / "ttnn"
-    if not ttnn_dir.exists():
-        print(f"Error: ttnn directory not found at {ttnn_dir}")
-        sys.exit(1)
+def is_exception(rel):
+    if rel.parts and rel.parts[0] in EXCEPTION_DIRS:
+        return True
+    return rel.as_posix() in EXCEPTION_FILES
 
-    exceptions = [
-        "examples",
-        "model_preprocessing.py",
-        "torch_tracer.py",
-    ]
-    exceptions_paths = [os.path.join(ttnn_dir, path) for path in exceptions]
 
+def violations_in_tree(tree):
+    visitor = TorchImportVisitor()
+    visitor.visit(tree)
+    return visitor.global_torch_imports
+
+
+def violations_in(path):
+    path = path.resolve()
+    rel = path.relative_to(_REPO_ROOT).as_posix()
+    try:
+        tree = parse_python(read_python_bytes(path), path)
+    except SyntaxError as exc:
+        return [parse_failure(rel, exc)]
+    return [f"{rel}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
+
+
+def _audit_triggers():
+    return (_SCRIPT, _SHARED_LOADER)
+
+
+def _arguments_from_cwd(argv):
+    # A relative CLI path is the caller's file, not a path from the repo root.
+    converted = []
+    for arg in argv:
+        path = Path(arg)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        converted.append(str(path))
+    return converted
+
+
+def checks_whole_tree(argv):
+    # No paths, or this script or the shared loader, selects the whole tree.
+    argv = _arguments_from_cwd(argv)
+    return not argv or requests_full_audit(argv, _REPO_ROOT, _audit_triggers())
+
+
+def paths_to_check(argv):
+    selected = []
+    argv = _arguments_from_cwd(argv)
+    for path in select_python_files(argv, _REPO_ROOT, TTNN_DIR, _audit_triggers()):
+        rel = ttnn_relative(path)
+        if path.is_file() and rel is not None and not is_exception(rel):
+            selected.append(path)
+    return selected
+
+
+def main(argv=None):
+    if not TTNN_DIR.is_dir():
+        print(f"Error: ttnn directory not found at {TTNN_DIR}")
+        return 1
+
+    argv = sys.argv[1:] if argv is None else argv
     violations = []
-
-    for root, _, files in os.walk(ttnn_dir):
-        for file in files:
-            if file.endswith(".py"):
-                filepath = os.path.join(root, file)
-
-                # Check if this specific file is in exceptions list
-                if any(filepath.startswith(wp) for wp in exceptions_paths):
-                    continue
-
-                imports = check_file(filepath)
-                if imports:
-                    for line, import_stmt in imports:
-                        violations.append(f"{filepath}:{line}: {import_stmt}")
+    for path in paths_to_check(argv):
+        violations.extend(violations_in(path))
 
     if violations:
         print("Global torch imports found:")
         for violation in violations:
             print(violation)
-        sys.exit(1)
-    else:
+        return 1
+
+    if checks_whole_tree(argv):
         print("No global torch imports found in ttnn/ directory.")
-        sys.exit(0)
+    else:
+        print("No global torch imports found in the given files.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
