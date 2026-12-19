@@ -259,7 +259,8 @@ class TtDsaIndexer:
         kpos = ttnn.slice(self.kpos, [0, 0, 0, 0], [1, 1, 1, L], memory_config=dram)
         future = ttnn.gt(kpos, qpos, memory_config=dram)  # [1, 1, 160, L]
         ttnn.deallocate(qpos)
-        ttnn.deallocate(kpos)
+        if L < self.max_seq:  # a full-extent slice is the table itself: freeing it breaks the next run
+            ttnn.deallocate(kpos)
         sc = ttnn.where(future, float("-inf"), acc, memory_config=dram)
         ttnn.deallocate(future)
         ttnn.deallocate(acc)
