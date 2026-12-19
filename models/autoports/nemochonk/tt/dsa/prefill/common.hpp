@@ -116,6 +116,17 @@ constexpr uint32_t expand_steps(uint32_t start, uint32_t live) {
     return live && start + live <= 7 * keys ? (start + live + keys - 1) / keys : 0;
 }
 #endif
+#ifdef NEMO_DENSE_PAGES
+namespace dense_page {
+constexpr uint32_t raw = 53, key_peer = 55, values = 52, value_peer = 56;
+static_assert(WORKERS == 96 && TOKENS == EPOCH && TOKENS == 384 && TOP == 2048);
+// Scatter consecutive pages across rows and columns. 35 and 96
+// are coprime and 11 is the inverse of 35 modulo 96.
+constexpr uint32_t owner(uint32_t page) { return page * 35 % WORKERS; }
+constexpr uint32_t page(uint32_t id) { return id * 11 % WORKERS; }
+}  // namespace dense_page
+#endif
+
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;
 constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, ONES = 14, MASK = 15;
 constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23,

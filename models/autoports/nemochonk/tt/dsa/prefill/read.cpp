@@ -227,18 +227,42 @@ void kernel_main() {
 #ifdef LOCAL_KV
     if (live) {
         const auto end = start + live;
-        const auto skip = skip_rows(end);
-        // The current window is still in flight on other workers.
-        // Read its K,V directly from the projections. The same bytes
-        // are stored into the BF16 cache above without conversion.
-        auto target = get_write_ptr(KV_ROWS);
-        for (uint32_t flat = id; flat < end - skip; flat += WORKERS) {
-            const auto row = staged_token(flat, skip);
-            const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
-            noc_async_read(src, target, 1024);
-            target += 1024;
+#ifdef NEMO_DENSE_PAGES
+        if (grouped_dense(start, live)) {
+            // One 32-token page per source, in [K|V] row order. All
+            // current-window reads bypass the concurrent cache writes.
+            const auto first = dense_page::page(id) * 32;
+            if (first < end) {
+                const auto n = rows(first, 32, end);
+                cb_reserve_back(dense_page::raw, 16);
+                const auto dst = get_write_ptr(dense_page::raw);
+                for (uint32_t j = 0; j < n; ++j) {
+                    const auto row = first + j;
+                    const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
+                    noc_async_read(src, dst + j * 1024, 1024);
+                }
+                zero(dst + n * 1024, (32 - n) * 1024);
+                noc_async_read_barrier();
+                cb_push_back(dense_page::raw, 16);
+                // Keep the packed output immutable for the entire program.
+                cb_wait_front(IK, 16);
+            }
+        } else
+#endif
+        {
+            const auto skip = skip_rows(end);
+            // The current window is still in flight on other workers.
+            // Read its K,V directly from the projections. The same bytes
+            // are stored into the BF16 cache above without conversion.
+            auto target = get_write_ptr(KV_ROWS);
+            for (uint32_t flat = id; flat < end - skip; flat += WORKERS) {
+                const auto row = staged_token(flat, skip);
+                const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
+                noc_async_read(src, target, 1024);
+                target += 1024;
+            }
+            noc_async_read_barrier();
         }
-        noc_async_read_barrier();
     }
 #endif
 #ifdef LOCAL_INDEX

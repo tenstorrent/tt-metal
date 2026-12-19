@@ -1,4 +1,4 @@
-Current item: Check five and twelve protected GDP inputs at fixed accuracy spans | Started 2026-12-19T16:06:09Z | Next: Compare all lane placements and per-plane panel speed | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Stage 32-row dense attention pages once and check all tail lengths | Started 2026-12-19T16:10:44Z | Next: Combine short expert plane reads with activation pulls | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2084,3 +2084,21 @@ Three-phase implementation review and checks .025 h, .025 estimated. 458+8 check
 26a098225c1 queued real, tied and short-window transfers and paired six-shard traces. Also started the xhigh output scheduling study at 16:04:47 UTC. Allow 2.4 agent h for exact T4096 MoE output and TP improvements. Baseline half_both takes about 190 ms versus FPU floor 42.7 ms.
 
 1797680600 with all 31 later GDP layers promoted reduced mean and p95 KL on the 128-token continuation of the complete tool prompt to .002789/.013100. Mean passes. P95 remains above .010. Evaluate partial protection on the same six teachers against the tuned baseline, distinct from trials changing the history format. Reuse the existing 4096-row FP32 sensitivity ordering. Preserve the five or twelve most sensitive layers, leaving other weights unchanged. With 3364 more BF16 columns instead of 1.0625-byte weights, each promotion adds 3364 × 3072 × .9375 / 512000 = 18.9225 µs to the per-chip read floor. Five, twelve and all cost 94.6125/227.070/586.5975 µs respectively. The first two move the floor by about 2.03% and 4.86% at B1 C32768. In all cases disable stagger only when the launcher requires it for the alternate weights. Dry run verified identical measurements and 67 identical weight flags, only protection and stagger differ. .02 h estimate host, .016 actual. .05 h board per setting.
+
+1797696098 (.0877 h) per-stripe routing at B16 C32768, 20 × 179200 identical route IDs versus saved readback. 18 paired exact logits, tokens and routes. Control and repeat 19.6688 and 19.6684 ms feedback. Lanes 1–8 add 53.1/1.7/38.9/36.6/192.2/328.4/542.5/577.6 µs. Forward also regresses by 130.5–425.6 µs. No change to lane placement.
+
+1797696414 (.0041 h) wide normalized input with mixed shadow W1, 512 rows. L0 and 34 exact on all normalized inputs, projections and history words. B1 and B16 match throughout. Prompt state versus decode relative .000389/.000378. Prompt residual relative to FP32 .003243/.002739 versus B1 .003122/.002685. This uses the original history representation. 1797696429 initial aggregation while compiling failed on an empty sample list. Require 28 layer records after job exit for any decision.
+
+### Release pass sizing
+
+Prepared a local command ledger for the acceptance pass in .028 h vs .04 estimated. Only the supervisor launches board jobs. It uses the same trajectory as the original served check, references the actual solo snapshot for the concurrent comparison, and records each output directory. Dry-ran both combined and original schedule resolution. An initial short preview closed stdout after the first line. The complete per-group dry runs succeeded. Based on prior elapsed times with allowances for capture and the new long-document burst, plan 35.3 device minutes for the standard group, 33.5 for long document checks, 46.2 for sessions and agentic replays, 20.5 for short evals, 64 for API plus queue and 200 for long evals. Sum 399.5 minutes excluding separate verification. No new results claimed yet.
+
+1797696429 (.0436 h) T128. At 28 layers pulse-zero saves .486 ± .226 ms (24 wins), pulse-up .480 ± .177 ms (24), pulse-eight .235 ± .020 (28), pulse-join .228 ± .023 (28), and pulse-all costs .701 ± .116 ms (no wins). All deltas use two hold-early controls. Compare pulse-eight with the best burst plus dual-queue options after the split-plane runs.
+
+### Dense attention page reuse
+
+T384 DSA L5 in 1797693286 spends 179.4/187.0/330.4 µs gathering sparse projections at P8192/16384/32384. Dense at 2048 has 48.55 µs QK and PV FPU floor at HiFi4 on the last worker versus 180–230 µs inclusive of gather and softmax. Have 48–64 workers each stage a 32-token dense KV page once and read the existing tilized bytes thereafter. Estimate 1.3–2.9 ms off cold T4096 and 6–12 ms off T32768 above pipe-kv. No change to sparse ordering. Independent follow-up will use otherwise idle scratch for more local KV pages.
+
+Estimated .6–1.1 agent h for dense pages, .255 actual to first patch. 4596957184 source bytes compared, 2129920 ordered tile MACs, 32768 modeled schedules, 1248 mock rank descriptors, 28 offline builds with seven unchanged controls. Owner review and integration estimate .03 h, .035 h isolated trial, .07 h each paired. Demand all ten additional partial-length checks from the window report.
+
+Verified SHA256 and changed only the scheduled DSA sources and report checks. 459+8 CPU tests passed. Owner integration .022 h. Use the isolated twelve-prefix trial followed by paired T4096 at five prefixes on the pipeline, then four prefixes without pipeline. Each launch remains conditional on success of the preceding command.

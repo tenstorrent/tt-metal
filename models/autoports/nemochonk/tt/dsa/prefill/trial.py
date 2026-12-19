@@ -70,6 +70,7 @@ def main():
         "spare_kv",
         "pipe_kv",
         "row_exp",
+        "dense_pages",
         "fast_tiles",
         "fast_compact",
         "half_index",

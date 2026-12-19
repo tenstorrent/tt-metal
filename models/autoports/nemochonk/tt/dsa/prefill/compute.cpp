@@ -868,7 +868,7 @@ ALWI void rank_scores(
 }
 
 template <bool Half = false>
-ALWI void qk(uint32_t n, bool expanded = false) {
+ALWI void qk(uint32_t n, bool expanded = false, [[maybe_unused]] bool tiled = false) {
     using Left = LeftOperand<Q, Half>;
     tilize_rows<Q_RM, Q, 8>();
     cb_wait_front(MASK, 1);
@@ -912,7 +912,15 @@ ALWI void qk(uint32_t n, bool expanded = false) {
     }
 #endif
     for (; i < n; ++i) {
-        tilize_rows<DATA, K_T, 8>(expanded);
+#ifdef NEMO_DENSE_PAGES
+        if (tiled) {
+            cb_wait_front(K_T, 8);
+            cb_wait_front(dense_page::key_peer, 8);
+        } else
+#endif
+        {
+            tilize_rows<DATA, K_T, 8>(expanded);
+        }
         configure(K_T, Q, SCORES);
         tile_regs_acquire();
         Left::init(K_T, 1);
@@ -928,6 +936,11 @@ ALWI void qk(uint32_t n, bool expanded = false) {
         mul_unary_tile(0, 0x3d800000);
         pack_result<SCORES>();
         cb_pop_front(K_T, 8);
+#ifdef NEMO_DENSE_PAGES
+        if (tiled) {
+            cb_pop_front(dense_page::key_peer, 8);
+        }
+#endif
     }
     // A full CB cycle per query. Only n occupied tiles are reduced.
     cb_push_back(SCORES, 64);
@@ -999,9 +1012,22 @@ ALWI void softmax(uint32_t n, [[maybe_unused]] bool dense) {
 }
 
 template <bool Half = false>
-ALWI void pv(uint32_t n, bool expanded = false) {
+ALWI void pv(uint32_t n, bool expanded = false, [[maybe_unused]] bool tiled = false) {
+#ifdef NEMO_DENSE_PAGES
+    const auto values = tiled ? dense_page::values : TILES;
+#else
+    constexpr auto values = TILES;
+#endif
     for (uint32_t base = 0; base < n; base += 8) {
-        tilize_rows<DATA, TILES, 8, 8>(expanded);
+#ifdef NEMO_DENSE_PAGES
+        if (tiled) {
+            cb_wait_front(values, 64);
+            cb_wait_front(dense_page::value_peer, 64);
+        } else
+#endif
+        {
+            tilize_rows<DATA, TILES, 8, 8>(expanded);
+        }
         const auto active = base + 8 <= n ? 8 : n - base;
         if (base) {
             cb_wait_front(SUMS, 8);
@@ -1016,7 +1042,7 @@ ALWI void pv(uint32_t n, bool expanded = false) {
                     copy_tile(SUMS, col + d, d);
                 }
             }
-            configure(TILES, PROBS, SUMS);
+            configure(values, PROBS, SUMS);
 #ifdef NEMO_PV_ROW
             static_assert(!Half);
             // The score row is contiguous. V is stored as 8 columns
@@ -1025,10 +1051,10 @@ ALWI void pv(uint32_t n, bool expanded = false) {
             matmul_block_k<true>(PROBS, TILES, base, col, 0, 0, 4, 1, 8, active, 8);
 #else
             using Left = LeftOperand<PROBS, Half>;
-            Left::init(TILES);
+            Left::init(values);
             for (uint32_t j = 0; j < active; ++j) {
                 for (uint32_t d = 0; d < 4; ++d) {
-                    matmul_tiles(Left::view, TILES, (base + j) * Left::step, 8 * j + col + d, d);
+                    matmul_tiles(Left::view, values, (base + j) * Left::step, 8 * j + col + d, d);
                 }
             }
             Left::restore();
@@ -1039,7 +1065,12 @@ ALWI void pv(uint32_t n, bool expanded = false) {
             cb_pop_front(SUMS, 8);
         }
         cb_push_back(SUMS, 8);
-        cb_pop_front(TILES, 64);
+        cb_pop_front(values, 64);
+#ifdef NEMO_DENSE_PAGES
+        if (tiled) {
+            cb_pop_front(dense_page::value_peer, 64);
+        }
+#endif
     }
     cb_pop_front(PROBS, 64);
     cb_wait_front(SUMS, 8);
@@ -1091,6 +1122,21 @@ void kernel_main() {
             Norm::row();
         }
     }
+#ifdef NEMO_DENSE_PAGES
+    // Dense skips rank_scores. Publish the whole [K|V] page to the
+    // reader on IK, including on workers without any local queries.
+    if (live && grouped_dense(start, live) && dense_page::page(id) * 32 < start + live) {
+        constexpr auto raw = dense_page::raw;
+        configure(raw, raw, IK);
+        tilize_init(raw, 16, IK);
+        cb_reserve_back(IK, 16);
+        cb_wait_front(raw, 16);
+        tilize_block(raw, 16, IK);
+        cb_pop_front(raw, 16);
+        tilize_uninit(raw, IK);
+        cb_push_back(IK, 16);
+    }
+#endif
     const auto rank = get_arg_val<uint32_t>(1);
 #ifdef EXPAND_COMPACT
     const auto steps = expand_steps(start, live);
@@ -1232,9 +1278,9 @@ void kernel_main() {
                 pv<true>(n);
             }
 #else
-            qk(n, steps != 0);
+            qk(n, steps != 0, dense);
             softmax(n, dense);
-            pv(n, steps != 0);
+            pv(n, steps != 0, dense);
 #endif
         }
     }

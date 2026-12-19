@@ -68,6 +68,7 @@ class DSA:
     spare_kv = False
     pipe_kv = False
     row_exp = False
+    dense_pages = False
     local_index = 0
     kv_slots = 0
     fast_tiles = False
@@ -444,6 +445,7 @@ class DSA:
                 spare_kv=self.spare_kv and parallel,
                 pipe_kv=self.pipe_kv and parallel,
                 row_exp=self.row_exp and parallel,
+                dense_pages=self.dense_pages and parallel,
                 local_index=self.local_index if parallel else 0,
                 kv_slots=self.kv_slots if parallel else 0,
                 sfpu_keys=self.sfpu_keys and parallel,

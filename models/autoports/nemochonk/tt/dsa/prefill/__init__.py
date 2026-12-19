@@ -218,6 +218,7 @@ def bind(
     split_feed=False,
     balance_readers=False,
     resident_early=False,
+    dense_pages=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -726,6 +727,16 @@ def bind(
         assert 7 in aliases[21] and 34 in aliases[21]
         aliases[21].append(54)
 
+    if dense_pages:
+        assert dense_groups and local_kv and local_index and not (cold_segments or kv_slots or spare_kv)
+        assert not (half_index or half_attention or fast_tiles or block_qk or pv_row or resident_four or four_consume)
+        assert reuse[6] == 12 and reuse[23] == 18
+        # Dense uses neither the selector nor IK. CB53 holds the raw
+        # 32 x 512 page before tilization into IK. K_T and its second
+        # writer use the same storage as CB53 only after the barrier.
+        aliases[18].extend((53, 55))
+        aliases[52] = [56]  # Two independent producers for the V blocks.
+
     tail_six = overlay.tail if overlay is not None else 0
     has_down = tail_six and overlay.down
     if tail_six:
@@ -913,6 +924,8 @@ def bind(
     if spare_kv:
         cbs.append(cb(56, 320))
         cache_options.append(("NEMO_SPARE_KV", "1"))
+    if dense_pages:
+        cache_options.append(("NEMO_DENSE_PAGES", "1"))
     if pipe_kv or row_exp:
         assert local_kv and not (cold_segments or kv_slots)
         if pipe_kv:

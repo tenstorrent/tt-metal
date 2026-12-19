@@ -101,6 +101,10 @@ inline uint32_t gather_stamp() {
     return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
 }
 #endif
+#ifdef NEMO_DENSE_PAGES
+#include "dense_pages.hpp"
+#endif
+
 template <uint32_t Half>
 inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     static_assert(ALL_HEADS && EPOCH == TOKENS && Half < 2);
@@ -159,6 +163,12 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #endif
 #ifdef LOCAL_KV
     const auto info = get_read_ptr(INFO);
+#ifdef NEMO_DENSE_PAGES
+    if (grouped_dense(words(info)[0], valid_rows(info))) {
+        dense_page::gather<Half>(count);
+        return;
+    }
+#endif
     const auto skip = skip_rows(words(info)[0] + valid_rows(info));
 #ifdef NEMO_SPARE_KV
     if (spare_kv::active(skip)) {
