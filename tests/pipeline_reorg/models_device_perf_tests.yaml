@@ -42,9 +42,9 @@
     for arm in base null; do
       if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       mkdir -p $out/$arm; rm -rf $sub
-      TT_METAL_CACHE=/tmp/cache_g_$arm timeout -k 30 1500 pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_llama_TG_perf_device > $out/$arm/run.log 2>&1 || true
+      TT_METAL_CACHE=/tmp/cache_g_$arm timeout -k 30 1500 python -m tracy -p -r -v -o $sub -m pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_llama_demo > $out/$arm/run.log 2>&1 || true
       cp $sub/reports/*/ops_perf_results_*.csv $out/$arm/ || true
-      echo "=== arm $arm: null kernels $(grep -c TT_LLK_NULL: $out/$arm/run.log)"; grep -E "passed|failed|Timeout|TT_THROW|hang" $out/$arm/run.log | tail -4
+      echo "=== arm $arm: null kernels $(grep -c TT_LLK_NULL: $out/$arm/run.log) csv $(ls $out/$arm/*.csv 2>/dev/null | wc -l)"; grep -E "Waiting for lock" $out/$arm/run.log | head -2; grep -E "passed|failed|Timeout|TT_THROW|hang" $out/$arm/run.log | tail -4
     done
     ls -R $out
   model: llk-null-galaxy
