@@ -31,7 +31,11 @@ dev = ttnn.open_device(device_id=0)
 grid = dev.compute_with_storage_grid_size()
 cfg = ttnn.init_device_compute_kernel_config(
     dev.arch(),
-    math_fidelity=ttnn.MathFidelity.HiFi2,
+    math_fidelity={
+        "hifi2": ttnn.MathFidelity.HiFi2,
+        "hifi3": ttnn.MathFidelity.HiFi3,
+        "hifi4": ttnn.MathFidelity.HiFi4,
+    }[os.environ.get("FID", "hifi2")],
     math_approx_mode=False,
     fp32_dest_acc_en=True,
     packer_l1_acc=False,
