@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <cmath>
@@ -2550,6 +2551,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
         defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
             std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));
+    }
+    // DEV ONLY (diagnostics, outputs wrong): TT_SDPA_FX_ABLATE bit mask, see kSdpaFxAblate in compute_streaming.hpp.
+    if (const char* ablate = std::getenv("TT_SDPA_FX_ABLATE"); ablate != nullptr && *ablate != '\0') {
+        defines["SDPA_FX_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
     }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {

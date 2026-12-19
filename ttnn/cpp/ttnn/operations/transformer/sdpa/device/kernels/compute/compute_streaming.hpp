@@ -478,6 +478,13 @@ constexpr bool kSdpaFixedMax = false;
 constexpr uint32_t kSdpaFixedMaxBits = 0;
 #endif
 
+// DEV ONLY (diagnostics, outputs wrong): drop parts of the fixed-max K step. 1 Q@K^T matmul, 2 exp, 4 row-sum packs,
+// 8 P pack, 16 P@V matmul, 32 SALAD add; 64 (reader) no K / V reads or chain transfers.
+#ifndef SDPA_FX_ABLATE
+#define SDPA_FX_ABLATE 0
+#endif
+constexpr uint32_t kSdpaFxAblate = SDPA_FX_ABLATE;
+
 // Offset the approximate exp by -c. exp_packthread_tile_init<true, scale, InputClamping::None> (Blackhole) computes
 // i = A * scale * x + (B - C) with A = 256 / ln 2 in LREG12 and B - C = 32500.818359375 in LREG13; LREG13 =
 // (B - C) - A * c makes the pack-thread exp compute exp(scale * x - c).
@@ -504,16 +511,20 @@ ALWI void sdpa_fixed_max_exp_pack(
     // ReLU: the approximate exp without input clamping returns negative values below -88.
     PACK((llk_pack_relu_config(ReluConfig::zero())));
     uint32_t dst_index = 0;
-    for (uint32_t i = 0; i < sbh * sbw; i++) {
-        exp_packthread_tile<true, false, InputClamping::None, 32>(dst_index++, VectorMode::None);
+    if constexpr (!(kSdpaFxAblate & 2)) {
+        for (uint32_t i = 0; i < sbh * sbw; i++) {
+            exp_packthread_tile<true, false, InputClamping::None, 32>(dst_index++, VectorMode::None);
+        }
     }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     configure_row_pack_width(out_cb, sbw);
-    pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
+    if constexpr (!(kSdpaFxAblate & 8)) {
+        pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
+    }
     configure_single_tile_pack(sum_cb);
     dst_index = 0;
 #pragma GCC unroll 1
-    for (uint32_t i = 0; i < sbh; i++) {
+    for (uint32_t i = 0; i < ((kSdpaFxAblate & 4) ? 0 : sbh); i++) {
         PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < sbw; ++j) {
@@ -543,7 +554,7 @@ void sdpa_fixed_max_qk_block(
     tile_regs_acquire();
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+    for (uint32_t inner = 0; inner < ((kSdpaFxAblate & 1) ? 0 : inner_dim); ++inner) {
         sdpa_matmul_block_no_mop(in0_cb, in1_cb, in0_index, in1_index, 0, true, sbw, sbh, inner_dim);
         in0_index++;
         in1_index += in1_stride;
@@ -1556,6 +1567,15 @@ static void sdpa_inner_loop_step(
             sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
             configure_row_pack_width(fx_out_cb, qktv_subblock_w);
             for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
+                if constexpr (kSdpaFxAblate & 16) {
+                    tile_regs_acquire();
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_contiguous_rows_nocfg(
+                        fx_out_cb, 0, fx_qktv_h, vDHt, v_subblock * qktv_subblock_w, qktv_subblock_w);
+                    tile_regs_release();
+                    continue;
+                }
                 blocked_matmul_and_pack<false, vDHt, vDHt>(
                     cb_qkt_im,
                     cb_v_in,
@@ -1574,9 +1594,11 @@ static void sdpa_inner_loop_step(
                 reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
             }
             if (!is_first_iter) {
-                PACK((llk_pack_reconfig_l1_acc(1)));
-                sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                if constexpr (!(kSdpaFxAblate & 32)) {
+                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
+                    PACK((llk_pack_reconfig_l1_acc(0)));
+                }
                 CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
             }
             CircularBuffer(cur.sum).push_back(fx_qktv_h);
