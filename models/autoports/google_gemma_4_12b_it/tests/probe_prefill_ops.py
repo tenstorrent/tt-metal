@@ -537,7 +537,9 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "gbound":
             if os.environ.get("GB_CFGS"):  # start:S:qc:kc,...
                 cfgs = [tuple(map(int, c.split(":"))) for c in os.environ["GB_CFGS"].split(",")]
             for start, S, qc, kc in cfgs:
-                probe_sdpa(mesh, "global", start, S, qc, kc, nblocks=max(140, (start + S) // 256 + 4), acc=True)
+                kind = os.environ.get("GB_KIND", "global")  # sliding: 64-row blocks, window 1024
+                nbl = max(200 if kind == "sliding" else 140, (start + S) // (64 if kind == "sliding" else 256) + 4)
+                probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=nbl, acc=True)
         else:
             for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
                 probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, acc=True)

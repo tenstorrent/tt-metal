@@ -21,10 +21,10 @@ inline bool env_flag(const char* name) {
 // long prefix each Q chunk reads nearly the whole cache, so one DRAM read serves the group.
 inline bool chunked_kv_chains() { return env_flag("TTNN_GEMMA4_CHUNKED_KV_CHAINS"); }
 
-// TTNN_GEMMA4_CHUNKED_SINGLE_Q=1: causal chunked (paged) SDPA without a sliding window deals Q chunks to cores one at a
-// time (zigzag order) instead of in zigzag pairs. Past the first chunk of a prompt every Q chunk reads about the same
-// prefix, so pairs only coarsen the split: 8 heads x 32 Q chunks on 110 cores is 4 chunks on the busiest core in
-// pairs, 3 singly.
+// TTNN_GEMMA4_CHUNKED_SINGLE_Q=1: causal chunked (paged) SDPA deals Q chunks to cores one at a time (zigzag order)
+// instead of in zigzag pairs. Past the first chunk of a prompt (and with a sliding window, past the window) every Q
+// chunk reads about the same number of K chunks, so pairs only coarsen the split: 8 heads x 32 Q chunks on 110 cores
+// is 4 chunks on the busiest core in pairs, 3 singly.
 inline bool chunked_single_q() { return env_flag("TTNN_GEMMA4_CHUNKED_SINGLE_Q"); }
 
 }  // namespace ttnn::gemma4

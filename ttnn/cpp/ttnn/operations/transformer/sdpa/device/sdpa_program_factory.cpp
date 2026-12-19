@@ -1374,8 +1374,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Q-chunk space evenly across cores. Pair-distribute when causal + even q_num_chunks so every
     // core gets balanced light/heavy work after the shared zigzag remap (reader/writer/compute CT 32/20/29).
     const uint32_t total_q_chunks = B * NQH * q_num_chunks;
-    const bool chunked_single_q = is_chunked && use_causal_kernel && !is_windowed &&
-                                  sliding_window_size.value_or(0) == 0 && ttnn::gemma4::chunked_single_q();
+    const bool chunked_single_q = is_chunked && use_causal_kernel && !is_windowed && ttnn::gemma4::chunked_single_q();
     const bool global_q_pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0) && !chunked_single_q;
     uint32_t global_q_base_chunks_per_core = 0;
     uint32_t global_q_cores_doing_extra = 0;
