@@ -36,7 +36,6 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     count_stage_programs,
     log_dram,
     output_dir,
-    ref2vid_inputs,
     write_video,
 )
 from models.tt_dit.utils.dbcache import DBCacheConfig
@@ -165,29 +164,56 @@ def _prompt_file(name: str) -> str:
         return f.read().strip()
 
 
-REVIEW_PROMPTS = ["fox_t2v.txt", "lighthouse_t2v.txt"] + [
-    f"review_{n}.txt" for n in ("speaker", "drummer", "city_rain", "waves", "cat", "chef", "mountain_car", "fireworks")
+# text-to-video review inputs: live-action prompts with fine detail (faces, hands, water, lights), then the tests' own
+REVIEW_PROMPTS = [
+    f"review_{n}.txt"
+    for n in ("chef", "city_rain", "waves", "speaker", "cat", "mountain_car", "drummer", "fireworks")
+] + ["fox_t2v.txt", "lighthouse_t2v.txt"]
+# image-to-video review inputs: real photographs in the repo, each with a plain live-action prompt (prompts/i2v_*)
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+_IMAGENET = "models/demos/vision/classification/resnet50/ttnn_resnet/demo/images/ILSVRC2012_val_000"
+REVIEW_IMAGES = [
+    ("turnstiles", _IMAGENET + "40016_n04501370.JPEG"),
+    ("tandem", _IMAGENET + "40027_n02835271.JPEG"),
+    ("sports_car", _IMAGENET + "40009_n04285008.JPEG"),
+    ("ship", _IMAGENET + "40013_n03947888.JPEG"),
+    ("bears", _IMAGENET + "40005_n02132136.JPEG"),
+    ("collie", _IMAGENET + "40015_n02106030.JPEG"),
+    ("hay_field", _IMAGENET + "40001_n07802026.JPEG"),
+    ("frozen_lake", _IMAGENET + "40012_n09332890.JPEG"),
+    ("scarf", _IMAGENET + "40011_n04325704.JPEG"),
+    ("dog_lawn", "models/experimental/retinanet/resources/dog_800x800.jpg"),
 ]
-# image-to-video: (image, prompt) — the reference repo's two samples with their prompts, then the ref10 frames
-# ($MAGI2_REF_FRAMES, frames of other MAGI-2 clips) with the prompt of the clip each came from
-REF_FRAME_PROMPTS = {"t2v1": "fox_t2v.txt", "t2v2": "lighthouse_t2v.txt", "i2v": "sample_000", "ref2vid": "sample_000"}
 
 
 def _inputs(mode: str, index: int):
-    """(prompt, images) of review input `index` (0: the full-size test's input)."""
+    """(prompt, images) of review input `index`."""
     if mode == "t2v":
         return _prompt_file(REVIEW_PROMPTS[index]), None
     if mode != "i2v":
         raise ValueError(mode)
-    if index < 2:
-        return ref2vid_inputs(index + 1, 1)
-    frames_dir = os.environ.get("MAGI2_REF_FRAMES")
-    assert frames_dir, "image-to-video inputs 2-9 need MAGI2_REF_FRAMES"
-    frames = sorted(f for f in os.listdir(frames_dir) if f.endswith((".jpeg", ".jpg")))
-    image = frames[index - 2]
-    source = next(v for k, v in REF_FRAME_PROMPTS.items() if f"_{k}_" in image)
-    prompt = _prompt_file(source) if source.endswith(".txt") else ref2vid_inputs(1, 1)[0]
-    return prompt, {"<Figure 1>": os.path.join(frames_dir, image)}
+    name, image = REVIEW_IMAGES[index]
+    return _prompt_file(f"i2v_{name}.txt"), {"<Figure 1>": os.path.join(_REPO, image)}
+
+
+def side_by_side(base_mp4: str, mp4: str, out: str, labels: tuple[str, str]) -> None:
+    """base_mp4 (left) and mp4 (right) in one video, each labelled, with mp4's audio."""
+    import subprocess
+
+    import imageio_ffmpeg
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    def label(text: str) -> str:
+        return f"drawtext=text='{text}':x=24:y=24:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=8"
+
+    graph = f"[0:v]{label(labels[0])}[a];[1:v]{label(labels[1])}[b];[a][b]hstack=inputs=2[v]"
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", base_mp4, "-i", mp4, "-filter_complex", graph, "-map", "[v]",
+           "-map", "1:a:0", "-c:v", "libx264", "-crf", "18", "-c:a", "copy", out]  # fmt: skip
+    if subprocess.run(cmd).returncode != 0:  # an ffmpeg without drawtext: unlabelled (the file name says which)
+        graph = "[0:v][1:v]hstack=inputs=2[v]"
+        cmd[cmd.index("-filter_complex") + 1] = graph
+        subprocess.run(cmd, check=True)
 
 
 @MESH_PRODUCTION
@@ -244,6 +270,11 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
                 "av": av_offset_ms(result["video"], result["audio"], result["fps"], result["audio_sample_rate"]),
                 "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4")}  # fmt: skip
         if ref is not None:
+            sbs_dir = output_dir(tmp_path, "side_by_side")
+            sbs = os.path.join(sbs_dir, f"{tag}_{name}.mp4")
+            side_by_side(os.path.join(output_dir(tmp_path, f"lossy_{tag}_base"), "magi2_t2v_av.mp4"),
+                         line["mp4"], sbs, ("base 100 steps uncached", name.replace(":", " ")))  # fmt: skip
+            line["side_by_side"] = sbs
             line["frames"] = psnr_pcc(result["video"], ref["video"])
             line["video_latent"] = psnr_pcc(result["video_latent"], ref["video_latent"], peak=None)
             line["audio_latent"] = psnr_pcc(result["audio_latent"], ref["audio_latent"], peak=None)
