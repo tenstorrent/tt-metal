@@ -50,8 +50,7 @@ def rope_channel_permutation(head_dim: int, rotary_dim: int) -> torch.Tensor:
     Applied identically to the Q and K projection output channels, the QK-norm affine weight and the
     cos/sin tables. Attention sees Q and K only through `q . k`, which any *shared* permutation of the
     channel axis leaves unchanged, and V and `to_out` are untouched -- so the relayout is numerically
-    neutral, not an approximation. Same trick as `transformer_ideogram4.rope_halfsplit_to_interleaved_perm`,
-    extended to a rotary_dim narrower than head_dim.
+    neutral, not an approximation.
     """
     half = rotary_dim // 2
     rotary = torch.stack([torch.arange(half), torch.arange(half) + half], dim=1).flatten()
@@ -239,7 +238,7 @@ class MiniMaxH3Attention(Module):
 
         # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
         # line topology WanAttention measured the unfused path faster, so match that condition.
-        self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and tp_factor > 1
+        self.use_fused_agmm = ccl_manager.get_topology(self.tp_mesh_axis) == ttnn.Topology.Ring and tp_factor > 1
 
         # Ring SDPA reuses the joint-attention entry point with empty joint inputs, as WanAttention does.
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, head_dim)), device=mesh_device)

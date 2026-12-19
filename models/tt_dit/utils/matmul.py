@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import math
 import os
 from typing import NamedTuple
@@ -81,6 +82,8 @@ grid_1d_configs: dict[tuple[int, int, int, int, int], tuple[int, int, int]] = {
 }
 
 
+# Cached resolvers read the grid tables below, the exact-shape rows and fused_mmrs_configs.
+# Change them only through a `register_*` function: it clears the caches, and a direct write is served stale.
 # Known best blockings for 8x8 core grid for specific (M, K, N) shapes
 # Each value is a tuple: (M_block_size, K_block_size, N_block_size)
 grid_88_configs = {
@@ -602,6 +605,14 @@ grid_12_8_configs = {
     (128, 6144, 768): (4, 12, 4, (2, 2)),  # 87.4 µs, −2.2% vs 12×9 — attn to_out prompt
 }
 
+# Exact-shape rows: each was swept for one per-device shape and wins over every other resolution for it.
+# get_agmm_config and get_matmul_config read them; get_agmm_matmul_config, used by the fused to_out sites, does not.
+# The keys carry no arch, grid or op flags.
+# all_gather_minimal_matmul_async: (M, K, N, cluster_size) -> ((grid_x, grid_y), blocking, num_buffers_per_channel)
+agmm_shape_configs: dict[tuple[int, int, int, int], tuple] = {}
+# minimal_matmul: (M, K, N, grid_x, grid_y) -> blocking
+matmul_shape_configs: dict[tuple[int, int, int, int, int], tuple] = {}
+
 _grid_config_lookup = {
     (8, 8): grid_88_configs,
     (8, 9): grid_89_configs,
@@ -665,7 +676,17 @@ def _lookup_nearest_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int, t
     return (Mb, Kb, Nb, sb) if sb is not None else (Mb, Kb, Nb)
 
 
-def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1):
+def _copy_matmul_config(config, **changes):
+    fields = ("M_block_size", "K_block_size", "N_block_size", "subblock_h", "subblock_w")
+    return ttnn.MinimalMatmulConfig(
+        **{f: changes.get(f, getattr(config, f)) for f in fields},
+        compute_with_storage_grid_size=config.compute_with_storage_grid_size,
+    )
+
+
+def get_matmul_config(
+    M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1, *, use_shape_table=True
+):
     """Get the matmul config for the given shape and core grid.
 
     Args:
@@ -676,6 +697,9 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
         default_block_size: The default block size to use if no config is found.
         use_heuristic: Whether to use the heuristic blocking algorithm.
         num_k_shards: The number of shards. If set, we will use the nearest blocking algorithm.
+        use_shape_table: True (default): a minimal_matmul exact-shape row (matmul_shape_configs) for this shape wins.
+            False: those rows are skipped; for callers that feed the config to another op
+            (all_gather_minimal_matmul_async).
 
         Algorithm order:
             - Default block size
@@ -685,6 +709,21 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     Returns:
         The matmul config.
     """
+    if default_block_size is not None:
+        default_block_size = tuple(default_block_size)
+    config = _resolve_matmul_config(
+        M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, use_shape_table
+    )
+    return _copy_matmul_config(config)
+
+
+def get_agmm_matmul_config(M, K, N, core_grid, **kwargs):
+    """`get_matmul_config` without the minimal_matmul exact-shape rows, for `all_gather_minimal_matmul_async`."""
+    return get_matmul_config(M, K, N, core_grid, use_shape_table=False, **kwargs)
+
+
+@functools.cache
+def _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, use_shape_table):
     # Default to 8x8x8 with subblock 2x2 when unknown
     subblock_h = 2
     subblock_w = 2
@@ -697,7 +736,9 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     grid_x = getattr(core_grid, "x", None)
     grid_y = getattr(core_grid, "y", None)
     grid_dict = _grid_config_lookup.get((grid_x, grid_y))
-    if grid_dict is not None:
+    if use_shape_table and (M, K, N, grid_x, grid_y) in matmul_shape_configs:
+        config_tuple = matmul_shape_configs[(M, K, N, grid_x, grid_y)]
+    elif grid_dict is not None:
         config_tuple = grid_dict.get((M, K, N))
         if config_tuple is None:
             near = _same_m_per_core_match(grid_dict, M, K, N, grid_x)
@@ -790,17 +831,25 @@ def _ring_safe_k_block(config, M, K, N, cluster_size):
             f"shape with sweep_mm_block_sizes.py and add a table entry to replace this."
         )
         _logged_ring_safe_k_block_signatures.add(signature)
-    return ttnn.MinimalMatmulConfig(
-        M_block_size=config.M_block_size,
-        K_block_size=safe,
-        N_block_size=config.N_block_size,
-        subblock_h=config.subblock_h,
-        subblock_w=config.subblock_w,
-        compute_with_storage_grid_size=config.compute_with_storage_grid_size,
-    )
+    return _copy_matmul_config(config, K_block_size=safe)
 
 
 _logged_agmm_v3_signatures = set()
+
+
+def _agmm_row_fits(grid, full_grid, transpose_core_grid, num_links) -> bool:
+    # The op's rules for its worker grid: inside the device grid less the mux row (transposed) or column, and a sender
+    # axis that splits into exactly num_links groups (`ceil(axis / workers) == num_links`).
+    limit = agmm_worker_grid(full_grid, transpose_core_grid)
+    senders = grid[0] if transpose_core_grid else grid[1]
+    fits_links = math.ceil(senders / math.ceil(senders / num_links)) == num_links
+    return grid[0] <= limit.x and grid[1] <= limit.y and fits_links
+
+
+def agmm_shape_buffers(M, K, N, cluster_size, core_grid) -> int | None:
+    """The exact row's buffers per channel when the call runs on that row's grid (`get_agmm_config` used it)."""
+    entry = agmm_shape_configs.get((M, K, N, cluster_size))
+    return entry[2] if entry and tuple(entry[0]) == (core_grid.x, core_grid.y) else None
 
 
 def get_agmm_config(
@@ -816,11 +865,17 @@ def get_agmm_config(
     fuse_swiglu=False,
     use_addcmul=False,
     force_transpose=True,
+    use_shape_rows=True,
 ):
     """Resolve (core_grid, MinimalMatmulConfig, num_workers_per_link) for
     `all_gather_minimal_matmul_async`.
 
+    `use_shape_rows=False` skips the exact-shape rows. A row has no orientation, so a caller turns them off when
+    the op may orient the grid another way: with a pinned `transpose_core_grid` or on a 2-D fabric.
+
     Precedence -- anything measured or explicit wins, bit-for-bit identical to the legacy path:
+      0. An exact-shape entry in `agmm_shape_configs`, keyed `(M, K, N, cluster_size)`. It overrides an
+         explicit `core_grid` too when its grid fits the device and the links.
       1. An explicit `core_grid` or `default_block_size` from the caller.
       2. A swept `(M, K, N)` table entry for the legacy grid (`_grid_config_lookup`, i.e.
          `grid_12_9_configs` and entries added via `register_matmul_configs`).
@@ -839,9 +894,67 @@ def get_agmm_config(
     `sweep_mm_block_sizes.py` and paste the winner into `grid_12_9_configs` (or a model table)
     to override the rules permanently.
     """
+    if default_block_size is not None:
+        default_block_size = tuple(default_block_size)
+    grid, config, workers = _resolve_agmm_config(
+        M,
+        K,
+        N,
+        full_grid,
+        cluster_size,
+        num_links,
+        core_grid,
+        default_block_size,
+        use_heuristic,
+        fuse_swiglu,
+        use_addcmul,
+        force_transpose,
+        use_shape_rows,
+    )
+    return ttnn.CoreCoord(grid.x, grid.y), _copy_matmul_config(config), workers
+
+
+@functools.cache
+def _resolve_agmm_config(
+    M,
+    K,
+    N,
+    full_grid,
+    cluster_size,
+    num_links,
+    core_grid,
+    default_block_size,
+    use_heuristic,
+    fuse_swiglu,
+    use_addcmul,
+    force_transpose,
+    use_shape_rows,
+):
     # The op transposes when the caller forces it or the output is wide, and places its in0 muxes
     # on the axis the worker grid leaves free -- reserve a row when transposed, a column when not.
     transpose_core_grid = force_transpose or M > N
+    row = agmm_shape_configs.get((M, K, N, cluster_size)) if use_shape_rows else None
+    if row and not _agmm_row_fits(row[0], full_grid, transpose_core_grid, num_links):
+        log_warning(
+            f"agmm_shape_configs row {(M, K, N, cluster_size)}: grid {row[0]} doesn't fit {num_links} links on a "
+            f"{full_grid.x}x{full_grid.y} device; resolving the grid instead"
+        )
+        row = None
+    if row:
+        (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), _ = row
+        config = ttnn.MinimalMatmulConfig(
+            M_block_size=m_blk,
+            K_block_size=k_blk,
+            N_block_size=n_blk,
+            subblock_h=sub_h,
+            subblock_w=sub_w,
+            compute_with_storage_grid_size=ttnn.CoreCoord(grid_x, grid_y),
+        )
+        return (
+            config.compute_with_storage_grid_size,
+            config,
+            math.ceil((grid_x if transpose_core_grid else grid_y) / num_links),
+        )
     legacy_grid = core_grid or agmm_worker_grid(full_grid, transpose_core_grid, num_links)
     # in0 senders group along the M-parallel axis (grid.x transposed, grid.y not); split it into
     # exactly num_links groups, matching the op's `ceil(in0_axis / workers) == num_links` assert.
@@ -851,7 +964,7 @@ def get_agmm_config(
     m_cores = legacy_grid.x if transpose_core_grid else legacy_grid.y
     table_hit = (M, K, N) in _legacy_table or _same_m_per_core_match(_legacy_table, M, K, N, m_cores) is not None
     if core_grid is not None or default_block_size is not None or use_heuristic or table_hit:
-        config = get_matmul_config(M, K, N, legacy_grid, default_block_size, use_heuristic)
+        config = _resolve_matmul_config(M, K, N, legacy_grid, default_block_size, use_heuristic, -1, False)
         return legacy_grid, config, legacy_workers
 
     v3 = None
@@ -868,7 +981,8 @@ def get_agmm_config(
             use_addcmul=use_addcmul,
         )
     if v3 is None:
-        config = get_matmul_config(M, K, N, legacy_grid)  # legacy warned generic fallback
+        # No rule-engine pick: use the legacy grid's generic config, which warns.
+        config = _resolve_matmul_config(M, K, N, legacy_grid, None, False, -1, False)
         config = _ring_safe_k_block(config, M, K, N, cluster_size)
         return legacy_grid, config, legacy_workers
 
@@ -1130,6 +1244,7 @@ def get_fused_mmrs_config(M, K, N, device_core_grid, num_links):
     return config.get_params(device_core_grid, num_links, M=M)
 
 
+@functools.cache
 def _resolve_fused_mmrs_config(M, K, N, device_core_grid, *, log):
     """Precedences 1 and 2 of `get_fused_mmrs_config` -- a swept table entry, then the rule engine.
 
@@ -1180,6 +1295,27 @@ def resolves_fused_mmrs_config(M, K, N, device_core_grid) -> bool:
     return _resolve_fused_mmrs_config(M, K, N, device_core_grid, log=False) is not None
 
 
+def _clear_config_caches() -> None:
+    # Called by a `register_*` that changes a table: the tables are read only through these cached resolvers.
+    for resolve in (_resolve_matmul_config, _resolve_agmm_config, _resolve_fused_mmrs_config):
+        resolve.cache_clear()
+
+
+def _update_table(table: dict, entries: dict) -> bool:
+    # True if `entries` changed `table`: the caches are cleared only then, so a caller that registers per call is cheap.
+    changed = any(key not in table or table[key] != value for key, value in entries.items())
+    table.update(entries)
+    return changed
+
+
+def register_shape_configs(agmm: dict | None = None, matmul: dict | None = None) -> None:
+    """Register exact-shape rows: `agmm` into `agmm_shape_configs` and `matmul` into `matmul_shape_configs`.
+
+    A None argument leaves its table as it is."""
+    if _update_table(agmm_shape_configs, agmm or {}) | _update_table(matmul_shape_configs, matmul or {}):
+        _clear_config_caches()
+
+
 def register_matmul_configs(configs: dict) -> None:
     """Register additional matmul block-size configs from external models.
 
@@ -1207,12 +1343,16 @@ def register_matmul_configs(configs: dict) -> None:
         "12x9": grid_12_9_configs,
         "13x9": grid_13_9_configs,
     }
+    unknown = [grid_key for grid_key in configs if grid_key not in grid_map]
+    # Refuse before writing anything, so a refused call changes no table.
+    if unknown:
+        msg = f"Unknown grid key {unknown[0]!r}, expected one of {list(grid_map)}"
+        raise ValueError(msg)
+    changed = False
     for grid_key, entries in configs.items():
-        target = grid_map.get(grid_key)
-        if target is None:
-            msg = f"Unknown grid key {grid_key!r}, expected one of {list(grid_map)}"
-            raise ValueError(msg)
-        target.update(entries)
+        changed |= _update_table(grid_map[grid_key], entries)
+    if changed:
+        _clear_config_caches()
 
 
 def register_fused_mmrs_configs(configs: dict) -> None:
@@ -1232,8 +1372,11 @@ def register_fused_mmrs_configs(configs: dict) -> None:
             },
         })
     """
+    changed = False
     for core_grid, entries in configs.items():
-        fused_mmrs_configs.setdefault(core_grid, {}).update(entries)
+        changed |= _update_table(fused_mmrs_configs.setdefault(core_grid, {}), entries)
+    if changed:
+        _clear_config_caches()
 
 
 # ===================================================================== Fabric-bound all-gather-matmul

@@ -42,7 +42,7 @@ from tqdm import tqdm
 from tracy import signpost
 
 import ttnn
-from models.common.utility_functions import is_blackhole
+from models.tt_dit.utils.device_constants import agmm_num_buffers_per_channel
 
 # ============================================================================
 # DEVICE CONFIGURATIONS
@@ -1251,7 +1251,7 @@ def _build_op_runner(cfg, mesh_device, M, K, N, dtype, is_agmm, uc_cfg, core_gri
                 barrier_semaphore=None,
                 force_transpose=True,
                 **agmm_orientation_kw,
-                num_buffers_per_channel=24 if is_blackhole() else 48,
+                num_buffers_per_channel=agmm_num_buffers_per_channel(),
                 scalar=scalar,
                 addcmul_input_tensor1=addcmul_tensor1,
                 addcmul_input_tensor2=addcmul_tensor2,
