@@ -183,7 +183,11 @@ def test_gemma_encoder(*, mesh_device):
     # Bare pipeline: checkpoint_name=None skips the heavy transformer/VAE load. dynamic_load=False
     # keeps the encoder resident so the whole-encode trace (default when resident) is exercised.
     pipe = LTXPipeline.create_pipeline(
-        mesh_device, checkpoint_name=None, gemma_path=gemma, mode="av", dynamic_load=False
+        mesh_device,
+        checkpoint_name=None,
+        gemma_path=gemma,
+        mode="av",
+        pipeline_config=LTXPipeline.get_pipeline_config(mesh_device.shape, dynamic_load=False),
     )
 
     # On-device Gemma encoder (full 48 layers) and connectors; the connector weights are read from
