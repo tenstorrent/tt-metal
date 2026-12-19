@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
+import math
 import os
 import time
 from collections import defaultdict
@@ -1598,7 +1599,26 @@ class ChunkedPrefillPageTableGuardMixin:
             return None
         rows = int(last) - int(num_cached_tokens or 0) + 1
         chunk = int(self.model_args[model_id].max_prefill_chunk_size)
-        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+        block_sizes_fn = getattr(self, "_prefill_page_table_block_sizes", None)
+        if block_sizes_fn is not None:
+            layer_block_sizes = block_sizes_fn(kv_cache)
+        else:
+            layer_block_sizes = [
+                int(layer_paged_block_size(attn, cfg, kv_cache[i][0]))
+                for i, layer in enumerate(getattr(model, "layers", []))
+                if (attn := getattr(layer, "self_attn", None)) is not None
+                and (cfg := getattr(attn, "config", None)) is not None
+                and i < len(kv_cache)
+                and kv_cache[i] is not None
+            ]
+        min_piece_align = math.lcm(SDPA_CHUNK_ALIGN, *layer_block_sizes) if layer_block_sizes else SDPA_CHUNK_ALIGN
+        return plan_prefill_pieces(
+            rows,
+            int(tokens.shape[-1]),
+            chunk,
+            int(num_cached_tokens or 0),
+            min_piece_align=min_piece_align,
+        )
 
     def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
         """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
