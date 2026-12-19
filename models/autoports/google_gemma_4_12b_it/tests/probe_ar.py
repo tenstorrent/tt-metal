@@ -42,7 +42,7 @@ def main():
                         if mode == "ag":
                             r = ttnn.experimental.fast_reduce_nc(g, dims=[1], output=None, compute_kernel_config=None)
                         elif mode == "ag32":
-                            ck = ttnn.BlackholeComputeKernelConfig(
+                            ck = ttnn.WormholeComputeKernelConfig(
                                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
                             )
                             r = ttnn.experimental.fast_reduce_nc(g, dims=[1], output=None, compute_kernel_config=ck)
