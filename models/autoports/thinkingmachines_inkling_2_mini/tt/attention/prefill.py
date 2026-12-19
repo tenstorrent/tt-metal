@@ -65,6 +65,7 @@ def run(
     ninth_bit=False,
     offset_kv=False,
     byte_options=(),
+    byte_workspace=None,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -83,10 +84,14 @@ def run(
     With paired=True, pass a KV tensor with eight [128,128] BF16 matrices
     per physical page (four high and four low). With byte_kv=True and
     float_attn=True use six matrices per page instead. The last two
-    contain one signed byte for each high element. Each user of this cache
+    contain one correction byte for each high element. Each user of this cache
     must agree on the paired mode. The raw ring and page table are unchanged.
     Supplying a float32 raw ring selects lossless convolution history. Keep
     the same [12 * physical_pages, 128] row-major shape.
+    Optional byte_workspace is a distinct BF16 TILE [1024,128,128] buffer
+    shared between serialized visits. Dynamic global, nonpacked, complete
+    512-row waves with the tiled crossing path expand up to 256 logical
+    pages into it at a time. Other calls keep the existing byte reader.
     """
     float_ring = raw.dtype == ttnn.float32
     if float_ring and (raw.layout != ttnn.ROW_MAJOR_LAYOUT or raw.shape[-1] != 128):
@@ -152,6 +157,23 @@ def run(
         raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
     if half_wo and not (wide and float_attn and low_wo is not None):
         raise ValueError("Scaled gated output requires paired wide attention")
+    if byte_workspace is not None and not byte_kv:
+        raise ValueError("Temporary expansion applies only to byte corrections")
+    if byte_workspace is not None:
+        enabled = wide and dynamic and full and not packed and capture is None and "cross" in float_options
+        if not enabled or rows % 512 or rows > 16384:
+            byte_workspace = None
+        elif (
+            tuple(byte_workspace.shape) != (1024, 128, 128)
+            or byte_workspace.layout != ttnn.TILE_LAYOUT
+            or byte_workspace.dtype != ttnn.bfloat16
+            or any(
+                byte_workspace.buffer_address() == t.buffer_address()
+                for t in (x, coeff, raw, pages, kv, profiles, out, low_wo)
+                if t is not None
+            )
+        ):
+            raise ValueError("Expected separate BF16 TILE [1024,128,128] temporary storage")
     if byte_options and not (byte_kv and wide and set(byte_options).issubset({"pipe", "wide"})):
         raise ValueError("Select compact wide attention for byte options")
     if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
@@ -280,6 +302,7 @@ def run(
             ninth_bit=ninth_bit,
             offset_kv=offset_kv,
             byte_options=byte_options,
+            byte_workspace=byte_workspace,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

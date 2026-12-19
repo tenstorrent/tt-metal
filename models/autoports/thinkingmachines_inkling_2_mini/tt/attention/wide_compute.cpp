@@ -76,6 +76,32 @@ inline void finish_vectors() {
     ack.wait_front(1);
     ack.pop_front(1);
 }
+#ifdef INK_KV_WINDOW
+// Both buffers are idle between attention windows. Use the first eight
+// of nine KV-output tiles and a 16-tile reservation in the K queue.
+__attribute__((noinline)) inline void expand_window(const Parameters& p, unsigned page) {
+    static_assert(result_tiles >= Window::tiles);
+    DataflowBuffer input(keys), out(kv_output);
+    Window batch(p, page);
+    for (unsigned i = p.worker; i < batch.count; i += cores) {
+        input.wait_front(16);
+        out.reserve_back(result_tiles);
+        [[maybe_unused]] auto ptr = input.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        auto high = reinterpret_cast<const uint16_t*>(ptr);
+        auto codes = reinterpret_cast<const int8_t*>(ptr + Window::tiles * 2048);
+        auto low = reinterpret_cast<uint16_t*>(out.get_write_ptr() << 4);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < Window::tiles * 1024; j += group_size) {
+            expand_byte_group(high + j, codes + j, low + j);
+        }
+#endif
+        out.push_back(result_tiles);
+        finish_vectors();
+        input.pop_front(16);
+    }
+}
+#endif
 inline void cache(const Parameters& p) {
     DataflowBuffer in(kv_input), out(kv_output);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
@@ -192,6 +218,11 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
 #endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
+#ifdef INK_KV_WINDOW
+        if (Window::begin(p, t.last - step, step)) {
+            expand_window(p, t.last - step);
+        }
+#endif
 #ifdef INK_TILE_FLOAT
         if (same_page && (initial_pages || step >= 9)) {
             q.wait_front(vector_tiles);

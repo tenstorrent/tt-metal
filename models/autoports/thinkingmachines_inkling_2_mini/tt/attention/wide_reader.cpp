@@ -17,6 +17,11 @@ void kernel_main() {
     const auto pages = TensorAccessor(d, get_arg_val<uint32_t>(7));
     const auto kv = TensorAccessor(e, get_arg_val<uint32_t>(8));
     const auto profile = TensorAccessor(f, get_arg_val<uint32_t>(9));
+#ifdef INK_KV_WINDOW
+    constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();
+    const auto scratch = TensorAccessor(g, get_arg_val<uint32_t>(11));
+    unsigned ticket = 0;
+#endif
     const Noc noc;
     auto p = params();
     DataflowBuffer meta(metadata);
@@ -196,6 +201,31 @@ void kernel_main() {
 #else
             unsigned page = t.first + step;
 #endif
+#ifdef INK_KV_WINDOW
+            if (Window::begin(p, page, step)) {
+                ++ticket;
+                // All prior reads are complete. The writers rendezvous before
+                // overwriting the scratch, then again after publishing it.
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), ticket);
+                Window batch(p, page);
+                for (unsigned i = p.worker; i < batch.count; i += cores) {
+                    unsigned id = state->pages[batch.page(i)], group = Window::head(i);
+                    unsigned high = kv_tile(id, group, 0) + Window::column(i);
+                    unsigned low = kv_tile(id, group, 0, 1) + Window::column(i) / 2;
+                    k.reserve_back(16);
+                    unsigned ptr = k.get_write_ptr();
+                    for (unsigned j = 0; j < Window::tiles; ++j) {
+                        noc_async_read(kv.get_noc_addr(high + j), ptr + j * 2048, 2048);
+                    }
+                    for (unsigned j = 0; j < Window::tiles / 2; ++j) {
+                        noc_async_read(kv.get_noc_addr(low + j), ptr + (Window::tiles + j) * 2048, 2048);
+                    }
+                    noc_async_read_barrier();
+                    k.push_back(16);
+                }
+                wait_for(2 + 2 * ticket);
+            }
+#endif
             unsigned physical = state->pages[page];
             unsigned head = t.head / 3;
             for (unsigned term = 0; term < kv_terms; ++term) {
@@ -239,6 +269,16 @@ void kernel_main() {
 #endif
 #ifdef INK_BYTE_KV
                     if (term) {
+#ifdef INK_KV_WINDOW
+                        noc_async_read(
+                            scratch.get_noc_addr(Window::destination(page, head) + j),
+                            k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
+                            2048);
+                        noc_async_read(
+                            scratch.get_noc_addr(Window::destination(page, head + 2) + j),
+                            v.get_write_ptr() + j * 2048,
+                            2048);
+#else
                         if (copy_key) {
                             noc_async_read(
                                 kv.get_noc_addr(kv_tile(physical, head, 0, term) + j / 2, (j % 2) * 1024),
@@ -251,6 +291,7 @@ void kernel_main() {
                                 v.get_write_ptr() + j * 2048,
                                 1024);
                         }
+#endif
                         continue;
                     }
 #endif
@@ -277,7 +318,7 @@ void kernel_main() {
                     limit = ink::segments::page_end(state->pad, page * 128);
                 }
 #endif
-#ifdef INK_BYTE_KV
+#if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW)
                 // Blank high rows force zero low words in the decoder.
                 if (!term)
 #endif

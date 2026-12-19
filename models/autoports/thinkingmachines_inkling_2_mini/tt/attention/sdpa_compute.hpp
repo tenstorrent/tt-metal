@@ -61,7 +61,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
 #endif
     pack_reconfig_data_format(Out);
-#ifdef INK_BYTE_KV
+#if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW)
     [[maybe_unused]] unsigned high = 0, low = 0;
 #ifdef INK_PIPE_BYTES
 #if defined(INK_HEAD_CACHE) || defined(INK_CACHE_PLANES)
@@ -110,7 +110,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
             high_product<A, B, Transpose>(direct_store ? k : start + k, burst_values ? burst::value_row(k) : k * 4);
 #else
             high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4);
-#if defined(INK_BYTE_KV) && defined(TRISC_PACK) && defined(__riscv_vector)
+#if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW) && defined(TRISC_PACK) && defined(__riscv_vector)
             if constexpr (stage_codes) {
                 // Unpack can stream this group of high planes while PACK
                 // expands the associated four tiles of the low operand.
@@ -161,7 +161,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
         }
 #endif
-#ifdef INK_BYTE_KV
+#if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW)
         // Do not release the high operand until PACK has used its exponents.
         // This also fences the in-place conversion before unpack reads low.
         DataflowBuffer completed(59);

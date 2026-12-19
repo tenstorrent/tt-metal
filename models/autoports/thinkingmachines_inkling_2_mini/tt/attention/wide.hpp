@@ -49,6 +49,34 @@ struct Parameters {
     unsigned kv_count() const { return 4 * ((length + kv_height - 1) / kv_height); }
     unsigned q_count() const { return 6 * ((length + 31) / 32); }
 };
+#ifdef INK_KV_WINDOW
+#if !defined(INK_BYTE_KV) || !defined(INKLING_DYNAMIC) || !defined(INK_CROSS_PAGES) || defined(INK_PACK_PROMPTS) || \
+    defined(INK_CAPTURE_CONTEXT) || defined(INKLING_GROUPED)
+#error "Expanded windows require global, dynamic, ungrouped tiled compact attention"
+#endif
+// A 32 MiB temporary holds 256 logical pages of expanded low words.
+// All 96 workers traverse the same windows newest first. The first
+// window includes every query's newest page, even in a partial batch.
+struct Window {
+    static constexpr unsigned pages = 256;
+    static constexpr unsigned tiles = 8;
+    unsigned first, count;
+    static unsigned newest(const Parameters& p) { return (p.start + p.length - 1) / 128; }
+    static unsigned rounds(const Parameters& p) { return 1 + newest(p) / pages; }
+    static bool begin(const Parameters& p, unsigned page, unsigned step) {
+        return step == 0 || (newest(p) - page) % pages == 0;
+    }
+    Window(const Parameters& p, unsigned page) {
+        unsigned end = newest(p) + 1 - (newest(p) - page) / pages * pages;
+        first = end > pages ? end - pages : 0;
+        count = (end - first) * 8;
+    }
+    static unsigned destination(unsigned page, unsigned head) { return page % pages * 64 + head * 16; }
+    unsigned page(unsigned task) const { return first + task / 8; }
+    static unsigned head(unsigned task) { return task / 2 % 4; }
+    static unsigned column(unsigned task) { return task % 2 * tiles; }
+};
+#endif
 struct CacheTask {
     unsigned head, offset, first, last;
     CacheTask(const Parameters& p, unsigned i) :

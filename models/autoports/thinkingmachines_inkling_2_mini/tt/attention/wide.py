@@ -62,6 +62,7 @@ def launch(
     ninth_bit=False,
     offset_kv=False,
     byte_options=(),
+    byte_workspace=None,
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -94,10 +95,14 @@ def launch(
     if capture is not None:
         output_tensors.append(capture)
 
+    scratch = [] if byte_workspace is None else [byte_workspace]
+
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
         if dynamic and name == "reader":
-            args.append(pages.shape[-1])
+            # Keep the dynamic width at slot 10 and put the optional
+            # workspace after it, at slot 11.
+            args.insert(6, pages.shape[-1])
         if name == "writer":
             args.extend(multicast)
         runtime = []
@@ -190,6 +195,8 @@ def launch(
             flags.append(("INK_STORE_PLANES", "1"))
         if half_wo:
             flags.append(("INK_HALF_WO", "1"))
+        if scratch:
+            flags.append(("INK_KV_WINDOW", "1"))
         if byte_kv:
             flags.append(("INK_BYTE_KV", "1"))
         if "wide" in byte_options:
@@ -316,15 +323,15 @@ def launch(
         cbs.append(buffer(cores, 26, f32, 4))
     desc = ttnn.ProgramDescriptor(
         kernels=[
-            stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),
-            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors]),
+            stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles, *scratch]),
+            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors, *scratch]),
             stage("compute", cfg, []),
         ],
         cbs=cbs,
         semaphores=[
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
-            for i in range(4 if split_pages else 3 if grouped else 2)
+            for i in range(4 if split_pages else 3 if grouped or scratch else 2)
         ],
     )
-    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)
+    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors, *scratch], desc)
     return out

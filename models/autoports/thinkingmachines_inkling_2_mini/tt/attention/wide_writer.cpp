@@ -19,6 +19,11 @@ void kernel_main() {
     constexpr auto tap_args = TensorAccessorArgs<low_args.next_compile_time_args_offset()>();
     const auto context = TensorAccessor(tap_args, get_arg_val<uint32_t>(8));
 #endif
+#ifdef INK_KV_WINDOW
+    constexpr auto scratch_args = TensorAccessorArgs<low_args.next_compile_time_args_offset()>();
+    const auto scratch = TensorAccessor(scratch_args, get_arg_val<uint32_t>(8));
+    unsigned ticket = 0;
+#endif
     auto p = params();
     DataflowBuffer meta(metadata);
     meta.wait_front(metadata_pages);
@@ -84,6 +89,27 @@ void kernel_main() {
     }
     rendezvous(p.worker, 2);
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
+#ifdef INK_KV_WINDOW
+        for (unsigned round = 0; round < Window::rounds(p); ++round) {
+            ++ticket;
+            auto arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+            noc_semaphore_wait_min(arrived, ticket);
+            rendezvous(p.worker, 1 + 2 * ticket);
+            Window batch(p, Window::newest(p) - round * Window::pages);
+            DataflowBuffer expanded(kv_output);
+            for (unsigned i = p.worker; i < batch.count; i += cores) {
+                expanded.wait_front(result_tiles);
+                unsigned dst = Window::destination(batch.page(i), Window::head(i)) + Window::column(i);
+                unsigned ptr = expanded.get_read_ptr();
+                for (unsigned j = 0; j < Window::tiles; ++j) {
+                    noc_async_write(ptr + j * 2048, scratch.get_noc_addr(dst + j), 2048);
+                }
+                noc_async_write_barrier();
+                expanded.pop_front(result_tiles);
+            }
+            rendezvous(p.worker, 2 + 2 * ticket);
+        }
+#endif
         QueryTask t(p, task);
         DataflowBuffer cb(gated);
         cb.wait_front(output_tiles);

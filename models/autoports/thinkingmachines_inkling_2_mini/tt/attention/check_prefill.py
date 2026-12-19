@@ -89,6 +89,7 @@ def check(
     ninth_bit=False,
     offset_kv=False,
     byte_options=(),
+    byte_workspace=None,
     cache_capture=None,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -219,6 +220,7 @@ def check(
             ninth_bit=ninth_bit,
             offset_kv=offset_kv,
             byte_options=byte_options,
+            byte_workspace=byte_workspace,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
@@ -376,6 +378,7 @@ def check(
                     paired=paired,
                     float_attn=float_attn,
                     byte_kv=byte_kv,
+                    window=byte_workspace is not None,
                     low_wo=low_wo,
                     float_ring=float_ring,
                     dynamic=dynamic,
