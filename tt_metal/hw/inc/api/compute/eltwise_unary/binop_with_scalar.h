@@ -20,9 +20,8 @@ namespace ckernel {
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                                 | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------------|----------|
- * | tile_index     | The index of the tile in DST register buffer to perform requested operation| uint32_t | Must be less than the size of the DST register buffer       | True     |
- * | mode           | 0, 1, 2, 3, and 4                                                          | uint32_t | 0, 1, 2, 3, 4 corresponding to add, mul, sub, div, and rsub | True     |
- * | param1         | fp32 value scalar encoded as uint32                                        | uint32_t | Must be less than the size of the DST register buffer       | True     |
+ * | idst           | The index of the tile in DST register buffer to perform requested operation| uint32_t | Must be less than the size of the DST register buffer       | True     |
+ * | param1         | fp32 value scalar encoded as uint32                                        | uint32_t | Any uint32 value (fp32 bit pattern of the scalar)           | True     |
  * | vector_mode    | The faces to compute (default: VectorMode::RC)                             | VectorMode | Subject to specific hardware/kernel limits                  | False    |
  * | ITERATIONS     | Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar. | int | 1 to 8 | False (8) |
  */
