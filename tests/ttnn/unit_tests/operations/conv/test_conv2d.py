@@ -267,6 +267,45 @@ def test_conv_dram(
     )
 
 
+# A middle height slice can need the whole input (large padding or dilation on a small input). It is still one of
+# several slices, so its output width must be tile-rounded. The 4x32 case is a control: its width is already aligned.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize(
+    "input_height, input_width, kernel, padding, dilation, num_slices",
+    [(4, 16, 5, 2, 1, 2), (4, 32, 5, 2, 1, 2), (12, 16, 9, 4, 1, 3), (8, 16, 3, 6, 6, 2)],
+)
+def test_conv_dram_slice_needs_whole_input(device, input_height, input_width, kernel, padding, dilation, num_slices):
+    torch.manual_seed(0)
+    x = torch.randn(1, 16, input_height, input_width).to(torch.bfloat16)
+    w = torch.randn(16, 16, kernel, kernel).to(torch.bfloat16)
+    ref = torch.nn.functional.conv2d(x.float(), w.float(), padding=padding, dilation=dilation)
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).contiguous(),
+        ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out, (out_h, out_w) = ttnn.conv2d(
+        input_tensor=tt_x,
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        device=device,
+        in_channels=16,
+        out_channels=16,
+        batch_size=1,
+        input_height=input_height,
+        input_width=input_width,
+        kernel_size=(kernel, kernel),
+        padding=(padding, padding),
+        dilation=(dilation, dilation),
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16),
+        slice_config=ttnn.Conv2dSliceConfig(slice_type=SliceHeight, num_slices=num_slices),
+        return_output_dim=True,
+    )
+    out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 16).permute(0, 3, 1, 2)
+    assert_with_pcc(ref, out, 0.999)
+
+
 _CONV_ZERO_PARAM_CASES = [
     ({"in_channels": 0}, "in_channels"),
     ({"out_channels": 0}, "out_channels"),

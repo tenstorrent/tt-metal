@@ -11,6 +11,7 @@ from tt_py_test_utils_common.utility_functions import (
     is_blackhole,
 )
 import ttnn
+from tests.ttnn.utils_for_testing import assert_with_pcc
 
 from tests.ttnn.nightly.unit_tests.operations.conv.test_conv_transpose2d import (
     run_conv_transpose2d,
@@ -189,6 +190,44 @@ def test_convt2d_dram(
         preprocess_weights_bias=preprocess_weights,
         dram_slice_config=dram_slice_config,
     )
+
+
+# A middle height slice can need the whole input. It is still one of several slices, so its output width must be
+# tile-rounded. The width 32 case is a control: its output width is already aligned.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize("input_width", [16, 32])
+def test_convt2d_dram_slice_needs_whole_input(device, input_width):
+    torch.manual_seed(0)
+    x = torch.randn(1, 16, 3, input_width).to(torch.bfloat16)
+    w = torch.randn(16, 16, 5, 5).to(torch.bfloat16)
+    ref = torch.nn.functional.conv_transpose2d(x.float(), w.float(), padding=2)
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).contiguous(),
+        ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out, (out_h, out_w) = ttnn.conv_transpose2d(
+        input_tensor=tt_x,
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        device=device,
+        in_channels=16,
+        out_channels=16,
+        batch_size=1,
+        input_height=3,
+        input_width=input_width,
+        kernel_size=(5, 5),
+        stride=(1, 1),
+        padding=(2, 2),
+        output_padding=(0, 0),
+        dilation=(1, 1),
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16),
+        dram_slice_config=ttnn.Conv2dSliceConfig(slice_type=SliceHeight, num_slices=2),
+        return_output_dim=True,
+    )
+    out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 16).permute(0, 3, 1, 2)
+    assert_with_pcc(ref, out, 0.999)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 64 * 1024}], indirect=True)
