@@ -196,6 +196,24 @@ def test_sdpa_chunked_ksplit_empty_slices(device, P, k_splits):
         assert torch.equal(again, got_h), "the same inputs gave different bits"
 
 
+@pytest.mark.parametrize("k_splits", [2, 4])
+@pytest.mark.parametrize("P", [0, 1024], ids=["P0", "P1024"])  # a multiple of the Q chunk
+def test_sdpa_chunked_ksplit_q_chunk_over_k_chunks(device, P, k_splits):
+    """Q chunks taller than K chunks (q 512 / k 256): the reducer's slice starts past the first rows of a unit's Q
+    chunk, so its K range masks those rows entirely; the merge must still give k_splits = 1's result."""
+    inp = _Resume(device, 1, 16, 2, 64, 1024, P, True, seed=23 + P + k_splits)
+    qh, qt = inp.q()
+    got_h = ttnn.to_torch(inp.run(qt, k_splits, 512, 256)).float()
+    k1_h = ttnn.to_torch(inp.run(qt, 1, 512, 256)).float()
+    assert torch.isfinite(got_h).all(), "NaN / Inf in the K-split output"
+    pcc, pcc_k1 = _pcc(got_h, inp.reference(qh)), _pcc(k1_h, inp.reference(qh))
+    diff1 = (got_h - k1_h).abs().max().item()
+    logger.info(f"PCC vs torch {pcc:.6f} (k_splits=1: {pcc_k1:.6f}), max |diff| vs k_splits=1 {diff1:.4g}")
+    assert pcc >= PCC_VS_TORCH, f"PCC vs torch {pcc}"
+    assert pcc >= pcc_k1 - PCC_SLACK, f"PCC vs torch {pcc} below k_splits=1's {pcc_k1}"
+    assert diff1 <= MAX_DIFF_VS_K1, f"max |diff| vs k_splits=1 {diff1}"
+
+
 def test_sdpa_chunked_ksplit_legacy_start(device):
     """The legacy int chunk_start_idx gives the same bits as the chunk start tensor."""
     inp = _Resume(device, 1, 16, 2, 64, 256, 8192, True, seed=3)
