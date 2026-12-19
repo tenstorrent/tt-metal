@@ -277,7 +277,11 @@ class MiniMaxH3Attention(Module):
         # The unfused path's frozen minimal_matmul blockings, keyed on the layer's per-device (K, N).
         self._unfused_mm_configs: dict[tuple[int, int], ttnn.MinimalMatmulConfig] = {}
         # MINIMAX_H3_UNFUSED_ADDCMUL=0 applies to_out's gated residual as a separate addcmul on the unfused path.
-        self.fuse_gate_unfused = os.environ.get("MINIMAX_H3_UNFUSED_ADDCMUL", "1") == "1"
+        # minimal_matmul's fused epilogue needs the residual's tile size to match the weight's, so a bf8 (low-precision)
+        # to_out weight takes the separate addcmul.
+        self.fuse_gate_unfused = (
+            os.environ.get("MINIMAX_H3_UNFUSED_ADDCMUL", "1") == "1" and weight_dtype == ttnn.bfloat16
+        )
         if not self.use_fused_agmm:
             mm_grid = get_matmul_core_grid(mesh_device)
             for kn in ((hidden_size, 3 * self.inner_dim // tp_factor), (self.inner_dim, hidden_size // tp_factor)):
