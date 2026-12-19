@@ -2128,7 +2128,16 @@ class TestLoad:
         tls = threading.local()
         reshards = [0, 0]
 
-        monkeypatch.setattr(canonical_mod, "current_group", lambda: tls.group)
+        from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
+
+        monkeypatch.setattr(
+            canonical_mod,
+            "current_group",
+            lambda ranks=None: Group(LoopbackTransport(tls.rank), (tls.rank,), tls.group.size)
+            if ranks == [tls.rank]
+            else tls.group,
+        )
+        monkeypatch.setattr(canonical_mod, "mesh_holding", lambda: (0, 1, 1))
         monkeypatch.setattr(
             canonical_mod,
             "reshard_fsdp_modules",

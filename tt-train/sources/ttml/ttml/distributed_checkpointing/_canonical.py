@@ -41,11 +41,10 @@ from ttml.common.utils import (
     iter_bounded_chunks as _iter_bounded_chunks,
     native_dtype,
     range_fits_dtype,
-    validate_int_arg,
 )
 
 from ._boxes import Box
-from ._coordinator import Group, LoopbackTransport, checked_payload, current_group, state_hash
+from ._coordinator import Group, checked_payload, current_group, state_hash
 from ._errors import (
     CheckpointError,
     CheckpointFatalError,
@@ -67,6 +66,7 @@ from ._load import (
     check_chunk_crc,
 )
 from ._planner import TensorInfo, _checked_groups, check_chunk_coverage
+from ._ranks import context_rank_and_size
 from ._safetensors import pread_all
 from ._state_dict import (
     LOGICAL_DTYPES,
@@ -83,6 +83,7 @@ from ._state_dict import (
     local_coords,
     logical_bytes,
     mesh_device,
+    mesh_holding,
     reshard_fsdp_modules,
 )
 from ._topology import Chunk, chunk_boxes
@@ -140,52 +141,23 @@ def _validate_model_roles(roles: Iterable[str] | None) -> frozenset[str]:
     return allowed
 
 
-def _validate_ranks(ranks: Sequence[int], rank: int, size: int) -> tuple[int, ...]:
-    """Validate an explicit ``ranks`` subset against this process's ``(rank, size)``."""
-    if isinstance(ranks, _NON_SEQ_ITERABLES) or not isinstance(ranks, Sequence):
-        raise TypeError(f"ranks must be a sequence of rank ints or None, got {type(ranks).__name__}")
-    members: list[int] = []
-    for item in ranks:
-        idx = validate_int_arg(item, "ranks elements")
-        if idx < 0 or idx >= size:
-            raise ValueError(f"rank {idx} is out of range for world size {size}")
-        if members and idx <= members[-1]:
-            raise ValueError(f"ranks must be strictly ascending without duplicates, got {list(ranks)}")
-        members.append(idx)
-    if not members:
-        raise ValueError("ranks must be non-empty")
-    if rank not in members:
-        raise ValueError(f"calling rank {rank} is not in ranks={members}")
-    return tuple(members)
+def _resolve_group(ranks: Sequence[int] | None, *, preserve_single_errors: bool) -> Group:
+    """Resolve the coordinator :class:`Group` for *ranks* via :func:`current_group`.
 
-
-def _group_for_ranks(ranks: Sequence[int] | None, *, wrap_errors: bool = True) -> tuple[Group, tuple[int, ...] | None]:
-    """Resolve ``(group, subset_members)`` for *ranks*.
-
-    ``subset_members`` is non-``None`` when *ranks* narrowed a multi-rank context into a single-rank loopback group,
-    so callers can enforce whole-mesh ownership before any FSDP reshard or device write.
+    On a single-rank context with ``preserve_single_errors=True``, unwraps ``TypeError``/``ValueError`` from invalid
+    ``ranks`` so single-process callers of ``assign_canonical_stream`` / ``hf.load`` see the raw validation error.
     """
-    base = current_group()
-    if broken := getattr(base.transport, "broken", None):
-        raise CheckpointFatalError(
-            f"rank {base.rank}: an exchange between the ranks already failed in this process ({broken}); "
-            "no further exchange is attempted"
-        )
-    if ranks is None:
-        return base, None
     try:
-        members = _validate_ranks(ranks, base.rank, base.size)
-        if len(members) == 1:
-            return Group(LoopbackTransport(base.world_rank)), (members if base.size > 1 else None)
-        if len(members) == base.size:
-            return base, None
-        raise ValueError(
-            f"ranks={list(members)} selects {len(members)} of {base.size} ranks; only None, all ranks "
-            f"(0..{base.size - 1}), or a single rank ([{base.rank}]) are supported"
-        )
-    except (TypeError, ValueError) as err:
-        if wrap_errors or base.size > 1:
-            raise CheckpointError(f"checking the arguments failed: {type(err).__name__}: {err}") from err
+        return current_group(ranks)
+    except CheckpointFatalError:
+        raise
+    except CheckpointError as err:
+        if (
+            preserve_single_errors
+            and isinstance(err.__cause__, (TypeError, ValueError))
+            and context_rank_and_size()[1] == 1
+        ):
+            raise err.__cause__ from None
         raise
 
 
@@ -657,6 +629,8 @@ def _place_canonical_entries(
             return
         for state in fsdp_states:
             state._cached_shards.clear()
+            if hasattr(state, "drop_unfinished_backward"):
+                state.drop_unfinished_backward()
         device = mesh_device()
         local.update(local_coords())
         shared_mesh = _shares_mesh(local, device)
@@ -808,12 +782,8 @@ def _assign_canonical_stream(
     validate_phase_name: str | None = None,
     place_phase_name: str | None = None,
     group: Group | None = None,
-    subset_members: tuple[int, ...] | None = None,
 ) -> tuple[str, ...]:
-    if group is None:
-        resolved_group, resolved_subset = _group_for_ranks(ranks, wrap_errors=not preserve_single_errors)
-    else:
-        resolved_group, resolved_subset = group, subset_members
+    resolved_group = _resolve_group(ranks, preserve_single_errors=preserve_single_errors) if group is None else group
     initial_op = wording.op if isinstance(wording, AssignWording) else "assign_canonical"
 
     with ExitStack() as stack:
@@ -830,14 +800,16 @@ def _assign_canonical_stream(
             if not isinstance(plan, CanonicalAssignPlan):
                 raise TypeError(f"prepare must return a CanonicalAssignPlan, got {type(plan).__name__}")
             agree_hash = state_hash(plan.agreement.state) if plan.agreement is not None else None
-            return resolved_wording, allowed_roles, plan, agree_hash
+            holding = mesh_holding() if resolved_group.subset else None
+            return resolved_wording, allowed_roles, plan, agree_hash, holding
 
-        resolved_wording, allowed_roles, plan, agree_hash = _run_phase(
+        resolved_wording, allowed_roles, plan, agree_hash, holding = _run_phase(
             resolved_group,
             prepare_phase_name or f"preparing {initial_op}",
             prepare_and_check,
             preserve_single_errors=preserve_single_errors,
         )
+        resolved_group.require_whole_meshes(holding)
         val_phase = validate_phase_name or f"validating the model for {resolved_wording.op}"
         plc_phase = place_phase_name or f"placing weights for {resolved_wording.op}"
 
@@ -859,11 +831,6 @@ def _assign_canonical_stream(
             )
 
         def collect_and_validate():
-            if resolved_subset is not None and _shares_mesh(set(local_coords()), mesh_device()):
-                raise CheckpointError(
-                    f"ranks={list(resolved_subset)} holds only part of this process's mesh; "
-                    "every rank sharing the mesh must take part"
-                )
             fsdp_states = reshard_fsdp_modules(model)
             live_tensors = [lt for lt in collect_model(model) if lt.info.role in allowed_roles]
             by_name = alias_map(((lt.key, lt.info.live_keys, lt) for lt in live_tensors), MODEL_PREFIX)
@@ -1006,7 +973,7 @@ def _assign_canonical_stream(
             drain_when_empty=verify_stream_crc,
         )
         if check_stream_crc:
-            # Mask to 31 bits so the CRC fits distributed_context_allgather_int's signed 32-bit int.
+            # 31-bit non-negative CRC, matching crc31.
             resolved_group.agree(
                 f"the streamed tensor contents for {resolved_wording.op} "
                 "(weights were already placed on disagreeing ranks; reload or restart)",
@@ -1071,7 +1038,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence
     hash of that list (including a CRC32 of each array's bytes when running with more than one rank) before any FSDP
     reshard or device write. Unknown names are judged over the union of ranks (supporting multi-mesh and pipeline worlds
     where ranks hold different parameters), and each rank places only the parameters it holds."""
-    group, subset_members = _group_for_ranks(ranks, wrap_errors=True)
+    group = current_group(ranks)
     converted: dict[str, np.ndarray] = {}
     canonical: dict[str, np.ndarray] = {}
 
@@ -1127,7 +1094,6 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence
         validate_phase_name="validating the arrays against the model",
         place_phase_name="placing the parameters",
         group=group,
-        subset_members=subset_members,
     )
 
 
