@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <cstdlib>
 #include <vector>
 
@@ -72,14 +73,14 @@ constexpr uint32_t NOC_UNICAST_WRITE = 0u;
 constexpr uint32_t NOC_UNICAST_SCATTER_WRITE = 4u;
 
 std::shared_ptr<distributed::MeshBuffer> make_l1_buffer(
-    distributed::MeshDevice& device, const CoreCoord& core = CoreCoord{0, 0}) {
+    distributed::MeshDevice& device, const CoreCoord& core = CoreCoord{0, 0}, bool bottom_up = true) {
     const ShardSpecBuffer shard_spec(
         CoreRangeSet(CoreRange(core, core)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
     const distributed::DeviceLocalBufferConfig local_cfg{
         .page_size = TEST_BYTES,
         .buffer_type = BufferType::L1,
         .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = true,
+        .bottom_up = bottom_up,
     };
     return distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = TEST_BYTES}, local_cfg, &device);
 }
@@ -103,6 +104,7 @@ std::vector<uint32_t> make_pattern(uint32_t base, uint32_t n = TEST_WORDS) {
 // Unified helper for unicast write and scatter write tests.
 // noc_packet_type: 0 = NOC_UNICAST_WRITE, 4 = NOC_UNICAST_SCATTER_WRITE.
 // with_state: false = stateless API, true = set_state + with_state.
+// recv_in_upper_l1: the first receive buffer sits above the target L1's first 1 MB.
 //
 // Two-kernel pattern: sender runs blocking on src_device, then checker runs
 // blocking on tgt_device. Host reads result_buf to confirm pass.
@@ -113,7 +115,8 @@ void HorizonFabricUnicastCommon(
     ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_packet_type,
-    bool with_state) {
+    bool with_state,
+    bool recv_in_upper_l1 = false) {
     auto& cluster = MetalContext::instance().get_cluster();
     distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
     distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
@@ -123,7 +126,11 @@ void HorizonFabricUnicastCommon(
         cluster.get_virtual_coordinate_from_logical_coordinates(tgt_chip, logical_core, CoreType::WORKER);
 
     auto src_buf = make_l1_buffer(src_device, logical_core);
-    auto recv_buf_a = make_l1_buffer(tgt_device, logical_core);
+    // Top-down allocation puts the receive buffer at the top of L1.
+    auto recv_buf_a = make_l1_buffer(tgt_device, logical_core, /*bottom_up=*/!recv_in_upper_l1);
+    if (recv_in_upper_l1) {
+        ASSERT_GE(recv_buf_a->address(), 1u << 20) << "the receive buffer must sit above L1's first 1 MB";
+    }
     auto recv_buf_b = make_l1_buffer(tgt_device, logical_core);
     auto result_buf = make_l1_buffer(tgt_device, logical_core);
 
@@ -415,6 +422,254 @@ void HorizonConnectionManagerCommon(
     EXPECT_EQ(r1[0], 1u) << "CM checker slot1 failed: 0x" << std::hex << r1[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// HorizonFabricAtomicIncCommon
+//
+// Adds ATOMIC_INC_VALUE to a word of the target core's L1 ATOMIC_INC_COUNT times through
+// fabric_unicast_noc_unicast_atomic_inc(), then expects the word to hold their sum.
+// ─────────────────────────────────────────────────────────────────────────────
+constexpr uint32_t ATOMIC_INC_COUNT = 4;
+constexpr uint32_t ATOMIC_INC_VALUE = 3;
+
+void HorizonFabricAtomicIncCommon(
+    distributed::MeshDevice& src_device,
+    distributed::MeshDevice& tgt_device,
+    ChipId src_chip,
+    ChipId tgt_chip,
+    const CoreCoord& src_logical_core = CoreCoord{0, 0}) {
+    auto& cluster = MetalContext::instance().get_cluster();
+    const CoreCoord tgt_logical_core{0, 0};
+    const CoreCoord tgt_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(tgt_chip, tgt_logical_core, CoreType::WORKER);
+    auto counter_buf = make_l1_buffer(tgt_device, tgt_logical_core);
+    zero_l1(tgt_chip, tgt_virt, counter_buf->address());
+
+    const KernelSpecName SENDER{"fabric_unicast_atomic_inc_sender"};
+    ProgramSpec sender_spec{
+        .name = "horizon_fabric_unicast_atomic_inc_sender",
+        .kernels = {KernelSpec{
+            .unique_id = SENDER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_fabric_unicast_atomic_inc_sender.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"dst_l1_addr", "dst_noc_x", "dst_noc_y", "dst_dev_id", "count", "value"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = src_logical_core}},
+    };
+    Program sender_prog(src_device, sender_spec);
+    ProgramRunArgs sender_run;
+    sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = SENDER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            src_logical_core,
+            {{"dst_l1_addr", counter_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(tgt_virt.x)},
+             {"dst_noc_y", static_cast<uint32_t>(tgt_virt.y)},
+             {"dst_dev_id", static_cast<uint32_t>(tgt_chip)},
+             {"count", ATOMIC_INC_COUNT},
+             {"value", ATOMIC_INC_VALUE}}),
+    }};
+    sender_prog.set_program_run_args(sender_run);
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
+    distributed::EnqueueMeshWorkload(src_device.mesh_command_queue(), sender_workload, true);
+
+    std::vector<uint32_t> counter(1, 0);
+    cluster.read_core(counter.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), counter_buf->address());
+    EXPECT_EQ(counter[0], 12u) << "on chip " << tgt_chip;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HorizonFabricAtomicApiCommon
+//
+// Runs one Horizon fabric atomic API flavour from a sender core to a target core and checks the result from the
+// host: the semaphore word holds count * value, and for the fused ops the payload landed before the increments.
+//
+//   op:   the atomic op family (increment, fused unicast write + increment, fused scatter write + increment)
+//   cast: fabric unicast, fabric multicast, or fabric multicast source inject (ConnectionManager only)
+//   with_state: set_state once, then with_state for every operation
+//   use_cm: go through the RoutingPlaneConnectionManager overloads
+//
+// The sender issues kAtomicCount operations of kAtomicValue each.
+// ─────────────────────────────────────────────────────────────────────────────
+enum class AtomicOp : uint32_t { Inc = 0, FusedUnicast = 1, FusedScatter = 2 };
+enum class AtomicCast : uint32_t { Unicast = 0, Multicast = 1, SourceInject = 2 };
+
+constexpr uint32_t kAtomicCount = 4;
+constexpr uint32_t kAtomicValue = 3;
+
+// Multicast E/W extents, as the kernel's MeshMcastRange takes them.
+struct McastExtents {
+    uint8_t e = 0;
+    uint8_t w = 0;
+};
+
+// Where one atomic test case sends from and to.
+struct HorizonAtomicEndpoints {
+    distributed::MeshDevice* src_device;
+    CoreCoord src_core;  // logical core on src_device
+    distributed::MeshDevice* tgt_device;
+    ChipId tgt_chip;            // cluster chip id holding the target core, for host L1 access
+    CoreCoord tgt_core;         // logical core on tgt_device
+    CoreCoord kernel_dst_core;  // NoC coordinates the sender encodes in its destination addresses
+    uint32_t dst_dev_id;        // fabric device id of the target
+    McastExtents mcast;         // multicast E/W extents from the sender that reach exactly the target
+};
+
+void HorizonFabricAtomicApiCommon(
+    const HorizonAtomicEndpoints& ep, AtomicOp op, AtomicCast cast, bool with_state, bool use_cm) {
+    auto& cluster = MetalContext::instance().get_cluster();
+    distributed::MeshCommandQueue& src_cq = ep.src_device->mesh_command_queue();
+    const CoreCoord tgt_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(ep.tgt_chip, ep.tgt_core, CoreType::WORKER);
+
+    auto src_buf = make_l1_buffer(*ep.src_device, ep.src_core);
+    auto recv_buf_a = make_l1_buffer(*ep.tgt_device, ep.tgt_core);
+    auto recv_buf_b = make_l1_buffer(*ep.tgt_device, ep.tgt_core);
+    auto sem_buf = make_l1_buffer(*ep.tgt_device, ep.tgt_core);
+
+    const uint32_t base = 0xA70C0000u | (static_cast<uint32_t>(op) << 12) | (static_cast<uint32_t>(cast) << 8) |
+                          (ep.dst_dev_id << 4) | (static_cast<uint32_t>(with_state) << 1) |
+                          static_cast<uint32_t>(use_cm);
+    const auto pattern = make_pattern(base);
+    distributed::EnqueueWriteMeshBuffer(src_cq, src_buf, pattern, true);
+    zero_l1(ep.tgt_chip, tgt_virt, recv_buf_a->address());
+    zero_l1(ep.tgt_chip, tgt_virt, recv_buf_b->address());
+    zero_l1(ep.tgt_chip, tgt_virt, sem_buf->address());
+
+    const KernelSpecName SENDER{"horizon_fabric_atomic_api_sender"};
+    KernelSpec sender_kernel_spec{
+        .unique_id = SENDER,
+        .source = OVERRIDE_KERNEL_PREFIX
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_fabric_atomic_api_sender.cpp",
+        .num_threads = 1,
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src_l1_addr",
+                  "dst_noc_x",
+                  "dst_noc_y",
+                  "dst_dev_id",
+                  "dst_l1_addr_a",
+                  "dst_l1_addr_b",
+                  "sem_l1_addr",
+                  "chunk_size_a",
+                  "total_size",
+                  "count",
+                  "value",
+                  "op",
+                  "cast",
+                  "with_state",
+                  "mcast_e",
+                  "mcast_w"}},
+        .hw_config = DataMovementHardwareConfig{},
+    };
+    if (use_cm) {
+        sender_kernel_spec.compiler_options = {.defines = {{"FABRIC_2D", "1"}, {"HORIZON_ATOMIC_USE_CM", "1"}}};
+    } else {
+        sender_kernel_spec.compiler_options = {.defines = {{"FABRIC_2D", "1"}}};
+    }
+
+    using tt::tt_metal::experimental::Fabric2DTargets;
+    using tt::tt_metal::experimental::FabricConnectionBinding;
+    using tt::tt_metal::experimental::FabricConnectionsSpec;
+    using tt::tt_metal::experimental::FabricConnectionsSpecName;
+    const FabricConnectionsSpecName CM_CONN_NAME{"atomic_cm_conn"};
+    if (use_cm) {
+        sender_kernel_spec.advanced_options.fabric_connection_bindings = {
+            FabricConnectionBinding{.fabric_connections_spec_name = CM_CONN_NAME, .accessor_name = "conn"}};
+    }
+
+    ProgramSpec sender_spec{
+        .name = "horizon_fabric_atomic_api",
+        .kernels = {std::move(sender_kernel_spec)},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = ep.src_core}},
+    };
+    if (use_cm) {
+        const auto dst_node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, ep.dst_dev_id);
+        sender_spec.advanced_options.fabric_connections = {FabricConnectionsSpec{
+            .unique_id = CM_CONN_NAME, .targets = Fabric2DTargets{dst_node, dst_node}, .links = {{ep.src_core, 0}}}};
+    }
+
+    Program sender_prog(*ep.src_device, sender_spec);
+    ProgramRunArgs sender_run;
+    sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = SENDER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            ep.src_core,
+            {{"src_l1_addr", src_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(ep.kernel_dst_core.x)},
+             {"dst_noc_y", static_cast<uint32_t>(ep.kernel_dst_core.y)},
+             {"dst_dev_id", ep.dst_dev_id},
+             {"dst_l1_addr_a", recv_buf_a->address()},
+             {"dst_l1_addr_b", recv_buf_b->address()},
+             {"sem_l1_addr", sem_buf->address()},
+             {"chunk_size_a", HALF_BYTES},
+             {"total_size", TEST_BYTES},
+             {"count", kAtomicCount},
+             {"value", kAtomicValue},
+             {"op", static_cast<uint32_t>(op)},
+             {"cast", static_cast<uint32_t>(cast)},
+             {"with_state", static_cast<uint32_t>(with_state)},
+             {"mcast_e", static_cast<uint32_t>(ep.mcast.e)},
+             {"mcast_w", static_cast<uint32_t>(ep.mcast.w)}}),
+    }};
+    sender_prog.set_program_run_args(sender_run);
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(distributed::MeshCoordinateRange(ep.src_device->shape()), std::move(sender_prog));
+    distributed::EnqueueMeshWorkload(src_cq, sender_workload, true);
+
+    const auto read_words = [&](uint32_t addr) {
+        std::vector<uint32_t> words(TEST_WORDS, 0);
+        cluster.read_core(words.data(), TEST_BYTES, tt_cxy_pair(ep.tgt_chip, tgt_virt), addr);
+        return words;
+    };
+    EXPECT_EQ(read_words(sem_buf->address())[0], kAtomicCount * kAtomicValue)
+        << "semaphore on dev " << ep.dst_dev_id;
+    if (op == AtomicOp::FusedUnicast) {
+        EXPECT_EQ(read_words(recv_buf_a->address()), pattern) << "payload on dev " << ep.dst_dev_id;
+    } else if (op == AtomicOp::FusedScatter) {
+        const auto a = read_words(recv_buf_a->address());
+        const auto b = read_words(recv_buf_b->address());
+        const std::vector<uint32_t> want_a(pattern.begin(), pattern.begin() + HALF_WORDS);
+        const std::vector<uint32_t> want_b(pattern.begin() + HALF_WORDS, pattern.end());
+        EXPECT_EQ(std::vector<uint32_t>(a.begin(), a.begin() + HALF_WORDS), want_a) << "chunk 0 on dev " << ep.dst_dev_id;
+        EXPECT_EQ(std::vector<uint32_t>(b.begin(), b.begin() + HALF_WORDS), want_b) << "chunk 1 on dev " << ep.dst_dev_id;
+    }
+}
+
+// One atomic API flavour: op family, unicast/multicast, stateless/stateful, raw/ConnectionManager.
+struct AtomicApiCase {
+    AtomicOp op;
+    AtomicCast cast;
+    bool with_state;
+    bool use_cm;
+};
+
+std::vector<AtomicApiCase> all_atomic_api_cases() {
+    std::vector<AtomicApiCase> cases;
+    for (auto op : {AtomicOp::Inc, AtomicOp::FusedUnicast, AtomicOp::FusedScatter}) {
+        for (auto cast : {AtomicCast::Unicast, AtomicCast::Multicast}) {
+            for (bool with_state : {false, true}) {
+                for (bool use_cm : {false, true}) {
+                    cases.push_back({op, cast, with_state, use_cm});
+                }
+            }
+        }
+        cases.push_back({op, AtomicCast::SourceInject, false, true});
+    }
+    return cases;
+}
+
+std::string atomic_api_case_name(const ::testing::TestParamInfo<AtomicApiCase>& info) {
+    const auto& c = info.param;
+    static constexpr const char* kOp[] = {"AtomicInc", "FusedUnicastAtomicInc", "FusedScatterAtomicInc"};
+    static constexpr const char* kCast[] = {"Unicast", "Multicast", "SourceInject"};
+    return std::string(kCast[static_cast<uint32_t>(c.cast)]) + kOp[static_cast<uint32_t>(c.op)] +
+           (c.with_state ? "Stateful" : "Stateless") + (c.use_cm ? "ConnectionManager" : "");
+}
 }  // namespace
 
 // ── Unicast write ─────────────────────────────────────────────────────────────
@@ -428,6 +683,13 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateless) {
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
         HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+    }
+}
+
+// A tile's whole L1 sits behind its slot of flat addresses, not only the first 1 MB.
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteUpperL1) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false, true);
     }
 }
 
@@ -470,3 +732,49 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWrite
         HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, true);
     }
 }
+
+// ── Atomic increment ──────────────────────────────────────────────────────────
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicInc) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricAtomicIncCommon(*devices_[src], *devices_[dst], src, dst);
+    }
+}
+
+// On the sender's own device the NoC increments the word itself, from another core.
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicIncOwnDevice) {
+    if (devices_[0]->compute_with_storage_grid_size().x < 2) {
+        GTEST_SKIP() << "needs a second core on the device; a column device has one";
+    }
+    HorizonFabricAtomicIncCommon(*devices_[0], *devices_[0], 0, 0, CoreCoord{1, 0});
+}
+
+// ── Atomic API matrix ─────────────────────────────────────────────────────────
+
+class HorizonX2MeshAtomicApi : public HorizonX2MeshFabricApiFixture,
+                               public ::testing::WithParamInterface<AtomicApiCase> {};
+
+TEST_P(HorizonX2MeshAtomicApi, BothDirections) {
+    const auto& c = GetParam();
+    auto& cluster = MetalContext::instance().get_cluster();
+    const CoreCoord core{0, 0};
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        const HorizonAtomicEndpoints ep{
+            .src_device = devices_[src].get(),
+            .src_core = core,
+            .tgt_device = devices_[dst].get(),
+            .tgt_chip = dst,
+            .tgt_core = core,
+            .kernel_dst_core = cluster.get_virtual_coordinate_from_logical_coordinates(dst, core, CoreType::WORKER),
+            .dst_dev_id = static_cast<uint32_t>(dst),
+            .mcast = {.e = static_cast<uint8_t>(dst > src ? 1 : 0), .w = static_cast<uint8_t>(dst < src ? 1 : 0)},
+        };
+        HorizonFabricAtomicApiCommon(ep, c.op, c.cast, c.with_state, c.use_cm);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HorizonX2MeshAtomicApis,
+    HorizonX2MeshAtomicApi,
+    ::testing::ValuesIn(all_atomic_api_cases()),
+    atomic_api_case_name);
