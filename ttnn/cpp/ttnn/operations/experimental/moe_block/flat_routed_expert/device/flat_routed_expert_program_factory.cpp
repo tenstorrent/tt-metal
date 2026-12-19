@@ -410,6 +410,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["reduce_free_sem2"] = 2;
     options["reduce_arrived_sem3"] = 4;
     options["reduce_depth"] = p.down_rs_depth;
+    options["partial_tile_bytes"] = p.down_part_tile_bytes;
     options["down_rs_owner"] = 1;  // (LAB K-split: the kernel group's)
     options["down_rs_owners"] = 1;
     options["rs_arg_base"] = 0;  // (LAB K-split: the reduce-scatter args, down_weight_reader's)
@@ -915,10 +916,11 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t ow = KS > 1 ? p.down_out_columns : pw;
         out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes);
         if (KS > 1) {  // (LAB K-split: partials of the team's columns, the reduce landing of k slots)
-            const auto bf16 = tt::DataFormat::Float16_b;
+            const auto bf16 = p.down_part_tile_bytes == kBfp8TileBytes ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+            const uint32_t pt = p.down_part_tile_bytes;
             const uint32_t rsd = p.down_rs_depth;
-            arena_cb(17, p.down_partial_offset, rsd * MT * pw * kBf16TileBytes, cores, bf16, kBf16TileBytes);
-            arena_cb(18, p.down_reduce_offset, rsd * KS * MT * ow * kBf16TileBytes, cores, bf16, kBf16TileBytes);
+            arena_cb(17, p.down_partial_offset, rsd * MT * pw * pt, cores, bf16, pt);
+            arena_cb(18, p.down_reduce_offset, rsd * KS * MT * ow * pt, cores, bf16, pt);
         }
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)

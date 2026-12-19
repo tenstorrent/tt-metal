@@ -19,7 +19,7 @@ struct TeamReduceScatter {
     static constexpr uint32_t rsd = flat_options::reduce_depth, part_cb = 17, red_cb = 18, trid = 7;
     static constexpr uint32_t owners = flat_options::down_rs_owners;
     static constexpr bool is_owner = flat_options::down_rs_owner;
-    static constexpr uint32_t part_tiles = rows * tcols, slot_tiles = rows * ow, slot_bytes = slot_tiles * 2048;
+    static constexpr uint32_t part_tiles = rows * tcols, slot_tiles = rows * ow, slot_bytes = slot_tiles * flat_options::partial_tile_bytes;
     static_assert(rsd >= 2 && rsd <= 3);
     uint32_t member = 0, red_addr = 0, mates[ks] = {}, num_v = 0;
     uint32_t arr_ids[3] = {}, free_ids[3] = {};
@@ -55,9 +55,9 @@ struct TeamReduceScatter {
                 const uint64_t dst = mate(t, slot);
                 for (uint32_t r = 0; r < rows; ++r) {
                     noc_async_write_one_packet_with_trid(
-                        src + (r * tcols + t * ow) * 2048,
-                        dst + r * ow * 2048,
-                        ow * 2048,
+                        src + (r * tcols + t * ow) * flat_options::partial_tile_bytes,
+                        dst + r * ow * flat_options::partial_tile_bytes,
+                        ow * flat_options::partial_tile_bytes,
                         trid,
                         write_cmd_buf,
                         noc_index,

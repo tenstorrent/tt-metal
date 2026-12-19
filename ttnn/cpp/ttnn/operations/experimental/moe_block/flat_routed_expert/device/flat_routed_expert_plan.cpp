@@ -819,9 +819,10 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t out_tiles = p.row_tiles_per_sub_block * (p.down_ksplit > 1 ? p.down_out_columns : pcd);
     // (LAB K-split: the partials of the team's columns (2 sub-blocks, bf16) and the reduce landing (2 x k slots))
     p.down_rs_depth = std::max(2u, env_u("FLAT_RS_DEPTH", 2));
+    p.down_part_tile_bytes = env_u("FLAT_RS_BFP8", 0) ? kBfp8TileBytes : kBf16TileBytes;
     const uint32_t rsd = p.down_rs_depth;
-    const uint32_t ks_bytes = p.down_ksplit > 1 ? al(rsd * p.row_tiles_per_sub_block * pcd * kBf16TileBytes) +
-                                                      al(rsd * p.down_ksplit * out_tiles * kBf16TileBytes)
+    const uint32_t ks_bytes = p.down_ksplit > 1 ? al(rsd * p.row_tiles_per_sub_block * pcd * p.down_part_tile_bytes) +
+                                                      al(rsd * p.down_ksplit * out_tiles * p.down_part_tile_bytes)
                                                 : 0;
 
     // gate/up cores per weight slot (every gate/up core reads its own blocks on NOC0): each slot's cores by the NOC0
@@ -1018,8 +1019,8 @@ FlatRoutedExpertPlan make_plan(
     if (p.down_ksplit > 1) {  // (LAB K-split: partials and the reduce landing before the out CB, which row-major y
                               // grows up to CBs 6 / 7)
         p.down_partial_offset = p.down_output_offset;
-        p.down_reduce_offset = p.down_partial_offset + al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * kBf16TileBytes);
-        p.down_output_offset = p.down_reduce_offset + al(p.down_rs_depth * p.down_ksplit * out_tiles * kBf16TileBytes);
+        p.down_reduce_offset = p.down_partial_offset + al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * p.down_part_tile_bytes);
+        p.down_output_offset = p.down_reduce_offset + al(p.down_rs_depth * p.down_ksplit * out_tiles * p.down_part_tile_bytes);
     }
     // (LAB K-split: the partials and the reduce landing sit before the out region, already in down_output_offset)
     const uint32_t dn_bytes =

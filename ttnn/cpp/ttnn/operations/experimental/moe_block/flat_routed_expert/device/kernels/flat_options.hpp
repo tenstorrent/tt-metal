@@ -134,6 +134,7 @@ constexpr uint32_t reduce_arrived_sem1 = get_named_compile_time_arg_val("reduce_
 constexpr uint32_t reduce_arrived_sem2 = get_named_compile_time_arg_val("reduce_arrived_sem2");
 constexpr uint32_t reduce_arrived_sem3 = get_named_compile_time_arg_val("reduce_arrived_sem3");
 constexpr uint32_t reduce_depth = get_named_compile_time_arg_val("reduce_depth");
+constexpr uint32_t partial_tile_bytes = get_named_compile_time_arg_val("partial_tile_bytes");  // (LAB)
 constexpr uint32_t reduce_free_sem1 = get_named_compile_time_arg_val("reduce_free_sem1");
 constexpr uint32_t reduce_free_sem2 = get_named_compile_time_arg_val("reduce_free_sem2");
 constexpr uint32_t reduce_free_sem = get_named_compile_time_arg_val("reduce_free_sem");

@@ -140,6 +140,7 @@ struct FlatRoutedExpertPlan {
     bool down_is_owner(uint32_t d) const { return down_ksplit <= 1 || down_member.at(d) < down_owners; }
     std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first;
     std::vector<std::vector<uint32_t>> down_teams;             // team t: its down core indices by member
+    uint32_t down_part_tile_bytes = 2048;  // (LAB: the partials' tile, bf16 or bfp8 with FLAT_RS_BFP8)
     uint32_t down_rs_depth = 2;                                // (LAB: sub-blocks of partials in flight, FLAT_RS_DEPTH)
     uint32_t down_partial_offset = 0, down_reduce_offset = 0;  // (k > 1: the partial CB 17, the reduce CB 18)
 
