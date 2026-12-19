@@ -74,6 +74,9 @@ constexpr bool WO_LATE = NCT("wo_late") != 0;
 // h_direct: each reducer multicasts its h tile (or the 4 inject tiles) to the HC rect; HC waits SEM_H 9.
 constexpr uint32_t XF_DIRECT = NCT("xf_direct");
 constexpr bool H_DIRECT = NCT("h_direct") != 0;
+// xf_split: the hub multicasts xf tiles 0..31 from NCRISC and 32..63 from BRISC (both NOCs, as moe_layer's xm);
+// consumers wait for 2 increments
+constexpr bool XF_SPLIT = NCT("xf_split") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -742,7 +745,7 @@ void kernel_main() {
         stamp<cb_ts>(2);
         bool xf = false;
         auto try_xf = [&] {
-            if (!xf && MixPoll::ge(SEM_XF, XF_DIRECT ? 64 : 1)) {
+            if (!xf && MixPoll::ge(SEM_XF, XF_DIRECT ? 64 : (XF_SPLIT ? 2 : 1))) {
                 cb_reserve_back(cb_xf, 64);
                 cb_push_back(cb_xf, 64);
                 stamp<cb_ts>(3);
@@ -787,6 +790,17 @@ void kernel_main() {
         stamp<cb_ts>(5);
     }
     if constexpr (Role::hub) {
+        if constexpr (XF_SPLIT && !XF_DIRECT) {
+            wait_sem(get_semaphore(SEM_XG), 64);
+            const uint32_t a = raddr(NCT("off_xf"));
+            const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
+                           n = CA(A_XFR + 4);
+            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), 32 * 2048, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, get_semaphore(SEM_XF)), 1, n);
+            noc_async_atomic_barrier();
+            stamp<cb_ts>(16);
+        }
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
         ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
@@ -978,10 +992,10 @@ void kernel_main() {
         stamp<cb_ts>(1);
         if constexpr (!XF_DIRECT) {
             wait_sem(get_semaphore(SEM_XG), 64);
-            const uint32_t a = raddr(NCT("off_xf"));
+            const uint32_t a = raddr(NCT("off_xf")) + (XF_SPLIT ? 32 * 2048 : 0);
             const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
                            n = CA(A_XFR + 4);
-            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), 64 * 2048, n);
+            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), (XF_SPLIT ? 32 : 64) * 2048, n);
             noc_async_write_barrier();
             noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_xf), 1, n);
             noc_async_atomic_barrier();
