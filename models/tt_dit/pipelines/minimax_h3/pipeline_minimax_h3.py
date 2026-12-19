@@ -361,12 +361,14 @@ _LOW_PRECISION_ENV = "MINIMAX_H3_LOW_PRECISION"
 
 # The low-precision configuration (`low_precision=True` / MINIMAX_H3_LOW_PRECISION=1): lossy, opt-in. Each entry
 # was kept only while the t2va gate passed and the output stayed within 1 CLIP point of the lossless one (fox
-# prompt, seed 0, QuietBox 2). bf8 ff1 -> ff2 intermediates were measured and left out (no gain past these).
-# FSDP stays the preset's: unsharded bf8 DiT weights beside the QuietBox 2's resident encoders leave no room for
-# the warm-up's capacity-sized ff2 reduce-scatter buffer (DRAM OOM), though one block alone fits.
+# prompt, seed 0, QuietBox 2). Left out, measured: bf8 ff1 -> ff2 intermediates and ring SDPA's approximate exp
+# (no gain past these). FSDP stays the preset's: unsharded bf8 DiT weights beside the QuietBox 2's resident
+# encoders leave no room for the warm-up's capacity-sized ff2 reduce-scatter buffer (DRAM OOM), though one block
+# alone fits.
 LOW_PRECISION = {
     "dit_weight_dtype": ttnn.bfloat8_b,
     "dit_math_fidelity": ttnn.MathFidelity.LoFi,
+    "dit_sdpa_fidelity": ttnn.MathFidelity.LoFi,
 }
 
 
