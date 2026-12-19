@@ -1,4 +1,4 @@
-Current item: extend long decode calibration during serial Terminal-Bench | started 2026-12-19 07:41:26 UTC | next: measure the queued key and ordered expert proposals | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: monitor Terminal-Bench 2.1 subset limits and reply quality | started 2026-12-19 07:42:26 UTC | next: measure the queued key and ordered expert proposals | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -21,7 +21,7 @@ The deployed revision is **3d05333c791**. The default settings are in [configura
 | Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
 | HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. One-user 4K and 32K TTFT 2.446 and 21.306 s. [All 1,797 decode steps](#cold-http-sweep-at-3d05333c791) used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
-| Evaluations | Short SWE and the Terminal subset are scheduled on this server. The earlier smoke result is separated below. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+| Evaluations | [Short SWE](#short-swe-evaluation-at-3d05333c791) 2/2 raw and 1/2 audited (50%, Wilson 95% 9.45–90.55%) vs 79.2%. Terminal subset underway. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -110,33 +110,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 07:22:16 UTC
+## Run cost at 2026-12-19 07:53:17 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,295.8117 API-equivalent · 2,445,896,470 tokens
+$1,303.8650 API-equivalent · 2,462,720,165 tokens
 
-15.9958 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+16.5128 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2435048672 | 2416546140 | 0 | 4497744 | 2439546416 | 1294.5485 | 76.7052 |
+| gpt-6.3-astra | 2451328910 | 2432731957 | 0 | 4518127 | 2455847037 | 1302.5935 | 77.6594 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 29741 | 23709 | 0 | 140 | 29881 | 0.0009 | 0.0013 |
-| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
+| gpt-6-luna | 548717 | 531279 | 0 | 4238 | 552955 | 0.0092 | 0.2659 |
+| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1018097026 | 1010559052 | 0 | 1735489 | 1019832515 | 533.9470 | 15.9958 |
+| main | 1034377264 | 1026744869 | 0 | 1755872 | 1036133136 | 541.9920 | 16.5128 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 506740000 | 502725086 | 0 | 969810 | 507709810 | 272.0017 | 15.8100 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 540007875 | 535875538 | 0 | 1057214 | 541065089 | 289.6975 | 15.6483 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 29741 | 23709 | 0 | 140 | 29881 | 0.0009 | 0.0013 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 15.8076 |
-| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 548717 | 531279 | 0 | 4238 | 552955 | 0.0092 | 0.2659 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 16.2449 |
+| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -551,8 +551,17 @@ $1,295.8117 API-equivalent · 2,445,896,470 tokens
 | stage page retention and enforce a generated-page hit on session continuation | 5255606 | 5203689 | 0 | 16603 | 5272209 | 3.1609 | 0.0403 |
 | measure the actual new prompt work on the live short SWE requests | 3381630 | 3361883 | 0 | 6358 | 3387988 | 1.7570 | 0.0191 |
 | stage a key expansion timing comparison while the short SWE pair runs | 2320747 | 2310036 | 0 | 5056 | 2325803 | 1.2119 | 0.0139 |
-| queue the ordered expert comparison after the standalone attention job and live evaluations | 2328443 | 2317145 | 0 | 2901 | 2331344 | 1.0709 | 0.1509 |
-| Total (elapsed) | 2441362279 | 2422711142 | 0 | 4534191 | 2445896470 | 1295.8117 | 15.9958 |
+| queue the ordered expert comparison after the standalone attention job and live evaluations | 2328443 | 2317145 | 0 | 2901 | 2331344 | 1.0709 | 0.1510 |
+| check the first long SWE trajectory for progress and repeated calls | 1704329 | 1694800 | 0 | 2474 | 1706803 | 0.6635 | 0.0443 |
+| audit the first SWE pass and follow the second trial | 1837764 | 1830698 | 0 | 2327 | 1840091 | 0.7900 | 0.0133 |
+| measure the second SWE trajectory and revise the concurrency estimate | 2439029 | 2430784 | 0 | 3505 | 2442534 | 1.1785 | 0.0263 |
+| use elapsed time from SWE-10 to set safe concurrency for the remaining 90 | 3939285 | 3929394 | 0 | 5334 | 3944619 | 1.8642 | 0.0372 |
+| extend SWE fetch review to installed source and indirect downloads | 2916565 | 2911827 | 0 | 2138 | 2918703 | 1.2218 | 0.1387 |
+| run the Terminal-Bench 2.1 subset and finish the second SWE audit | 2582109 | 2558864 | 0 | 4198 | 2586307 | 1.2754 | 0.0436 |
+| measure serial Terminal-Bench 2.1 subset after the short SWE audit | 583040 | 547389 | 0 | 2185 | 585225 | 0.5916 | 0.0161 |
+| extend long decode calibration during serial Terminal-Bench | 481087 | 475006 | 0 | 1725 | 482812 | 0.3077 | 0.0166 |
+| monitor Terminal-Bench 2.1 subset limits and reply quality | 316006 | 314625 | 0 | 595 | 316601 | 0.1607 | 0.1808 |
+| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
 
 <!-- /measured-costs -->
 
@@ -2238,3 +2247,5 @@ The completed four-trajectory simulation with observed tool pauses gives 17.88 h
 ### Long-session timing calibration
 
 64,253 of 75,635 short SWE steps began beyond 32K. Extrapolation across the curvature of the attention cost can bias the estimated host gap. Add shared-prefix decode points at 64K, 128K and 256K to the million-token device profile using the same inputs, private pages and exact comparisons. Exclude these submissions from prefill timing. The worker timeline carries maximum position per submission, so the interpolated comparison still assumes equal positions in a bucket. Track counts and range of observations. This profiling change only estimates costs and has no production gain. Estimate .04 h host, <.02 h incremental device.
+
+b7623beaddb adds optional --calibrate to the profile. Host controls passed 125 tests including the extra interpolation ranges and timeline checks. Actual .015 h host through commit. No serving changes. The 9 benchmark trials each have a 900 s task limit before environment and grading time. Preserve those limits across attempts.
