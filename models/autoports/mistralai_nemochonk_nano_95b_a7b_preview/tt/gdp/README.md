@@ -338,3 +338,11 @@ shares the DRAM; with the default hub and ring 16 the state was in at 29.8). The
 gates + conv + sel (7.8 us at upc 2) are held behind it. Opt-in NEMO_GDP_STATE_BR=1 (45f5835): the BRISC (idle until
 the first p) reads the states (mark 0x608), the NCRISC only the conv history and head constants. Expected landing at
 ~37-41, r1 at ~47-48 instead of 54.4, up to -6.5 us at GDP end. Job gdp_statebr.
+gdp_statebr (45f5835; updates bit-identical in every config): STATE_BR 0 102.83, STATE_BR 1 104.92, + relays 6 103.51
+us/program (B=1 49.19 vs 49.27). The BRISC's states are in at 12.4 us (0x608 med), but the NCRISC's remaining few KB
+(conv history + head constants) still end at 48.0 (0x602) and the landing wait 0x603 follows them: the NCRISC's NoC
+DRAM reads queue behind the weight stream, the BRISC's do not. The early state bytes slow the weights (projection
+0x280 31.3 -> 33.9, 0x281 35.3 -> 37.8). STATE_BR stays off. Opt-in NEMO_GDP_PRE_BR=1 (0dedf46, two waves): the BRISC
+reads the conv history and head constants and sets a local semaphore (0x60A); the NCRISC keeps the states tagged trid 1
+(out of the weights' way, ending near 46), barriers its landing reads on trid 2 and pushes the states after wave 1's x
+(0x609). Expected landing ~38-40, r1 ~47 instead of 54.6. Job gdp_prebr.
