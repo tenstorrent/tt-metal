@@ -17,6 +17,24 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
+// setexp keeps a NaN's mantissa and forces its exponent, so a NaN base or exponent comes out of the log2 / exp2
+// steps as a finite value. IEEE (and torch): pow(NaN, +-0) = pow(1, NaN) = 1, every other NaN operand gives NaN.
+// base == 1 and |pow| != 0 are bit-exact compares, so they are false for a NaN.
+sfpi_inline sfpi::vFloat _sfpu_binary_power_propagate_nan_(sfpi::vFloat y, sfpi::vFloat base, sfpi::vFloat pow) {
+    v_if(sfpi::is_nan(base)) {
+        v_if(sfpi::abs(pow) != 0.f) { y = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    }
+    v_endif;
+    v_if(sfpi::is_nan(pow)) {
+        y = std::numeric_limits<float>::quiet_NaN();
+        v_if(base == 1.0f) { y = 1.0f; }
+        v_endif;
+    }
+    v_endif;
+    return y;
+}
+
 /**
  * @brief Computes base raised to the power of pow (base**pow)
  *
@@ -192,6 +210,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
  * returns +inf
  * - base = +/-0, pow = +/-0: Returns 1
  * - base = +/-0, pow = +/-NaN: Returns NaN
+ * - base = +/-inf: Returns +inf for pow > 0 and +0 for pow < 0, with the sign of an odd integer pow
+ * (up to 32767) kept for a -inf base; 1 for pow = +/-0 and NaN for pow = +/-NaN
  * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
  * - base < 0, pow = non-integer: Returns NaN (complex result)
  * - Overflow/underflow: Clamped to appropriate limits
@@ -255,10 +275,24 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
             y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
         }
         v_endif;
-        v_if(sfpi::is_nan(pow)) { y = std::numeric_limits<float>::quiet_NaN(); }
+    }
+    v_endif;
+
+    // setexp maps an infinite base to mantissa 1 with biased exponent 128, so the
+    // mainline above evaluates 2**(128 * pow): pow(+inf, 0.5) came back as 2**64.
+    // IEEE takes the magnitude from the sign of pow alone. As for a zero base, the sign
+    // comes from y, which the negative-base branch set for an odd integer pow.
+    v_if(sfpi::is_inf(base)) {
+        v_if(abs_pow != 0.f) {
+            y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
+            v_and(pow < 0.f);
+            y = sfpi::copysgn(sfpi::vFloat(0.0f), y);
+        }
         v_endif;
     }
     v_endif;
+
+    y = _sfpu_binary_power_propagate_nan_(y, base, pow);
 
     return y;
 }
