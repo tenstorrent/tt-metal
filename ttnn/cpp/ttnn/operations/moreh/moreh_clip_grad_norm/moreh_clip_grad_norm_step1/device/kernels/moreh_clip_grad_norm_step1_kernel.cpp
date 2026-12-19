@@ -130,16 +130,45 @@ void kernel_main() {
             p,
             p_is_negative);
 
+        // The padding was zeroed before the power, and 0^p is inf for a negative integer p. Zero it again before the
+        // tile is added to the sum, where the final 1/p root would turn the inf into a total of 0.
+        if constexpr (!accumulate_in_packer) {
+            if (mh || mw) {
+                ckl::eltwise_chain(
+                    ckl::IterationShape::one_tile(),
+                    CopyCorrectXpow{dfb_correct_xpow_obj},
+                    ckl::runtime_if(mh, CopyMaskH{dfb_mask_h_w_obj}, ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                    ckl::runtime_if(
+                        mw,
+                        CopyMaskW{dfb_mask_h_w_obj, mask_w_tile_index},
+                        ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                    ckl::PackTile<ckl::output(
+                        cb_correct_xpow, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, data_format_reconfig)>{
+                        dfb_correct_xpow_obj});
+            }
+        }
+
         if constexpr (accumulate_in_packer) {
+            // The same re-mask, fused into the copy that feeds the packer: no extra trip through L1 on an edge tile.
             if (tile_idx == 0) {
                 ckl::eltwise_chain(
                     ckl::IterationShape::one_tile(),
                     CopyCorrectXpow{dfb_correct_xpow_obj},
+                    ckl::runtime_if(mh, CopyMaskH{dfb_mask_h_w_obj}, ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                    ckl::runtime_if(
+                        mw,
+                        CopyMaskW{dfb_mask_h_w_obj, mask_w_tile_index},
+                        ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
                     SeedXpowadd{dfb_xpowadd_obj});
             } else {
                 ckl::eltwise_chain(
                     ckl::IterationShape::one_tile(),
                     CopyCorrectXpow{dfb_correct_xpow_obj},
+                    ckl::runtime_if(mh, CopyMaskH{dfb_mask_h_w_obj}, ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                    ckl::runtime_if(
+                        mw,
+                        CopyMaskW{dfb_mask_h_w_obj, mask_w_tile_index},
+                        ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
                     AddToXpowadd{dfb_xpowadd_obj});
             }
         } else if (tile_idx == 0) {
