@@ -21,6 +21,8 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#include "params.h"
+
 #if defined(PER_TILE_RECONFIG) && defined(EN_DEST_REUSE)
 #error "PER_TILE_RECONFIG reconfigures around the two-operand unpack; the dest-reuse fold unpacks one operand"
 #endif

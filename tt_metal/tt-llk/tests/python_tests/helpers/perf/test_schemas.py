@@ -297,6 +297,8 @@ PERF_TEST_SCHEMAS = {
             "perf_eltwise_binary": "perf_eltwise_binary",
             "perf_eltwise_binary_fpu": "perf_eltwise_binary",
         },
+        # A baseline without this column ran without the per-tile reconfig.
+        "column_defaults": {"per_tile_reconfig": False},
     },
     "perf_eltwise_binary_reuse_dest": {
         "version": 1,
