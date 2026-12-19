@@ -216,7 +216,7 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--gdp-transport",
-        choices=("lead8", "direct8", "direct8lead8", "wave64"),
+        choices=("lead8", "direct8", "direct8lead8", "wave64", "wave64_lag_compact_x24"),
         help="4096-row GDP output transfer and next input release schedule",
     )
     parser.add_argument(
@@ -520,6 +520,8 @@ def options(argv=None):
         parser.error("--early-experts requires --stripe-decode and --overlap-decode")
     if args.stripe_decode and not args.dual:
         parser.error("--stripe-decode requires --dual")
+    if args.gdp_transport == "wave64_lag_compact_x24" and args.gdp_input in ("prompt", "both"):
+        parser.error("Striped normalized X in wave64_lag_compact_x24 needs BF16 prompt inputs")
     if args.gdp_transport and not args.rolling_gdp:
         parser.error("--gdp-transport needs --rolling-gdp")
     if args.rolling_gdp and not (args.dual and args.shadow_v and args.prefill_4096):

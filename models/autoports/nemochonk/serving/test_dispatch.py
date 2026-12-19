@@ -316,7 +316,7 @@ class TestDispatch(unittest.TestCase):
 
     def test_gdp_transport(self):
         flags0 = "--prefill-4096 --dual --shadow-v --rolling-gdp".split()
-        for name in ("lead8", "direct8", "direct8lead8", "wave64"):
+        for name in ("lead8", "direct8", "direct8lead8", "wave64", "wave64_lag_compact_x24"):
             selected = ["--gdp-transport", name]
             config = options(flags(options(flags0 + selected)))
             self.assertEqual(config.gdp_transport, name)
@@ -325,6 +325,12 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(env["NEMO_GDP_TRANSPORT"], name)
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags0[:-1] + selected)
+
+        fast = flags0 + ["--short-projection", "--gdp-transport", "wave64_lag_compact_x24"]
+        self.assertEqual(options(fast + ["--gdp-input", "decode"]).gdp_input, "decode")
+        for path in ("prompt", "both"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(fast + ["--gdp-input", path])
 
     def test_routed_precision(self):
         from . import launch

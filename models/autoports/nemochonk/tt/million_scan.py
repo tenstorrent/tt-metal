@@ -28,6 +28,7 @@ EXTRA = {
     "ordered_adjacent": (False, True),
     "ordered_rolling_adjacent": (False, True),
     "skew_rolling_adjacent": (False, True),
+    "twin_rolling_adjacent": (False, True),
     "pilot_adjacent": (True, True),
     "team_adjacent": (False, True),
     "sparse_team_adjacent": (False, True),
@@ -54,6 +55,11 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode == "twin_rolling_adjacent":
+        # MATH processes two key pages in a single DST traversal.
+        # Keep the same rolling schedule and skewed relay.
+        stage.twin_score = stage.short_packet = True
+        mode = "skew_rolling_adjacent"
     if mode in ("ordered_adjacent", "ordered_rolling_adjacent"):
         # The paired source-order path requires the team cutoff and
         # ranked window. Leave the full chronological fallback in place.

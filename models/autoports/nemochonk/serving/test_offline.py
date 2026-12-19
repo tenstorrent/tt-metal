@@ -61,6 +61,11 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                twin = mode == "twin_rolling_adjacent"
+                self.assertEqual(getattr(stage, "twin_score", False), twin)
+                self.assertEqual(getattr(stage, "short_packet", False), twin)
+                if twin:
+                    mode = "skew_rolling_adjacent"
                 ordered = mode in ("ordered_adjacent", "ordered_rolling_adjacent")
                 self.assertEqual(getattr(stage, "source_order", False), ordered)
                 self.assertEqual(getattr(stage, "fused_window", False), ordered)

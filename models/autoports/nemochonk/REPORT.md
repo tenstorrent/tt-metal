@@ -1,4 +1,4 @@
-Current item: Qualify folded short prompts and idle B16 bypass with overlapping startup | Started 2026-12-19T11:24:59Z | Next: Tie paired cold GDP and MoE timings to the long prompt defaults | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Combine paired GDP and expert gains and validate the million-token scoring path | Started 2026-12-19T11:27:28Z | Next: Recheck long prefix indexing and terminal decode | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2007,3 +2007,16 @@ Tool-reply CPU ablation, .2778 h. All 12 configurations within bounds on 720 tok
 ed276a82c9a passed 405+8 tests. Both multicast depths passed instrumented C++ replays from zero to 592 groups and scheduled replays of 42979 real groups. 51 actor delay tests per depth completed and all 252 cases of omitted publication per depth stalled as intended. Hardware checks pending.
 
 1797679379, .0069 h. T128 folded GDP at layers 0 and 2 took 366.380 and 311.865 µs. Controls 391.793/392.586 and 357.833/359.531. All 16 normalized inputs, updates, outputs, histories and states matched. Lag 367.501/312.516. Full-stack projection 1.48 ms saved if other layers resemble layer 2. Estimate .08 h to expose fold/lag and short/bypass to the adapter and test launch and sweep settings, .21 h board for dynamic prompts, uninterrupted full traces and B16 tests. Use first slot idle and scattered holes (0xdf76) as well as all active on the combined path. Need both because the initial three weight reads use the first active row.
+
+7a6549d897c passed 406+8 tests. In .41 h the multicast study checked 979 legacy descriptors, 29 mover signatures and nine TRISCs, and extended the host simulations to 5058 schedules, 840 omitted signals and 480 premature credits. All injections detected.
+
+### Dec 19 11:27 UTC • Paired cold prompts
+
+Alternating order, six pairs each way after one warm pair. Timings include the model prompt through the adapter, synchronized. Exact outputs during timing, complete state compared again at the end. 95% paired t intervals summarize within-run variation.
+
+| Job | Device h | T4096 change | Control ms | Candidate ms | Mean saved ms | Candidate first | Candidate second | Wins |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 1797679405 | .0400 | wave64_lag_compact_x24 | 423.727 | 420.133 | 3.594 ± 1.321 | 2.935 | 4.254 | 12/12 |
+| 1797679550 | .0253 | front_peer | 424.486 | 404.952 | 19.534 ± 1.584 | 20.637 | 18.431 | 12/12 |
+
+Stage sums for GDP 119.931→115.661 ms and experts 216.166→193.362 ms. Compare against prior expected savings 4.03 and 20.97 ms. Estimate .055 h integration and .19 h device for combined T128/4096/32768 and prefix 1048064. Budget 23.13 ms improvement at T4096 before other changes, about 5.92 s per million prompt plus .945 s for paired-page score processing with rolling skew compared with 1797675877. The 24-stripe input layout needs BF16 prompt X on the helpers. Wide X uses a different layout on W1 cores, so pair that path with wave64.
