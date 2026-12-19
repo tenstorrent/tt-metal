@@ -190,6 +190,10 @@ def flash_digest(directory: Path) -> str:
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
+        if kwargs.get("lora_side_path") is not None:
+            raise ValueError(
+                "the LoRA side branch is not supported with Flash (its transformer weights replace the base checkpoint)"
+            )
         task = kwargs.get("task", "t2va")
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")

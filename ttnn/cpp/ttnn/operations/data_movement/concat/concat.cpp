@@ -552,13 +552,18 @@ ttnn::Tensor concat(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<ttnn::Tensor>& optional_output_tensor,
     unsigned int groups,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
+    bool runtime_rows) {
     namespace dm = operations::data_movement;
     namespace cc = dm::concat_codegen;
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
     auto prepared = dm::detail::prepare_concat(input_tensors, dim, memory_config, groups);
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
+    }
+    if (runtime_rows) {
+        return ttnn::prim::concat(
+            prepared.inputs, prepared.dim, groups, prepared.mem_config, sub_core_grids, /*runtime_rows=*/true);
     }
 
     const ttnn::prim::ConcatCodegenParams params{
