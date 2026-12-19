@@ -9,6 +9,7 @@ between turns and reports overcommit, without simulating preemption.
 
 import argparse
 import array
+import heapq
 import json
 import math
 import random
@@ -170,9 +171,79 @@ def single_task(root):
     return [(gap, array.array("i", r["prompt"]), len(r["output"])) for gap, r in zip(gaps, turns, strict=True)]
 
 
+def concurrent_tasks(account, manifest, rows, spans, token_log):
+    """Read exact trajectories in one pass over the token log.
+
+    Within a task, the recorded time between turns includes tool work.
+    Worker identities are not logged. Match each new task's first arrival
+    to the oldest available worker, including its container setup cost.
+    """
+    workers = manifest["workers"]
+    names = [r["id"] for r in manifest["tasks"]]
+    if not names or len(set(names)) != len(names) or not 1 <= workers <= 16:
+        raise ValueError("Invalid task list or concurrency")
+    arrivals = {r["id"]: r for r in spans}
+    selected = {r["id"]: r for r in rows}
+    if (
+        set(selected) != set(arrivals)
+        or None in selected
+        or len(selected) != len(rows)
+        or len(arrivals) != len(spans)
+        or {r["task"] for r in rows} != set(names)
+    ):
+        raise ValueError("Incomplete or ambiguous task captures")
+    tokens = {}
+    for data in token_log:
+        rid = data["id"]
+        if rid not in selected:
+            continue
+        if rid in tokens or len(data["outputs"]) != 1:
+            raise ValueError(f"Expected one token record for {rid}")
+        r = selected[rid]
+        prompt, output = data["prompt"], data["outputs"][0]
+        if (
+            not prompt
+            or not output
+            or (len(prompt), len(output)) != (r["prompt"], r["output"])
+            or any(type(t) is not int or not 0 <= t < 262144 for part in (prompt, output) for t in part)
+        ):
+            raise ValueError(f"Invalid prompt or completion for {rid}")
+        tokens[rid] = (array.array("i", prompt), len(output))
+    if tokens.keys() != selected.keys():
+        raise ValueError("Missing token log entries")
+    by_task = {k: [] for k in names}
+    for span in sorted(spans, key=lambda s: s["start"]):
+        by_task[selected[span["id"]]["task"]].append(span)
+    free = [account["start_ns"]] * workers
+    result = []
+    for task in sorted(by_task.values(), key=lambda t: t[0]["start"]):
+        previous = heapq.heappop(free)
+        records = []
+        for span in task:
+            if not span["sidecar"] or not previous <= span["start"] <= span["end"] <= account["end_ns"]:
+                raise ValueError(f"Invalid tool or worker times for {span['id']}")
+            records.append(((span["start"] - previous) * 1e-9, *tokens.pop(span["id"])))
+            previous = span["end"]
+        heapq.heappush(free, previous)
+        result.append(records)
+    return result
+
+
 def recorded_tasks(root):
     """Match concurrent tool delays to unique HTTP request IDs on each task."""
     account = read(root / "accounting.json")
+    if account["task"] in ("swe100", "swe10"):
+        manifest = read(root / account["task"] / "manifest.json")
+        catalog = scan(root)
+        expected = 100 if account["task"] == "swe100" else 10
+        if (
+            catalog["task_set"] != account["task"]
+            or catalog["tasks"] != expected
+            or catalog["missing_tasks"]
+            or catalog["missing_captures"]
+        ):
+            raise ValueError(f"Require a complete {expected}-task run")
+        return concurrent_tasks(account, manifest, catalog["rows"], windows(root, {}), lines(root / "token-ids.jsonl"))
     if account["task"] != "swe-short":
         return [single_task(root)]
     spans = {r["id"]: r for r in windows(root, {})}

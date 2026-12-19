@@ -8,10 +8,52 @@ import unittest
 from pathlib import Path
 
 from .check_turns import plan, verify
-from .project_eval import Agents, RetainedPages, delays, gpqa, interruptions, prefill, profile, scaled_prompts, step
+from .project_eval import (
+    Agents,
+    RetainedPages,
+    concurrent_tasks,
+    delays,
+    gpqa,
+    interruptions,
+    prefill,
+    profile,
+    scaled_prompts,
+    step,
+)
 
 
 class TestReplay(unittest.TestCase):
+    def test_concurrent_task_replay(self):
+        account = dict(start_ns=100, end_ns=220)
+        manifest = dict(workers=2, tasks=[dict(id=x) for x in "abc"])
+        turns = [("a", 102, 132), ("b", 107, 140), ("a", 145, 195), ("c", 159, 210)]
+        rows = [dict(id=str(i), task=x, prompt=2, output=1) for i, (x, _, _) in enumerate(turns)]
+        spans = [dict(id=str(i), start=s, end=e, sidecar=True) for i, (_, s, e) in enumerate(turns)]
+        tokens = [dict(id=r["id"], prompt=[1, i], outputs=[[15]]) for i, r in enumerate(rows)]
+
+        def replay():
+            return concurrent_tasks(account, manifest, rows, list(reversed(spans)), reversed(tokens))
+
+        traces = replay()
+        self.assertEqual([[r[1][1] for r in task] for task in traces], [[0, 2], [1], [3]])
+        self.assertEqual([[round(r[0] * 1e9) for r in task] for task in traces], [[2, 13], [7], [19]])
+        for obj, k, bad in [
+            (tokens[0], "prompt", [0, 262144]),
+            (tokens[2], "outputs", [[1, 2]]),
+            (tokens[1], "id", "2"),
+            (tokens[0], "id", "missing"),
+            (rows[1], "task", "c"),
+            (rows[1], "id", "0"),
+            (spans[0], "sidecar", False),
+            (spans[2], "start", 130),
+            (manifest, "workers", 1),
+        ]:
+            old = obj[k]
+            obj[k] = bad
+            with self.subTest(field=k, value=bad), self.assertRaises(ValueError):
+                replay()
+            obj[k] = old
+
     def test_calibration(self):
         from .project_eval import STEP_MS, calibrated_steps
 

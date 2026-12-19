@@ -1,4 +1,4 @@
-Current item: Measure prompt ID logging for a 100-task SWE concurrency replay | Started 2026-12-19T04:19:20Z | Next: Analyze measured B2/B4/B8 service gaps and pressure | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: GDP prompt normalization on two spare workers | Started 2026-12-19T04:22:00Z | Next: Review B4/B8 and refresh the per-eval service table | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3202,3 +3202,18 @@ sampling or server model parameters change. Logging change
 estimate .04 h actual .016 h, 305 + 7 CPU tests clean.
 Replay plan estimate .17 h, compare modeled 12 vs observed
 before using higher concurrency estimates.
+
+04:21 UTC. Added concurrent_tasks to project_eval. One
+streaming pass validates each token log against all requests
+and sidecar timestamps. Preserve tool delays within each task,
+estimate initial setup delay by pairing each new task with the
+oldest free worker. Projected order remains shuffled with a
+fixed seed and ±5% delay jitter. With 1797644933 this recovers
+the earlier loader's 44 turns, 1689570 prompt and 51761
+completion IDs counted, and exactly the same gap estimates.
+Tests include overlapping tasks and 9 invalid inputs. 306+7
+CPU tests clean. Implementation and CPU checks .02 h.
+
+1797653968-8c7155bb65 62 parameters audited. Sampled B2 at
+4096/32768/65536 takes 9.8962/10.5526/11.2317 ms (54.031,
+52.798,51.917% DRAM) on the standard B16 allocation.
