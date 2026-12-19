@@ -213,6 +213,7 @@ def bind(
     chain_relay=False,
     short_chain=False,
     feed_ahead=False,
+    resident_four=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -285,6 +286,19 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
+    if resident_four:
+        # Four query groups score a common pair of pages per worker.
+        # Keep the ordinary single-reader program for private segments.
+        assert twin_score and short_packet and mask_pairs and shared_tiles
+        assert relay_ring and peer_signals and dual_sender and aligned_loaders
+        assert pilot_bins and sample_threshold == 4 and pilot_tail == 81920
+        assert blend_and_screen and split_index and fast_cutoff
+        assert not (chain_relay or short_chain or score_ahead or quick_pull)
+        assert not (relay_pilot or relay_prefetch or share_startup or pilot_burst)
+        assert not (retained_pairs or spaced_cutoff or fifth_cutoff or pilot_histogram)
+        assert not (half_index or half_attention or burst or kv_slots or local_kv or local_index)
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
+        assert (tokens, n, queries, shards, ring_pairs, ranks) == (512, 96, 8, 6, 3, 4)
     if short_chain:
         # Reuse the original three TEMP slots. Eight short score
         # packets fit while the loader advances to the next group.
@@ -650,6 +664,13 @@ def bind(
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
+    if resident_four:
+        # After both private score readers drain, use the complete 144 KiB
+        # table area and the inactive 32 KiB DATA area until the suffix.
+        assert temp_tiles == 72 and aliases[1] == [43]
+        assert reuse[5] == 10 and reuse[6] == 12 and reuse[7] == 21
+        aliases[1].append(53)
+        aliases[12].append(54)
     if four_consume:
         assert parallel_select and interleave_rows and local_index and short_direct
         assert pos.shape[-1] <= 256 and not scan_epochs
@@ -679,6 +700,17 @@ def bind(
         )
         formats = [fmt]
         for alias in aliases.get(index, ()):
+            if resident_four and alias == 54:
+                assert index == 12 and tiles == 16
+                formats.append(
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=alias,
+                        data_format=ttnn.float32,
+                        page_size=2048,
+                        tile=ttnn.TileDescriptor(ttnn.Tile([16, 32])),
+                    )
+                )
+                continue
             if short_packet and alias in (7, 34):
                 # Preserve the physical allocation of both LOGITS aliases.
                 assert index == 21 and tiles == out_tiles
@@ -1221,6 +1253,8 @@ def bind(
                 assert overlay.mixed_args == list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
                 defines.append(("DSA_OUT_ARGS", str(len(ct))))
                 compile_args = [*ct, *overlay.wide_args]
+        if resident_four and name in ("read.cpp", "write.cpp", "compute.cpp"):
+            defines.append(("NEMO_RESIDENT_FOUR", "1"))
         if twin_score and name in ("read.cpp", "write.cpp", "compute.cpp"):
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":
@@ -1318,6 +1352,10 @@ def bind(
             gate_grid = staging.merge(ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in overlay.spare]))
             sems[12] = ttnn.SemaphoreDescriptor(12, ttnn.CoreType.WORKER, gate_grid, 0)
             gate_peers = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, overlay.spare)]
+
+    if resident_four:
+        assert len(sems) == 13
+        sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (13, 14))
 
     def network(core):
         if chain_relay or short_chain:

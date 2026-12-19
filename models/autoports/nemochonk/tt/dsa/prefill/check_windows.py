@@ -134,6 +134,7 @@ def check(mesh, ckpt, args):
             pair.stage.relay_depth = 1
             pair.stage.chain_relay = False
             pair.stage.short_chain = False
+            pair.stage.resident_four = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -274,6 +275,9 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False, rolling=bool(args.roll_edges))]
+    if args.paired_resident:
+        with patch.object(DSA, "resident_four", False):
+            sibling.append(setup(rows, False))
     if args.paired_chain:
         depth = 1 if DSA.short_chain else 3
         with patch.multiple(DSA, chain_relay=False, short_chain=False, relay_depth=depth):
@@ -387,6 +391,7 @@ def check(mesh, ckpt, args):
                 or args.paired_feed
                 or args.paired_depth
                 or args.paired_chain
+                or args.paired_resident
                 or args.paired_fold
                 or args.paired_first
                 or args.paired_tiles
@@ -447,6 +452,7 @@ def check(mesh, ckpt, args):
                             or args.paired_feed
                             or args.paired_depth
                             or args.paired_chain
+                            or args.paired_resident
                             or args.paired_fold
                             or args.paired_first
                             or args.paired_tiles
@@ -500,6 +506,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_resident:
+                tests.append(("ordinary key pulls", rows))
             elif args.paired_chain:
                 tests.append(("single-block relay" if DSA.short_chain else "three-block relay", rows))
             elif args.paired_feed:
@@ -630,6 +638,7 @@ def main():
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
+    p.add_argument("--paired-resident", action="store_true", help="Compare four resident queries with the same relay")
     p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
     p.add_argument("--paired-feed", action="store_true", help="Compare tagged feeder reads to the ordinary loader")
     p.add_argument(
@@ -655,6 +664,19 @@ def main():
         p.error("--paired-feed requires --feed-ahead on six-shard BF16 T4096 without other probes")
     if DSA.chain_relay and args.paired_ahead:
         p.error("--chain-relay needs --score-ahead 24 on both sides")
+    if args.paired_resident and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.resident_four
+        or DSA.long_shards != 6
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_resident")
+    ):
+        p.error("--paired-resident needs --resident-four on six-shard BF16 T4096 without other probes")
     if args.paired_chain and (
         args.compressed
         or args.parts

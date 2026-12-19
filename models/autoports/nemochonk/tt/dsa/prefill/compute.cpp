@@ -409,7 +409,7 @@ ALWI void score_owner_fence() {
 
 // The gate includes CFG, SYNC and SFPU. PACK must use its own half
 // and must not begin packing before both score vectors are complete.
-ALWI void twin_pack() {
+ALWI void twin_pack(uint32_t output = LOGITS) {
     tile_regs_commit();
 #ifdef TRISC_PACK
     TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
@@ -418,8 +418,8 @@ ALWI void twin_pack() {
     _llk_math_eltwise_unary_sfpu_params_(twin::scores, 0, VectorMode::RC_custom);
     TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 #endif
-    pack_tile(0, LOGITS);
-    pack_tile(1, LOGITS);
+    pack_tile(0, output);
+    pack_tile(1, output);
     tile_regs_release();
 }
 #endif
@@ -434,6 +434,12 @@ ALWI void score_pages(uint32_t source) {
         cb_pop_front(source, 4);
     }
 }
+#endif
+
+#ifdef NEMO_RESIDENT_FOUR
+}  // namespace pf
+#include "resident_four_compute.hpp"
+namespace pf {
 #endif
 
 // Input Q and IQ share the first sixteen rows of each full tile
@@ -583,6 +589,18 @@ ALWI void rank_scores(
             cb_push_back(SECOND_LOGITS, 2);
             k += 32;
             continue;
+        }
+#endif
+#ifdef NEMO_RESIDENT_FOUR
+        if (tiled && k == shared_lo) {
+            const auto worker = get_arg_val<uint32_t>(0);
+            const auto rank = get_arg_val<uint32_t>(1);
+            const auto start = mask_total - group_start(0, worker) - (rank + 1) * QUERIES;
+            if (mask_total && resident_four::active(start, TOKENS)) {
+                resident_four::compute(resident_four::plan(worker, rank, start));
+                k = shared_hi - 32;
+                continue;
+            }
         }
 #endif
         if (tiled && !(k & 32u) && k + 64 <= shared_hi) {

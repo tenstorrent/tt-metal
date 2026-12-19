@@ -105,6 +105,7 @@ def main():
         "relay_ring",
         "chain_relay",
         "short_chain",
+        "resident_four",
         "peer_signals",
         "twin_score",
         "twin_pack",

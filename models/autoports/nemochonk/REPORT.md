@@ -1,4 +1,4 @@
-Current item: Test high-plane prompt reads on the second NoC | Started 2026-12-19T12:54:09Z | Next: Check B1 vocabulary streaming and B16 shared transfers | B1 32768 decode DRAM utilization: 74.511% unmarked at 6.2678 ms, 173 KiB (1797684387), best unmarked 74.754% (1797674242), best marked 75.585% (1797683699)
+Current item: Validate resident-query program and review integrated B1 vocabulary gains | Started 2026-12-19T12:58:29Z | Next: Refresh outcomes and cost ledger | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2262,3 +2262,13 @@ Dense causal attention investigation .025 h vs .05 h. Window groups of eight alr
 ### Prompt plane ownership
 
 T128 carry experiment .35 agent h estimate, .050 device h. No numerical change. During steady state, the high plane accounts for 64.3% of the payload (60.1% including fixed startup). Move those packets to NoC1 after five groups. Compare with low planes, four KiB bursts and five-slot reuse with exact rank selection. Same 0–1.3 ms envelope as planes. All 20 options passed 112-actor simulation with 47 plans and five dropped-signal controls each. 165 synthetic offline builds, 392 bindings, 4480 worker maps, 1018 prior long and 280 short layouts passed.
+
+### Resident index queries at long prefixes
+
+f8fa8020760 passed 424 + 8 CPU tests. Resident-four integration estimate .05 h plus .1 h for recorded captures. At P811008, score each key page against four adjacent resident query groups on a single reader. Keep the existing six-shard mapping and all pilot and suffix boundaries. Over eight pages, each lane takes two key pages and sends three other groups their scores. Per page the key pulls fall from 8192 to 2048 B and the score incurs 1536 B remote + 512 B local transfers. At 43.2 GB/s each port needs at least 64 cycles. The model with loaders costing 560 cycles/page estimates 4.3–4.6 µs per query against 5.5–6.0 observed, or 4–7 s off 1M above P524288. The earlier 740-cycle loader could consume all of the improvement.
+
+CPU study began 12:28:31 UTC with 1.5–2.5 agent h planned, .44 elapsed through first validation. Checked all starts 524288–1049088 on 96 workers by four TP ranks and three layouts. Cross-built five enabled and two disabled versions on both data movement and three compute processors. Disabled objects identical. 1080 synthetic layouts, 144 rolling assignments and 56265219 ordered synthetic score and ID pairs passed, including 36 simulations and three undefined-behavior sanitizer replays. The new path uses two additional worker semaphores and aliases the inactive data and table regions. Test the first full-score replay in isolation before any timing conclusions.
+
+12:58 UTC. CPU checks passed 424+8. The first commit attempt failed in check-models-do-not-import-tests. During the full models/ scan, a CPU experiment removed the temporary __pycache__/geometry/orig_trial.py it had just copied into .work/expert4096_13. Confirmed a stable directory, no dangling Python links, changed the scratch copy procedure and reran the same commit checks with no exclusions.
+
+1797684828 (5015c0ec29b, .0678 h), unmarked B1 vocabulary streaming. T4096 control/short/narrow/control 6.0854/6.0434/6.0409/6.0853 ms, T32768 6.2431/6.1989/6.2003/6.2414. Short saved .04335 ms at 32768 vs .045 ms projected. Short and narrow within 2.5 µs of one another. All 16 route comparisons (31360 choices each) and 12 repeated logit comparisons (262144 values each) exact. Favor split (short on B1, narrow for multiple rows) given isolated 1797679796 and the longer context. Await integrated B16 and served sweep.

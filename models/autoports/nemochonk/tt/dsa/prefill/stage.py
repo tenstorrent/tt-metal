@@ -117,6 +117,7 @@ class DSA:
     direct_workspace = None
     chain_relay = False
     short_chain = False
+    resident_four = False
     peer_signals = False
     twin_score = False
     twin_pack = False
@@ -349,6 +350,7 @@ class DSA:
                     relay_workspace=self.relay_workspace,
                     chain_relay=self.chain_relay,
                     short_chain=self.short_chain,
+                    resident_four=self.resident_four,
                     peer_signals=self.peer_signals,
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,

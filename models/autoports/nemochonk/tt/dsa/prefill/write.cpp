@@ -15,6 +15,9 @@
 #ifdef MASK_PAIRS
 #include "mask_pairs.hpp"
 #endif
+#ifdef NEMO_RESIDENT_FOUR
+#include "resident_four_io.hpp"
+#endif
 #include "merge.hpp"
 #ifdef OWN_QUERIES
 #include "owner.hpp"
@@ -331,10 +334,29 @@ inline void index(
 #endif
 #ifdef MASK_PAIRS
         const auto paired_end = mask_pairs::limit(origin + first + nr, nr, first, end);
+#ifdef NEMO_RESIDENT_FOUR
+        const auto rank = get_arg_val<uint32_t>(RANK_ARG);
+        const auto start = origin + first - group_start(0, id) - QUERIES * rank;
+        const auto active = resident_four::active(start, valid_rows(get_read_ptr(INFO)));
+        const auto split_at = active ? shared_begin(start, id % SHARDS) - origin : ~0u;
+#endif
 #endif
         for (uint32_t k = 0; k < end; k += 32) {
 #ifdef MASK_PAIRS
+#ifdef NEMO_RESIDENT_FOUR
+            if (k == split_at) {
+                const auto p = resident_four::plan(id, rank, start);
+                resident_four::write(p, first, end, sizes, threshold, perf);
+                k = p.hi - origin - 32;
+                continue;
+            }
+            // The shared start may be odd relative to the local shard.
+            // Keep a last leading single and a first trailing single
+            // out of paired reads so no pair crosses either boundary.
+            if (k < paired_end && k + 32 != split_at && !(k & 32u)) {
+#else
             if (k < paired_end) {
+#endif
 #ifdef NEMO_IDLE_BINS
                 idle_bins::prepare<LOGITS>(k, origin + first + nr, sizes, perf.bins);
 #endif

@@ -43,6 +43,10 @@
 #include "score_ahead.hpp"
 #endif
 #endif
+#ifdef NEMO_RESIDENT_FOUR
+#define NEMO_RESIDENT_INPUT
+#include "resident_four_io.hpp"
+#endif
 #include "../cache_io.hpp"
 #include "norm_input.hpp"
 
@@ -874,6 +878,35 @@ void kernel_main() {
 #ifdef MULTICAST_INDEX
 #ifdef FLOW_RING
                 if (from_ring) {
+#ifdef NEMO_RESIDENT_FOUR
+                    if (resident_four::active(start, live)) {
+                        // Registration saved the suffix and the table is
+                        // dead. Drain both outstanding direct pages before
+                        // reusing IK_RM, IK, and TEMP for the common span.
+                        for (; next < begin_shared; next += 32) {
+                            ingest(next);
+                        }
+                        const auto cost = resident_four::read(
+                            resident_four::plan(id, rank, start),
+                            start + i - lo,
+                            hi - lo,
+                            sizes,
+                            threshold,
+                            counters,
+                            credit);
+#ifdef SCAN_PROFILE
+                        issue += cost.issue;
+                        stall += cost.stall;
+                        consume_time += cost.consume;
+                        cutoff += cost.cutoff;
+#else
+                        (void)cost;
+#endif
+                        k = end_shared - step;
+                        next = end_shared;
+                        continue;
+                    }
+#endif
 #if defined(NEMO_IDLE_BINS) && defined(NEMO_SCORE_AHEAD)
                     if (start >= 262144 && end_shared - 64 <= paired_end) {
                         idle_bins::prepare<RING_INPUT>(next - lo, end, sizes, counters.bins);
@@ -1049,7 +1082,13 @@ void kernel_main() {
                     continue;
                 }
 #endif
+#ifdef NEMO_RESIDENT_FOUR
+                // The resident loop starts its suffix with no direct
+                // input outstanding. Re-prime the original lookahead.
+                if (!s.early && k >= next + delay) {
+#else
                 if (!s.early && k >= lo + delay) {
+#endif
                     for (uint32_t j = 0; j < step; j += 32) {
                         ingest(next);
                         next += 32;
