@@ -249,7 +249,8 @@ def test_miss_long(c):
     """Served-style long prompts: 4096 and 32768 tokens prefilled in vLLM's 2048-token chunks, decode traces live
     before every chunk (as while other requests decode). After the eager warmup (head patch and SDPA page-table width
     classes up to max_seq_len) no chunk may miss the program cache. The 4096 prompt must also equal a one-call
-    prefill bit-exactly. Needs a pool of about 6100 blocks for 32768 (TEST_NUM_BLOCKS=6400)."""
+    prefill bit-exactly. Needs a pool of about 6720 blocks (4096 prompt + its one-call reference + 32768 prompt; the
+    test never frees blocks): run it alone with TEST_NUM_BLOCKS=7168."""
     g = torch.Generator().manual_seed(1)
     res, ok = {}, True
     for n in (4096, 32768):

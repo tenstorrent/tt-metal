@@ -15,7 +15,8 @@ import os
 # p150 default worker L1 (ttnn's DEFAULT_WORKER_L1_SIZE = 0 means "hardware default"; L1 view at 2026-12-18 22:30Z)
 WORKER_L1_DEFAULT = 1460288
 L1_ALLOC_BASE_DEFAULT = 1572864 - WORKER_L1_DEFAULT  # 112576: L1 allocator base at the default worker L1
-CFG_RING_EXTRA = 0  # bytes taken from worker L1 for the kernel-config ring (default: none)
+CFG_RING_EXTRA = 73728  # bytes taken from worker L1 for the kernel-config ring: both layer kinds' binaries stay
+# resident (sliding<->full switch 70/44 us -> ~1.5 us; -0.78 ms/step at every decode point; P1, 5a6b00a6f34 window)
 
 
 def cfg_ring_extra():
