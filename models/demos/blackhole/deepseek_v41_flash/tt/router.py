@@ -356,6 +356,35 @@ class DSV41Gate(TTMoEGate):
         S = S or (big_s if T > 16 else ROUTER_S)
         rb = router_rbank()
         wk, bt = self._mm_consts(S, rb, router_wbfp8())
+        outs = self.__dict__.pop("_fzt_outs", None)
+        if outs is not None:
+            # DSV41_FZTAIL_RPFS: the attention-side call_post prefetched this router's weights into L1 on the 'wide' cores
+            # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical
+            from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+            from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as RS
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program
+
+            md = tt_x.device()
+            rpf = kft_fpf.take(md, "router", wk) if T <= 16 and S == ROUTER_S else None
+            prog, io, outs = router_program(
+                tt_x,
+                wk,
+                bt,
+                S,
+                self.k,
+                1e-20,
+                self.scaling_factor / ROUTED_GAIN,
+                out_l1=True,
+                cores=RS.router_cores(S, "wide"),
+                outs=outs,
+                rbank=rb,
+                rpf=rpf,
+            )
+            ttnn.generic_op(*CD.host_prog(md, io, prog))
+            if rpf is not None:
+                ttnn.deallocate(rpf)  # (enqueued: the router reads it before any later program can reuse the space)
+            return outs
         return router_fused(
             tt_x,
             wk,

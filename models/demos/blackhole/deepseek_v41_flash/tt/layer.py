@@ -192,9 +192,19 @@ class DSV41Layer:
         ``forward``), or None when that program will not run"""
         from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
-        if not kft_fpf.rpf_enabled() or forced_routing is not None:
+        if forced_routing is not None:
             return None
         tp = getattr(self, "shared_tp", None)
+        if (
+            kft_fpf.rpfs_enabled()
+            and tp is not None
+            and getattr(self.moe, "can_fold", lambda: False)()
+            and not self._rs_merged(T)
+            and 8 < T <= 16
+        ):  # DSV41_FZTAIL_RPFS: the router runs alone (tensor-parallel shared expert first), inside the MoE block
+            return kft_fpf.router_job(getattr(self.moe, "gate", None), T, standalone=True)
+        if not kft_fpf.rpf_enabled():
+            return None
         if tp is None or getattr(self, "skin_sh", None) is None or not getattr(self.moe, "can_fold", lambda: False)():
             return None
         if os.environ.get("DSV41_SKINNY_SHARED") != "1" or os.environ.get("DSV41_SKINNY_HC") == "1":
@@ -202,6 +212,14 @@ class DSV41Layer:
         if T > (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8):
             return None
         return kft_fpf.router_job(getattr(self.moe, "gate", None), T)
+
+    def _rs_merged(self, T):
+        """the router and the shared expert run as one program (tt/router_shared.py) at T rows"""
+        return (
+            getattr(self, "skin_sh", None) is not None
+            and os.environ.get("DSV41_SKINNY_SHARED") == "1"
+            and T <= (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8)
+        )
 
     def _norm(self, h32, w):
         """RMSNorm over the last dim, composed from small ops. The fused ``ttnn.rms_norm`` kernel statically
@@ -366,6 +384,12 @@ class DSV41Layer:
                 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
 
                 _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
+                if _pf[1] is not None and _pf[1].get("standalone"):
+                    # DSV41_FZTAIL_RPFS: the router's L1 outputs too, under h / rm as without the prefetch (tt/router.py takes them)
+                    from models.demos.blackhole.deepseek_v41_flash.tt import router_mm as _RM
+
+                    _g = self.moe.gate
+                    _g._fzt_outs = _RM.router_outputs(self.mesh_device, T, _g.k)
             x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf, pf=_pf)
             ttnn.deallocate(a.part)
             fused = None
@@ -457,7 +481,9 @@ class DSV41Layer:
                 and (_flag("DSV41_MHC_EXPAND_VALID") or _flag("DSV41_MHC_LANEPAR"))
                 and _flag("DSV41_MHC_EXPAND_V2", "1")
             )
-            _kft_release(self.mesh_device, "router")  # (not taken: freed before moe_compute allocates its output shard)
+            if getattr(getattr(self.moe, "gate", None), "_fzt_outs", None) is None:
+                # (not taken: freed before moe_compute allocates its output shard; DSV41_FZTAIL_RPFS: the router inside forward takes it)
+                _kft_release(self.mesh_device, "router")
             m = self.moe.forward(h, h_tok, forced_routing, fold=part, **({"ft_defer": True} if _ft_moe else {}))
             if getattr(m, "tail", None) is None:
                 ttnn.deallocate(

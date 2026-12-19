@@ -27,8 +27,8 @@ SEQ_SEM = 3  # DSV41_ROUTER_SHARED_SEQ: semaphore of the bank cores (SkinnyShare
 COLS9 = (1, 2, 3, 4, 5, 8, 9, 10, 11)
 
 
-def router_cores(S):
-    lay = os.environ.get("DSV41_ROUTER_LAYOUT", "")
+def router_cores(S, lay=None):
+    lay = os.environ.get("DSV41_ROUTER_LAYOUT", "") if lay is None else lay
     if lay in ("wide", "wide_lo"):
         assert 12 * S <= 63, S
         y0 = 3 if lay == "wide_lo" else 0

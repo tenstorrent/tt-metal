@@ -96,6 +96,12 @@ def scores_shard_config(T, k):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
 
 
+def router_outputs(mesh, T, k):
+    """(weights, ids): the router's outputs in the layouts the MoE dispatch wants (``out_l1``), allocated ahead of the program"""
+    mk = lambda dt, mc: ttnn.allocate_tensor_on_device(ttnn.Shape([T, 1, 1, k]), dt, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+    return mk(ttnn.bfloat16, scores_shard_config(T, k)), mk(ttnn.uint16, ttnn.L1_MEMORY_CONFIG)
+
+
 def router_fused(
     x,
     wk,
