@@ -58,6 +58,15 @@ def short_schedules():
                 ("route-three-faces", dict(route=3, faces=2)),
                 ("route-five-faces", dict(route=5, faces=2)),
                 ("route-three-overlap", dict(route=3, tilize=2)),
+                ("dot-math", dict(dot_rows=4)),
+                ("dot-up", dict(dot_rows=1)),
+                ("dot-down", dict(dot_rows=2)),
+                ("dot-both", dict(dot_rows=3)),
+                ("dot-act4", dict(dot_rows=3, active_rows=2)),
+                ("dot-sparse", dict(dot_rows=3, active_rows=2, sparse=3)),
+                ("dot-three", dict(dot_rows=3, active_rows=2, route=3)),
+                ("dot-five", dict(dot_rows=3, active_rows=2, route=5)),
+                ("dot-five-all", dict(dot_rows=3, active_rows=2, route=5, sparse=3)),
             )
         },
         **{

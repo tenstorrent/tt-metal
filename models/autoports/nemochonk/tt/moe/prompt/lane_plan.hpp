@@ -29,6 +29,20 @@ constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride +
 static_assert(rows == 128 && marks == 9 && header == 1 && capacity == 536 && words * 2 == 12288);
 constexpr uint32_t bytes_for(uint32_t groups) { return ((header + groups) * stride * 2 + 63) / 64 * 64; }
 static_assert(bytes_for(0) >= 2 * marks && bytes_for(179) == 2 * words);
+#ifdef NEMO_DOT_ROWS
+// One bit per group. Both compute threads get the same 16 decisions,
+// while PACK keeps reading its own independent activation packets.
+static_assert(NEMO_DOT_ROWS == 1 || NEMO_DOT_ROWS == 2);
+template <typename Records>
+inline uint32_t dot_mask(Records records, uint32_t first, uint32_t groups) {
+    uint32_t bits = 0;
+    for (uint32_t j = 0; j < 16 && first + j < groups; ++j) {
+        const uint32_t n = records[(header + first + j) * stride + 1];
+        bits |= uint32_t(n <= 16) << j;
+    }
+    return bits;
+}
+#endif
 #ifdef NEMO_ACTIVE_ROWS
 // Two bits per W1 activation. A zero always requests all four faces.
 // The first packet shares the PACK group count's high halfword.

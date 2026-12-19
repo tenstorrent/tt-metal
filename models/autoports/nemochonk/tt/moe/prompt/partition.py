@@ -579,6 +579,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 assert rows == 128 and pack_activation == 2 and len(movers) == 1 and lane_plan == 3
                 for op in kernels[-2:]:
                     op.defines = [*op.defines, ("NEMO_ACTIVE_ROWS", str(full.short_activation))]
+        if full and (full.short_dot == 4 or full.short_dot & (1 if k == 24 else 2)):
+            assert rows == 128 and len(movers) == 1 and lane_plan == 3 and full.short_list == 2
+            assert full.short_lag and full.short_pack and not (full.short_tilize or full.tilize_latent)
+            # Mode 1 is the MATH-only ablation. Mode 2 also shortens SrcB reads.
+            for op in kernels[-2:]:
+                op.defines = [*op.defines, ("NEMO_DOT_ROWS", "1" if full.short_dot == 4 else "2")]
         if k == 32 and lane_plan and (full.tilize_latent or full.short_tilize):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):

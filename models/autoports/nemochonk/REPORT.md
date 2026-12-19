@@ -1,4 +1,4 @@
-Current item: Reuse each index query across two adjacent score tiles with four K iterations | Started 2026-12-19T05:27:48Z | Next: Quantify outstanding device work and inspect GDP credit alternatives | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Probe dynamic 16-row expert multiply and partial activation unpack on T128 | Started 2026-12-19T05:35:41Z | Next: Fuse the final sparse threshold window at T1M | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3666,3 +3666,9 @@ Tail16-third costs about 1184 µs per layer. Issuing weights on first occurrence
 #### 05:27 UTC • Reuse the index query over two pages
 
 Resident probe, 695.53 cycles/page in 1797638775 vs 256 for the four HiFi4 dot tiles. Reusing 8192 operand bytes per pair represents 64 cycles/page at 64 B/cycle. Estimate 0.61–1.37 s at 1M for 20–45 exposed cycles, zero if SFPU limits. Compare the K-loop alone and with adjacent score tiles including wraps. See MULTICAST.md for the control and tests, 36 synthetic BH objects and 36864 symbolic pairs per mode. Work .12 h vs .24 estimated, integration .005 h and board estimate .03 h.
+
+#### 05:35 UTC • Reuse limits and half-full groups
+
+T4096, 28 captured FP32 routes replayed with cumulative TP dependencies. Permuting the next five groups to find another hit in the current panel cost 1.6 µs/layer in the best radius-96 cap-32 schedule, 44.1 vs 45.8 µs predicted gain. A deadline relative to each panel cost ≥16.9 µs past control. Even 1034 hits/layer with zero deferral gives 121.7 µs/layer, falling to 33.0 if other group optimizations save .75 µs. Keep the existing drain sweep, skip the permutation. Planning .10 h vs .12 estimated.
+
+T128, 69.77 of 76.23 groups/lane eligible for 16-row MATH, 12.19 shape changes. A 16-cycle saving across each of 192 dot tiles gives 158.77 µs of service reduction. Shortened SrcB unpacks cover the same time and the DRAM bound caps available savings at 90.5 µs. Forecast 31–61 µs/layer (.87–1.71 ms) if the exposed wait drops .4–.8 µs/group. Tested the actual LLK operand and destination sequences on host. 52 synthetic data mover and 78 compute objects compiled. Dot patch .20 h of the .65 total expert agent hours vs 1–2 estimated, integration .01, device .05 h estimated. Hold default until exact comparisons.

@@ -300,8 +300,15 @@ void kernel_main() {
 #else
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
 #endif
+#ifdef NEMO_DOT_ROWS
+    static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && NEMO_LANE_PLAN == 3 && MOE_GROUP == 32);
+    const auto initial = groups | (lane_plan::dot_mask(records, 0, groups) << 16);
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, NEMO_DOT_ROWS == 2 ? initial : groups);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, initial);
+#else
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
+#endif
 #ifdef NEMO_ACTIVE_ROWS
     static_assert(k == 24 && rows == 128 && NEMO_SHORT_LIST == 2 && NEMO_LANE_PLAN == 3);
     const auto packet = groups | (lane_plan::pack_mask(records, 0, groups) << 16);
@@ -847,6 +854,18 @@ void kernel_main() {
     for (uint32_t t = 0; t < groups + lag; ++t) {
         if (t < groups) {
             const auto g = t;
+#ifdef NEMO_DOT_ROWS
+            // The previous packet must have been consumed before the
+            // first output of the preceding 16 could be retired.
+            static_assert(lag == 1);
+            if (g && g % 16 == 0) {
+                const auto mask = lane_plan::dot_mask(records, g, groups);
+                if constexpr (NEMO_DOT_ROWS == 2) {
+                    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, mask);
+                }
+                ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, mask);
+            }
+#endif
 #ifdef NEMO_ACTIVE_ROWS
             // A result from this octet cannot be required to send its
             // mask. Lag one has already retired the first of the previous
@@ -919,7 +938,7 @@ void kernel_main() {
 #ifdef NEMO_SPARSE_PEERS
                         // Only the first two faces contain live rows. Keep
                         // every tile in its usual position and retain the
-                        // complete 32-row matmul and activation sequence.
+                        // same physical strides regardless of MATH mode.
                         if (top) {
                             const auto src = remote(get_arg_val<uint32_t>(peers + c), base);
 #pragma GCC unroll 4

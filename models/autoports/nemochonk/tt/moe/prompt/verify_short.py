@@ -122,6 +122,14 @@ void check_lists() {
                 assert(list[base + preview + 1 + j] == list[base + (j + header) * stride]);
             }
             const auto local = assignment::size(lane, n);
+            for (uint32_t g = 0; g < local; g += 16) {
+                const auto mask = dot_mask(list.data() + base, g, local);
+                assert(mask < 65536);
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const bool active = g + j < local && ((g + j) * lanes + lane) % 32 < 16;
+                    assert(bool(mask & (1u << j)) == active);
+                }
+            }
             for (uint32_t g = 0; g < local; g += 8) {
                 const auto mask = pack_mask(list.data() + base, g, local);
                 assert(mask < 65536);
@@ -199,7 +207,7 @@ def dma():
                 "-DNEMO_PLANE_ISSUE=2",
                 f"-DNEMO_QUARTER_SUM={3 if route else mode + 1}",
                 f"-DNEMO_SHORT_ROUTE={route}",
-                *([f"-DNEMO_ACTIVE_ROWS={act}"] if act else []),
+                *([f"-DNEMO_ACTIVE_ROWS={act}", f"-DNEMO_DOT_ROWS={act}"] if act else []),
                 f"-DNEMO_COMPACT_DMA={mode}",
             ]
             subprocess.run(

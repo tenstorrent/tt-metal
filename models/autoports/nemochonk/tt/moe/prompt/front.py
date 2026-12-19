@@ -273,7 +273,7 @@ class Prompt:
         self.short_tail = self.short_dma = 0
         self.short_list = self.short_tilize = self.short_faces = 0
         self.short_split_gate = False
-        self.short_route = self.short_sparse = self.short_activation = 0
+        self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -301,6 +301,7 @@ class Prompt:
                 "route",
                 "sparse",
                 "active_rows",
+                "dot_rows",
             }
             if "channel" in self.short_reads:
                 assert self.expert_channel is None and self.short_reads["channel"] in ("one", "late2")
@@ -337,7 +338,10 @@ class Prompt:
             self.short_route = self.short_reads.get("route", 0)
             self.short_sparse = self.short_reads.get("sparse", 0)
             self.short_activation = self.short_reads.get("active_rows", 0)
-            if self.short_route or self.short_sparse or self.short_activation:
+            self.short_dot = self.short_reads.get("dot_rows", 0)
+            if self.short_route or self.short_sparse or self.short_activation or self.short_dot:
+                assert self.short_dot in (0, 1, 2, 3, 4)
+                assert not self.short_dot or not self.short_tilize
                 assert self.short_activation in (0, 1, 2)
                 assert self.short_list == 2 and self.short_route in (0, 1, 2, 3, 4, 5)
                 assert self.short_sparse in (0, 1, 2, 3) and self.short_reads.get("channel") == "late2"

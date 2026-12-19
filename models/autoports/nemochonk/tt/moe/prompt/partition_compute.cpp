@@ -35,6 +35,9 @@ static_assert(get_compile_time_arg_val(0) == 32 && NEMO_TILIZE_LATENT);
 #ifdef NEMO_EXPERT_PHASES
 static_assert(NEMO_INPUT_GROUPS && !MOE_BLOCK);
 #include "dual_math.hpp"
+#if (defined(TRISC_MATH) && NEMO_DOT_ROWS) || (defined(TRISC_UNPACK) && NEMO_DOT_ROWS == 2)
+#include "active_dot.hpp"
+#endif
 #endif
 
 void kernel_main() {
@@ -66,6 +69,18 @@ void kernel_main() {
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#ifdef NEMO_DOT_ROWS
+    static_assert(get_compile_time_arg_val(2) == 128 && MOE_GROUP == 32 && NEMO_EXPERT_PHASES == 2);
+    static_assert(!MOE_BLOCK && !MOE_PAIRS && !NEMO_TIMING_MASK && NEMO_FAST_DUAL && NEMO_COMPACT_DMA == 1);
+    static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
+#if defined(NEMO_DUAL_ROWS) || defined(NEMO_TILIZE_LATENT)
+#error "Short dot products require the standard dual-plane per-tile matmul"
+#endif
+#if defined(TRISC_MATH) || (defined(TRISC_UNPACK) && NEMO_DOT_ROWS == 2)
+    active_dot::Stream shapes{count >> 16};
+    count &= 65535;
+#endif
+#endif
 #if defined(NEMO_ACTIVE_ROWS) && defined(TRISC_PACK)
     static_assert(NEMO_PACK_ACT == 2 && k == 24 && get_compile_time_arg_val(2) == 128);
     uint32_t active_rows = count >> 16;
@@ -174,6 +189,9 @@ void kernel_main() {
         }
 #endif
         tile_regs_acquire();
+#if (defined(TRISC_MATH) && NEMO_DOT_ROWS) || (defined(TRISC_UNPACK) && NEMO_DOT_ROWS == 2)
+        shapes.next(g);
+#endif
 #ifdef NEMO_DUAL_ROWS
         dual_math::row_plane<k, 1>(x);
 #else
@@ -340,6 +358,9 @@ void kernel_main() {
         }
 #endif
     }
+#if (defined(TRISC_MATH) && NEMO_DOT_ROWS) || (defined(TRISC_UNPACK) && NEMO_DOT_ROWS == 2)
+    shapes.reset();
+#endif
 #ifdef NEMO_DUAL_ROWS
     UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, 1)));
 #else
