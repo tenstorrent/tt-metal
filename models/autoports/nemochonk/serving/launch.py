@@ -110,6 +110,12 @@ def interleave_options(parser):
         help="Retain the three residual streams locally through the final update at physical batch 16",
     )
     parser.add_argument(
+        "--wide-shared",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Round the decoded shared expert activation to nearest TF32 before W2",
+    )
+    parser.add_argument(
         "--routed-precision",
         type=int,
         choices=range(8),
@@ -683,6 +689,7 @@ def weight_environment(args):
         ),
         NEMO_BATCH_PROJECTION=getattr(args, "batch_projection", None) or "control",
         NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
+        NEMO_WIDE_SHARED=str(int(bool(getattr(args, "wide_shared", False)))),
         NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),

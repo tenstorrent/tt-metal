@@ -88,6 +88,7 @@ class Workers:
         short_w1=None,
         staged=None,
         routed_precision=0,
+        wide_shared=False,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -148,7 +149,7 @@ class Workers:
 
         split = correction and (role == GATE or (role == LATENT and routed_precision & 1))
         wide_input = role == EXPERT and routed_precision & 2
-        wide_output = role == GATE or (role == LATENT and routed_precision & 2)
+        wide_output = role == GATE or (role == LATENT and routed_precision & 2) or (role == SHARED and wide_shared)
         inputs = 24 if role == EXPERT else 192 if split else 96
         cbs = [
             cb(0, ttnn.float32, 128, inputs, tiny=True) if wide_input else cb(0, BF16, 64, inputs, tiny=True),
@@ -162,7 +163,7 @@ class Workers:
         if role == SHARED:
             cbs.extend(
                 [
-                    cb(2, BF16, 64, 32, tiny=True),
+                    cb(2, ttnn.float32, 128, 32, tiny=True) if wide_shared else cb(2, BF16, 64, 32, tiny=True),
                     cb(3, BF16, 2048, 96),
                     cb(17, BF16, 64, 3, tiny=True),
                     cb(4, BF16, 64, 24, tiny=True),
@@ -396,6 +397,7 @@ class MoE:
     # Decode only. Bit 0 reads both existing gate planes for the latent
     # projection. Bit 1 rounds the result to nearest TF32 for expert W1.
     # Bit 2 carries scaled binary16 W2 partials over the TP exchange.
+    wide_shared = False
     routed_precision = int(os.getenv("NEMO_ROUTED_PRECISION", "0"))
     if routed_precision not in range(8):
         raise ValueError("NEMO_ROUTED_PRECISION must be in [0, 7]")
@@ -527,6 +529,7 @@ class MoE:
                     self.short_w1 if worker is shared else None,
                     staged if worker is shared else None,
                     self.routed_precision,
+                    self.wide_shared,
                 )
                 if ahead is not None and worker.role in ahead.roles:
                     ahead.consumer(worker, fragment[0])
@@ -580,6 +583,12 @@ class MoE:
                         kernel.defines = [*kernel.defines, ("NEMO_STRIPE_UNPACK", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
+                if (
+                    self.wide_shared
+                    and Path(kernel.kernel_source).name in ("worker.cpp", "traffic.cpp")
+                    and kernel.compile_time_args[0] == SHARED
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_WIDE_SHARED", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_ROW_ACTIVATION", "1")]
                 if (

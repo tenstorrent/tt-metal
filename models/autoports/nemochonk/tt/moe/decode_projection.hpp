@@ -15,4 +15,12 @@ constexpr bool split_projection = paired_latent;
 #endif
 constexpr uint32_t reader_tiles = split_projection ? 192 : 96;
 // FP32 in L1 unpacks as TF32 in SrcB with FP32 destination accumulation.
+// Only the on-chip 32-way shared FFN exchange changes width. Input,
+// returned TP partials and expansion retain their original page sizes.
+#ifdef NEMO_WIDE_SHARED
+static_assert(role == shared);
+constexpr uint32_t shared_bytes = 128;
+#else
+constexpr uint32_t shared_bytes = 64;
+#endif
 constexpr uint32_t latent_bytes = (NEMO_ROUTED_PRECISION & 2) ? 128 : 64;

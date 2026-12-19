@@ -3,12 +3,16 @@
 
 #include "api/compute/matmul.h"
 
-#if NEMO_ROUTED_PRECISION & 2
+#if (NEMO_ROUTED_PRECISION & 2) || defined(NEMO_WIDE_SHARED)
 #define NEMO_ROUND_SOURCES 1
 #include "../gdp/round_source.hpp"
 #endif
 
-inline void round_latent() {
+inline void round_projection() {
+#ifdef NEMO_WIDE_SHARED
+    // One live row in each tile, even for multi-user shared workers.
+    round_source<2>(0, true);
+#endif
 #if NEMO_ROUTED_PRECISION & 2
     if constexpr (role == latent) {
         // Upper faces hold every live row (M <= 8) of this projection.

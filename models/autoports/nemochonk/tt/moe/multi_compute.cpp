@@ -101,7 +101,7 @@ void reused() {
             gate_sigmoid();
         }
         if constexpr (x == 0) {
-            round_latent();
+            round_projection();
         }
         emit<out>();
     }
@@ -156,7 +156,7 @@ void kernel_main() {
             if constexpr (role == gate) {
                 gate_sigmoid();
             }
-            round_latent();
+            round_projection();
             emit<16>();
         }
         cb_pop_front(1, 96 - prefix);
@@ -171,7 +171,10 @@ void kernel_main() {
 #endif
     }
     if constexpr (role == shared) {
-#ifdef NEMO_SHARED_W1_BFP
+#ifdef NEMO_WIDE_SHARED
+        pack_reconfig_data_format(17);
+#endif
+#if defined(NEMO_SHARED_W1_BFP) || defined(NEMO_WIDE_SHARED)
         reconfig_data_format<SrcOrder::Reverse>(2, 3);
 #endif
         cb_wait_front(2, batch * 32);
@@ -224,6 +227,9 @@ void kernel_main() {
         cb_pop_front(4, tiles * 24);
 #endif
 #else
+#ifdef NEMO_WIDE_SHARED
+        reconfig_data_format<SrcOrder::Reverse>(4, 5);
+#endif
         cb_wait_front(4, batch * 24);
         for (uint32_t c = 0; c < 3; ++c) {
             reused<4, 5, 24, 18>();

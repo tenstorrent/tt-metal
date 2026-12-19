@@ -1,4 +1,4 @@
-Current item: Combine ordered candidate selection with projection overlap at long context | Started 2026-12-19T10:06:13Z | Next: Evaluate B1 projection replicas in full prompt traces | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
+Current item: Preserve ten fraction bits inside the shared decode expert | Started 2026-12-19T10:11:07Z | Next: Check B1 and multi-user activation transfers and GDP timing | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2324,3 +2324,17 @@ A dedicated report_sessions.py for the three supplementary tool continuations pl
 28204bcd46c 391 + 8 tests. Rechecking 1797673408 through the committed report_sessions.py returned 1 for the same three failures. 1797674562 (.0389 h) eight captured P811008 layers exact against single-reader selection. Relative to 1797652907, direct span +.336 µs/query and selector +.322 µs/query saved on all eight, shared −.015 and through +.298. Host lost 1.019 µs/query on all eight. Check full-window paired measurements and rolling projections before accepting. Estimated .16 h device.
 
 Enable the already tested ordered cutoff and fused selection together with skewed relay on the million path only by explicit option. Estimate .04 h integration plus .04 h for first paired device test. 1797674034 projects 2.11 s for ordering alone. Measure the effect of alternating projection workspaces in this configuration and check the combined outputs, ordered IDs and caches.
+
+#### 10:08–10:12 UTC • Shared expert activation precision
+
+76f6d64faf1 passed 391 + 8 host checks. Prompt replicas for the B1 staggered projection, 1797674703 (.0489 h), 11/11 tensors identical to 1797646190. T128/4096/32768 .049210/.424024/3.682255 s vs .046849/.419607/3.665403. GDP isolated +.63/+2.80/+20.53 ms. Other stages also slower, e.g. MoE +1.05/+4.86/+19.80. B1 .119 ms/step improvement would save 15.16 ms per 127 steps. Check actual HTTP gain.
+
+1797674880 .0303 h. GDP L2 direct8lead8 T4096 first control 3753.3 µs, advance combinations 3746.4/3739.7/3748.9, repeat 3760.1. Other control 3702.3/3694.3 and header change 3705.1. Peak gain 17 µs/layer, .54 ms over 32 layers if transferable, smaller than the spread between runs with different existing options. Leave the header change off. Keep the advance candidate for comparison with other GDP results.
+
+Optimistic CPU linear-only tool-control simulation, FP32 weights, nonlinearities, residuals and head. 10 fraction bits .001018/.005161, 99.22%. 15 fraction bits .000000098/.000000124 and 100%. Investigate the contribution of each activation type before combining changes. Estimate 1.15–2.15 h for seven-bit cuts in otherwise ten-bit arithmetic.
+
+reference/shared_format.py, .009 h CPU, .02 h design vs .05 h total estimate. 64 scored token positions from each of tool-control, tool-reply, stagger-0 and short. Local residual RMS on shared FFN, input/activation/partial with 7/7/7 fraction bits .08988%, 7/10/7 .06885%, 10/7/7 .08107%, 7/7/10 .07044%, 7/10/10 .04034%, all ten .01123%. All 112 layer/corpus combinations improved at each cut. Dense .13706%→.11126% with the middle cut alone. This isolates the rounded transfer and TP split, holding all other operations at FP32. It cannot predict end-to-end KL by itself.
+
+Decode --wide-shared, .04 h implementation vs .18 h including device check. Round live rows to ten fraction bits once and double on-chip payload only between the shared activation and W2. Increase 32 × 32 × 64 bytes per user and layer, injection floor 1.33 µs × B per step at 32 parallel sources and 32 B/cycle, unchanged DRAM. 256 host mock configurations, identical control descriptors, peak B16 shared worker buffers 735360 bytes, remaining 48384. Check live allocations and layer goldens before combining with routed changes.
+
+10:13 UTC. First CPU suite caught a sweep serialization mismatch. A false option emits --no-wide-shared, which the one-sided flag rejected (112 errors). Added the explicit negative form to the launcher before any board test, keeping the option off by default. .009 h test attempt.

@@ -243,6 +243,15 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.gdp_pack_round, mode)
             self.assertEqual(weight_environment(cfg)["NEMO_GDP_PACK_ROUND"], mode)
 
+    def test_shared_act(self):
+        from .launch import options, weight_environment
+        from .sweep import flags
+
+        for wide in (True, False):
+            cfg = options(flags(options(["--wide-shared"] if wide else [])))
+            self.assertEqual(cfg.wide_shared, wide)
+            self.assertEqual(weight_environment(cfg)["NEMO_WIDE_SHARED"], str(int(wide)))
+
     def test_gdp_wide_gate(self):
         from .launch import weight_environment
 

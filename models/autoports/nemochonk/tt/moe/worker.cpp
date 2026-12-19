@@ -128,7 +128,7 @@ void kernel_main() {
             if constexpr (role == gate) {
                 gate_sigmoid();
             }
-            round_latent();
+            round_projection();
             emit<16>();
             cb_pop_front(0, cols);
 #ifdef NEMO_PRIOR_INPUT
@@ -138,7 +138,10 @@ void kernel_main() {
         return;
 #endif
         if constexpr (role == shared) {
-#ifdef NEMO_SHARED_W1_BFP
+#ifdef NEMO_WIDE_SHARED
+            pack_reconfig_data_format(17);
+#endif
+#if defined(NEMO_SHARED_W1_BFP) || defined(NEMO_WIDE_SHARED)
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
 #endif
             matmul_init(2, 3);
@@ -149,6 +152,10 @@ void kernel_main() {
                 emit<17>();
             }
             cb_pop_front(2, 32);
+#ifdef NEMO_WIDE_SHARED
+            reconfig_data_format<SrcOrder::Reverse>(4, 5);
+            matmul_init(4, 5);
+#endif
             cb_wait_front(4, 24);
             for (uint32_t c = 0; c < 3; ++c) {
                 tile_regs_acquire();

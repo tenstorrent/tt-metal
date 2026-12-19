@@ -55,6 +55,7 @@ class Group:
         up = role in (GATE, EXPERT)
         pair = role == LATENT and bool(layer.routed_precision & 1)
         wide = bool(layer.routed_precision & 2)
+        wide_shared = role == SHARED and layer.wide_shared
         rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         row_xy = b.rows[:rows]
         parallel = self.shortcut is not None
@@ -229,6 +230,7 @@ class Group:
                 + ([("NEMO_STEADY_UP", str(layer.steady_up))] if up and layer.steady_up and name == "compute" else [])
                 + ([("NEMO_PUBLISH", str(publish))] if publish and name in ("compute", "traffic") else [])
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
+                + ([("NEMO_WIDE_SHARED", "1")] if wide_shared and name in ("traffic", "compute") else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (
                     [("NEMO_SHARE_SCALE", str(layer.share_scale))]
@@ -338,7 +340,7 @@ class Group:
                     vec(0, rows * columns),
                     (
                         cb(16, ttnn.float32, 128, rows, tiny=True)
-                        if role == GATE or (role == LATENT and wide)
+                        if role == GATE or (role == LATENT and wide) or wide_shared
                         else vec(16, rows)
                     ),
                 ]
@@ -352,7 +354,7 @@ class Group:
             cbs.extend(
                 [
                     cb(1, layout.BFP, 1088, 96) if native else cb(1, BF16, 2048, 96),
-                    vec(2, rows * 32),
+                    cb(2, ttnn.float32, 128, rows * 32, tiny=True) if wide_shared else vec(2, rows * 32),
                     cb(3, BF16, 2048, 32 * down_depth),
                     cb(4, BF16, 512, rows // 8 * 24, tiny=True, rows=8) if tile_out else vec(4, rows * 24),
                     cb(5, BF16, 2048, 72 if tile_out else 24),

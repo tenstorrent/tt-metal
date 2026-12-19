@@ -41,6 +41,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--wide-shared", action="store_true")
     p.add_argument("--routed-precision", type=int, choices=range(8), default=0)
     p.add_argument(
         "--gate-fraction",
@@ -245,6 +246,7 @@ def main():
         p.error("--gate-fraction requires gate correction")
     if a.routed_precision and not (a.gate_fraction == 3 and a.dual and a.precise and a.correction):
         p.error("--routed-precision requires split experts and a corrected three-bit gate")
+    MoE.wide_shared = a.wide_shared
     MoE.routed_precision = a.routed_precision
     MoE.gate_fraction = a.gate_fraction
     MoE.gate_accumulators = a.gate_accumulators

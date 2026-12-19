@@ -271,8 +271,8 @@ void kernel_main() {
         cb_wait_front(16, batch);
         tape.mark(2);
         for (uint32_t i = 0; i < 32; ++i) {
-            auto dst = addr(get_arg_val<uint32_t>(peer_arg + i), get_write_ptr(2) + slot * 64 * batch);
-            noc_async_write(get_read_ptr(16), dst, 64 * batch);
+            auto dst = addr(get_arg_val<uint32_t>(peer_arg + i), get_write_ptr(2) + slot * shared_bytes * batch);
+            noc_async_write(get_read_ptr(16), dst, shared_bytes * batch);
         }
         noc_async_write_barrier();
         cb_pop_front(16, batch);

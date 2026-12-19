@@ -79,7 +79,10 @@ void kernel_main() {
         tape.mark(2);
         for (uint32_t i = 0; i < 32; ++i) {
             auto xy = get_arg_val<uint32_t>(9 + i);
-            noc_async_write(get_read_ptr(16), get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(2) + slot * 64), 64);
+            noc_async_write(
+                get_read_ptr(16),
+                get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(2) + slot * shared_bytes),
+                shared_bytes);
         }
         noc_async_write_barrier();
         cb_pop_front(16, 1);
