@@ -50,7 +50,7 @@ void kernel_main() {
 #ifdef INK_HALF_QKV
     // CB20 contains the same raw 16-bit words as the replicated path.
     // Switch formats only after all controller products have retired.
-    ink::attn::half_inputs();
+    ink::attn::half_inputs<false>();
 #endif
     bool init_masks = true;
 #elif defined(INK_ROW_BLOCK)

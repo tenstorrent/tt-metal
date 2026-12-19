@@ -221,6 +221,19 @@ VARIANTS = (
 )
 
 
+def signed_scaled_front(variant):
+    """A shared full-tile FP16 projection bank usable on both sides of a cache transition."""
+    return {
+        "INK_HALF_QKV",
+        "INK_SIX_QKV",
+        "INK_QKV_SIGNS",
+        "INK_LANE_QKV",
+        "INK_LOCAL_QKV",
+        "INK_LOW_QKV",
+        "INK_STRIPE",
+    }.issubset(variant) and not {"INK_LIGHT_LATE", "INK_HALF_MLP"}.intersection(variant)
+
+
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
@@ -234,11 +247,10 @@ def schedule(variant, rows):
             raise ValueError("Signed QKV requires lane partials across all visits")
     if "INK_HALF_WO" in variant:
         required = {"INK_LOCAL_WO", "INKLING_LOW_WO", "INK_FLOAT_ATTN", "INK_PAIR_ALL"}
-        if not required.issubset(variant) or {
-            "INK_TINY_HEADS",
-            "INK_WO_MASK_PIPE",
-            "INK_LIGHT_LATE",
-        }.intersection(variant):
+        conflicts = {"INK_WO_MASK_PIPE", "INK_LIGHT_LATE"}
+        if not signed_scaled_front(variant):
+            conflicts.add("INK_TINY_HEADS")
+        if not required.issubset(variant) or conflicts.intersection(variant):
             raise ValueError("Scaled WO needs paired attention and ordinary local masks")
     if "INK_HALF_MLP" in variant:
         required = {
@@ -377,9 +389,13 @@ def paired_visits(variant):
         raise ValueError("The matrix row MOP requires 32 by 32 tiles")
     if "INK_TINY_HEADS" in variant:
         required = {"INK_HEAD_PLANES", "INK_FLOAT_ATTN", "INK_FLOAT_RING", "INKLING_LOW_GATE", "INKLING_LOW_WO"}
-        conflicts = {"INK_HALF_QKV", "INK_HALF_WO", "INK_HALF_MLP"}
+        conflicts = {"INK_HALF_MLP"}
+        if not signed_scaled_front(variant):
+            conflicts.update(("INK_HALF_QKV", "INK_HALF_WO"))
+        elif "INK_HALF_WO" in variant and not {"INK_LOCAL_WO", "INK_PAIR_ALL"}.issubset(variant):
+            raise ValueError("Small heads with scaled output require all paired visits and local WO")
         if not selected or not required.issubset(variant) or conflicts.intersection(variant):
-            raise ValueError("Small attention operands require paired attention and ordinary projection formats")
+            raise ValueError("Small attention operands require paired attention and compatible full-tile projections")
         if selected[0] != 48 and not {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_BYTE_KV"}.intersection(variant):
             raise ValueError("Small attention operands must be disabled with unpaired KV pages")
     elif "INK_HEAD_CACHE" in variant or "INK_DENSE_HEADS" in variant:
@@ -387,7 +403,10 @@ def paired_visits(variant):
     if "INK_MIXED_CACHE" in variant:
         if selected not in ([30], [36], [42]) or "INK_BYTE_KV" not in variant:
             raise ValueError("Mixed cache needs five to seven paired banks and byte corrections")
-        if {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_HALF_QKV"}.intersection(variant):
+        conflicts = {"INK_LIGHT_LATE", "INK_LIGHT_POST"}
+        if not signed_scaled_front(variant):
+            conflicts.add("INK_HALF_QKV")
+        if conflicts.intersection(variant):
             raise ValueError("Mixed cache selects its own signed late schedule")
     return selected[0] if selected else 0
 
@@ -426,10 +445,11 @@ def visit_schedule(variant, visit):
         needed = {"INK_QKV_SIGNS", "INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
         conflicts = {"INK_LIGHT_LATE", "INK_HALF_WO", "INK_HALF_MLP", "INK_BYTE_KV"}
         if not needed.issubset(variant) or conflicts.intersection(variant):
-            raise ValueError("A signed split needs four BF16 lane sums and ordinary dense and expert operands")
+            raise ValueError("A signed split needs four lane sums and ordinary dense and expert operands")
     n = paired_visits(variant)
-    if not 0 < n < 48 or "INK_HALF_QKV" in variant:
-        raise ValueError("A split needs an interior boundary and shared BF16 weight storage")
+    use_shared_half = retain and signed_scaled_front(variant)
+    if not 0 < n < 48 or ("INK_HALF_QKV" in variant and not use_shared_half):
+        raise ValueError("A split needs an interior boundary and a compatible shared QKV weight bank")
     if visit < n:
         return variant
     drop = {

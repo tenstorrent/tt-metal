@@ -74,7 +74,7 @@ inline void folded_projection(unsigned active) {
     matmul_block_init(S, W);
 #ifdef INK_HALF_WO
     if constexpr (K == 24) {
-        attn::half_inputs();
+        attn::half_inputs<false>();
     }
 #endif
     tile_regs_acquire();

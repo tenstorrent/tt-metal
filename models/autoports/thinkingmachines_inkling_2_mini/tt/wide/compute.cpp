@@ -72,7 +72,7 @@ void kernel_main() {
         reconfig_data_format<SrcOrder::Reverse>(0, 60);
         matmul_block_init(0, 60);
 #ifdef INK_HALF_QKV
-        ink::attn::half_inputs();
+        ink::attn::half_inputs<false>();
 #endif
 #elif defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV) && !defined(INK_QKV_PLANES)
         matmul_block_init<true>(0, 1, 0, 1, 2, 72);

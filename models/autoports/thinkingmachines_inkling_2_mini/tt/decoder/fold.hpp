@@ -208,7 +208,7 @@ inline void folded_product() {
     reconfig_data_format<SrcOrder::Reverse>(0, 48);
     matmul_block_init(0, 48);
 #ifdef INK_HALF_QKV
-    attn::half_inputs();
+    attn::half_inputs<false>();
 #endif
     tile_regs_acquire();
     for (unsigned k = 0; k < 72; k += 24) {

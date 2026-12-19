@@ -109,7 +109,7 @@ inline void local_projection([[maybe_unused]] bool initialize = true, unsigned f
     matmul_block_init<blocked || Pair>(X, S, 0, Pair ? 2 : blocked ? 4 : 1, 1, 1);
 #ifdef INK_HALF_WO
     if constexpr (X == 3 && K == 24) {
-        attn::half_inputs();
+        attn::half_inputs<false>();
     }
 #endif
     tile_regs_acquire();

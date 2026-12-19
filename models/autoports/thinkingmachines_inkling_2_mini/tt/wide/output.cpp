@@ -91,7 +91,7 @@ void kernel_main() {
     matmul_block_init(0, 60);
 #endif
 #ifdef INK_HALF_WO
-    ink::attn::half_inputs();
+    ink::attn::half_inputs<false>();
 #endif
 #endif
     for (unsigned start = 0; start < blocks; start += wave) {

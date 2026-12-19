@@ -120,6 +120,38 @@ class TestPairedCache(unittest.TestCase):
             self.assertEqual(paired_visits(s), 24)
             self.assertEqual(set(s).intersection(small), set(small) if v < 24 else set())
 
+    def test_full_tile_projections_around_small_heads(self):
+        front = (
+            "INK_HALF_QKV",
+            "INK_SIX_QKV",
+            "INK_QKV_SIGNS",
+            "INK_LANE_QKV",
+            "INK_LOCAL_QKV",
+            "INK_LOW_QKV",
+            "INK_STRIPE",
+        )
+        heads = ("INK_TINY_HEADS", "INK_HEAD_CACHE", "INK_DENSE_HEADS", "INK_HEAD_PLANES", "INK_FLOAT_ATTN")
+        fixed = self.base + ("INK_FLOAT_RING", "INKLING_LOW_GATE", "INKLING_LOW_WO")
+        split = fixed + ("INK_PAIR_FOUR", "INK_LIGHT_POST")
+        for choice in (("INK_HALF_WO",), ()):
+            opts = fixed + ("INK_PAIR_ALL", "INK_LOCAL_WO") + choice + front + heads
+            self.assertEqual(paired_visits(schedule(opts, 1)), 48)
+        for flags in (
+            split,
+            fixed + ("INK_PAIR_SIX", "INK_MIXED_CACHE", "INK_BYTE_KV"),
+        ):
+            for visit in range(48):
+                variant = visit_schedule(flags + front + heads, visit)
+                self.assertTrue(set(front).issubset(variant))
+                self.assertEqual("INK_TINY_HEADS" in variant, visit < paired_visits(flags + front + heads))
+                self.assertEqual(cache_planes(variant, visit), cache_planes(flags + front + heads, visit))
+        for key in front[1:]:
+            with self.assertRaises(ValueError):
+                visit_schedule(split + tuple(k for k in front if k != key) + heads, 47)
+        for key in ("INK_HALF_MLP", "INK_HALF_WO", "INK_TYPED_PLANES", "INK_LIGHT_LATE"):
+            with self.assertRaises(ValueError):
+                visit_schedule(split + front + heads + (key,), 18)
+
     def test_correction_window(self):
         flags = self.base + (
             "INK_PAIR_ALL",
