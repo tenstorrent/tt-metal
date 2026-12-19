@@ -1,4 +1,4 @@
-Current item: reconcile SWE-10 timing and verifier outcomes | started 2026-12-19 13:39:22 UTC | next: review the remaining SWE trajectories in batches | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: audit SWE tasks 11 to 20 and monitor four-worker throughput | started 2026-12-19 13:46:42 UTC | next: review 512K FP32 completion and the next SWE block | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,33 +111,33 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 13:39:22 UTC
+## Run cost at 2026-12-19 14:47:45 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,353.2478 API-equivalent · 2,554,246,219 tokens
+$1,354.2726 API-equivalent · 2,555,758,667 tokens
 
-22.2811 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+23.4208 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2540094557 | 2520606207 | 0 | 4694770 | 2544789327 | 1351.9401 | 97.1864 |
+| gpt-6.3-astra | 2541601352 | 2522087217 | 0 | 4700423 | 2546301775 | 1352.9649 | 104.5858 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
+| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1080741934 | 1072878721 | 0 | 1819298 | 1082561232 | 564.8291 | 22.2811 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 530993430 | 526714424 | 0 | 1036201 | 532029631 | 286.3659 | 20.2552 |
+| main | 1082069761 | 1074184105 | 0 | 1824643 | 1083894404 | 565.7446 | 23.4208 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 530993430 | 526714424 | 0 | 1036201 | 532029631 | 286.3659 | 23.4123 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 558155422 | 553626598 | 0 | 1104040 | 559259462 | 301.8428 | 20.1231 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 558334390 | 553802224 | 0 | 1104348 | 559438738 | 301.9521 | 23.2258 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.0836 |
-| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
+| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -592,8 +592,10 @@ $1,353.2478 API-equivalent · 2,554,246,219 tokens
 | finish Terminal-Bench and queue the selected SWE-100 setup | 1494018 | 1488866 | 0 | 1355 | 1495373 | 0.5976 | 0.0882 |
 | verify API cases before SWE-100 on 70c002d4a37 | 2841097 | 2678305 | 0 | 4631 | 2845728 | 2.5589 | 0.1916 |
 | audit SWE-100 first ten and bound the next B1 decode improvements | 26642924 | 26332960 | 0 | 70849 | 26713773 | 15.5685 | 0.5708 |
-| audit long trials and stage the next exact single-user probes | 1230950 | 1190838 | 0 | 5712 | 1236662 | 0.7921 | 1.6659 |
-| Total (elapsed) | 2549499792 | 2529796711 | 0 | 4746427 | 2554246219 | 1353.2478 | 22.2811 |
+| audit long trials and stage the next exact single-user probes | 1230950 | 1190838 | 0 | 5712 | 1236662 | 0.7921 | 1.6660 |
+| reconcile SWE-10 timing and verifier outcomes | 644574 | 631788 | 0 | 3060 | 647634 | 0.4774 | 0.1219 |
+| audit SWE tasks 11 to 20 and monitor four-worker throughput | 862221 | 849222 | 0 | 2593 | 864814 | 0.5474 | 1.0177 |
+| Total (elapsed) | 2551006587 | 2531277721 | 0 | 4752080 | 2555758667 | 1354.2726 | 23.4208 |
 
 <!-- /measured-costs -->
 
@@ -2538,3 +2540,11 @@ The fresh SWE worker passed all 22 TTI cases on the same 70c002d4a37, 439.54 s. 
 - Both proposals are isolated offline pending a free device slot. Enable neither in the worker running the long evaluation. Verify the predicted gain and exactness after release measurements. Estimate .07 h code review and .15 h first device probes.
 
 **Eight complete.** Six raw and six audited passes so far. Verifiers accepted two after agent timeouts. One of these (django-15563) includes HTTP 200 with an incomplete stream, TimeoutError after 968.88 s, no final usage. Keep proxy totals incomplete. django-13346 repaired both target tests but broke an existing ordering and grouping test after reading upstream code. django-14034 failed its required-attributes test. For the passing cases, a second pass through all site-packages and /opt hits found environment listings and use of the testbed interpreter. Local git show retrieved earlier changes. No solution retrieved.
+
+#### First ten SWE tasks
+
+The first ten finished in 8,450.60 s with two workers. No missing or unscored trials. Raw 8/10 (Wilson 95% 49.02–94.33%). Audited **6/10** (31.27–83.18%). Both Sphinx successes used upstream fixes. Sphinx-9229 read patch 4ceedc10 and the 4.2.0 autodoc method it edited. Sphinx-9281 extracted the matching enum implementation from 4.2.0 util/inspect.py before editing the same branch. Both count against the audited score. Three timed out, including two with valid verifier passes. In addition to django-15563, matplotlib-22865 had an incomplete stream. Across 850 calls, known output 448,230, known input 50,573,157 including 50,035,200 cached. Observed output per wall second 53.04, inclusive of Harbor and verification.
+
+The checkpoint lay in a 49.37 s gap between worker forwards (23.095 s after the previous forward, 26.279 s before the next). Cumulative steps/prefill tokens 8,660/3,485 to 265,559/541,912. This covers 256,899 decode steps, 450,048 active rows, 725.24 s in 896 prefill forwards, 8,405.15 s worker span. B1/B2/B4 counts 64,594/191,461/844. Even at two workers, a generation can overlap its successor after a timeout. The predeclared 6,600 s threshold for switching to four workers was crossed. The other 90 started with four on the same model and recipe.
+
+At 17 completed and 14 raw passes, 12 solves survived review. astropy-13977 failed eight required and four existing ufunc fallback tests. No additional reply flags. With the first hours of four-worker service available for offline analysis, recheck whether the remaining folded expert passes can save 1.2 s at 32K or 12 ms at 128 (.2 agent hours estimate, up to 1.5 h prototype). Also review the remaining four-position accuracy gap for missed sources of error (.25 h and up to 1 h). Preserve the validation data and release settings.
