@@ -39,7 +39,12 @@ constexpr bool EXP_APPROX = true;  // P = exp(S - m) only; the reducer and corr 
 constexpr bool EXP_APPROX = false;
 #endif
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
-constexpr uint32_t CGRP = get_compile_time_arg_val(CT_CGRP);  // chunks per online-softmax step (S, P in one acquire)
+constexpr uint32_t CGRP = get_compile_time_arg_val(CT_CGRP);
+#ifndef ATTN_ABL
+#define ATTN_ABL 0
+#endif
+// timing ablations only (wrong results): 1 no O rescale, 2 no exp in P, 4 no PV matmuls, 8 no QK matmuls
+constexpr uint32_t ABL = ATTN_ABL;  // chunks per online-softmax step (S, P in one acquire)
 static_assert(CGRP >= 1 && CGRP * KB <= DG, "a group's S / P tiles fit one dest acquire");
 constexpr bool OF32 = get_compile_time_arg_val(CT_OF32) == 1;  // partial rows / stack in fp32
 
@@ -289,7 +294,7 @@ void chunk_phase(uint32_t np) {
             matmul_init(CB_Q, CB_K, 1);
             acq();
             for (uint32_t j = 0; j < KBe; ++j) {
-                for (uint32_t dt = 0; dt < HDT; ++dt) {
+                for (uint32_t dt = 0; dt < ((ABL & 8) ? 1 : HDT); ++dt) {
                     matmul_tiles(CB_Q, CB_K, dt, j * HDT + dt, j);
                 }
             }
@@ -345,7 +350,9 @@ void chunk_phase(uint32_t np) {
             acq();
             for (uint32_t j = 0; j < KBe; ++j) {
                 sub_tiles_bcast_cols(CB_S, m_cur, j, 0, j);
-                exp_tile<EXP_APPROX>(j, VectorMode::R);
+                if constexpr (!(ABL & 2)) {
+                    exp_tile<EXP_APPROX>(j, VectorMode::R);
+                }
             }
             rel_pack(KBe, CB_P);
             cb_push_back(CB_P, KBg);
@@ -405,7 +412,7 @@ void chunk_phase(uint32_t np) {
                     pack_reconfig_data_format(CB_FIN);
                 }
                 acq();
-                if (!first) {
+                if (!first && !(ABL & 1)) {
                     reconfig_data_format(o_prev, CB_CORR);
                     mul_bcast_cols_init(o_prev, CB_CORR);
                     for (uint32_t d = 0; d < DG; ++d) {
@@ -415,7 +422,7 @@ void chunk_phase(uint32_t np) {
                 reconfig_data_format(CB_V, CB_P);
                 matmul_init(CB_P, CB_V, 0);
                 for (uint32_t d = 0; d < DG; ++d) {
-                    for (uint32_t j = 0; j < KBe; ++j) {
+                    for (uint32_t j = 0; j < ((ABL & 4) ? 1 : KBe); ++j) {
                         matmul_tiles(CB_P, CB_V, j, j * HDT + d0 + d, d);
                     }
                 }

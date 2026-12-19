@@ -647,6 +647,8 @@ class AttnStage:
                 defines.append(("ATTN_EXP_APPROX", "1"))
             if os.environ.get("ATTN_ABLATE_MATH") == "1":
                 defines.append(("ATTN_ABLATE_MATH", "1"))
+            if os.environ.get("ATTN_ABL"):  # timing ablations (attn_compute.cpp ABL bits)
+                defines.append(("ATTN_ABL", os.environ["ATTN_ABL"]))
             # Each kernel's runtime args and binary go into the 69 KB kernel config ring of every core. When one layer
             # program's config (largest kernel group: H cores) gets too close to the ring size, the trace cannot
             # write the next program's config while this one runs, and every layer boundary stalls ~37 us (b1 decode
