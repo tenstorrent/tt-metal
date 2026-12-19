@@ -1,4 +1,4 @@
-Current item: compare two-pass single-row QKV with lane-grouped wide sums | started 2026-12-19 00:12:29 UTC | next: evaluate minimum-cost precision fixing the first SWE divergence | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: trace the signed SWE margin at visit 10 position 149 | started 2026-12-19 00:15:32 UTC | next: check the multi-wave router and measure compression headroom | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 336 completed jobs through 2026-12-18 23:58:27 UTC. Total 7.7356 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 342 completed jobs through 2026-12-19 00:13:28 UTC. Total 7.9565 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 23:58:34 UTC
+## Run cost at 2026-12-19 00:15:33 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$765.1441 API-equivalent · 1,428,079,778 tokens
+$793.7855 API-equivalent · 1,481,481,202 tokens
 
-8.6010 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.8839 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1418998541 | 1407703829 | 0 | 2761064 | 1421759605 | 763.8818 | 41.5776 |
+| gpt-6.3-astra | 1472289451 | 1460612570 | 0 | 2871578 | 1475161029 | 792.5232 | 42.9947 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
+| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 570998226 | 566350065 | 0 | 1029218 | 572027444 | 304.8940 | 8.6010 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 317822575 | 315305002 | 0 | 625099 | 318447674 | 171.2665 | 8.5905 |
+| main | 593884696 | 589116363 | 0 | 1062587 | 594947283 | 316.2967 | 8.8839 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 330137009 | 327531304 | 0 | 656695 | 330793704 | 178.1260 | 8.8729 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 291119898 | 288834433 | 0 | 619465 | 291739363 | 158.5961 | 8.4059 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 304315980 | 301965605 | 0 | 642619 | 304958599 | 165.2940 | 8.6892 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 125213977 | 124217120 | 0 | 295826 | 125509803 | 69.4947 | 4.4284 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.5829 |
-| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 130107901 | 129002089 | 0 | 318221 | 130426122 | 73.1762 | 4.7157 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.8640 |
+| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -276,8 +276,15 @@ $765.1441 API-equivalent · 1,428,079,778 tokens
 | parallelize the sixteen independent router sums | 11650152 | 11608020 | 0 | 14862 | 11665014 | 5.5747 | 0.0291 |
 | profile the local masked decoder with 786432-token capacity | 15612492 | 15384829 | 0 | 26455 | 15638947 | 9.0334 | 0.1132 |
 | measure the precision boundary for a 1M pool | 3903179 | 3852927 | 0 | 11513 | 3914692 | 2.4037 | 0.0311 |
-| cancel the directional error in TP projection and expert sums | 8545071 | 8476370 | 0 | 20854 | 8565925 | 4.7743 | 0.0470 |
-| Total (elapsed) | 1425282407 | 1413845122 | 0 | 2797371 | 1428079778 | 765.1441 | 8.6010 |
+| cancel the directional error in TP projection and expert sums | 12322535 | 12187501 | 0 | 27474 | 12350009 | 7.0542 | 0.0667 |
+| improve QKV accuracy with a shorter leading term | 6138713 | 6086012 | 0 | 13481 | 6152194 | 3.3953 | 0.0429 |
+| separate expert partials from router transfers | 3757666 | 3732410 | 0 | 8342 | 3766008 | 2.0287 | 0.0272 |
+| test parallel lane sums in spare decode rows | 4607628 | 4579153 | 0 | 8842 | 4616470 | 2.4131 | 0.0346 |
+| profile the local masks and prepare the 32K sign comparison | 4200663 | 4170845 | 0 | 8808 | 4209471 | 2.2592 | 0.0216 |
+| assess precision by visit and routing over the full prefix | 5702873 | 5666163 | 0 | 10406 | 5713279 | 2.9764 | 0.0268 |
+| test matching expert arithmetic with sparse weight masks above one row | 10081024 | 10014606 | 0 | 28618 | 10109642 | 5.6819 | 0.0592 |
+| compare two-pass single-row QKV with lane-grouped wide sums | 15024879 | 14948421 | 0 | 25397 | 15050276 | 7.6069 | 0.0509 |
+| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
 
 <!-- /measured-costs -->
 
@@ -2862,3 +2869,9 @@ At 17392143b38 (.0353 device h) the first 24 high visits followed by the lower-c
 The eight-term isolated comparison is queued. Independently try a four-way alternative on the full graph. In the full schedule eight separate terms per high and low row would require 16 full-tile accumulators where there are only eight. Use four accumulators per term in wide and in B16 and intermediate batches. In B1, generate two complementary input matrices with one nonzero per group of eight in each of four rows on each face. Store one in the usual input, the other in the 72-tile bank that received activations. Expand the compact stripes in reverse order to preserve unread inputs and hold both reservations until their last use. Each original weight tile is used twice. Per worker, the matrix floor is now 144 × 64 cycles, 6.83 µs vs 27.31. The 20.16 µs weight bandwidth bound still dominates. The useful bound is the 2.61 ms gap from the integrated QKV clocks, without additional DRAM traffic or L1 storage. Estimate .10 h development and .05 device h. Test all logits against the wide lane grouping and measure the effect on expert sets and comparisons with FP32.
 
 All six offline device compilations passed with folding, paired attention, local WO, local control, binary16 operands and signed TP.
+
+#### First signed result
+
+At b5544ebef7e (.0332 device h), 72 of 27792 short expert sets differed from FP32 starting at (26,293), mean KL .00012066, p95 .00002536, top-1 100% on 553 positions. Prompt .88590 s for 579, step 21.9228/132.142 ms for B1/B16 at 512. On the SWE prompt, 6753 of 51168 sets changed. It retained the original expert at (9,300) but diverged at (10,149), two experts 108 and 57 separated by 1.01328 millionths in FP32. This is a larger error overall, mean .140044, p95 .539285 and 90.62% top-1. Prompt 1.47685 s for 1066 and steps 22.0039/141.326 ms at 1024. Wide, single and grouped traces agreed exactly with one another. Retain as a diagnostic while locating the numerical error. The scale of independent noise corresponding to one boundary width at the first two flips was 9.281 and 8.067 ppm respectively.
+
+Estimate .05 h analysis, .025 h CPU and .03 h board for a second propagation test. Use the same FP32 derivatives and saved intermediates, undoing the rank sign on host copies only for the product check. Estimate what further input precision could save. In parallel, the distributed controller and QKV schedule at abef0906147 took .0199 device h, all 24 comparisons exact. At 2048 tokens on visits 18 and 23, front fell 18.91/19.27 to 6.80/7.00 ms, MLP mixing from 4.32/4.30 to 1.38/1.37 ms. Forecast 5.8 seconds saved at 32K from the 24 controller visits alone.

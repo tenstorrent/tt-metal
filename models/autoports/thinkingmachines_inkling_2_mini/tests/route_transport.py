@@ -15,6 +15,7 @@ from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.controller.planes import configure as dense
 from ..tt.decoder.graph import Backbone, cache_pages
+from ..tt.decoder.planes import split_qkv
 from ..tt.decoder.variants import VARIANTS, schedule, worker_l1_bytes
 from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS
 from ..tt.moe.planes import configure as routers
@@ -43,9 +44,11 @@ def run(mesh, args):
     embed = rms(ckpt.raw("embed.weight")[ids].float(), ckpt.config["rms_norm_eps"], ckpt.tensor("embed_norm.weight"))
     weight = ckpt.tensor(f"layers.{target}.mlp.gate.weight")
     bias = ckpt.tensor(f"layers.{target}.mlp.gate.bias")
-    net = Backbone(mesh, ckpt, scaled=True, direct=True, paired=True)
+    signs = "INK_TP_SIGNS" in args.variant
+    net = Backbone(mesh, ckpt, scaled=True, direct=True, paired=True, signs=signs)
+    split_qkv(net, ckpt, 1, full_depth=True, half="INK_HALF_QKV" in args.variant)
     routers(net, ckpt, 8)
-    dense(net, ckpt, 8)
+    dense(net, ckpt, 1 if "INK_LOCAL_WO" in args.variant else 8)
     chunks = (n + 127) // 128
     table = (
         torch.randperm(GROUPS * chunks, generator=torch.Generator().manual_seed(1)).int().add_(1).view(GROUPS, chunks)
@@ -79,6 +82,11 @@ def run(mesh, args):
         def gather(t):
             copies = [ttnn.to_torch(r).float()[:n].clone() for r in ttnn.get_device_tensors(t)]
             assert len(copies) == 4 and all(torch.isfinite(a).all() for a in copies)
+            if signs and name in ("project", "experts"):
+                # Undo the odd-rank sign before the offline TP tree.
+                # Only copies on the host are modified.
+                for t_rank in copies[1::2]:
+                    t_rank.neg_()
             return torch.stack(copies)
 
         torch.save([gather(t) for t in tensors], args.details / f"{v:02d}_{name}.pt")
