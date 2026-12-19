@@ -23,7 +23,7 @@ import ttnn
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 W_DTYPES = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}
-ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3}
+ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3, "relu2": 0}  # (relu2: LAB, FLAT_NONGATED=1)
 KBLK = 8  # K tiles per gate/up weight block (the plan's kblk)
 
 
@@ -37,6 +37,8 @@ def act_ref(g, u, act="silu"):
         return (u.clamp(-7.0, 7.0) + 1) * g * torch.sigmoid(1.702 * g)
     if act == "situ":  # Kimi K3: beta 4 (gate), 25 (up)
         return 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+    if act == "relu2":  # LAB, non-gated (Mistral 5, Ergo): the gate is ignored
+        return torch.relu(u).square()
     if act == "clamped_silu":  # DeepSeek V4: limit 10
         return F.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)
     raise ValueError(act)
@@ -90,6 +92,9 @@ def flat_weight_regions(W_l, lay):
                         blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, 32, 32))
                         continue
                     cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
+                    if lay.get("nongated"):  # LAB: [KBLK x NP] up tiles a block, no gate
+                        blocks.append(torch.stack([Wu_t[ks, c_] for c_ in cols], dim=1).reshape(-1, 32, 32))
+                        continue
                     blocks.append(
                         torch.stack([w_[ks, c_] for c_ in cols for w_ in (Wg_t, Wu_t)], dim=1).reshape(-1, 32, 32)
                     )

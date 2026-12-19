@@ -92,6 +92,9 @@ struct FlatRoutedExpertPlan {
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
+    // LAB (Mistral 5 / Ergo, FLAT_NONGATED=1): non-gated experts h = relu(x Wu)^2. gate_up_pairs_per_core is then the
+    // up tiles a core (gate_up_weight_tiles_per_row = h_tiles_per_core = it, column_groups = It / it)
+    bool nongated = false;
     // 16-column units (half_width_gate_up; gate_up_pairs_per_core is then 0): a core's gate/up block is
     // units_per_core weight tiles a row ([gate | up] of units cg units_per_core ..), its h a run of h_tiles_per_core h
     // tiles from K tile cg units_per_core / 2, the first / last one half its own when cg units_per_core /

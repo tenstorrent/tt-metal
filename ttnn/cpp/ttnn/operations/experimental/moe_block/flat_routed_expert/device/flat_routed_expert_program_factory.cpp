@@ -392,6 +392,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["h_gather_sem_2"] = GATH2;
     options["go_sem"] = GO;
     options["half_width_gate_up"] = p.half_width_gate_up ? 1 : 0;
+    options["nongated"] = p.nongated ? 1 : 0;
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
     options["row_tiles_per_pass"] = RP;

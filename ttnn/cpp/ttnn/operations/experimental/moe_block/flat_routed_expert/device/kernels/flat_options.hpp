@@ -115,6 +115,8 @@ constexpr uint32_t h_gather_sem_2 = get_named_compile_time_arg_val("h_gather_sem
 constexpr uint32_t go_sem = get_named_compile_time_arg_val("go_sem");
 // gate/up weights interleaved at 16 columns (half tiles) instead of 32: the activation works on faces (glu_faces.hpp)
 constexpr bool half_width_gate_up = get_named_compile_time_arg_val("half_width_gate_up") != 0;
+// LAB: non-gated experts, h = relu(x Wu)^2 (gate_up_tile_pairs is then the up tiles of a core)
+constexpr bool nongated = get_named_compile_time_arg_val("nongated") != 0;
 // 16-column units a gate/up core computes per row (0: whole gate/up tile pairs, 2 x NP tiles a row)
 constexpr uint32_t gate_up_units = get_named_compile_time_arg_val("gate_up_units");
 // h tiles a gate/up core produces per row with 16-column units

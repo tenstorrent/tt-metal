@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -415,22 +416,25 @@ FlatRoutedExpertPlan make_plan(
     // (I 3072): 64 x 3 units; V4.1-Flash (I 2304): 48 x 3 units (64 cores would leave the slowest with 3 as well);
     // I 640: 40 x 1 unit
     bool found = false;
-    const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
+    const char* ng_env = std::getenv("FLAT_NONGATED");
+    const bool ng = ng_env != nullptr && ng_env[0] == '1';  // LAB: up tiles only (It a K row)
+    const uint32_t tiles = ng ? p.intermediate_tiles : 2 * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
     for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
          ++per) {
         if (tiles % per != 0 || (tiles / per) % slots != 0) {
             continue;
         }
-        const uint32_t np = per / 2;
+        const uint32_t np = ng ? per : per / 2;
         const bool pairs_ok =
-            per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
+            ng ? (p.intermediate_tiles % per == 0 && (p.intermediate_tiles / per) % slots == 0)
+               : (per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0);
         // whole pairs where DST holds a row of them, else 16-column units (a width of 3 / 4 pairs: a full-sync DST)
         const uint32_t k_blocks = p.hidden_tiles / kKBlk;
         for (float ring_experts : kGateUpRingExperts) {
             const uint32_t ring_blocks = static_cast<uint32_t>(std::lround(ring_experts * k_blocks));
             for (bool pairs : {true, false}) {
-                if (pairs && !pairs_ok) {
+                if ((pairs && !pairs_ok) || (ng && !pairs)) {
                     continue;
                 }
                 // Allow an x ring of k_blocks when wider than kXRingBlocks (H=7168 -> 28): enables column passes on
@@ -441,7 +445,7 @@ FlatRoutedExpertPlan make_plan(
                     x_rings.insert(x_rings.begin(), k_blocks);
                 }
                 for (uint32_t xs : x_rings) {
-                    const uint32_t dst = pairs ? gu_dst(np, p.hidden_tiles, xs).first
+                    const uint32_t dst = pairs ? gu_dst(ng ? (per + 1) / 2 : np, p.hidden_tiles, xs).first
                                                : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
                     const uint32_t mt_ = std::min(dst / per, mt_max);
                     // (a gate/up core's arena: the weight ring and the x ring)
@@ -472,7 +476,8 @@ FlatRoutedExpertPlan make_plan(
         p.intermediate,
         2 * p.intermediate_tiles,
         slots);
-    p.gate_up_weight_tiles_per_row = p.units_per_core ? p.units_per_core : 2 * p.gate_up_pairs_per_core;
+    p.nongated = ng;
+    p.gate_up_weight_tiles_per_row = p.units_per_core ? p.units_per_core : (ng ? 1 : 2) * p.gate_up_pairs_per_core;
     p.h_tiles_per_core = p.units_per_core ? (p.units_per_core + 1) / 2 : p.gate_up_pairs_per_core;
     p.column_groups = p.units_per_core ? 2 * p.intermediate_tiles / p.units_per_core
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
@@ -720,7 +725,11 @@ FlatRoutedExpertPlan make_plan(
     // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
     // expert: 26 down 5 columns max 409, 28 / 30 at 4 384, 32 at 4 400); the rest of the cores are left to the combine
     if (!p.down_cores.empty()) {
-        const uint32_t n = std::min<uint32_t>(kMaxDownCores, p.down_cores.size());
+        uint32_t nd_cap = kMaxDownCores;
+        if (const char* e = std::getenv("FLAT_ND_MAX"); e != nullptr && *e) {  // LAB: more down cores
+            nd_cap = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+        }
+        const uint32_t n = std::min<uint32_t>(nd_cap, p.down_cores.size());
         const uint32_t per = (p.down_output_columns + n - 1) / n;
         p.down_cores.resize(std::min<size_t>(p.down_cores.size(), (p.down_output_columns + per - 1) / per));
         ND = p.down_cores.size();
