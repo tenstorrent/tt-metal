@@ -114,7 +114,7 @@ def validate(batch, view, gold, pos, bias):
     return good
 
 
-def padded_check(model, b, args, pos, reference, settings, *, startup=False):
+def padded_check(model, b, args, pos, reference, settings, *, startup=False, idle=False):
     """Keep every active TP replica exact, including lanes after holes."""
     from ..runtime import Runtime
 
@@ -130,7 +130,7 @@ def padded_check(model, b, args, pos, reference, settings, *, startup=False):
         ]
 
     base = outputs(reference)
-    expected = unpack(reference["selected"], batch).view(torch.int32)[:, :10].clone()
+    expected = unpack(reference["selected"], batch).view(torch.int32).clone()
     op, view = bind_moe(model, b, 0, *args, positions=positions, **settings)
     other, _ = bind_moe(model, b, 1, *args, positions=positions, **settings)
     index = torch.arange(batch)
@@ -138,6 +138,7 @@ def padded_check(model, b, args, pos, reference, settings, *, startup=False):
         index >= 0,
         index <= batch // 2,
         *((index < 11, index < 12, index >= 4) if startup else ()),
+        *((index % 4 != 0, index < 13, index >= 3, index < 14) if idle else ()),
         index < batch - 1,
         index % 3 != 0,
         index == batch - 1,
@@ -149,7 +150,9 @@ def padded_check(model, b, args, pos, reference, settings, *, startup=False):
         rt.put(positions, mask)
         us = traced_us(model.mesh, lambda: (op(), other()), group=2) / 2
         routes = unpack(view["selected"], batch).view(torch.int32)
-        assert torch.equal(routes[active, :10], expected[active])
+        assert torch.equal(routes[active, :10], expected[active, :10])
+        if idle:
+            assert torch.equal(routes[active, 16:26], expected[active, 16:26])
         assert not routes[~active, :10].count_nonzero() and not routes[~active, 16:26].count_nonzero()
         for actual, ref in zip(outputs(view), base, strict=True):
             assert torch.equal(actual[active], ref[active])
@@ -248,13 +251,20 @@ def main():
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
+    p.add_argument(
+        "--idle-sweep", type=int, choices=range(4), help="Bracket both B16 idle-row trials at a fixed startup mask"
+    )
     p.add_argument("--startup-sweep", action="store_true", help="Overlap B16 top-k and cache setup")
     p.add_argument("--scale-sweep", action="store_true", help="Compare either exponent source on release B16")
     a = p.parse_args()
     plans = tuple(schedules(p, a))
     if a.startup_sweep and (not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep):
         p.error("--startup-sweep requires --release-shared --shared-depth 1 3 without --scale-sweep")
-    if a.startup_sweep and (
+    if a.idle_sweep is not None and (
+        not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep or a.startup_sweep or a.first_stripe != [0]
+    ):
+        p.error("--idle-sweep needs --release-shared --shared-depth 1 3 without other sweeps or first stripe")
+    if (a.startup_sweep or a.idle_sweep is not None) and (
         a.evict != [1]
         or a.tagged_reads != [0]
         or a.plane_reads != [0]
@@ -263,7 +273,7 @@ def main():
         or a.half_row != [0]
         or a.parallel_shortcut != [1]
     ):
-        p.error("--startup-sweep requires parallel routing with ordinary three-credit next-use caching")
+        p.error("Startup and idle sweeps require parallel routing with ordinary three-credit next-use caching")
     if a.scale_sweep:
         if not a.release_shared or a.shared_depth != [1] or a.plane_reads != [0] or a.tagged_reads != [0]:
             p.error("--scale-sweep requires --release-shared with baseline plane reads, tags and shared depth")
@@ -546,6 +556,22 @@ def main():
                                 times,
                             ):
                                 print("events", label, " ".join(f"{t:.2f}" if abs(t) < 2000 else "-" for t in line))
+                        if a.idle_sweep is not None and shared_depth == 3:
+                            model.batch_startup = a.idle_sweep
+                            for trial in (0, 1, 2, 0):
+                                model.batch_idle = trial
+                                print("idle", trial, "startup", model.batch_startup, flush=True)
+                                padded_check(
+                                    model,
+                                    b,
+                                    args,
+                                    pos,
+                                    view,
+                                    dict(depth=depth, pipeline=pipeline, reuse=reuse, striped=striped),
+                                    startup=True,
+                                    idle=True,
+                                )
+                            model.batch_startup = 0
                         if a.startup_sweep and shared_depth == 3:
                             padded_check(
                                 model,

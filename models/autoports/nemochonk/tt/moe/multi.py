@@ -58,6 +58,11 @@ class Group:
         parallel = self.shortcut is not None
         masked = parallel and positions is not None
         inactive = layer.skip_inactive and positions is not None and role != SHARED
+        idle = layer.batch_idle if rows == 16 and role != SHARED else 0
+        if idle:
+            assert idle in (1, 2) and inactive and layer.early_tp and not layer.first_stripe
+            assert layer.dual and layer.evict and layer.credits == (3, 3)
+            assert not (layer.tagged_reads or layer.plane_reads or layer.share_scale)
         if inactive:
             assert pipeline and reuse and not layer.half_row and rows in (8, 16)
         if parallel:
@@ -273,6 +278,11 @@ class Group:
                     else []
                 )
                 + ([("NEMO_SKIP_INACTIVE", "1")] if inactive else [])
+                + (
+                    [("NEMO_BATCH_IDLE", str(idle))]
+                    if idle == 2 or (idle == 1 and name == "traffic" and role == LATENT)
+                    else []
+                )
                 + ([("NEMO_PADDED_ROUTE", "1")] if masked and name == "traffic" else [])
                 + ([("NEMO_PARALLEL_SHORTCUT", "1"), ("NEMO_FP32_IN", "1"), ("EXACT_MIX", "1")] if parallel else []),
                 runtime_args=values,

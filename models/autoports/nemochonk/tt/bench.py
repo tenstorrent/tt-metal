@@ -213,9 +213,16 @@ def measure_model(
     initial = torch.zeros(1, 32, dtype=torch.int32)
     initial[0, :batch] = 1043 + torch.arange(batch) * 119
 
+    active = None
+    if args.active_mask is not None:
+        active = torch.tensor([bool(args.active_mask & (1 << row)) for row in range(batch)])
+        print("B16 active rows", active.nonzero().flatten().tolist(), flush=True)
+
     def reset(p):
         loc = torch.full((1, 32), -1, dtype=torch.int32)
         loc[0, :batch] = p
+        if active is not None:
+            loc[0, :batch][~active] = -1
         rt.put(pos, loc)
         rt.put(tokens, initial)
 
@@ -265,9 +272,16 @@ def measure_model(
                 prepare(context)
                 timing, series = measure(rt, trace, args.trials, args.steps)
                 end = read(pos)
-                assert (end == context + (0 if name == "forward" else args.trials * args.steps)).all()
+                last = context + (0 if name == "forward" else args.trials * args.steps)
+                if active is None:
+                    assert (end == last).all()
+                else:
+                    assert (end[active] == last).all() and (end[~active] == -1).all()
+                    assert torch.equal(read(tokens).to(torch.int32)[~active], initial[0, :batch][~active])
                 assert all(torch.isfinite(ttnn.to_torch(t)).all() for t in ttnn.get_device_tensors(logits))
                 label = f"{name}_b{batch}_c{context}"
+                if active is not None:
+                    label += f"_mask{args.active_mask:04x}"
                 print(label, "timed", series, flush=True)
                 expected = read(tokens)
                 if verify is not None:
@@ -306,7 +320,13 @@ def measure_model(
                     assert torch.equal(read(tokens), expected) and torch.equal(read(pos), end)
                 routes = routes_for(context, name == "feedback", expected)
                 assert routes.shape == (args.trials * args.steps, 28, batch, 10)
-                assert (routes >= 0).all() and (routes < 512).all() and (routes.sort().values.diff() > 0).all()
+                # Retain every row for equality checks. Only live rows count
+                # toward the useful route union, state and KV traffic.
+                live = routes
+                if active is not None:
+                    assert not routes[:, :, ~active].count_nonzero()
+                    live = routes[:, :, active]
+                assert (live >= 0).all() and (live < 512).all() and (live.sort().values.diff() > 0).all()
                 filename = label + "_routes.pt"
                 torch.save(routes, filename)
                 if verify is not None:
@@ -330,7 +350,7 @@ def measure_model(
                     heads or mode in ("owners", "owners_filter") or (mode.startswith("tp") and context >= 65535)
                 )
                 parts = decode(
-                    routes,
+                    live,
                     context,
                     expert_bytes=expert_bytes / 1024,
                     cache_bytes=17 / 16 if compressed else 2,
@@ -512,6 +532,9 @@ def main():
         choices=compare_schedules.MODES,
         help="Replay memory schedules with identical dense and expert weights",
     )
+    p.add_argument(
+        "--active-mask", type=lambda x: int(x, 0), help="B16 idle-row trial, bit i keeps decode row i active"
+    )
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
@@ -528,6 +551,12 @@ def main():
         p.error("KV pipeline, digit table and histogram controls require --batch 16 and heads_bins")
     if a.prefetch_keys is not None and (a.batch != 16 or a.index_mode not in (None, "heads_bins")):
         p.error("Index key prefetch requires --batch 16 and heads_bins")
+    if a.active_mask is not None and (
+        a.compare_schedules not in ("batch_idle", "batch_idle_unmarked")
+        or a.batch != 16
+        or not (0 < a.active_mask <= 0xFFFF and a.active_mask.bit_count() >= 9)
+    ):
+        p.error("--active-mask needs B16 batch_idle or batch_idle_unmarked with 9 to 16 active rows")
     if a.dsa_timing and not a.profile:
         p.error("DSA timing requires --profile")
     if a.batch != 1 and a.moe_retain is not None:
@@ -547,6 +576,7 @@ def main():
             "dsa_unmarked",
             "gdp_spare_unmarked",
             "shared_unmarked",
+            "batch_idle_unmarked",
             "batch_startup_unmarked",
         )
         and a.dsa_timing

@@ -48,6 +48,8 @@ MODES = (
     "late",
     "networks",
     "route_input",
+    "batch_idle",
+    "batch_idle_unmarked",
     "batch_startup",
     "batch_startup_unmarked",
     "batch_startup_staged",
@@ -155,6 +157,15 @@ def plan(mode, batch, contexts):
         return [
             ("control", {"E.route_input": 0, "E.early_tp": 0}),
             *((f"split_{mask}", {"E.route_input": 2, "E.early_tp": mask}) for mask in (0, 1, 2, 4, 6, 7)),
+        ]
+    if mode in ("batch_idle", "batch_idle_unmarked"):
+        if batch != 16:
+            raise ValueError("Idle-row comparisons require B16")
+        return [
+            ("control", {}),
+            ("short", {"E.batch_idle": 1}),
+            ("bypass", {"E.batch_idle": 2}),
+            ("repeat", {}),
         ]
     if mode in ("batch_startup", "batch_startup_unmarked", "batch_startup_staged"):
         if batch != 16 or max(contexts) > 73728:
@@ -690,6 +701,7 @@ def run(model, args, replay):
                 "dsa_unmarked",
                 "shared_unmarked",
                 "batch_next_unmarked",
+                "batch_idle_unmarked",
                 "batch_startup_unmarked",
                 "gdp_spare_unmarked",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):

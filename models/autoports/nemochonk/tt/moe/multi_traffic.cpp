@@ -437,7 +437,13 @@ void kernel_main() {
         invalidate_l1_cache();
         auto weights = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
         for (uint32_t u = 0; u < batch; ++u) {
-            for (uint32_t e = 0; e < 10; ++e) {
+#if NEMO_BATCH_IDLE == 2
+            // Keep the completion notification even if no term is emitted.
+            const uint32_t terms = (idle & (1u << u)) ? 0 : 10;
+#else
+            constexpr uint32_t terms = 10;
+#endif
+            for (uint32_t e = 0; e < terms; ++e) {
 #ifdef NEMO_FIRST_STRIPE
                 // All prior writes have retired, including the first
                 // term on an idle lane. Skipped terms have zero weight.
@@ -445,7 +451,7 @@ void kernel_main() {
                     signal(get_arg_val<uint32_t>(peer_arg), 1);
                 }
 #endif
-#ifdef NEMO_SKIP_INACTIVE
+#if defined(NEMO_SKIP_INACTIVE) && NEMO_BATCH_IDLE != 2
                 if (e && (idle & (1u << u))) {
                     continue;
                 }
@@ -510,7 +516,13 @@ void kernel_main() {
             cb_wait_front(17, 2);
             const uint32_t dst = output + 6144 + slot * 64;
             for (uint32_t i = 0; i < 2; ++i) {
-                noc_async_write_one_packet(get_read_ptr(17) + i * 64, row(first + i, dst), 64);
+#if NEMO_BATCH_IDLE == 2
+                static_assert(MEM_ZEROS_SIZE >= 64 && MEM_ZEROS_BASE % 32 == 0);
+                const auto src = (idle & (1u << (first + i))) ? MEM_ZEROS_BASE : get_read_ptr(17) + i * 64;
+#else
+                const auto src = get_read_ptr(17) + i * 64;
+#endif
+                noc_async_write_one_packet(src, row(first + i, dst), 64);
             }
             // CB17 holds all 16 rows. No page wraps during this call.
             cb_pop_front(17, 2);
@@ -549,8 +561,20 @@ void kernel_main() {
                 wait(5, u * parts + i + 1);
 #endif
                 cb_reserve_back(2, tiles);
+#if NEMO_BATCH_IDLE && defined(NEMO_EARLY_TP)
+                // The ordinary masked path consumes only the first product.
+                // Full bypass consumes no activation, but the two-row FIFO
+                // and every readiness notification still advance a whole row.
+                static_assert(batch == 16 && parts == 1 && NEMO_SKIP_INACTIVE && NEMO_EARLY_TP);
+                const uint32_t used = idle & (1u << u) ? (NEMO_BATCH_IDLE == 1 ? 32 : 0) : tiles;
+                if (used) {
+                    noc_async_read(row(u, acts), get_write_ptr(2), used * 64);
+                    noc_async_read_barrier();
+                }
+#else
                 noc_async_read(row(u, acts + i * tiles * 64), get_write_ptr(2), tiles * 64);
                 noc_async_read_barrier();
+#endif
                 cb_push_back(2, tiles);
             }
             tape.mark(4 + u / 2);

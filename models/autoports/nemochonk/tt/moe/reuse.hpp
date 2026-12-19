@@ -64,9 +64,19 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     // An active top-ten starts with three distinct IDs. A masked row
     // repeats a zero. The empty cache takes misses from the top of the
     // free stack. Start exactly those reads during the next-use scan.
+#if NEMO_BATCH_IDLE == 2
+    uint32_t first = 0;
+    while (first < batch && ids[first * 32] == ids[first * 32 + 1]) {
+        ++first;
+    }
+    const uint32_t initial = first == batch ? 0 : ahead;
+    const auto prime = ids + first * 32;
+#else
     const uint32_t initial = ids[0] == ids[1] ? 1 : ahead;
+    const auto prime = ids;
+#endif
     for (uint32_t j = 0; j < initial; ++j) {
-        const auto id = ids[j];
+        const auto id = prime[j];
         const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
         const auto stripe = src + 96 * (id % 64) * 896;
         const auto index = slots - 1 - j;
@@ -82,6 +92,26 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
 #else
     clear_directory();
 #endif
+#if NEMO_BATCH_IDLE == 2
+    // Right-align the live ten-term rows in [0, span). Both passes skip
+    // exactly the masked records. Indices in future[], pending[] and gap[]
+    // must count published credits, never skipped rows.
+    static_assert(batch == 16 && ahead == 3 && NEMO_FARTHEST && NEMO_SKIP_INACTIVE);
+    uint32_t cursor = span;
+    for (uint32_t u = batch; u != 0; --u) {
+        const auto row = ids + (u - 1) * 32;
+        if (row[0] == row[1]) {
+            continue;
+        }
+        for (uint32_t e = 10; e != 0; --e) {
+            const uint32_t id = row[e - 1];
+            const uint32_t next = dir[id] >> 8;
+            gap[cursor - 1] = next ? next - cursor : 9999;
+            dir[id] = cursor << 8;
+            --cursor;
+        }
+    }
+#else
     for (uint32_t i = span; i != 0; --i) {
         uint32_t pos = i - 1;
         uint32_t id = ids[(pos / 10) * 32 + pos % 10];
@@ -89,6 +119,7 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
         gap[pos] = next ? next - i : 9999;
         dir[id] = i << 8;
     }
+#endif
     uint32_t free_slots[slots];
     uint32_t pending[ahead] = {};
     for (uint32_t j = 0; j < slots; ++j) {
@@ -97,10 +128,10 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     uint32_t available = slots;
 #ifdef NEMO_PRIME_CACHE
     // The scan left low tag bytes clear. The original hit path handles
-    // next-use and retirement on all three credits, including idle rows.
+    // next-use and retirement on all primed credits.
     noc_async_read_barrier();
     for (uint32_t j = 0; j < initial; ++j) {
-        dir[ids[j]] = free_slots[--available];
+        dir[prime[j]] = free_slots[--available];
     }
 #endif
     tape.mark(12);
@@ -125,8 +156,18 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     };
 #endif
     for (uint32_t u = 0; u < batch; ++u) {
+#if NEMO_BATCH_IDLE == 2
+        if (ids[u * 32] == ids[u * 32 + 1]) {
+            tape.mark(3 + u / 2);
+            continue;
+        }
+#endif
         for (uint32_t e = 0; e < 10; ++e) {
+#if NEMO_BATCH_IDLE == 2
+            const uint32_t i = cursor++;
+#else
             const uint32_t i = u * 10 + e;
+#endif
             const uint32_t credit = i % ahead;
             const uint32_t id = ids[u * 32 + e];
             // Reaching this point guarantees route i-ahead was fully

@@ -125,6 +125,8 @@ class Compare(unittest.TestCase):
             ("batch", 16, 32768),
             ("networks", 16, 32768),
             ("route_input", 16, 32768),
+            ("batch_idle", 16, 32768),
+            ("batch_idle_unmarked", 16, 32768),
             ("batch_startup", 16, 32768),
             ("batch_startup_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
@@ -182,6 +184,7 @@ class Compare(unittest.TestCase):
                     route_input=0,
                     route_stage=0,
                     shared_depth=1,
+                    batch_idle=0,
                     batch_startup=0,
                     early_tp=0,
                     split_expansion=0,
@@ -226,6 +229,7 @@ class Compare(unittest.TestCase):
                     "sparse_unmarked",
                     "dsa_unmarked",
                     "shared_unmarked",
+                    "batch_idle_unmarked",
                     "batch_startup_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
@@ -260,6 +264,13 @@ class Compare(unittest.TestCase):
         for batch in (1, 2, 4, 8):
             with self.assertRaises(ValueError):
                 schedules.plan("dsa_tall", batch, [32768])
+
+    def test_batch_idle(self):
+        for mode in ("batch_idle", "batch_idle_unmarked"):
+            self.assertEqual(
+                schedules.plan(mode, 16, [32768]),
+                [("control", {}), ("short", {"E.batch_idle": 1}), ("bypass", {"E.batch_idle": 2}), ("repeat", {})],
+            )
 
     def test_batch_startup(self):
         for mode in ("batch_startup", "batch_startup_unmarked", "batch_startup_staged"):

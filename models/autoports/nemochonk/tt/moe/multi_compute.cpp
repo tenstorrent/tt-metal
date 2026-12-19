@@ -244,8 +244,14 @@ void kernel_main() {
 #endif
             for (uint32_t u = 0; u < batch; ++u) {
                 cb_wait_front(2, 24);
+#if NEMO_BATCH_IDLE == 2
+                if (idle & (1u << u)) {
+                    cb_pop_front(2, 24);
+                    continue;
+                }
+#endif
                 for (uint32_t e = 0; e < 10; ++e) {
-#ifdef NEMO_SKIP_INACTIVE
+#if defined(NEMO_SKIP_INACTIVE) && NEMO_BATCH_IDLE != 2
                     if (e && (idle & (1u << u))) {
                         // Preserve the producer's lookahead and slot lifetime.
                         cb_wait_front(8, 1);
@@ -262,7 +268,7 @@ void kernel_main() {
                     tile_regs_commit();
                     cb_reserve_back(17, 1);
                     // The mailbox order is idle mask, then one weight per
-                    // active contribution including the first idle term.
+                    // emitted term, including any dummy term on idle rows.
 #ifdef TRISC_PACK
                     uint32_t score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
                     TTI_SEMWAIT(
@@ -286,10 +292,21 @@ void kernel_main() {
         } else {
             expert_init(2, 3, NEMO_INPUT_GROUPS);
             for (uint32_t u = 0; u < batch; ++u) {
+#if NEMO_BATCH_IDLE == 2
+                if (idle & (1u << u)) {
+                    // Advance one whole activation row and one output page.
+                    // BRISC substitutes a zero stripe for this unwritten page.
+                    cb_wait_front(2, 320);
+                    cb_pop_front(2, 320);
+                    cb_reserve_back(17, 1);
+                    cb_push_back(17, 1);
+                    continue;
+                }
+#endif
                 tile_regs_acquire();
                 for (uint32_t e = 0; e < 10; ++e) {
                     cb_wait_front(2, 32);
-#ifdef NEMO_SKIP_INACTIVE
+#if defined(NEMO_SKIP_INACTIVE) && NEMO_BATCH_IDLE != 2
                     // The first term has a zero gate on idle rows and
                     // initializes the entire result tile to a finite value.
                     if (e && (idle & (1u << u))) {
