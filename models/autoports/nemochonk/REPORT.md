@@ -1,4 +1,4 @@
-Current item: Integrate T4096 shared memory schedules, rerun six-worker DSA | Started 2026-12-19T01:00:04Z | Next: Compare GDP cadence and million-profile accuracy | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Benchmark GDP cadence and million-profile accuracy | Started 2026-12-19T01:01:09Z | Next: Check shared W2 reads, B16 layout savings and dispatch | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2118,3 +2118,14 @@ shapes. Pass metadata for all three distinct widths and verify each
 layout and the matching 3072 widths (correction .012 h CPU). If added
 contention stays below .25 µs/query, the projected saving is 2–3.3 ms
 per 4096 per attention layer vs adjacent for .35–.55 h integration.
+
+01:01 UTC. 1797641965 b6fc710d30, T4096 paired traces. 28 layers
+prefer4 233.004 ms, prefer4_pack 237.064, hidden_pack 225.146,
+hidden4 226.228, hidden4_pack 223.176. Every rank bit-exact at every
+layer. Hidden4 with PACK saved 9.828 ms vs 8.8 predicted and won
+28/28. Without the on-chip transfer PACK lost 28/28. Use hidden4_pack
+for the next release. Integrated reader and expansion comparison .02 h
+planned, .012 h setup, .05 h board estimate. Target another .12–.30
+ms/layer on expansion and residual gain arithmetic, subject to the
+.425–.526 ms/tail upper bound in tt/moe/prompt/pipeline.md. 270+7
+CPU checks passed. Compare all eight settings on identical residuals.

@@ -90,6 +90,19 @@ def hidden_schedules():
         "prefer4_pack": dict(base, local_pack=True),
         "hidden4": dict(base, hidden_l1=True),
         "hidden4_pack": dict(base, hidden_l1=True, local_pack=True),
+        "hidden4_reader_pack": dict(base, hidden_l1=True, local_pack=True, hidden_reader=True),
+        **{
+            f"hidden4{reader}_{mode}_pack": dict(
+                base,
+                hidden_l1=True,
+                local_pack=True,
+                hidden_reader=bool(reader),
+                expanded_l1=mode != "gains",
+                combine_gains=mode != "direct",
+            )
+            for reader in ("", "_reader")
+            for mode in ("direct", "gains", "both")
+        },
     }
 
 

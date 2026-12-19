@@ -103,6 +103,9 @@ class ComparePrompt(unittest.TestCase):
             self.assertTrue((available()["norm24"] if key == "hidden_pack" else baseline).items() <= values.items())
             self.assertEqual(values.get("hidden_l1", False), key.startswith("hidden"))
             self.assertEqual(values.get("local_pack", False), key.endswith("_pack"))
+            self.assertEqual(values.get("hidden_reader", False), "_reader" in key)
+            self.assertEqual(values.get("expanded_l1", False), "_direct" in key or "_both" in key)
+            self.assertEqual(values.get("combine_gains", False), "_gains" in key or "_both" in key)
 
     def test_channels(self):
         from .read_channels import CHANNELS, available, channel_schedules, local_schedules

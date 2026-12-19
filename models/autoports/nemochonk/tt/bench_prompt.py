@@ -310,7 +310,13 @@ def main():
     p.add_argument(
         "--compare-pipeline", action="store_true", help="Compare T4096 expert packing, tilization and lane reuse"
     )
-    p.add_argument("--compare-hidden", action="store_true", help="Compare T4096 shared W1-W2 handoff and PACK")
+    p.add_argument(
+        "--compare-hidden",
+        nargs="?",
+        choices=("base", "transfer"),
+        const="base",
+        help="Compare T4096 shared W1-W2 handoff and PACK or expansion transfers",
+    )
     p.add_argument("--compare-short", action="store_true", help="Compare T128 planner, W1 lag and PACK")
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
