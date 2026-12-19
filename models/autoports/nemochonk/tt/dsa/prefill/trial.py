@@ -102,6 +102,7 @@ def main():
         "peer_signals",
         "quick_pull",
         "short_packet",
+        "pack_blend",
         "relay_prefetch",
         "pilot_burst",
         "pilot_pair",

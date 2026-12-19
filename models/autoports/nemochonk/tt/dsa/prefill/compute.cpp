@@ -143,7 +143,7 @@ ALWI void pack_result() {
     tile_regs_release();
 }
 
-#if defined(TRISC_MATH) || (defined(TRISC_PACK) && defined(NEMO_PROBE_PACK_BLEND))
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(NEMO_PROBE_PACK_BLEND) || defined(NEMO_PACK_BLEND)))
 #ifdef SFPU_KEYS
 // Retire the second and third head slots after blending. The raw score
 // remains available to the partial-row, boundary and suffix selectors.
@@ -349,6 +349,43 @@ inline void score_maxima() {
 namespace pf {
 #endif
 
+#ifdef NEMO_PACK_BLEND
+static_assert(QUERIES == 8 && SHARDS == 6 && SPLIT_INDEX_ROWS && DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
+#if defined(RETAINED_PAIRS) || !defined(KEY_MASKS)
+#error "PACK blending requires masked pairs and normal destination clears"
+#endif
+
+// As in resident/math.cpp, two empty exchanges drain every old packet
+// before changing SFPU owner. The second half-credit can only be acquired
+// after the last old packet is released. No CB is consumed or published,
+// both exchanges clear normally and the original half parity survives.
+ALWI void score_owner_fence() {
+    for (uint32_t i = 0; i < 2; ++i) {
+        tile_regs_acquire();
+        tile_regs_commit();
+        tile_regs_wait();
+        tile_regs_release();
+    }
+}
+
+ALWI void pack_mask_pair() {
+    tile_regs_commit();
+#ifdef TRISC_PACK
+    // Wait for the whole MATH packet before targeting PACK's half.
+    // Include CFG, SYNC and SFPU, then retire SFPU before either pack.
+    TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
+    SFPU_UNARY_INIT(unused);
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom);
+    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+#endif
+    pack_tile(0, LOGITS);
+    pack_tile(1, LOGITS);
+    tile_regs_release();
+}
+#endif
+
 ALWI void score_pages(uint32_t source) {
     for (uint32_t tile = 0; tile < 2; ++tile) {
         cb_wait_front(source, 4);
@@ -511,6 +548,14 @@ ALWI void rank_scores(
 #endif
         if (tiled && !(k & 32u) && k + 64 <= shared_hi) {
             static_assert(QUERIES == 8 && SPLIT_INDEX_ROWS);
+#ifdef NEMO_PACK_BLEND
+            // Exactly one contiguous run of full pairs, after the pilot
+            // and any odd leading single. Threshold changes stay on even
+            // pages inside the run. No fence for an empty run.
+            if (masked && k < shared_lo + 64) {
+                score_owner_fence();
+            }
+#endif
 #ifdef RETAINED_PAIRS
             // The shared span follows the pilot. Complete even-aligned
             // pairs form one interval, possibly between two single pages.
@@ -561,6 +606,16 @@ ALWI void rank_scores(
             static_assert(key_filter::DELAY % 64 == 0);
             if (masked) {
                 copy_tile(key_filter::FIRST, 0, 3);
+#ifdef NEMO_PACK_BLEND
+                pack_mask_pair();
+                cb_push_back(LOGITS, 2);
+                cb_push_back(SECOND_LOGITS, 2);
+                if (k + 128 > shared_hi) {
+                    score_owner_fence();
+                }
+                k += 32;
+                continue;
+#endif
             }
 #endif
             binop_with_scalar_tile_init();

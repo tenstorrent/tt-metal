@@ -112,6 +112,7 @@ class DSA:
     peer_signals = False
     quick_pull = False
     short_packet = False
+    pack_blend = False
     relay_prefetch = False
     pilot_burst = False
     pilot_pair = False
@@ -324,6 +325,7 @@ class DSA:
                     peer_signals=self.peer_signals,
                     quick_pull=self.quick_pull,
                     short_packet=self.short_packet,
+                    pack_blend=self.pack_blend,
                     relay_prefetch=self.relay_prefetch,
                     pilot_burst=self.pilot_burst,
                     pilot_pair=self.pilot_pair,

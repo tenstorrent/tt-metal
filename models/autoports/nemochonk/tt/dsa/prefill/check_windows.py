@@ -126,6 +126,7 @@ def check(mesh, ckpt, args):
             pair.stage.peer_signals = False
             pair.stage.quick_pull = False
             pair.stage.short_packet = False
+            pair.stage.pack_blend = False
             pair.stage.relay_prefetch = False
             pair.stage.pilot_burst = False
             pair.stage.pilot_pair = False
@@ -223,6 +224,9 @@ def check(mesh, ckpt, args):
         variants = [setup(piece, True), setup(rows, False)]
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
+    if args.paired_pack:
+        with patch.object(DSA, "pack_blend", False):
+            sibling.append(setup(rows, False))
     if args.paired_order:
         with patch.object(DSA, "source_order", False):
             sibling.append(setup(rows, False))
@@ -285,7 +289,7 @@ def check(mesh, ckpt, args):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
-            if args.roll_six or args.paired_hits or args.paired_window or args.paired_order:
+            if args.roll_six or args.paired_hits or args.paired_window or args.paired_order or args.paired_pack:
                 assert len(values) == 4 and all(
                     torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
                 )
@@ -325,7 +329,13 @@ def check(mesh, ckpt, args):
                         probe.verify()
                     for x, y in zip(whole, outputs(2, valid), strict=True):
                         assert torch.equal(x, y), ("sibling", prefix, valid)
-                        if args.roll_six or args.paired_hits or args.paired_window or args.paired_order:
+                        if (
+                            args.roll_six
+                            or args.paired_hits
+                            or args.paired_window
+                            or args.paired_order
+                            or args.paired_pack
+                        ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
@@ -370,6 +380,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_pack:
+                tests.append(("MATH blend", rows))
             elif args.paired_order:
                 tests.append(("full chronological sort", rows))
             elif args.paired_window:
@@ -460,7 +472,30 @@ def main():
     p.add_argument("--paired-hits", action="store_true", help="Time the masked pair reader without --hit-path")
     p.add_argument("--paired-window", action="store_true", help="Also time the locally trimmed tail")
     p.add_argument("--paired-order", action="store_true", help="Also time unconditional chronological sorting")
+    p.add_argument("--paired-pack", action="store_true", help="Time MATH and PACK blending on identical inputs")
     args = p.parse_args()
+    if args.paired_pack and (
+        args.paired_order
+        or args.paired_window
+        or args.paired_hits
+        or args.paired_zero
+        or args.paired_gather
+        or args.paired_spares
+        or args.paired_consume
+        or args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.pack_blend
+        or not DSA.mask_pairs
+        or DSA.long_shards != 6
+    ):
+        p.error("--paired-pack requires --pack-blend on the six-shard BF16 T4096 path without other probes")
     if args.paired_order and (args.paired_window or not DSA.source_order):
         p.error("--paired-order needs --source-order and cannot be combined with --paired-window")
     if args.paired_window and DSA.source_order:

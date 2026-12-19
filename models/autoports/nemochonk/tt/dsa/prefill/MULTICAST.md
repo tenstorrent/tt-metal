@@ -2167,3 +2167,44 @@ Run the expanded P811008 replay with `--fused-window --source-order`
 and its existing transport check. For T4096 add `--paired-order` on
 the window harness to compare this change alone using the same
 team refinement, relay skew and sparse table on both sides.
+
+### PACK blending on the live relay
+
+The isolated resident replay 1797660531 produced exact score packets
+on all four ranks. At 694.78 cycles/page for MATH, 504.05 for PACK
+and 537.24 for the frequent ownership transitions it cleared the
+540-cycle gate. Saving 190.73 cycles on 4160 pages would reduce the
+P811008 scan by 1.15 µs/query before overlap. At T1M the 1536 full
+windows starting at or above 262144 average 3338 eligible pages
+per worker after alignment and relay skew. Eight layers give a
+5.80 s arithmetic saving in isolation. The earlier relay model
+exposes about 0.55 µs/query at 811008 under the existing credits.
+Scaling by pages gives about 2.8 s exposed at T1M. Retiming the
+integrated program is necessary.
+
+The opt-in `--pack-blend` applies only to complete, even-aligned
+masked pairs of shared tiles in the six-shard relay. Both metadata
+copies and normal destination clears remain. The pilot, private
+pages, leading or trailing singles, nonmasked pairs and attention
+continue on MATH. Each ownership change drains old packets through
+two empty exchanges. Both queues publish the final real pair before
+the exit fence. There are no new CBs, semaphores or L1 allocations.
+
+The host mock ran both original and changed score loops in 8614
+schedules and compared every CB action and score input. Under UBSan
+the two-credit model exercised both starting halves at depths four
+and eight for 8096 ownership changes. In 1152 rank descriptors the
+only difference was a compute define across 96 workers. The synthetic
+Blackhole compiler built twelve objects. The gated PACK calls matched
+the original 456 MATH instruction words, expanding to the same 544
+instructions as the probe. Symbolic checks matched all 24 output
+vectors in normal, short-packet and pilot-pair configurations.
+
+Repeat the P811008 masked-pair replay with `--pack-blend` and
+`--check-transport`. For the BF16 T4096 adjacent projection trial
+add `--pack-blend` before the check name and `--paired-pack` after it
+to time the otherwise identical MATH sibling. Validate every existing
+ordered ID, output and cache check before comparing timings. No
+retained DST, relay prefetch or alternative metadata layout is used.
+Estimated integration and verification 0.30–0.45 agent h, actual
+0.09 h (06:10–06:15 UTC) reusing the resident and relay harnesses.
