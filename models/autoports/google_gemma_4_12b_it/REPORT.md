@@ -67,16 +67,23 @@ and the chip that sent later made the other wait ~20 µs at every layer. Earlier
 test (221 µs) were at tile height 1, which the model does not use and which gives wrong output (pcc 0.10; 8-row tiles
 pcc 0.02: the compute helpers' 8-row faces, the reason P2 also stays at 16 rows).
 
-Part by part (b=4, per layer, measured with the per-stage test; per step x48):
-| part | measured µs | own floor µs | gap |
-|---|---|---|---|
-| P1: qkv projection + head norms + rope (fused, 1 program) | 60-76 | 33-37 | ~30-40 µs |
-| stock paged_update_cache x2 (B > 4; B <= 4: inside P2) | 2 x 6 | ~0 | ~12 µs |
-| P2: fused paged attention (SDPA + merge + head concat into P4's input layout, 1 program) b=1, 4K: sliding / global | 29 / 63 kernel; ~51 avg in the step (ablation) | 4.3 / 8.7 | see below |
-| P2 at 32K, b=1 / b=16, global layer | 135 / 1241 | 70 / 1100 | 0.52 / 0.89 of DRAM floor |
-| P4: Wo + all-reduce + post-attn norm + residual + gate/up + GELU + down + all-reduce + norms (fused, 1 program) | 232 (B=1) / 249.5 (B=16), sliding | 200-216 | ~32 / ~50 µs |
-| LM head (fused: final norm + 262144-wide bfp8 matmul + softcap + per-core top-64) | 1123-1176 | ~1040 | ~100 µs |
-| embedding (fused) + sampler (topk merge of 2x1024 candidates, ttnn.sampling) | ~30 + 171 | ~0 | ~200 µs |
+Part by part, traced step device profile (`DM_PROFT=B:4096`, `tests/prof_timeline.py`-style program spans). b1: decode
+code of 6d7c75cce00 profiled at fb02990c87d (step 16.20 ms under the profiler, 15.75-15.87 traced without); b16: ba572dbacc8
+(21.44 ms under the profiler; the current build's b16 profile hit a profiler marker mismatch, TT_FATAL in
+profiler.cpp, not rerun). Floors are each part's own DRAM bytes / 512 GB/s.
+| part | b1/4K per layer µs (per step ms) | b16/4K per layer µs (per step ms) | own floor per layer µs (per step ms) | gap per step at b1 / b16, ms |
+|---|---|---|---|---|
+| P1: qkv projection + head norms + rope (24 workers + hub) | 41-44 (2.09) | 42 (2.03) | 32.6 sliding / 36.7 global (1.60) | 0.49 / 0.43 |
+| stock paged_update_cache x2 (B > 4 only; B <= 4 inside P2) | - | 13 (0.63) | ~0 | - / 0.63 |
+| P2: fused paged attention (sliding / global) | 33.1 / 66.4 (1.86) | 111 (5.33) | KV: 4.3 / 8.7 at b1 (0.24); 3.90 ms at b16 | 1.62 / 1.43 |
+| P4: O + all-reduce + norm + residual + gate/up + GELU + down + all-reduce + norms (24 workers + 3 hubs) | 219.7 / 238.2 (10.70) | 241.5 (11.59) | 200 / 216 (9.73) | 0.97 / 1.86 |
+| LM head (final norm + 262144-wide bfp8 matmul + softcap + per-core top-64) | (1.14) | (1.42) | (1.045) | 0.10 / 0.38 |
+| embedding + top-64 merge + sampling (+ seed at b16) | (0.12) | (0.16) | ~0 | 0.12 / 0.16 |
+| gaps between programs (~159 programs) | (0.27) | (~0.3) | 0 | 0.27 / ~0.3 |
+| step | 16.20 | 21.44 | 12.61 / 16.27 (whole-step DRAM floor) | 3.59 / 5.17 |
+
+P2 at b1 is latency, not bytes: q arrives ~6 µs in, the 32 / 4 split partials take ~22 µs, the merge rounds ~27 µs
+(global); its 1.6 ms per step is the largest single gap at b1. At b16 P4 and P2 are the largest gaps.
 
 ### 2. Prefill (served TTFT, cold, and generator; FPU utilization = FPU floor / measured)
 FPU floor: tile matmuls of the busiest chip x 32 cycles/tile (HiFi2) / (110 cores x 1.35 GHz), attention included.
