@@ -76,6 +76,29 @@ inline void calculate_split_tf32() {
     }
 }
 
+// klnx: per face (0, 1), rows [0, 2K) -> hi in place (exact in tf32), lo = x - hi into rows [2O, 2O + 2K) (zero
+// there before): a row-sum matmul over the tile then adds hi and lo, i.e. sums the fp32 values
+template <int K, int O>
+inline void calculate_split_rows() {
+    static_assert(K <= O && K + O <= 8, "inside the face");
+    // the face's 8 rows (2 face rows each) stepped through like every 8-iteration SFPU function; rows d < K split
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        if (d < K) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFFE000u));
+            sfpi::dst_reg[O] = x - h;
+            sfpi::dst_reg[0] = h;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K, int O>
+inline void split_rows_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split_rows<K, O>, dst_index, VectorMode::R);
+}
+
 // tile dst_index -> hi, tile dst_index + 1 -> lo
 inline void split_tf32_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_split_tf32, dst_index, VectorMode::RC);

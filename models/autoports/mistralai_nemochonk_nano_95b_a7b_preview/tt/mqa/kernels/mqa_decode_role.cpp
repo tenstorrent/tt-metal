@@ -204,6 +204,10 @@ constexpr bool KDUMP = NAMED("KDUMP") != 0;
 // scan4: the key scans (rounds 2 / 3, compaction) load 4 words before using them (the histogram stores may alias the
 // key array for the compiler, so it issued each L1 load after the previous key's store: one load latency per word)
 constexpr bool EXP_SCAN4 = NAMED("EXP_SCAN4") != 0;
+// klnx: the new key's LayerNorm statistics from fp32 sums (the row-sum matmuls truncated X, X (.) X and the row sums
+// to tf32 in the source registers: mu / var off by ~1e-3 relative, moving keys across e4m3 midpoints: the fp8 append
+// check's 1-ulp misses). Each operand is split hi / lo into rows the matmul also sums (rows 0..3 -> 4..7, 0..7 -> 8..15)
+constexpr bool EXP_KLNX = NAMED("EXP_KLNX") != 0;
 constexpr uint32_t KR = (KRING && KEYCAP > KL1) ? KL1 : KEYCAP;  // keys held in L1
 // kring with a KV pool of <= 65536 blocks: the core's page-table entries as 16-bit block ids (8 KB less at 1M, G=2)
 constexpr bool PT16 = KRING && NAMED("PT16") != 0;
@@ -2187,6 +2191,11 @@ void kernel_main() {
             NL_copy_tile(cb_x, 1, 0);
             NL_mul_binary_tile_init();
             NL_mul_binary_tile(0, 0, 1);
+            if constexpr (EXP_KLNX) {  // rows 0..3: hi, rows 4..7: lo (zero before)
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split_rows_tile<2, 2>(0)));
+                MATH((mqa_sfpu::split_rows_tile<2, 2>(1)));
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(1, cb_corr, 0);  // X (.) X
@@ -2201,6 +2210,11 @@ void kernel_main() {
             NL_matmul_init(cb_corr, cb_const, 0);
             NL_matmul_tiles(cb_corr, cb_const, 1, K_ONES, 0);
             NL_matmul_tiles(cb_corr, cb_const, 0, K_ONES, 1);
+            if constexpr (EXP_KLNX) {  // the row sums (rows 0..7): hi, lo into rows 8..15 (zero: rows 8.. of X are)
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split_rows_tile<4, 4>(0)));
+                MATH((mqa_sfpu::split_rows_tile<4, 4>(1)));
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(0, cb_p, 0);
