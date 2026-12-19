@@ -45,10 +45,10 @@ B2_GATE = os.environ.get("DFLASH_B2_GATE", "1") == "1"
 # (r1x, with DFLASH_B2) a 3-row step: one two-user round of 2 rows without a lookup draft, then the third row's
 # batch-1 round, instead of three batch-1 rounds
 B2_3 = os.environ.get("DFLASH_B2_3", "1") == "1"
-# (with DFLASH_B2 and DFLASH_LOOKUP) a 2-row step where a row has a lookup draft still runs the two-user round: that
+# (with B2 and LOOKUP) a 2-row step where a row has a lookup draft still runs the two-user round: that
 # row verifies [anchor, its first 3 lookup tokens] and skips its draft pass (dflash/two_user.py round_pass_look),
-# instead of two batch-1 rounds. Greedy-verified like every lookup round. Off by default
-B2_LOOK = os.environ.get("DFLASH_B2_LOOK", "1") == "1"
+# instead of two batch-1 rounds. Greedy-verified like every lookup round
+B2_LOOK = True
 # (r1x, with DFLASH_B2) a two-user round whose users and (token, position) are the previous two-user round's
 # device-written next inputs (its verify pass's accept wrote them into the users' drafter inputs and its positions)
 # skips the 9 host writes of set_round. Invalidated by any other launch, a prefill, a reseed, a dropped round
@@ -72,7 +72,7 @@ KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
 KVX = os.environ.get("DFLASH_KVX", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
-LOOKUP = os.environ.get("DFLASH_LOOKUP", "1") == "1"
+LOOKUP = True
 # (lv) DFLASH_B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
 # which queue behind a running round and hold the host (the batch-1 table writes are counted / timed).
@@ -126,8 +126,8 @@ def _install_fastadd():
     logger.info("DFLASH_FASTADD installed")
 
 
-LANE_LOOK = os.environ.get("DFLASH_LANE_LOOK", "1") == "1"
-LANE4_LOOK = os.environ.get("DFLASH_LANE4_LOOK", "1") == "1"  # lookup drafts in the 4-row-block lanes too
+LANE_LOOK = True  # lookup drafts in batched (lane) rounds too
+LANE4_LOOK = True  # lookup drafts in the 4-row-block lanes too
 KQ = K  # vLLM's draft length (the verify call's width - 1)
 # (img_b1k) DFLASH_B1_V4=1: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when
 # the row's drafter acceptance EMA (_dema, tokens per round) < DFLASH_B1_V4_T (default 2.5; 99: every drafter round);
@@ -149,13 +149,13 @@ def _dbin(d):
 
 LANE4 = {
     int(x) for x in os.environ.get("DFLASH_LANE4", "32").split(",") if x
-}  # lanes run with 4-row blocks (3 drafts)  # lookup drafts in batched (lane) rounds too
-LOOKUP_GATE = float(os.environ.get("DFLASH_LOOKUP_GATE", "1.0"))
-LOOKUP_N = int(os.environ.get("DFLASH_LOOKUP_N", "4"))  # the index's key length
-LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "5"))  # the shortest suffix match a lookup round takes
+}  # lanes run with 4-row blocks (3 drafts)
+LOOKUP_GATE = 1.0  # a lookup round when its tokens per round beat GATE x the drafter's
+LOOKUP_N = 4  # the index's key length
+LOOKUP_MIN = 5  # the shortest suffix match a lookup round takes
 LOOKUP_BACK = 64
-LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
-LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
+LOOKUP_SURE = 16  # a match this long takes a lookup round regardless
+LOOKUP_EXPLORE = 8  # gated candidates before a lookup round anyway
 
 
 # (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
@@ -168,7 +168,7 @@ SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "8192"))  # snapshot blocks (2 
 SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "256"))  # snapshot spacing (positions)
 
 
-DEFIDX = os.environ.get("DFLASH_DEFER_INDEX", "1") == "1"  # build a prompt's lookup index behind its prefill dispatch
+DEFIDX = True  # build a prompt's lookup index behind its prefill dispatch
 SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "1") == "1"  # snapshots in a prompt's last ring blocks too
 SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "8192"))  # snapshot spacing away from a prompt's end
 SWR_TAIL = int(os.environ.get("DFLASH_SWR_TAIL", "4096"))

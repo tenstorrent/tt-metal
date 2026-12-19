@@ -217,13 +217,12 @@ class TwoUserRunner:
         self.trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         self.round_pass()
         ttnn.end_trace_capture(mesh, self.trace, cq_id=0)
-        if os.environ.get("DFLASH_B2_LOOK", "1") == "1":
-            for m in ((True, False), (False, True), (True, True)):
-                self.round_pass_look(m)  # compile
-                t = ttnn.begin_trace_capture(mesh, cq_id=0)
-                self.round_pass_look(m)
-                ttnn.end_trace_capture(mesh, t, cq_id=0)
-                self.tlook[m] = t
+        for m in ((True, False), (False, True), (True, True)):
+            self.round_pass_look(m)  # compile
+            t = ttnn.begin_trace_capture(mesh, cq_id=0)
+            self.round_pass_look(m)
+            ttnn.end_trace_capture(mesh, t, cq_id=0)
+            self.tlook[m] = t
     def release(self):
         if self.trace is not None:
             ttnn.synchronize_device(self.r.model.mesh_device)

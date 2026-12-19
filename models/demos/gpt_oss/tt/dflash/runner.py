@@ -133,13 +133,12 @@ class DFlashRunner:
         self.fused.context()
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         self.round_trace = tid
-        if __import__("os").environ.get("DFLASH_LOOKUP", "1") == "1":
-            # a lookup round: the host writes [anchor, 7 lookup tokens] into the verify pass's token input; no draft pass
-            tid2 = ttnn.begin_trace_capture(mesh, cq_id=0)
-            self.verify.forward()
-            self.fused.context()
-            ttnn.end_trace_capture(mesh, tid2, cq_id=0)
-            self.lookup_trace = tid2
+        # a lookup round: the host writes [anchor, 7 lookup tokens] into the verify pass's token input; no draft pass
+        tid2 = ttnn.begin_trace_capture(mesh, cq_id=0)
+        self.verify.forward()
+        self.fused.context()
+        ttnn.end_trace_capture(mesh, tid2, cq_id=0)
+        self.lookup_trace = tid2
         if self.verify4 is not None:
             tid4 = ttnn.begin_trace_capture(mesh, cq_id=0)
             self.look4_pass()
