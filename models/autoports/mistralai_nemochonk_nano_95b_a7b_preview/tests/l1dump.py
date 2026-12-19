@@ -9,6 +9,9 @@ Each dump prints: every live Python ttnn tensor in L1 (address, bytes per shard,
 attribute path of its owner (gc referrers), global semaphores (address, cores), the allocator's L1 view, and, when
 the device is opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1, the occupied L1 ranges of cores 0-0..8-0 on chip 0;
 ttnn.dump_device_memory_state writes the allocator's block list (prefix l1dump_<stage>_).
+Every L1 tensor and global semaphore created through ttnn (ops, from_torch, allocate_tensor_on_device) is traced
+with its model call site (L1TR lines for addresses near the clash, with live / freed state where Python can tell):
+the Python gc scan cannot see nanobind tensors (l1dump: 0 live L1 tensors while the allocator held 190 KB per bank).
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.l1dump"""
 import gc
 import os
@@ -107,14 +110,109 @@ def dump(mesh, stage):
         print(f"L1STATE {stage} failed: {e}", flush=True)
 
 
+TRACE = []  # (seq, stage, kind, addr, grid, shape, dtype, site, weakref or None)
+STAGE = ["init"]
+LO, HI = 1300000, 1440000  # report window around the clash (absolute L1 addresses)
+
+
+def _site_stack():
+    import traceback
+
+    fr = [f for f in traceback.extract_stack()[:-3] if "mistralai_nemochonk" in f.filename
+          and not f.filename.endswith("tests/l1dump.py")]
+    return " < ".join(f"{f.filename.split('preview/')[-1]}:{f.lineno}" for f in fr[-1:-4:-1]) or "?"
+
+
+def _note(kind, t):
+    import weakref
+
+    try:
+        if not isinstance(t, ttnn.Tensor) or t.storage_type() != ttnn.StorageType.DEVICE:
+            return
+        mc = t.memory_config()
+        if mc.buffer_type != ttnn.BufferType.L1:
+            return
+        addr = t.buffer_address()
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        ref = weakref.ref(t)
+    except TypeError:
+        ref = None
+    TRACE.append((len(TRACE), STAGE[0], kind, addr, _grid(mc), list(t.shape), str(t.dtype), _site_stack(), ref))
+
+
+def install_trace():
+    """Log every L1 tensor created through ttnn ops, from_torch, allocate_tensor_on_device, and every global semaphore
+    (address, grid, model call site), so the buffer at the clash address can be named even when Python does not
+    track the tensor objects."""
+    from ttnn.decorators import FastOperation
+
+    orig_call = FastOperation.__call__
+
+    def call(self, *a, **k):
+        r = orig_call(self, *a, **k)
+        for t in (r if isinstance(r, (list, tuple)) else [r]):
+            _note(self.python_fully_qualified_name, t)
+        return r
+
+    FastOperation.__call__ = call
+    for name in ("from_torch", "allocate_tensor_on_device", "as_tensor"):
+        f = getattr(ttnn, name)
+
+        def wrap(*a, _f=f, _n=name, **k):
+            r = _f(*a, **k)
+            _note(_n, r)
+            return r
+
+        setattr(ttnn, name, wrap)
+    cgs = ttnn.create_global_semaphore
+
+    def sem(*a, **k):
+        r = cgs(*a, **k)
+        try:
+            TRACE.append((len(TRACE), STAGE[0], "global_semaphore", int(ttnn.get_global_semaphore_address(r)),
+                          str(a[1]) if len(a) > 1 else "?", [], "", _site_stack(), None))
+        except Exception:  # noqa: BLE001
+            pass
+        return r
+
+    ttnn.create_global_semaphore = sem
+
+
+def report_trace(tag):
+    def alive(ref):
+        if ref is None:
+            return "?"
+        t = ref()
+        if t is None:
+            return "gone"
+        try:
+            return "live" if t.is_allocated() else "freed"
+        except Exception:  # noqa: BLE001
+            return "?"
+
+    hits = [e for e in TRACE if LO <= e[3] < HI]
+    print(f"L1TRACE {tag}: {len(TRACE)} L1 allocations traced, {len(hits)} at addresses in [{LO}, {HI})", flush=True)
+    for e in hits[-60:]:
+        mark = " <== SPOT" if e[3] == SPOT else ""
+        print(f"L1TR {tag} #{e[0]} stage {e[1]} {e[2]} addr {e[3]} grid {e[4]} shape {e[5]} {e[6]} {alive(e[8])} "
+              f"@ {e[7]}{mark}", flush=True)
+
+
 def main():
+    install_trace()
     mesh = open_mesh(trace_region_size=int(os.environ.get("TRACE_REGION", 268435456)),
                      l1_small_size=int(os.environ.get("L1_SMALL", 24576)))
     try:
         with heartbeat("l1dump"):
+            print(f"RES L1 allocator base {ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)}", flush=True)
+            STAGE[0] = "generator_init"
             g = NemoGenerator(mesh, max_batch=int(os.environ.get("MAX_NUM_SEQS", 16)),
                               max_seq_len=int(os.environ.get("MAX_MODEL_LEN", 1048576)), block_size=128)
             nblk = int(os.environ.get("NUM_BLOCKS", 9232))
+            report_trace("after_init")
+            STAGE[0] = "allocate_caches"
             g.allocate_caches(nblk)
             if os.environ.get("NEMOCHONK_PREFIX_CACHING", "1") == "1":
                 from ..tt.prefix import PrefixCache
@@ -122,10 +220,14 @@ def main():
                 pc = PrefixCache(g, 128, int(os.environ.get("NEMOCHONK_SNAPSHOTS", "64")))
                 print(f"RES prefix snapshot pool {pc.snaps.capacity}", flush=True)
             dump(mesh, "after_caches")
+            report_trace("after_caches")
+            STAGE[0] = "warm_prefill"
             t = time.perf_counter()
             done = g.warm_prefill(int(os.environ.get("MAX_BATCHED_TOKENS", 8192)), nblk)
             print(f"RES warm_prefill {time.perf_counter() - t:.1f} s {done}", flush=True)
             dump(mesh, "after_warm_prefill")
+            report_trace("after_warm_prefill")
+            STAGE[0] = "prepare_traces"
             try:
                 g.prepare_traces()
                 print("RES prepare_traces after the prefill warm-up: PASS", flush=True)
@@ -134,6 +236,7 @@ def main():
                 traceback.print_exc()
                 print("RES prepare_traces after the prefill warm-up: FAIL", flush=True)
                 dump(mesh, "at_throw")
+                report_trace("at_throw")
     finally:
         close_mesh(mesh)
 
