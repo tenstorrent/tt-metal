@@ -40,6 +40,8 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
         ]
         cbs.append(layer._cb(51, ttnn.bfloat16, 2048, 1))
     schedule = stage.projection_schedule
+    if stage.scan_trial:
+        assert schedule == 2 and stage.active_index_mode == "all_digits"
     if not schedule:
         return
     assert layer.readers == 3 and layer.cols == 3 and stage.out_k == 32
@@ -75,6 +77,9 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
     if defer:
         defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
         sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layer.cores, 0))
+    if stage.scan_trial & 2:
+        assert set(layer.peers) == set(coords(layer.mesh_device, [c for c, *_ in layer.assignments]))
+        defines.append(("NEMO_DSA_W2_GATE", "1"))
     reader.kernel_source = str(TT / "gdp" / "projection" / "mixed_read.cpp")
     reader.runtime_args = stream
     reader.compile_time_args = [3 * 96, 4 * 32, 32, depth, 1]
@@ -86,4 +91,6 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
     compute.kernel_source = str(TT / "batch" / "project.cpp")
     compute.runtime_args = active
     compute.defines = [("NEMO_REBALANCE", "1")]
+    if stage.scan_trial & 4:
+        compute.defines = [*compute.defines, ("NEMO_STRIPE_UNPACK", "1")]
     writer.defines = [*writer.defines, ("NEMO_SHORT_INDEXER", "1")]

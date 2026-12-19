@@ -151,6 +151,7 @@ def run(mesh, args, order=None):
             wave,
             pipeline,
             batch_digits,
+            scan_trial,
         ) in product(
             args.modes,
             indices,
@@ -166,7 +167,11 @@ def run(mesh, args, order=None):
             args.key_waves,
             args.kv_pipeline,
             args.batch_digits,
+            args.scan_trial,
         ):
+            layer.stage.scan_trial = scan_trial
+            if any(args.scan_trial):
+                print("scan trial", scan_trial, flush=True)
             layer.stage.batch_digits = batch_digits
             if any(args.batch_digits):
                 print("batch digits", batch_digits, flush=True)
@@ -371,6 +376,14 @@ def main():
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(5), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--batch-digits", type=int, nargs="+", choices=range(3), default=[0])
+    parser.add_argument(
+        "--scan-trial",
+        type=int,
+        nargs="+",
+        choices=range(8),
+        default=[0],
+        help="Bit mask for page table relays (1), W2 after scan (2), and stripe unpack (4). B16 supports 1.",
+    )
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
@@ -387,6 +400,14 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.scan_trial):
+        if args.scan_trial[0] or not args.check_cache or not args.profile or max(args.positions) >= 131072:
+            parser.error("Use --scan-trial 0 N with --check-cache --profile at positions below 131072")
+        if args.batch == 1:
+            if args.modes != ["all_digits"] or args.dsa_projection != [2]:
+                parser.error("B1 scan trials require --modes all_digits --dsa-projection 2")
+        elif args.batch != 16 or args.modes != ["heads_bins"] or max(args.scan_trial) != 1:
+            parser.error("Use --scan-trial 0 1 for --batch 16 --modes heads_bins")
     if any(args.kv_pipeline) and (
         args.kv_pipeline[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache
     ):

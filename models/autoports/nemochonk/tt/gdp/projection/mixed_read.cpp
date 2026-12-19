@@ -84,9 +84,14 @@ void stream() {
                 cb_push_back(cb, chunk);
                 previous = 0;
 #endif
+                const uint32_t sem = get_semaphore(NEMO_BANK_SEM);
+#ifdef NEMO_DSA_W2_GATE
+                // B1 DSA starts its scan only after the global W1 join.
+                // One scan worker releases each reader after its stripe.
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
+#else
                 // All readers on this bank must finish their W1 columns
                 // before a short reader can use its bandwidth for W2.
-                const uint32_t sem = get_semaphore(NEMO_BANK_SEM);
 #ifdef NEMO_BANK_PEERS
                 constexpr uint32_t peers = NEMO_BANK_PEERS;
 #else
@@ -98,6 +103,7 @@ void stream() {
                 }
                 noc_async_atomic_barrier();
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), peers);
+#endif
             }
 #endif
 #ifdef NEMO_GDP_INFLIGHT

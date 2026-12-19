@@ -41,6 +41,7 @@ class Attention:
     prefetch_keys = 0
     key_burst = 1
     key_wave = 1
+    scan_trial = 0
     kv_pipeline = 0
     batch_digits = 0
     compact_bins = False
@@ -150,6 +151,8 @@ class Attention:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]
         overlap = self.overlap_bins and mode == "heads_bins" and block == 32 and not dsa.cache.TILED_INDEX
         compact = self.compact_bins and overlap and capacity <= 131072
+        if self.scan_trial and batch == 1:
+            assert mode == "all_digits" and self.single_projection in (None, 2)
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -170,6 +173,8 @@ class Attention:
             prefetch_keys=8 if overlap else self.prefetch_keys,
             key_burst=self.key_burst,
             key_wave=self.key_wave,
+            scan_trial=self.scan_trial,
+            projection_peers=peers,
             kv_pipeline=7 if overlap else self.kv_pipeline,
             batch_digits=1 if compact else self.batch_digits,
             log_key_vc=self.log_key_vc,

@@ -7,6 +7,40 @@
 #include "norm_io.hpp"
 #endif
 
+#ifdef NEMO_TABLE_RELAY
+namespace dsa {
+// Each group runs one round. Only peer 0 uses semaphore 3 for
+// projection release. Keep it out of relay destinations, and at B16
+// give it a separate read because it may also join the key norms.
+constexpr uint32_t table_leader(uint32_t id) { return GROUPS == 4 && id && id < 8 ? 1 : id & ~7u; }
+
+inline void relay_table(uint32_t id, uint32_t table, uint32_t bytes) {
+    const auto src = table_leader(id);
+    if (src == id) {
+        for (uint32_t i = id + 1; i < N && table_leader(i) == id; ++i) {
+            signal(peer(i), 3);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        wait_for(3, 1);
+        noc_async_read(at(peer(src), table), table, bytes);
+        noc_async_read_barrier();
+    }
+}
+}  // namespace dsa
+#endif
+
+#ifdef NEMO_DSA_W2_GATE
+namespace dsa {
+inline void release_down(uint32_t id) {
+    if (id < 24) {
+        signal(get_arg_val<uint32_t>(79), 6);
+        noc_async_atomic_barrier();
+    }
+}
+}  // namespace dsa
+#endif
+
 #ifdef SHARE_TABLE
 namespace dsa {
 constexpr uint32_t PAGE_TABLE_READY = 15;
@@ -147,7 +181,10 @@ void kernel_main() {
         const auto pt = scratch + 2048;
         const auto needed = ((absolute / block + 1) * 4 + 63) & ~63u;
         const auto bytes = needed < table_bytes ? needed : table_bytes;
-#ifdef SHARE_TABLE
+#ifdef NEMO_TABLE_RELAY
+        static_assert(rounds(batch) == 1 && (batch == 1 || batch == 16));
+        const bool shared = table_leader(id) != id;
+#elif defined(SHARE_TABLE)
         static_assert(batch == 1 && GROUPS == 1);
         const bool shared = active && bytes > 16384;
         if (shared) {
@@ -173,7 +210,11 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
-#ifdef SHARE_TABLE
+#ifdef NEMO_TABLE_RELAY
+        if (active) {
+            relay_table(id, pt, bytes);
+        }
+#elif defined(SHARE_TABLE)
         if (shared) {
             wait_for(PAGE_TABLE_READY, N);
         }
@@ -492,10 +533,20 @@ void kernel_main() {
                 noc_async_atomic_barrier();
             }
 #endif
+#ifdef NEMO_DSA_W2_GATE
+            static_assert(batch == 1 && GROUPS == 1 && QUERY_GROUP == 8);
+            // The last key read has retired. Overlap the W2 reads with
+            // local selection and attention, before waiting for IDs.
+            release_down(id);
+#endif
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
             selected = get_read_ptr(SELECTED);
         } else {
+#ifdef NEMO_DSA_W2_GATE
+            // Dense and inactive lanes have no score loop.
+            release_down(id);
+#endif
             cb_push_back(INFO, 1);
         }
 #ifdef DSA_OWNER_HEADS

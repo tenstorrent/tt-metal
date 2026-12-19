@@ -57,6 +57,8 @@ def bind(
     log_key_vc=False,
     kv_pipeline=0,
     batch_digits=0,
+    scan_trial=0,
+    projection_peers=(),
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -191,6 +193,18 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if scan_trial:
+        assert block_size == 32 and kv.shape[-1] == 512 and not cache.TILED_INDEX
+        assert table.shape[-1] * block_size <= 131072
+        if batch == 1:
+            assert scan_trial in range(1, 8) and requested_index_mode == "all_digits" and groups == 1
+        else:
+            assert scan_trial == 1 and requested_index_mode == "heads_bins" and batch == 16 and groups == 4
+        if scan_trial & 1:
+            cache_options.append(("NEMO_TABLE_RELAY", "1"))
+        if scan_trial & 2:
+            assert norm is None and len(projection_peers) == len(set(projection_peers)) == 24
+            cache_options.append(("NEMO_DSA_W2_GATE", "1"))
     if kv_pipeline:
         assert kv_pipeline in range(1, 8) and bins and heads and batch == 16 and groups == 4
         assert kv.shape[-1] == 512 and block_size == 32
@@ -372,6 +386,7 @@ def bind(
             selected.buffer_address() if selected is not None else 0,
             exchange.xy if exchange else 0,
             *norm_args[i],
+            *([projection_peers[i]] if scan_trial & 2 and i < 24 else []),
         ]
         write_rt[group(core)][core.x][core.y] = [
             i,
