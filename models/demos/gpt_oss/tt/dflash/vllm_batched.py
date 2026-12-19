@@ -4111,22 +4111,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     f"(n {q[6]}), after lookup {q[7] * 1e3 / max(1, q[8]):.2f} (n {q[8]}), drafter acc by output pos "
                     f"{[(round(q[10 + 2 * k] / q[11 + 2 * k], 2), q[11 + 2 * k]) if q[11 + 2 * k] else None for k in range(4)]}; ring drafter accept hist {self._lstat.get('h')}; b2 {[(k_, self._lstat.get(k_)) for k_ in ('b2r', 'b2a', 'b2la')]}"
                 )
-            if os.environ.get("DFLASH_DUMP") and self._hist[slot] is not None:
-                import json as _json
-
-                with open(os.environ["DFLASH_DUMP"], "a") as f:
-                    f.write(
-                        _json.dumps(
-                            {
-                                "plen": self._plen[slot],
-                                "rq": q[:4],
-                                "wall": q[5:9],
-                                "bk": q[10:18],
-                                "out": self._hist[slot][self._plen[slot] :],
-                            }
-                        )
-                        + "\n"
-                    )
             self._rq[slot] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             self._props[slot] = None
         # the generator's per-slot state (the request's sampling seed); not the batch-1 class's session handling

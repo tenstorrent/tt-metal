@@ -195,17 +195,6 @@ class _TPAllReduce:
             for _ in range(2)
         ]  # fmt: skip
         self.calls = 0
-        # DFLASH_AR_PAD_KB (diagnostic, default 0): an extra resident L1 allocation of this many KB per core, made here
-        # (the lockstep allocator reserves a range on every core), to test whether a lower resident L1 alone changes
-        # the served text (the smaller-core all-reduce scratch lowers it ~64 KB in the serve)
-        pad = int(os.environ.get("DFLASH_AR_PAD_KB", "0")) * 1024 // 2048
-        self.pad = None
-        if pad and rows <= 64:  # (the 32 / 64-row instances: where 32:18,64:30 grows the scratch)
-            c0 = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
-            pmc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
-                                    ttnn.ShardSpec(c0, (TILE, pad * TILE), ttnn.ShardOrientation.ROW_MAJOR))  # fmt: skip
-            self.pad = ttnn.empty([1, 1, TILE, pad * TILE], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
-                                  memory_config=pmc)  # fmt: skip
 
     @classmethod
     def cores_for(cls, rows):
@@ -456,7 +445,6 @@ class _ResNorm:
 # DFLASH_AR_RN=1: the lane passes' TP all-reduces fused into the residual add + RMSNorm programs (_TPAllReduceResNorm);
 # default off (then this file runs exactly the _TPAllReduce + _ResNorm programs as before)
 AR_RN = os.environ.get("DFLASH_AR_RN", "0") == "1"
-AR_RN_WHERE = os.environ.get("DFLASH_AR_RN_WHERE", "both")  # (diagnostic: both / draft / verify passes)
 
 
 def _arrn_knobs():
@@ -1942,11 +1930,7 @@ class BatchedDraft:
         self.rn = _ResNorm(mesh, self.rows, self.hidden, self.res_mc,
                            width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.cores_for(self.rows), rows=self.rows))  # fmt: skip
         # (DFLASH_AR_RN=1) each all-reduce + residual add + norm in one program instead (None: off)
-        self.arrn = (
-            _TPAllReduceResNorm.make(mesh, self.rows, self.hidden, self.res_mc, self.rn)
-            if AR_RN_WHERE in ("both", "draft")
-            else None
-        )  # (DFLASH_AR_RN_WHERE: diagnostic)
+        self.arrn = _TPAllReduceResNorm.make(mesh, self.rows, self.hidden, self.res_mc, self.rn)
         self.kv_write = BatchedKVWrite(mesh, users, self.block, nkv, hd, block_size)
         # (the context pass's 8-layer write: one core per (user, kv head))
         self.kv_write_ctx = BatchedKVWrite(mesh, users, self.block, nkv, hd, block_size, head_split=True)
@@ -2395,11 +2379,7 @@ class BatchedVerify:
             self.resnorm.router_bias(l.mlp.router)
         self.resnorm.gamma(model.norm)
         # (DFLASH_AR_RN=1) each all-reduce + residual add + norm in one program instead (None: off)
-        self.arrn = (
-            _TPAllReduceResNorm.make(self.mesh, self.rows, self.hidden, self.residual_mc, self.resnorm)
-            if AR_RN_WHERE in ("both", "verify")
-            else None
-        )  # (DFLASH_AR_RN_WHERE: diagnostic)
+        self.arrn = _TPAllReduceResNorm.make(self.mesh, self.rows, self.hidden, self.residual_mc, self.resnorm)
         # the unpadded decode o_proj (batched_decode.BatchedOProj) is DRAM width-sharded: interleaved copies
         self.oproj_w = [
             ttnn.to_memory_config(layer.self_attn.batched_oproj.weight, ttnn.DRAM_MEMORY_CONFIG)

@@ -127,61 +127,6 @@ class DFlashRunner:
         mesh = self.model.mesh_device
         self.release_traces()
         self.compile()
-        if __import__("os").environ.get("DFLASH_LAYER_TIMING", "0") == "1" and not getattr(self, "_layer_timed", False):
-            # (diagnosis, once, before the real captures) the verify pass over its first n layers only: each layer's
-            # programs hand over to the next consumer, so a prefix + the LM head is a valid sequence; T(n) per n
-            import time as _t
-
-            from loguru import logger
-
-            self._layer_timed = True
-            v = self.verify
-            full = v.layers
-            res = {}
-            import os as _os
-
-            import torch as _torch
-
-            cases = []
-            for case in _os.environ.get("DFLASH_LAYER_CASES", "same:16,rand:16,rand:90000,same:90000").split(","):
-                kind, pos = case.split(":")
-                for n in [int(x) for x in _os.environ.get("DFLASH_LAYER_NS", "0,12,24").split(",")]:
-                    cases.append((kind, int(pos), n))
-            for kind, pos, n in cases:
-                g = _torch.Generator().manual_seed(n)
-                toks = [1000] * 8 if kind == "same" else _torch.randint(1000, 60000, (8,), generator=g).tolist()
-                tt_ = ttnn.from_torch(
-                    _torch.tensor(toks, dtype=_torch.int32).reshape(1, -1),
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                )
-                ttnn.copy_host_to_device_tensor(tt_, v.tokens)
-                v.set_positions(pos)
-                n_key = f"{kind}@{pos}/{n}"
-                v.layers = full[:n]
-                try:
-                    v.forward()  # compiles this prefix's programs (eagerly)
-                    ttnn.synchronize_device(mesh)
-                    t = ttnn.begin_trace_capture(mesh, cq_id=0)
-                    v.forward()
-                    ttnn.end_trace_capture(mesh, t, cq_id=0)
-                    ttnn.execute_trace(mesh, t, cq_id=0, blocking=True)
-                    ts = []
-                    for _ in range(30):
-                        t0 = _t.perf_counter()
-                        ttnn.execute_trace(mesh, t, cq_id=0, blocking=False)
-                        ttnn.synchronize_device(mesh)
-                        ts.append((_t.perf_counter() - t0) * 1e3)
-                    ttnn.release_trace(mesh, t)
-                    ts.sort()
-                    res[n_key] = round(ts[len(ts) // 2], 3)
-                except Exception as e:
-                    res[n_key] = repr(e)[:200]
-                finally:
-                    v.layers = full
-            logger.info(f"DFLASH_LAYER_TIMING verify over first n layers (median, min ms): {res}")
-            self.compile()
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         self.fused.forward()
         self.verify.forward()
