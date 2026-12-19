@@ -113,6 +113,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - Copy of the run spec: run_spec.json next to this file.
 
 ## Hours and cost
+- At 02:12Z: 21.4 h of 48 used; API-equivalent cost **$586** (7155 model calls; output 6.3M tokens, cache read 1510M,
+  input + cache write 30.5M; opus $584, sonnet $2). By agent: MoE/GDN $128, QSA $106, main $90, prefill $83, adapter
+  $76, LM head/sampler + harness $73, others $30.
 - At 23:05Z: 18.3 h of 48 used; API-equivalent cost $496 (6178 model calls; output 5.7M tokens, cache read 1295M,
   input + cache write 23.5M).
 - At 17:15Z: 12.6 h of 48 used; API-equivalent cost $354 (bringup/run_cost.py: 4265 model calls; output 4.3M
