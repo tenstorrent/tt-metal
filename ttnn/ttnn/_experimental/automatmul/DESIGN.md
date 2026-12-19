@@ -427,7 +427,10 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   every row-major test untilizing a matmul's Dst failed, 1D / 2D / BANDS SPILL 0 / ROWS; those through copy_tile or the bias
   add passed). Untilize a matmul's output from tiles: pack them, then copy_tile + pack_untilize_dest or the fast untilize
   (both also need the BH Dst remap, llk_math_reconfig_remap(true), set with no Dst tile live). tt-metal's own
-  untilize_out (SUPPORT_MATRIX T-10) is wrong on BH too.
+  untilize_out (SUPPORT_MATRIX T-10) is wrong on BH too. tt-metal's fast untilize (api/compute/experimental/
+  fast_untilize.h) does not set the unpacker / math SrcA and SrcB formats: a standalone untilize program starts with its
+  input's; inside a matmul kernel they hold the weight's (bf8 / bf4) or the partials' (fp32), so reconfig_data_format(in,
+  in) first (Galaxy 295926: every bf16 fast untilize after a bf8 weight read garbage, PCC ~0).
 
 ### 1.7 SFPU
 
