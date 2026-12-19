@@ -16804,10 +16804,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   covers the RX doors' links only). The term (the 2D program's NoC1 flows in the sender NoC's max-min fill, capped at
   bytes per call / t_matmul) is owned by GCL8 (GCL6's formulation, the same mechanism as GCL6-1's q_gdn_out); GCL5
   verifies this cell on the Galaxy when it lands (the M1 price: release blocker, target B >= A + ~52 us on this cell).
-  Open (GCL5-FB-2): offline vs device contour agreement. The offline harness (scratchpad krn, contour=<file>) loads a
-  die's cached contour, but the jobs found no contour file under their AMM_CACHE_DIR (/tmp/g5_amm_new on a09u14): the
-  dies' calibrated contours the device planner used are not yet captured, so the harness still plans this cell with
-  its static 75 W Galaxy contour (6 x 8 everywhere) where the device ranks 12 x 8 first for bf8 and s != 1.
+  GCL5-FB-2 (offline vs device agreement; resolved): the offline harness planned 6 x 8 everywhere because its ccl
+  ring kept the default compute grid fx = 11 on the Galaxy (ring.fx / fy unset for plat=glx) and synthetic eth
+  channels; the device's grid is 12 x 10 (compute_with_storage_grid_size). With cfx / cfy 12 x 10 and the real axis-0
+  channels (ceth from the cluster yaml; GCL8's scratchpad/gcl8/krn/krn_audit_hall.cpp) the harness reproduces the
+  device's plan logs exactly (A 6 x 8 NoC0 0.2100, B 12 x 8 NoC1 0.2270; the unforced bf8 pick B, priced 330.5 vs A's
+  396.9). The clock contour was not the cause (the harness's 75 W and default contours both kept 6 x 8 with fx = 11);
+  the harness can also load a die's cached contour (contour=<file>) where one is captured.
 
 ## 5. Contradictions between sources (latest state)
 
