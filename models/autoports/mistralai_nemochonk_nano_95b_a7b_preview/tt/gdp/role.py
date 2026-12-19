@@ -45,6 +45,11 @@ CONV_ROWS = os.environ.get("NEMO_GDP_CONV_ROWS", "1") == "1"
 # 105.91 -> 103.57 us/program (GDP compute 25.3 -> 22.6 us: the sections are SFPU bound, not pack / unpack latency
 # bound), B=1 unchanged (one item). The section-to-section CBs (PER_ITEM_ILV) hold a page set per item.
 ILV = os.environ.get("NEMO_GDP_ILV", "1") == "1"
+# NEMO_GDP_STATE_BR (opt-in, default 0): the BRISC (idle until the first p) reads every item's fp32 state instead of
+# the NCRISC, so the NCRISC's landing wait and item tiles no longer sit behind the state's DRAM reads (gdp_relays2:
+# B=16 upc2 0x602 state-in med 46.6 us, the landing wait 0x603 returns 0.02 us later; the relays are done by 38-40).
+# The compute needs the state first at r1 (after gates, conv, sel: ~7.8 us at upc 2).
+STATE_BR = os.environ.get("NEMO_GDP_STATE_BR", "0") == "1"
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 # the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
 # recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
@@ -288,7 +293,7 @@ class GdpRole:
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
             defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK)),
-                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []) + (["GDP_ILV"] if self.ilv else []),
+                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []) + (["GDP_ILV"] if self.ilv else []) + (["GDP_STATE_BR"] if STATE_BR else []),
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)

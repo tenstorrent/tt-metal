@@ -11,6 +11,7 @@
 //                  land_count2, h, users[gdp_items]. Two landing waves (role.py WAVE1_TILES): wave 1 (q, k, gates)
 //                  signals land_sem, wave 2 (v, z) land_sem2 (= land_sem with the total count for a one-wave producer)
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
+//                  GDP_STATE_BR: the BRISC also reads the items' states into cb_s / cb_sc first (mark 0x608)
 // TRISC: none.
 // Binary size: two back-to-back programs' kernels must fit the 69 KB kernel-config ring of a core. GDP_OS (bit 0
 // unpack, 1 math, 2 pack) builds those TRISCs at Os (role.py OS_MASK).
@@ -70,18 +71,26 @@ void kernel_main() {
     tr.mark(0x601);
 
     // activation-independent inputs of every item
+    // GDP_STATE_BR: the BRISC reads the states (cb_s / cb_sc), this RISC only the conv history and head constants
+#if !defined(GDP_STATE_BR)
     cb_reserve_back(cb_s, NI * state_tiles);
     cb_reserve_back(cb_sc, NI * state_tiles);
+    const uint32_t s_l1 = get_write_ptr(cb_s);
+#else
+    (void)state;
+#endif
     cb_reserve_back(cb_h, NI * 3);
     cb_reserve_back(cb_hc, 6);
     cb_reserve_back(cb_hf, 2);
-    const uint32_t s_l1 = get_write_ptr(cb_s), h_l1 = get_write_ptr(cb_h);
+    const uint32_t h_l1 = get_write_ptr(cb_h);
     for (uint32_t k = 0; k < NI; ++k) {
         const uint32_t slot = slot_tab[users[k]];
+#if !defined(GDP_STATE_BR)
         const uint32_t sh = slot * 6 + h;
         for (uint32_t t = 0; t < state_tiles; ++t) {
             noc_async_read_page(sh * state_tiles + t, state, s_l1 + (k * state_tiles + t) * FP32_TILE);
         }
+#endif
         read_conv_history(conv, slot, h, stage0 + k * 4 * STAGE_ROW);
     }
     for (uint32_t t = 0; t < 6; ++t) {
@@ -100,8 +109,10 @@ void kernel_main() {
     cb_push_back(cb_h, NI * 3);
     cb_push_back(cb_hc, 6);
     cb_push_back(cb_hf, 2);
+#if !defined(GDP_STATE_BR)
     cb_push_back(cb_s, NI * state_tiles);
     cb_push_back(cb_sc, NI * state_tiles);
+#endif
     tr.mark(0x602);
 
 #if GDP_WAVES == 2
@@ -226,6 +237,22 @@ void kernel_main() {
     noc_async_read_page(0, slots, slot_l1);
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+#if defined(GDP_STATE_BR)
+    // every item's fp32 state (activation independent; the compute needs it first at the recurrence)
+    cb_reserve_back(cb_s, NI * state_tiles);
+    cb_reserve_back(cb_sc, NI * state_tiles);
+    const uint32_t s_in = get_write_ptr(cb_s);
+    for (uint32_t k = 0; k < NI; ++k) {
+        const uint32_t sh = slot_tab[users[k]] * 6 + h;
+        for (uint32_t t = 0; t < state_tiles; ++t) {
+            noc_async_read_page(sh * state_tiles + t, state, s_in + (k * state_tiles + t) * FP32_TILE);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_s, NI * state_tiles);
+    cb_push_back(cb_sc, NI * state_tiles);
+    tr.mark(0x608);
+#endif
 
     // every item's p first (the compute defers the state updates until all p are out), then the states
     for (uint32_t k = 0; k < NI; ++k) {
