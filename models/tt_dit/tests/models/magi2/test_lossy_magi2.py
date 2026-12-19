@@ -258,3 +258,15 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
             logger.info(f"LOSSY SPEEDUP {tag} {name}: {run_s:.1f} s vs base {base_s:.1f} s = {base_s / run_s:.3f}x "
                         f"(preview {t['preview_denoise_s']:.1f} vs {steady['timings']['preview_denoise_s']:.1f} s)")  # fmt: skip
     pipe.config, pipe.refiner_config = base_cfg, base_rcfg
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_lossy_setup(mesh_device):
+    """Loads every model once, writing the DiT tensor caches and the text encoder's weight cache on a node that lacks
+    them (a cold load takes longer than test_lossy_candidates allows); quick on a warm node."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    pipe.load(refine=True, images=True)
+    logger.info(f"LOSSY SETUP loads {json.dumps(pipe.timings)}")
