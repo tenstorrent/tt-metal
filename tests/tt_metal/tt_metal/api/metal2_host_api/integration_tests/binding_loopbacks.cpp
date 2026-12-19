@@ -374,6 +374,124 @@ TEST_F(ProgramSpecHWTest, TensorAccessorBindingLoopback) {
     EXPECT_EQ(output_data, input_data);
 }
 
+// End-to-end proof for Metal 2.0 relax_buffer_type -> ArgConfig::RuntimeIsDram:
+// A single compiled Program (built from a DRAM TensorSpec with relax_buffer_type=true) switches
+// across all 4 DRAM/L1 interleaved combinations via update_program_run_args without recompilation.
+TEST_F(ProgramSpecHWTest, TensorAccessorRelaxBufferTypeSwitchesDramAndL1WithoutRecompile) {
+    auto mesh_device = devices_.at(0);
+
+    constexpr uint32_t num_pages = 8;
+    constexpr uint32_t page_size = 1024;
+    constexpr uint32_t num_dfb_entries = 4;
+    const NodeCoord node{0, 0};
+
+    auto page_config = PageConfig(Layout::ROW_MAJOR);
+    auto dram_spec = TensorSpec(
+        Shape{num_pages, 512},
+        TensorLayout(DataType::BFLOAT16, page_config, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    auto l1_spec = TensorSpec(
+        Shape{num_pages, 512},
+        TensorLayout(DataType::BFLOAT16, page_config, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+
+    MeshTensor dram_in = MeshTensor::allocate_on_device(*mesh_device, dram_spec);
+    MeshTensor dram_out = MeshTensor::allocate_on_device(*mesh_device, dram_spec);
+    MeshTensor l1_in = MeshTensor::allocate_on_device(*mesh_device, l1_spec);
+    MeshTensor l1_out = MeshTensor::allocate_on_device(*mesh_device, l1_spec);
+
+    ProgramSpec spec;
+    spec.name = "ta_relax_buffer_type_loopback";
+
+    auto producer = MakeMinimalGen1DMKernel("producer", DataMovementProcessor::RISCV_0);
+    producer.source = "tests/tt_metal/tt_metal/test_kernels/dataflow/tensor_accessor_loopback_producer.cpp";
+    producer.advanced_options.num_runtime_varargs = 1;
+
+    auto consumer = MakeMinimalGen1DMKernel("consumer", DataMovementProcessor::RISCV_1);
+    consumer.source = "tests/tt_metal/tt_metal/test_kernels/dataflow/tensor_accessor_loopback_consumer.cpp";
+    consumer.advanced_options.num_runtime_varargs = 1;
+
+    auto dfb = MakeMinimalDFB("input_dfb", page_size, num_dfb_entries);
+    dfb.data_format_metadata = tt::DataFormat::Float16_b;
+    producer.dfb_bindings.push_back(ProducerOf(DFBSpecName{"input_dfb"}, "input_dfb"));
+    consumer.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"input_dfb"}, "input_dfb"));
+
+    BindTensorParameterToKernel(producer, "input_tensor", "input_tensor");
+    BindTensorParameterToKernel(consumer, "output_tensor", "output_tensor");
+
+    const TensorSpecRelaxations relax_bt{.relax_buffer_type = true};
+    spec.kernels = {producer, consumer};
+    spec.dataflow_buffers = {dfb};
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = TensorParamName{"input_tensor"}, .spec = dram_spec, .relaxations = relax_bt},
+        TensorParameter{.unique_id = TensorParamName{"output_tensor"}, .spec = dram_spec, .relaxations = relax_bt},
+    };
+    spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit_0", node, {"producer", "consumer"})};
+
+    // Compile ONCE and reuse the same Program across all 4 DRAM/L1 combinations.
+    Program program(*mesh_device, spec);
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = KernelSpecName{"producer"},
+            .advanced_options = AdvancedKernelRunArgs{.runtime_varargs = {{node, {num_pages}}}},
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = KernelSpecName{"consumer"},
+            .advanced_options = AdvancedKernelRunArgs{.runtime_varargs = {{node, {num_pages}}}},
+        },
+    };
+    params.tensor_args = {
+        {TensorParamName{"input_tensor"}, TensorArgument{dram_in}},
+        {TensorParamName{"output_tensor"}, TensorArgument{dram_out}},
+    };
+    program.set_program_run_args(params);
+
+    distributed::MeshWorkload workload;
+    const distributed::MeshCoordinateRange device_range(mesh_device->shape());
+    workload.add_program(device_range, std::move(program));
+
+    auto& cq = mesh_device->mesh_command_queue(0);
+    struct Combo {
+        const char* name;
+        MeshTensor* in;
+        MeshTensor* out;
+        const TensorSpec* in_spec;
+        float offset;
+    };
+    const std::array<Combo, 4> combos = {{
+        {"DRAM->DRAM", &dram_in, &dram_out, &dram_spec, 1.0f},
+        {"L1->L1", &l1_in, &l1_out, &l1_spec, 100.0f},
+        {"DRAM->L1", &dram_in, &l1_out, &dram_spec, 200.0f},
+        {"L1->DRAM", &l1_in, &dram_out, &l1_spec, 300.0f},
+    }};
+
+    for (size_t c = 0; c < combos.size(); ++c) {
+        const auto& combo = combos[c];
+        SCOPED_TRACE(combo.name);
+
+        std::vector<bfloat16> input_data(dram_spec.logical_shape().volume());
+        for (size_t i = 0; i < input_data.size(); ++i) {
+            input_data[i] = bfloat16(combo.offset + static_cast<float>(i % 251));
+        }
+        auto input_host = HostTensor::from_vector(input_data, *combo.in_spec);
+        cq.enqueue_write_tensor(input_host, *combo.in);
+
+        if (c > 0) {
+            ProgramRunArgs update;
+            update.tensor_args = {
+                {TensorParamName{"input_tensor"}, TensorArgument{*combo.in}},
+                {TensorParamName{"output_tensor"}, TensorArgument{*combo.out}},
+            };
+            workload.get_programs().at(device_range).update_program_run_args(update);
+        }
+
+        distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+
+        auto output_data = cq.enqueue_read_tensor(*combo.out).to_vector<bfloat16>();
+        ASSERT_EQ(output_data.size(), input_data.size());
+        EXPECT_EQ(output_data, input_data);
+    }
+}
+
 // ============================================================================
 // LocalTensorAccessor Binding — Compute (TRISC) Compile + Token-Wiring Proof
 // ============================================================================

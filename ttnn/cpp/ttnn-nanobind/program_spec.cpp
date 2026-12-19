@@ -161,7 +161,7 @@ static_assert(reflect::size<m2::SemaphoreSpec>() == 3, "advanced_options is C++ 
 static_assert(reflect::size<m2::ScratchpadSpec>() == 5, "advanced_options is C++ only");
 static_assert(reflect::size<DMConfig::DataMovement1XXConfig>() == 4);
 static_assert(reflect::size<DMConfig::DataMovement2XXConfig>() == 2);
-static_assert(reflect::size<DMConfig>() == 2);
+static_assert(reflect::size<DMConfig>() == 3);
 static_assert(reflect::size<ComputeConfig::Compute1XXConfig>() == 1);
 static_assert(reflect::size<ComputeConfig::Compute12XConfig>() == 1);
 static_assert(reflect::size<ComputeConfig::Compute2XXConfig>() == 3);
@@ -582,14 +582,20 @@ void bind_hardware_configs(nb::module_& mod) {
             "__init__",
             [](DMConfig* self,
                std::optional<DMConfig::DataMovement1XXConfig> config_1xx,
-               std::optional<DMConfig::DataMovement2XXConfig> config_2xx) {
-                new (self) DMConfig{.config_1xx = config_1xx, .config_2xx = std::move(config_2xx)};
+               std::optional<DMConfig::DataMovement2XXConfig> config_2xx,
+               bool dtype_invariant) {
+                new (self) DMConfig{
+                    .config_1xx = config_1xx,
+                    .config_2xx = std::move(config_2xx),
+                    .dtype_invariant = dtype_invariant};
             },
             nb::kw_only(),
             nb::arg("config_1xx") = dm_defaults.config_1xx,
-            nb::arg("config_2xx") = dm_defaults.config_2xx)
+            nb::arg("config_2xx") = dm_defaults.config_2xx,
+            nb::arg("dtype_invariant") = dm_defaults.dtype_invariant)
         .def_rw("config_1xx", &DMConfig::config_1xx, COPY, setter_accepts_none())
-        .def_rw("config_2xx", &DMConfig::config_2xx, COPY, setter_accepts_none());
+        .def_rw("config_2xx", &DMConfig::config_2xx, COPY, setter_accepts_none())
+        .def_rw("dtype_invariant", &DMConfig::dtype_invariant);
 
     // ttnn's helpers, which also set config_2xx, stand in for Metal's CreateReaderDataMovementConfig and
     // CreateWriterDataMovementConfig.

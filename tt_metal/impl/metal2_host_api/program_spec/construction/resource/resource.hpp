@@ -58,6 +58,7 @@ struct ResolvedTensorParameter {
     // For now, since there are only two mutually exclusive possibilities, it's sufficient to
     // distinguish them with a boolean.
     bool runtime_field_is_page_size = false;
+    bool runtime_field_has_layout_flags = false;
 
     // Per-node allocated tensor (see TensorBindingHandle::is_per_node).
     bool is_per_node = false;

@@ -111,7 +111,9 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
     if (is_sharded) {
         args_config.set(tensor_accessor::ArgConfig::Sharded);
     }
-    if (is_dram) {
+    if (relax_bt) {
+        args_config.set(tensor_accessor::ArgConfig::RuntimeIsDram);
+    } else if (is_dram) {
         args_config.set(tensor_accessor::ArgConfig::IsDram);
     }
     if (dyn_shape) {
@@ -144,10 +146,12 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
     } else {
         TT_FATAL(!is_sharded, "Internal error: dynamic page size should not occur on a sharded tensor parameter");
 
-        // One runtime field: the page size, re-derived from the bound buffer each dispatch
-        // and emitted immediately after the base-address word (see EmitBindingCrtaValues).
-        result.extra_crta_words = 1;
+        // Runtime fields emitted immediately after the base-address word (see EmitBindingCrtaValues):
+        // optional layout_flags word (when relax_buffer_type / RuntimeIsDram is set), followed by
+        // the aligned page size word.
+        result.extra_crta_words = (relax_bt ? 1u : 0u) + 1u;
         result.runtime_field_is_page_size = true;
+        result.runtime_field_has_layout_flags = relax_bt;
     }
 
     // The rest of the logic in this function pertains to sharded tensors only.
@@ -269,6 +273,7 @@ TensorBindingsForKernel ResolveTensorBindingsForKernel(
             handle.addr_crta_offset = static_cast<uint32_t>(crta_word_index * sizeof(uint32_t));
             handle.num_runtime_field_crta_words = resolved.extra_crta_words;
             handle.runtime_field_is_page_size = resolved.runtime_field_is_page_size;
+            handle.runtime_field_has_layout_flags = resolved.runtime_field_has_layout_flags;
             const uint32_t binding_words = 1u + resolved.extra_crta_words;
             crta_word_index += binding_words;
             binding_section_words += binding_words;

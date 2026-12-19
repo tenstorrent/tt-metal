@@ -192,6 +192,9 @@ void TensorAccessorArgs::update_args_config() {
         TT_FATAL(
             !args_config_.test(tensor_accessor::ArgConfig::RuntimePageSize),
             "RuntimePageSize is not supported for a sharded buffer");
+        TT_FATAL(
+            !args_config_.test(tensor_accessor::ArgConfig::RuntimeIsDram),
+            "RuntimeIsDram is not supported for a sharded buffer");
     } else {
         // An interleaved buffer can take only its page size and/or DRAM/L1 flag at runtime.
         args_config_ = (args_config_ & tensor_accessor::ArgConfig::RuntimePageSize) |

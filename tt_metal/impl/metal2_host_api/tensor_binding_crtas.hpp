@@ -8,6 +8,7 @@
 #include <limits>
 
 #include <tt_stl/assert.hpp>
+#include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "impl/kernels/kernel.hpp"
@@ -56,12 +57,17 @@ void EmitBindingCrtaValues(const TensorBindingHandle& handle, const MeshTensor& 
         "source them from.",
         handle.tensor_parameter_name);
 
+    if (handle.runtime_field_has_layout_flags) {
+        // Layout-flags runtime field (interleaved relax_buffer_type / RuntimeIsDram): emit the
+        // packed is_sharded/is_dram header before aligned_page_size to match TensorAccessorArgs.
+        emit(tensor_accessor::pack_runtime_layout_flags(/*is_sharded=*/false, buffer->is_dram()));
+    }
+
     if (handle.runtime_field_is_page_size) {
-        // Page-size runtime field (interleaved row-major): emit the buffer's aligned page size, re-derived
-        // each dispatch so it tracks a width-varying tensor across program-cache hits. Exactly one
-        // word by construction (ResolveTensorParameterStaticCTAs reserves a single slot). No
-        // BufferDistributionSpec is involved -- interleaved tensors have none, which is exactly why
-        // the field-kind discriminator exists (the shape path below would FATAL on a missing BDS).
+        // Page-size runtime field (interleaved row-major or relax_buffer_type): emit the buffer's
+        // aligned page size, re-derived each dispatch so it tracks width/alignment changes across
+        // program-cache hits. No BufferDistributionSpec is involved -- interleaved tensors have
+        // none, which is exactly why the field-kind discriminator exists.
         emit(static_cast<uint32_t>(buffer->aligned_page_size()));
         return;
     }
