@@ -254,6 +254,7 @@ class Ideogram4TransformerBlock(Module):
             q_chunk_size=self.sdpa_q_chunk_size,
             k_chunk_size=self.sdpa_k_chunk_size,
             exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
         )
         # Ring SDPA (sequence parallel) reserves the last worker row for the CCL all-gather.
         self.sdpa_worker_grid = (device_grid.x, device_grid.y - 1)
@@ -331,6 +332,7 @@ class Ideogram4TransformerBlock(Module):
                 q_chunk_size=qc,
                 k_chunk_size=self.sdpa_k_chunk_size,
                 exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
             )
             self._ring_sdpa_pc_cache[qc] = pc
         return pc
@@ -591,7 +593,7 @@ class Ideogram4TransformerBlock(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=self.sp_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(self.sp_axis),
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
             )  # [B, n_local_heads, L/sp, head_dim]

@@ -19,17 +19,13 @@ from tracy import signpost
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_20b_config import GptOss20BConfig
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.minimax_m3_config import MiniMaxM3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import fabric_to_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -66,6 +62,7 @@ def run_combine(
     dispatched_buffer_layout,
     use_fp8_output,
     num_links=2,
+    sp_axis=0,
 ):
     """Run the TTNN combine op in isolation against the torch reference. Shared body for the
     per-model test entrypoints below — they differ only on the (emb_dim, num_routed_experts,
@@ -77,12 +74,13 @@ def run_combine(
     # Log fabric config
     logger.debug(f"Fabric max payload size: {ttnn.get_tt_fabric_max_payload_size_bytes()}")
 
-    mesh_config = extract_mesh_config(mesh_device)
-    sp_axis = mesh_config.sp_axis
+    mesh_config = extract_mesh_config(mesh_device, sp_axis)
     dispatch_group_size = mesh_config.dispatch_group_size
     num_dispatch_groups = mesh_config.num_dispatch_groups
 
-    logger.debug(f"Testing with {mesh_device.shape=}, {num_devices=} {dispatch_group_size=} {num_dispatch_groups=}")
+    logger.debug(
+        f"Testing with {sp_axis=}, {mesh_device.shape=}, {num_devices=} {dispatch_group_size=} {num_dispatch_groups=}"
+    )
     ttnn.visualize_mesh_device(mesh_device)
 
     signpost(
@@ -176,7 +174,7 @@ def run_combine(
     dispatched_buffer, dispatched_metadata = torch_dispatch_module(x, weights, indices, expert_offsets)
 
     # Use different sharding: shard both dimensions
-    mesh_mapper = get_ep_mesh_mapper(mesh_device)
+    mesh_mapper = get_ep_mesh_mapper(mesh_device, sp_axis)
 
     tt_dispatched_buffer = ttnn.from_torch(
         dispatched_buffer,
@@ -186,8 +184,13 @@ def run_combine(
         dtype=ttnn.bfloat16,
     )
 
+    # The combine kernel reads each token's source as a row-major mesh index.
+    device_metadata = ExpertMapping.metadata_source_for_sp_axis(
+        dispatched_metadata, num_dispatch_groups, dispatch_group_size, sp_axis
+    )
+
     tt_dispatched_metadata = ttnn.from_torch(
-        dispatched_metadata,
+        device_metadata,
         mesh_mapper=mesh_mapper,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
@@ -196,14 +199,14 @@ def run_combine(
 
     tt_expert_token_counts = ttnn.from_torch(
         expert_token_counts,
-        mesh_mapper=get_expert_token_counts_mesh_mapper(mesh_device),
+        mesh_mapper=get_expert_token_counts_mesh_mapper(mesh_device, sp_axis),
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         dtype=ttnn.int32,
     )
     tt_expert_region_offsets = ttnn.from_torch(
         expert_region_offsets,
-        mesh_mapper=get_expert_token_counts_mesh_mapper(mesh_device),
+        mesh_mapper=get_expert_token_counts_mesh_mapper(mesh_device, sp_axis),
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         dtype=ttnn.int32,
@@ -253,7 +256,7 @@ def run_combine(
         return
 
     # Step 6: Convert ttnn output to torch for comparison
-    mesh_composer = get_ep_mesh_composer(mesh_device)
+    mesh_composer = get_ep_mesh_composer(mesh_device, sp_axis)
 
     tt_output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)
     if use_fp8_output:
@@ -325,6 +328,8 @@ SINGLE_GLX_AND_PROXY_MESHES = _Test_Mesh(
         (4, 1): ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
         (4, 2): ttnn.FabricConfig.FABRIC_2D,
         (2, 2): ttnn.FabricConfig.FABRIC_2D,
+        # One 4x4 prefill stage (a Galaxy tray half): SP on the axis-0 line; only the axis-1 ring survives.
+        (4, 4): ttnn.FabricConfig.FABRIC_2D_TORUS_X,
     },
 )
 
@@ -345,15 +350,11 @@ ONLY_PROXY_QB_MESH = _Test_Mesh(
 COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, SINGLE_GLX_AND_PROXY_MESHES),
     ("glm_53", GLM53Config, ONLY_PROXY_QB_MESH),
-    ("kimi_k2_7", KimiK27Config, ONLY_PROXY_QB_MESH),
-    ("minimax_m27", MiniMaxM27Config, ONLY_PROXY_QB_MESH),
-    ("dsv4_pro", DeepSeekV4ProConfig, ONLY_PROXY_QB_MESH),
-    ("dsv4_flash", DeepSeekV4FlashConfig, ONLY_PROXY_QB_MESH),
+    ("moe_7168x2048", Moe7168x2048, ONLY_PROXY_QB_MESH),
+    ("moe_3072x1536", Moe3072x1536, ONLY_PROXY_QB_MESH),
+    ("dsv4_pro", ProShape, ONLY_PROXY_QB_MESH),
+    ("dsv4_flash", FlashShape, ONLY_PROXY_QB_MESH),
     ("gptoss_120b", GptOss120BConfig, ONLY_PROXY_QB_MESH),
-    # Mistral-Small-4-119B: 128 experts top-4 over a 4096 emb, the same expert/topk pair as
-    # gptoss_120b, so _model_scaledown_for_combine hits its max() floors on the smaller proxy
-    # meshes (top-k cannot scale below 2, experts below the chip count) rather than dividing freely.
-    ("mistral4", MistralSmall4Config, ONLY_PROXY_QB_MESH),
 ]
 
 
@@ -392,6 +393,7 @@ def _topo_marker(mesh, fabric_cfg):
 def _mesh_id(mesh, fabric_cfg):
     profile = {
         ttnn.FabricConfig.FABRIC_2D: "fabric2d",
+        ttnn.FabricConfig.FABRIC_2D_TORUS_X: "torus-x",
         ttnn.FabricConfig.FABRIC_2D_TORUS_Y: "torus-y",
         ttnn.FabricConfig.FABRIC_2D_TORUS_XY: "torus-xy",
     }[fabric_cfg]

@@ -1,0 +1,31 @@
+---
+# The script only prints bake targets; buildx needs no daemon for that.
+jobs:
+  - id: check-docker-bake-ci
+    name: Check Docker Bake CI
+    description: Validate the CI-facing Docker Bake wiring without building images
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: basic-dev-image
+          image: basic-dev
+        resources:
+          requests:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+          limits:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+    packages:
+      distro: [docker-buildx]
+    steps:
+      - id: validate
+        kind: shell
+        shell:
+          run:
+            - python3 .github/scripts/validate-docker-bake-ci.py

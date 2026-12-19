@@ -87,9 +87,9 @@ public:
     // ===== DATA channel (a block + a ready signal) =====
     // send() handles receiver readiness when enabled, data multicast, ready signaling, and source L1 protection.
     // With SOURCE_GUARD=CallerManaged, the caller provides that protection, so send() may return before the NoC
-    // finishes reading source L1.
+    // finishes reading source L1. A Flag signal carries `value` (>= VALID) with the block, as send_signal() does.
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
-    FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size);
+    FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value = VALID);
 
     // ===== CONTROL channel (a signal with no data block) =====
     // Handle receiver readiness when enabled, then broadcast a control signal.
@@ -102,7 +102,7 @@ public:
 private:
     template <SenderMcastMode RECTANGLE_MCAST_MODE>
     FORCE_INLINE void send_rectangle_(
-        const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size);
+        const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value);
     FORCE_INLINE void send_data_(
         const RectangleRuntimeArguments& rectangle,
         bool loopback,
@@ -114,6 +114,8 @@ private:
         const RectangleRuntimeArguments& rectangle, bool loopback, uint32_t mcast_dests, uint32_t value = VALID);
     template <SourceL1Guard SOURCE_GUARD>
     FORCE_INLINE void fence_(bool loopback);
+    // After a round: a rotating Flag sender clears its flag, a fixed one holds `value` for its observers.
+    FORCE_INLINE void settle_own_flag_(uint32_t value);
     FORCE_INLINE void local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size);
 
     Noc noc_;

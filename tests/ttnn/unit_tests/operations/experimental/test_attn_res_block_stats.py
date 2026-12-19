@@ -5,8 +5,8 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import comp_pcc, run_for_blackhole
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_num_links, per_axis_topology
+from tt_py_test_utils_common.utility_functions import comp_pcc, run_for_blackhole
+from tests.ttnn.unit_tests.operations.experimental.fabric_topology import get_num_links, per_axis_topology
 
 pytestmark = run_for_blackhole()
 
@@ -115,7 +115,7 @@ def test_attn_res_block_stats_gathered(mesh_device, device_params, num_sites, pe
         gathered=gathered,
         cluster_axis=TP_AXIS,
         semaphore=semaphore,
-        topology=per_axis_topology()[TP_AXIS],
+        topology=per_axis_topology(mesh_device=mesh_device)[TP_AXIS],
         num_links=num_links,
     )
 
