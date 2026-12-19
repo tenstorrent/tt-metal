@@ -688,6 +688,9 @@ struct TernaryPerCoreArgs {
     std::vector<uint32_t> writer;   // flat, kNumWriterArgs per core
     std::vector<uint32_t> compute;  // flat, kNumComputeArgs per core
 
+    // Any active row supplies dispatch-wide values. No-op rows are zero-filled.
+    size_t active_row = 0;
+
     // Start of core i's row within each flat array.
     const uint32_t* reader_row(size_t i) const { return reader.data() + i * kNumReaderArgs; }
     const uint32_t* writer_row(size_t i) const { return writer.data() + i * kNumWriterArgs; }
@@ -789,6 +792,8 @@ TernaryPerCoreArgs build_per_core_runtime_args(
         }
 
         result.cores.push_back(core);
+
+        result.active_row = i;
 
         // Declare variables common to all variants
         uint32_t a_num_tiles = 0, b_num_tiles = 0, f_num_tiles = 0, c_current_shard_width = 0;
@@ -979,71 +984,81 @@ const TensorParamName OUTPUT_TENSOR{"output"};
 //
 // Every reader source shares one table, the way every reader used to receive the same 27-word row.
 // Each source reads only the names it needs.
-constexpr std::array<const char*, kNumReaderArgs> kReaderArgNames = {
-    nullptr,            // 0: src0_addr -> tensor::src_a
-    nullptr,            // 1: src1_addr -> tensor::src_b
-    nullptr,            // 2: src2_addr -> tensor::src_c (TTT); always 0 for TTS / TST
-    "num_tiles",        // 3
-    "start_id",         // 4
-    "nD_stride",        // 5
-    "d_stride",         // 6
-    "n_stride",         // 7
-    "c_stride",         // 8
-    "D",                // 9
-    "N",                // 10
-    "C",                // 11
-    "Ht",               // 12
-    "Wt",               // 13
-    "cND",              // 14
-    "nD_stride_b",      // 15
-    "d_stride_b",       // 16
-    "n_stride_b",       // 17
-    "c_stride_b",       // 18
-    "src_b_num_tiles",  // 19
-    "nD_stride_c",      // 20
-    "d_stride_c",       // 21
-    "n_stride_c",       // 22
-    "c_stride_c",       // 23
-    "src_c_num_tiles",  // 24
-    "dst_shard_width",  // 25
-    "src_a_num_tiles",  // 26
+// Dimensions, broadcast strides and the packed scalar change across cache hits, but
+// are uniform across cores. Give them one common runtime value per kernel. Work
+// counts, start offsets and shard extents still need a value for every core.
+struct TernaryArgSlot {
+    const char* name;
+    bool common;
+
+    constexpr TernaryArgSlot(const char* name, bool common = false) : name(name), common(common) {}
 };
-constexpr std::array<const char*, kNumWriterArgs> kWriterArgNames = {
+
+constexpr TernaryArgSlot common_arg(const char* name) { return {name, true}; }
+
+constexpr std::array<TernaryArgSlot, kNumReaderArgs> kReaderArgNames = {
+    nullptr,                    // 0: src0_addr -> tensor::src_a
+    nullptr,                    // 1: src1_addr -> tensor::src_b
+    nullptr,                    // 2: src2_addr -> tensor::src_c (TTT); always 0 for TTS / TST
+    "num_tiles",                // 3
+    "start_id",                 // 4
+    common_arg("nD_stride"),    // 5
+    common_arg("d_stride"),     // 6
+    common_arg("n_stride"),     // 7
+    common_arg("c_stride"),     // 8
+    common_arg("D"),            // 9
+    common_arg("N"),            // 10
+    common_arg("C"),            // 11
+    common_arg("Ht"),           // 12
+    common_arg("Wt"),           // 13
+    common_arg("cND"),          // 14
+    common_arg("nD_stride_b"),  // 15
+    common_arg("d_stride_b"),   // 16
+    common_arg("n_stride_b"),   // 17
+    common_arg("c_stride_b"),   // 18
+    "src_b_num_tiles",          // 19
+    common_arg("nD_stride_c"),  // 20
+    common_arg("d_stride_c"),   // 21
+    common_arg("n_stride_c"),   // 22
+    common_arg("c_stride_c"),   // 23
+    "src_c_num_tiles",          // 24
+    "dst_shard_width",          // 25
+    "src_a_num_tiles",          // 26
+};
+constexpr std::array<TernaryArgSlot, kNumWriterArgs> kWriterArgNames = {
     nullptr,            // 0: dst_addr -> tensor::dst
     "dst_num_tiles",    // 1
     "start_tile_id",    // 2
     "dst_shard_width",  // 3
-    "D",                // 4
-    "N",                // 5
-    "C",                // 6
-    "Ht",               // 7
-    "Wt",               // 8
-    "cND",              // 9
+    common_arg("D"),    // 4
+    common_arg("N"),    // 5
+    common_arg("C"),    // 6
+    common_arg("Ht"),   // 7
+    common_arg("Wt"),   // 8
+    common_arg("cND"),  // 9
     nullptr,            // 10: padding
 };
-constexpr std::array<const char*, kNumComputeArgs> kComputeArgNames = {
-    "num_tiles",   // 0
-    "tile_freq",   // 1
-    "tile_start",  // 2
-    "scalar_arg",  // 3
+constexpr std::array<TernaryArgSlot, kNumComputeArgs> kComputeArgNames = {
+    "num_tiles",               // 0
+    "tile_freq",               // 1
+    "tile_start",              // 2
+    common_arg("scalar_arg"),  // 3
 };
 
-// A kernel's runtime-arg schema: the named slots of its table, in slot order.
 template <size_t N>
-Group<std::string> runtime_arg_names(const std::array<const char*, N>& names) {
-    Group<std::string> result;
-    for (const char* name : names) {
+KernelSpec::RuntimeArgSchema runtime_arg_schema(const std::array<TernaryArgSlot, N>& slots) {
+    KernelSpec::RuntimeArgSchema schema;
+    for (const auto& [name, common] : slots) {
         if (name != nullptr) {
-            result.emplace_back(name);
+            (common ? schema.common_runtime_arg_names : schema.runtime_arg_names).emplace_back(name);
         }
     }
-    return result;
+    return schema;
 }
 
-// Builds the complete ProgramRunArgs: every named runtime arg of the three kernels on every core of
-// the partition, and a TensorArgument for every TensorParameter.  create_program_artifacts() (cache
-// miss) and override_runtime_arguments() (cache hit) both return it.  That keeps the two paths
-// identical, the way both legacy paths applied the same builder rows.
+// Builds the complete ProgramRunArgs: per-core and common runtime arguments of the three kernels, and a TensorArgument
+// for every TensorParameter.  create_program_artifacts() (cache miss) and override_runtime_arguments() (cache hit) both
+// return it.  That keeps the two paths identical, the way both legacy paths applied the same builder rows.
 ProgramRunArgs build_program_run_args(
     const TernaryDeviceOperation::operation_attributes_t& operation_attributes,
     const TernaryDeviceOperation::tensor_args_t& tensor_args,
@@ -1066,21 +1081,27 @@ ProgramRunArgs build_program_run_args(
     }
     run_args.tensor_args.emplace(OUTPUT_TENSOR, output.mesh_tensor());
 
-    auto add_kernel_run_args =
-        [&]<size_t N>(
-            const KernelSpecName& kernel, const std::array<const char*, N>& names, const std::vector<uint32_t>& rows) {
-            KernelRunArgs kernel_run_args{.kernel = kernel};
-            for (size_t slot = 0; slot < N; ++slot) {
-                if (names[slot] == nullptr) {
-                    continue;
-                }
-                auto& values = kernel_run_args.runtime_arg_values[names[slot]];
-                for (size_t i = 0; i < per_core.cores.size(); ++i) {
-                    values[per_core.cores[i]] = rows[(i * N) + slot];
-                }
+    auto add_kernel_run_args = [&]<size_t N>(
+                                   const KernelSpecName& kernel,
+                                   const std::array<TernaryArgSlot, N>& slots,
+                                   const std::vector<uint32_t>& rows) {
+        KernelRunArgs kernel_run_args{.kernel = kernel};
+        for (size_t slot = 0; slot < N; ++slot) {
+            const auto& [name, common] = slots[slot];
+            if (name == nullptr) {
+                continue;
             }
-            run_args.kernel_run_args.push_back(std::move(kernel_run_args));
-        };
+            if (common) {
+                kernel_run_args.common_runtime_arg_values[name] = rows[per_core.active_row * N + slot];
+                continue;
+            }
+            auto& values = kernel_run_args.runtime_arg_values[name];
+            for (size_t i = 0; i < per_core.cores.size(); ++i) {
+                values[per_core.cores[i]] = rows[(i * N) + slot];
+            }
+        }
+        run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+    };
     add_kernel_run_args(READER_KERNEL, kReaderArgNames, per_core.reader);
     add_kernel_run_args(WRITER_KERNEL, kWriterArgNames, per_core.writer);
     add_kernel_run_args(COMPUTE_KERNEL, kComputeArgNames, per_core.compute);
@@ -1469,7 +1490,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         .dfb_bindings = std::move(reader_dfb_bindings),
         .tensor_bindings = std::move(reader_tensor_bindings),
         .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(kReaderArgNames)},
+        .runtime_arg_schema = runtime_arg_schema(kReaderArgNames),
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
@@ -1503,7 +1524,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 },
             },
         .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(kWriterArgNames)},
+        .runtime_arg_schema = runtime_arg_schema(kWriterArgNames),
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
@@ -1693,7 +1714,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 {"num_tiles_per_cycle", num_tiles_per_cycle},
                 {"scalar_is_true", scalar_is_true_value},
             },
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(kComputeArgNames)},
+        .runtime_arg_schema = runtime_arg_schema(kComputeArgNames),
         // The legacy config set only enable_32_bit_dest and unpack_modes.  Every other field keeps its default,
         // and each default equals the legacy default, except fpu_math_fidelity:
         // due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole,
