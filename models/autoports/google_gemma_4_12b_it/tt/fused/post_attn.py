@@ -324,6 +324,15 @@ def build_program(
         cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs), tiny=False),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(14)]
+    if P4_2LINK:
+        # a second fabric connection needs two more semaphores on F (16 per core): the ids F's kernels never use
+        # leave F's core range (no kernel signals them on F: G and R multicast only to the worker rectangle)
+        f_ids = {SEM_IN0, SEM_REM, SEM_RD, SEM_GO, SEM_FG, SEM_SF}
+        rect_gr = rect.merge(gcrs).merge(rcrs)
+        sems = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr if i in f_ids else rect_gr, initial_value=0)
+            for i in range(14)
+        ]
 
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     wcoords = []
