@@ -59,8 +59,8 @@ CANDIDATES = {
     **{f"g{k}_w{w}": {"uncond_interval": k, "uncond_warmup": w} for k in (2, 3, 4) for w in (0, 10, 20)},
     # the refiner: its unconditional forward on the first n steps only (0: none), fewer steps
     **{f"ru{n}": {"refiner": {"uncond_steps": n}} for n in (0, 1, 2, 3)},
-    **{f"rs{n}": {"refiner": {"num_inference_steps": n}} for n in (3, 4)},
-    **{f"rs{n}_ru0": {"refiner": {"num_inference_steps": n, "uncond_steps": 0}} for n in (3, 4)},
+    **{f"rs{n}": {"refiner": {"num_inference_steps": n}} for n in (1, 2, 3, 4)},
+    **{f"rs{n}_ru0": {"refiner": {"num_inference_steps": n, "uncond_steps": 0}} for n in (1, 2, 3, 4)},
 }
 
 
