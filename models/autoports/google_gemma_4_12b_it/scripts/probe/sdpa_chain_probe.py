@@ -4,6 +4,9 @@
 # K/V chains for chunked calls are switched by TTNN_SDPA_CHUNKED_KV_CHAINS (read when a program is built, so run the
 # chained and unchained variants in separate processes).
 #   TAG=ref python sdpa_chain_probe.py ; TTNN_SDPA_CHUNKED_KV_CHAINS=1 TAG=chain REF=ref python sdpa_chain_probe.py
+# FID=hifi2|hifi3|hifi4 sets the math fidelity. The host check reports, over rows 0, rows/2, rows-1 of every head, the
+# max |d|, the relative L2 error and the gain <o, o_ref>/|o_ref|^2 against fp32 (the online-softmax state precision,
+# TTNN_NANBEIGE_PRECISION=1 for fp32 state, shows as a gain below 1 that grows with the number of K chunks).
 import os
 import time
 
@@ -30,7 +33,11 @@ dev = ttnn.open_device(device_id=0)
 grid = dev.compute_with_storage_grid_size()
 cfg = ttnn.init_device_compute_kernel_config(
     dev.arch(),
-    math_fidelity=ttnn.MathFidelity.HiFi2,
+    math_fidelity={
+        "hifi2": ttnn.MathFidelity.HiFi2,
+        "hifi3": ttnn.MathFidelity.HiFi3,
+        "hifi4": ttnn.MathFidelity.HiFi4,
+    }[os.environ.get("FID", "hifi2")],
     math_approx_mode=False,
     fp32_dest_acc_en=True,
     packer_l1_acc=False,
@@ -57,7 +64,12 @@ K = ttnn.from_torch(Kt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev
 V = ttnn.from_torch(Vt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
 ref = torch.load(f"{OUT}/{REF}.pt") if REF and os.path.exists(f"{OUT}/{REF}.pt") else {}
 res = {}
-print(f"tag={TAG} chains_env={os.environ.get('TTNN_SDPA_CHUNKED_KV_CHAINS', '')} ref={REF or '-'}", flush=True)
+print(
+    f"tag={TAG} chains_env={os.environ.get('TTNN_SDPA_CHUNKED_KV_CHAINS', '')} "
+    f"fp32_state_env={os.environ.get('TTNN_NANBEIGE_PRECISION', '')} fid={os.environ.get('FID', 'hifi2')} "
+    f"ref={REF or '-'}",
+    flush=True,
+)
 for rows, c0 in cases:
     qc = QC or qchunk(rows)
     need = -(-(c0 + rows) // BS)
@@ -117,14 +129,17 @@ for rows, c0 in cases:
     line = f"{key:>12} q{qc} k{KC}: {sorted(ts)[len(ts) // 2] * 1e3:8.3f} ms (min {min(ts) * 1e3:.3f})  repeat max|d| {rep}"
     if key in ref:
         line += f"  vs {REF} max|d| {float((out.float() - ref[key].float()).abs().max())}"
-    # host fp32 check of a few rows of head 0 (catches a wrong K/V block, which a self-comparison would not)
-    kk = Kt[perm[:need]].reshape(-1, HD)[: c0 + rows].float()
-    vv = Vt[perm[:need]].reshape(-1, HD)[: c0 + rows].float()
+    # host fp32 check of a few rows of every head (catches a wrong K/V block, which a self-comparison would not)
+    kk = Kt[perm[:need]].reshape(-1, HD)[: c0 + rows].double()
+    vv = Vt[perm[:need]].reshape(-1, HD)[: c0 + rows].double()
     rr = torch.tensor([0, rows // 2, rows - 1])
-    s = qt[0, 0, rr].bfloat16().float() @ kk.bfloat16().float().T
-    s = s.masked_fill(torch.arange(c0 + rows)[None, :] > (c0 + rr)[:, None], float("-inf"))
-    gold = torch.softmax(s, -1) @ vv.bfloat16().float()
-    line += f"  vs host {float((out[0, 0, rr].float() - gold).abs().max()):.4f}"
+    s = qt[0, :, rr].bfloat16().double() @ kk.bfloat16().double().T
+    s = s.masked_fill(torch.arange(c0 + rows)[None, None, :] > (c0 + rr)[None, :, None], float("-inf"))
+    gold = (torch.softmax(s, -1) @ vv.bfloat16().double()).flatten()
+    got = out[0, :, rr].double().flatten()
+    gain = float(got @ gold / (gold @ gold))
+    rel = float((got - gold).norm() / gold.norm())
+    line += f"  vs host max|d| {float((got - gold).abs().max()):.4f} relL2 {rel:.2e} gain {gain:.5f}"
     print(line, flush=True)
     q.deallocate()
     pt.deallocate()

@@ -245,6 +245,15 @@ class Gemma4Prefill:
             True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", "128x128").split("x")),
         }
         self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
+        # fp32 online-softmax state (GEMMA4_PREFILL_SDPA_FP32_STATE=1, off): the legacy kernel keeps the running output,
+        # row max and rescale factors in bf16 between K chunks, so at long positions K chunks whose contribution is
+        # below half an ulp of the running output are rounded away (CPU emulation on layer 5's q/k/v, keys repeated
+        # to 24576: output gain 0.990, rel err 3.4e-2, against 0.9996 / 3.4e-3 with fp32 state). The stack's
+        # TTNN_NANBEIGE_PRECISION switch builds the flexible-start chunked kernel with that state in fp32
+        # (SDPA_FP32_ONLINE_STATE, exact fp32 row max); it is read when a program is built and is not in the program
+        # hash, so it is set around every prefill SDPA call only (_sdpa), never process-wide (it also changes norms,
+        # RoPE and cache-update ops).
+        self.sdpa_fp32_state = os.environ.get("GEMMA4_PREFILL_SDPA_FP32_STATE", "0") == "1"
         # full-attention SDPA: K/V read once per chain of cores instead of once per (q chunk, head) unit (ttnn SDPA's
         # causal K/V chains for chunked calls, TTNN_SDPA_CHUNKED_KV_CHAINS; bit-identical outputs, resume and KL
         # unchanged; 512@32K 330 -> 224 ms, 262144 tokens 251 -> 199 s). ttnn reads the switch when it builds a program.
@@ -364,6 +373,19 @@ class Gemma4Prefill:
                 exp_approx_mode=self.sdpa_exp_approx,
             )
         return self._sdpa_progs[key]
+
+    def _sdpa(self, *args, **kw):
+        if not self.sdpa_fp32_state:
+            return ttnn.transformer.chunked_scaled_dot_product_attention(*args, **kw)
+        old = os.environ.get("TTNN_NANBEIGE_PRECISION")
+        os.environ["TTNN_NANBEIGE_PRECISION"] = "1"
+        try:
+            return ttnn.transformer.chunked_scaled_dot_product_attention(*args, **kw)
+        finally:
+            if old is None:
+                del os.environ["TTNN_NANBEIGE_PRECISION"]
+            else:
+                os.environ["TTNN_NANBEIGE_PRECISION"] = old
 
     def _mm_program(self, M, K, N, act=None):
         if os.environ.get("GEMMA4_PREFILL_MM_AUTO") == "1":
@@ -753,7 +775,7 @@ class Gemma4Prefill:
                     else ttnn.slice(qr, (0, 0, seg.off + q0, 0), (1, nq, seg.off + q1, hd), memory_config=DRAM)
                 )
                 dev_start = isinstance(start, ttnn.Tensor)  # traced pass: start read on device
-                a = ttnn.transformer.chunked_scaled_dot_product_attention(
+                a = self._sdpa(
                     qs,
                     kc,
                     vc,
@@ -1124,7 +1146,7 @@ class Gemma4Prefill:
                 )
                 q_by_shape[(full, rows)] = q
             table = self._i32(torch.full((1, width), int(kc.shape[0]) - 1))  # the spare block
-            a = ttnn.transformer.chunked_scaled_dot_product_attention(
+            a = self._sdpa(
                 q,
                 kc,
                 vc,
