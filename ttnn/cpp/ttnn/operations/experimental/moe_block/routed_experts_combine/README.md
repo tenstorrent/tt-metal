@@ -6,7 +6,7 @@ op that runs both at the same time.
 ## Packed input
 
 Pass the `PackedExpertRows` handle from `sparse_dispatch_2d`. Each expert's token index
-selects a slot in the head's original DRAM allocation. A full segment uses 64 bytes of
+selects a page in dispatch's packed DRAM allocation. A full segment uses 64 bytes of
 exponents and 1,024 bytes of mantissas. A half segment reads the aligned 64-byte exponent
 plane and 512 mantissas. The unpacker starts at column 0 or 16 according to the segment.
 A gather puts the exponent planes of 32 rows before the mantissa planes in L1. Fast tilize

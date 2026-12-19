@@ -79,11 +79,11 @@ def _to_mesh(stacked, mesh_device, dtype):
 
 
 def _from_mesh(tensor, mesh_shape):
-    """Read the mesh once and view the unpadded row-major BF16 shards without copying."""
+    """Read the mesh once and view the packed word shards without copying."""
     R, C = mesh_shape
     buf = ttnn.from_device(tensor).host_buffer()
     return [
-        torch.from_dlpack(buf.get_shard(ttnn.MeshCoordinate(r, c))).view(torch.bfloat16).reshape(tuple(tensor.shape))
+        torch.from_dlpack(buf.get_shard(ttnn.MeshCoordinate(r, c))).view(torch.int32).reshape(tuple(tensor.shape))
         for r in range(R)
         for c in range(C)
     ]
@@ -101,8 +101,8 @@ def _dispatch_and_check(mesh_device, resources, arena, width, *, cache_hit=False
     rows, x, words = _inputs(mesh_device, resources, width, seed=99 if cache_hit else 1234, single_link=cache_hit)
     xbuf = _to_mesh(x, mesh_device, ttnn.bfloat16)
     route = _to_mesh(words, mesh_device, ttnn.uint32)
-    ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena)
-    inputs.assert_dispatched(_from_mesh(xbuf, tuple(mesh_device.shape)), x, words, rows)
+    packed = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena)
+    inputs.assert_dispatched(_from_mesh(packed.storage, tuple(mesh_device.shape)), x, words, rows)
     return xbuf, route
 
 

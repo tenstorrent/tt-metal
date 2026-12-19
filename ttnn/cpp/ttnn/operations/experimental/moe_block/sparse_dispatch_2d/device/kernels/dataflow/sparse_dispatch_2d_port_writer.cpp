@@ -188,11 +188,9 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsCb);
     constexpr uint32_t cb_meta = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMetaCb);
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kStageCb);
-    constexpr uint32_t row_bytes = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t manifest_batch = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kManifestBatch);
     static_assert(packet.packets == 1 || packet.packets == pieces);
-    static_assert(pieces * piece_size == row_bytes);
     constexpr uint32_t encoded_bytes = packet.packets == 1 ? pieces * wire : wire;
     const uint32_t ready_addr = args.ready_addr;
     const bool axis_x = args.dir < 2;
@@ -261,7 +259,7 @@ void send(const SenderArgs& args, CONN& conn) {
             }
             volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
             const uint32_t slot = lay::kSlot.get(w0);
-            const uint32_t src = rows_l1 + i * row_bytes;
+            const uint32_t src = rows_l1 + i * packed_bytes;
             for (uint32_t p = 0; p < packet.packets; ++p) {
                 if constexpr (packet.packets > 1) {
                     if (used == group) {

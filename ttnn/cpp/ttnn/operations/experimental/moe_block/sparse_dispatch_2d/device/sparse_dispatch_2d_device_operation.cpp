@@ -34,6 +34,7 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
         args.plan_key,
         args.group,
         t.xbuf.tensor_spec(),
+        t.packed.tensor_spec(),
         t.route.tensor_spec(),
         t.sems.tensor_spec(),
         t.arena.tensor_spec());
@@ -50,7 +51,8 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
     validate_dispatch_axes(topo);
     auto* mesh = t.xbuf.device();
     TT_FATAL(
-        t.route.device() == mesh && t.sems.device() == mesh, "sparse_dispatch_2d: every tensor must be on one mesh");
+        t.route.device() == mesh && t.sems.device() == mesh && t.packed.device() == mesh,
+        "sparse_dispatch_2d: every tensor must be on one mesh");
     TT_FATAL(
         mesh->shape().dims() == 2 && mesh->shape()[0] == (topo.transposed ? topo.C : topo.R) &&
             mesh->shape()[1] == (topo.transposed ? topo.R : topo.C),
@@ -72,19 +74,29 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
     const uint32_t S = route_len / RW;
     const auto& xs = t.xbuf.logical_shape();
     TT_FATAL(
-        xs.rank() >= 2 && xs[-2] == N * S && t.xbuf.logical_volume() == static_cast<uint64_t>(N) * S * xs[-1],
-        "sparse_dispatch_2d: xbuf must be [1, 1, N * S = {}, W], got {}",
-        N * S,
+        xs.rank() >= 2 && xs[-2] == S && t.xbuf.logical_volume() == static_cast<uint64_t>(S) * xs[-1],
+        "sparse_dispatch_2d: expected {} local BF16 rows, got {}",
+        S,
         xs);
+    validate_dram_row_major(t.packed, "packed");
+    const uint32_t row_bytes = t.xbuf.buffer()->aligned_page_size();
+    TT_FATAL(
+        t.xbuf.dtype() == DataType::BFLOAT16 && row_bytes == xs[-1] * sizeof(uint16_t),
+        "sparse_dispatch_2d: expected one contiguous BF16 row per input page");
+    const uint32_t packed_bytes = packed_expert_rows::row_bytes(xs[-1]);
+    TT_FATAL(
+        t.packed.dtype() == DataType::UINT32 && t.packed.logical_shape()[-2] == N * S &&
+            t.packed.buffer()->aligned_page_size() == packed_bytes,
+        "sparse_dispatch_2d: expected {} packed pages of {} bytes",
+        N * S,
+        packed_bytes);
     TT_FATAL(
         N * S < lay::kMaxSlots,
         "sparse_dispatch_2d: N * S = {} slots; manifest entries hold {}-bit slots",
         N * S,
         lay::kSlot.bits);
 
-    const uint32_t row_bytes = t.xbuf.buffer()->aligned_page_size();
     const size_t payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    TT_FATAL(t.xbuf.dtype() == DataType::BFLOAT16, "Packed dispatch requires a BF16 input buffer");
     TT_FATAL(
         lay::codec::packet_plan(row_bytes, payload).pieces,
         "Unsupported packed dispatch row of {} B for payload {} B",
@@ -123,23 +135,25 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
 
 void SparseDispatch2dDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*args*/, const tensor_args_t& t) {
-    TT_FATAL(t.xbuf.is_allocated() && t.route.is_allocated(), "sparse_dispatch_2d: xbuf and route must be allocated");
+    TT_FATAL(
+        t.xbuf.is_allocated() && t.route.is_allocated() && t.packed.is_allocated(),
+        "sparse_dispatch_2d: input, route and packed output must be allocated");
     TT_FATAL(t.arena.is_allocated(), "sparse_dispatch_2d: the arena must be allocated");
 }
 
 SparseDispatch2dDeviceOperation::spec_return_value_t SparseDispatch2dDeviceOperation::compute_output_specs(
     const operation_attributes_t&, const tensor_args_t& t) {
-    return t.xbuf.tensor_spec();
+    return t.packed.tensor_spec();
 }
 
 SparseDispatch2dDeviceOperation::topology_return_value_t SparseDispatch2dDeviceOperation::compute_output_topologies(
     const operation_attributes_t&, const tensor_args_t& t) {
-    return {t.xbuf.tensor_topology()};
+    return {t.packed.tensor_topology()};
 }
 
 SparseDispatch2dDeviceOperation::tensor_return_value_t SparseDispatch2dDeviceOperation::create_output_tensors(
     const operation_attributes_t&, const tensor_args_t& t) {
-    return t.xbuf;  // (in place)
+    return t.packed;
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d
@@ -150,11 +164,12 @@ Tensor moe_block_sparse_dispatch_2d(
     const Tensor& xbuf,
     const Tensor& route,
     const Tensor& sems,
+    const Tensor& packed,
     const ttnn::operations::experimental::moe_block::sparse_dispatch_2d::SparseDispatch2dParams& params,
     const Tensor& arena) {
     using namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d;
     return ttnn::device_operation::launch<SparseDispatch2dDeviceOperation>(
-        params, SparseDispatch2dInputs{.xbuf = xbuf, .route = route, .sems = sems, .arena = arena});
+        params, SparseDispatch2dInputs{.xbuf = xbuf, .route = route, .sems = sems, .packed = packed, .arena = arena});
 }
 
 }  // namespace ttnn::prim

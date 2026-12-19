@@ -11,10 +11,12 @@ void kernel_main() {
     constexpr uint32_t cb_incoming = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kIncomingCb);
     constexpr uint32_t cb_input = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kInputCb);
     constexpr uint32_t cb_encoded = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kEncodedCb);
-    constexpr auto out_args = TensorAccessorArgs<accessor_offset>();
+    constexpr auto input_args = TensorAccessorArgs<accessor_offset>();
+    constexpr auto out_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 
     moe_block_args::load();
-    const auto out = TensorAccessor(out_args, moe_block_args::arg(arg::kOut), piece_size * pieces);
+    const auto input = TensorAccessor(input_args, moe_block_args::arg(arg::kInput), piece_size * pieces);
+    const auto out = TensorAccessor(out_args, moe_block_args::arg(arg::kOut), packed_bytes);
     const uint32_t first = moe_block_args::arg(arg::kWorker);
     const uint32_t home = moe_block_args::arg(arg::kHome);
     const uint32_t ports = moe_block_args::arg(arg::kPorts);
@@ -48,11 +50,10 @@ void kernel_main() {
     // piece of the next one is coming from DRAM, then drain the last wave.
     for (uint32_t i = 0; i < waves; i++) {
         const uint32_t row = first + relay::kWorkers * i;
-        const uint32_t slot = home * S + (row < S ? row : 0);
         for (uint32_t part = 0; part < pieces; ++part) {
             cb_reserve_back(cb_input, piece_tiles);
             if (row < S) {
-                noc_async_read(out.get_noc_addr(slot, part * piece_size), get_write_ptr(cb_input), piece_size);
+                noc_async_read(input.get_noc_addr(row, part * piece_size), get_write_ptr(cb_input), piece_size);
             }
             if (i != 0 && part == 0) {
                 publish(i - 1);

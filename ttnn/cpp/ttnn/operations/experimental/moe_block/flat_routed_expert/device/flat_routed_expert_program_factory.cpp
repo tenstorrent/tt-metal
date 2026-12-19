@@ -5,6 +5,7 @@
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
+#include "../../common/kernels/packed_expert_rows.hpp"
 
 #include "flat_routed_expert_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/common/chip_program.hpp"
@@ -479,10 +480,11 @@ FlatProgramHandles add_flat_routed_expert_program(
         // indexed mode: the token index address is the relay reader's last runtime arg (after dyn)
         const bool indexed = t.token_index.has_value();
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
-        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes;
+        const uint32_t x_page_bytes = t.x.buffer()->page_size();
         if (cfg.cmb_rt) {
             TT_FATAL(
-                !cfg.layout.x_bf16 && indexed && x_page_bytes == p.hidden * kBf16Bytes,
+                !cfg.layout.x_bf16 && indexed && t.x.dtype() == DataType::UINT32 &&
+                    x_page_bytes == packed_expert_rows::row_bytes(p.hidden),
                 "routed_experts_combine requires indexed packed rows with one slot per token");
             TT_FATAL(
                 2 * p.super_block_tiles == tt::constants::TILE_WIDTH ||

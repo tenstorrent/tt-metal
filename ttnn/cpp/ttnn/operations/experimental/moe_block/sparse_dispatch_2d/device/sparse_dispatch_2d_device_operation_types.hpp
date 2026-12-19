@@ -36,11 +36,12 @@ struct SparseDispatch2dParams {
 };
 
 struct SparseDispatch2dInputs {
-    Tensor xbuf;   // [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; own rows in place; written in place
+    Tensor xbuf;   // [1, 1, S, W] local BF16 rows from the head
     Tensor route;  // [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words
     // The port cores' semaphore words (MoEBlockResources persistent words "sparse_dispatch_2d/ports/sems"): per port
     // core the three ring counters and the fence's ready word, 16 B apart. Persistent and zero between calls.
     Tensor sems;
+    Tensor packed;  // [1, 1, N * S, packed_words] DRAM pages, one per global token
     // The block's L1 arena of the call (height-sharded over the worker grid, one address on every core and chip): the
     // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
     // 64 B aligned. Codec workers use separate cores in this arena.

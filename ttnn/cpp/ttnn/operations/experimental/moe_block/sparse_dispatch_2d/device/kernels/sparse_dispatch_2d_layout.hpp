@@ -74,11 +74,10 @@ constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t
 constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
 // Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
 constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
-using packed_expert_rows::kBfpExponents;
 using packed_expert_rows::kBfpTile;
 constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
 constexpr uint32_t wire_bytes(uint32_t half_tiles) {
-    return tiles(half_tiles) * kBfpExponents + half_tiles * (kHalfTileBytes / sizeof(uint16_t));
+    return packed_expert_rows::row_bytes(half_tiles * (kHalfTileBytes / sizeof(uint16_t)));
 }
 
 // Keep complete BFP8 tiles contiguous across the row. Only split on a
@@ -187,7 +186,7 @@ inline constexpr uint32_t kRingTieBit = 30;
 
 // ---- Runtime args in each core's args block ----
 namespace land_arg {
-inline constexpr uint32_t kOut = 0, kWorker = 1, kHome = 2, kPorts = 3;
+inline constexpr uint32_t kInput = 0, kOut = 1, kWorker = 2, kHome = 3, kPorts = 4;
 }  // namespace land_arg
 
 // A port core of another chip only: the reader's kDir or the sender's kReadyX is this, and the kernel returns.

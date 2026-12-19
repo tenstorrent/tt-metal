@@ -229,8 +229,6 @@ class BlockStages:
             self.x, self.head_w[routing], resources=self.res, dtypes=self.dtypes, accumulators=blk.accumulators,
             arena=arena,
         )  # fmt: skip
-        # Dispatch replaces every owner's BF16 rows in place, including local destinations.
-        self.head_rows = ttnn.from_device(self.head.dispatch_buffer)
         self.xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
             self.head.dispatch_buffer, self.head.route_words, self.res, arena=arena
         )
@@ -242,14 +240,13 @@ class BlockStages:
         return ttnn.allocate_tensor_on_device(self.block.arena_spec, self.mesh)
 
     def dispatch(self):
-        """sparse_dispatch_2d again on the kept head's xbuf + route (in a call's own arena): xbuf filled in place."""
+        """sparse_dispatch_2d again on the kept head's local rows and route, returning packed storage."""
         arena = self._arena()
-        ttnn.copy_host_to_device_tensor(self.head_rows, self.head.dispatch_buffer)
         self.xg = ttnn.experimental.moe_block.sparse_dispatch_2d(
             self.head.dispatch_buffer, self.head.route_words, self.res, arena=arena
         )
         ttnn.deallocate(arena)
-        return self.head.dispatch_buffer
+        return self.xg.storage
 
     def tail(self, y_own):
         """moe_tail on y_own and the kept head's shared expert output (no arena: MoEBlock runs it after the arena is
@@ -286,13 +283,7 @@ class BlockStages:
         )
         ids = rows[:, :K] & 0xFFFF
         ws = ((rows[:, K:] & 0xFFFF) << 16).to(torch.int32).view(torch.float32)
-        xin = []
-        buf = self.head_rows.host_buffer()
-        for me in range(self.N):
-            shard = buf.get_shard(ttnn.MeshCoordinate(*divmod(me, self.mesh.shape[1])))
-            xin.append(
-                torch.from_dlpack(shard).view(torch.bfloat16).reshape(-1, self.Hr)[me * S : (me + 1) * S].float()
-            )
+        xin = [ttnn.to_torch(t).reshape(S, self.Hr).float() for t in ttnn.get_device_tensors(self.head.dispatch_buffer)]
         return ids, ws, torch.cat(xin)
 
     def log_load(self, ids):

@@ -15,11 +15,11 @@ namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
 namespace sparse_dispatch_2d_detail {
 
-// What every call needs from the resources, computed once: the plan and port cores (shared with the cached program's
-// attributes) and the port cores' semaphore words.
+// The cached program shares the port plan. The resources own the semaphores and packed pages.
 struct State {
     std::shared_ptr<const SparseDispatch2dPorts> ports;
     Tensor sems;
+    Tensor packed;
 };
 
 const State& state_of(MoEBlockResources& resources) {
@@ -29,7 +29,14 @@ const State& state_of(MoEBlockResources& resources) {
         // (every chip's port cells: the words sit at one address on all of them, so a port addresses its peer's)
         const Tensor& sems = resources.persistent_words(
             "sparse_dispatch_2d/ports/sems", CoreRangeSet(port_cell_ranges(ports->cores)), SEM_WORDS);
-        return State{.ports = std::move(ports), .sems = sems};
+        // One word-aligned page per global slot, shared across layers and trace replays.
+        const uint32_t words = packed_expert_rows::row_bytes(resources.dims().routed_width()) / sizeof(uint32_t);
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, resources.config().split_tokens(), words}),
+            tt::tt_metal::TensorLayout(
+                DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), DRAM_MEMORY_CONFIG));
+        const Tensor& packed = resources.persistent_tensor("sparse_dispatch_2d/packed", spec);
+        return State{.ports = std::move(ports), .sems = sems, .packed = packed};
     });
 }
 
@@ -50,7 +57,7 @@ PackedExpertRows sparse_dispatch_2d(
         .group = dispatch_group(resources),
         .ports = state.ports,
     };
-    return {ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, params, arena)};
+    return {ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, state.packed, params, arena)};
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

@@ -11,9 +11,8 @@ uses four bits. A ring also needs two span bytes per destination mask. The host 
 rings of 12 or more chips because the table alone would fill Blackhole's 8 KiB of local
 memory on each port RISC.
 
-- `xbuf` `[1, 1, N * S, W]` ROW_MAJOR, DRAM interleaved, per chip: chip `(r, c)`'s own S rows already at slots
-  `(r * C + c) * S + t` (the MoE head writes them there). Filled in place: slot `home * S + t` lands on every chip
-  the row's route word names and each intermediate relay. Slots outside the tree are untouched.
+- `xbuf` holds only the local BF16 owner rows in interleaved row-major DRAM, shape
+  `[1, 1, S, W]`. Each chip owns S tokens of width W. The head writes local row t.
 - `route` `[1, 1, 1, RW * S]` uint32, per chip: a route word per own row. Up to 16 chips one word
   (`mask | order << 16 | link << 17`), beyond two (`mask`, `order | link << 1`). `order` 0 sends the row along its
   mesh row first (X), 1 along its column first (Y); `link` picks the fabric link of every hop.
@@ -23,9 +22,25 @@ memory on each port RISC.
 
 - `arena` is the block's shared L1 allocation. It must cover all ports and the encoder grid.
 
-**The input is consumed in place.** The result is an opaque reference to the same allocation.
-Pass it directly to `routed_experts_combine`. The original BF16 tensor is no longer a valid
-activation tensor. Run the head again or restore the BF16 owner rows before another dispatch.
+Dispatch leaves the head's BF16 input intact. It returns `PackedExpertRows` for
+`routed_experts_combine`. The owner and each destination can read token t at global
+slot `home * S + t`, where `home = r * C + c`. Relays may also receive that slot.
+Other slots may contain stale bytes. The next call on these resources reuses the storage.
+
+### Capacity per chip
+
+Let P be the packed bytes per row, `W + 64 * ceil(W / 1024)`. The head reserves
+`2 * S * W` bytes for BF16 inputs. Dispatch reserves `N * S * P` bytes, one P-byte
+page per global token, as a persistent row-major uint32 tensor. Use the padded
+slots in one split when calculating S. There is no per-layer copy.
+
+For GLM 5.3 with 10,240 slots and width 6,144, each chip on an 8×4 mesh holds
+320 BF16 rows (3.75 MiB) and 10,240 packed pages (63.75 MiB). On 4×4 the local
+input grows to 640 rows (7.5 MiB). The packed allocation stays the same size.
+
+Each port buffers two groups of packed rows in the shared L1 arena. At a group size
+of eight, GLM uses `2 * 8 * 6528` bytes (102 KiB) per port for rows. The arena
+also serves other ops, so reducing this buffer need not reduce the arena allocation.
 
 ## Program
 
@@ -77,7 +92,7 @@ Each group has its own exponent. No other token participates in the conversion.
 ```text
 one BF16 row        [values 0..1023] [values 1024..2047] ...
 one BFP8_b tile     [64 exponent bytes][1,024 sign and magnitude bytes]
-receiver            write packed pieces at the start of the original slot
+receiver            write packed pieces into a global P-byte page
 expert injector     gather rows by expert, then tilize for matrix multiplication
 ```
 
@@ -109,7 +124,7 @@ Unsupported geometries fail at program creation.
 Only the packed pages need to stay live for forwarding. Each worker reuses up to two
 BF16 input pieces, so it can read the next piece while the packer converts the current one.
 Kimi uses 16 KiB per worker for these input pieces, regardless of the number of waves. The worker buffers
-fit inside the shared MoE arena. Dispatch allocates no additional DRAM activation buffer.
+fit inside the shared MoE arena. Forwarding reads the packed L1 pages directly.
 
 Incoming pages precede the owner's encoded pages in each worker's arena. The worker marks
 the last word of each of four 16-byte NoC streams with `0x80808080`. The trailing bytes
@@ -127,14 +142,14 @@ the queue and fence their DRAM writes.
 |---|---|
 | Manifest rings (`manifest_layout(...).total_entries` x 16 B a port core) | a CB of the program (the first one, so at the CB base: the same address on every port core of every chip, which remote senders rely on). Contents need no zeroing (consumed by count). |
 | Ring counters x 3 + fence ready word | `MoEBlockResources.persistent_words("sparse_dispatch_2d/ports/sems")`, 16 B apart on every port cell of every chip, zero between calls (each call returns them to zero). |
-| Rows, metadata, plan, stage CBs | `2 group row_bytes`, `2 group 16`, `plan_bytes`, `3 x manifest_batch x 16`. |
+| Rows, metadata, plan, stage CBs | `2 × group × P`, `2 group 16`, `plan_bytes`, `3 x manifest_batch x 16`. |
 | Codec CBs | Incoming pages, encoded pages, BF16 input FIFO and args on 64 non-port workers in the same arena. |
 | Codec semaphores | Four program semaphores for readiness and completion, per-wave publication and their readbacks. |
 | Args CB (`CB_ARGS`) | 256 B a port core: the reader's and sender's blocks of values, copied in from the DRAM args table. |
 
 The program hash covers the resource plan key, group cap and tensor specs.
 The factory derives the actual group, manifest batch and worker scratch layout on cache misses.
-The hash excludes addresses. Every address in the runtime args is a tensor base (xbuf, route, the semaphore words); the blocks hold
+The hash excludes addresses. Every address in the runtime args is a tensor base (xbuf, packed storage, route, semaphore words); the blocks hold
 them as fixups and the kernels add the addresses from their common args (`common/args_table.hpp`). A cache hit
 rewrites those common args and re-points the arena-backed CBs (`write_program_addresses`), every time. The mesh plan,
 port cores and semaphore words are computed once per resources object.

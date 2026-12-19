@@ -14,8 +14,7 @@
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
-// Opaque in Python. The head's BF16 allocation now holds BFP8 exponent and mantissa
-// planes in each valid slot. Only the paired indexed expert reader understands this layout.
+// One packed DRAM page per global token. Reused by the next dispatch on the same resources.
 struct PackedExpertRows {
     Tensor storage;
 };
@@ -23,7 +22,7 @@ struct PackedExpertRows {
 // The L1 plan limits the reader group size. The dispatch may choose a smaller group for wide rows.
 uint32_t dispatch_group(const MoEBlockResources& resources);
 
-// Consumes the owner rows in place. Refresh them from the head before the next dispatch.
+// Reads the local BF16 owner rows without modifying them.
 PackedExpertRows sparse_dispatch_2d(
     const Tensor& xbuf, const Tensor& route, MoEBlockResources& resources, const Tensor& arena);
 

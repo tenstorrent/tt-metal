@@ -64,17 +64,16 @@ tt::tt_metal::CBDescriptor cb(
     };
 }
 
-// The buffers the runtime args address, by source (common/args_table.hpp; nullptr: absent). The arena's is last.
-constexpr size_t kArenaSource = 3;
-std::array<tt::tt_metal::Buffer*, 4> sources_of(const SparseDispatch2dInputs& t) {
-    return {t.xbuf.buffer(), t.route.buffer(), t.sems.buffer(), t.arena.buffer()};
+// Keep the source order identical when binding a new program and patching a cached one.
+auto sources_of(const SparseDispatch2dInputs& t) {
+    return std::array{t.xbuf.buffer(), t.route.buffer(), t.sems.buffer(), t.packed.buffer(), t.arena.buffer()};
 }
 
-// The sources' addresses (0: absent).
-std::array<uint32_t, 4> addresses_of(const std::array<tt::tt_metal::Buffer*, 4>& sources) {
-    std::array<uint32_t, 4> out{};
-    for (size_t i = 0; i < sources.size(); ++i) {
-        out[i] = sources[i] != nullptr ? static_cast<uint32_t>(sources[i]->address()) : 0u;
+template <size_t N>
+std::array<uint32_t, N> addresses_of(const std::array<tt::tt_metal::Buffer*, N>& sources) {
+    std::array<uint32_t, N> out{};
+    for (size_t i = 0; i < N; ++i) {
+        out[i] = static_cast<uint32_t>(sources[i]->address());
     }
     return out;
 }
@@ -156,10 +155,12 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const uint32_t N = topo.num_chips();
     const uint32_t RW = route_words(N);
     const uint32_t S = static_cast<uint32_t>(t.route.logical_shape()[-1]) / RW;
-    Buffer* out_buf = t.xbuf.buffer();
+    Buffer* input_buf = t.xbuf.buffer();
+    Buffer* out_buf = t.packed.buffer();
     Buffer* plan_buf = t.route.buffer();
     Buffer* sems_buf = t.sems.buffer();
-    const uint32_t row_bytes = out_buf->aligned_page_size();
+    const uint32_t row_bytes = input_buf->aligned_page_size();
+    const uint32_t packed_bytes = out_buf->aligned_page_size();
     const uint32_t plan_bytes = plan_buf->aligned_page_size();
     const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, S);
     const uint32_t ring_offs = lay::pack_ring_offsets(ml.ring1_offset, ml.ring2_offset);
@@ -176,7 +177,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const uint32_t space = arena_buf->aligned_size_per_bank();
     auto batch = select_batches(args, S, encoded, payload);
     const auto size_for = [&](const Batches& b) {
-        return cb_sizes(ml.total_entries, row_bytes, plan_bytes, b.group, b.manifest.capacity);
+        return cb_sizes(ml.total_entries, packed_bytes, plan_bytes, b.group, b.manifest.capacity);
     };
     auto sizes = size_for(batch);
     if (sizes.arena_bytes() > space) {
@@ -223,7 +224,6 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
             {names::kWorkerX, static_cast<uint32_t>(origin.x)},
             {names::kWorkerY, static_cast<uint32_t>(origin.y)},
         });
-    const tt::DataFormat row_fmt = tt::tt_metal::datatype_to_dataformat_converter(t.xbuf.dtype());
 
     // Semaphore IDs are the indices into this list, reserved before fabric setup.
     constexpr std::array counter_names{names::kRelaySem, names::kRelayReadSem, names::kWaveSem, names::kWaveReadSem};
@@ -250,6 +250,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
          {names::kManifestBatch, batch.manifest.capacity},
          {names::kStraightBatch, batch.manifest.straight}});
     auto land_ct = span_ct;
+    tt::tt_metal::TensorAccessorArgs(input_buf).append_to(land_ct);
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(land_ct);
     auto reader_ct = span_ct;
     tt::tt_metal::TensorAccessorArgs(plan_buf).append_to(reader_ct);
@@ -282,7 +283,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         // write into it at their own manifest's address)
         // (with an arena: the arena's first CbSizes::arena_bytes() a port core, the manifest at its base)
         desc.cbs.push_back(place(cb(CB_MANIFEST, sizes.manifest, tt::DataFormat::UInt32, port_set), 0));
-        desc.cbs.push_back(place(cb(CB_ROWS, sizes.rows, row_fmt, port_set, row_bytes), 1));
+        desc.cbs.push_back(place(cb(CB_ROWS, sizes.rows, tt::DataFormat::UInt32, port_set, packed_bytes), 1));
         desc.cbs.push_back(place(cb(CB_META, sizes.meta, tt::DataFormat::UInt32, port_set, META_PAGE), 2));
         desc.cbs.push_back(place(cb(CB_PLAN, sizes.plan, tt::DataFormat::UInt32, port_set), 3));
         desc.cbs.push_back(place(cb(CB_STAGE, sizes.stage, tt::DataFormat::UInt32, port_set), 4));
@@ -423,7 +424,8 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
                 .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC};
             for (uint32_t i = 0; i < relay::kWorkers; i++) {
                 KernelDescriptor::RTArgList a;
-                // lay::land_arg order: output buffer, worker index, home chip and incoming link count.
+                // lay::land_arg order: local rows, packed buffer, worker index, home chip and incoming link count.
+                a.push_back(input_buf);
                 a.push_back(out_buf);
                 a.append({i, static_cast<uint32_t>(chip.r * topo.C + chip.c), static_cast<uint32_t>(mine.size())});
                 land.emplace_runtime_args(worker_core(i), a);
@@ -498,7 +500,7 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
             .tables = table.tables,
             .table_kernels = table_kernels(table, kernels, 0, std::nullopt, 0),
             .args = {},
-            .arena_cbs = arena_backed_cbs(program, desc, sources[kArenaSource])}};
+            .arena_cbs = arena_backed_cbs(program, desc, t.arena.buffer())}};
     add_chip_program(workload, one, 0, std::move(program));
     shared.emplace(range, std::move(sv));
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
@@ -515,7 +517,7 @@ void SparseDispatch2dProgramFactory::override_runtime_arguments(
     const auto addresses = addresses_of(sources);
     for (auto& [range, sv] : cached.shared_variables) {
         auto& program = cached.workload.get_programs().at(range);
-        write_program_addresses(program, sv.addresses, addresses, sources[kArenaSource]);
+        write_program_addresses(program, sv.addresses, addresses, t.arena.buffer());
     }
 }
 

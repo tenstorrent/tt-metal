@@ -108,7 +108,7 @@ struct OwnRows {
 // The rows and metadata pages being filled for the sender: `group` of each, pushed to the sender together. A group's
 // pages are reserved when its first row is put and pushed (after the row reads land) when it is full or flushed.
 // put / put_end / flush are the only places that reserve, push or read from xbuf.
-template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes>
+template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group>
 struct RowBatch {
     uint32_t base = 0;
     uint32_t filled = 0;  // pages of the open group already written
@@ -140,7 +140,7 @@ struct RowBatch {
     FORCE_INLINE void put(uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
         open_group();
         for (uint32_t p = 0; p < pieces; ++p) {
-            noc_async_read(packet_address(base, slot, local, p), rows_w + filled * row_bytes + p * wire, wire);
+            noc_async_read(packet_address(base, slot, local, p), rows_w + filled * packed_bytes + p * wire, wire);
         }
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w) + filled * META_WORDS;
         mp[0] = w0;
@@ -163,7 +163,6 @@ void read(const ReaderArgs& args) {
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsCb);
     constexpr uint32_t cb_meta = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMetaCb);
     constexpr uint32_t cb_plan = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanCb);
-    constexpr uint32_t row_bytes = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t PLAN_BYTES = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanBytes);
     constexpr auto plan_args = TensorAccessorArgs<accessor_offset>();
@@ -193,7 +192,7 @@ void read(const ReaderArgs& args) {
     int32_t end_out = 0;
 
     const OwnRows own{words, my_r, my_c, axis_x, plus, link};
-    RowBatch<cb_rows, cb_meta, group, row_bytes> batch{.base = args.man_addr};
+    RowBatch<cb_rows, cb_meta, group> batch{.base = args.man_addr};
 
     const uint32_t hops = axis_x ? x_hops : y_hops;
     const int32_t turn = lay::turn_phase(hops);
