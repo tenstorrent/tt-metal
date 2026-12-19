@@ -1,4 +1,4 @@
-Current item: compare direct ordered experts and post-projection corrections at 32K | started 2026-12-19 05:23:14 UTC | next: verify the full hybrid pool and native PACK expansion | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: test signed routing with twelve ordered visits and one compact input load | started 2026-12-19 05:24:14 UTC | next: compare ordinary routing with and without late projection corrections | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3476,3 +3476,7 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 The staged benchmark parser passed all eight length selections, the 32K suffix replay and the four documented commands, rejecting seven conflicting or malformed invocations. Setup and checks .04 agent h. The diagnostic mode remains available with explicit options.
 
 **Selection run.** Estimate .08 h to align long teacher-forcing scores and router sets across post-projection corrections. Compare speed with the resident ordinary path, then check whether the direct ordered experts fit in the full pool before choosing a serving path.
+
+The signed expert run 903cee81fd matched all 60 launches on raw products, routes and scales at B2–16, including the last controller visit. Independent low products reduced median stage time by 174/271/355/535 µs for B2/4/8/16. Board time .014 h. The concurrent 48fd816b242 attention test reduced local compact 32768+2048 from ~4.92 to 3.00 ms by staging compact inputs once, with exact agreement including the irregular tail. At 20 local compact visits over 16 chunks this could save .61 s at 32K. The separate vector update did not improve the final global chunk, so omit it.
+
+**Signed router and twelve ordered visits.** Estimate .015 h setup + .09 device h. Isolate whether improving the precision of the earliest expert sums also helps with the signed routing transform. Test with and without the two late projection corrections. Compare to both ordinary router sweeps. Use direct low products and one-time local staging to measure the combined timing.
