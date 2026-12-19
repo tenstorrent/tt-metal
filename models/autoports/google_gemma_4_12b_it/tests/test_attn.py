@@ -4,7 +4,7 @@ whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
        "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3),
-       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_UNIFORM=1 (all users near maxpos), AT_UPD (default 0; 1: P2 also writes the step's new K/V rows; checked
+       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_FID (math fidelity, default HiFi4), AT_UNIFORM=1 (all users near maxpos), AT_UPD (default 0; 1: P2 also writes the step's new K/V rows; checked
        bitwise against paged_update_cache), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
 """
 import os
@@ -144,6 +144,7 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             v_on_writer=os.environ.get("AT_VW", "1") == "1",
             rb=int(os.environ["AT_RB"]) if os.environ.get("AT_RB") else None,
             th=int(os.environ.get("AT_TH", "16")),
+            fidelity=getattr(ttnn.MathFidelity, os.environ.get("AT_FID", "HiFi4")),
             k_new=kn_d,
             v_new=vn_d,
         )
