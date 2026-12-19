@@ -1,4 +1,4 @@
-STATUS: current item: long evals on 6990f49266a (GPQA-198 running, swe-short next) + serving-defect fix 5ddf6fcc40a queued for validation and a tau2 rerun with thinking kept | started at: 2026-12-19T07:20Z | next item: val25 (adapter test 4c, API, probe, GPQA-10, tau2 with --preserve-thinking) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: bit-identical speed work (P4 all-reduce over both links, GEMMA4_P4_2LINK) | started at: 2026-12-19T12:40Z | next item: final REPORT pass (hours, cost, versions, known limits) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -211,6 +211,8 @@ Setup vs card and every known difference: `evals/README.md` (thinking on, t=1.0 
 | GPQA-198 (Diamond), release build | 6990f49266a | 74.7% (148/198) | [68.3, 80.3] | 78.8 | 3958 s (1.10 h) | 2.51 M out; median 11.2K, p90 23.3K per reply | card inside the interval; 8 replies hit the 32768 cap without an answer (2 "re-re-re" loops as at 9be19eb4e36, 6 unfinished reasoning, one of them a long amino-acid listing); physics 93.0% (80/86), chemistry 59.1% (55/93), biology 68.4% (13/19); by level: easy undergrad 75.0% (30/40), hard undergrad 79.2% (80/101), hard graduate 69.8% (30/43), post-graduate 55.6% (5/9); scan also flags 2 replies whose reasoning quotes a remembered Russian source of the question (coherent) and 1 "C₈H����NO" (a subscript split into byte tokens that do not decode; the answer is complete) |
 | SWE short (2 tasks; no card score, per the owner) | 6990f49266a | 1/2 resolved (raw and audited) | [9.5, 90.5] | - | 743 s agent + harness (0.23 h) | 72.8K out, 402K prompt (92.2% from the prefix cache) | psf__requests-1142 resolved in 21 model calls (no fetch); pydata__xarray-3993 submitted after 23 calls, not resolved (its `pip install numpy` / `pandas netcdf4` installs dependencies, not the task's package); served: 1.5 requests running, 63.5 tok/s per request, 0 preemptions, 0 host-sampled of 45,628 steps |
 | tau2 (base split, 3 domains, 278 tasks) | 6990f49266a | 45.9 (mean of domains) | [39.9, 51.9] | 69.0 | 5906 s (1.64 h) | 1.92 M out, 41.6 M prompt (90.2% from the prefix cache) | airline 64.0% (32/50) [50.1, 75.9] vs 75.0; retail 50.0% (57/114) [41.0, 59.0] vs 77.6; telecom 23.7% (27/114) [16.8, 32.3] vs 54.4; 0 infrastructure errors; 1 reply garbled by a serving defect (fixed in d4e7c61fb8f, below), 3 replies looping in thinking at the 16384 cap (telecom) |
+| tau2, thinking kept across tool-call turns (closest to the card) | 5ddf6fcc40a | 47.1 (mean of domains) | [41.3, 52.9] | 69.0 | 5786 s (1.61 h) | 1.85 M out, 38.1 M prompt (85.1% from the prefix cache) | airline 66.0% (33/50) [52.2, 77.6] vs 75.0; retail 57.0% (65/114) [47.8, 65.7] vs 77.6; telecom 18.4% (21/114) [12.4, 26.5] vs 54.4; 0 infrastructure errors, 2 telecom runs ended by tau2's error limit (the agent calling the user's phone tools); scan: 0 garbled, 1 thinking loop and 1 more reply at the 16384 cap (telecom); first agent replies all with thinking |
+| GPQA-10 (regression check) | 5ddf6fcc40a | 70.0% (7/10) | [39.7, 89.2] | 78.8 | 488 s | | no caps, no flags (`evals/results/gpqa10_20261219T104952.json`) |
 Served speed during GPQA-198 at 6990f49266a (`evals/accounting.py`): 15.3 requests running on average (16 max), 635 tok/s generated in total, 42.3 tok/s per running request at contexts of ~0.5-33K, 163,860 decode steps (mean batch 15.35, 24.2 ms of wall per step including prefills), 0 sampled on the host, 0 preemptions, KV pool at most 53% full. Wall 3958 s vs 4969 s at 9be19eb4e36 (same tokens per reply within 2%: the decode speed-ups since then).
 
 The paragraph below is about the earlier GPQA-198 run (9be19eb4e36, 69.7%).
@@ -270,6 +272,15 @@ intervals; airline inside. Reading the replies:
   after a tool result. The thinking of earlier tool-call turns is not in the history, and the card keeps it. Since
   fef5265782d the tau2 runner sends it back (`--preserve-thinking on`, the default). Checked: the served prompt then
   has the `<|channel>thought` block for the tool-call turns of the current step (98 -> 110 tokens on a probe).
+tau2 again at 5ddf6fcc40a with the agent's thinking of the current step's tool-call turns sent back (`--preserve-thinking
+on`; `evals/results/tau2_20261219T105800.json`): 47.1 vs 45.9, within noise (retail +7, telecom -5, airline +2).
+Replies with thinking went from 63% to 90% of agent replies, and replies with reasoning-like text in the content
+halved (298 -> 149 of ~3900). The gap to the card stays in retail and telecom. Two setup differences remain that this
+port cannot close: the user simulator is the served 12B model with thinking off, not tau2's default GPT-4.1 (telecom
+needs the simulator to operate its phone tools, and the triage above finds it most often off its scenario there);
+and the NL-assertion / env-interface judges are the served model. Served speed during it: 8.9 requests running on
+average, 322 tok/s total, 38.6 tok/s per running request, 0 preemptions, 0 of 213,281 steps sampled on the host.
+
 Served speed during tau2 (`evals/accounting.py`): 8.7 requests running on average (max 10), 329 tok/s generated in
 total, 40.2 tok/s per running request, 90.2% of 41.6 M prompt tokens from the prefix cache, 0 preemptions, 231,588
 decode steps with 0 sampled on the host. tau2 keeps at most 10 requests in flight at concurrency 16: the user
