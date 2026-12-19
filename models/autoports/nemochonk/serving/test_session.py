@@ -38,6 +38,28 @@ class TestTeacherSession(unittest.TestCase):
         with self.assertRaises(ValueError):
             largest(ref, test, torch.zeros_like(mask), 2)
 
+    def test_ingress_stats(self):
+        from ..reference.ingress_report import rows
+
+        p = torch.tensor([123, 124, 128])
+        logits = torch.tensor([[1.5, 1.0], [4.5, 5.0], [0.0, 3.0]])
+        ref = dict(positions=p, logits=logits)
+        candidate = dict(positions=p, logits=logits.clone())
+        candidate["logits"][2] = torch.tensor([2.0, 0.0])
+        kl, expected, observed = rows(ref, candidate, [128, 124, 123])
+        self.assertEqual(expected.tolist(), [1, 1, 0])
+        self.assertEqual(observed.tolist(), [0, 1, 0])
+        self.assertGreater(float(kl[0]), 1.0)
+        self.assertEqual(kl[1:].tolist(), [0.0, 0.0])
+        for position in (122, 126, 129):
+            with self.assertRaises(ValueError):
+                rows(ref, candidate, [position])
+        with self.assertRaises(ValueError):
+            rows(ref, dict(candidate, positions=p.flip(0)), [123])
+        candidate["logits"][2, 0] = float("nan")
+        with self.assertRaises(ValueError):
+            rows(ref, candidate, [128])
+
     def test_ingress_replay(self):
         from types import SimpleNamespace
         from unittest.mock import patch

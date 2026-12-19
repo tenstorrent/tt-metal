@@ -34,13 +34,21 @@ def recover(w, logits, name):
 
 
 @torch.inference_mode()
-def main(folder, job):
+def main(folder, job, *, session=False):
     weights = Checkpoint(snapshot_path())("output.weight")
     assert weights.shape == (262144, 3072)
     ref = load(folder / "logits.pt")
     mask = load(folder / "tokens.pt")["score_mask"]
     start = int(ref["positions"][0])
-    actual = load(job / f"teacher_{folder.name}_{start}.pt")
+    filename = f"session_{folder.name}.pt" if session else f"teacher_{folder.name}_{start}.pt"
+    actual = load(job / filename)
+    if session:
+        tokens = load(folder / "tokens.pt")["input_ids"]
+        ids = actual["input_ids"]
+        assert torch.equal(ids, tokens[: len(ids)])
+        assert len(ids) == 1 + int(actual["positions"][-1])
+        assert torch.equal(actual["positions"], ref["positions"])
+
     assert torch.equal(ref["positions"], actual["positions"])
     inputs = recover(weights, ref["logits"], "fp32")
     approx = torch.cat([rounded(w) for w in weights.split(8192)])
@@ -66,5 +74,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("job", type=Path)
+    parser.add_argument("--session", action="store_true", help="Analyze a complete fixed session replay")
     args = parser.parse_args()
-    main(args.folder, args.job)
+    main(args.folder, args.job, session=args.session)

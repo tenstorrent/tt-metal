@@ -1,4 +1,4 @@
-Current item: Expose tiled input and the first adjacent projection through the serving adapter | Started 2026-12-19T09:21:12Z | Next: Check teacher-forced replies over full tool histories | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Trace excess KL in the complete 720-token tool reply | Started 2026-12-19T09:23:54Z | Next: Quantify precision choices on short and long expert routes | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2207,3 +2207,9 @@ For the 16-bit exchange between four ranks, use a separately encoded scaled bina
 1797671809 (.038 h) combined score lead 24, idle bins and relay depth three. Exact all 8 layers vs direct and full selection. Against 1797652907 shared interval 5.990→5.523, full index 8.974→8.444 (8/8 wins), index through output −.477 µs/query, host +.877. Require paired traced windows to select. Further DSA study targeting >5 s saved at 1M estimated 1.5–3.5 agent hours.
 
 At T4096, 1797671948 (.015 h) retained W2 plus tiled W1 550.46→468.46 µs on the middle pairs. Against retaining W2 alone the eight-layer projections for P0/12288/28672 save 5.789/6.280/6.127 ms. 1797672005 (.016 h) asymmetric first boundary 556.24→438.69 µs isolated, another .669/1.500/1.428 ms over those prompts. Each passed 33/33 full and partial residual and normalized results and three complete caches. Implementation and CPU verification .317 agent h. Estimate .04 h integration plus .05 h for uninterrupted comparison vs retaining W2. Restrict to the 4096-row BF16 standard windows tested.
+
+#### 09:23 UTC • Complete HTTP tool continuation
+
+38254e1966f passed 379 + 8 CPU tests (.040 h with hooks). 1797672063 (.0445 h) replayed the complete response from 1797665298. Exactly 720/720 IDs match HTTP, 192 tokens restored, all 720 logit rows bit-identical cold vs warm. FP32 top 1 agreed on 708/720 (98.33%). Mean KL .00196462 passed. P95 .01013786 exceeds the .010 limit by .00013786 and fails. Token indices of FP32 disagreements were 62, 141, 238, 270, 422, 423, 444, 448, 461, 496, 550, 570. Estimate .10 h CPU to compare positions, distribution shifts and first layer changes across interventions.
+
+09:26 UTC. CPU vocabulary estimate .026 h. Fit actual TT hidden inputs from 8192 logit columns, then test the fit on a different 8192. Relative RMS .0002915 for the 720-token case. Restoring BF16 at these fitted inputs projects mean/p95 .001951/.009518, top-1 98.33%. Raising only the first 1280 of each 8192 output channels yields .001967/.010450, 98.19%. The separate 128-output FP32 continuation gains nothing from BF16 alone (.005008/.026516). This still needs earlier-layer diagnosis. Estimates omit device accumulation changes. Check the entire head in isolation across six corpora (.09 h device, at least .369 ms extra reads/step) before choosing it.
