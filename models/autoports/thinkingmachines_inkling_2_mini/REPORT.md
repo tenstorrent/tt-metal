@@ -1,4 +1,4 @@
-Current item: repair prefill cache accounting across mixed visits | started 2026-12-19 02:51:57 UTC | next: check byte expansion and full allocation then compare B1 forks | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: integrate exact carry on offset-nine compact visits | started 2026-12-19 02:53:55 UTC | next: validate 1M prompt traces and locate the first B1 difference | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3632,3 +3632,16 @@ The joint restoration on split24 recovered 1.22 points on the SWE prompt and com
 337ebb9a49b stopped at fixture selection in 2.8 s. The long fixture covers visits 0 and 5. Use both instead of requesting the missing 18.
 
 **Stage counters.** At 788b3e0777b (.0596 h) warmed all ten decode plans and both dynamic widths with 435084288 bytes free per chip after trace capture on a 9232-block pool. First 128 tokens took .24301 s. Stage accounting failed before emitting the bounds as the driver supplied expanded_prefix to a function without that argument. Mirror the byte width rule in decode and check all cache transitions against it at short, local-window, long and maximum lengths. Estimate .015 h agent and .09 h device to repeat the complete measurement. The joint controller/attention/activation offline compilation also passed all 15 relocation checks in .005 h.
+
+#### Correction expansion in fused decode
+
+da913b7bf99 passed nine host tests including all 30 stage-to-decode comparisons. The isolated 72e789bd457 device test took .0368 h. Each of 24 comparisons against expanded offset corrections was exact, including the final page on the 8192-address permutation of identical immutable prefixes. Times below are per visit in µs. At 1M the full and compact layouts have respective floors of 4193.79 and 3145.34 µs. The mixed diagnostics at 658106425c1 also passed the corrected inactive-row comparisons before a separate packed helper failure.
+
+| Visit and batch | Expanded | Full heads compact | Full carry 32 | Full carry 64 | Small compact | Small carry 32 | Small carry 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Local 2048 B1 | 66.18 | 101.42 | 146.43 | 100.19 | 97.95 | 134.96 | 90.87 |
+| Global 4096 B16 | 679.99 | 1223.52 | 1781.97 | 1144.22 | 1155.97 | 1720.97 | 1067.92 |
+| Global 32768 B1 | 351.09 | 648.53 | 941.30 | 604.95 | 614.08 | 927.43 | 567.41 |
+| Global 1048448 B1 | 8608.61 | 16905.10 | 25288.15 | 15553.31 | 16067.30 | 24419.36 | 14686.41 |
+
+Four global and twenty local compact visits project a .328 ms B1 gain at the target and 5.665 ms at 1M with small heads. The 32-word group loses at every point. Select 64-word carry only on the six-plane banks. No physical encoding or wide arithmetic change. Estimate .015 agent h for integration and independent transition tests.

@@ -12,6 +12,7 @@ from ..tt.decoder.variants import (
     paired_visits,
     small_l1_bytes,
     visit_schedule,
+    wide_attention_options,
 )
 from ..tt.roofline import decode
 
@@ -55,6 +56,19 @@ class MixedCache(unittest.TestCase):
                         paired_cache(use, i, raw, page)
             floor = decode(1, 32768, paired_visits=6 * n, byte_kv=True, expanded_prefix=expanded_prefix(flags))
             self.assertEqual(floor, decode(1, 32768, paired_visits=24))
+
+    def test_offset_carry(self):
+        baseline = (*self.base, "INK_PAIR_SIX", "INK_PIPE_BYTES", "INK_WIDE_BYTES")
+        current = (*baseline, "INK_CARRY_BYTES")
+        for v in range(48):
+            old = visit_schedule(baseline, v)
+            new = visit_schedule(current, v)
+            self.assertEqual("INK_CARRY_BYTES" in new, 12 <= v < 36)
+            self.assertEqual(cache_planes(new, v), cache_planes(old, v))
+            self.assertEqual(wide_attention_options(old, v < 36), wide_attention_options(new, v < 36))
+        for required in ("INK_OFFSET_KV", "INK_NINTH_BIT", "INK_BYTE_KV"):
+            with self.assertRaises(ValueError):
+                paired_visits(tuple(k for k in current if k != required))
 
     def test_independent_products(self):
         physical = ("INK_PAIR_SIX", "INK_LOCAL_WO", "INK_LOCAL_CTRL", "INK_MOE_PLANES", "INK_MOE_CACHE")

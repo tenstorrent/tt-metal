@@ -28,6 +28,7 @@ VARIANTS = (
     "INK_OFFSET_KV",
     "INK_PIPE_BYTES",
     "INK_WIDE_BYTES",
+    "INK_CARRY_BYTES",
     "INK_WIDE_FLOAT_TILED",
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
@@ -398,7 +399,7 @@ def float_history(variant):
     return active
 
 
-BYTE_OPTIONS = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES")
+BYTE_OPTIONS = ("INK_NINTH_BIT", "INK_OFFSET_KV", "INK_PIPE_BYTES", "INK_WIDE_BYTES", "INK_CARRY_BYTES")
 
 
 def wide_attention_options(variant, paired):
@@ -440,6 +441,8 @@ def paired_visits(variant):
         raise ValueError("Byte corrections require precise paired attention with a uniform compute schedule")
     if "INK_BYTE_WINDOW" in variant and not {"INK_BYTE_KV", "INK_WIDE_FLOAT_TILED"}.issubset(variant):
         raise ValueError("A shared correction window requires compact KV and tiled prefill")
+    if "INK_CARRY_BYTES" in variant and not {"INK_OFFSET_KV", "INK_NINTH_BIT"}.issubset(variant):
+        raise ValueError("The high-word carry is defined only for nine-bit offset corrections")
     if "INK_BYTE_KV" not in variant and any(k in variant for k in BYTE_OPTIONS):
         raise ValueError("Compact expansion options require the six-plane layout")
     if "INK_BYTE_KV" in variant and {"INK_BURST_KV", "INK_BURST_PAIR", "INK_TAGGED_KV"}.intersection(variant):
