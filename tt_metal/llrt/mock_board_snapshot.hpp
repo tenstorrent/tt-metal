@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include "llrt/tt_target_device.hpp"
+
 namespace tt::llrt::mock_board_snapshot {
 
 // Whether a snapshot was captured beside the mock's descriptor. Behaviour that makes a mock act like its board, beyond
@@ -43,7 +45,7 @@ std::optional<uint32_t> mrisc_noc2axi_ports(uint32_t chip_id);
 // else the descriptor's. A template so that this header needs no Cluster declaration.
 template <typename ClusterT>
 std::set<uint32_t> active_eth_channels_of(const ClusterT& cluster, uint32_t chip_id) {
-    if (cluster.is_mock_or_emulated()) {
+    if (cluster.get_target_device_type() == tt::TargetDevice::Mock) {
         if (auto channels = active_eth_channels(chip_id); channels.has_value()) {
             return *channels;
         }
