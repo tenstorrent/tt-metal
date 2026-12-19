@@ -225,8 +225,38 @@ class GdpMixer:
         if gather is None:  # B=1: direct multicasts measured 71.9 us vs 75.5 gathered; B=16: 187 -> 143 us
             gather = B > 1
         HB = NS * tb_act  # one head's landing bytes
-        s_gath = [prog.sem(f"gath{w}", [relay_core]) for w in range(len(waves))] if gather else []
-        if gather:
+        # NCF_GDP_RELAYS=6 (opt-in, GDP agent): one relay per head column on the free core nearest it; each gathers
+        # only its head's projection tiles and multicasts them to its column (wave 1 from BRISC, wave 2 from NCRISC),
+        # the 6 in parallel (one relay serialised ~2.7 multicasts per head and wave at ~0.9 us each: B=16 wave-1
+        # landing ~8 us after the projection). The main relay keeps the activation and p -> wo stages.
+        self.head_relays = None
+        if gather and os.environ.get("NCF_GDP_RELAYS", "1") == "6":
+            from .ccl import ccl_cores as _ccl_cores
+
+            used = ({(c.x, c.y) for c in scores} | {(c.x, c.y) for c in p.cores} | {(c.x, c.y) for c in role.cores}
+                    | {(c.x, c.y) for c in _ccl_cores(ccl_core)} | {(relay_core.x, relay_core.y)})
+            free = [c for c in grid if (c.x, c.y) not in used]
+            picks = []
+            for hh in range(gd.H_LOCAL):
+                col = [c for rt in range(RT) for c in role.column(hh, rt)]
+                cand = [c for c in free if (c.x, c.y) not in {(q.x, q.y) for q in picks}]
+                if not cand:
+                    raise RuntimeError("NCF_GDP_RELAYS=6: not enough free cores for the head relays")
+                picks.append(min(cand, key=lambda c: (sum(abs(c.x - q.x) + abs(c.y - q.y) for q in col), c.y, c.x)))
+            self.head_relays = picks
+        HR = self.head_relays
+        if HR:
+            s_gath = [[prog.sem(f"gath{w}h{hh}", [HR[hh]]) for hh in range(gd.H_LOCAL)] for w in range(len(waves))]
+        else:
+            s_gath = [prog.sem(f"gath{w}", [relay_core]) for w in range(len(waves))] if gather else []
+        if gather and HR:
+            from .resident import LANDING_MODE, LOCAL_LANDINGS
+
+            assert LANDING_MODE == "cb" and LOCAL_LANDINGS, "NCF_GDP_RELAYS=6 needs local program landings"
+            hb_ = [prog.landing_addr(prog.local_landing(f"gdp.gather.h{hh}", HR[hh], RT * HB))
+                   for hh in range(gd.H_LOCAL)]
+            g_addr = lambda rt, hh, slot: hb_[hh] + rt * HB + slot * tb_act  # noqa: E731
+        elif gather:
             from .ccl import scratch
 
             # in the shared scratch region: on the relay core, which no other staging of this program uses
@@ -266,7 +296,11 @@ class GdpMixer:
                 for rt in range(RT):
                     heads = range(gd.H_LOCAL) if h is None else [h]
                     for hh in heads:  # the gate tile: once per head
-                        if gather:
+                        if gather and HR:
+                            hx, hy = noc_xy(mesh, HR[hh])
+                            out.append((Dest(0, hx, hy, hx, hy, g_addr(rt, hh, sl), s_gath[w][hh], 1, 0, j - lo, n,
+                                             0, 1 << rt), [("g", hh)]))
+                        elif gather:
                             out.append((Dest(0, rx, ry, rx, ry, g_addr(rt, hh, sl), s_gath[w], 1, 0, j - lo, n, 0,
                                              1 << rt), []))
                         else:
@@ -275,16 +309,40 @@ class GdpMixer:
             return out
 
         gathered = [0] * len(waves)
+        gathered_h = [[0] * gd.H_LOCAL for _ in waves]  # head relays: entries per (wave, head)
         for w in range(len(waves)):
             for ci in range(SC):
                 for _, cores in proj_entries(w, ci):
                     gathered[w] += 1
                     for c in cores:
+                        if isinstance(c, tuple):  # ("g", head): a gathered entry for that head's relay
+                            gathered_h[w][c[1]] += 1
+                            continue
                         land_counts[w][(c.x, c.y)] = land_counts[w].get((c.x, c.y), 0) + 1
         gather_stages = []
         nc_stages = []  # odd heads go out from NCRISC (the other NOC) at the same time
         n_br = n_nc = 0
-        if gather:
+        hr_stages = [[[], []] for _ in range(gd.H_LOCAL)]  # head relays: [BRISC (wave 1), NCRISC (wave 2)] words
+        hr_n = [[0, 0] for _ in range(gd.H_LOCAL)]
+        if gather and HR:
+            for w in range(len(waves)):
+                k = w if len(waves) == 2 else 0
+                for hh in range(gd.H_LOCAL):
+                    first = True
+                    for rt in range(RT):
+                        for sl, n in wave_slots[w]:
+                            ds = dests_to(mesh, role.column(hh, rt), role.land_addr(sl), land_sems[w], 0, 0)
+                            for _, cores in ds:
+                                for c in cores:
+                                    land_counts[w][(c.x, c.y)] = land_counts[w].get((c.x, c.y), 0) + 1
+                            lst = hr_stages[hh][k]
+                            lst += ([s_gath[w][hh], gathered_h[w][hh]] if first else [NO_SEM, 0]) \
+                                + [g_addr(rt, hh, sl), 1, n * tb_act, len(ds)]
+                            first = False
+                            for d, _ in ds:
+                                lst += d.words()
+                            hr_n[hh][k] += 1
+        elif gather:
             for w in range(len(waves)):
                 first = [True, True]
                 for rt in range(RT):
@@ -380,6 +438,14 @@ class GdpMixer:
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            defines=["NC_SEND"] if n_nc else [],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: nc_args}))
+        if HR:
+            hidx = {(c.x, c.y): i for i, c in enumerate(HR)}
+            prog.add_role(Role("head_relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant(list(HR))],
+                               defines=["NC_SEND"],
+                               per_core={"brisc": lambda chip, c: [hr_n[hidx[(c.x, c.y)]][0]]
+                                         + hr_stages[hidx[(c.x, c.y)]][0],
+                                         "ncrisc": lambda chip, c: [hr_n[hidx[(c.x, c.y)]][1]]
+                                         + hr_stages[hidx[(c.x, c.y)]][1]}))
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
         if head is None:
             hub.zcount = self.zcount_out
