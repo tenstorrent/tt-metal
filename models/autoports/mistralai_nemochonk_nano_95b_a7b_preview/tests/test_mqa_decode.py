@@ -279,6 +279,18 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             m8 = torch.zeros(t + 1, dtype=torch.bool)
             m8[sel_dev] = True
             margin8 = float(sc8[~m8].max() - sc8[m8].min()) if (~m8).any() else 0.0
+            # the keys the two selections disagree on: golden score vs the golden's threshold (ties: == thr)
+            thr8 = float(torch.sort(sc8, descending=True).values[D.TOPK - 1])
+            g8m = torch.zeros(t + 1, dtype=torch.bool)
+            g8m[sel8] = True
+            d_only, g_only = (m8 & ~g8m).nonzero().flatten(), (g8m & ~m8).nonzero().flatten()
+            if len(d_only) or len(g_only):
+                f = lambda v: f"{float(v):.3e}"  # noqa: E731
+                print(f"DIFF8 b{batch} u{u} t={t}: thr {thr8:.4e} | device-only {len(d_only)} (score == thr "
+                      f"{int((sc8[d_only] == thr8).sum())}, min {f(sc8[d_only].min()) if len(d_only) else '-'}, "
+                      f"pos {d_only[:12].tolist()}) | golden-only {len(g_only)} (score == thr "
+                      f"{int((sc8[g_only] == thr8).sum())}, max {f(sc8[g_only].max()) if len(g_only) else '-'}, "
+                      f"pos {g_only[:12].tolist()}) | keys == thr {int((sc8 == thr8).sum())}", flush=True)
             r8 = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel8)[:nh].double()
             g8 = float((o64 * r8).sum() / (r8 * r8).sum())
             y8 = wo @ r8.reshape(-1)
