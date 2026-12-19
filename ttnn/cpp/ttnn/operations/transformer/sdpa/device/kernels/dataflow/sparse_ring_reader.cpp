@@ -50,17 +50,15 @@ SPARSE_RING_HOT void live_bits(
 template <uint32_t kWords>
 SPARSE_RING_HOT void row_bits(
     uint32_t (&words)[kWords], uint32_t row_addr, uint32_t nb, const uint32_t (&live)[kWords]) {
-    CoreLocalMem<volatile uint32_t> row(row_addr);
+    const volatile uint32_t* row = reinterpret_cast<const volatile uint32_t*>(row_addr);
     for (uint32_t w = 0; w < kWords; ++w) {
-        words[w] = 0;
-    }
-    for (uint32_t b = 0; b < nb; ++b) {
-        if (row[b] != 0) {
-            words[b >> 5] |= 1u << (b & 31);
+        // 32 blocks per word, branch-free; blocks past nb are not read
+        const uint32_t n = nb > w * 32 ? (nb - w * 32 < 32 ? nb - w * 32 : 32) : 0;
+        uint32_t bits = 0;
+        for (uint32_t j = 0; j < n; ++j) {
+            bits |= static_cast<uint32_t>(row[w * 32 + j] != 0) << j;
         }
-    }
-    for (uint32_t w = 0; w < kWords; ++w) {
-        words[w] &= live[w];
+        words[w] = bits & live[w];
     }
 }
 
@@ -69,6 +67,22 @@ SPARSE_RING_HOT void row_bits(
 template <uint32_t kWords, uint32_t kPieces, uint32_t kBlocksPerPiece, uint32_t kPieceWords>
 SPARSE_RING_HOT void piece_bits_or(const uint32_t (&words)[kWords], uint32_t nb, uint32_t* bits) {
     static_assert(kPieces <= 32 * kPieceWords, "piece words cover the pieces");
+    if constexpr (kBlocksPerPiece == 2) {
+        // Block words w hold pieces 16 w ... 16 w + 15: OR each pair of bits, then gather the even bits. Blocks past nb
+        // are never set (their words come from row_bits / live_bits, which stop at nb).
+        for (uint32_t w = 0; w < kWords; ++w) {
+            uint32_t x = (words[w] | (words[w] >> 1)) & 0x55555555u;
+            x = (x | (x >> 1)) & 0x33333333u;
+            x = (x | (x >> 2)) & 0x0F0F0F0Fu;
+            x = (x | (x >> 4)) & 0x00FF00FFu;
+            x = (x | (x >> 8)) & 0x0000FFFFu;
+            const uint32_t k0 = w * 16;
+            if (k0 < kPieces && x != 0) {
+                bits[k0 >> 5] |= x << (k0 & 31);
+            }
+        }
+        return;
+    }
     for (uint32_t k = 0; k < kPieces; ++k) {
         bool kept = false;
         for (uint32_t j = 0; j < kBlocksPerPiece && !kept; ++j) {
