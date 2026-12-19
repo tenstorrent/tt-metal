@@ -97,3 +97,55 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(result["buckets"][3]["slots"], 24)
         self.assertEqual(result["benchmark"]["matched_steps"], 0)
         self.assertIsNone(result["benchmark"]["estimated_gap_ms"])
+
+
+class DecodeClockTest(unittest.TestCase):
+    def test_timing(self):
+        from .decode_clock import MASK, records
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "steps.jsonl.cycles"
+            self.assertIsNone(records(path))
+            rows = [sample(i, bucket=3) for i in range(7)]
+            keys = [row["start_ns"] for row in rows]
+            # One wrap inside the step. Omit the last readback.
+            first = MASK - 2_000_000
+            path.write_text(
+                "".join(
+                    f"{keys[i]} 4 {begin & MASK} {(begin + 24_300_000) & MASK}\n"
+                    for i, begin in zip(range(2, 6), range(first, first + 108_000_000, 27_000_000), strict=True)
+                )
+            )
+            data = records(path)
+            report = decode(rows, {}, data)
+            h = report["hardware"]
+            self.assertEqual(h, report["buckets"][3]["hardware"])
+            self.assertEqual(
+                h,
+                dict(
+                    eligible=4,
+                    steps=3,
+                    missing=1,
+                    censored=0,
+                    submitted_ms=20,
+                    cadence_ms=20,
+                    device_ms=18,
+                    between_ms=2,
+                ),
+            )
+            for row in rows:
+                row["host"] = True
+            self.assertEqual(decode(rows, {}, data)["hardware"]["eligible"], 0)
+            for row in rows:
+                row["host"] = False
+            for bad in ((2, first, 123), (4, first, 30_000_000)):
+                with self.assertRaises(ValueError):
+                    decode(rows, {}, {**data, keys[2]: bad})
+            rows = rows[:4]
+            rows[3]["start_ns"] += 3 * NS
+            data[rows[3]["start_ns"]] = data[keys[3]]
+            self.assertEqual(decode(rows, {}, data)["hardware"]["censored"], 1)
+            for invalid in ("123 4 1 2\n" * 2, "345 3 1 2", "345 4 1 -1", "45 8 0 4294967296", "123 4 1 1"):
+                path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    records(path)

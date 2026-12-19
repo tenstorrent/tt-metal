@@ -10,6 +10,8 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from . import decode_clock
+
 NS = 1_000_000_000
 RANGES = (0, 128, 1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
 
@@ -215,7 +217,9 @@ def selected(root, accounting, spans):
         yield row
 
 
-def decode(rows, table):
+def decode(rows, table, clocks=None):
+    measured = defaultdict(Counter)
+    timing = Counter()
     buckets = defaultdict(Counter)
     groups = defaultdict(Counter)
     prefill = Counter()
@@ -254,6 +258,8 @@ def decode(rows, table):
                 bucket = buckets[b]
                 bucket["steady_steps"] += 1
                 bucket["steady_ns"] += delta
+                if clocks is not None and not p["host"]:
+                    decode_clock.interval(clocks, measured[b], p, r)
                 if nearest is not None:
                     expected = pts[nearest] * 1e6
                     total["matched"] += 1
@@ -316,6 +322,9 @@ def decode(rows, table):
             )
         )
     for b, c in buckets.items():
+        if b in measured:
+            c["hardware"] = decode_clock.summarize(measured[b])
+            timing.update(measured[b])
         c["occupancy"] = dict(occupancy[b])
         c["mean_call_us"] = c.pop("call_ns") / 1e3 / c["steps"]
         c["steady_s"] = c.pop("steady_ns", 0) / NS
@@ -325,6 +334,7 @@ def decode(rows, table):
     prefill["tokens_per_call_s"] = ratio(prefill["prompt_computed"], prefill["call_s"])
     return dict(
         buckets=dict(buckets),
+        hardware=decode_clock.summarize(timing) if clocks is not None else None,
         prefill=prefill,
         intervals_s={k: v / NS for k, v in costs.items()},
         benchmark=dict(
@@ -350,7 +360,7 @@ def analyze(root, table):
     spans = windows(root, clients)
     if not spans and "step_offset" not in account:
         raise ValueError("No evaluation reply timestamps or step offset to exclude probe")
-    report = decode(selected(root, account, spans), table)
+    report = decode(selected(root, account, spans), table, decode_clock.records(root / "steps.jsonl.cycles"))
     wall = summary.get("wall_s")
     requests = http(spans, clients, wall, workers)
     prompt = sum(r["prompt"] for r in clients.values())

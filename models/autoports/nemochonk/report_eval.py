@@ -224,6 +224,29 @@ def render(items):
         "The signed difference includes context, routing, padding and overlap effects. Missing matches are excluded."
     )
 
+    hardware = [(row, row["report"].get("hardware")) for row in items]
+    if any(h for _, h in hardware):
+        yield ""
+        yield "| Run | Steady sampled steps timed | Missing | Long gaps | Submit ms | Device period ms | Lookup to sampler ms | Between ms |"
+        yield "|---|---:|---:|---:|---:|---:|---:|---:|"
+        for row, h in hardware:
+            if h:
+                times = " | ".join(
+                    f"{h[k]:.4f}" if h["steps"] else "—"
+                    for k in ("submitted_ms", "cadence_ms", "device_ms", "between_ms")
+                )
+                yield (
+                    f"| {row['task']} {row['name']} | {h['steps']}/{h['eligible']} | {h['missing']} | "
+                    f"{h['censored']} | {times} |"
+                )
+        yield ""
+        yield (
+            "Times match consecutive sampled steps in the same bucket using the token readback. "
+            "Device periods use successive lookup starts on one rank at 1.35 GHz. "
+            "Between covers the final sampler store, any uncovered host or dispatch time and the next lookup launch. "
+            "Pairs with missing records or submission intervals of at least three seconds are excluded."
+        )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

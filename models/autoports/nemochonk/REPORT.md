@@ -1,4 +1,4 @@
-Current item: Pipe 32-row GDP output through the prompt TP helpers at T128 | Started 2026-12-19T08:48:10Z | Next: Quantify device time and dispatch intervals separately | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Match server interval clocks to the exact device step | Started 2026-12-19T08:49:52Z | Next: Profile inactive expert lanes and verify session precision | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2119,3 +2119,9 @@ Direct rank code passed 367+8 tests. First commit hook trimmed one trailing spac
 #### 08:45 UTC • T128 GDP
 
 The serving path uses depth 8. A first GDP layer and mixed layer in 1797633297 required about 395 and 361 µs each. 1797655009 mixed 349 vs 358 for two extra preparation options. Trial a 32-row scan through W2 with two-link TP handoff, paired entry and earlier interleaved reduction. Reuse current CB layout and keep the weighted intermediate at the original precision. Estimate .96–1.57 ms improvement over 32 layers. Preparation .20 h vs .45–1 h estimated, including 432 control and 2592 trial mock descriptors, 43 synthetic device objects and six byte-identical disabled objects, 24768 sanitized scans and 3072 randomized four-rank schedules. Verify FP32 layers plus all control state, history, residual and update bytes. Next dynamic sizes, carried state and all-layer paired timing if favorable. Board estimate .04–.10 h.
+
+#### 08:49 UTC • Served timing
+
+The task benchmark can overestimate the step when a particular batch routes to cheaper experts. Pair wall clock registers with the same step instead. Join adjacent steady sampled submissions to each readback by adapter start timestamp. Reject inconsistent physical buckets and overlap, count missing readbacks, exclude ≥3 s submit gaps to guard the 32-bit clock period. Report both the submit and device periods to test 1.35 GHz and the portion of the latter outside lookup through sampling on one rank. No direct speed gain intended. CPU checks include wrap, missing and corrupt records, host exclusion and idle periods. Reader .03 h vs .06 h estimate, board test pending.
+
+GDP 1797669939 took .045 h. Direct eight with lag, compact local reads and x24 measured 3629.914 µs vs 3769.966 and 3749.924 control, compact alone 3712.827/3693.895 and x24 alone 3810.939. Adding k2 to the winning combination gave 3708.866. Follow up with 12 cold pairs, up to 4.16 ms potential saving (.03 h). Expert inactive-lane test 1797670101 (.012 h) passed all four layers and masks. For twelve active users, short vs bypass saved 1.41 vs 6.67 µs/layer on average, bypass won 11/12, at nine users 14.12 µs in favor of bypass, at sixteen just 1.57. Expect .187 ms at twelve, check on complete 16-lane schedules.
