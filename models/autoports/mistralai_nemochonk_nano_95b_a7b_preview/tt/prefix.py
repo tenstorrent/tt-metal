@@ -5,7 +5,8 @@
 - vllm_tt_plugin.prefix_hit_clip(token_ids, n) -> the longest snapshotted m <= n (registered at cache allocation).
 - A prefill row with start_pos > 0 is either the continuation of a chunked prefill in the same slot (the slot's
   record says it ends at start_pos over the same tokens) or a prefix hit (the snapshot of tokens[:start_pos] is
-  restored into the slot first). Anything else is a defect and raises.
+  restored into the slot first; if it was evicted after the clip, the state is recomputed from position 0).
+  Anything else is a defect and raises.
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import numpy as np
 import torch
 
 from .snapshots import GdpSnapshots, chain_hashes
+
+RECOMPUTE_CHUNK = 8192  # tokens per prefill_row call when a snapshot miss rebuilds the GDP state
 
 
 def _digest(token_ids, n):
@@ -48,9 +51,18 @@ class PrefixCache:
                         raise RuntimeError(f"prefill row starts at {st} in slot {slot}: neither a continuation nor "
                                            f"a block-aligned prefix hit")
                     key = chain_hashes(ids.tolist(), self.block, st)[-1]
-                    if not self.snaps.restore(key, slot):
-                        raise RuntimeError(f"prefix hit at {st} without a GDP snapshot (clip should prevent this)")
-                    self.stats["hits"] += 1
+                    if self.snaps.restore(key, slot):
+                        self.stats["hits"] += 1
+                    else:
+                        # the clipped snapshot was evicted before this prefill ran (every pool entry promised at
+                        # once; see GdpSnapshots.pinned): rebuild the slot's GDP state from position 0 in chunks.
+                        # This rewrites the row's MQA KV for [0, st) with recomputed values of the same tokens.
+                        self.stats["miss_recomputed"] = self.stats.get("miss_recomputed", 0) + 1
+                        print(f"[nemochonk] prefix hit at {st} in slot {slot}: snapshot evicted, recomputing", flush=True)
+                        pt = torch.as_tensor(page_table[i])
+                        for s0 in range(0, st, RECOMPUTE_CHUNK):
+                            self.gen.model.prefill_row(ids[:min(st, s0 + RECOMPUTE_CHUNK)], s0, slot, pt,
+                                                       want_hidden=False)
             else:
                 self.stats["fresh"] += 1
             # final chunk: snapshot at the last block boundary inside (st, en]
