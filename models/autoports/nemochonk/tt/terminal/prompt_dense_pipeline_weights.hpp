@@ -5,7 +5,21 @@
 #include "api/dataflow/dataflow_api.h"
 
 inline void load_dense_columns() {
-    constexpr uint32_t bytes = 96 * 2048, packet = 12288;
+    constexpr uint32_t bytes = 96 * 2048;
+#ifdef NEMO_DENSE_PACKET
+    constexpr uint32_t packet = NEMO_DENSE_PACKET;
+#else
+    constexpr uint32_t packet = 12288;
+#endif
+    static_assert(bytes % packet == 0 && packet <= 16384);
+#ifdef NEMO_DENSE_DELAY
+    if (get_arg_val<uint32_t>(6)) {
+        auto now = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+        const auto begin = now();
+        while (now() - begin < NEMO_DENSE_DELAY) {
+        }
+    }
+#endif
     const uint32_t bank = get_arg_val<uint32_t>(1), vc = get_arg_val<uint32_t>(2);
     const auto weights = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(0));
     noc_async_read_one_packet_set_state<true>(weights, packet, vc);

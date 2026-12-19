@@ -60,7 +60,7 @@ def main():
     p.add_argument("--links", type=int, default=2)
     p.add_argument("--blocked", action="store_true")
     p.add_argument("--resident", action="store_true")
-    p.add_argument("--pipeline", type=int, nargs="+", choices=range(1, 12))
+    p.add_argument("--pipeline", type=int, nargs="+", choices=range(1, 19))
     args = p.parse_args()
     if args.pipeline and (args.blocked or args.resident or any(r % 64 for r in args.rows)):
         p.error("Pipeline comparisons require whole 64-row panels and the ordered control")

@@ -10,6 +10,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
+#ifdef NEMO_PROMPT_ACTIVATION
+#include "../moe/prompt/activation.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t m = get_compile_time_arg_val(0);
@@ -39,6 +42,10 @@ void kernel_main() {
         }
         if constexpr (!down) {
             for (uint32_t i = 0; i < 3 * m; ++i) {
+#ifdef NEMO_PROMPT_ACTIVATION
+                tanh_tile_init();
+                activate_prompt<32>(i);
+#else
                 binop_with_scalar_tile_init();
                 mul_unary_tile(i, 0x3d800000);
                 tanh_tile_init();
@@ -49,6 +56,7 @@ void kernel_main() {
                 mul_binary_tile(i, i, i);
                 binop_with_scalar_tile_init();
                 mul_unary_tile(i, 0x43800000);
+#endif
             }
         }
         tile_regs_commit();

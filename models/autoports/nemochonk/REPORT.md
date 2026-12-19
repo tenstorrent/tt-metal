@@ -1,4 +1,4 @@
-Current item: Account for GPQA misses and generation budget per domain | Started 2026-12-19T03:52:29Z | Next: Verify eval reconciliation on the completed short checkpoint | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Reuse exact fused expert activation and prioritize W1 in dense prefill | Started 2026-12-19T03:54:50Z | Next: Verify dense sweep at 128 through 4096 rows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2871,3 +2871,35 @@ Six independent corruption tests and correct capped and
 request-error precedence cases pass. Reproduced 137,647
 outputs in 1797644400 and regenerated its comparison with
 1797644933. 304 + 7 CPU tests pass. Actual .015 h.
+
+#### Dense prompt, Dec 19 03:54 UTC
+
+1797617888 L1 mode 1 377.019 / 3999.742 µs for
+128 / 4096 rows. Mode 9 with full 64-row input panels
+373.752 / 3904.068 µs. Each up/down pair reads
+2 × 3072² BF16 weights per chip for 73.728 µs at
+512 GB/s. Give W1 the first 24k, 48k or 72k cycles,
+saving at most 36.864 µs at that rate. W2 starts only
+after 64 rows of W1, at least 27.31 µs at HiFi4 on
+32 workers, and the down read can overlap this work.
+16 KiB packets take 12 vs 16 issues per column. The
+arithmetic path spends 7,864,320 SFPU vector visits
+across 4 layers × 32 W1 cores at 4096 rows on five
+SFPU walks per activation. Use one pass through all 32
+register groups/tile as in the shared expert, preserving
+FP32 arithmetic. At 16 saved issues per group that is
+145.6 µs/layer before overlap. Aim for ~25–55 µs/layer
+at T128 and 150–350 at T4096. Estimate .13 h CPU and
+.025 h device. Inspection took .015 h.
+
+03:56 UTC. Implementation and CPU checks .021 h.
+Modes 12 and 13 use the exact shared activation on top of
+modes 1 and 9. Modes 14 and 15 add 16 KiB weight packets
+to those. Modes 16–18 further delay W2 in 15. Both decode
+weight layouts and packet sizes visit all 2,304 distinct
+tiles per bank exactly once. Synthetic T4096 Blackhole compile
+yielded identical UNPACK and PACK objects and MATH text
+2876 → 2440 bytes. 304 + 7 tests passed. Require all ranks
+and eager vs trace to agree, bitwise normalized inputs,
+updates and residuals vs the ordered control on the device
+and the original FP32 thresholds.

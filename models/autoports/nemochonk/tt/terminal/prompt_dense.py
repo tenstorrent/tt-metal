@@ -206,7 +206,14 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
 def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     """Pipeline three consecutive columns on each of two disjoint grids."""
     mesh = dense.mesh_device
-    assert 1 <= m <= 11 and rows >= 64 and rows % 64 == 0
+    assert 1 <= m <= 18 and rows >= 64 and rows % 64 == 0
+    # 12/13 fuse activation for the two baseline fetch orders. 14/15
+    # add full-size weight packets. 16–18 give W1 a head start.
+    fused = m >= 12
+    full_packet = m >= 14
+    delay = max(0, m - 15) * 24000
+    if fused:
+        m = 1 if m in (12, 14) else 9
     # Pipeline 9 fetches a whole 64-row panel before waiting on
     # either half. Modes 10/11 dedicate one RISC to each direction
     # after the weight load, trying both possible NoC assignments.
@@ -221,6 +228,8 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     m = 1 + (m - 1) % 2
     chunk = tiles // m
     variant = [("NEMO_DENSE_DUAL", "1")] if dual else []
+    if fused:
+        variant.append(("NEMO_PROMPT_ACTIVATION", "1"))
     if panel:
         variant.append(("NEMO_DENSE_PANEL", "1"))
     assert dense.readers in (3, 4)
@@ -263,6 +272,8 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
         which = worker % groups
         wait = sync(c, "down" if phase else "up")
         read = [dense.weights.buffer_address(), bank, vc, *offsets]
+        if delay:
+            read.append(phase)
         if dual:
             read.extend([phase, 4 * bank + worker, *sources[phase], *wait[:2]])
         io = [partial.buffer_address(), 4 * bank + worker, *sources[phase], *wait]
@@ -284,7 +295,9 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 core_ranges=grid,
                 runtime_args=rt[which],
                 compile_time_args=[m, chunk, rows] if dual else [],
-                defines=variant + [("NEMO_GDP_PANELS", "1")] if dual else [],
+                defines=(variant + [("NEMO_GDP_PANELS", "1")] if dual else [])
+                + ([("NEMO_DENSE_PACKET", "16384")] if full_packet else [])
+                + ([("NEMO_DENSE_DELAY", str(delay))] if delay else []),
                 config=config,
             )
         )
