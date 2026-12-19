@@ -1,4 +1,4 @@
-Current item: measure ordered expert arithmetic at six and twelve visits | started 2026-12-19 03:51:22 UTC | next: compare routing, prefix accuracy and serving cost of the shortlist | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: check ordered prefill against narrow paths at every visit | started 2026-12-19 03:53:21 UTC | next: compare the two wide projection probes and full-pool captures | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2570,3 +2570,20 @@ With ordinary BF16 projection weights, flipping only the router signs changes th
 **Prefix routes.** At 713dae6cc26, using folded experts across the first 24 visits changed 161971 sets vs FP32 and 191778 vs the ordered 2d10ce94aef control. The first difference vs the ordered control is visit 1, position 14334 with only .28312 ppm between the last selected expert and the next one. Preserving order through visit 11 yields 170519 vs FP32 and 105574 vs ordered, beginning at visit 14, position 290. This improved long KL from .0140476/.0331281 to .0040277/.0133121 and agreement from 95.87% to 97.25%. Fewer total set changes need not give better suffix accuracy. Two CPU runs ~2.4 s each, .019 h including scripts.
 
 **First expert bank.** A 6-visit boundary could save six times the order penalty on B16 (~7.7 ms), half the 25.125 ms increase at 128 and about .07 s at 32K. Decouple the expert boundary from the two physical cache boundaries by building a view of the same workspace for each bank. Check the matched reasoning and agentic samples on both sides before longer scoring. Estimate .055 h engineering, .08 device h. The baseline and candidate retain the expanded and unpaired strides.
+
+### Paired and mixed cache with ordered experts at 713dae6cc26
+
+All four 436-position runs agreed bit-for-bit on teacher-forced and resumed suffixes. Device time .1178 h. Prompt seconds are uninstrumented. Each run uses scaled QKV with ordinary router signs. Ordered means preserving the original expert reductions through visit 11. All other visits use the same arithmetic within each cache layout.
+
+| Cache and experts | 128 s | 4096 s | 32768 s | KL mean / p95 / top-1 % |
+|---|---:|---:|---:|---|
+| split24 | 0.15267 | 2.81963 | 25.64804 | 0.014048 / 0.033128 / 95.87 |
+| split24_ordered | 0.17780 | 2.83824 | 25.78253 | 0.0040277 / 0.013312 / 97.25 |
+| mixed12_ordered | 0.19319 | 3.32640 | 30.41298 | 0.0029878 / 0.010572 / 97.25 |
+| mixed12 | 0.16775 | 3.30761 | 30.28958 | 0.0068718 / 0.028982 / 95.64 |
+
+The 12-visit prefix reduced mean KL 71.3% in the split case and 56.5% in the mixed case, with about .13 s extra prefill at 32K in either case. At 128 the cost was 25.13/25.43 ms. FP32 route differences on all 1,572,864 positions in the mixed case were 170144 vs 174099. The first 12 visits with ordered experts matched the previous 2d10ce94aef split control exactly, then compact pages started at visit 12. The first route difference with that control is at visit 12, position 30728. Even the two best long agreements are 2.75 points below 100% and .23 points below the paired 97.48%. Check generated SWE tokens, per-bucket KL, alternative arithmetic and launch cost before selection. At 34ec99ec03c all 20 host scheduler tests passed including independent boundaries, one formatter pass and .02 h through the last commit hook.
+
+**Narrow consistency.** Next check the 12 ordered then 12 folded then 24 ordinary schedule using the masked, cache-enabled B1 projection and the original 16-row expert layout. Estimate .05 h device based on the previous path comparison. Test every layer on both prompts, exact resumed projections, every 16-row chunk and independent B1 page branches.
+
+**Path harness defect.** 713dae6cc26 ended the separate narrow test before execution (.0093 device h). The optional extra control list was None after the fork diagnostics started constructing control plans eagerly. Supply an empty tuple when the option is omitted. The 16-branch, per-visit, all-logit and resume checks remain unconditional. The host parsed both omitted and explicit trial lists. Repeat the same flags on the corrected version. Estimate .025 agent h and .05 device h.

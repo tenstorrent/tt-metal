@@ -325,6 +325,7 @@ if __name__ == "__main__":
     p.add_argument("--layers", type=Path, help="First SWE request layer records from tests.agent_drift")
     p.add_argument(
         "--fork-trials",
+        default=(),
         nargs="+",
         choices=(
             "full",
