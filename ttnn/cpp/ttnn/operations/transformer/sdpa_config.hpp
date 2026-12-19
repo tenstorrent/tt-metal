@@ -56,6 +56,10 @@ struct SDPAProgramConfig {
     // chunk (each softmax @ V row group frees its rows), which leaves L1 for larger Q / K chunks, e.g. one Q chunk
     // per core. Byte-identical outputs.
     bool stream_scores = false;
+    // Ring joint SDPA with score_bound only: the softmax row sums come from a matmul of P with a column of ones on the
+    // math thread, next to softmax @ V, instead of packs of every exp tile on the pack thread. Faster where the pack
+    // thread limits the op (low math fidelity); the sums round differently (the matmul's DEST accumulation).
+    bool matmul_row_sums = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
