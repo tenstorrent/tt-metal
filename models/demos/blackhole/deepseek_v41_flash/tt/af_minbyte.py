@@ -294,6 +294,7 @@ def af_minbyte_fused(x, w1mb, w2, gamma, qr, kvn, q, T=None, slot=None, **kw):
     rows, cols = tuple(md.shape)
     mpd = ttnn.MeshProgramDescriptor()
     built = {}
+    progs = {}
     for r in range(rows):
         for c in range(cols):
             bank = ent["cores"][(r, c)]
@@ -317,7 +318,15 @@ def af_minbyte_fused(x, w1mb, w2, gamma, qr, kvn, q, T=None, slot=None, **kw):
             )
             if job is not None:
                 prog = CD.attach(md, prog, job)
-            coord = ttnn.MeshCoordinate(r, c)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            progs[(r, c)] = prog
+    from models.demos.blackhole.deepseek_v41_flash.tt import ovl_pf
+
+    # DSV41_OVL_PFHOST: the call_post's weight prefetch on this program's idle cores (tt/ovl_pf.py)
+    if ovl_pf.enabled():
+        progs, extra = ovl_pf.host(md, progs)
+        io = io[:-1] + extra + io[-1:]
+    for (r, c), prog in progs.items():
+        coord = ttnn.MeshCoordinate(r, c)
+        mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
     ttnn.generic_op(io, mpd)
     return qr, kvn, q
