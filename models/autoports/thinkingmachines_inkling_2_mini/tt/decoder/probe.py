@@ -155,11 +155,11 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
 
 def probe_variant(args, visit, batch, candidate=()):
     trial = (*args.variant, *candidate)
-    if args.half_qkv:
+    if args.scheduled or args.half_qkv:
         from .variants import schedule, visit_schedule
 
-        # Match the graph's width and precision boundary for the scaled
-        # signed bank, including folded B1 products and late light visits.
+        # Width-specific options can be added by either --variant or
+        # --compare. Apply the graph schedule to their complete union.
         return visit_schedule(schedule(trial, batch), visit)
     return trial
 
@@ -188,6 +188,7 @@ if __name__ == "__main__":
     ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--half-wo", action="store_true", help="Upload the scaled binary16 WO bank")
     ap.add_argument("--half-qkv", action="store_true", help="Upload scaled QKV and apply the graph schedule")
+    ap.add_argument("--scheduled", action="store_true", help="Apply the graph schedule to each batch and visit")
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
         "--stripe-profile-space",
