@@ -1,4 +1,4 @@
-Current item: Reconcile release evidence and 17 UTC budget | Started 2026-12-19T16:59:47Z | Next: Measure 24-row score overlap at long prefixes | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Retest the partial-page tail with strict prefix reuse and complete row coverage | Started 2026-12-19T17:05:51Z | Next: Examine proposed RMS precision and independent expert read patches | B1 32768 decode DRAM utilization: 76.205% marked split96 (1797699270, 6.1285 ms), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2262,3 +2262,13 @@ Allow .06 host h and .06 board h for exposing this schedule for HTTP, ~1.2% B1 t
 1797699469 (.0278 h), 26 exact snapshots on T4096. L5/L27 in µs for ready-base 7212.2/6719.1, both 7218.7/6703.0, all 7241.3/6819.5, rank-sort 7134.3/6675.5, ready-rank 7213.7/6637.7, ready-rank-mix 7163.4/6711.6. Rank-sort saved 121.5 µs on the pair. Additional readiness signals did not beat this combined result. Leave them off. Analysis .004 h, forecast .01.
 
 Commissioned another CPU study on the remaining T1048576 DSA gap (allow 3 agent h from 16:59 UTC). Earlier stage timing 155.37 s vs 8.95 s FPU floor, latest uninterrupted ~190 s for the entire prompt at 1048064, versus an earlier 260 s for 1048576. Compare across the same prefixes with exact ordered top-k and trace workspace.
+
+56c3f208550. C9 HTTP with split96 queued. 1797699569 (.0289 device h), P811008, all eight layer outputs and ordered IDs exact. Relative to the same 3-deep twin-score workspace in 1797692335, 24-row score prefetch improves the index 8.7413→8.5211 µs/query and its final shared segment 5.7832→5.6022. Measured host time including index readback worsened 12.5701→12.8995. Resident-four achieved 11.032/7.1749. Leave score lookahead off. Measurement review .02 h estimated, .016 h actual. Double-checked GPQA timeouts, 1800 s is the maximum socket inactivity, not a total duration on long streamed replies. Prior capacity simulation and limit remain applicable.
+
+### Horizon test repair and GPQA provenance
+
+1797699673 exited 1 (.0461 h). The extended scan at P245630 matched all 130 cold/restored rows, restore 245600, initial .0018797/.0082004 KL and 96.923% top-1. The aligned-only bucket setup rejected P245630. The independent horizon summary also failed on the missing bucket results, as required. No final credit for the incomplete run. The native follow-up was not started by the chained command.
+
+Preserve the aligned input guard and add a separate terminal-page path. Allocate the original teacher's exact page permutation from the restored full-page boundary. Check the hit equals that boundary and all 31 prompt tokens on the last page reach prefill. Each companion still owns fresh pages and supplies a contiguous suffix of 129 tokens. Four page crossings alone cannot expose all sixteen lanes, so remap at each initial step through one complete rotation before resuming the page-boundary checks. Retain the full bit equality check on every logit in every bucket, including the final prompt row. Tests reject a shortened hit, a nonmatching span, B8 capacity and unaligned input to the original planner. Forecast .07 host h and .10 device h to repair and test both layouts. Actual .022 h host, 474+8 checks.
+
+Strengthened the GPQA audit (.035 h estimated, .014 actual). Regenerate each prompt, shuffled choices and gold answer at the pinned revision. Verify manifest order, CSV digest, settings, labels, visible final answers and scores including uncapped and capped responses. Replay against 1797644400 and 1797648519 verified 10 and 198 records. Unit cases include final-answer revision and adversarial prompt, label, prediction, score and inventory changes.

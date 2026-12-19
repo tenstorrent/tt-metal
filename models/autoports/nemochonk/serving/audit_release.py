@@ -67,17 +67,48 @@ def server_log(job):
     return dict(arg.split("=", 1) for arg in tokens[1:start]), tokens[start:]
 
 
-def check_gpqa(job, action):
+def check_gpqa_cases(run, cases, manifest):
     from ..eval import gpqa
-    from ..eval.common import SAMPLING
 
-    manifest = json.loads((job / action.action / "manifest.json").read_text())
+    expected = {c["id"]: c for c in cases}
+    compare([c["id"] for c in cases], manifest["task_ids"], "GPQA task order")
+    with (run / "tasks.jsonl").open() as log:
+        for line in log:
+            row = json.loads(line)
+            key = row["id"]
+            if key not in expected:
+                raise ValueError(f"Unexpected or repeated GPQA record {key}")
+            case = expected.pop(key)
+            compare(case, {k: row[k] for k in case}, f"GPQA record {key}")
+            labels = gpqa.ANSWER.findall(row["content"])
+            answer = labels[-1].upper() if labels else None
+            compare(answer, row["prediction"], f"GPQA prediction {key}")
+            compare(answer == case["gold"] and row["error"] is None, row["correct"], f"GPQA score {key}")
+    if expected:
+        raise ValueError(f"Missing {len(expected)} GPQA answers")
+
+
+def check_gpqa(job, action):
+    import hashlib
+
+    from ..eval import gpqa
+    from ..eval.common import SAMPLING, TASKS, snapshot
+
+    run = job / action.action
+    manifest = json.loads((run / "manifest.json").read_text())
     server = json.loads((job / "server.json").read_text())
     compare(server, json.loads(manifest["server_config"]), "saved GPQA server")
     budget = server["gpqa_budget"]
     profile = release.PROFILES[action.profile]
     cap = gpqa.CONVERSATION_CAP if action.profile == "conversation" else gpqa.GENERATION_CAP
     compare(action.action, manifest["task_set"], "GPQA task set")
+    compare(launch.NAME, server["model"], "GPQA served model")
+    compare(launch.NAME, manifest["model"], "GPQA endpoint model")
+    compare(SAMPLING, server["sampling"], "GPQA server sampling")
+    compare(TASKS["gpqa"]["revision"], manifest["dataset_revision"], "GPQA revision")
+    dataset = snapshot("gpqa", "Idavidrein/gpqa", "gpqa_diamond.csv")
+    compare(hashlib.sha256(dataset.read_bytes()).hexdigest(), manifest["csv_sha256"], "GPQA dataset")
+    check_gpqa_cases(run, gpqa.selection(dataset, action.action, gpqa.OPTION_SEED), manifest)
     compare(profile.users, manifest["workers"], "GPQA concurrency")
     compare(SAMPLING, manifest["sampling"], "GPQA sampling")
     compare(gpqa.OPTION_SEED, manifest["option_seed"], "GPQA shuffle")

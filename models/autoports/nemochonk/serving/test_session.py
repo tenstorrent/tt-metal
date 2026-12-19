@@ -142,6 +142,34 @@ class TestTeacherSession(unittest.TestCase):
             self.assertEqual(results[-1]["rows"], list(range(16)))
             self.assertTrue(all(row["final"] == 4607 and row["exact"] == 512 for row in results))
 
+    def test_partial_page_across_buckets(self):
+        import json
+
+        from ..tt.prefix.cache import PrefixCache
+        from ..tt.prefix.test_cache import Bank
+        from ..tt.test_generator import engine
+        from .check_buckets import inputs, partial_page, verify
+
+        model, gen, _, backend = engine(16, 4608)
+        gen.prefix = PrefixCache(Bank(backend, 32))
+        case = trajectory([dict(prompt=list(range(4479)), output=list(range(130)))], 130)[0]
+        with self.assertRaisesRegex(ValueError, "aligned"):
+            inputs(case, gen.pages, 16)
+        with self.assertRaisesRegex(ValueError, "aligned"):
+            partial_page(case, gen.pages, 8)
+        with self.assertRaisesRegex(ValueError, "Expected 31"):
+            partial_page(trajectory([dict(prompt=list(range(4478)), output=list(range(131)))], 131)[0], gen.pages, 16)
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            root = Path(folder)
+            info = session(model, [case], 4096, output=root, prime=True)
+            self.assertEqual(info[case.name]["restored"], 4448)
+            with self.assertRaises(AssertionError):
+                verify(model, case, lambda _, pos: pos - 32, 4096, root)
+            verify(model, case, gen.prefix.clip, 4096, root)
+            rows = json.loads((root / "buckets_agent_0000.json").read_text())
+            for n, r in zip((2, 4, 8, 9, 16), rows, strict=True):
+                self.assertEqual(r, dict(active=n, start=4478, final=4607, exact=130, rows=list(range(n))))
+
     def test_clipped_without_state(self):
         model, cache, backend = setup()
         cases = trajectory([dict(prompt=list(range(67)), output=[3])], 1)

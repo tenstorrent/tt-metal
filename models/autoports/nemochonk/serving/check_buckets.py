@@ -2,6 +2,7 @@
 """Replay a restored long teacher through every decode bucket with short companions."""
 
 import json
+from dataclasses import replace
 
 import torch
 
@@ -26,10 +27,31 @@ def inputs(case, available, capacity):
     return torch.tensor(starts), table, data
 
 
+def partial_page(case, available, capacity):
+    """Reserve pages from the exact restorable prefix, then prefill the entire prompt tail."""
+    steps = len(case.inputs) - len(case.prompt)
+    prefix = case.start // 32 * 32
+    if case.start - prefix != 30 or steps != 129 or len(case.inputs) % 32:
+        raise ValueError("Expected 31 prompt tokens on the final page and 129 decode steps")
+    # The teacher's total length is unchanged. The aligned layout reserves
+    # enough pages for the same 15 short prompts plus 30 extra steps each.
+    anchor = replace(case, start=prefix, reference=None)
+    starts, table, data = inputs(anchor, available, capacity)
+    starts[0] = len(case.prompt)
+    for i in range(1, capacity):
+        data[i] = data[i][: int(starts[i]) + steps]
+    assert data[0] is case.inputs and all(len(row) == int(n) + steps for row, n in zip(data, starts, strict=True))
+    return starts, table, data
+
+
 def verify(model, case, clip, chunk, output):
     solo = read(output / f"session_{case.name}.pt")
     gen = model.generator
-    starts, table, data = inputs(case, gen.pages, model.capacity)
+    partial = case.start % 32 != 0
+    prepare = partial_page if partial else inputs
+    starts, table, data = prepare(case, gen.pages, model.capacity)
+    prefix = case.start // 32 * 32
+    assert prefix % 32 == 0 and prefix >= 4096
     assert torch.equal(case.inputs, solo["input_ids"])
     assert torch.equal(solo["positions"], torch.arange(case.start, len(case.inputs)))
     assert torch.isfinite(solo["logits"]).all()
@@ -39,9 +61,9 @@ def verify(model, case, clip, chunk, output):
     records = []
     for count in (2, 4, 8, 9, 16):
         owner = Tokens(case.prompt)
-        hit = clip(owner, case.start)
-        if hit != case.start:
-            raise AssertionError((count, hit, case.start))
+        hit = clip(owner, prefix)
+        if hit != prefix:
+            raise AssertionError((count, hit, prefix))
         before = gen.prefix.reused
         first = admit(model, case.prompt, table[:1], hit, chunk, True)
         if gen.prefix.reused - before != hit:
@@ -64,7 +86,9 @@ def verify(model, case, clip, chunk, output):
         order = torch.arange(count)
         seen = set()
         for i in range(steps):
-            order, remap = order_for_step(order, i)
+            # The 129-step tail has only four page crossings. Cycle once
+            # through every physical row before the ordinary remap pattern.
+            order, remap = order_for_step(order, 1 if partial and i < count else i)
             j = order.tolist().index(0)
             seen.add(j)
             logits = model.decode_forward(
@@ -86,6 +110,8 @@ def verify(model, case, clip, chunk, output):
                 raise AssertionError(
                     (count, j, case.start + i + 1, int(difference.count_nonzero()), float(difference.max()))
                 )
+        if partial and seen != set(range(count)):
+            raise AssertionError((count, sorted(seen)))
         for slot in range(count):
             model.release_request(slot)
         row = dict(active=count, start=case.start, final=len(case.inputs) - 1, exact=steps + 1, rows=sorted(seen))

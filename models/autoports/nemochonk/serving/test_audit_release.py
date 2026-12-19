@@ -105,6 +105,34 @@ class RecordedRun(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, r"(model settings|vLLM arguments) differs"):
                             self.run_check()
 
+    def test_gpqa_cases(self):
+        cases = [dict(id="one", prompt="p1", gold="B"), dict(id="two", prompt="p2", gold="D")]
+        manifest = dict(task_ids=["one", "two"])
+        first = dict(**cases[0], content="Answer: A\nAnswer: B", prediction="B", correct=True, error=None)
+        second = dict(**cases[1], content="...", prediction=None, correct=False, error=None)
+
+        def check(*rows):
+            (self.job / "tasks.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            audit.check_gpqa_cases(self.job, cases, manifest)
+
+        check(second, first)
+        for field, value in (
+            ("prompt", "other"),
+            ("gold", "C"),
+            ("prediction", "A"),
+            ("correct", False),
+            ("content", "B"),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check({**first, field: value}, second)
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            check(first, second, first)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            check(first)
+        manifest["task_ids"].reverse()
+        with self.assertRaisesRegex(ValueError, "order"):
+            check(first, second)
+
     def test_swe_policy(self):
         from ..eval.common import SAMPLING, TASKS
         from ..eval.swe_images import REPAIRED, STOCK
