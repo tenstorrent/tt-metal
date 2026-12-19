@@ -18,8 +18,21 @@
 //    are the logits): only A, on one core per row, which writes the row's K best [key, column] straight into the merge's
 //    lists (entry k of row r at byte 8 (rows k + r) of lists2); no table, no rescore.
 //
+// RS_THR (with RS_SELECT; B1_PEN, the sampled batch-1 verify): the row's K-th key (every column outside the row's K
+//    best scores at most that: a list's K-th bounds its core's unlisted columns) in the high half of the K column words
+//    (the columns are < 65536; kernels/argmax_merge.cpp B1_PEN: the bound of every column that is not a candidate).
+// RS_MASK (with RS_SELECT and RS_THR; B1_PREMASK, with B1_MASK): the merge's token mask applies before the K are
+//    chosen. The row core reads word 5 of the merge's SAMPLE parameters (the merge core's L1, runtime args 3 .. 5:
+//    address, noc x, y); when it is set (a masked round, kernels/argmax_merge.cpp B1_MASK), also its row's mask page
+//    (runtime arg 6: the merge's mask tensor; MASK_PAGE bytes a row, bit t % 32 of word t / 32 allows local column
+//    t) and ranks every allowed entry above every forbidden one (a forbidden key lowered by 65536 for the ranking;
+//    written back unlowered): a full scan, as lowered keys leave the lists unsorted. The K hold the row's K best
+//    allowed columns (forbidden ones only after them, which the merge drops). The threshold then bounds the allowed
+//    columns outside the K: max(the K-th when it is allowed, every list's K-th key); entry 1's high half carries the
+//    best key when that column is forbidden (else -32768): the merge counts a winner below it as lowered.
+//
 // runtime args: [lists1_addr, x_addr, w_addr, r, j, rect noc x0, y0, x1, y1, hub noc x, y]; RS_SELECT: [lists1_addr,
-// lists2_addr, r]
+// lists2_addr, r] (RS_MASK: + [params addr, params noc x, y, mask addr])
 
 #include <stdint.h>
 
@@ -64,6 +77,12 @@ void kernel_main() {
     constexpr uint32_t rows = get_compile_time_arg_val(6);
     constexpr auto l_args = TensorAccessorArgs<10>();
     constexpr auto o_args = TensorAccessorArgs<l_args.next_compile_time_args_offset()>();
+#ifdef RS_MASK
+#ifndef RS_THR
+#error "RS_MASK: with RS_THR (the merge's thresholds)"
+#endif
+    constexpr auto mk_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+#endif
     const auto s_l = TensorAccessor(l_args, lists_addr, K * 8);
     const auto s_o = TensorAccessor(o_args, out_addr, K * rows * 8);
     cb_reserve_back(cb_scr, 1);
@@ -71,15 +90,96 @@ void kernel_main() {
     for (uint32_t i = 0; i < n1; ++i) {
         noc_async_read(s_l.get_noc_addr(i * rows + r), scr + i * K * 8, K * 8);
     }
+#ifdef RS_MASK
+    // (cb_scr: the lists, then 64-byte aligned the mask page; its first 32 bytes take the parameter words first)
+    const uint32_t mk_l1 = (scr + n1 * K * 8 + 63) & ~63u;
+    volatile tt_l1_ptr uint32_t* mkw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mk_l1);
+    noc_async_read(
+        get_noc_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(3)), mk_l1, 32);
     noc_async_read_barrier();
     invalidate_l1_cache();
+    const bool mon = mkw[5] != 0;
+    if (mon) {
+        const auto s_mk = TensorAccessor(mk_args, get_arg_val<uint32_t>(6), MASK_PAGE);
+        noc_async_read(s_mk.get_noc_addr(r), mk_l1, MASK_PAGE);
+    }
+#endif
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    volatile tt_l1_ptr int32_t* q = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
     int32_t bk[K];
     uint32_t bi[K];
-    merge_lists<K>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr), n1, bk, bi);
+#ifdef RS_MASK
+    int32_t mlast = -32768, mbest = INT32_MIN;  // (mask on: every list's K-th key; the best entry)
+    uint32_t mbi = 0;
+    auto allowed = [&](uint32_t idx) { return (idx >> 5) < MASK_PAGE / 4 && ((mkw[idx >> 5] >> (idx & 31)) & 1u); };
+    if (mon) {
+        for (uint32_t k = 0; k < K; ++k) {
+            bk[k] = INT32_MIN;
+            bi[k] = 0xFFFFFFFFu;
+        }
+        for (uint32_t t = 0; t < n1 * K; ++t) {
+            int32_t key = q[2 * t];
+            const uint32_t idx = static_cast<uint32_t>(q[2 * t + 1]);
+            if (key == INT32_MIN) {
+                continue;  // (a pad)
+            }
+            if (t % K == K - 1 && key > mlast) {
+                mlast = key;
+            }
+            if (key > mbest || (key == mbest && idx < mbi)) {
+                mbest = key;
+                mbi = idx;
+            }
+            if (!allowed(idx)) {
+                key -= 65536;  // (forbidden: below every allowed key)
+            }
+            if (key > bk[K - 1] || (key == bk[K - 1] && idx < bi[K - 1])) {
+                uint32_t p = K - 1;
+                while (p > 0 && (key > bk[p - 1] || (key == bk[p - 1] && idx < bi[p - 1]))) {
+                    bk[p] = bk[p - 1];
+                    bi[p] = bi[p - 1];
+                    --p;
+                }
+                bk[p] = key;
+                bi[p] = idx;
+            }
+        }
+    } else {
+        merge_lists<K>(q, n1, bk, bi);
+    }
+#else
+    merge_lists<K>(q, n1, bk, bi);
+#endif
+#ifdef RS_THR
+    int32_t th_ = bk[K - 1];
+#ifdef RS_MASK
+    uint32_t o1 = 0;  // (mask on: entry 1's high half)
+    if (mon) {
+        // the bound of the allowed columns outside the K (bk[K - 1] >= -32768: the K-th is allowed)
+        th_ = bk[K - 1] >= -32768 && bk[K - 1] > mlast ? bk[K - 1] : mlast;
+        o1 = (static_cast<uint32_t>(mbest != INT32_MIN && !allowed(mbi) ? mbest : -32768) & 0xFFFFu) << 16;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (bk[k] != INT32_MIN && bk[k] < -32768) {
+                bk[k] += 65536;  // (a forbidden entry's own key)
+            }
+        }
+    }
+#endif
+    const uint32_t thr = (static_cast<uint32_t>(th_ < -32768 ? -32768 : th_) & 0xFFFFu) << 16;
+#else
+    constexpr uint32_t thr = 0;
+#endif
     const uint64_t l0 = s_o.get_noc_addr(0);
     for (uint32_t k = 0; k < K; ++k) {
+        uint32_t c = bi[k] | thr;
+#ifdef RS_MASK
+        if (mon && k == 1) {
+            c = (bi[1] & 0xFFFFu) | o1;
+        }
+#endif
         noc_inline_dw_write(l0 + 8 * (rows * k + r), static_cast<uint32_t>(bk[k]));
-        noc_inline_dw_write(l0 + 8 * (rows * k + r) + 4, bi[k]);
+        noc_inline_dw_write(l0 + 8 * (rows * k + r) + 4, c);
     }
     noc_async_write_barrier();
 }

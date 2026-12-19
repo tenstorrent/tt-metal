@@ -83,6 +83,17 @@ LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
 
 
+def split_flag(res):
+    """(B1_PEN, kernels/argmax_merge.cpp B1_PEN) a batch-1 verify result [block, argmaxes] -> (the result with
+    block[0] restored, the first committed row whose penalised or masked argmax is not certain, or None)."""
+    w = int(res[0]) & 0xFFFFFFFF
+    if not w >> 31:
+        return res, None
+    res = list(res)
+    res[0] = w & 0xFFFFF
+    return res, (w >> 20) & 7
+
+
 def _ba_perm(cores):
     """The block attention's cores in column-major order."""
     return sorted(cores, key=lambda c: (c.x, c.y))
@@ -479,6 +490,14 @@ class FusedVerify:
         # set by the drafter (dflash/runner.py): its context buffer and its per-round input tensors
         self.ctx_buffer = self.accept = None
 
+    def attach_pen(self, pen):
+        """(B1_PEN) penalties in this batch-1 verify's merge (kernels/argmax_merge.cpp B1_PEN): the select merge
+        passes each row's threshold key on (kernels/lm_rescore_reader.cpp RS_SELECT RS_THR). Before the first pass
+        (compile) and any trace capture."""
+        assert self.U == 1 and self.M <= 8 and self.rescore.select  # (the sampled verify's select merge: RS_THR)
+        self.argmax_gather.attach_pen(pen)
+        self.rescore.thr = True
+
     def set_context_buffer(self, buf, split):
         """The drafter's per-device row-tile context buffer (FusedDraft.ctx_buf): device d receives global context tiles
         split[d] = [s, e) of the layer-major 5 x hidden features (whole [M, 32] tiles, one L1 copy per layer)."""
@@ -491,9 +510,11 @@ class FusedVerify:
         self.accept = (mask_id, inputs) if draft_rows is None or draft_rows == self.M else (mask_id, inputs, draft_rows)
 
     def read_result(self):
-        """Host: (block tokens, target argmaxes) from device 0's result buffer."""
+        """Host: (block tokens, target argmaxes) from device 0's result buffer (B1_PEN: block[0]'s flag bits
+        cleared; split_flag)."""
         r = ttnn.to_torch(ttnn.get_device_tensors(self.result)[0]).reshape(-1).long().tolist()
-        return r[: self.M], r[self.M :]
+        r, _ = split_flag(r)
+        return r[: self.M], r[self.M : 2 * self.M]
 
     def set_users(self, page_tables, starts, tokens):
         """Two-user rounds (host inputs): page_tables[u] user u's [blocks] page table, starts[u] its first row's position,

@@ -23,6 +23,11 @@ class LMRescore:
         logits: only the per-row merge of the stage-1 lists into the device's K best (kernels/lm_rescore_reader.cpp
         RS_SELECT, one core per row), no rescore; any K."""
         self.select = select
+        # (B1_PEN, kernels/lm_rescore_reader.cpp RS_SELECT RS_THR) each row's K-th key in its lists' column words
+        self.thr = False
+        # (B1_PREMASK, RS_SELECT RS_MASK) (mask tensor, mask page bytes, params tensor, merge core noc (x, y)): the
+        # merge's token mask chooses the candidates (attach_mask)
+        self.mask = None
         if select:
             assert rows <= 8
             self.mesh, self.M, self.K, self.n1 = mesh_device, rows, K, n1
@@ -42,10 +47,15 @@ class LMRescore:
         self.core_list = [ttnn.CoreCoord(i // rows, i % rows) for i in range(n)]
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(K - 1, rows - 1))])
 
+    def attach_mask(self, mask, page, params, noc_xy):
+        assert self.select and self.thr, "RS_MASK: the select merge with RS_THR"
+        self.mask = (mask, page, params, noc_xy)
+
     def __call__(self, lists1, x, w8, lists2):
         if self.select:
             self._select(lists1, lists2)
             return
+        assert not self.thr and self.mask is None, "RS_THR / RS_MASK: the select merge (the sampled verify)"
         M, K = self.M, self.K
         cb_x, cb_w, cb_tab, cb_scr, cb_out = 0, 1, 2, 3, 16
         rows_tile = ttnn.TileDescriptor(ttnn.Tile([M, TILE]))
@@ -111,28 +121,35 @@ class LMRescore:
     def _select(self, lists1, lists2):
         M, K = self.M, self.K
         cb_scr = 3
+        mk = self.mask
+        scr_bytes = self.n1 * K * 8 + (64 + mk[1] if mk is not None else 0)  # (RS_MASK: + the mask page)
         cbs = [
             ttnn.CBDescriptor(
-                total_size=self.n1 * K * 8,
+                total_size=scr_bytes,
                 core_ranges=self.cores,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=cb_scr, data_format=ttnn.uint32, page_size=self.n1 * K * 8)
+                    ttnn.CBFormatDescriptor(buffer_index=cb_scr, data_format=ttnn.uint32, page_size=scr_bytes)
                 ],
             )
         ]
         # (the rescore reader's compile-time layout: [cb_x, cb_w, cb_tab, cb_scr, n1, K, rows, kx, col_bytes, nbias])
         ct = [0, 1, 2, cb_scr, self.n1, K, M, self.kx, 0, NBIAS]
-        for t in (lists1, lists2):
+        for t in (lists1, lists2) + ((mk[0],) if mk is not None else ()):
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         rt = ttnn.RuntimeArgs()
         for r, c in enumerate(self.core_list):
             rt[c.x][c.y] = [lists1.buffer_address(), lists2.buffer_address(), r]
+            if mk is not None:  # (RS_MASK: the params' address and core, the mask tensor)
+                rt[c.x][c.y] = list(rt[c.x][c.y]) + [mk[2].buffer_address(), mk[3][0], mk[3][1], mk[0].buffer_address()]
+        defs = [("RS_SELECT", "1")] + ([("RS_THR", "1")] if self.thr else [])
+        defs += [("RS_MASK", "1"), ("MASK_PAGE", str(mk[1]))] if mk is not None else []
         k = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "lm_rescore_reader.cpp"),
             core_ranges=self.cores,
             compile_time_args=ct,
             runtime_args=rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-            defines=[("RS_SELECT", "1")],
+            defines=defs,
         )
-        ttnn.generic_op([lists1, lists2], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+        ins = [lists1] + ([mk[0], mk[2]] if mk is not None else []) + [lists2]
+        ttnn.generic_op(ins, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))

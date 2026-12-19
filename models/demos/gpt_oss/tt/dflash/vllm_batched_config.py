@@ -107,6 +107,30 @@ EARLY = True
 EARLY_B2 = True  # (EARLY) relaunch a finished two-user pair as a pair
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
 BA_SORT = True  # compacted lane rows by position, longest first
+# DFLASH_PEN=1 (penalties): requests with presence / frequency / repetition penalties run DFlash rounds with the
+# penalties applied on device (dflash/penalty.py): on the lanes to every verify and drafter row before sampling, and
+# for non-negative penalties (presence, frequency >= 0, repetition >= 1) on batch-1 rounds in the verify merge, on the
+# rescored candidates (kernels/argmax_merge.cpp B1_PEN). A batch-1 round whose penalised greedy argmax may lie outside
+# the candidates (flagged in its result) re-runs on the penalised lanes (a split round). Sampled rows draw from the
+# penalised scores of the candidates (the Leviathan test min(1, p / q) stays exact for any proposal q).
+PEN = os.environ.get("DFLASH_PEN", "0") == "1"
+# DFLASH_MASK=1 (structured output: response_format, allowed_token_ids, bad_words, min_tokens): masked rows run
+# ordinary (unmasked) rounds and the step's mask checks the target tokens they commit. Greedy rows: all allowed means
+# the unmasked argmaxes are the masked ones (a mask only removes tokens), exact. Sampled rows: a rejection sampler
+# (every committed token is an exact draw from the target given its prefix; one the mask allows is an exact draw from
+# the masked distribution). A step whose committed tokens break the mask re-runs masked from the first forbidden row r
+# (rows before it kept for sampled rows; at r an independent draw, the row's seed salted with MASK_SALT): on the
+# batch-1 runner (an 8-row lookup round whose rescore chooses each row's candidates under the mask,
+# kernels/lm_rescore_reader.cpp RS_MASK, and whose merge applies it, kernels/argmax_merge.cpp B1_MASK / B1_PREMASK) when
+# the row runs batch-1 rounds or at most B1_MASK_WIDE rows re-run beside a lanes round queued ahead; else as a split
+# round on the lanes (the head, the draft, queued when the drafts are proposed; the tail, the verify under the step's
+# mask, when the plugin samples the deferred verify). A lanes round queued ahead keeps every other row's result. A
+# sampled row's first step runs the ordinary bootstrap round and only a forbidden token re-runs masked.
+MASK = os.environ.get("DFLASH_MASK", "0") == "1"
+MASK_SALT = 0x5BD1E995
+B1_PEN = PEN and MASK and SAMPLE  # (the batch-1 merges' penalty and mask parts share the merge's params words)
+B1_MASK = B1_PEN
+B1_MASK_WIDE = 2
 COMPACT = True  # batched rounds pack the live rows into the smallest lane
 
 

@@ -12,8 +12,10 @@ from loguru import logger
 
 import ttnn
 
+from .verify import split_flag
 from .vllm import K, RetainedProposal
 from .vllm_batched_config import (
+    _dbin,
     B1_ROWS,
     B1_V4,
     B1_V4_FULL,
@@ -32,7 +34,6 @@ from .vllm_batched_config import (
     SAMPLE,
     SWR,
     USERS,
-    _dbin,
 )
 
 
@@ -108,7 +109,20 @@ class _RoundsMixin:
         inputs, so any other round may run in between)."""
         self._lkpre = None
         self._b2_devk, self._b2_dev = getattr(self, "_b2_dev", None), None
-        if self._b2 is not None and len(rows) == 2:
+        pen_ = self._pen is not None and any(self._pen.active(u) for u in rows if u < USERS)
+        if pen_:  # (DFLASH_PEN: the lanes apply penalties; B1_PEN: batch-1 rounds too)
+            if (
+                self._b1_pen
+                and len(rows) <= B1_ROWS
+                and all(self._pen_b1(u) for u in rows if u < USERS and self._pen.active(u))
+            ):
+                self._lstat["pb1_launch"] = self._lstat.get("pb1_launch", 0) + 1
+                return self._launch_lanes(rows, pen_b1=True)
+            return self._launch_lanes(rows, pen_=True)
+        return self._launch_lanes(rows)
+
+    def _launch_lanes(self, rows, pen_=False, pen_b1=False):
+        if self._b2 is not None and len(rows) == 2 and not pen_ and not pen_b1:
             if not (B2_GATE and LOOKUP and self._b1.lookup_trace is not None and self._b2_any_lookup(rows)):
                 return self._launch_b2(rows)
             if B2_LOOK and self._b2.tlook and self._lkpre is not None:
@@ -118,6 +132,8 @@ class _RoundsMixin:
             self._lstat["b2skip"] = self._lstat.get("b2skip", 0) + 1
         if (
             B2_3
+            and not pen_
+            and not pen_b1
             and self._b2 is not None
             and self._b2.trace is not None
             and len(rows) == 3
@@ -132,7 +148,7 @@ class _RoundsMixin:
                     rows=dict(rows), subs=subs, b2sub=b2d, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter()
                 )
             self._lstat["b23skip"] = self._lstat.get("b23skip", 0) + 1
-        if self._b1 is not None and len(rows) <= B1_ROWS:
+        if self._b1 is not None and len(rows) <= B1_ROWS and not pen_:
             subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter())
         isk_order = None
@@ -140,11 +156,15 @@ class _RoundsMixin:
             # (DFLASH_BA_SORT: longest context first, so each block-attention program's users have similar
             # histories: a program takes as long as its longest user)
             order = sorted(rows, key=lambda u: (-rows[u][1], u)) if BA_SORT else sorted(rows)
-            U = min(L for L in self._lanes if L >= len(order))
-            r = self._lanes[U]
-            isk_order = self._inskip_order(rows, U) if INSKIP and LANE_EARLY else None
-            if isk_order is not None:
-                order = isk_order
+            if pen_:  # (DFLASH_PEN: the smallest lane with the penalised round; one slot per row)
+                U = min(L for L, r_ in self._lanes.items() if r_.pen is not None and L >= len(order))
+                r = self._lanes[U]
+            else:
+                U = min(L for L in self._lanes if L >= len(order))
+                r = self._lanes[U]
+                isk_order = self._inskip_order(rows, U) if INSKIP and LANE_EARLY else None
+                if isk_order is not None:
+                    order = isk_order
             live = [j < len(order) for j in range(U)]
             mask = int(r.draft.mask_token_id)
             starts = [rows[order[j]][1] if live[j] else 0 for j in range(U)]
@@ -153,7 +173,7 @@ class _RoundsMixin:
             col = {u: j for j, u in enumerate(order)}
         else:
             top = max(rows) + 1
-            U = min(L for L in self._lanes if L >= top)  # the smallest lane holding every live row
+            U = min(L for L in self._lanes if L >= top and (not pen_ or self._lanes[L].pen is not None))
             r = self._lanes[U]
             live = [u in rows for u in range(U)]
             mask = int(r.draft.mask_token_id)
@@ -185,6 +205,14 @@ class _RoundsMixin:
         self._bstats.setdefault("lane_rounds", {}).setdefault(U, 0)
         self._bstats["lane_rounds"][U] += 1
         self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
+        r._m_last_head = None  # (DFLASH_MASK: a full round reuses the lane's inputs: no tail on an earlier head)
+        if r.pen is not None:  # (DFLASH_PEN: lane user j -> its row's penalty slot; the penalised trace when any)
+            sl_ = [-1] * U
+            for u_, j_ in col.items():
+                if u_ < USERS and self._pen.active(u_):
+                    sl_[j_] = u_
+            r.set_pen_slots(sl_)
+            r.pen_on = pen_
         if r.traces is not None:
             host, event = r._enqueue_round()
         else:  # (before the warmup's capture)
@@ -203,6 +231,18 @@ class _RoundsMixin:
             lseq=self._lseq,
         )
         return out_
+
+    def _pen_word(self, u):
+        """(B1_PEN) the batch-1 merges' penalty word for row u (slot + 1; 0: no penalties)."""
+        return u + 1 if self._b1_pen and self._pen.active(u) and self._pen_b1(u) else 0
+
+    def _pen_b1(self, u):
+        """(B1_PEN) whether row u's penalties can run in the batch-1 verify merge: non-negative penalties, its
+        state written."""
+        if not self._b1_pen or u >= USERS or not self._pen.active(u) or not self._pen.ready[u]:
+            return False
+        pres, freq, rep = self._pen.params[u]
+        return pres >= 0.0 and freq >= 0.0 and rep >= 1.0
 
     def _collect(self, pending, cb=None):
         """{row: RetainedProposal} of a launched round. cb (batch-1 rounds only): called with (row, proposal) as each
@@ -268,6 +308,12 @@ class _RoundsMixin:
                     self._t_coll = time.perf_counter()
                     self._bstats["t_wait"] += self._t_coll - t_w
                 res = ttnn.to_torch(ttnn.get_device_tensors(host)[0]).reshape(-1).long().tolist()
+                pfl_ = None
+                if self._b1_pen:  # (B1_PEN: a penalised round whose argmax may lie outside the candidates)
+                    res, pfl_ = split_flag(res)
+                    if pfl_ is not None:
+                        self._lstat["pb1f"] = self._lstat.get("pb1f", 0) + 1
+                        self._lstat.setdefault("pb1fr", [0] * 8)[pfl_] += 1
                 v4s_ = getattr(self, "_v4seq", None)
                 v4_ = bool(v4s_) and seq in v4s_
                 if v4_:  # (B1_V4) [4 block tokens, 4 target argmaxes]
@@ -279,6 +325,7 @@ class _RoundsMixin:
                     p4_ = [0 if x == 0xFFFFFFFF else x for x in res[4:8]]  # (unused rows: past the accepted count)
                     d4_ = [(p4_[i] + 1) % 200000 if res[1 + i] == 0xFFFFFFFF else res[1 + i] for i in range(3)]
                     out[u] = RetainedProposal(anchor, pos, d4_, p4_)
+                    out[u].pen_flag = pfl_
                     a = out[u].accepted() + 1
                     self._lstat.setdefault("h4", [0] * 5)[min(a, 4)] += 1
                     self._lstat["dr"] += 1
@@ -289,7 +336,7 @@ class _RoundsMixin:
                     self._rq[u][3] += a
                     self._shseq = None
                     if seq == self._b1_seq:
-                        self._b1_dev = (u, *(int(x) for x in out[u].device_next()))
+                        self._b1_dev = (u, *(int(x) for x in out[u].device_next())) if pfl_ is None else None
                     if cb is not None:
                         cb(u, out[u])
                     continue
@@ -299,6 +346,7 @@ class _RoundsMixin:
                 anchor, pos = pending["rows"][u]
                 assert res[0] == anchor, f"batch-1 DFlash round anchor {res[0]} != {anchor} (row {u})"
                 out[u] = RetainedProposal(anchor, pos, res[1 : K + 1], res[M : M + K + 1])
+                out[u].pen_flag = pfl_
                 a = out[u].accepted() + 1
                 if B1_V4 and not look:
                     self._lstat.setdefault("h8d", [0] * 9)[min(a, 8)] += 1
@@ -370,7 +418,7 @@ class _RoundsMixin:
                     self._rq[u][10 + 2 * bk] += a
                     self._rq[u][11 + 2 * bk] += 1
                 if seq == self._b1_seq:  # (the latest batch-1 round: the device holds its next inputs)
-                    self._b1_dev = (u, *(int(x) for x in out[u].device_next()))
+                    self._b1_dev = (u, *(int(x) for x in out[u].device_next())) if pfl_ is None else None
                 if cb is not None:
                     cb(u, out[u])
             return out
@@ -533,6 +581,16 @@ class _RoundsMixin:
         self._b2_dev = None  # (as _launch_impl: any other launch invalidates the two-user round's device inputs)
         r.set_look(None)
         self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
+        if r.pen is not None:  # (DFLASH_PEN: the rows' penalty slots, after any slot remap)
+            sl_ = [-1] * U
+            for u_, j_ in col.items():
+                if u_ < USERS and self._pen.active(u_):
+                    sl_[j_] = u_
+            r.set_pen_slots(sl_)
+            r.pen_on = any(x >= 0 for x in sl_)
+        elif self._pen is not None and any(self._pen.active(u_) for u_ in col if u_ < USERS):
+            return None
+        r._m_last_head = None  # (DFLASH_MASK: no tail on an earlier head after a full round)
         host, event = r._enqueue_round()
         s["rounds"] += 1
         s.setdefault("lane_rounds", {}).setdefault(U, 0)
