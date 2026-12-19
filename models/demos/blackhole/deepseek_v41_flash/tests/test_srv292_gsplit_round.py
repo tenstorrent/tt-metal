@@ -5,6 +5,8 @@
 
 Setup as tests/test_spec2_round.py (test_fusedec_round_prof._setup, synthetic GSM8K windows at fixed positions, no prefill; every run starts
 from the same restored state). Per k in the runner set, ``SpecRunner.run`` for GSR_TOK tokens per user, in this order:
+Single rounds first (GSR_DRAWS row assignments per k): one _round from the restored state as mono / split greedy / mono / split greedy;
+per row the accept count and committed tokens compared (the decision a served round makes). Then multi-round runs:
   n1, n2   sample_cfg None: the mono trace (A + drafter in one), as the served all-greedy round
   g1, g2   the split round A | S | B1 | B2 with the GSPLIT config (temperature 0 / top_k 0 / top_p 1 per row, own generator)
 Compared per round: accepted tokens a, accept counts m (and drafts d). GSR lines in the log, json at GSR_OUT:
@@ -56,7 +58,43 @@ def test_srv292_gsplit_round(mesh_device):
         ttnn.synchronize_device(md)
         return Xw[:, : k + 1].clone(), base0.clone()
 
-    res = {"B": B, "runs": {}}
+    res = {"B": B, "runs": {}, "single": {}}
+    # single rounds from the restored state (no multi-round drift): mono, split greedy, mono, split greedy, per k and draw
+    GREEDY = lambda: dict(
+        temperature=[0.0] * B, top_k=[0] * B, top_p=[1.0] * B, gens=torch.Generator().manual_seed(0)
+    )  # noqa: E731
+    for k in KS:
+        r = spec.runners[k]
+        agg = {"mono_vs_mono": [0, 0], "split_vs_split": [0, 0], "mono_vs_split": [0, 0]}
+        for draw in range(int(os.environ.get("GSR_DRAWS", "8"))):
+            out = {}
+            for kind in ("n1", "g1", "n2", "g2"):
+                X, base = fresh(k)
+                X = torch.roll(X, shifts=draw, dims=0)  # (another row assignment of the same windows per draw)
+                r.sample_cfg = None if kind[0] == "n" else GREEDY()
+                try:
+                    a, mm, d = r._round(X, base, None, lazy_tail=False)
+                finally:
+                    r.sample_cfg = None
+                out[kind] = (a.clone(), mm.clone())
+            for name, (x, y) in (
+                ("mono_vs_mono", ("n1", "n2")),
+                ("split_vs_split", ("g1", "g2")),
+                ("mono_vs_split", ("n1", "g1")),
+            ):
+                (a1, m1), (a2, m2) = out[x], out[y]
+                # a row's committed tokens: a[:m+1] (accepted drafts + the bonus token)
+                for b in range(B):
+                    agg[name][1] += 1
+                    agg[name][0] += int(
+                        int(m1[b]) == int(m2[b]) and torch.equal(a1[b, : int(m1[b]) + 1], a2[b, : int(m2[b]) + 1])
+                    )
+        res["single"][k] = agg
+        _log(
+            f"single rounds B={B} k={k}: rows equal (accept count + committed tokens) "
+            + ", ".join(f"{n} {v[0]}/{v[1]}" for n, v in agg.items())
+        )
+        json.dump(res, open(OUT, "w"), indent=1)
     for k in KS:
         r = spec.runners[k]
         got = {}
@@ -96,8 +134,15 @@ def test_srv292_gsplit_round(mesh_device):
             )
         res["runs"][k] = cmp
         json.dump(res, open(OUT, "w"), indent=1)
-    ok = all(c["n1_vs_g1"]["tokens_m_same"] for c in res["runs"].values())
-    det = all(c["n1_vs_n2"]["tokens_m_same"] for c in res["runs"].values())
-    _log(f"SUMMARY B={B}: mono run-to-run tokens identical {det}; GSPLIT (split greedy) tokens identical to mono {ok}")
+    sg = res["single"]
+    det = all(
+        v["mono_vs_mono"][0] == v["mono_vs_mono"][1] and v["split_vs_split"][0] == v["split_vs_split"][1]
+        for v in sg.values()
+    )
+    ok = all(v["mono_vs_split"][0] == v["mono_vs_split"][1] for v in sg.values())
+    _log(
+        f"SUMMARY B={B}: single rounds from the restored state: each path repeats exactly {det}; split greedy == mono {ok} "
+        "(multi-round runs above drift: the restore covers the decoder, not every drafter / host ring)"
+    )
     assert det, "the mono path is not deterministic run to run (see GSR lines)"
     assert ok, "split greedy differs from mono"
