@@ -1,4 +1,4 @@
-Current item: Find when staged expert reads start to impede GDP | Started 2026-12-19T02:17:21Z | Next: Recheck selected timing through the HTTP worker | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54 provisional)
+Current item: Test six-block GDP staging across all release profiles | Started 2026-12-19T02:18:24Z | Next: Measure DSA projection interference and tail workers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1913,3 +1913,16 @@ Median peak 377227, p90 433697 tokens within 589312.
 A 592 s underfilled tail and 24.68 s prefill are included.
 Reserve 4 h given the variance in answer lengths and
 additional board setup. Cost of projection .003 h.
+
+02:18 UTC. 1797646496 78b66af8d6, 187 s (.052 h).
+All 72 token, logit and expert route comparisons exact
+(B1, 262144 logits, 16800 expert IDs per case). Sampled
+controls 6.4624 and 6.4600 ms. At four blocks, 100/59,
+100/57, 103/58 and 106/58 thousand cycles, 6.4134, 6.3918,
+6.4004 and 6.4092 ms. Six at 100/59, 100/56, 100/54, 102/56,
+104/56, 104/54 and 106/56, 6.4278, 6.3832, 6.3711, 6.3979,
+6.4200, 6.4033 and 6.4489. Select six at 100/54, 90.1 µs
+improvement vs mean control, 38.4 µs better than 4 at 100/59
+within the 20–50 µs estimate. Forward 6.3471. Integration
+.01 h estimate and .004 h through 287+7 CPU tests. Allow
+.09 h for accuracy and HTTP before relying on it.

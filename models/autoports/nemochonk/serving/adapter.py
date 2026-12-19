@@ -159,7 +159,7 @@ def configure_weights():
                 if depth not in ("4", "6") or os.getenv("NEMO_ROW_DECODE") != "1":
                     raise ValueError("Staging requires B1 row decode and 4 or 6 blocks")
                 MoE.next_input = (100000, int(depth), "tail")
-                MoE.ahead = (59000, 80, LATENT)
+                MoE.ahead = (54000 if depth == "6" else 57000, 80, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 

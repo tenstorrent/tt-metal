@@ -55,6 +55,7 @@ class Release(unittest.TestCase):
             self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
+            self.assertEqual(opt.stage_input, 6)
             self.assertEqual(opt.expert_read, "prefix32")
             self.assertEqual(opt.short_read, "full64_late2")
             self.assertEqual(opt.route_input, 2 if profile.users == 16 else None)

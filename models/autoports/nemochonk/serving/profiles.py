@@ -56,6 +56,8 @@ class Profile:
             "--short-projection",
             "--row-decode",
             "--early-experts",
+            "--stage-input",
+            "6",
         ]
         args += ["--gate-fraction", "3", "--rms-scale", "both"]
         if self.users == 16:
