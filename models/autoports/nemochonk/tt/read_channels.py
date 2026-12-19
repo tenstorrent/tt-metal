@@ -296,6 +296,8 @@ def short_schedules():
         **active_schedules(),
         "split-rows32": short_scores()["split-rows32"],
         "hold-early": short_hold()["hold-early"],
+        "planes-all": short_planes()["planes-all"],
+        "carry-low": short_carry()["carry-low"],
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 

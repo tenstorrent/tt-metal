@@ -49,7 +49,7 @@ def read(lines):
     rolling = other in {"rolling", "rolling exit", "rolling both"}
     old, new = ("candidate", other) if other == "KV phase" or rolling else (other, "candidate")
     required = VALID
-    if other in {"ordinary W1", "serial first"}:
+    if other in {"ordinary W1", "serial first", "ordinary adjacent"}:
         required = VALID | {255, 256, 640, 641, 3712, 3713}
     if rolling:
         required = VALID | {3584, 3968}

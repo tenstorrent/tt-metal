@@ -39,6 +39,17 @@ class WindowReport(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read(lines(name, missing))
 
+    def test_projection_boundaries(self):
+        extra = (255, 256, 640, 641, 3712, 3713)
+        for name in ("ordinary W1", "serial first", "ordinary adjacent"):
+            trial = lines(name, extra)
+            self.assertEqual(read(trial), (name, {4096: 1.0, 12288: 3.0}))
+            for n in range(len(trial)):
+                with self.assertRaises(ValueError):
+                    read(trial[:n] + trial[n + 1 :])
+                with self.assertRaises(ValueError):
+                    read(trial + [trial[n]])
+
     def test_reject_unverified_comparisons(self):
         data = lines()
         for i in range(len(data)):

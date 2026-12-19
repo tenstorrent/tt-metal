@@ -243,6 +243,17 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(variants["hold-banks"]["weight_noc1"], (7, 0, 0, 0) * 2)
         self.assertNotIn("hold", base)
 
+    def test_short_transfer_planes(self):
+        from .read_channels import short_carry, short_hold, short_planes, short_schedules
+
+        schedules = short_schedules()
+        low = dict(short_hold()["hold-early"], planes=(255, 255, 3))
+        self.assertEqual(schedules["planes-all"], low)
+        self.assertEqual(schedules["carry-low"], dict(low, high_planes=0, fast_rank=True, reuse=True))
+        self.assertEqual(schedules["planes-all"], short_planes()["planes-all"])
+        self.assertEqual(schedules["carry-low"], short_carry()["carry-low"])
+        self.assertNotIn("planes", schedules["hold-early"])
+
     def test_medium_schedules(self):
         from .read_channels import available, medium_schedules, prefix_schedules
 
