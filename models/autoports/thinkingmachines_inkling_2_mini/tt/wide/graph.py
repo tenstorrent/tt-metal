@@ -207,6 +207,7 @@ class Workspace:
                 low=self.low_wo,
                 planes=w.get("wo_planes", 1),
                 local="INK_LOCAL_WO" in self.variant,
+                variant=self.variant,
             )
         timed(
             "project_tp_conv" if projection else "attn_tp_conv",

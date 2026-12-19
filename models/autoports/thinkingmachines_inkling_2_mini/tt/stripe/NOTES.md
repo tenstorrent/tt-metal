@@ -926,3 +926,39 @@ and three-slot layouts. Distributed front and MLP, replicated front
 and MLP, replicated front with INK_CTRL_APPLY and narrow B16 passed
 five RISC builds each without whole-vector PACK spills. About 0.05
 agent h through the offline tests. Exact device comparisons pending.
+
+The B16 profile with the larger counter area passed all 66 comparisons
+and all replays (`5c9f0dcbaf-1797637936`, 0.0449 device h). For visits
+18, 23 and 41 the six corrected options cut the median paired visit
+time by 36.38 µs. For 0, 5 and 47 the reduction was 1.80 µs. Median
+front and MLP on the controlled visits changed from 158.02 and 65.36
+to 128.33 and 63.76 µs. First normalization fell from 16.78 to 4.88,
+reduction from 9.75 to 4.81 and final normalization from 9.47 to
+5.05 µs. Weighted mix rose from 15.65 to 17.58 µs. Adding DOT4
+increased the two visit gains to 37.89 and 5.04 µs. FETCH_ROWS with
+the revised semaphore relay passed and cut the controlled median by
+45.90 µs but added 113.65 µs at visit 18. LINE_CAST added 221.02 µs.
+Leave both off.
+
+### Grouped local WO masks
+
+Estimate 0.14 agent h and 0.025 device h. In 2048-row prefill each
+active worker has 64 row tiles × 2 activation terms × 24 K tiles × 8
+masks × 64 cycles at 1.35 GHz, or 1.165 ms at peak. The 192 activation
+pages per wave cost at least 9.1 µs per worker at 43.2 GB/s. The short
+128-row runs took 168–245 µs including setup. Target 0.3–0.7 ms per
+2048 rows from grouping and hiding loads, 0.23–0.54 s at 32K over
+48 visits. Measure against the full 2048-row baseline as well.
+
+INK_WO_MASK_BLOCK replaces 384 scalar launches per destination pair
+with 96 four-column launches. INK_WO_MASK_PAIR combines both rows in
+48 launches. INK_WO_MASK_WAVE runs 48 math iterations for each row
+while unpack keeps the same sequence of activation and mask tiles.
+All three request the same four-column narrow helper. INK_WO_MASK_PIPE
+separately doubles the prefill activation buffer, retaining eight FP32
+output pages and 1304 KiB total including 24 KiB of small allocations.
+These controls require INK_LOCAL_WO in wide execution and remain off
+by default. A host check verified exact K order on all eight
+destinations and buffer wrap at every size. Five RISC checks passed
+for each of the three wide modes, decode and standalone WO without
+whole-vector PACK spills. Offline work took 0.09 agent h.

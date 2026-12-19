@@ -87,10 +87,16 @@ inline void local_projection([[maybe_unused]] bool initialize = true) {
     static_assert(Step >= 8 && K % Slots == 0);
     DataflowBuffer x(X), w(W), split(S), y(Y);
 #ifdef INK_CTRL_BLOCK
-    constexpr bool blocked = Quad && K == 36;
+    constexpr bool block_down = K == 36;
 #else
-    constexpr bool blocked = false;
+    constexpr bool block_down = false;
 #endif
+#if defined(INK_WO_MASK_BLOCK) || defined(INK_WO_MASK_PAIR) || defined(INK_WO_MASK_WAVE)
+    constexpr bool block_wo = K == 24;
+#else
+    constexpr bool block_wo = false;
+#endif
+    constexpr bool blocked = Quad && (block_down || block_wo);
     matmul_block_init<blocked>(X, S, 0, blocked ? 4 : 1, 1, 1);
     tile_regs_acquire();
     for (unsigned k = 0; k < K; k += Block) {

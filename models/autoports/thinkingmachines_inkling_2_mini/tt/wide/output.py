@@ -6,15 +6,22 @@ import ttnn
 
 from ..layer import buffer, kernel, workers
 
+MASK_MODES = ("INK_WO_MASK_BLOCK", "INK_WO_MASK_PAIR", "INK_WO_MASK_WAVE")
 
-def project(mesh, x, w, out, *, low=None, planes=1, local=False):
+
+def project(mesh, x, w, out, *, low=None, planes=1, local=False, variant=()):
     extra = [] if low is None else [low]
     flags = [("INKLING_LOW_WO", "1")] if extra else []
+    modes = [k for k in MASK_MODES if k in variant]
+    overlap = "INK_WO_MASK_PIPE" in variant
+    if len(modes) > 1 or ((modes or overlap) and not local):
+        raise ValueError("Select at most one grouped kernel and enable INK_LOCAL_WO for mask options")
     if local:
         from ..controller.planes import validate_local_output
 
         validate_local_output(w, planes, bool(extra))
         flags.append(("INK_LOCAL_WO", "1"))
+        flags.extend((k, "1") for k in modes)
     if planes != 1:
         if planes not in (2, 4, 8) or not extra:
             raise ValueError("Expected corrected WO inputs for two, four or eight planes")
@@ -48,6 +55,9 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False):
     if local:
         cfg.dst_full_sync_en = True
     name = "../wide/output.cpp"
+    # Trading eight FP32 output pages for another complete activation
+    # wave leaves 1280 KiB of CBs with the resident mask bank.
+    one_wave = (local or planes == 8) and not overlap
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel(name, cores, [x], ttnn.ReaderConfigDescriptor(), read, flags),
@@ -62,12 +72,11 @@ def project(mesh, x, w, out, *, low=None, planes=1, local=False):
             kernel(name, cores, [], cfg, [(c, [b]) for c in coords], flags),
         ],
         cbs=[
-            # With eight passes keep one full 24x8 activation wave.
-            buffer(cores, 0, ttnn.bfloat16, 192 if local or planes == 8 else 384),
+            buffer(cores, 0, ttnn.bfloat16, 192 if one_wave else 384),
             buffer(cores, 1, ttnn.bfloat16, 24 * planes),
             *([buffer(cores, 60, ttnn.bfloat16, 192)] if local else []),
             buffer(cores, 2, ttnn.bfloat16, 8),
-            buffer(cores, 16, ttnn.float32, 16),
+            buffer(cores, 16, ttnn.float32, 8 if overlap else 16),
             *([buffer(cores, 17, ttnn.float32, 8)] if extra else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)],

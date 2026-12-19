@@ -4,6 +4,24 @@
 #include "../kernels/gemm.hpp"
 #ifdef INK_LOCAL_WO
 #include "../controller/local.hpp"
+#ifdef INK_WO_MASK_WAVE
+namespace ckernel {
+// One row uses all 24 weight tiles. Each provides two consecutive
+// groups of four masks sharing the same activation tile. Keep the
+// destination offset fixed through all 48 updates of the row.
+ALWI void wo_mask_row(unsigned first, unsigned dst, uint32_t call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(60, 0, call_line);
+    UNPACK(({
+        for (unsigned k = 0; k < 24; ++k) {
+            llk_unpack_AB_matmul(0, 60, first + k * 8, k * 8, 4, 1, 1);
+            llk_unpack_AB_matmul(0, 60, first + k * 8, k * 8 + 4, 4, 1, 1);
+        }
+    }));
+    MATH((matmul_block_math_dynamic_throttle<true>(0, 60, dst, 0, 4, 1, 48)));
+}
+}  // namespace ckernel
+#endif
 #endif
 #ifdef INKLING_LOW_WO
 #include "planes.hpp"
@@ -65,7 +83,13 @@ void kernel_main() {
     masks.push_back(192);
     masks.wait_front(192);
     reconfig_data_format<SrcOrder::Reverse>(0, 60);
+#if defined(INK_WO_MASK_BLOCK) || defined(INK_WO_MASK_WAVE)
+    matmul_block_init<true>(0, 60, 0, 4, 1, 1);
+#elif defined(INK_WO_MASK_PAIR)
+    matmul_block_init(0, 60, 0, 4, 2, 1);
+#else
     matmul_block_init(0, 60);
+#endif
 #endif
     for (unsigned start = 0; start < blocks; start += wave) {
         x.wait_front(pitch * 24);
@@ -76,14 +100,32 @@ void kernel_main() {
 #ifdef INK_LOCAL_WO
             for (unsigned first = 0; first < wave; first += 2) {
                 tile_regs_acquire();
+#ifdef INK_WO_MASK_WAVE
+                ckernel::wo_mask_row(z * wave + first, 0);
+                ckernel::wo_mask_row(z * wave + first + 1, 4);
+#else
                 for (unsigned k = 0; k < 24; ++k) {
+#if defined(INK_WO_MASK_BLOCK) || defined(INK_WO_MASK_PAIR)
+                    for (unsigned lane = 0; lane < 8; lane += 4) {
+                        const unsigned src = k * pitch + z * wave + first;
+                        const unsigned mask = k * 8 + lane;
+#ifdef INK_WO_MASK_PAIR
+                        matmul_block(0, 60, src, mask, 0, 0, 4, 2, 1);
+#else
+                        matmul_block<true>(0, 60, src, mask, 0, 0, 4, 1, 1);
+                        matmul_block<true>(0, 60, src + 1, mask, 4, 0, 4, 1, 1);
+#endif
+                    }
+#else
                     for (unsigned lane = 0; lane < 8; ++lane) {
                         const unsigned src = k * pitch + z * wave + first;
                         const unsigned mask = k * 8 + lane;
                         matmul_block(0, 60, src, mask, lane % 4, 0, 1, 1, 1);
                         matmul_block(0, 60, src + 1, mask, 4 + lane % 4, 0, 1, 1, 1);
                     }
+#endif
                 }
+#endif
                 ckernel::merge_dense_tile<0>();
                 ckernel::merge_dense_tile<4>();
                 tile_regs_commit();

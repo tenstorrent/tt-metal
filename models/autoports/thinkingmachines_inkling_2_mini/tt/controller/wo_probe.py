@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check grouped masked WO against the scalar kernels and the per-rank CPU reference."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.weights import Checkpoint
+from ...serving.launch import CHECKPOINT
+from ..decoder.weights import put
+from ..packing import output
+from ..platform_probe import traced_us
+from ..roofline import VISITS
+from ..wide.output import MASK_MODES, project
+from .plane_probe import narrow_wo
+
+
+def wide_check(mesh, weights, rows, values, expected, narrow):
+    samples = []
+    for value in values:
+        data = value.repeat(rows // 32, 1)
+        data[32:] += 0.005 * value.square().mean().sqrt() * torch.randn_like(data[32:])
+        samples.append(data)
+    high = [v.bfloat16() for v in samples]
+    low = [(v - h.float()).bfloat16() for v, h in zip(samples, high, strict=True)]
+    x = put(mesh, high, tile=True)
+    correction = put(mesh, low, tile=True)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([rows, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    baseline = []
+    for mode in ((), *((m,) for m in MASK_MODES)):
+        for overlap in ((), ("INK_WO_MASK_PIPE",)):
+            flags = mode + overlap
+
+            def run(variant=flags):
+                return project(mesh, x, weights, out, low=correction, local=True, variant=variant)
+
+            # Initialize the result with a different product before each trial
+            # so a missing write cannot silently reproduce the reference.
+            project(mesh, correction, weights, out, low=correction, local=True)
+            us = traced_us(mesh, run, repeats=8)
+            errors = []
+            for rank, dev in enumerate(ttnn.get_device_tensors(out)):
+                actual = ttnn.to_torch(dev)
+                torch.testing.assert_close(actual[:16], narrow[rank], atol=0, rtol=0)
+                if flags:
+                    torch.testing.assert_close(actual, baseline[rank], atol=0, rtol=0)
+                else:
+                    baseline.append(actual.clone())
+                errors.append(float((actual[:32] - expected[rank]).norm() / expected[rank].norm()))
+            print("wo_us", rows, "+".join(flags) or "base", round(us, 2), "relative", max(errors), flush=True)
+            assert len(errors) == 4 and max(errors) < 1e-5
+
+
+def check(mesh, visits, sizes):
+    ckpt = Checkpoint(CHECKPOINT)
+    golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
+    for visit in visits:
+        print("loading", visit, flush=True)
+        params = ckpt.layer(VISITS[visit], experts=None)
+        weights = put(mesh, [output(params, rank).bfloat16() for rank in range(4)], tile=True)
+        saved = torch.load(golden / f"layer_{visit:02}.pt", map_location="cpu", weights_only=True)
+        values = (saved["context"].flatten(1) * saved["gate"]).chunk(4, dim=1)
+        shards = params["attn.wo_ud.weight"].chunk(4, dim=1)
+        expected = [v.double() @ shard.double().T for v, shard in zip(values, shards, strict=True)]
+        narrow = narrow_wo(mesh, weights, values)
+        blocked = narrow_wo(mesh, weights, values, block=True)
+        for scalar, group in zip(narrow, blocked, strict=True):
+            torch.testing.assert_close(scalar, group, atol=0, rtol=0)
+        print("decode exact", visit, flush=True)
+        for rows in sizes:
+            wide_check(mesh, weights, rows, values, expected, narrow)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rows", type=int, choices=(128, 512, 2048), nargs="+", default=[128, 512, 2048])
+    parser.add_argument("--visits", type=int, nargs="+", default=[18, 23, 0, 47])
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    torch.manual_seed(310)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1328 * 1024, trace_region_size=33554432
+    )
+    try:
+        check(device, args.visits, args.rows)
+    finally:
+        ttnn.close_mesh_device(device)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

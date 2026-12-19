@@ -37,7 +37,7 @@ def combine(tensor, rows):
     return tensor[:, :2] + tensor[:, 2:]
 
 
-def program(x, w, out, rows, depth, single, local, quad, *, decoder=False):
+def program(x, w, out, rows, depth, single, local, quad, *, decoder=False, block=False):
     import ttnn
 
     from ..layer import buffer, kernel, workers
@@ -57,6 +57,8 @@ def program(x, w, out, rows, depth, single, local, quad, *, decoder=False):
     if decoder:
         assert (rows, depth, single, local, quad) == (1, 24, False, True, True)
         flags.append(("INK_MASK_DECODER", "1"))
+        if block:
+            flags.append(("INK_WO_MASK_BLOCK", "1"))
     file = "../controller/local.cpp"
     return ttnn.ProgramDescriptor(
         kernels=[

@@ -20,19 +20,19 @@ from ..fabric import Fabric
 from ..packing import projection
 from ..platform_probe import traced_us
 from ..roofline import VISITS
-from ..wide.output import project
+from ..wide.output import MASK_MODES, project
 from ..wide.probe import check as wide
 from .planes import configure_layer
 
 
-def narrow_wo(mesh, weights, values):
+def narrow_wo(mesh, weights, values, *, block=False):
     from .local_probe import program, split_input
 
     x = put(mesh, [split_input(v, 1) for v in values], tile=True)
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([72, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    desc = program(x, weights, out, 1, 24, False, True, True, decoder=True)
+    desc = program(x, weights, out, 1, 24, False, True, True, decoder=True, block=block)
     ttnn.generic_op([x, weights, out], desc)
     results = []
     for dev in ttnn.get_device_tensors(out):
@@ -67,7 +67,7 @@ def check_mlp(mesh, weights, golden, visit, variant, full):
     print("MLP narrow equals wide", visit, flush=True)
 
 
-def check_wo(mesh, params, golden, visit, rows, weights, *, local=False):
+def check_wo(mesh, params, golden, visit, rows, weights, *, local=False, variant=()):
     """Measure only the projection from corrected attention outputs."""
     saved = torch.load(golden / f"layer_{visit:02}.pt", map_location="cpu", weights_only=True)
     values = (saved["context"].flatten(1) * saved["gate"]).chunk(4, dim=1)
@@ -80,11 +80,14 @@ def check_wo(mesh, params, golden, visit, rows, weights, *, local=False):
     )
     planes = weights.get("wo_planes", 1)
     us = traced_us(
-        mesh, lambda: project(mesh, x, weights["o"], out, low=correction, planes=planes, local=local), repeats=8
+        mesh,
+        lambda: project(mesh, x, weights["o"], out, low=correction, planes=planes, local=local, variant=variant),
+        repeats=8,
     )
     errors = []
     shards = params["attn.wo_ud.weight"].chunk(4, dim=1)
-    narrow_rows = narrow_wo(mesh, weights["o"], values) if local else []
+    block = bool(set(variant).intersection(MASK_MODES))
+    narrow_rows = narrow_wo(mesh, weights["o"], values, block=block) if local else []
     for rank, (shard, value, dev) in enumerate(zip(shards, values, ttnn.get_device_tensors(out), strict=True)):
         actual = ttnn.to_torch(dev).view(-1, 32, 2304)
         torch.testing.assert_close(actual, actual[:1].expand_as(actual), atol=0, rtol=0)
@@ -118,7 +121,9 @@ def check(mesh, args):
             w["route_planes"] = args.route_planes
         baseline = check_wo(mesh, params, golden, visit, args.rows, w)
         configure_layer(mesh, ckpt, index, w, args.planes)
-        candidate = check_wo(mesh, params, golden, visit, args.rows, w, local="INK_LOCAL_WO" in args.variant)
+        candidate = check_wo(
+            mesh, params, golden, visit, args.rows, w, local="INK_LOCAL_WO" in args.variant, variant=args.variant
+        )
         assert candidate < baseline
         for mlp in (False, True):
             flags = schedule(args.variant, 16)
