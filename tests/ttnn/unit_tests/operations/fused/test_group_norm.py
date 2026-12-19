@@ -240,6 +240,58 @@ def test_group_norm_height_sharded_batch_ends_mid_column(device, use_welford, n,
     )
 
 
+# Legacy group cursor for groups wider than a tile whose group_size % 32 is not a power of 2.
+@pytest.mark.parametrize(
+    "path, N, C, HW, num_groups",
+    [
+        ("sharded", 1, 448, 32, 8),  # 56: group 4 starts on a tile edge
+        ("interleaved_no_mcast", 1, 448, 32, 8),
+        ("interleaved_mcast", 1, 448, 128, 8),
+        ("sharded", 1, 88, 32, 2),  # 44: widest group spans 2 tiles, not 3
+        ("sharded", 2, 88, 32, 2),  # 44: two batches on one shard, non-multiple of 32
+        ("sharded", 2, 224, 32, 4),  # 56: two batches on one shard
+    ],
+    ids=["448_sharded", "448_no_mcast", "448_mcast", "88_sharded", "88_two_batches", "224_two_batches"],
+)
+def test_group_norm_legacy_cursor_wide_groups(device, path, N, C, HW, num_groups):
+    torch.manual_seed(0)
+    # A distinct scale per group, so statistics taken from the wrong tile cannot pass.
+    group_scale = torch.arange(1, num_groups + 1, dtype=torch.float32).repeat_interleave(C // num_groups)
+    x = (torch.rand(N, C, 1, HW) * group_scale.view(1, C, 1, 1)).bfloat16()
+    ref = torch.nn.functional.group_norm(x.float(), num_groups).permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+    x = x.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    if path == "sharded":
+        grid = ttnn.CoreGrid(y=1, x=1)
+        tt_input = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+        shard_spec = ttnn.ShardSpec(shard_grid, (N * HW, C), ttnn.ShardOrientation.COL_MAJOR)
+        memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+        tt_input = ttnn.to_memory_config(tt_input, memory_config)
+        input_mask = ttnn.create_group_norm_input_mask(C, num_groups, grid.y, ttnn.DataType.BFLOAT8_B)
+        input_mask = ttnn.to_device(input_mask, device)
+    else:
+        # One sample on one core is the no-mcast factory; on 4 rows of cores it is the mcast factory.
+        grid = ttnn.CoreGrid(y=1, x=1) if path == "interleaved_no_mcast" else ttnn.CoreGrid(y=4, x=1)
+        memory_config = ttnn.DRAM_MEMORY_CONFIG
+        tt_input = ttnn.from_torch(
+            x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        )
+        input_mask = None
+
+    out = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        memory_config=memory_config,
+        core_grid=grid,
+        inplace=False,
+        use_welford=False,
+    )
+    out = ttnn.to_torch(ttnn.from_device(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)))
+    assert_numeric_metrics(ref, out, pcc_threshold=0.9999, rtol=0.065, atol=0.065, frobenius_threshold=0.015)
+
+
 @pytest.mark.merge_gate
 @pytest.mark.parametrize("N, C, H, W, num_groups", HEIGHT_SHARDED_SHAPES)
 @pytest.mark.parametrize("use_welford", statistics_backend_values, ids=statistics_backend_ids)
