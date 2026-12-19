@@ -65,6 +65,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_interleaved_to_sharded_partial_dram_output.cpp
     test_sort_prim_validation.cpp
     test_codegen_gates_unallocated.cpp
+    test_gather_sparse_grad_compat.cpp
     test_sub_int.cpp
     test_gelu_fw_ulp.cpp
     test_tanh_bw_ulp.cpp

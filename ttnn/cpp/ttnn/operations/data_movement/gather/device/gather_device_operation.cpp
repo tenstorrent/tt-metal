@@ -152,8 +152,6 @@ void GatherDeviceOperation::validate_on_program_cache_miss(
         "Operation requires input to be on Device. Input storage type: {}",
         tensor_args.input_index_tensor.storage_type());
 
-    TT_FATAL(attributes.sparse_grad == false, "Sparse gradient is not supported yet.");
-
     if (tensor_args.input_tensor.layout() == Layout::ROW_MAJOR) {
         const auto& device = *tensor_args.input_tensor.device();
         auto check_shard_row = [&device](const TensorSpec& spec, uint32_t element_size, const char* role) {
@@ -258,12 +256,11 @@ Tensor gather(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& output_tensors,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<GatherDeviceOperation>(
-        GatherParams{dim, sparse_grad, output_memory_config, sub_core_grids},
+        GatherParams{dim, output_memory_config, sub_core_grids},
         GatherInputs{input_tensor, input_index_tensor, output_tensors});
 }
 
