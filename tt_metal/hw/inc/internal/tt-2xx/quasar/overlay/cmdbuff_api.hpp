@@ -66,7 +66,8 @@ constexpr uint32_t CMDBUF_WR_RESP_VC = 13;
 constexpr uint32_t CMDBUF_MCAST_REQ_VC = 8;
 /* Multicast response virtual channel - used by both command buffers */
 constexpr uint32_t CMDBUF_MCAST_RESP_VC = 14;
-/* Quasar-only: NIU write-path deadlock; read data and write acks must use different response VCs. */
+/* AIHWE-6383: the NIU deadlocks when read data and non-posted write acks share a response VC, so they use
+ * different response VCs. */
 static_assert(
     CMDBUF_RD_RESP_VC != CMDBUF_WR_RESP_VC && CMDBUF_RD_RESP_VC != CMDBUF_MCAST_RESP_VC,
     "read data and write acks must use different response VCs");
@@ -101,7 +102,14 @@ enum class NocVcs : uint8_t {
 
 /* Packet tags (PACKET_TAGS register / fast-issue flags) */
 struct PacketTags {
-    /* Destination NIU snoops its cache */
+    /* Destination NIU snoops its cache. Two rules for a snooped write:
+     *  - It must start on a 16 B boundary: otherwise its byte strobe has leading zeros and the snoop gets the wrong
+     *    TileLink size (AIHWE-6502). The fast-issue functions check this with a watcher ASSERT; a tag set with
+     *    setup_packet_tags_cmdbuf / setup_packet_tags_reg_cmdbuf is not checked, the caller must keep to it.
+     *  - It must not target a cache line that the destination's DM cores write through the cached L1 alias, on a
+     *    tile whose snoop TL master has inline writes disabled (NOC_SNOOP_TL_MASTER_CFG.DISABLE_INLINE_WRITES, the
+     *    dispatch tile default): the later eviction of the dirty line overwrites the snooped write (AIHWE-4616).
+     *    Nothing checks this; the sender cannot see the destination's cache. */
     bool snoop = false;
     /* Destination NIU commits all parts of a flit before committing the next packet */
     bool flush = false;
@@ -203,8 +211,11 @@ inline __attribute__((always_inline)) TT_ROCC_CMD_BUF_MISC_reg_u noc_transfer_mi
     return misc;
 }
 
-/* Flag bits [63:60] of the rs2 operand of the fast-issue (read2/write2/inline-addr) instructions */
-inline __attribute__((always_inline)) uint64_t fast_issue_flags(bool has_xy, bool posted, PacketTags tags) {
+/* Flag bits [63:60] of the rs2 operand of the fast-issue (read2/write2/inline-addr) instructions. write_addr is the
+ * L1 address the transfer writes to. */
+inline __attribute__((always_inline)) uint64_t
+fast_issue_flags(bool has_xy, bool posted, PacketTags tags, uint64_t write_addr) {
+    ASSERT(!tags.snoop || (write_addr & 0xF) == 0);  // AIHWE-6502: see PacketTags::snoop
     return (static_cast<uint64_t>(has_xy) << 60) | (static_cast<uint64_t>(posted) << 61) |
            (static_cast<uint64_t>(tags.snoop) << 62) | (static_cast<uint64_t>(tags.flush) << 63);
 }
@@ -357,11 +368,15 @@ inline __attribute__((always_inline)) void idma_setup_as_atomic_accum_cmdbuf(boo
  *
  * @param fmt L1 atomic data format
  * @param disable_saturation Disable saturation of the accumulated result
- * @param atomic_op L1 atomic operation
+ * @param atomic_op L1 atomic operation; only L1_ATOMIC_OP_ACCUMULATE is allowed
  */
+// AIHWE-2605: through a command buffer only the accumulate operation works. The other L1 atomics (compare-and-swap,
+// swap, ...) need a request type this path cannot issue, and their error code cannot be returned.
+constexpr uint32_t L1_ATOMIC_OP_ACCUMULATE = 0x9;
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void l1_atomic_instr_cmdbuf(
     uint32_t fmt, bool disable_saturation, uint32_t atomic_op) {
+    ASSERT(atomic_op == L1_ATOMIC_OP_ACCUMULATE);
     TT_ROCC_CMD_BUF_L1_ACCUM_CFG_reg_u l1_atomic_instr;
     l1_atomic_instr.val = TT_ROCC_CMD_BUF_L1_ACCUM_CFG_REG_DEFAULT;
 
@@ -436,7 +451,7 @@ inline __attribute__((always_inline)) void setup_vcs_cmdbuf(NocVcs vcs) {
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(CMDBUF, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, resp_vc);
 }
 
-/* Quasar-only: NIU write-path deadlock; reads answer only on CMDBUF_RD_RESP_VC, writes and atomics never do. */
+/* AIHWE-6383: reads answer only on CMDBUF_RD_RESP_VC; writes and atomics never do. */
 constexpr bool resp_vc_range_ok(bool is_read, uint32_t first, uint32_t last) {
     return is_read ? (first == CMDBUF_RD_RESP_VC && last == CMDBUF_RD_RESP_VC)
                    : (last < CMDBUF_RD_RESP_VC || first > CMDBUF_RD_RESP_VC);
@@ -454,7 +469,7 @@ constexpr bool resp_vc_range_ok(bool is_read, uint32_t first, uint32_t last) {
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void setup_wrapping_vcs_cmdbuf(const VcRange& req, const VcRange& resp = {}) {
 #if WATCHER_ASSERT_ENABLED
-    // Quasar-only: NIU write-path deadlock; the response VC range must follow the buffer's direction.
+    // AIHWE-6383: NIU write-path deadlock; the response VC range must follow the buffer's direction.
     // Reads MISC, so program the buffer's direction (write_trans / atomic_trans) before calling this.
     TT_ROCC_CMD_BUF_MISC_reg_u misc;
     misc.val = __builtin_riscv_ttrocc_cmdbuf_rd_reg(CMDBUF, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8);
@@ -779,7 +794,7 @@ inline __attribute__((always_inline)) void issue_write_inline_len_cmdbuf(
     bool has_xy = true,
     bool posted = true,
     PacketTags tags = {}) {
-    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_inline_addr_trans(CMDBUF, data, rs2);
 }
 
@@ -1390,7 +1405,7 @@ template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void noc_fast_read_cmdbuf(
     uint64_t src_addr, uint32_t dest_addr, uint64_t len_bytes, bool has_xy = true, PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | dest_addr;
-    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags);
+    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_read2_trans(CMDBUF, rs1, rs2);
 }
 
@@ -1416,7 +1431,7 @@ inline __attribute__((always_inline)) void noc_fast_write_cmdbuf(
     bool posted = true,
     PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | src_addr;
-    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_write2_trans(CMDBUF, rs1, rs2);
 }
 
@@ -1560,8 +1575,15 @@ inline __attribute__((always_inline)) void idma_copy_cmdbuf(
  * @param len_bytes Length in bytes
  * @param trid Transaction ID
  * @param fmt L1 atomic data format
- * @param atomic_op L1 atomic operation
+ * @param atomic_op L1 atomic operation (see l1_atomic_instr_cmdbuf)
  */
+template <CmdBuf CMDBUF>
+inline __attribute__((always_inline)) bool idma_acked_cmdbuf(uint32_t trid);
+
+// AIHWE-6651: an iDMA copy and an iDMA accumulate in flight together on one VC are written to L1 with each other's
+// mode. The accumulate therefore runs alone: it starts only once every earlier iDMA transfer of both command buffers
+// is acked, and it is acked before this function returns. A transfer issued without wrapping keeps the transaction ID
+// it was given (0 by default), so the wait covers every ID, not only each buffer's own range.
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint64_t src_addr,
@@ -1569,7 +1591,11 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
+    for (uint32_t pending_trid = 0; pending_trid <= TT_ROCC_CMD_BUF_TR_ID_DATA_MASK; pending_trid++) {
+        while (!(idma_acked_cmdbuf<CMDBUF_0>(pending_trid) && idma_acked_cmdbuf<CMDBUF_1>(pending_trid))) {
+        }
+    }
     reset_cmdbuf<CMDBUF>();
     idma_setup_as_atomic_accum_cmdbuf<CMDBUF>();
     l1_atomic_instr_cmdbuf<CMDBUF>(fmt, /*disable_saturation=*/false, atomic_op);
@@ -1580,6 +1606,8 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     set_dest_cmdbuf<CMDBUF>(dest_addr);
     set_len_cmdbuf<CMDBUF>(len_bytes);
     issue_cmdbuf<CMDBUF>();
+    while (!idma_acked_cmdbuf<CMDBUF>(trid)) {
+    }
 }
 
 /*
@@ -2504,7 +2532,7 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_0(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
     return idma_l1_atomic_accum_cmdbuf<CMDBUF_0>(src_addr, dest_addr, len_bytes, trid, fmt, atomic_op);
 }
 inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_1(
@@ -2513,7 +2541,7 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf_1(
     uint64_t len_bytes,
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
-    uint32_t atomic_op = 0x9) {
+    uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
     return idma_l1_atomic_accum_cmdbuf<CMDBUF_1>(src_addr, dest_addr, len_bytes, trid, fmt, atomic_op);
 }
 inline __attribute__((always_inline)) void noc_atomic_increment_cmdbuf_0(
@@ -2705,7 +2733,7 @@ inline __attribute__((always_inline)) void issue_write_inline_len_reg_cmdbuf(
     bool has_xy = true,
     bool posted = true,
     PacketTags tags = {}) {
-    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_inline_addr_trans(data, rs2);
 }
 
@@ -2738,7 +2766,7 @@ inline __attribute__((always_inline)) void interrupt_clear_reg_cmdbuf(uint32_t i
 inline __attribute__((always_inline)) void noc_fast_read_reg_cmdbuf(
     uint64_t src_addr, uint32_t dest_addr, uint64_t len_bytes, bool has_xy = true, PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | dest_addr;
-    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags);
+    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_read2_trans(rs1, rs2);
 }
 
@@ -2770,7 +2798,7 @@ inline __attribute__((always_inline)) void noc_fast_write_reg_cmdbuf(
     bool posted = true,
     PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | src_addr;
-    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_write2_trans(rs1, rs2);
 }
 

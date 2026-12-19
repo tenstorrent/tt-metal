@@ -220,7 +220,7 @@ class TtPrefillBlock(LightweightModule):
             cache_path: Cache directory
             mesh_device: Mesh device reference
             config: Model config
-            model_cfg: Variant static-constants class (GLM53Config | MistralSmall4Config)
+            model_cfg: Variant static-constants class
             ... other args for sub-components
         """
         is_moe = layer_idx >= model_cfg.NUM_DENSE_LAYERS
@@ -356,7 +356,7 @@ class TtPrefillBlock(LightweightModule):
         sparse_kv_cache_format: MlaKvCacheFormat = MlaKvCacheFormat.BF16_RM,
         overlap_shared_expert_with_dispatch: bool = True,
         first_layer_idx: Optional[int] = None,
-        llama4_scale_cache: Optional[dict] = None,
+        ssmax_terms_cache: Optional[dict] = None,
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
@@ -413,14 +413,6 @@ class TtPrefillBlock(LightweightModule):
             )
 
         # --- Attention norm ---
-        # Mistral-Small-4 at 640 rows/device: the 2D post-all-gather split (one tile row per core) runs
-        # the normalize on 80 cores instead of 20, 17.9 us vs 33.9 per norm. Bit-identical to the 1D path.
-        use_mistral4_2d_post_norm = (
-            is_blackhole()
-            and seq_len // mesh_device.shape[sp_axis] == 640
-            and config.num_attention_heads == 32
-            and config.q_lora_rank == 1024
-        )
         use_glm53_l1_attn_norm = (
             is_blackhole()
             and is_chunked
@@ -441,7 +433,6 @@ class TtPrefillBlock(LightweightModule):
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
             use_fused=use_fused_rmsnorm,
             output_memcfg=ttnn.L1_MEMORY_CONFIG if use_glm53_l1_attn_norm else None,
-            post_use_2d_core_grid=use_mistral4_2d_post_norm,
         )
 
         # --- MLA ---
@@ -473,7 +464,7 @@ class TtPrefillBlock(LightweightModule):
             indexer_key_only=indexer_key_only,
             sparse_kv_cache_format=sparse_kv_cache_format,
             first_layer_idx=first_layer_idx,
-            llama4_scale_cache=llama4_scale_cache,
+            ssmax_terms_cache=ssmax_terms_cache,
             tp_shard_kv=tp_shard_kv,
             use_fused_rmsnorm=use_fused_rmsnorm,
         )
@@ -495,7 +486,6 @@ class TtPrefillBlock(LightweightModule):
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
             use_fused=use_fused_rmsnorm,
             # The 2D split is tuned for 640 rows per device; a packed forward's FFN half has more.
-            post_use_2d_core_grid=use_mistral4_2d_post_norm and forward_chunks == 1,
         )
 
         # --- FFN (MoE or dense) ---
@@ -633,7 +623,7 @@ class TtPrefillBlock(LightweightModule):
             # Same source as the block's attn_norm and ffn_norm, so the three cannot disagree.
             rms_norm_eps=config.rms_norm_eps,
             max_gate_seq_len_per_chip=getattr(model_cfg, "MAX_GATE_SEQ_LEN_PER_CHIP", None),
-            # Only configs that opt in (GLM 5.3, Mistral Small 4) overlap the routed expert with
+            # Only configs that opt in (GLM 5.3) overlap the routed expert with
             # combine_fabric2d.
             overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(model_cfg),
             # Likewise only configs that opt in (GLM 5.3) run dispatch_fabric2d / combine_fabric2d.
