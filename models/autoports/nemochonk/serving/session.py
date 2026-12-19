@@ -50,6 +50,25 @@ def fixed(name, data, ref, limit):
     return Case(name, data["input_ids"][:stop], start, data["score_mask"], target)
 
 
+def horizon_tail(case):
+    """Retain the original IDs and mask, including the last prompt token's prediction."""
+    if not (
+        case.name == "long_245248"
+        and case.start == 245248
+        and case.inputs.shape == case.mask.shape == (245760,)
+        and case.mask.dtype == torch.bool
+        and int(case.mask[case.start :].sum()) == 482
+        and case.mask[245630:].all()
+        and case.reference is not None
+        and torch.equal(case.reference["positions"], torch.arange(245248, 245760))
+        and case.reference["logits"].shape == (512, 262144)
+        and case.reference["logits"].dtype == torch.float32
+    ):
+        raise ValueError("Expected the complete 245248 teacher and its original scoring mask")
+    tail = {k: case.reference[k][-130:] for k in ("positions", "logits")}
+    return Case("capacity_245630", case.inputs, 245630, case.mask, tail)
+
+
 def trajectory(turns, limit):
     result = []
     for i, turn in enumerate(turns):

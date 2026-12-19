@@ -205,13 +205,22 @@ python -m models.autoports.nemochonk.reference.controls
 run_nemochonk tool-replay
 run_nemochonk tool-replay --profile extended
 run_nemochonk horizon
+run_nemochonk horizon-tail
 ```
 
 The two tool replies share a complete 197-token prompt. The staggered
 stress case ends its prompt inside a tool result and forces continuation
 past EOS. The horizon check also needs the 245248-token prefix from the
 reference notes. It replays cached and cold starts and checks decode
-buckets on the extended profile.
+buckets on the extended profile. The additional `horizon-tail` probe
+uses the same reference and moves the final prompt position to 245630.
+It tests all 130 remaining predictions. To compare both runs, set
+`HORIZON_JOB` and `TAIL_JOB` to their respective job directories.
+
+```bash
+python -m models.autoports.nemochonk.report_horizon \
+    "$MODEL_DIR/reference/_local" "$HORIZON_JOB" "$TAIL_JOB"
+```
 
 Each supervised job keeps its log and outputs in `.work/<epoch>-<commit>`.
 After `swe-short`, set `SWE_JOB` to the absolute path of its job directory

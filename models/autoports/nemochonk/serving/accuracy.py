@@ -19,7 +19,7 @@ from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 from ..tt.page_order import check_order, cold_table, page_option
 from ..tt.prefill import Prefill
 from .adapter import NemoChonkForCausalLM
-from .session import fixed, session, trajectory
+from .session import fixed, horizon_tail, session, trajectory
 from .trajectory import load_turns, options
 
 
@@ -129,6 +129,11 @@ def main():
         "--bf16-head", action="store_true", help="Diagnostic control with the entire vocabulary projection in BF16"
     )
     p.add_argument(
+        "--horizon-tail",
+        action="store_true",
+        help="End prefill at 245631 on the original 245248 teacher and test the last 130 rows",
+    )
+    p.add_argument(
         "--check-buckets",
         action="store_true",
         help="Replay a long session through every physical batch with short companions",
@@ -170,6 +175,8 @@ def main():
         and all((d / "layer_70.pt").is_file() for d in a.directories)
     ):
         p.error("--compare-ingress requires fixed prompt-only sessions and per-layer FP32 goldens")
+    if a.horizon_tail and not (a.check_buckets and a.context == 245760 and a.limit == 512):
+        p.error("--horizon-tail requires full extended-context bucket validation")
     if a.check_buckets and not (
         a.session
         and len(a.directories) == 1
@@ -229,6 +236,8 @@ def main():
         os.environ["NEMO_PREFIX_GENERATED"] = str(int(a.prefix_generated))
         for directory in a.directories:
             case = fixed(directory.name, load(directory, "tokens"), load(directory, "logits"), a.limit)
+            if a.horizon_tail:
+                case = horizon_tail(case)
             cases.append(([case], True))
         if a.load_log:
             turns = load_turns(a.load_log, a.task_id, a.turn_count)

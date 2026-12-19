@@ -33,6 +33,7 @@ ACTIONS = {
     "carry": ("million",),
     "tool-replay": SESSIONS,
     "horizon": ("extended",),
+    "horizon-tail": ("extended",),
     "api": ("standard",),
     "probe": ("standard",),
     "stagger": SESSIONS,
@@ -166,9 +167,11 @@ def command(a):
         kind = "session"
         names = ("tool-reply", "tool-control", "stagger-0", "short", "long_32768", "agent_33811")
         measurement = [str(gold / name) for name in names] + ["--limit", "720"]
-    elif action == "horizon":
+    elif action in ("horizon", "horizon-tail"):
         kind = "session"
         measurement = [str(gold / "long_245248"), "--check-buckets"]
+        if action == "horizon-tail":
+            measurement.append("--horizon-tail")
     elif action == "carry":
         kind = "accuracy"
         measurement = [str(gold / "long_1048064"), "--carry-dir", str(gold / "long_carry")]

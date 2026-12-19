@@ -49,6 +49,32 @@ class CompleteSessions(unittest.TestCase):
 
 
 class ExtendedHorizon(unittest.TestCase):
+    def test_terminal_prompt(self):
+        from dataclasses import replace
+
+        from .session import horizon_tail
+
+        positions = torch.arange(245248, 245760)
+        tokens = torch.arange(245760)
+        mask = (tokens < 245300) | (tokens >= 245330)
+        x = torch.zeros(1).expand(512, 262144)
+        case = fixed("long_245248", dict(input_ids=tokens, score_mask=mask), dict(positions=positions, logits=x), 512)
+        end = horizon_tail(case)
+        self.assertEqual((len(end.prompt), end.start, len(end.inputs)), (245631, 245630, 245760))
+        self.assertIs(end.inputs, case.inputs)
+        self.assertIs(end.mask, case.mask)
+        self.assertTrue(torch.equal(end.reference["positions"], positions[-130:]))
+        self.assertEqual(end.reference["logits"].shape, (130, 262144))
+        for bad in (
+            replace(case, name="other"),
+            replace(case, start=245630),
+            replace(case, inputs=tokens[1:]),
+            replace(case, mask=mask.roll(350)),
+            replace(case, reference=dict(case.reference, positions=positions + 1)),
+        ):
+            with self.assertRaises(ValueError):
+                horizon_tail(bad)
+
     def test_bucket_coverage(self):
         from ..report_horizon import coverage
 

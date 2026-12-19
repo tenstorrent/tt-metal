@@ -140,6 +140,11 @@ class Release(unittest.TestCase):
             (mod, cmd[0], Path(cmd[-2]).name, cmd[-1]), ("offline", "session", "long_245248", "--check-buckets")
         )
 
+    def test_horizon_tail(self):
+        mod, cmd = release.command(release.options(["horizon-tail"]))
+        self.assertEqual((mod, cmd[0], Path(cmd[-3]).name), ("offline", "session", "long_245248"))
+        self.assertEqual(cmd[-2:], ["--check-buckets", "--horizon-tail"])
+
     def test_extended_session(self):
         self.assertEqual(EXTENDED.context, 245760)
         self.assertEqual(EXTENDED.kv, 983040)
