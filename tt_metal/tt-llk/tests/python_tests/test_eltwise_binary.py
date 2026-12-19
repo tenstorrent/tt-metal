@@ -526,13 +526,22 @@ def _run_eltwise_binary_test(
             face_r_dim=face_r_dim,
         )
 
-    # When transpose/broadcast already quantized an operand (BFP -> float16_b),
-    # pass None to skip re-quantization in EltwiseBinaryGolden.
+    # Transpose and broadcast already quantized a block-float operand to Float16_b. Name the
+    # format each operand is now held in rather than None: None makes EltwiseBinaryGolden round
+    # it to the output format, so a Float32 SrcA into a Float16_b output would be multiplied as
+    # bf16 while the source register holds TF32.
+    def _prepared_format(fmt):
+        return DataFormat.Float16_b if fmt.is_block_float() else fmt
+
     golden_input_format_A = (
-        None if transpose_srca == Transpose.Yes else formats.input_format
+        _prepared_format(formats.input_format)
+        if transpose_srca == Transpose.Yes
+        else formats.input_format
     )
     golden_input_format_B = (
-        None if broadcast_type != BroadcastType.None_ else formats.input_format_B
+        _prepared_format(formats.input_format_B)
+        if broadcast_type != BroadcastType.None_
+        else formats.input_format_B
     )
     golden_tensor = binary_golden(
         mathop,
