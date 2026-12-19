@@ -73,6 +73,7 @@ REPORT.md cites.
 | `GEMMA4_PREFILL_RS`, `GEMMA4_PREFILL_RS_O_MIN`, `GEMMA4_PREFILL_RS_D_MIN` | 0, 512, 1024 | fused matmul + reduce-scatter (tried, off: no gain, less accurate) |
 | `GEMMA4_PREFILL_MMCFG` | 0 | per-shape matmul blocking (tried, off: no gain in the model) |
 | `GEMMA4_PREFILL_AR_BF8` | 0 | bfp8 all-reduce partials (tried, off: no gain, less accurate) |
+| `GEMMA4_SAMPLER_TIE_LOW` | 1 | device greedy at an exact tie of the row max takes the lowest vocab id, as vLLM's host argmax (+32 µs per step) |
 | `GEMMA4_PREFILL_AR_AG_MAX` | 0 | chunks of up to this many rows all-reduce as all_gather + local reduce (tried, off: faster at 256 rows but not bit-equal to all_reduce) |
 | `GEMMA4_P4_2LINK` | 0 | P4 all-reduce packets over two fabric links (tried, off: no gain) |
 | `GEMMA4_P4_PROF_LAYER` | unset | layer whose P4 writes stage stamps (profiling) |

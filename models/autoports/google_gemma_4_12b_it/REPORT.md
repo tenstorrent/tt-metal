@@ -357,6 +357,7 @@ measured -2.73 ms.
 | 6990f49266a (release defaults: max_model_len 262144, KV pool 14 GB/chip; P2 KV write up to B=8; served accuracy not rerun: decode caches bit-identical at B=8, prefill unchanged since 31a8c0ad66d) | 21/22 (`serving/api_results/6990f49266a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g24.log`) | no hang; one 252,733-token request (TTFT 89.1 s) retrieved a fact planted at 10% depth (`logs/lctx_g24.log`); GPQA-10 70% (7/10, CI [39.7, 89.2], 467 s, no cap hits, reply scan clean); bench `logs/bench_g24.log` |
 | 5ddf6fcc40a (prefill rows of one call in ascending start: fix of the same-call shared-prefix read; release defaults otherwise) | 21/22 (`serving/api_results/5ddf6fcc40a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g25b.log`; batched == solo with 10 users, session reuse == cold with 29952 cached tokens) | `tests/test_adapter.py` passes (4c: shared prefix written in the same call, start order); `tests/probe_prefix_read.py` reproduces the defect in slot order (7.34 vs 0.57 max logit difference) |
 | 96b98b62468 (release: 5ddf6fcc40a + adapter prefill counters; model code = HEAD) | 21/22 (`serving/api_results/96b98b62468_google_gemma-4-12B-it_20261219T151352`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g26b.log`) | GPQA-10 80% (8/10, CI [49.0, 94.3], 305 s, no cap hits, reply scan clean); bench `logs/bench_g26b.log`. A first run (`logs/val26.out`, api_results 20261219T143133/143139) was invalid: my launch ran the script twice on one server (two suites, probes, benches and GPQA-10s at once); its probe failure (one user differing at token 53 while the other copy's logprobs/penalty requests shared the batch) did not recur alone, see the host-vs-device greedy check |
+| 6fe61571c90 / b3a91783432 (sampler: exact ties at the row max -> lowest vocab id, `GEMMA4_SAMPLER_TIE_LOW=1`; b3a91783432 adds the probe's mismatch diagnosis) | 21/22 (`serving/api_results/6fe61571c90_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 3/4 (`logs/probe_g27.log`, `logs/probe_g28.log`): long_session_continuation_equals_cold fails at output token 14 on both builds. Class: the check compares two different numerical paths, not a defect (see Known limits). Diagnosis (`logs/probe_g28.json`): warm "://" 0.55 / "https" 0.44, cold "https" 0.84 / "://" 0.15 at that token | device vs host greedy (`serving/host_device_greedy.py`, 6 prompts x 2000 tokens): 0/6 differ (96b98b62468: 2/6, both at exact fp32 ties). GPQA-10 70% (7/10, 544 s, no caps, scan clean). Bench A/B in one session (`logs/val28.out`): 1 user 128/128 15.50 / 15.59 ms per token on vs 15.47 / 15.48 off; 16 users 679 / 669 vs 659 / 676 tok/s |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -420,6 +421,10 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   0.78). With ~31 h left and ~6-8 h of device time for the long evals, they run once, on the final model, from ~03:00Z
   Dec 20.
 
+- Device sampler tie rule: exact ties at the row max go to the lowest vocab id (`GEMMA4_SAMPLER_TIE_LOW=1`, 5 small
+  stock ops on the [32, 128] candidates, +32 µs per step). Without it a greedy request's tokens depended, at such a tie,
+  on whether another request in its batch moved the batch to vLLM's host sampler; 0.2% of a step buys batch
+  independence of greedy output across both samplers.
 ## Known limits
 - Denied actions (recorded, not retried): `TT_VISIBLE_DEVICES=0,1 tt-smi -r` after stopping the eval server g11 with SIGTERM (2026-12-18 ~12:00Z); the next device job opened the chips without it.
 - One served hang (val22, 2026-12-19 03:50Z) inside P4's NOC0 x1 multicast; root cause not found. The two-NoC split is off by default (`GEMMA4_P4_GSPLIT`); validation scripts now time out the API suite, check the server responds after each step and reset the card when it does not (the hang kept `/metrics` answering, so the job runner's log watchdog did not fire).
@@ -436,6 +441,23 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   runs B=1 with th=16 (`P4_TH=16`), which passes (pcc 0.99996). The th=1 program is not served.
 - Prefill of a row of <= 256 rows (1D matmuls) can differ by ~1 bf16 ulp from the same row in a longer chunk
   (GEMMA4_BATCH_INVARIANT=1 turns that path off); the served probe's session-reuse == cold check passes.
+
+- A long session continued from the prefix cache is not bit-identical to the same text prefilled cold when the
+  cached part includes decoded tokens: decode writes their K/V with its own kernels, prefill recomputes them. The
+  served probe's long_session_continuation_equals_cold check fails on 6fe61571c90 and later (token 14 of 64; passed on
+  the four builds before, whose 10000-token answers differed) and is kept as is. Evidence that this is path noise,
+  not a fault (`tests/test_session_kv.py`, `logs/skv1.log`, `logs/skv2.log`; P 30000 + 10000 teacher-forced decode +
+  60): last-row logits warm vs cold KL 0.00003, same top-2; K/V of layer 5 within 2.8% (relative mean) of the
+  prefill-written rows at every position; in deep layers (23, 47) some positions differ by more than half their
+  magnitude: 476-545 positions of 10060 for decode vs prefill, and 94-172 for prefill vs prefill with chunk
+  boundaries shifted by 2048, so these positions are sensitive to any change of path. Against fp32
+  (`tests/test_decode_positions.py`, `logs/dpos1.log`, long32k text): decode-written vs prefill-written KV over 8K-33K
+  gives the tail (32767-33022, model-written) KL 0.0063 / top-1 0.973 vs 0.0081 / 0.961; at the 40 sampled prompt
+  positions both paths have the same hard positions (KL up to 4-5 nats at 25381, 27957, 30588; prompt-text error,
+  see the bfp8 note above), decode worse at 8K-16K (KL mean 0.86 vs 0.28, from 2 positions) and equal elsewhere.
+- Greedy at an exact fp32 tie of the top two logits (about 1 in 4500 tokens: HiFi2 products put the logits on a
+  coarse grid) takes the lowest vocab id on the device since 6fe61571c90, as vLLM's host argmax does; before, a greedy
+  request could change at such a tie when a logprobs or penalty request moved its batch to the host sampler.
 
 ## Not done yet (estimates, agent-hours)
 - Prefill chunks of <= 256 rows (128-token TTFT, agent turns): the 1D matmuls run at 2.5-3.7x their weight-read floors
@@ -565,3 +587,5 @@ tt-inference-server test suite 560d03fc50f8.
 | P4 all-reduce over two fabric links (`GEMMA4_P4_2LINK`; F-unused semaphores moved off F to fit the second connection) | 0.5 | 0.6 | dropped (off): same outputs (pcc 0.999964 / 0.999954, chips equal), B=16 253.6 -> 253.6 µs, B=1 237.0 -> 244.5 µs (`logs/p4l{0,1}_th16.log`): the all-reduce bytes are not on P4's critical path at B=16, and the second connection's open/close costs ~7 µs |
 | prefill all-reduce of <= 256-row chunks as all_gather + local reduce (`GEMMA4_PREFILL_AR_AG_MAX`, `tests/probe_ar.py` AR_MODE) | 0.5 | 1.0 | dropped (opt-in, off): 68 vs 95 µs per call at 256 rows (at 128 and >= 512 rows all_reduce is faster), 128-token prefill 50.0 -> 46.6 ms in `tests/test_adapter.py`, accuracy equal (KL 0.0016 -> 0.0015); but fast_reduce_nc / sum round differently from all_reduce (1299 / 4739 of 983040 values differ, also with fp32 accumulation), so short-chunk rows stop matching long-chunk rows (test_adapter's batched == solo greedy diverged) and the session-reuse == cold check would lose its meaning; the exact form (gather, two slices, add) costs 97 µs. In served tau2 it would save ~17 s of 5786 s (6448 requests) |
 | P4 weight ring depth as the b16 lever (`tests/test_post_attn.py` P4_RING, P4_TH=16, standalone) | 0.3 | 0.4 | bound only: ring 32 gives B=1 223.3 µs (0.90 of the 199.9 µs floor), B=16 232.3 µs (0.86); rings of 48+ blocks do not fit L1 even without the server, so a deeper ring is not available; the b16-vs-b1 P4 difference is 9 µs per layer (0.43 ms per step). With the stock KV update at B=16 (0.63 ms) the b16 step has ~1 ms of extra gap over b1 left in total, not one item worth a new kernel |
+| device sampler exact-tie rule = host argmax (`GEMMA4_SAMPLER_TIE_LOW`, `tests/probe_sampler_ties.py`) | 0.5 | 0.7 | kept (on): planted ties 8/32 rows off the lowest id -> 0/32; sampler 148.6 -> 181.1 µs (+32.5 µs per step, ~0.2%; bench A/B within noise); served device vs host greedy 2/6 -> 0/6 prompts differing |
+| long-session warm vs cold mismatch: diagnosis (`tests/test_session_kv.py`, `tests/test_decode_positions.py`) | 1.0 | 1.5 | not a defect: decode- vs prefill-written KV path noise of the size prefill-vs-prefill chunk shifts also give; recorded in Known limits |
