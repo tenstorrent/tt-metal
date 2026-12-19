@@ -1420,11 +1420,10 @@ class _LaneSample:
                          device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         grid = mesh.compute_with_storage_grid_size()
         # rows per core: the RISC-bound per-row work (list merge, weights, draw: ~38 us a row) over as many cores as
-        # the grid has (DFLASH_SAMPLE_RPC caps it; 32: one core per row tile)
+        # the grid has (32: one core per row tile)
         ncore = grid.x * grid.y
         cap = ncore * (2 if TWO_RISC else 1)
-        rpc = int(os.environ.get("DFLASH_SAMPLE_RPC", "0")) or next(r for r in (1, 2, 4, 8, 16, 32)
-                                                                      if nrt * (TILE // r) <= cap)  # fmt: skip
+        rpc = next(r for r in (1, 2, 4, 8, 16, 32) if nrt * (TILE // r) <= cap)
         units = [(t, r0, r0 + rpc) for t in range(nrt) for r0 in range(0, TILE, rpc)]
         allc = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
         drow0, dlrows = (lev[1], getattr(lev[0], "rows", None) or lev[0][0].shape[-2]) if lev is not None else (0, 0)
