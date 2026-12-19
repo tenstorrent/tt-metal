@@ -80,10 +80,11 @@ YBLOCK_DEFINES = [("MOE_YBLOCK", "1")] if YBLOCK else []
 # write the expert BRISC waits for. In-step B=1 (moe_b1head): candidates in -> merged + weighted 3.58 us, -> route at the
 # experts ~1.1 us more, on the head's critical path while DRAM is idle (streamer reads end ~20.8 us, experts go 23.1).
 FINAL2 = os.environ.get("NEMO_MOE_FINAL2", "0") == "1"
-# RED TRISC trims for the all-gather tail (opt-in, NEMO_MOE_RED2=1, B = 1): the row sum of the 24 squared tiles as ONE
+# RED TRISC trims for the all-gather tail (default on, NEMO_MOE_RED2=0 restores; B = 1): the row sum of the 24 squared tiles as ONE
 # K-block custom_mm (kt = 24 over 24 J tiles in cb_j, same accumulation order as 24 kt = 1 calls) and rs = rsqrt(..)
 # computed in each norm pass's DEST slot (no rs pack / unpack pass). In-step B=1 (moe_b1head): acc landed -> rn 4.3 us.
-RED2 = os.environ.get("NEMO_MOE_RED2", "0") == "1"
+# moe_tail1: bit-identical (z and whole-step logits sha), -0.96 us/program, -0.019 ms/step.
+RED2 = os.environ.get("NEMO_MOE_RED2", "1") == "1"
 # Expert weights pushed per unit (opt-in, NEMO_MOE_UPUSH=1): the reader reads each expert's units on their own
 # transaction ids and pushes each unit as it lands; the TRISCs start an expert's W1 on its first unit. In-step B=1
 # (moe_b1head): the last expert's compute starts only after its whole 104 KB block (drain 1.7 us after reads done).
