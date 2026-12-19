@@ -17,6 +17,8 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import gol
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill import sel32 as S
 
 POS, L, TOPK = 33173, 33280, 2048
+BASE = POS // 32 * 32  # indexer_score_dsa needs a tile-aligned chunk start: rows BASE .. BASE + 31, the row J
+J = POS - BASE
 
 
 def rep(mesh, t, dtype):
@@ -45,15 +47,15 @@ def main():
     h = G.synthetic_h(W, 33768, seed=11).bfloat16().float()
     with torch.no_grad():
         kI = G.layernorm(h[:L] @ W["i_wk"].T, W["i_kn_w"], W["i_kn_b"])
-        hr = h[POS:POS + 32]
+        hr = h[BASE:BASE + 32]
         qI = (G.layernorm(hr, W["i_qn_w"], W["i_qn_b"]) @ W["i_wq"].T).view(32, 4, 128)
         wI = (hr @ W["i_ww"].T) * G.W_SCALE
         q8, k8 = G.fp8_indexer(qI, kI)
-        sc_g = G.index_scores(q8[:1], wI[:1], k8)[0]
+        sc_g = G.index_scores(q8[J:J + 1], wI[J:J + 1], k8)[0]
         sc_g[POS + 1:] = float("-inf")
         Z = sc_g == 0
         top = torch.sort(sc_g, descending=True).values
-    print(f"GOLDEN pos {POS}: wI {wI[0].tolist()}; max {top[0]:.3e} tau {top[TOPK - 1]:.3e}; keys at 0: {int(Z.sum())} "
+    print(f"GOLDEN pos {POS}: wI {wI[J].tolist()}; max {top[0]:.3e} tau {top[TOPK - 1]:.3e}; keys at 0: {int(Z.sum())} "
           f"(-0: {int((Z & torch.signbit(sc_g)).sum())})", flush=True)
     mesh = CM.open_mesh()
     try:
@@ -73,7 +75,7 @@ def main():
         wpad[0, 0, :, :4] = wI
         wb = ttnn.slice(rep(mesh, wpad, ttnn.bfloat16), [0, 0, 0, 0], [1, 1, 32, 4])
         # dense bf16 path (chip 0 rows = positions POS + i)
-        sc = ttnn.experimental.indexer_score_dsa(qd, kd, wb, chunk_start_idx=POS, seq_shard_axes=[1])
+        sc = ttnn.experimental.indexer_score_dsa(qd, kd, wb, chunk_start_idx=BASE, seq_shard_axes=[1])
         sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
         finite = ttnn.gt(sc, -1e30)
         idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
@@ -82,22 +84,22 @@ def main():
         last = ttnn.typecast(ttnn.minimum(last, float(L - 1)), ttnn.uint32)
         tau = ttnn.gather(sc, -1, last)
         keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
-        s0 = chip0(sc, (32, L))[0].float()
-        k0 = chip0(keep, (32, L))[0] != 0
-        t0 = chip0(tau, (32, 1))[0, 0].float()
-        i0 = chip0(idx, (32, TOPK))[0].to(torch.int64) & 0xFFFFFFFF
+        s0 = chip0(sc, (32, L))[J].float()
+        k0 = chip0(keep, (32, L))[J] != 0
+        t0 = chip0(tau, (32, 1))[J, 0].float()
+        i0 = chip0(idx, (32, TOPK))[J].to(torch.int64) & 0xFFFFFFFF
         print(f"BF16 tau {float(t0):.3e} (signbit {bool(torch.signbit(t0))}); topk indices in Z {int(Z[i0.clamp(max=L - 1)].sum())}"
               f"/{TOPK}; top-k scores max {s0[i0.clamp(max=L - 1)].max():.3e} min {s0[i0.clamp(max=L - 1)].min():.3e}",
               flush=True)
         desc("BF16 dense", s0, Z, k0)
         # SEL32
         w32 = rep(mesh, wpad, ttnn.float32)
-        sc32 = S.scores32(qd, kd, w32, POS)
+        sc32 = S.scores32(qd, kd, w32, BASE)
         S.STATS = {}
         keep32 = S.select(sc32)
         print(f"SEL32 STATS {S.STATS}", flush=True)
         S.STATS = None
-        desc("SEL32", chip0(sc32, (32, L))[0].float(), Z, chip0(keep32, (32, L))[0] != 0)
+        desc("SEL32", chip0(sc32, (32, L))[J].float(), Z, chip0(keep32, (32, L))[J] != 0)
         g_ = torch.zeros(L, dtype=torch.bool)
         g_[torch.topk(sc_g, TOPK).indices] = True
         print(f"GOLDEN topk choice: in Z {int((g_ & Z).sum())}; device bf16 kept ∩ golden choice {int((k0 & g_).sum())}",
