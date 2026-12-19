@@ -105,12 +105,14 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     const auto& shape = a.padded_shape();
     const uint32_t H = shape[1] * shape[2] * num_batches;
     const uint32_t W = shape[3];
+    // Logical channel count: defines the groups. W (padded) only sizes the tiles.
+    const uint32_t C = a.logical_shape()[3];
 
     // Compute optimal core grid
     TT_FATAL(W % tile_width == 0, "W (channels): {} must be divisible by {}", W, tile_width);
-    TT_FATAL(W % num_groups == 0, "W (channels): {} must be divisible by num_groups: {}", W, num_groups);
+    TT_FATAL(C % num_groups == 0, "C (channels): {} must be divisible by num_groups: {}", C, num_groups);
     const auto geometry =
-        derive_groupnorm_interleaved_geometry(H, W, num_batches, num_groups, grid_size, tile_height, tile_width);
+        derive_groupnorm_interleaved_geometry(H, W, C, num_batches, num_groups, grid_size, tile_height, tile_width);
     TT_FATAL(
         geometry.num_virtual_cols > 0,
         "No valid virtual column count for W={}, num_groups={}, grid_x={}, and tile_width={}",
@@ -184,9 +186,11 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     // -1 sentinel from GroupNormMultiCoreProgramConfig means "auto select".
     // Any other value is taken as an explicit user choice and validated below.
     const bool auto_num_out_blocks = num_out_blocks == static_cast<uint32_t>(-1);
+    const auto interleaved_plan = GroupNormDeviceOperation::select_interleaved_plan(operation_attributes, tensor_args);
     if (auto_num_out_blocks) {
-        num_out_blocks =
-            groupnorm_heuristic_num_out_blocks(shape[1] * shape[2] * shape[3], num_virtual_cols * num_virtual_rows);
+        // The Welford plan may raise the heuristic count so that the input fits in L1.
+        num_out_blocks = interleaved_plan.num_out_blocks.value_or(
+            groupnorm_heuristic_num_out_blocks(shape[1] * shape[2] * shape[3], num_virtual_cols * num_virtual_rows));
     }
 
     // subblock
@@ -300,9 +304,9 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         num_cores_per_batch,
         num_cores_per_group);
     TT_FATAL(
-        per_core_N % num_channels_per_group == 0,
-        "per_core_N ({}) must be divisible by num_channels_per_group ({})",
-        per_core_N,
+        geometry.per_core_width % num_channels_per_group == 0 || geometry.num_virtual_cols == 1,
+        "per-core width ({}) must be divisible by num_channels_per_group ({})",
+        geometry.per_core_width,
         num_channels_per_group);
     TT_FATAL(num_channels_per_group != 0, "num_channels_per_group should not equal 0");
     TT_FATAL(per_core_M_group_1 % tile_height == 0, "per_core_M: {} divides Tile Height", per_core_M_group_1);
@@ -314,7 +318,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         TT_FATAL(per_core_M_group_2 % tile_height == 0, "per_core_M must be divisible by tile_height");
     }
 
-    TT_FATAL(W % num_groups == 0, "Tensor W ({}) must be divisible by num_groups ({})", W, num_groups);
+    TT_FATAL(C % num_groups == 0, "Tensor C ({}) must be divisible by num_groups ({})", C, num_groups);
     TT_FATAL(W % per_core_N == 0, "W dim ({}) must be divisible by per_core_N ({})", W, per_core_N);
     if (num_batches < num_shards_r) {
         TT_FATAL(per_core_M_group_1 != 0, "per_core_M_group_1 should not equal 0");
@@ -353,7 +357,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
             "per_core_M height must be divisible by per_core_batch");
     }
     TT_FATAL(num_groups != 0, "num_groups should not equal 0");
-    TT_FATAL(W % num_groups == 0, "tensor width must be divisible by num_groups ({})", num_groups);
+    TT_FATAL(C % num_groups == 0, "tensor width must be divisible by num_groups ({})", num_groups);
 
     if (input_mask.has_value()) {
         TT_FATAL(
@@ -458,7 +462,6 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
 
     const std::uint32_t replay_input_size_group_1 = block_ht_group_1 * per_core_Nt * in_single_tile_size;
     const std::uint32_t replay_input_size_group_2 = block_ht_group_2 * per_core_Nt * in_single_tile_size;
-    const auto interleaved_plan = GroupNormDeviceOperation::select_interleaved_plan(operation_attributes, tensor_args);
     const bool sfpu_two_pass_l1_replay_group_1 = interleaved_plan.replay_group_1;
     const bool sfpu_two_pass_l1_replay_group_2 = interleaved_plan.replay_group_2;
     if (sfpu_two_pass_l1_replay_group_1) {
@@ -492,7 +495,8 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         equal_batches_per_core ? (num_batches / num_batches_per_core_group_1) : num_virtual_rows;
     for (uint32_t i = 0; i < sender_groups_count; ++i) {
         uint32_t core_index = core_index_offset;
-        for (uint32_t j = 0; j < num_groups / num_groups_per_core; ++j) {
+        // One sender per channel column.
+        for (uint32_t j = 0; j < num_virtual_cols; ++j) {
             mcast_sender_core_ranges_all.insert(CoreRange(core_coords[core_index]));
             if (equal_batches_per_core || (virtual_core_coords[core_index].y <= last_row_with_extra_batch)) {
                 mcast_sender_core_ranges_group_1.insert(CoreRange(core_coords[core_index]));
@@ -585,6 +589,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     const std::string EX2PE{"ex2pe"};
     const std::string EX2PE_FP32{"ex2pe_fp32"};
     const std::string ROW_STATS{"row_stats"};
+    const std::string ROW_AFFINE{"row_affine"};
 
     const bool has_group_2 = !all_cores_group_2_core_ranges.empty();
     const uint32_t num_core_groups = has_group_2 ? 2 : 1;
@@ -917,6 +922,11 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (row_stats_normalize) {
         eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
     }
+    // The plan leaves row_affine out when the DFBs would not fit in L1 with it.
+    const bool row_affine = interleaved_plan.row_affine;
+    if (row_affine) {
+        eltwise_binary_defines["ROW_AFFINE_FP32"] = "1";
+    }
 
     auto make_compute_compile_time_args = [&](uint32_t g) {
         return KernelSpec::CompileTimeArgs{
@@ -1237,6 +1247,17 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
             Kind::COMPUTE,
             Kind::COMPUTE);
     }
+    // row_affine: FP32 per-channel scale and beta tiles for each of the core's tile columns.
+    if (row_affine) {
+        const uint32_t fp32_tile_size = tt::tile_size(tt::DataFormat::Float32);
+        shared_dfb(
+            ROW_AFFINE,
+            (beta.has_value() ? 2 : 1) * per_core_Nt * fp32_tile_size,
+            fp32_tile_size,
+            tt::DataFormat::Float32,
+            Kind::COMPUTE,
+            Kind::COMPUTE);
+    }
 
     // UnpackToDest only helps for DFBs whose only consumer is an op that supports the
     // unpack-to-DEST path (copy_tile or transpose_tile in fp32 mode):
@@ -1312,6 +1333,14 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (input_mask.has_value()) {
         add_tensor(INPUT_MASK, input_mask.value());
     }
+    std::vector<KernelSpec*> mean_rstd_writers;
+    std::vector<KernelSpec*> mean_rstd_computes;
+    for (uint32_t g = 0; g < num_core_groups; ++g) {
+        mean_rstd_writers.push_back(&writers[g]);
+        mean_rstd_computes.push_back(&computes[g]);
+    }
+    add_group_norm_mean_rstd_spec(
+        spec, run_args, mean_rstd_writers, mean_rstd_computes, tensor_args, single_tile_size, dfb_data_format);
 
     // Runtime Args
     uint32_t eps_u = std::bit_cast<uint32_t>(eps);
@@ -1451,6 +1480,8 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     uint32_t gamma_tile_start_id = 0;
     uint32_t beta_tile_start_id = 0;
     uint32_t input_mask_tile_start_id = 0;
+    // Non-aligned C split across cores: every core holds the same whole groups, so all cores use the same mask tiles.
+    const bool shared_mask_groups = num_virtual_cols > 1 && C % tile_width != 0;
     uint32_t curr_virtual_core_x = 0;
     for (size_t i = 0; i < core_coords.size(); ++i) {
         auto core = core_coords[i];
@@ -1474,7 +1505,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                 beta_tile_start_id = (beta_tile_start_id + gamma_beta_num_cols_tile_per_core) %
                                      (beta.value().physical_volume() / tile_width);
             }
-            if (input_mask.has_value()) {
+            if (input_mask.has_value() && !shared_mask_groups) {
                 // Wrap on the set size, not the whole tensor: the row-masked set is an offset off this.
                 input_mask_tile_start_id = (input_mask_tile_start_id + input_mask_num_tiles_per_core) % mask_set_tiles;
             }
@@ -1498,6 +1529,15 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                  synth_mask ? (owns_pad_tile ? pad.rows_in_last_tile : tile_height)
                             : (input_mask_tile_start_id + (owns_pad_tile ? mask_set_tiles : 0))},
             });
+        add_group_norm_mean_rstd_writer_args(
+            writer_run_args[in_group_1 ? 0 : 1].runtime_arg_values,
+            core,
+            tensor_args,
+            out_tile_start_id,
+            Wt,
+            a.padded_shape()[1] * a.padded_shape()[2] / tile_height,
+            num_channels_per_group,
+            tile_width);
     }
 
     // ---- Assemble ----

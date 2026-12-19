@@ -15,6 +15,7 @@ from helpers.test_variant_parameters import (
     INPUT_DIMENSIONS,
     LOOP_FACTOR,
     NUM_FACES,
+    REINIT_PER_ROW,
     TILE_COUNT,
 )
 from helpers.tile_constants import calculate_tile_size_bytes, get_tile_params
@@ -106,7 +107,7 @@ def test_fast_tilize_tiny_tiles(
         test_config_kwargs=dict(
             test_name="sources/fast_tilize_test.cpp",
             formats=formats,
-            templates=[],
+            templates=[LOOP_FACTOR(1), REINIT_PER_ROW(False)],
             runtimes=[
                 INPUT_DIMENSIONS(
                     full_rt_dim=input_height,
@@ -115,7 +116,6 @@ def test_fast_tilize_tiny_tiles(
                     block_rt_dim=input_height,
                 ),
                 TILE_COUNT(tile_cnt_A),
-                LOOP_FACTOR(1),
                 NUM_FACES(num_faces),
             ],
             variant_stimuli=variant_stimuli,

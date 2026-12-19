@@ -154,7 +154,7 @@ while IFS= read -r FILE; do
         .github/workflows/llk-*.yaml|.github/workflows/build-quasar-perf.yml|.github/scripts/llk-*.sh|tests/pipeline_reorg/llk_unit_tests.yaml|tests/pipeline_reorg/llk_merge_gate_tests.yaml|tests/pipeline_reorg/llk_pr_gate_tests.yaml|tests/pipeline_reorg/llk_hardware_free_tests.yaml)
             LLK_CI_CHANGED=true
             ;;
-        tt_metal/**/*.@(h|hpp|inl|c|cpp|cc|py))
+        tt_metal/**/*.@(h|hpp|inl|c|cpp|cc|py|S|ld))
             TTMETALIUM_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;
@@ -170,6 +170,11 @@ while IFS= read -r FILE; do
             ANY_CODE_CHANGED=true
             ;;
         ttnn/**/*.@(h|hpp|inl|c|cpp|py))
+            TTNN_CHANGED=true
+            ANY_CODE_CHANGED=true
+            ;;
+        setup.py)
+            # Builds the ttnn wheel and decides which kernel sources/headers it ships; wheel tests compile against them.
             TTNN_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;

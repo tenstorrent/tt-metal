@@ -143,7 +143,7 @@ def rotate_activation_cpu(x: torch.Tensor, scale: float = None) -> torch.Tensor:
     Returns:
         Transformed tensor with same shape as input
     """
-    assert x.dtype == torch.bfloat16, "Input must be bfloat16"
+    assert x.dtype in (torch.bfloat16, torch.float32)
 
     hidden_size = x.size(-1)
 
@@ -167,8 +167,7 @@ def rotate_activation_cpu(x: torch.Tensor, scale: float = None) -> torch.Tensor:
     # Scale
     x_transformed = x_transformed * scale
 
-    # Reshape back and convert to bfloat16
-    x_transformed = x_transformed.reshape(original_shape).to(torch.bfloat16)
+    x_transformed = x_transformed.reshape(original_shape).to(x.dtype)
 
     return x_transformed
 

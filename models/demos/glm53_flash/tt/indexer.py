@@ -442,7 +442,8 @@ class TtDSAIndexer(LightweightModule):
         self.hifi2 = _compute(device, ttnn.MathFidelity.HiFi2, packer_l1_acc=True)
         self.fp32 = _compute(device)
         self.static_maintenance_calls = 0  # eager chunks that took the shape-static path (tests)
-        self.score_cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+        # 8 pools per matmul pass; pools_per_user is a multiple of 256, so the chunk always divides it.
+        self.score_cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=256)
         self._grid = device.compute_with_storage_grid_size()
         self._mesh_rows = tuple(device.shape)[0] if isinstance(device, ttnn.MeshDevice) else 1
         self._prefill_scorer: IndexScoreDecode | None = None

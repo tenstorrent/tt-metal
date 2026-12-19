@@ -27,7 +27,7 @@
 #include "impl/sub_device/sub_device_impl.hpp"
 #include "tt_metal/impl/allocator/l1_banking_allocator.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "distributed/mesh_trace.hpp"
 
 using MeshTraceId = tt::tt_metal::distributed::MeshTraceId;
