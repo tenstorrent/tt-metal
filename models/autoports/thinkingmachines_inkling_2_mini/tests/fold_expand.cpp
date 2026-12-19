@@ -34,8 +34,9 @@ void kernel_main() {
                 }
             }
         }
-        ticks[10 + rep] = wrong;
+        ticks[16 + rep] = wrong;
     }
+    ticks[25] = 9 * 72 * 4 * 8 * 16;
     log.push_back(1);
 #endif
 }
@@ -46,8 +47,12 @@ void kernel_main() {
 void kernel_main() {
     DataflowBuffer log(29);
     log.wait_front(1);
-    const auto dst = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(0));
-    noc_async_write(log.get_read_ptr(), dst.get_noc_addr(0), 4096);
+    constexpr auto timing = TensorAccessorArgs<0>();
+    constexpr auto counts = TensorAccessorArgs<timing.next_compile_time_args_offset()>();
+    const auto dst = TensorAccessor(timing, get_arg_val<uint32_t>(0));
+    const auto results = TensorAccessor(counts, get_arg_val<uint32_t>(1));
+    noc_async_write(log.get_read_ptr(), dst.get_noc_addr(0), 64);
+    noc_async_write(log.get_read_ptr() + 64, results.get_noc_addr(0), 64);
     noc_async_write_barrier();
     log.pop_front(1);
 }

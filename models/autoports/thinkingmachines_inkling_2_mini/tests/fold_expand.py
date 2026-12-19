@@ -10,9 +10,12 @@ from ..tt.layer import buffer, kernel, workers
 
 
 def measure(mesh):
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1024]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-    )
+    out, counts = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for _ in range(2)
+    ]
     coords, cores = workers(1)
     file = "../../tests/fold_expand.cpp"
     compute = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_approx_mode=False)
@@ -20,14 +23,25 @@ def measure(mesh):
     for mode in ("ORIGINAL", "LOOP", "GATHER"):
         spec = ttnn.ProgramDescriptor(
             kernels=[
-                kernel(file, cores, [out], ttnn.WriterConfigDescriptor(), [(coords[0], [out.buffer_address()])]),
+                kernel(
+                    file,
+                    cores,
+                    [out, counts],
+                    ttnn.WriterConfigDescriptor(),
+                    [(coords[0], [out.buffer_address(), counts.buffer_address()])],
+                ),
                 kernel(file, cores, [], compute, defines=[("INK_EXPAND_" + mode, "1")]),
             ],
             cbs=[buffer(cores, cb, ttnn.bfloat16, 72) for cb in (0, 2)] + [buffer(cores, 29, ttnn.float32, 1)],
             semaphores=[],
         )
-        ttnn.generic_op([out], spec)
-        copies = torch.stack([ttnn.to_torch(t).long().flatten()[:19] for t in ttnn.get_device_tensors(out)])
+        ttnn.generic_op([out, counts], spec)
+        stamps, checks = [
+            torch.stack([ttnn.to_torch(t).long().flatten() for t in ttnn.get_device_tensors(data)])
+            for data in (out, counts)
+        ]
+        assert checks[:, 9].eq(9 * 72 * 4 * 8 * 16).all()
+        copies = torch.cat((stamps[:, :10], checks[:, :9]), dim=1)
         assert copies.shape == (4, 19)
         cycles = copies[:, 2:10]
         print(

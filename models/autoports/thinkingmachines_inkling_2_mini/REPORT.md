@@ -1,4 +1,4 @@
-Current item: restore two-byte QKV weight pages and verify all 96 matrices | started 2026-12-19 00:43:28 UTC | next: rerun the all-rank and all-logit checks on signed QKV | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: return expansion clocks and comparison counts on distinct pages | started 2026-12-19 00:47:26 UTC | next: test complete tiled attention on folded projections | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2951,3 +2951,27 @@ Estimate .04 h CPU for the FP32 score derivative at (15,839), then .02 h for fix
 At f446f78709f (.0546 h) all 72 distributed comparisons and their instrumented replays matched. For the controlled 2048-row front, six-bit scaled leading terms at visits 18 and 23 took 7.330 and 7.467 ms vs 20.461 and 20.722 ms replicated. Per-rank peak relative errors 1.562 and 1.901 ppm (2.185 and 2.481 for ordinary BF16 pairs). Ordinary half pairs gave 3.105 and 3.607 ppm. This costs about .5 ms per controlled front beyond distributed BF16.
 
 5f403f527e6 (.0223 h) failed the all-rank routing check on the short prompt with 107960/222336 entries unequal. Traced this to the type of the signed projection matrices. All 96 rank-local matrices returned by the reference were FP32. Negating odd rows preserved this dtype and the resulting 4096-byte tile size instead of 2048. The device instructions read BF16. The values on all 24 layers are exactly representable as BF16 and must be stored that way. Add a payload check before every replacement upload and test both FP32 and BF16 sources, including rejection of a nonrepresentable coefficient. Estimate .025 h correction and .04 h for the same integrated check with strict identity tests intact. No arithmetic or floor change.
+
+#### Long history with four QKV lanes
+
+The second run at 326955009f8 measured .32940 / 4.81958 / 41.94907 s at 128, 4096, 32768. Among 1572864 prompt route sets, 271320 differed from FP32 across 31246 positions. At visits 5 through 47 every six, changed counts were 4, 366, 1298, 5743, 5397, 10077, 9439, 10063. On 436 positions the teacher scores were mean KL .010701, p95 .028412, 97.48% agreement. Per absolute bucket:
+
+| Predictions | N | Mean KL | p95 | Top-1 % |
+|---|---:|---:|---:|---:|
+| 32767 | 1 | .013574 | .013574 | 100 |
+| 32768–32895 | 128 | .030956 | .069720 | 92.97 |
+| 32896–33023 | 128 | .001119 | .004985 | 99.22 |
+| 33024–33151 | 127 | .003864 | .011296 | 100 |
+| 33152–33279 | 52 | .001066 | .004851 | 98.08 |
+
+For the first SWE mismatch (15,839), the FP32 gap between 65 and 110 was 1.99676 millionths. Gradient calculation took .0344 h. In a separate CPU sensitivity experiment on unchanged FP32 inputs, rounding only operands at the first 16 visits moved this gap by +.772, +.130, +.780, −1.363, +1.628 for Q, K, V, output and MLP. Overall positive, so operand rounding alone cannot explain the change. Scaled binary16 pairs reduce these predicted shifts to +.002, +.002, +.006, −.066, −.010. The CPU derivative test uses ten bits for both terms. A separate replay with stored TT stage outputs will quantify the local product errors.
+
+#### Scaled attention output
+
+Forecast .12 h development and .04 h hardware. Gated values are bounded by sqrt(128) because of RMS normalization, convex weighting with a sink, and sigmoid gating. Try a leading six-bit word at 2^11 and residual ten-bit word at 2^18, using the same regular matrix arithmetic as QKV. Across 24 layers the smallest nonzero output coefficient is 1.16e−10, max .76953125. Use 2^16 on WO, measure losses below the scaled normal cutoff and charge these to accuracy. Estimated overhead per head at B1 is eight vectors × ~20 extra instructions, plus two scales in the existing merge. Even at four cycles each this adds under .04 ms per step if it serializes across all visits. Keep off unless accuracy and speed warrant it.
+
+The scaled WO scan (.00089 CPU h) found 6 under-range coefficients out of 169869312. Largest magnitude removed 8.586e−10, relative weight norm error 4.919e−12. The exact split, storage and outer-scale CPU checks passed 4/4 after the page fix. The full rank scan on BF16 payloads passed 96/96. The scaled WO native builds passed for UNPACK, MATH, PACK of the decoder, wide QKV and wide output.
+
+At 0a1c1d43ddc (.0232 device h), the four extra tiled prefill options including the cross-boundary fix now pass every aligned, unaligned and single-position test through 1048575. At 32768 + 2048 they measured 55.869 ms global and 3.908 ms local vs 178.654 / 8.695 ms without scheduling. Also measured no effect of changing bit zero on normal E5M9 RHS words across all four chips, all 30720 signed finite normal prefixes, identity and dense inputs, ordinary and eight-plane products.
+
+The expansion probe d3f0c39c41f (.0021 device h before recovery) had one result tensor. The generic-op validator requires at least two tensors and stopped the run before any measurements. Return two independent pages for timings and mismatch counts, also checking the launch processed 331776 lanes per chip in each configuration. Keep all per-element checks. Estimate .02 h to update and .006 h to verify.
