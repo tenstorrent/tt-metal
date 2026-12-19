@@ -18,7 +18,7 @@ from statistics import NormalDist, mean
 from types import SimpleNamespace
 
 from ..eval.common import TASKS
-from ..tt.cache_size import BLOCK
+from ..tt.cache_size import BLOCK, same_trace
 from ..tt.prefix.cache import PrefixCache
 from .project_eval import prefill, recorded_tasks
 from .trajectory import overlap
@@ -236,6 +236,8 @@ class Replay:
         prompt_scale=1.0,
         output_scale=1.0,
         host_ms=2.0,
+        inline=False,
+        fit=None,
     ):
         if not tasks or not all(tasks):
             raise ValueError("Select at least one nonempty trajectory")
@@ -248,9 +250,12 @@ class Replay:
             raise ValueError("Invalid sensitivity factor")
         self.pool = Pool(users, tokens, slots, consumed)
         self.cost = {k: v for k, v in SUFFIX_MS.items() if k <= chunk and (intermediate or k != 1024)}
+        self.inline = inline
+        self.fit = fit
         self.prefill_scale = prefill_scale
         self.host = host_ms * 0.001
-        self.decode = [ms * 0.001 * decode_scale * (wide_scale if n > 8 else 1) for n, ms in enumerate(STEP_MS)]
+        self.scales = [decode_scale * (wide_scale if n > 8 else 1) for n in range(17)]
+        self.decode = [ms * 0.001 * self.scales[n] for n, ms in enumerate(STEP_MS)]
         self.chunk = chunk
         self.pulses, self.burst = interleave
         self.prefills = 0
@@ -315,18 +320,27 @@ class Replay:
         prompt_end = min(end, call.prompt)
         boundary = prompt_end // BLOCK * BLOCK
         cost = self.host
-        # The aligned snapshot and the remaining ragged tail are separate
-        # model passes. A preempted generated suffix uses B1 teacher replay.
-        for stop in (boundary, prompt_end):
+        # The checkpoint moves inside the scan only if the terminal
+        # row and whole pages share a trace. Never combine teacher replay.
+        inline = self.inline and end == prompt_end and same_trace(start, end, boundary, self.cost)
+        if inline:
+            self.stats["inline_passes"] += 1
+        for stop in (prompt_end,) if inline else (boundary, prompt_end):
             if start < stop:
-                cost += prefill(stop - start, start, self.cost) * self.prefill_scale
+                if self.fit is None:
+                    seconds = prefill(stop - start, start, self.cost)
+                else:
+                    size = next(n for n in self.cost if n >= stop - start)
+                    seconds = self.fit.trace(size, start)
+                cost += seconds * self.prefill_scale
                 self.stats["passes"] += 1
-                if stop == boundary:
-                    self.pool.save(call.job, stop)
+                if inline or stop == boundary:
+                    self.pool.save(call.job, boundary)
                 start = stop
         if start < end:
             self.stats["replayed"] += end - start
-            cost += (end - start) * self.decode[1] * 1.06
+            replay = self.decode[1] * 1.06 if self.fit is None else self.price(1, start)
+            cost += (end - start) * replay
         call.position = end
         return cost
 
@@ -389,6 +403,11 @@ class Replay:
     def growth(self, n):
         return sum(pages(c.position + n) - pages(c.position) for c in self.running.values())
 
+    def price(self, lanes, pos):
+        if self.fit is None:
+            return self.decode[lanes] * (1 + 0.05 * min(2, pos / 32768))
+        return self.fit.step(lanes, pos) * self.scales[lanes]
+
     def decode_step(self, limit=None, arrival=None):
         # vLLM FCFS preempts the last running decode on allocation
         # pressure. Allow the survivors to advance before readmission.
@@ -407,7 +426,7 @@ class Replay:
         lanes = len(self.running)
         n = min(c.output - c.emitted for c in self.running.values())
         pos = max(c.position for c in self.running.values())
-        dt = self.decode[lanes] * (1 + 0.05 * min(2, pos / 32768))
+        dt = self.price(lanes, pos)
         if limit is not None:
             n = min(n, limit)
         if arrival is not None:
@@ -537,6 +556,8 @@ def main():
     cli.add_argument("--prompt-scale", type=float, default=1)
     cli.add_argument("--output-scale", type=float, default=1)
     cli.add_argument("--host-ms", type=float, default=2, help="Extra host cost per scheduled prompt fragment")
+    cli.add_argument("--fit", type=Path, help="JSON from serving.fit_pool, trained on completed jobs")
+    cli.add_argument("--inline", action="store_true", help="Checkpoint a full page during the final trace")
     args = cli.parse_args()
     if args.check_turns:
         for path in args.jobs:
@@ -550,13 +571,23 @@ def main():
     common = {
         k: v for k, v in vars(args).items() if k not in ("jobs", "synthetic", "users", "tokens", "seeds", "check_turns")
     }
+    path = common.pop("fit")
+    fit = None
+    if path is not None:
+        from .fit_pool import Fit
+
+        info = json.loads(path.read_text())
+        if info["partial"]:
+            cli.error("Use completed jobs for a replay")
+        fit = Fit(**info["fit"])
     for users in args.users:
         for tokens in args.tokens:
-            samples = [Replay(tasks, users, tokens, seed=seed, **common).run() for seed in range(args.seeds)]
+            samples = [Replay(tasks, users, tokens, seed=seed, fit=fit, **common).run() for seed in range(args.seeds)]
             print(
                 json.dumps(
                     dict(
                         projected=True,
+                        fit=str(path) if fit is not None else None,
                         jobs=[job.name for job in args.jobs],
                         synthetic=args.synthetic,
                         tasks=100,

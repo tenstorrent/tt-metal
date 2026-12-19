@@ -1,4 +1,4 @@
-Current item: Bound a longer SWE conversation profile on 16 lanes | Started 2026-12-19T05:08:28Z | Next: Check selector and prefill L1 plus logits, then fit concurrency | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Fit dispatch costs for SWE concurrency and inline checkpoints | Started 2026-12-19T05:12:20Z | Next: Test 240K end positions and audit completed SWE100 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3632,3 +3632,9 @@ replies complete.
 The 240 Ki-token experimental geometry leaves 16384 positions before the TP scan switch. The B16 stripe grows from 8192 to 15360 keys (8 B each in CB43) and one page table grows from 16 to 30 KiB (CB37). Total extra 70 KiB vs the previous conversation geometry. Prefill TEMP grows at most 14 KiB. B1 uses replicated dual_group to preserve 64-stripe winner order. B16 retains lookup digits and uses regular histogram barriers. Expert scheduling remains both14 via a distinct, guarded --extended-route. The 128 Ki-token route and original memory checks remain in place. The physical KV charge is unchanged at 10,071,572,480 B per chip including output guards. CPU work to first queue 0.06 h, tests 315 + 7. Compare cold and warm with 1797653163.
 
 A separate FP32 stream requested at 05:11 for 245248 + 512 tokens (5 idle-priority threads, 16384-row chunks). Estimate 3.1 h after the 96 GiB headroom gate, from 1M costs with linear and quadratic terms. Preserve all tool masks. The final rows of a truncated 1M repository excerpt are masked tool output, so this shorter context uses its own full question suffix.
+
+#### 05:15 • Pricing the actual SWE workload
+
+Estimate 0.10 h CPU, spent 0.06 h including exploratory fit. serving.fit_pool estimates base step by active count, context slope by physical trace, and a base plus per-32K slope per prompt trace. Intervals covering queued nonterminal prefills include the next asynchronous submission minus its modeled decode. GPQA198 1797648519 supplies narrow counts. T128 rarely occurs alone. A free fit incorrectly estimated −27.55 ms/32K for this trace due to correlation with larger trace costs. Anchor T128 at 52.449 and 57.307 ms from 1797655240 instead. Validate against the last third before refitting on all dispatches. This is a projection of service work. Tool delays, changes to prompts, actual shorter tails and asynchronous queueing still affect realized speed.
+
+- Partial 1797655417 sample, held out 413.15 s decode (+0.846%) and 151.64 s prefill (+0.129%). With 910 final rows and 1978 passes across 1101 prompt fragments, 852 final rows would remove one T128 pass through inline checkpoints. Estimated maximum savings 49.64 s of 439.41 s in prompt passes before extra writes and shorter-tail expert savings. Refit on complete jobs for concurrency estimates. Replay keeps prompt checkpoint locations unchanged and rejects partial calibration files. Tests 317 + 7.

@@ -122,6 +122,39 @@ class TestProjectedPool(unittest.TestCase):
             self.assertTrue(all(0 < out <= 16384 and n + out <= 100000 for _, n, out in task))
             self.assertTrue(all(x[1] < y[1] for x, y in zip(task, task[1:])))
 
+    def test_inline_uses_identical_checkpoint_and_costs_one_less_trace(self):
+        from .fit_pool import Fit
+
+        tasks = [[(0, 127, 8), (0, 383, 2)]]
+        fit = Fit([10.0] * 16 + [1.0] * 5, [50.0, 100.0, 150.0, 200.0, 400.0] + [0.0] * 5)
+        a, b = [Replay(tasks, 1, 4096, count=1, fit=fit, inline=inline).run() for inline in (False, True)]
+        self.assertEqual((a["restored"], b["restored"]), (96, 96))
+        self.assertEqual((a["passes"], b["passes"], b["inline_passes"]), (4, 2, 2))
+        self.assertAlmostEqual(a["wall_s"] - b["wall_s"], 0.100)
+        c = Replay([[(0, 129, 2)]], 1, 4096, count=1, fit=fit, inline=True)
+        self.assertAlmostEqual(c.price(16, 65536), 0.012)
+        self.assertEqual(c.run()["passes"], 2)
+
+    def test_fit_respects_physical_buckets(self):
+        from .fit_pool import Fit, decode_row, pieces, prompt_row
+
+        self.assertEqual(list(pieces(32, 288)), [(512, 32)])
+        self.assertEqual(list(pieces(32, 193)), [(512, 32), (128, 192)])
+        self.assertEqual(list(pieces(32, 193, True)), [(512, 32)])
+        self.assertEqual(list(pieces(32, 161, True)), [(128, 32), (128, 160)])
+        fit = Fit([10.0] * 16 + [1.0, 2.0, 3.0, 4.0, 5.0], [50.0, 100.0, 150.0, 200.0, 400.0] + [5.0] * 5)
+        p = prompt_row([dict(starts=[0, 32768], ends=[4096, 32864])])
+        self.assertAlmostEqual(p @ fit.prompt, 455.0)
+        row = dict(active=11, bucket=16, context_max=98304)
+        self.assertAlmostEqual(decode_row(row) @ fit.decode, fit.step(11, 98304) * 1000)
+        for bad in [dict(bucket=8), dict(active=17), dict(active=0)]:
+            with self.assertRaises(ValueError):
+                decode_row(row | bad)
+        with self.assertRaises(ValueError):
+            Fit(fit.decode, [-1.0] * 10)
+        with self.assertRaises(ValueError):
+            prompt_row([dict(starts=[0], ends=[48], replayed_generated=8)])
+
     def test_reprice_intervals(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
