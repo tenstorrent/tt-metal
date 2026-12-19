@@ -211,6 +211,11 @@ class Boundary:
             else:
                 assert self.rows in (2048, 4096, 8192) and self.heartbeat_lead in (4, 8)
             assert self.heartbeat_lead % self.publish_rows == 0
+        if self.sync.x_stripes:
+            assert self.sync.x_stripes in (2, 3) and rows == 4096 and self.streaming
+            assert self.entry and self.exit and self.blocks and self.stateful_x and self.pair_entry
+            assert self.helper_down and self.panels and self.rowwise and n == 32 and self.depth == 16
+            assert self.local_x is not None and self.tiled is None and not self.wave128
         if self.defer_direct:
             # Give the TP senders a second panel. Shorten the entry lead
             # by one so that W1 n+8 still requires all helpers to have
@@ -249,6 +254,7 @@ class Boundary:
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
                 + ([("DSA_NEXT_ENTRY", "1")] if self.next_entry else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
+                + ([("NEMO_X_STRIPES", str(self.sync.x_stripes))] if self.sync.x_stripes else [])
                 + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
                 + ([("NEMO_ROLLING_ENTRY", "1")] if self.rotate_entry and rows > 2048 else [])
                 + ([("NEMO_SKIP_DIAGNOSTICS", "1")] if self.skip_diagnostics else [])

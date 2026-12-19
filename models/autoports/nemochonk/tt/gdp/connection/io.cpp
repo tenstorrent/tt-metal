@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../projection/sync.hpp"
 #include "../markers.hpp"
+#ifdef NEMO_X_STRIPES
+#include "../x_stripes.hpp"
+#endif
 #ifdef NEMO_MIX_BETWEEN
 #include "between.hpp"
 #endif
@@ -156,13 +159,28 @@ void kernel_main() {
             uint32_t dest = get_write_ptr(52) + (page % 16) * 6144 + (i / 16 % 2) * 1024 + (i % 16) * 32;
             for (uint32_t r = 0; r < 32; ++r) {
                 const uint32_t j = (r + first) % 32;
+#ifdef NEMO_X_STRIPES
+                static_assert(workers == 32);
+                // Visit one helper per iteration just as in the original
+                // loop, but gather each stripe from its own source group.
+                const uint32_t xy = get_arg_val<uint32_t>(8 + links + x_helper(j, page, 0));
+#else
                 const uint32_t xy = get_arg_val<uint32_t>(8 + links + (j + page * 8) % 32);
+#endif
                 auto dst = get_noc_addr(xy >> 16, xy & 65535, dest);
 #ifdef NEMO_STATEFUL_X
                 noc_async_write_one_packet_set_state(dst, 32);
 #endif
                 for (uint32_t k = 0; k < 3; ++k) {
+#ifdef NEMO_X_STRIPES
+                    // At 3072 bytes the middle tile straddles the
+                    // boundary between stripes at row 16.
+                    const uint32_t stripe = NEMO_X_STRIPES == 3 ? k : (k + i / 16 % 2) / 2;
+                    const uint32_t group = (j + 32 - 4 * stripe) % 32;
+                    const uint32_t src = get_read_ptr(10) + group * 192 + k * 64;
+#else
                     uint32_t src = get_read_ptr(10) + j * 192 + k * 64;
+#endif
 #ifdef NEMO_STATEFUL_X
                     noc_async_write_one_packet_with_state(src, dest + k * 2048);
                     noc_async_write_one_packet_with_state(src + 32, dest + k * 2048 + 512);

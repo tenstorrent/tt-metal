@@ -64,6 +64,7 @@ class Sync:
         self.w1_packets = False
         self.head_ready = False
         self.wave_heads = False
+        self.x_stripes = 0
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -274,6 +275,9 @@ class ProjectionPair:
         wave_w1 = (self.mode >> 64) & 3 if shadow and sync.streaming and rows == 4096 else 0
         wave_heads = bool(wave_w1 and self.mode & (1 << 71))
         wave_pull = (self.mode >> 69) & 3 if wave_w1 else 0
+        x_stripes = sync.x_stripes if wave_w1 else 0
+        if x_stripes:
+            assert x_stripes in (2, 3) and not wave_pull and helpers and len(helpers) == 32
         if wave_w1:
             assert dedicated and up_layout is not None and up_cols == 4 and len(layout.assignments) == 38
             assert sync.direct_groups == 5 and not sync.counters and sync.weight_cache
@@ -282,6 +286,9 @@ class ProjectionPair:
                 assert not self.mode & ((1 << 38) | (1 << 49) | (1 << 67))
             assert not sync.w1_packets and self.mode & 8192
             assert self.profile is None or self.profile.shape[0] == prefill_op.CADENCE_ROWS
+        preload_k2 = bool(wave_w1 and self.mode & (1 << 77))
+        if preload_k2:
+            assert wave_w1 == 3 and not wave_pull
         rolling_w1 = bool(wave_w1 and self.mode & (1 << 66))
         if rolling_w1:
             assert not wave_heads
@@ -352,7 +359,7 @@ class ProjectionPair:
                         ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
                     ],
                 ),
-                cb(grid, [2], 3 * block_m * chunk, BF16),
+                cb(grid, [2], (4 if preload_k2 else 3) * block_m * chunk, BF16),
                 cb(grid, [16], 2 * block_m * up_cols, BF16),
             ]
         elif dedicated:
@@ -536,6 +543,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
+                + ([("NEMO_WAVE_K2", "1")] if preload_k2 and name == "io" else [])
                 # Short W1 reuses the sliced activation reader in io.cpp.
                 + ([("NEMO_ORDERED_K", "1")] if ordered and not (sliced and name == "io") else [])
                 + (
@@ -545,6 +553,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
                 + ([("NEMO_WAVE_PULL_X", "1")] if wave_pull else [])
+                + ([("NEMO_X_STRIPES", str(x_stripes))] if x_stripes and name == "io" else [])
                 + ([("NEMO_WAVE_HEAD", "1")] if wave_heads and name == "io" else [])
                 + ([("NEMO_ROLLING_W1", "38")] if rolling_w1 and name == "io" else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
@@ -908,6 +917,13 @@ class ProjectionPair:
                         if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64):
                             edge.mix_between = bool(self.mode & (1 << 67))
                             edge.defer_direct = bool(self.mode & (1 << 68))
+                            # Split every 6144-byte normalized X run across
+                            # two or three helpers. Only the two DM kernels
+                            # need to know the resulting placement in CB52.
+                            stripes = (self.mode >> 75) & 3
+                            if stripes:
+                                assert stripes != 3 and up_layout and self.mode & 131072
+                                sync.x_stripes = stripes + 1
                         if rows in (2048, 4096, 8192) and (self.tp_plan != "control" or self.tp_profile):
                             pull, edge.publish_rows, edge.local_w2, edge.heartbeat_lead = self.tp_plans[self.tp_plan]
                             edge.pull_rows = pull or edge.pull_rows

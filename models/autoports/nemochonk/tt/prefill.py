@@ -70,6 +70,19 @@ class Prefill:
         "wave64_compact": 108,
         "wave64_gate": 236,
         "wave64_raw_gate": 364,
+        # Keep the original W1 reader. Values here encode extra mode
+        # bits above 65. Compact also selects ordered scan bits 58/59.
+        "wave64_x16": 512,
+        "wave64_x24": 1024,
+        "wave64_local_compact": 64,
+        "wave64_local_compact_x16": 576,
+        "wave64_local_compact_x24": 1088,
+        "wave64_lag_compact": 68,
+        "wave64_lag_compact_x16": 580,
+        "wave64_lag_compact_x24": 1092,
+        "wave64_lag_compact_k2": 2116,
+        "wave64_lag_compact_k2_x16": 2628,
+        "wave64_lag_compact_k2_x24": 3140,
     }
 
     def __init__(self, model, cache, sizes=None):

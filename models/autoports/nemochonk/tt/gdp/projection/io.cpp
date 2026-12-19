@@ -2,6 +2,9 @@
 #include "sync.hpp"
 #include "cache.hpp"
 #include "../markers.hpp"
+#ifdef NEMO_X_STRIPES
+#include "../x_stripes.hpp"
+#endif
 #ifdef NEMO_LOCAL_W2
 #include "../connection/local_w2.hpp"
 #endif
@@ -496,6 +499,12 @@ void kernel_main() {
                 // On resident readers the weight RISC can stream the
                 // next panel independently of output and notification.
                 const uint32_t limit = pull_x ? 0 : 8 + NEMO_WAVE_W1;
+#elif defined(NEMO_WAVE_K2)
+                // A fourth slot keeps the last live slice and up to
+                // three from the next wave. Entry readiness is checked
+                // before every future read, including the third.
+                static_assert(NEMO_WAVE_W1 == 2);
+                constexpr uint32_t limit = 11;
 #else
                 constexpr uint32_t limit = 8 + NEMO_WAVE_W1;
 #endif
@@ -520,6 +529,24 @@ void kernel_main() {
 #ifndef NEMO_ORDERED_K
                     cb_reserve_back(2, 3 * slices);
 #endif
+#ifdef NEMO_X_STRIPES
+                    static_assert(slices == 8 && first == 0 && stop == 1);
+                    // Reassemble the original CB2 directly. Each packet
+                    // in this burst touches a different helper.
+                    for (uint32_t r = 0; r < slices * NEMO_X_STRIPES; ++r) {
+                        const uint32_t i = (index + r) % (slices * NEMO_X_STRIPES);
+                        const uint32_t line = i / NEMO_X_STRIPES;
+                        const uint32_t stripe = i % NEMO_X_STRIPES;
+                        const uint32_t page = row / 32 + line / 4;
+                        const uint32_t helper = x_helper(block * 4 + line % 4, page, stripe);
+                        const uint32_t xy = get_arg_val<uint32_t>(7 + helper);
+                        const uint32_t src = get_write_ptr(52) + (page % 16) * 6144 + stripe * x_stripe_bytes;
+                        noc_async_read(
+                            get_noc_addr(xy >> 16, xy & 65535, src),
+                            get_write_ptr(2) + i * x_stripe_bytes,
+                            x_stripe_bytes);
+                    }
+#else
                     for (uint32_t r = 0; r < slices; ++r) {
                         uint32_t i = (index + r) % slices;
                         uint32_t page = row / 32 + i / 4;
@@ -537,6 +564,7 @@ void kernel_main() {
 #endif
                         noc_async_read(addr, get_write_ptr(2) + dst * 6144, 6144);
                     }
+#endif
 #ifndef NEMO_ORDERED_K
                     noc_async_read_barrier();
                     cb_push_back(2, 3 * slices);
