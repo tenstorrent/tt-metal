@@ -429,9 +429,9 @@ void kernel_main() {
                 cb_x0_r.push_back(1); cb_x0_i.push_back(1);
                 cb_x1_r.push_back(1); cb_x1_i.push_back(1);
 
-                // Wait on 2 Y_OUT slots and gather back.
-                cb_y_r.wait_front(2);
-                cb_y_i.wait_front(2);
+                // Wait on a 4-slot Y_OUT group (compute fills slots 0 and 1) and gather back.
+                cb_y_r.wait_front(4);
+                cb_y_i.wait_front(4);
                 const uint32_t y_r_l1 = cb_y_r.get_read_ptr();
                 const uint32_t y_i_l1 = cb_y_i.get_read_ptr();
                 async_local_memcpy(noc, y_r_l1 + 0u * kTileBytes, state_r_l1 + t_even * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
@@ -439,8 +439,8 @@ void kernel_main() {
                 async_local_memcpy(noc, y_r_l1 + 1u * kTileBytes, state_r_l1 + t_odd  * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
                 async_local_memcpy(noc, y_i_l1 + 1u * kTileBytes, state_i_l1 + t_odd  * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
                 noc.async_write_barrier();
-                cb_y_r.pop_front(2);
-                cb_y_i.pop_front(2);
+                cb_y_r.pop_front(4);
+                cb_y_i.pop_front(4);
             }
         }
 
