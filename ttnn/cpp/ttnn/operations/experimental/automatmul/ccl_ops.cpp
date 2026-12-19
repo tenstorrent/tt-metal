@@ -1098,8 +1098,9 @@ Tensor all_gather_matmul(
                                     std::to_string(prim::kMaxOutChunks) + ", no persistent output)");
     }
     // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
-    // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
-    // (debug hook SWIGLU_BIAS=0: refused, A / B)
+    // the gate / up fold): the 2D program fuses the bias before the fold, on the split path (matmul_io) and (F22b) in
+    // the fused AG's 2D program, the path priced as any other (the split path alone was 0.99-1.04 x tt at S 2048 on the
+    // Galaxy, 295601: its gather is not overlapped). Debug hook SWIGLU_BIAS=0: refused (A / B)
     const bool pair_bias = pair && o.bias.has_value() && prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (o.bias) {
         if (pair && !pair_bias) {
@@ -1135,12 +1136,15 @@ Tensor all_gather_matmul(
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
-    if (pair_bias && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: a bias with SwiGLU runs the split path only");
-    }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
     }
+    // GCL4 (C1, AG): x not DRAM interleaved (L1 interleaved, L1 / DRAM sharded: tt-metal's fused AG takes each, GCL4's
+    // probes) with a weight read in place: tt-metal's all_gather reads x where it is (natural K order) into G, then
+    // automatmul's matmul (was: one to_memory_config copy of x to DRAM before automatmul's gather). A forced fused path,
+    // a prepared (K-permuted) weight, or the debug hook CCL_XCONV=1 keep that copy
+    const bool xn = !x32 && !x_is_dram(x) && w.natural && !(path && *path == "fused") &&
+                    prim::debug::get_or("CCL_XCONV", "") != "1";
     const uint32_t gw = ring.n * w.Ktl * 32;  // the gathered width
     if (o.gather_buffer) {
         check_gbuf(*o.gather_buffer, S, gw, x.dtype());
@@ -1201,7 +1205,7 @@ Tensor all_gather_matmul(
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
         std::optional<ccl::AgPrice> priced;  // GCL6: the choice's price, reused by plan_fused_ag (priced once)
-        if (x32 || pair_bias) {  // (GCL4: an L1 weight is priced as any other: the fused AG reads it in place)
+        if (x32 || xn) {  // (GCL4: an L1 weight and F22b's SwiGLU bias are priced as any other call)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
@@ -1218,11 +1222,12 @@ Tensor all_gather_matmul(
             ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv,
                                          priced ? &*priced : nullptr);
         } else {
-            ent->program = x32 ? "tt_all_gather" : "AllGather";
+            ent->program = x32 || xn ? "tt_all_gather" : "AllGather";
         }
         w.calls[key] = ent;
     }
-    const Tensor xd = x_dram(x);  // FIX-1: the kernels read DRAM interleaved pages (a copy is freed after the launch)
+    // FIX-1: the kernels read DRAM interleaved pages (a copy is freed after the launch); GCL4 C1: x itself for xn
+    const Tensor xd = xn ? x : x_dram(x);
     struct Free {
         const Tensor& t;
         bool own;
@@ -1231,7 +1236,7 @@ Tensor all_gather_matmul(
                 const_cast<Tensor&>(t).deallocate(true);
             }
         }
-    } free_xd{xd, !x_is_dram(x)};
+    } free_xd{xd, !x_is_dram(x) && !xn};
     const auto user_out = out_view(o, S, outN, odt_t);
     // GCL4 (C8): output chunks the program did not write itself: one ttnn.slice each (recorded in last_info io)
     auto slice_chunks = [&](Tensor y) -> Tensor {
@@ -1342,7 +1347,7 @@ Tensor all_gather_matmul(
     }
     Tensor G;
     bool own_g = false;
-    if (x32) {
+    if (x32 || xn) {
         G = ttnn::all_gather(xd, 3, ring.axis, ttnn::DRAM_MEMORY_CONFIG, g_user);
         own_g = !g_user.has_value();
     } else {
@@ -1390,6 +1395,9 @@ Tensor all_gather_matmul(
                          kernel_dir, true, std::nullopt, std::nullopt, tern);  // (GCL5: the addcmul, C9)
     if (own_g) {
         G.deallocate(true);
+    }
+    if (xn) {  // GCL4 (C1, AG): recorded on the weight's last call (after the matmul's own record)
+        add_io(L, "ag x " + x_sig(x) + ": gathered in place by ttnn.all_gather (no copy), then the matmul");
     }
     if (o.output) {
         return *o.output;
