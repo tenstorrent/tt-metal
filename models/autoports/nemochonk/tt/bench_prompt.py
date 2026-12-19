@@ -429,7 +429,7 @@ def main():
         "--compare-short",
         nargs="?",
         const="all",
-        choices=("all", "channels", "panels", "active", "delivery"),
+        choices=("all", "channels", "panels", "active", "delivery", "scores"),
         help="Compare T128 planner, W1 lag, PACK and response channels",
     )
     p.add_argument("--compare-medium", action="store_true", help="Compare T1024 or T2048 split expert programs")

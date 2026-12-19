@@ -314,6 +314,7 @@ class Prompt:
         self.short_list = self.short_tilize = self.short_faces = 0
         self.short_split_gate = False
         self.route_l1 = False
+        self.score_l1 = 0
         self.weight_noc1 = ()
         self.short_route = self.short_sparse = self.short_activation = self.short_dot = 0
         if rows == 128 and self.short_reads:
@@ -345,6 +346,7 @@ class Prompt:
                 "active_rows",
                 "dot_rows",
                 "route_l1",
+                "score_l1",
                 "weight_noc1",
             }
             if "channel" in self.short_reads:
@@ -385,6 +387,9 @@ class Prompt:
             self.short_dot = self.short_reads.get("dot_rows", 0)
             self.route_l1 = self.short_reads.get("route_l1", False)
             self.weight_noc1 = self.short_reads.get("weight_noc1", ())
+            self.score_l1 = self.short_reads.get("score_l1", 0)
+            if self.score_l1:
+                assert self.score_l1 in (1, 2) and self.route_l1 and self.l1
             if self.route_l1 or self.weight_noc1:
                 assert self.short_route == 5 and self.short_sparse == 3
                 assert self.short_activation == 2 and self.short_dot == 3
@@ -1034,7 +1039,10 @@ class Prompt:
                 ks[0].defines = [*ks[0].defines, ("NEMO_SHORT_ROUTE", str(self.short_route))]
                 if self.route_l1:
                     ks[0].defines = [*ks[0].defines, ("NEMO_ROUTE_L1", "1")]
-                space.append(raw(grid, 22, 4224))
+                if self.score_l1:
+                    ks[0].defines = [*ks[0].defines, ("NEMO_SCORE_L1", str(self.score_l1))]
+                else:
+                    space.append(raw(grid, 22, 4224))
             if self.stage_shared:
                 space.extend([cb(grid, [25], 12, BF16), cb(grid, [27], 96, BF16)])
             if self.feed:

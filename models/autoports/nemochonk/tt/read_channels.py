@@ -164,6 +164,21 @@ def short_delivery():
     }
 
 
+def short_scores():
+    """Gate score delivery with 56/56/16 or four 32-row planner batches."""
+    controls = short_delivery()
+    return {
+        f"{name}-{when}": dict(controls[key], score_l1=mode)
+        for name, key in (
+            ("scores", "local-routes"),
+            ("split", "local-split"),
+            ("gate", "local-gate"),
+            ("edge", "local-edge"),
+        )
+        for when, mode in (("rows56", 1), ("rows32", 2))
+    }
+
+
 def active_schedules():
     active = short_active()
     return {

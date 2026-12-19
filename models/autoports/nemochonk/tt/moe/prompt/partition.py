@@ -190,6 +190,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             plan_flags.append(("NEMO_SHORT_ROUTE", str(full.short_route)))
         if full.route_l1:
             plan_flags.append(("NEMO_ROUTE_L1", "1"))
+        if full.score_l1:
+            plan_flags.append(("NEMO_SCORE_L1", str(full.score_l1)))
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -214,10 +216,17 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         raw(plan, 22, 128 * (full.route_rows if rows == 8192 else rows) + 2048),
         raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels or rows == 8192 else 8) * 16),
     ]
+    if full and full.score_l1:
+        # Use a common CB22 base on all 72 selectors and the planner.
+        # The planner keeps 128 rows and a table. Each selector needs
+        # two private 4224-byte rows. CB20 stays aligned on all peers.
+        assert full.route_l1 and rows == 128 and lane_plan == 3 and not bonus
+        cbs[2] = raw(grid.merge(ranges(full.spares)), 22, rows * 128 + 2048)
+        cbs.insert(0, cbs.pop(2))
     if lane_plan and full.lane_reuse:
         cbs.append(raw(workers, 31, 8192))
     if full:
-        if not large:
+        if not large and not full.score_l1:
             cbs.append(raw(workers, 22, 4224))
         # Short projection consumers need only two 24-tile stripes.
         # The tilers hold four six-tile rows and W1 has twelve outputs.

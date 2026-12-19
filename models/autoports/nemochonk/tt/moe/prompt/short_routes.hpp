@@ -27,7 +27,12 @@ inline void select(uint32_t index, uint32_t planner, uint32_t scratch) {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
     noc_semaphore_wait_min(ready, wave == 1 ? 16u * route_slice::prefix(1) : 16u);
     const uint32_t row = 56 * wave + index;
+#ifdef NEMO_SCORE_L1
+    // The selector mirrors its immutable row for the diagnostic comparison.
+    noc_async_write(scratch + 2048, scores.get_noc_addr(row), 2048);
+#else
     noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
+#endif
     noc_async_read_barrier();
     select_experts(scratch);
     noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
@@ -35,7 +40,12 @@ inline void select(uint32_t index, uint32_t planner, uint32_t scratch) {
     route_slice::deliver(planner, row, scratch + 4096);
 #endif
     noc_async_write_barrier();
+#if NEMO_SCORE_L1 == 2
+    noc_semaphore_inc(
+        get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8)), 1u << route_slice::shift(row / 32));
+#else
     noc_semaphore_inc(get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8)), 1u << route_slice::shift(wave));
+#endif
     noc_async_atomic_barrier();
 }
 }  // namespace short_routes

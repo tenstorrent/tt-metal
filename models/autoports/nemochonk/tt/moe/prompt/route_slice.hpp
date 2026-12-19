@@ -46,4 +46,14 @@ inline void deliver(uint32_t planner, uint32_t row, uint32_t src) {
     noc_async_write_one_packet(src, get_noc_addr(planner >> 16, planner & 65535, *base + row * 128), 128);
 }
 #endif
+#ifdef NEMO_SCORE_L1
+// Projection arguments put the 16 tilers first, the 16 gate workers
+// second, then all W2 and shortcut owners. The 56 selectors use W1
+// bank order followed by W2. Rows 56..111 use a second scratch row.
+constexpr uint32_t score_peer(uint32_t row) {
+    const auto owner = row >= 56 ? row - 56 : row;
+    return owner < 32 ? (owner / 4) * 2 + owner % 2 + (owner % 4 < 2 ? 16 : 0) : owner;
+}
+inline uint32_t score_base(uint32_t row) { return get_write_ptr(22) + (row >= 56 && row < 112 ? 4224 : 0); }
+#endif
 }  // namespace route_slice

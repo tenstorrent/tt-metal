@@ -859,6 +859,17 @@ void run() {
                 }
 #endif
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
+#ifdef NEMO_SCORE_L1
+                    if constexpr (role == 24) {
+                        static_assert(
+                            batch == 128 && blocks == 1 && (role != 24 || half == 64) && shared_workers == 16);
+                        const auto row = output_row + r;
+                        const auto xy = arg(tilers + route_slice::score_peer(row));
+                        const auto base = route_slice::score_base(row) + 2048 + index * 128;
+                        noc_async_write_one_packet(tile + r * 128, get_noc_addr(xy >> 16, xy & 65535, base), 128);
+                        continue;
+                    }
+#endif
                     auto dst = y.get_noc_addr(output_row + r) + (index * cols + c) * 2 * half;
 #ifdef NEMO_FAST_PROMPT_PROJECTION
                     noc_async_write_one_packet(tile + r * 2 * half * packed, dst, 2 * half * packed);
@@ -902,6 +913,17 @@ void run() {
 #endif
 #ifdef NEMO_GATE_PANELS
             if constexpr (role == 24) {
+#if NEMO_SCORE_L1 == 2
+                // Release the 32 exact recipients of this tile. A second
+                // selector still waits for both increments on its core.
+                for (uint32_t r = 0; r < 32; ++r) {
+                    const auto row = start + r;
+                    const auto xy = arg(tilers + route_slice::score_peer(row));
+                    const auto amount = row >= 112 ? 1u : 1u << route_slice::shift(row / 56);
+                    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(4)), amount);
+                }
+                noc_async_atomic_barrier();
+#else
                 // Release each newly complete slice. A partial final tile
                 // may cross one boundary and finish a second short slice.
                 constexpr uint32_t n = route_slice::release;
@@ -926,6 +948,7 @@ void run() {
 #endif
                     signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
                 }
+#endif
             }
 #endif
 #ifdef NEMO_EXPAND_ROWS

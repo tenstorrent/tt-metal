@@ -74,7 +74,9 @@ void kernel_main() {
 #elif defined(NEMO_LANE_PLAN)
     lane_plan::Cursor local;
 #endif
-#ifdef NEMO_STREAM_PLAN
+#if NEMO_SCORE_L1 == 2
+    constexpr uint32_t chunk = 32;
+#elif defined(NEMO_STREAM_PLAN)
     constexpr uint32_t chunk = route_slice::release;
 #else
     constexpr uint32_t chunk = rows;
@@ -86,7 +88,10 @@ void kernel_main() {
 #ifdef NEMO_STREAM_PLAN
         const uint32_t batch = base / chunk;
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + batch / route_slice::slots));
-#ifdef NEMO_SHORT_ROUTE
+#if NEMO_SCORE_L1 == 2
+        static_assert(rows == 128 && chunk == 32 && route_slice::slots == 4);
+        noc_semaphore_wait_min(ready, 32 * route_slice::prefix(batch));
+#elif defined(NEMO_SHORT_ROUTE)
         static_assert(rows == 128 && chunk == 56 && NEMO_PLAN_WORKERS == 56);
         // The packed third byte counts only the 16 additional selectors.
         const uint32_t final_adjust = batch == 2 ? 40u << route_slice::shift(2) : 0;

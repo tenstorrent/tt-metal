@@ -174,11 +174,17 @@ void kernel_main() {
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
 #if NEMO_SHORT_ROUTE >= 2
-    // Keep CB22 private to the first selector. CB0 has yet to receive
-    // any expert inputs and this temporary use advances no CB pointers.
+    // With direct scores the two selectors have private CB22 regions.
+    // Otherwise the second selector can borrow CB0 before it receives
+    // any expert inputs. Neither selector advances the CB pointers.
     static_assert(rows == 128 && NEMO_SHORT_LIST == 2 && lead == 8 && ring > lead);
     static_assert(65536 + rows * 64 <= tile_bytes && 2 * k * bytes >= 4224);
+#ifdef NEMO_SCORE_L1
+    const auto index = get_arg_val<uint32_t>(17);
+    short_routes::select<1, 5, 19>(index, planner, route_slice::score_base(56 + index));
+#else
     short_routes::select<1, 5, 19>(get_arg_val<uint32_t>(17), planner, get_write_ptr(0));
+#endif
 #endif
 #ifdef NEMO_SHORT_FACES
     // This worker just drained the final stores to its own 64-byte

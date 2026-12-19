@@ -47,7 +47,12 @@ void route_rows() {
 #else
     for (uint32_t row = first; row < rows; row += 56) {
 #endif
-            noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
+#ifdef NEMO_SCORE_L1
+            // The selector mirrors its immutable row for the diagnostic comparison.
+            noc_async_write(scratch + 2048, scores.get_noc_addr(row), 2048);
+#else
+        noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
+#endif
             noc_async_read_barrier();
             select_experts(scratch);
             noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
@@ -57,7 +62,11 @@ void route_rows() {
             noc_async_write_barrier();
         }
 #ifdef NEMO_STREAM_PLAN
+#if NEMO_SCORE_L1 == 2
+        const uint32_t batch = first / 32;
+#else
         const uint32_t batch = base / chunk;
+#endif
         noc_semaphore_inc(
             get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8 + batch / route_slice::slots)),
             1u << route_slice::shift(batch));

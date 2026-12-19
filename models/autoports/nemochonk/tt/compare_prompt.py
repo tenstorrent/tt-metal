@@ -149,6 +149,16 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
         variants = short_schedules()
+        if short == "scores":
+            from .read_channels import short_delivery, short_scores
+
+            control = short_delivery()["local-routes"]
+            variants = {
+                "dot-five-all": variants["dot-five-all"],
+                "local-routes": control,
+                **short_scores(),
+                "local_repeat": control.copy(),
+            }
         if short == "delivery":
             from .read_channels import short_delivery
 

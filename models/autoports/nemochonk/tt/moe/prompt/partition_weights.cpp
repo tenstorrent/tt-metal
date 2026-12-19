@@ -68,8 +68,10 @@ void kernel_main() {
     const auto phase = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     noc_semaphore_wait_min(phase, 1);  // local projection complete
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
-    // The planner could not publish this prefix until every first-wave
-    // selector had retired its CB22 stores, even on a split gate.
+    // The local first selector has retired its CB22 row before this
+    // RISC reaches the preview. On a split gate the other RISC sets
+    // phase one only after its own first selection. The second selector
+    // uses CB0 or the upper CB22 row, disjoint from this 32-byte read.
     const auto planner = get_arg_val<uint32_t>(12);
     const auto address = get_write_ptr(20) + 2 * (lane * lane_plan::words + lane_plan::preview);
     noc_async_read_one_packet(get_noc_addr(planner >> 16, planner & 65535, address), get_write_ptr(22), 32);
