@@ -57,7 +57,8 @@ def main():
             t[:, : SB // blk] = t2[i][:, : SB // blk]
             shared.append(t)
         tok = ids[:P].reshape(1, -1)
-        bad = torch.flip(tok, [1])
+        g = torch.Generator().manual_seed(0)
+        bad = torch.randint(300, 200000, (1, P), generator=g)  # another (random) text
         pre = dict(kv_cache=cache, sampling_params=None)
 
         def run(rows):  # rows: [(tokens, start, end, slot, tables)]
@@ -72,7 +73,8 @@ def main():
 
         def kl(a, b):
             k = acc.kl_top1(a, b)
-            return f"KL {k[0].item():.5f} top1 {bool(k[1].item())}"
+            d = (a.float() - b.float()).abs().max().item()
+            return f"KL {k[0].item():.5f} top1 {bool(k[1].item())} max|dlogit| {d:.3f}"
 
         full = run([(tok, 0, P, 2, t2)])[:, 0]
         b_good = run([(tok, SB, P, 3, shared)])[:, 0]
