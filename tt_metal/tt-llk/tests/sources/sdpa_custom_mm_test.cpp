@@ -233,6 +233,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        // FPU_SFPU keeps whatever Value and Max the previous kernel on the core left; restore the reset state.
+        t6_semaphore_init(semaphore::FPU_SFPU, 0 /* min_value */, semaphore::SEMAPHORE_MAX_VALUE /* max_value */);
 
         if constexpr (SDPA_PRESERVE_SRC_ZERO_FLAG)
         {
