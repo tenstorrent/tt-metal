@@ -2168,3 +2168,12 @@ rebase .064 h vs .13–.27, previous scratch .08 h vs .26–.39.
 488 controls, 24 candidate descriptors, 24 timing parser cases,
 12 negative checks. ASan/UBSan 38 workers × 3 depths × 3 arrival
 patterns. Estimate .012 h device to compare lead8 + M2.
+
+01:06 UTC. 1797642289 b1333cca35 58 s, 117 KiB ring with
+reuse_mixed. Margin 65920 B (+26624 exactly), all 1920 teacher
+rows identical with concurrent users. Direct expansion bypasses
+the routed scratch read by the diagnostic check. Keep a diagnostic
+mirror of the consumed CB14 rows on the isolated validation run
+only, then poison the output and check traced equality with no
+mirror for timing. 12 descriptor checks and 4 × 256 ASan/UBSan
+rows. Estimated .04 h extra, actual .02 h.

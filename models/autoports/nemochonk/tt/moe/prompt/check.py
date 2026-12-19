@@ -50,7 +50,10 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     lines = 128 if Prompt.profile_stalls else 64
     timeline = allocate(mesh, 8, lines * 64) if profile else None
     prompt = Prompt(layer, b, old, res, out, n)
-    op, view = prompt.bind(timeline)
+    if prompt.expanded_l1:
+        op, view = prompt.bind(capture_routed=True)
+    else:
+        op, view = prompt.bind(timeline)
     # Seed inactive rows on every rank and check that the program leaves them alone.
     rt = Runtime(mesh, sampler=False)
     for t in view.values():
@@ -147,6 +150,11 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         if key == "output":
             old_out = pred
     assert good
+    if prompt.expanded_l1:
+        # Time the production path without the routed-output mirror.
+        # Clear the validated result before testing traced output equality.
+        rt.put(out, torch.full(tuple(out.shape), -1.125, dtype=torch.bfloat16))
+        op, _ = prompt.bind(timeline)
     us = traced_us(mesh, op, group=2)
     if profile:
         ticks = torch.stack(

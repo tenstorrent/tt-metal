@@ -241,7 +241,7 @@ void kernel_main() {
 #else
     auto normed = TensorAccessor(a, get_arg_val<uint32_t>(12), 2048);
 #endif
-#ifndef NEMO_EXPANDED_L1
+#if !defined(NEMO_EXPANDED_L1) || defined(NEMO_CAPTURE_ROUTED)
     auto routed = TensorAccessor(a, get_arg_val<uint32_t>(13), 6144);
 #endif
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);
@@ -384,6 +384,12 @@ void kernel_main() {
             // stripe in this half. No producer can enter the next panel
             // until all helpers complete this combine and normalize again.
             static_assert(panel == 128 && release == 64 && rows == 4096);
+#ifdef NEMO_CAPTURE_ROUTED
+            // Preserve the checked intermediate from the actual CB14
+            // input to combine. The timed program omits this copy.
+            noc_async_write(get_write_ptr(14), routed.get_noc_addr(row), 6144);
+            noc_async_write_barrier();
+#endif
 #else
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
 #endif

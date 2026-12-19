@@ -724,7 +724,10 @@ class Prompt:
         cbs.append(cb(senders, [15], max(16, burst * 8), BF16))
         return ks, cbs
 
-    def bind(self, timeline=None):
+    def bind(self, timeline=None, *, capture_routed=False):
+        if capture_routed:
+            assert self.expanded_l1 and timeline is None
+
         def role(k):
             name = Path(k.kernel_source).name
             return {
@@ -795,6 +798,8 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_NORM_L1", str(self.norm_l1))]
                         if self.expanded_l1 and role(k) != "shared_compute.cpp":
                             k.defines = [*k.defines, ("NEMO_EXPANDED_L1", "1")]
+                            if capture_routed and role(k) == "wide_io.cpp":
+                                k.defines = [*k.defines, ("NEMO_CAPTURE_ROUTED", "1")]
         if self.w2_quarters:
             assert self.rows in (2048, 4096, 8192) and self.stream_tail and self.panels
             assert self.stage_shared and self.packed_shared and not self.split_shared
