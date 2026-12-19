@@ -467,10 +467,12 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 - Prefill long chunks: all-reduces ~20% of a 4096 chunk; the fused matmul + reduce-scatter gave nothing in the model
   and the all-gather matmul gathers only K, so a sequence-parallel layout needs a row-gathering all-gather matmul:
   ~6-10 h, expected up to -15%. GeGLU at 0.68 of its FPU floor (2.35 vs 1.59 ms per layer at 4096): ~3 h, uncertain.
-- Decode b16 (0.77-0.81 of floor): P4's reader stalls 37-44 µs per layer on a full ring during the exchange waits
-  (a deeper ring does not fit next to the server's L1); ~3-4 h for an outside buffer, expected up to -1 ms.
-  Two-link all-reduce in P4 is written (`GEMMA4_P4_2LINK`, off) but not yet measured: ~0.5 h, expected -0.2 ms at b16.
-  The stock KV update at B=16 (0.63 ms per step; the P2-fused write is slower there): ~2 h.
+- Decode b16 (0.77-0.81 of floor): P2 at B=16 runs at 0.66 / 0.70 of its DRAM floor (sliding / global, 1.4 + 0.5
+  ms per step at 4K) and is not FPU-bound (LoFi -4%); a profile of its reader/writer timeline and a rewrite of the
+  read pattern: ~3-5 h, expected up to -1 ms. P4's reader stalls on a full ring during the exchange waits (a deeper
+  ring does not fit next to the server's L1; two links measured, no gain): an outside buffer ~3-4 h, up to -0.4 ms
+  (b16 P4 is 9 µs per layer slower than b1 standalone). The stock KV update at B=16 (0.63 ms per step; the P2-fused
+  write is slower there): ~2 h.
 - A 16 GB KV pool (3 GB per chip more): needs the short-chunk path off the separate gate / up weights (above).
 - Accuracy: a bf16-weight TT run to size the bfp8 weight cost directly (~1-1.5 h; bf16 weights fit for a test, not
   next to the served KV pool); decode accuracy against fp32 beyond 32K positions (CPU reference ~6-10 h per long text).
@@ -589,3 +591,5 @@ tt-inference-server test suite 560d03fc50f8.
 | P4 weight ring depth as the b16 lever (`tests/test_post_attn.py` P4_RING, P4_TH=16, standalone) | 0.3 | 0.4 | bound only: ring 32 gives B=1 223.3 µs (0.90 of the 199.9 µs floor), B=16 232.3 µs (0.86); rings of 48+ blocks do not fit L1 even without the server, so a deeper ring is not available; the b16-vs-b1 P4 difference is 9 µs per layer (0.43 ms per step). With the stock KV update at B=16 (0.63 ms) the b16 step has ~1 ms of extra gap over b1 left in total, not one item worth a new kernel |
 | device sampler exact-tie rule = host argmax (`GEMMA4_SAMPLER_TIE_LOW`, `tests/probe_sampler_ties.py`) | 0.5 | 0.7 | kept (on): planted ties 8/32 rows off the lowest id -> 0/32; sampler 148.6 -> 181.1 µs (+32.5 µs per step, ~0.2%; bench A/B within noise); served device vs host greedy 2/6 -> 0/6 prompts differing |
 | long-session warm vs cold mismatch: diagnosis (`tests/test_session_kv.py`, `tests/test_decode_positions.py`) | 1.0 | 1.5 | not a defect: decode- vs prefill-written KV path noise of the size prefill-vs-prefill chunk shifts also give; recorded in Known limits |
+| P2 -> P4 weight preload at B=8/16 (`GEMMA4_PRE2_MAXB=16`; K 12 at 14 or 40 µs, K 6; `logs/pre2_*.log`) | 0.3 | 0.4 | dropped: b16/4K 21.12 -> 21.57-22.03 ms, b8/4K 18.28 -> 18.69-19.08, b16/32K 29.68 -> 30.01-30.47 (P2's workers must avoid P4's 24 cores, and at B >= 4 that costs P2 more than the preload saves) |
+| P2 at B=16/4K: bound and sweeps (`tests/test_attn.py`, `logs/at16.log`, `logs/p2sweep.log`, `logs/p2lofi.log`) | 0.4 | 0.5 | bound only: sliding 104.8 µs (DRAM floor 69.6), global 197.9 (139); reads per barrier 2-16, splits 2/8, chunk 8, K and V on one RISC: 103.6-184 µs, none better than 1%; LoFi (accuracy off) 100.9 / 189.0: the FPU is not the bound, the remaining ~35 / 59 µs is in data movement and synchronization; a profile-driven rewrite is left (Not done) |
