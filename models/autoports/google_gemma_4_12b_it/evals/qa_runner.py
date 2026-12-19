@@ -45,6 +45,8 @@ def run_one(args, base, local, item: dict, rep: int, extract: Callable, grade: C
     if sess is None:
         sess = local.s = requests.Session()
     body = gpqa.build_body(args, item["prompt"])
+    if item.get("messages"):  # an eval with a system turn (lcb.py)
+        body["messages"] = item["messages"]
     t0 = time.time()
     rec = {
         "task_id": item["id"],
@@ -70,7 +72,7 @@ def run_one(args, base, local, item: dict, rep: int, extract: Callable, grade: C
                 "content": content,
                 "reasoning": msg.get("reasoning") or msg.get("reasoning_content") or "",
                 "pred": pred,
-                "correct": bool(grade(pred, item["gold"])),
+                "correct": bool(grade(pred, item["gold"])) if grade else None,  # None: graded later (lcb.py)
                 "error": None,
             }
         )
@@ -117,13 +119,20 @@ def run(args, items: list[dict], extract: Callable, grade: Callable, meta_keys=(
             else:
                 recs.append(rec)
             print(
-                f"[{i}/{len(todo)}] {rec['task_id']}#{rec['repeat']} gold={rec['gold']} pred={rec['pred']} "
+                f"[{i}/{len(todo)}] {rec['task_id']}#{rec['repeat']} gold={rec['gold']} pred={_short(rec['pred'])} "
                 f"fin={rec.get('finish_reason')} tok={(rec.get('usage') or {}).get('completion_tokens')} "
                 f"{rec['elapsed_s']}s {rec.get('error') or ''}",
                 flush=True,
             )
     args._errors = errors
     return recs
+
+
+def _short(pred, n: int = 40):
+    """Progress-line form of a prediction (a code answer is shown by its size)."""
+    if isinstance(pred, str) and (len(pred) > n or "\n" in pred):
+        return f"<{len(pred.splitlines())} lines>"
+    return pred
 
 
 def token_stats(recs: list[dict]) -> dict:

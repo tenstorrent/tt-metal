@@ -70,4 +70,6 @@ P
 stop
 echo "== AIME / MMLU-Pro / MMMLU (tests/run_qa_mock_tests.sh)"
 MOCK_PORT=$((PORT + 1)) bash "$HERE/tests/run_qa_mock_tests.sh" | tail -1
+echo "== LiveCodeBench (tests/run_lcb_mock_tests.sh: unit, Docker sandbox, mock end-to-end)"
+MOCK_PORT=$((PORT + 2)) bash "$HERE/tests/run_lcb_mock_tests.sh" | tail -1
 echo "ALL MOCK TESTS PASSED ($T)"

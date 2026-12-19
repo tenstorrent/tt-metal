@@ -10,7 +10,9 @@ otherwise GPQA: answers 'Answer: X' (correct with probability --acc when --oracl
 with thinking in `reasoning` when enable_thinking is on, and some capped, looping and stray-token replies.
 AIME prompts (\\boxed{} instruction) get boxed / 'final answer is' integers, MMLU-Pro prompts 'The answer is (X)'
 over up to 10 options, MMMLU prompts (GPQA's template, non-English question) multilingual 'Answer:' forms; their
-gold comes from --oracle-json {question text: gold letter or integer} (tests/make_oracle.py).
+gold comes from --oracle-json {question text: gold letter or integer} (tests/make_oracle.py). LiveCodeBench prompts
+(lcb.py's system message) get fenced code: known-good code from --lcb-solutions, wrong code, an infinite loop, no
+code block or a capped reply, each marked MOCKKIND=... in the answer.
 """
 
 from __future__ import annotations
@@ -165,6 +167,38 @@ def mmmlu_reply(body: dict, prompt: str, gold: str) -> tuple[str, str, str, int]
     return f"Short explanation.\n\nAnswer: {pick}", THINK, "stop", 500 + int(h("t" + prompt) * 2000)
 
 
+LCB_SYSTEM = "You are an expert Python programmer."
+
+
+def lcb_reply(body: dict, prompt: str) -> tuple[str, str, str, int]:
+    """LiveCodeBench: CFG['lcb'] maps question text -> known-good code. Reply kinds (MOCKKIND=... in the answer
+    so tests can check the grade): correct, last_block (a wrong block then the right one), wrong, loop, no_code,
+    capped. Problems without a known solution get a program that prints nothing (wrong)."""
+    q = prompt.split("### Question:\n", 1)[1].rsplit("\n\n### Format:", 1)[0]
+    sol = CFG["lcb"].get(q)
+    starter = "```python\n" in prompt.rsplit("### Format:", 1)[1] and "# YOUR CODE HERE" not in prompt
+    with LOCK:
+        nth = SEEN[prompt] = SEEN.get(prompt, -1) + 1
+    kind = h(f"lcbkind{nth}" + prompt)
+    wrong = "class Solution:\n    def f(self, *a):\n        return None\n" if starter else "print('mock')\n"
+    if kind < 0.10:
+        return "", CAPPED, "length", body.get("max_tokens", 100)
+    if kind < 0.18:
+        return "MOCKKIND=no_code\nI will describe the algorithm in words only.", THINK, "stop", 800
+    if kind < 0.26:
+        return f"MOCKKIND=loop\n```python\nwhile True:\n    pass\n```", THINK, "stop", 700
+    if kind < 0.36 or sol is None:
+        return f"MOCKKIND=wrong\n```python\n{wrong}```\nDone.", THINK, "stop", 900
+    if kind < 0.50:
+        return (
+            f"MOCKKIND=correct\nFirst draft:\n```python\n{wrong}```\nFixed version:\n```python\n{sol}```",
+            THINK,
+            "stop",
+            1500,
+        )
+    return f"MOCKKIND=correct\nHere is the solution.\n\n```python\n{sol}```\n", THINK, "stop", 2000
+
+
 def swe_reply(body: dict) -> tuple[str, list, str]:
     msgs = body["messages"]
     n = sum(1 for m in msgs if m.get("role") == "assistant")
@@ -280,6 +314,9 @@ class H(BaseHTTPRequestHandler):
         ):
             content, tool_calls, finish = tau2_reply(body)
             reasoning = "Consider what to do." if thinking else ""
+        elif text_of(body["messages"][0]).startswith(LCB_SYSTEM):
+            content, reasoning_, finish, ntok = lcb_reply(body, text_of(body["messages"][-1]))
+            reasoning = reasoning_ if thinking else ""
         elif "\\boxed{}" in text_of(body["messages"][-1]) and "between 0 and 999" in text_of(body["messages"][-1]):
             content, reasoning_, finish, ntok = aime_reply(body, text_of(body["messages"][-1]))
             reasoning = reasoning_ if thinking else ""
@@ -316,6 +353,7 @@ def main():
     ap.add_argument("--model", default="google/gemma-4-12B-it")
     ap.add_argument("--oracle")
     ap.add_argument("--oracle-json", help="{question text: gold} for AIME / MMLU-Pro / MMMLU prompts")
+    ap.add_argument("--lcb-solutions", help="{LiveCodeBench question text: known-good code} (tests/make_oracle.py)")
     ap.add_argument("--acc", type=float, default=0.7)
     ap.add_argument("--gold-patch")
     ap.add_argument("--fetch", action="store_true")
@@ -327,6 +365,7 @@ def main():
         oracle=load_oracle(a.oracle) if a.oracle else {},
         oracle_json=json.load(open(a.oracle_json, encoding="utf-8")) if a.oracle_json else {},
         acc=a.acc,
+        lcb=json.load(open(a.lcb_solutions, encoding="utf-8")) if a.lcb_solutions else {},
         gold=a.gold_patch,
         fetch=a.fetch,
         log=a.log,

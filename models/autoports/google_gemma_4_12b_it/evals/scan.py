@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Scan saved replies for serving faults: capped answers, garbled/foreign text, repetition loops, stray tokens.
 
-  python scan.py DIR_OR_JSONL [--kind gpqa|aime|mmlupro|mmmlu|swe|tau2] [--json out.json]
+  python scan.py DIR_OR_JSONL [--kind gpqa|aime|mmlupro|mmmlu|lcb|swe|tau2] [--json out.json]
 
 gpqa: DIR/replies.jsonl from gpqa.py; aime, mmlupro, mmmlu: the same format from aime.py, mmlupro.py, mmmlu.py (ids
-get '#repeat'; mmmlu skips the foreign-script check, its answers are in 14 languages). swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
+get '#repeat'; mmmlu skips the foreign-script check, its answers are in 14 languages); lcb: the same format from
+lcb.py ('unparsed_answer' = no fenced code block; 'correct' is the sandbox grade from DIR/grades.jsonl when present). swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
 A capped reply is not a loop unless it also repeats. Exit status 0 always; read the table.
 """
 
@@ -67,6 +68,12 @@ def scan_text(text: str, where: str = "content", foreign: bool = True) -> list[s
 def scan_gpqa(path: Path, kind: str = "gpqa") -> list[dict]:
     p = path / "replies.jsonl" if path.is_dir() else path
     foreign = kind != "mmmlu"
+    graded = {}
+    if kind == "lcb" and path.is_dir() and (path / "grades.jsonl").exists():
+        for line in (path / "grades.jsonl").read_text().splitlines():
+            if line.strip():
+                g = json.loads(line)
+                graded[(g["task_id"], g["repeat"], g.get("response_id"))] = g
     out = []
     for line in p.read_text().splitlines():
         if not line.strip():
@@ -94,6 +101,11 @@ def scan_gpqa(path: Path, kind: str = "gpqa") -> list[dict]:
                 "correct": r.get("correct"),
             }
         )
+        g = graded.get((r["task_id"], r.get("repeat", 0), r.get("response_id")))
+        if g is not None:
+            out[-1].update(correct=g["passed"], outcome=g["outcome"])
+        if kind == "lcb" and not r.get("error") and r.get("pred") is not None and not r["pred"].strip():
+            fl.append("empty_code_block")
     return out
 
 
@@ -154,10 +166,10 @@ def scan_tau2(path: Path) -> list[dict]:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path")
-    ap.add_argument("--kind", default="gpqa", choices=["gpqa", "aime", "mmlupro", "mmmlu", "swe", "tau2"])
+    ap.add_argument("--kind", default="gpqa", choices=["gpqa", "aime", "mmlupro", "mmmlu", "lcb", "swe", "tau2"])
     ap.add_argument("--json")
     a = ap.parse_args(argv)
-    if a.kind in ("gpqa", "aime", "mmlupro", "mmmlu"):
+    if a.kind in ("gpqa", "aime", "mmlupro", "mmmlu", "lcb"):
         rows = scan_gpqa(Path(a.path), a.kind)
     else:
         rows = {"swe": scan_swe, "tau2": scan_tau2}[a.kind](Path(a.path))

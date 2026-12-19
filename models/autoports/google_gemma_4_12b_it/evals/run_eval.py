@@ -9,6 +9,7 @@
   run_eval.py mmlupro  --endpoint ... [--concurrency 16] [--n 420]         # MMLU-Pro, 30 per category (--n 0: all)
   run_eval.py mmlupro-full --endpoint ...                                   # MMLU-Pro, all 12032
   run_eval.py mmmlu    --endpoint ... [--concurrency 16] [--n 280]         # MMMLU, 20 per language
+  run_eval.py lcb      --endpoint ... [--concurrency 16] [--n 100] [--k 1] # LiveCodeBench v6 25.02-25.05, Docker-graded
   run_eval.py --estimate --tok-s 25 --concurrency 16        # expected tokens and wall hours per eval
   run_eval.py --estimate --total-tok-s 290 --concurrency 16 # same, from the measured aggregate rate
 
@@ -42,6 +43,8 @@ EVALS = {
     "mmlupro": "MMLU-Pro test, seeded category-stratified subset (default 420 = 30 x 14), 0-shot official prompt",
     "mmlupro-full": "MMLU-Pro test, all 12032, 0-shot official prompt",
     "mmmlu": "MMMLU 14 languages, seeded subset stratified by language and subject (default 280 = 20 x 14), simple-evals prompt",
+    "lcb": "LiveCodeBench v6 (2025-02-01..2025-05-01, 131 problems), seeded difficulty-stratified subset (default 100) "
+    "x K (default 1), official lcb_runner chat prompt, graded in a Docker sandbox after generation",
 }
 # runner, results scan kind, default size flag for the single-turn evals
 QA = {
@@ -49,6 +52,7 @@ QA = {
     "mmlupro": ("mmlupro.py", "mmlupro", []),
     "mmlupro-full": ("mmlupro.py", "mmlupro", ["--n", "0"]),
     "mmmlu": ("mmmlu.py", "mmmlu", []),
+    "lcb": ("lcb.py", "lcb", []),
 }
 # Expected output tokens per task (evals skill facts.md, other models; replace by this model's measurements).
 TOK = {
@@ -65,6 +69,9 @@ TOK = {
     "mmlupro": (420, 4e3),
     "mmlupro-full": (12032, 4e3),
     "mmmlu": (280, 3e3),
+    # LiveCodeBench v6 thinking: public reports of thinking models of this class put LCB replies at ~10-20K tokens
+    # (hard problems near the top, easy ones a few K); 61 of the window's 131 problems are hard. Assume 16K mean.
+    "lcb": (100, 16e3),
 }
 
 

@@ -204,3 +204,73 @@ languages it matches ours).
 | mmlupro-full | 12032 | ~4K | ~48M | 46 h | not planned |
 
 Replace the per-request estimates with the measured `completion_tokens` from the first run.
+
+## LiveCodeBench v6 (`lcb`, card 72.0, added 2026-12-19)
+
+Runner `lcb.py` (generation through `qa_runner.py`; `replies.jsonl` as the other single-turn evals, with the
+extracted code in `pred` and `correct: null`), grader `lcb_grade.py` + `lcb_sandbox.py` (a separate pass over
+`replies.jsonl`, one Docker container per reply; `grades.jsonl`, resumable), `scan.py --kind lcb`.
+
+**What the card and the report say.** Card "Benchmark Results", Gemma 4 12B Unified column: "| LiveCodeBench v6 |
+80.0% | 77.1% | 72.0% | 52.0% | 44.0% | 29.1% |". Report (arXiv:2607.02770 v2) Table 5: "LiveCodeBench v6 80.0 77.1
+72.0 52.0 44.0 29.1", caption "Performance comparison of Gemma 3 27B and Gemma 4 models on diverse benchmarks. All
+models are in thinking mode unless explicitly stated." The report's only other mention is the citation "N. Jain, A. Gu,
+W.-D. Li, F. Yan, T. Zhang, S. Wang, A. Solar-Lezama, K. Sen, and I. Stoica. Livecodebench: Holistic and contamination
+free evaluation of large language models for code. In International Conference on Learning Representations, volume
+2025, pages 58791–58831, 2025." Section 4.2 ("Static benchmarks") describes Table 5 without setup details. The report
+gives the pre-training data "cutoff date of January 2025". Card "Best Practices": "Use the following standardized
+sampling configuration across all use cases: temperature=1.0, top_p=0.95, top_k=64". **Not stated anywhere (card,
+report full text, web search 2026-12-19, deepmind.google Gemma 4 page): the problem window or release, the number of
+problems, samples per problem, the metric (pass@1 assumed: LCB's standard), prompt, output cap, test timeout or
+harness.**
+
+**Window (our choice).** "v6" names the LCB release `release_v6` (problems May 2023 - April 2025, 1055 problems,
+`test.jsonl`..`test6.jsonl`). Model cards that report "LiveCodeBench v6" for thinking models use a recent window of it
+so the problems postdate training; the most common label is "LiveCodeBench v6 (25.02-25.05)" (e.g. the
+Qwen3-235B-A22B-Thinking-2507 card, which also states an 81,920-token output length for coding tasks). We use that
+window: contest_date in [2025-02-01, 2025-05-01] (the official `--start_date/--end_date` filter, inclusive, end at
+00:00), **131 problems: 31 easy / 39 medium / 61 hard; 82 AtCoder (stdin) / 49 LeetCode (functional); 5198 tests**.
+It starts after the report's January 2025 data cutoff. Another convention (Kimi K2 card: "LiveCodeBench v6 (Aug 24 -
+May 25)") is available with `--start-date 2024-08-01` (tests for every problem dated from 2024-08-01 are decoded).
+
+| Data | Source, revision | Checks |
+|---|---|---|
+| `data/lcb_code_generation_lite_0fe84c39/` (`test*.jsonl` as downloaded; `index.jsonl`; `tests/<question_id>.json`) | huggingface.co/datasets/livecodebench/code_generation_lite @ 0fe84c3912ea0c4d4a78037083943e8f0c4dd505 (2025-06-05 "fix typos", the head; `release_v6` was added 2025-04-21 in 819a13a5, and the six jsonl files and `code_generation_lite.py` are byte-identical there per the HF API: only README changed since), ungated | sha256 of all six jsonl equal the HF LFS sha256; `code_generation_lite.py` (read as text, never run) maps `release_v6` to the six files; 1055 rows (400/111/101/101/167/175), 1055 unique ids; every problem's public + private tests decode (private: base64 -> zlib -> a pickle holding one str, checked against a str-only opcode allowlist and loaded with globals refused, then JSON: 28254 tests); one test type per problem; functional iff starter code and `func_name`; window 131 = 31/39/61 |
+| `data/lcb_runner_ref_28fef95e/` | github.com/LiveCodeBench/LiveCodeBench @ 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24 (2025-07-16): `testing_util.py`, `compute_code_generation_metrics.py`, `pass_k_utils.py`, `prompts/code_generation.py`, `extraction_utils.py`, `lm_styles.py`, `benchmarks/code_generation.py`, `runner/parser.py` (text only, the reference for our port) | |
+
+| | Card | Ours | Official lcb_runner @ 28fef95e |
+|---|---|---|---|
+| Problems | "v6", window not published | release_v6, 2025-02-01..2025-05-01 (131); default run: **100, stratified by difficulty in proportion to the window (24 easy / 30 medium / 46 hard), seeded (20261219) per difficulty**; `--n 0`: all 131 | `--release_version`, `--start_date/--end_date` |
+| Samples | not published | K = 1 (`--k`); pass@1 = mean over problem x sample replies | `--n 10` default; pass@1 = mean over problems of correct/n |
+| Prompt | not published | `LMStyle.OpenAIChat`: system `SYSTEM_MESSAGE_GENERIC` ("You are an expert Python programmer. You will be given a question (problem specification) and will generate a correct Python program that matches the specification and passes all tests."), user `### Question:\n{content}\n\n### Format: {stdin or starter-code instruction}\n```python\n{starter code or # YOUR CODE HERE}\n```\n\n### Answer: (use the provided format with backticks)\n\n` | same for OpenAI-style chat models (Gemini styles put the system text in the user turn) |
+| Thinking, sampling | thinking on; card's general advice | thinking on (`enable_thinking`), temperature 1.0, top_p 0.95, top_k 64 | temperature 0.2, top_p 0.95 defaults |
+| Cap | not published | 65536 output tokens | `--max_tokens 2000` default (set per model for reasoning models) |
+| Stop | not published | none | `--stop ###` default (would cut a thinking model) |
+| Code extraction | not published | official `extract_code` on the visible answer (thinking excluded): text between the last two lines containing ```; none = fail; a capped reply has no answer = fail | same on the model output |
+| Tests | not published | all public + private tests, public first | same (`get_evaluation_sample`) |
+| Execution | not published | ported `testing_util.run_test` + `check_correctness` (`lcb_sandbox.py`): official import header, stdin mock with `sys.stdin.buffer`, `__main__` unwrapping into `wrapped_function`, SIGALRM 6 s per test, early exit at the first failure, `reliability_guard`, `sys.set_int_max_str_digits(50000)`, global timeout (6+1) x tests + 5 s (all tests -1) | same, in a local `multiprocessing` process |
+| Comparison | | stdin: output and expected `.strip()`, split on `\n`, each line `.strip()`; same line count; per line exact, else every whitespace token as `Decimal` and lists equal (exact, no tolerance). Functional: `Solution().{fn}(*[json.loads(line) for line in input])` with a tuple result turned into a list, `== json.loads(expected)` | same |
+| Sandbox | | each reply in its own container: `python:3.11-slim@sha256:d53230ba...` (Python 3.11.18; numpy 2.2.6 mounted read-only, as the official environment has numpy), `--network none --read-only --tmpfs /work --memory 4g --memory-swap 4g --cpus 1 --pids-limit 64 --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges`, script mounted read-only; host kill at the global timeout + 60 s; at most 4 containers, each started only while MemAvailable >= 40 GB + 4 GB | no container (the README warns to sandbox) |
+| Score | % | pass@1 with a 95% CI clustered by problem (as AIME), per difficulty, per platform / test type, plus `weighted_to_window` (per-difficulty pass@1 x the window's difficulty shares) | pass@1, per difficulty |
+
+Differences, in order of likely effect: (1) the window is our assumption (scores on other windows differ by several
+points; older windows are easier but more contaminated); (2) a 100-problem subset with K = 1 has a 95% interval of
+about +-9 points (all 131 x K = 1: about +-8; more samples shrink only the within-problem part); (3) the card's
+prompt, cap and timeout are unknown: Google may have used its own harness; (4) the per-test limit is the official
+6 s wall time on one CPU of this host inside a container (a slower host turns borderline solutions into TLE); (5) the
+container has numpy but no other third-party packages (as the official environment); (6) memory is limited to 4 GB
+per program (official: no limit); a program that needs more fails here.
+
+Commands:
+
+    $EVALS_WORK/venvs/swe/bin/python -I evals/prep_data.py --only lcb        # once: fetch, verify, decode (~1 min + 4.5 GB download)
+    python3 evals/run_eval.py lcb --endpoint http://127.0.0.1:8000/v1        # generation (100 x K=1) then grading
+    python3 evals/lcb.py --grade-only --out $EVALS_WORK/results/<run>         # (re)grade replies.jsonl, no server
+    python3 evals/run_eval.py lcb --endpoint ... --no-grade                   # free the server sooner; grade later as above
+    bash evals/tests/run_lcb_mock_tests.sh                                    # unit + sandbox + mock end-to-end tests
+
+Expected cost: 100 requests x ~16K output tokens (an estimate from public reports: thinking models of this class
+write ~10-20K tokens per LCB v6 problem, hard ones the most; 46 of the 100 are hard) = ~1.6M tokens = 1.5 h ideal at
+290 tok/s aggregate, **about 2 h wall** with the tail (one 60K-token reply alone takes ~1 h at 16 concurrent). Grading
+afterwards: ~1 s per container plus test time, 4 at a time: a few minutes for 100 replies. `--n 0` (131): ~2.6 h.
+Replace the token estimate with the measured `completion_tokens` after the first run.
