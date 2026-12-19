@@ -11,6 +11,7 @@ one request at a time, no decode in between. Scenarios (PF_SCEN, comma list):
   f32k      : a cold 33,000-token prompt; its final piece is the one near 32k;
   hit_lane  : f32k's prompt + 300 tokens, resumed at its APC hit (a lane hit);
   hit_s     : f32k's prompt + 2,000 tokens at the hit (a 5120 final, suffix <= 2688);
+  hit_m     : f32k's prompt + 3,000 tokens at the hit (one zone chunk, suffix in (2688, R + 511]);
   hit_l     : f32k's prompt + 4,200 tokens at the hit (suffix > 2688: the classes the boot does not capture);
   f128k     : a cold 131,000-token prompt; its final piece is the one near 128k;
   long      : a cold PF_LONG-token prompt (527,000); its non-final pieces at PF_LONG_AT (0, 30720, 128000, 522240) and its final piece.
@@ -43,7 +44,11 @@ from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 OUT = os.environ.get("PF_OUT", "/out")
 B = int(os.environ.get("PF_B", "8"))
 CTX = int(os.environ.get("PF_CTX", "1044480"))
-SCEN = [s for s in os.environ.get("PF_SCEN", "cold_lane,cold_one,f32k,hit_lane,hit_s,hit_l,f128k,long").split(",") if s]
+SCEN = [
+    s
+    for s in os.environ.get("PF_SCEN", "cold_lane,cold_one,f32k,hit_lane,hit_s,hit_m,hit_l,f128k,long").split(",")
+    if s
+]
 LONG = int(os.environ.get("PF_LONG", "527000"))
 LONG_AT = [int(x) for x in os.environ.get("PF_LONG_AT", "0,30720,128000,522240").split(",") if x]
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
@@ -158,6 +163,15 @@ class Driver:
         self.prof_at = set()
         self.rid = 0
 
+    def _why(self):
+        """P runtime's eager-chunk reasons (cumulative counts)"""
+        try:
+            from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as PW
+
+            return dict(getattr(PW.inner_of(self.m.pp.backend).p.runtime, "ptrace_why", {}) or {})
+        except Exception:  # noqa: BLE001 - reporting only
+            return {}
+
     def _sync(self):
         ttnn.synchronize_device(self.md)
 
@@ -168,6 +182,7 @@ class Driver:
             self._sync()
         if prof:
             ttnn.ReadDeviceProfiler(md)  # flush: the programs before this piece
+        why0 = self._why()
         BOOK.tag = tag
         i0 = ORM.dev_id()
         nrep0 = len(BOOK.replays)
@@ -206,12 +221,13 @@ class Driver:
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
+            eager_why={k: v - why0.get(k, 0) for k, v in self._why().items() if v != why0.get(k, 0)},
             prof=prof,
         )
         self.steps.append(s)
         _log(
             f"PF_STEP {tag} [{lo},{hi}) of {total} final {s['final']} call {s['call_ms']} drain {s['drain_ms']} "
-            f"ops {i1 - i0} replays {len(s['replays'])} step {json.dumps(s['step'])}"
+            f"ops {i1 - i0} replays {len(s['replays'])} eager_why {json.dumps(s['eager_why'])} step {json.dumps(s['step'])}"
         )
         return s
 
@@ -271,8 +287,8 @@ def test_pf_step_prof(mesh_device):
                     reqs[sc] = d.request(sc, 0, _ids(2900, 29), prof={0})
                 elif sc == "f32k":
                     reqs[sc] = d.request(sc, 0, s32, prof={"final"})
-                elif sc in ("hit_lane", "hit_s", "hit_l"):
-                    extra = {"hit_lane": 300, "hit_s": 2000, "hit_l": 4200}[sc]
+                elif sc in ("hit_lane", "hit_s", "hit_m", "hit_l"):
+                    extra = {"hit_lane": 300, "hit_s": 2000, "hit_m": 3000, "hit_l": 4200}[sc]
                     ids = s32 + _ids(extra, 40 + extra)
                     reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
                 elif sc == "f128k":
