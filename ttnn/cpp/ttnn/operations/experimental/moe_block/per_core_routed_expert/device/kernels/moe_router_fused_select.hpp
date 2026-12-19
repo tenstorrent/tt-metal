@@ -54,9 +54,16 @@ FORCE_INLINE void select_row(const uint32_t* biased, uint32_t row, uint32_t* id)
     for (uint32_t s = 0; s < 2 * ET; ++s) {  // 16 experts at a time, in expert order
         const uint32_t* v = biased + (s >> 1) * TILE_WORDS + face_row + (s & 1) * 256;
         const uint32_t e0 = s * 16;
+        // the 16 values first: independent L1 loads overlap (each takes 8+ cycles on the in-order core), where a
+        // load feeding the next compare would stall on each
+        uint32_t vals[16];
 #pragma GCC unroll 16
         for (uint32_t c = 0; c < 16; ++c) {
-            const uint32_t b = v[c];
+            vals[c] = v[c];
+        }
+#pragma GCC unroll 16
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t b = vals[c];
             if (fast) {
                 if (static_cast<int32_t>(b) <= bound) {
                     continue;
