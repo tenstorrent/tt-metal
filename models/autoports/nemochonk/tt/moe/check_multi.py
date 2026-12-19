@@ -114,7 +114,7 @@ def validate(batch, view, gold, pos, bias):
     return good
 
 
-def padded_check(model, b, args, pos, reference, settings):
+def padded_check(model, b, args, pos, reference, settings, *, startup=False):
     """Keep every active TP replica exact, including lanes after holes."""
     from ..runtime import Runtime
 
@@ -137,6 +137,7 @@ def padded_check(model, b, args, pos, reference, settings):
     for active in (
         index >= 0,
         index <= batch // 2,
+        *((index < 11, index < 12, index >= 4) if startup else ()),
         index < batch - 1,
         index % 3 != 0,
         index == batch - 1,
@@ -247,9 +248,22 @@ def main():
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
+    p.add_argument("--startup-sweep", action="store_true", help="Overlap B16 top-k and cache setup")
     p.add_argument("--scale-sweep", action="store_true", help="Compare either exponent source on release B16")
     a = p.parse_args()
     plans = tuple(schedules(p, a))
+    if a.startup_sweep and (not a.release_shared or a.shared_depth != [1, 3] or a.scale_sweep):
+        p.error("--startup-sweep requires --release-shared --shared-depth 1 3 without --scale-sweep")
+    if a.startup_sweep and (
+        a.evict != [1]
+        or a.tagged_reads != [0]
+        or a.plane_reads != [0]
+        or a.credits != ["3,3"]
+        or a.bank_mode not in ([None], [1])
+        or a.half_row != [0]
+        or a.parallel_shortcut != [1]
+    ):
+        p.error("--startup-sweep requires parallel routing with ordinary three-credit next-use caching")
     if a.scale_sweep:
         if not a.release_shared or a.shared_depth != [1] or a.plane_reads != [0] or a.tagged_reads != [0]:
             p.error("--scale-sweep requires --release-shared with baseline plane reads, tags and shared depth")
@@ -257,6 +271,11 @@ def main():
         plans = [(initial, 0, 0), *((release, mode, tags) for tags in (0, 3) for mode in range(3)), (release, 0, 0)]
     else:
         plans = [(plan, 0, None) for plan in plans]
+    if a.startup_sweep:
+        initial, release, deep = plans
+        plans = [(*initial, 0), (*release, 0), *((*deep, mask) for mask in (0, 1, 2, 3, 0))]
+    else:
+        plans = [(*plan, 0) for plan in plans]
     if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
@@ -350,7 +369,7 @@ def main():
                         fast_dual,
                         phases,
                         plane_reads,
-                        ((networks, early_tp, route_input, split, shared_depth), share_scale, trial_tags),
+                        ((networks, early_tp, route_input, split, shared_depth), share_scale, trial_tags, startup),
                         steady_up,
                         publish,
                         native_w1,
@@ -379,6 +398,9 @@ def main():
                         a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
                     ):
+                        if a.startup_sweep:
+                            model.batch_startup = startup
+                            print("startup", startup, flush=True)
                         model.batch_native_w1 = native_w1
                         print("native W1", native_w1, flush=True)
                         if any(a.route_input):
@@ -524,6 +546,16 @@ def main():
                                 times,
                             ):
                                 print("events", label, " ".join(f"{t:.2f}" if abs(t) < 2000 else "-" for t in line))
+                        if a.startup_sweep and shared_depth == 3:
+                            padded_check(
+                                model,
+                                b,
+                                args,
+                                pos,
+                                view,
+                                dict(depth=depth, pipeline=pipeline, reuse=reuse, striped=striped),
+                                startup=True,
+                            )
             # Drop both replay closures before allocating the next layer's
             # goldens. They retain sharded inputs even after trace release.
             del op, other, args, view, old, res, model

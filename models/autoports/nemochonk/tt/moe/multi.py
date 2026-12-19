@@ -584,6 +584,24 @@ def bind_moe(
                         ("NEMO_ROUTE_STAGE", str(stage.mode)),
                         ("NEMO_STAGE_ADDR", str(stage.buf.buffer_address())),
                     ]
+        if batch == 16 and layer.batch_startup:
+            assert layer.batch_startup in (1, 2, 3)
+            assert parallel and layer.dual and striped and reuse and pipeline and not layer.half_row
+            if layer.batch_startup & 2:
+                assert layer.evict and layer.credits == (3, 3) and layer.bank_mode in (None, 1)
+                assert not (layer.tagged_reads or layer.plane_reads or layer.share_scale)
+            for desc in kernels:
+                if layer.batch_startup & 1 and (
+                    desc.kernel_source == str(HERE / "multi_route.cpp")
+                    or (desc.kernel_source == str(HERE / "multi_traffic.cpp") and desc.compile_time_args[0] == LATENT)
+                ):
+                    desc.defines = [*desc.defines, ("NEMO_SELECT_EARLY", "1")]
+                if (
+                    layer.batch_startup & 2
+                    and desc.kernel_source == str(HERE / "multi_weight.cpp")
+                    and desc.compile_time_args[0] != SHARED
+                ):
+                    desc.defines = [*desc.defines, ("NEMO_PRIME_CACHE", "1")]
         if layer.batch_routing:
             for desc in kernels:
                 if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):

@@ -41,6 +41,9 @@ MODES = (
     "late",
     "networks",
     "route_input",
+    "batch_startup",
+    "batch_startup_unmarked",
+    "batch_startup_staged",
     "shared_depth",
     "shared_unmarked",
     "exchange",
@@ -131,6 +134,25 @@ def plan(mode, batch, contexts):
         return [
             ("control", {"E.route_input": 0, "E.early_tp": 0}),
             *((f"split_{mask}", {"E.route_input": 2, "E.early_tp": mask}) for mask in (0, 1, 2, 4, 6, 7)),
+        ]
+    if mode in ("batch_startup", "batch_startup_unmarked", "batch_startup_staged"):
+        if batch != 16 or max(contexts) > 73728:
+            raise ValueError("Overlapping top-k and cache setup requires standard B16")
+        if mode == "batch_startup_staged":
+            return [
+                ("control", {}),
+                ("norm", {"E.route_stage": 1}),
+                ("norm_both", {"E.route_stage": 1, "E.batch_startup": 3}),
+                ("tile", {"E.route_stage": 2}),
+                ("tile_both", {"E.route_stage": 2, "E.batch_startup": 3}),
+                ("repeat", {}),
+            ]
+        return [
+            ("control", {}),
+            ("select", {"E.batch_startup": 1}),
+            ("prime", {"E.batch_startup": 2}),
+            ("both", {"E.batch_startup": 3}),
+            ("repeat", {}),
         ]
     if mode == "shared_unmarked":
         return [*plan("shared_depth", batch, contexts), ("repeat", {})]
@@ -585,6 +607,7 @@ def run(model, args, replay):
                 "dsa_unmarked",
                 "shared_unmarked",
                 "batch_next_unmarked",
+                "batch_startup_unmarked",
                 "gdp_spare_unmarked",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0

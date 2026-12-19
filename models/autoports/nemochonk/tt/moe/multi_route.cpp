@@ -69,14 +69,25 @@ void kernel_main() {
         notify(i, 1);
     }
     noc_async_atomic_barrier();
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 40);
+#ifdef NEMO_SELECT_EARLY
+    // Top-k reads only the 16 gate results. The 24 latent workers
+    // instead join the selectors on semaphore 7, before cache reuse.
+    static_assert(batch == 16 && routers == 1 && NEMO_PARALLEL_SHORTCUT);
+    constexpr uint32_t projections = 16, deferred = 24;
+#else
+    constexpr uint32_t projections = 40;
+#ifdef NEMO_PARALLEL_SHORTCUT
+    constexpr uint32_t deferred = 0;
+#endif
+#endif
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), projections);
     tape.mark(2);
 #ifdef NEMO_PARALLEL_SHORTCUT
     for (uint32_t i = 0; i < batch; ++i) {
         notify(40 + i, 2);
     }
     noc_async_atomic_barrier();
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), batch);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), batch + deferred);
     tape.mark(3);
 #else
     for (uint32_t u = 0; u < rows; ++u) {

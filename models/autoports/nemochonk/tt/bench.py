@@ -547,6 +547,7 @@ def main():
             "dsa_unmarked",
             "gdp_spare_unmarked",
             "shared_unmarked",
+            "batch_startup_unmarked",
         )
         and a.dsa_timing
     ):

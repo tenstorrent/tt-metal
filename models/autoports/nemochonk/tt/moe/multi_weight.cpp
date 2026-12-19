@@ -54,6 +54,11 @@ void kernel_main() {
     if constexpr (role != shared) {
         constexpr uint32_t kt = routed ? 24 : 32;
         constexpr uint32_t n = routed ? 4 : 3;
+#ifdef NEMO_PRIME_CACHE
+        // CB9 is private scratch. The activation and projection aliases
+        // in CB3 and CB14 must still wait for the router's final join.
+        clear_directory();
+#endif
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), routers);
         tape.mark(2);
         cb_reserve_back(6, 1);

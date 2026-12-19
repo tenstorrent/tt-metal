@@ -3,6 +3,13 @@
 #ifdef NEMO_SHARE_SCALE
 #include "scale_read.hpp"
 #endif
+inline void clear_directory() {
+    auto dir = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
+    for (uint32_t e = 0; e < 512; ++e) {
+        dir[e] = 0;
+    }
+}
+
 // One worker owns a single output stripe. Store the current stripe directly
 // in an unused slot, and let UNPACK use an index from a small credit FIFO.
 // The DMA and matmul orders are identical to the no-reuse stream.
@@ -51,9 +58,30 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     // high bits for the backwards scan so every slot starts empty.
     auto dir = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
     auto gap = dir + 512;
-    for (uint32_t e = 0; e < 512; ++e) {
-        dir[e] = 0;
+    tape.mark(11);
+#ifdef NEMO_PRIME_CACHE
+    static_assert(batch == 16 && ahead == 3 && NEMO_FARTHEST && NEMO_SPLIT_EXPERT);
+    // An active top-ten starts with three distinct IDs. A masked row
+    // repeats a zero. The empty cache takes misses from the top of the
+    // free stack. Start exactly those reads during the next-use scan.
+    const uint32_t initial = ids[0] == ids[1] ? 1 : ahead;
+    for (uint32_t j = 0; j < initial; ++j) {
+        const auto id = ids[j];
+        const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
+        const auto stripe = src + 96 * (id % 64) * 896;
+        const auto index = slots - 1 - j;
+        static_assert(step == 8 && residual == 8);
+        for (uint32_t k = 0; k < kt; k += step) {
+            noc_async_read_one_packet(stripe + (r * kt + k) * 576, base + (index * kt + k) * 576, step * 576);
+        }
+        for (uint32_t k = 0; k < kt; k += residual) {
+            noc_async_read_one_packet(
+                stripe + 96 * 576 + (r * kt + k) * 320, low + (index * kt + k) * 320, residual * 320);
+        }
     }
+#else
+    clear_directory();
+#endif
     for (uint32_t i = span; i != 0; --i) {
         uint32_t pos = i - 1;
         uint32_t id = ids[(pos / 10) * 32 + pos % 10];
@@ -67,6 +95,15 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
         free_slots[j] = j + 1;
     }
     uint32_t available = slots;
+#ifdef NEMO_PRIME_CACHE
+    // The scan left low tag bytes clear. The original hit path handles
+    // next-use and retirement on all three credits, including idle rows.
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < initial; ++j) {
+        dir[ids[j]] = free_slots[--available];
+    }
+#endif
+    tape.mark(12);
     auto publish = [&](uint32_t index) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8)) = index * kt;
         asm volatile("fence" ::: "memory");

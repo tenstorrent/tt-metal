@@ -398,9 +398,16 @@ void kernel_main() {
             tape.mark(2);
         }
 #endif
+#ifdef NEMO_SELECT_EARLY
+        // Only the latent workers move their notification. Their write
+        // barrier stays before the final join on the coordinator.
+        static_assert(role == latent && batch == 16 && routers == 1);
+        signal(get_arg_val<uint32_t>(peer_arg), 7);
+#else
         for (uint32_t r = 0; r < routers; ++r) {
             signal(get_arg_val<uint32_t>(peer_arg + r), 2);
         }
+#endif
         noc_async_atomic_barrier();
     }
 #ifdef NEMO_SKIP_INACTIVE
