@@ -1,4 +1,5 @@
-Current item: audit SWE trial 46 onward and investigate reply flags | started 2026-12-19 18:19:59 UTC | next: verify the next batch of solves and failed tests | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: audit SWE trial 59 onward and investigate reply flags | started 2026-12-19 20:07:26 UTC | next: verify the next batch of solves and failed tests | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+<!-- Supervisor delivery from Vladan. Please read OWNER_MESSAGE.md next to this report and acknowledge both points in a session update. Remove this comment before committing. -->
 
 # Inkling 2 Mini on QB2
 
@@ -111,24 +112,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 18:19:59 UTC
+## Run cost at 2026-12-19 20:07:26 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,373.7691 API-equivalent · 2,586,456,220 tokens
+$1,374.0432 API-equivalent · 2,586,939,045 tokens
 
-26.9580 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+28.7487 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2572222022 | 2552158818 | 0 | 4777306 | 2576999328 | 1372.4614 | 111.4382 |
+| gpt-6.3-astra | 2572703804 | 2552635380 | 0 | 4778349 | 2577482153 | 1372.7355 | 113.2289 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2581627257 | 2561349322 | 0 | 4828963 | 2586456220 | 1373.7691 | 26.9580 |
+| Total (elapsed) | 2582109039 | 2561825884 | 0 | 4830006 | 2586939045 | 1374.0432 | 28.7487 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1083611231 | 1075654135 | 0 | 1828334 | 1085439565 | 567.0518 | 26.9580 |
+| main | 1084093013 | 1076130697 | 0 | 1829377 | 1085922390 | 567.3259 | 28.7487 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 545567304 | 540946882 | 0 | 1064281 | 546631585 | 295.9134 | 23.6883 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -137,7 +138,7 @@ $1,373.7691 API-equivalent · 2,586,456,220 tokens
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 23.7637 |
-| Total (elapsed) | 2581627257 | 2561349322 | 0 | 4828963 | 2586456220 | 1373.7691 | 26.9580 |
+| Total (elapsed) | 2582109039 | 2561825884 | 0 | 4830006 | 2586939045 | 1374.0432 | 28.7487 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -596,8 +597,9 @@ $1,373.7691 API-equivalent · 2,586,456,220 tokens
 | reconcile SWE-10 timing and verifier outcomes | 644574 | 631788 | 0 | 3060 | 647634 | 0.4774 | 0.1219 |
 | audit SWE tasks 11 to 20 and monitor four-worker throughput | 30673750 | 30120587 | 0 | 77322 | 30751072 | 19.5664 | 1.9513 |
 | review SWE trials 25 onward with FP32 512K now ready | 430284 | 426001 | 0 | 1390 | 431674 | 0.2603 | 1.1812 |
-| audit SWE trial 34 onward and investigate reply flags | 378857 | 374235 | 0 | 764 | 379621 | 0.2172 | 1.4224 |
-| Total (elapsed) | 2581627257 | 2561349322 | 0 | 4828963 | 2586456220 | 1373.7691 | 26.9580 |
+| audit SWE trial 34 onward and investigate reply flags | 378857 | 374235 | 0 | 764 | 379621 | 0.2172 | 1.4225 |
+| audit SWE trial 46 onward and investigate reply flags | 481782 | 476562 | 0 | 1043 | 482825 | 0.2741 | 1.7906 |
+| Total (elapsed) | 2582109039 | 2561825884 | 0 | 4830006 | 2586939045 | 1374.0432 | 28.7487 |
 
 <!-- /measured-costs -->
 
@@ -2563,3 +2565,5 @@ The CPU reference at 524,749 tokens completed all 48 visits in 74,344.04 s (20.6
 **Review through trial 33.** 24 raw solves, 19 clean after excluding 5 fetched fixes. 5 agent timeouts, counted by verifier outcome. django-13551 and django-13121 used upstream changes. The latter adapted an upstream patch by hand after git apply failed. django-12143 passed all 53 checks despite timeout. This accounted for the third incomplete stream. Overall known output 58.66 tokens/s at 5.49 h.
 
 **Review through trial 45.** 34 raw solves, 26 clean after excluding 8 fetched fixes. 6 agent timeouts, counted by verifier outcome. All three new exclusions had upstream code and related test cases in hand before editing. Two more HTTP streams lack final usage, both on timed-out tasks. Observed throughput 59.35 tokens/s over 6.919 h, 98.55% of known input cached.
+
+**Review through trial 58.** 44 raw solves, 34 clean after excluding 10 fetched fixes. 10 agent timeouts, counted by verifier outcome. Eight incomplete streams at the checkpoint. One capped response on matplotlib-24570, which also timed out and failed both required alignment tests. Two solves excluded for reading upstream CommandParser and migration operation fixes. Known output 60.18 tokens/s over 8.708 h.
