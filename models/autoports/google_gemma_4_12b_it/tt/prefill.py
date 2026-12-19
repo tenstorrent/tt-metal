@@ -1015,13 +1015,14 @@ class Gemma4Prefill:
             self.warmup_eager(kv, layout)
 
     def warmup_eager(self, kv, layout):
-        """Compile the eager prefill programs of every one-row pass length (the _bucket sizes up to the chunk), each
-        with an aligned start and with every unaligned start class (1 .. align/32 head-patch tiles), so a served
-        one-row prefill of those shapes does not miss the program cache after the decode traces are captured (each
-        miss releases and recaptures them and reruns the prefill). Every page-table entry is the KV pool's spare block:
-        K/V writes land only there, the outputs are discarded. Not covered: multi-row passes (other total lengths) and
-        SDPA page-table widths of later positions (pow2 classes of the prefix), which compile on first use.
-        Returns (passes, seconds)."""
+        """Compile the eager prefill programs of every one-row pass length (the _bucket sizes up to the chunk), so a
+        served one-row prefill of those shapes does not miss the program cache after the decode traces are captured
+        (each miss releases and recaptures them and reruns the prefill). One aligned pass per length, with every
+        page-table entry at the KV pool's spare block (K/V writes land only there; outputs are discarded), then the
+        head-patch program of every unaligned start class (1 .. align/32 head tiles) per length and layer kind,
+        called directly on a zero tensor (the only program an unaligned start adds). Not covered: multi-row passes
+        (other total lengths) and SDPA page-table widths of later positions (pow2 classes of the prefix), which
+        compile on first use. Returns (passes, head-patch programs, seconds)."""
         import time
 
         t0 = time.perf_counter()
@@ -1033,18 +1034,32 @@ class Gemma4Prefill:
             w = -(-self.chunk // grp.block_size) + 1
             tables.append(torch.full((1, w), spare.get(g, 0), dtype=torch.int32))
         lens = sorted({-(-_bucket(n, self.chunk) // ALIGN) * ALIGN for n in range(1, self.chunk + 1, 32)})
-        starts = [0] + [TILE * j + 5 for j in range(self.align // TILE)]  # head-patch tiles 0, 1, .., align/32
         tokens = torch.zeros(1, self.chunk, dtype=torch.int64)
-        n = 0
         for P in lens:
-            for s in starts:
-                if s >= P:
-                    continue
-                out = self.forward(tokens[:, :P], [s], [P], tables, kv, layout)
-                ttnn.deallocate(out)
-                n += 1
+            ttnn.deallocate(self.forward(tokens[:, :P], [0], [P], tables, kv, layout))
+        n_hp = 0
+        if self.head_patch is not None:
+            kinds = {}
+            for i in range(self.n_layers):
+                kinds.setdefault(self.cfg.is_full(i), i)
+            keep = self._i32(torch.zeros(1, 8))
+            for full, i in kinds.items():
+                fk = self._views_for(kv[i], full)[2]
+                nkv, hd = self.cfg.kv_heads(i), self.cfg.head_dim(i)
+                spare_t = int(fk.shape[0]) - 1  # a 32-token block of the spare block
+                for P in lens:
+                    src = ttnn.zeros(
+                        (1, nkv, P, hd), dtype=fk.dtype, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM
+                    )
+                    for nj in range(1, min(self.align, P) // TILE + 1):
+                        tab = self._i32(torch.full((1, nj), spare_t))
+                        self.head_patch(src, fk, tab, keep, nj, off=0)
+                        ttnn.deallocate(tab)
+                        n_hp += 1
+                    ttnn.deallocate(src)
+            ttnn.deallocate(keep)
         ttnn.synchronize_device(self.dev)
-        return n, time.perf_counter() - t0
+        return len(lens), n_hp, time.perf_counter() - t0
 
 
 def contiguous_page_tables(rows, max_len, layout, first_block=1):
