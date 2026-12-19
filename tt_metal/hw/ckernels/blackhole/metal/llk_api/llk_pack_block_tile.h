@@ -32,7 +32,7 @@ template <PackMode pack_mode>
 inline constexpr bool llk_pack_rmw_tile = DST_SYNC_MODE == DstSync::SyncFull && pack_mode == PackMode::Default;
 
 // The per-tile pack writes the destination with the WRCFG form under both syncs.
-// The byte-wise per-tile form measured slower than this one on sort and conv1d and
+// The byte-wise per-tile form (the tests run it through _llk_pack_'s rmw_dest) measured slower than this one on sort and conv1d and
 // faster on max pool with indices; production keeps this form until a condition separates them.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode>
 inline constexpr bool llk_pack_rmw_per_tile = false;
@@ -189,10 +189,12 @@ inline void llk_pack_pre_set(const std::uint32_t next)
 
 // size: a kernel bound by the kernel config buffer (LLK_SIZE_MODE) takes the destination write of the plain per-tile
 // pack.
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool w_invalidate = true>
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool w_invalidate = true, bool size = false>
 inline void llk_pack_impl(std::uint32_t tile_index, std::uint32_t pack_tile_addr)
 {
-    _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode, false, w_invalidate>(tile_index, pack_tile_addr);
+    // A specialization of llk_pack_rmw_per_tile that turns the byte-wise form on for a kernel also asserts the Z invariant of _llk_pack_'s skip_z_reset for it.
+    constexpr bool rmw = llk_pack_rmw_per_tile<is_fp32_dest_acc_en, pack_mode> && !size;
+    _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode, false, rmw, w_invalidate, rmw>(tile_index, pack_tile_addr);
 }
 
 template <bool is_fp32_dest_acc_en, PackMode pack_mode, bool w_invalidate = true, bool size = false>
@@ -210,5 +212,5 @@ inline void llk_pack_tile_of_output(std::uint32_t tile_index, std::uint32_t pack
             return;
         }
     }
-    llk_pack_impl<is_fp32_dest_acc_en, pack_mode, w_invalidate>(tile_index, pack_tile_addr);
+    llk_pack_impl<is_fp32_dest_acc_en, pack_mode, w_invalidate, size>(tile_index, pack_tile_addr);
 }
