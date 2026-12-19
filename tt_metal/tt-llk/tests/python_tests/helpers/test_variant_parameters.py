@@ -1870,6 +1870,19 @@ class TOPK_XL(TemplateParameter):
 
 
 @dataclass
+class TOPK_XL_COPY(TemplateParameter):
+    """``topk_xl_test.cpp`` mode knob: ``copy_only`` runs only the topk_xl copy pair
+    (``_llk_unpack_topk_xl_copy_`` + ``_llk_math_topk_xl_copy_``) and packs every copied
+    chunk, so the copy is measured apart from the sort it feeds. Emitted as a define, so the
+    other configs that build that kernel need not carry the knob."""
+
+    copy_only: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
+
+
+@dataclass
 class TOPK_XL_QUASAR(TemplateParameter):
     """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
 
@@ -3259,3 +3272,13 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reduce_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"
