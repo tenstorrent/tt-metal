@@ -34,6 +34,8 @@ from .operand import Operand
 class FpuNode:
     block_tiles_x = None
     block_tiles_y = None
+    # Set by route_unpack_to_dest: the copy unpacks to Dest as production does, converting to the Dest format.
+    production_unpack = False
 
     def __init__(
         self,

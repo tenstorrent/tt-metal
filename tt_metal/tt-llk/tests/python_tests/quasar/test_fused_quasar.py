@@ -9,7 +9,7 @@ from fuser.sweep import collect_fuser_cases
 
 yaml_files = sorted(FUSER_CONFIG_DIR.glob("*.yaml"))
 yaml_files += sorted((FUSER_CONFIG_DIR / "quasar").glob("*.yaml"))
-case_configs = collect_fuser_cases(yaml_files)
+case_configs = collect_fuser_cases(yaml_files, functional_variants=True)
 
 
 @skip_for_blackhole

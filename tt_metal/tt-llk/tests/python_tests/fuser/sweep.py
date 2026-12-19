@@ -62,6 +62,7 @@ _SFPU_OPERATION = SweepParameter(
     id_field="",
 )
 
+
 _SFPU_APPROXIMATION_MODE = SweepParameter(
     value_type=bool,
     all_values=(False, True),
@@ -269,9 +270,13 @@ def _expand_axes(
 
 
 def validated_fuser_configs(
-    test_name: str, definition: dict
+    test_name: str, definition: dict, *, functional_variants: bool = False
 ) -> Iterator[tuple[str, FuserConfig]]:
-    """Build valid cases before parametrization, filtering rejected sweep combinations."""
+    """Build valid cases before parametrization, filtering rejected sweep combinations.
+
+    A case whose datacopy production unpacks to Dest runs that route; functional_variants adds, for the
+    functional tests only, the same case with the YAML's own route (the FPU path), named `<case>__fpu_path`.
+    """
     supported_archs = definition.get("supported_archs")
     if (
         supported_archs is not None
@@ -288,11 +293,26 @@ def validated_fuser_configs(
         except ValueError as error:
             if not has_sweep:
                 raise
+            try:
+                FuserConfigSchema.load(case_name, config_dict, unrouted=True)
+            except ValueError:
+                pass
+            else:
+                # The case is valid on its own YAML route: only the production routing broke it. Dropping the id
+                # would silently lose coverage, so fail instead.
+                raise ValueError(
+                    f"Fuser case '{case_name}' is valid but not with the production unpack-to-Dest route:\n{error}"
+                ) from error
             rejected_count += 1
             logger.debug("REJECTED {}\n{}", case_name, error)
             continue
         valid_count += 1
         yield case_name, config
+        if functional_variants and config.global_config.unpack_routed:
+            variant_name = f"{case_name}__fpu_path"
+            yield variant_name, FuserConfigSchema.load(
+                variant_name, config_dict, unrouted=True
+            )
 
     if has_sweep:
         logger.debug(
@@ -325,11 +345,15 @@ def _log_fuser_to_file():
     )
 
 
-def collect_fuser_cases(yaml_files):
+def collect_fuser_cases(yaml_files, *, functional_variants: bool = False):
     _log_fuser_to_file()
     cases = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
         definition = FuserConfigSchema.load_definition(test_name)
-        cases.update(validated_fuser_configs(test_name, definition))
+        cases.update(
+            validated_fuser_configs(
+                test_name, definition, functional_variants=functional_variants
+            )
+        )
     return cases
