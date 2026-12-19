@@ -14,6 +14,7 @@
 //           Inactive token (pos < 0): empty record, n = 0 (adds no expert, weight 0).
 #include "../../fused/kernels/fused_common.hpp"
 #include "router_stage.hpp"
+#include "merge_tree.hpp"
 
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/tile_move_copy.h"
@@ -189,13 +190,20 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cand_base + t * NSUB * REC_BYTES);
         constexpr uint32_t QSTRIDE = B * NSUB * nemo_moe::CAND_WORDS;
         auto rec = [&](uint32_t h) { return base + (h / NSUB) * QSTRIDE + (h % NSUB) * nemo_moe::CAND_WORDS; };
+        nemo_moe::TopK tk;
+#ifdef MOE_FINAL2
+        // NEMO_MOE_FINAL2: tournament merge (merge_tree.hpp; same picks as the linear merge below)
+        if constexpr (NH >= 2 && (NH & (NH - 1)) == 0) {
+            tk.cnt = nemo_moe::merge_tree<NH, nemo_moe::TOPK>(rec, tk.ord, tk.id, tk.pb);
+        } else
+#endif
+        {
         uint32_t head[NH], ho[NH], hi[NH];
         for (uint32_t q = 0; q < NH; ++q) {
             head[q] = 0;
             ho[q] = rec(q)[0];
             hi[q] = rec(q)[16];
         }
-        nemo_moe::TopK tk;
         for (uint32_t k = 0; k < nemo_moe::TOPK; ++k) {
             uint32_t best = NH, bo = 0, bi = 0;
             for (uint32_t q = 0; q < NH; ++q) {
@@ -218,6 +226,49 @@ void kernel_main() {
             ho[best] = h < nemo_moe::TOPK ? c[h] : 0;
             hi[best] = h < nemo_moe::TOPK ? c[16 + h] : 0;
         }
+        }
+#ifdef MOE_ROUTE2
+        // two-phase route record (B = 1, direct to the experts): ids + n first (the expert readers start on them),
+        // then the weights (softfloat normalisation off the head's critical path; the expert BRISC waits for both)
+        for (uint32_t j = 0; j < 16; ++j) {
+            route[j] = j < tk.cnt ? tk.id[j] : 0;
+        }
+        route[15] = tk.cnt;
+        tr.mark(0x204);
+        {
+            ncf::Dest d;
+            ncf::ArgCursor a2 = a;
+            d.load(a2);
+            d.write(scr + 256, t * ROUTE_BYTES, 64);
+            noc_async_write_barrier();
+            if (d.kind == 0) {
+                noc_semaphore_inc(get_noc_addr(d.x0, d.y0, d.sem), 1);
+            } else {
+                noc_semaphore_inc_multicast(ncf::mcast_addr(d.x0, d.y0, d.x1, d.y1, d.sem), 1, d.num() - (d.loopback() ? 1 : 0));
+                if (d.loopback()) {
+                    noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], d.sem), 1);
+                }
+            }
+        }
+        tr.mark(0x206);
+        if (tk.cnt > 0) {
+            nemo_moe::route_weights(tk, route);
+        } else {
+            for (uint32_t j = 0; j < 32; ++j) {
+                route[j] = 0;
+            }
+        }
+        route[15] = tk.cnt;
+    }
+    tr.mark(0x207);
+    {
+        ncf::Dest d;
+        d.load(a);
+        d.write(scr + 256 + 64, t * ROUTE_BYTES + 64, 64);
+        d.signal();
+        noc_async_atomic_barrier();
+    }
+#else
         if (tk.cnt > 0) {
             nemo_moe::route_weights(tk, route);
         } else {
@@ -237,6 +288,7 @@ void kernel_main() {
         d.signal();
         noc_async_atomic_barrier();
     }
+#endif
     (void)ndest;
     (void)routes;
     tr.mark(0x205);

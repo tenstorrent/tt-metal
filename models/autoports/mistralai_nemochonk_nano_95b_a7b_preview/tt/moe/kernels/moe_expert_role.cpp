@@ -167,8 +167,9 @@ void kernel_main() {
             y[i] = 0;
         }
     }
-    // the lead combine core's relay (1) or, at B = 1 and with NEMO_MOE_ROUTE_DIRECT, the B routers' records
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_n"));
+    // the lead combine core's relay (1) or, at B = 1 and with NEMO_MOE_ROUTE_DIRECT, the B routers' records; with the
+    // two-phase route record (NEMO_MOE_FINAL2, B = 1) the weights come in a second write: wait for both (moe_route_nw)
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), get_named_compile_time_arg_val("moe_route_nw"));
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr) + 2048);

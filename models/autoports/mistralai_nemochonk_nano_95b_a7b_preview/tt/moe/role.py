@@ -74,6 +74,16 @@ YBLOCK = os.environ.get("NEMO_MOE_YBLOCK", "0") == "1"
 # with the forward x stream sent right behind the candidates; this tests whether that traffic delays them.
 RED_XAFTER = os.environ.get("NEMO_MOE_RED_XAFTER", "0") == "1"
 YBLOCK_DEFINES = [("MOE_YBLOCK", "1")] if YBLOCK else []
+# Router finalize (opt-in, NEMO_MOE_FINAL2=1): the merge router's k-way merge of the TP * NSUB candidate records as a
+# tournament (merge_tree.hpp, same picks; host check tests/host_merge_tree.cpp), and at B = 1 a two-phase route record:
+# ids + n multicast first (the expert readers start on them), the softfloat weight normalisation after, in a second
+# write the expert BRISC waits for. In-step B=1 (moe_b1head): candidates in -> merged + weighted 3.58 us, -> route at the
+# experts ~1.1 us more, on the head's critical path while DRAM is idle (streamer reads end ~20.8 us, experts go 23.1).
+FINAL2 = os.environ.get("NEMO_MOE_FINAL2", "0") == "1"
+
+
+def final2_defines(B):
+    return ([("MOE_FINAL2", "1")] + ([("MOE_ROUTE2", "1")] if B == 1 else [])) if FINAL2 else []
 
 
 def tail_ag(R, RT, TP):
@@ -435,7 +445,8 @@ class MoEDecode:
             {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_NSUB": NSUB, "moe_GP": GP,
              "moe_cb_logit": cb_logit,
              "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
-            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True, defines=list(SFPU_DEFINES),
+            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True,
+            defines=list(SFPU_DEFINES) + final2_defines(B),
             per_core={"ncrisc": r_ncrisc, "brisc": r_brisc,
                       "trisc": lambda chip, core: [self._tok(core) // NSUB // R, self._tok(core) % NSUB]}))
 
@@ -472,7 +483,8 @@ class MoEDecode:
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING, "moe_flag_off": NWc * RT * CT * tb32,
-             "moe_route_n": B if (B == 1 or ROUTE_DIRECT) else 1},
+             "moe_route_n": B if (B == 1 or ROUTE_DIRECT) else 1,
+             "moe_route_nw": (2 if (FINAL2 and B == 1) else 1) * (B if (B == 1 or ROUTE_DIRECT) else 1)},
             [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES) + PHASE_DEFINES + COMB_DEFINES + YBLOCK_DEFINES,
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
