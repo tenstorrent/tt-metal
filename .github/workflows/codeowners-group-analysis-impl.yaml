@@ -232,11 +232,42 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Checkbox request on PR #$REQUESTED_PR by $REQUESTER accepted"
 
+  # A manual run finds its PR from the branch, here rather than in the codeowners job, so the job's per-PR
+  # concurrency group can use the PR number. Without one (no open PR, or a failed lookup) the manual run stops: it
+  # would otherwise rewrite the summary outside the PR's lock.
+  dispatch-pr:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr-number: ${{ steps.find.outputs.pr-number }}
+    steps:
+      - name: Find the branch's PR
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.inputs.branch }}
+        run: |
+          PRS=$(curl -sS --fail --max-time 30 --get \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  --data-urlencode "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH" \
+                  --data-urlencode "state=open" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls") || {
+            echo "::error::Could not look up the PR for branch $BRANCH"
+            exit 1
+          }
+          echo "pr-number=$(echo "$PRS" | jq -r '.[0].number // empty')" >> "$GITHUB_OUTPUT"
+
   codeowners:
-    needs: [checkbox-gate]
+    needs: [checkbox-gate, dispatch-pr]
     if: >-
       !cancelled() && (
-        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_dispatch' &&
+         needs.dispatch-pr.result == 'success' &&
+         needs.dispatch-pr.outputs.pr-number != '') ||
         (github.event_name == 'issue_comment' &&
          github.event.issue.pull_request &&
          github.event.comment.user.type != 'Bot' &&
@@ -244,10 +275,15 @@ jobs:
         (github.event_name == 'workflow_run' && needs.checkbox-gate.outputs.should-run == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # One run per PR at a time: the summary rewrite carries the ping record forward from the comment it read, so an
+    # overlapping run could drop an entry another run had just appended.
     concurrency:
       group: >-
         codeowners-${{ github.event_name == 'workflow_run'
-        && format('checkbox-{0}', needs.checkbox-gate.outputs.pr-number)
+        && format('pr-{0}', needs.checkbox-gate.outputs.pr-number)
+        || github.event_name == 'issue_comment' && format('pr-{0}', github.event.issue.number)
+        || github.event_name == 'workflow_dispatch' && needs.dispatch-pr.outputs.pr-number
+        && format('pr-{0}', needs.dispatch-pr.outputs.pr-number)
         || github.run_id }}
       cancel-in-progress: false
     permissions:
@@ -542,36 +578,19 @@ jobs:
         env:
           ORG_TOKEN: ${{ steps.vault.outputs.token }}
           DISPATCH_BRANCH: ${{ github.event.inputs.branch }}
+          DISPATCH_PR_NUMBER: ${{ needs.dispatch-pr.outputs.pr-number }}
           PARSED_BRANCH: ${{ steps.req.outputs.branch }}
           PARSED_PR_NUMBER: ${{ steps.req.outputs.pr-number }}
         run: |
           # Determine branch and PR based on trigger type
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            # dispatch-pr already looked the PR up (with the branch URL-encoded) and the concurrency lock is keyed on
+            # its number, so process that PR rather than looking it up again.
             BRANCH="$DISPATCH_BRANCH"
-            echo "Manual trigger - Looking for PR associated with branch: $BRANCH"
-
-            # Use GitHub API to find PR for the branch
-            API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:$BRANCH&state=open"
-
-            echo "API URL: $API_URL"
-
-            # Get PR data
-            PR_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
-                           -H "Accept: application/vnd.github.v3+json" \
-                           "$API_URL")
-
-            # Extract PR number
-            PR_NUMBER=$(echo "$PR_DATA" | jq -r '.[0].number // empty')
-
-            if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
-              echo "Found PR #$PR_NUMBER for branch $BRANCH"
-              echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
-              echo "pr-exists=true" >> $GITHUB_OUTPUT
-            else
-              echo "No open PR found for branch $BRANCH"
-              echo "pr-number=" >> $GITHUB_OUTPUT
-              echo "pr-exists=false" >> $GITHUB_OUTPUT
-            fi
+            PR_NUMBER="$DISPATCH_PR_NUMBER"
+            echo "Manual trigger - Using PR #$PR_NUMBER for branch $BRANCH"
+            echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
+            echo "pr-exists=true" >> $GITHUB_OUTPUT
           else
             # Comment trigger - PR info is already available
             PR_NUMBER="$PARSED_PR_NUMBER"
@@ -1440,6 +1459,15 @@ jobs:
           # Most recent comment with our marker, posted by us or the old PAT user.
           EXISTING_COMMENT_ID=$(echo "$ALL_COMMENTS" | jq -r '[.[] | select((.user.login == "github-actions[bot]" or .user.login == "tenstorrent-github-bot") and (.body | contains("CodeOwners-Workflow-Bot")))] | sort_by(.created_at) | reverse | .[0].id')
 
+          # The summary is regenerated from scratch, so copy the hidden
+          # codeowners-ping-record block across from the comment it replaces.
+          if [ -n "$EXISTING_COMMENT_ID" ] && [ "$EXISTING_COMMENT_ID" != "null" ]; then
+            OLD_COMMENT_FILE=$(mktemp)
+            echo "$ALL_COMMENTS" | jq -r --argjson id "$EXISTING_COMMENT_ID" '.[] | select(.id == $id) | .body' > "$OLD_COMMENT_FILE"
+            python3 .github/scripts/codeowners_ping_record.py carry "$RUNNER_TEMP/codeowners_comment.md" "$OLD_COMMENT_FILE"
+            rm -f "$OLD_COMMENT_FILE"
+          fi
+
           # Use jq to properly escape the comment for JSON (use temp file for large comments)
           TEMP_JSON_FILE=$(mktemp)
           jq -n --rawfile body "$RUNNER_TEMP/codeowners_comment.md" '{"body": $body}' > "$TEMP_JSON_FILE"
@@ -2123,6 +2151,8 @@ jobs:
           SLACK_USERS_FILE: ${{ runner.temp }}/slack_users.json
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           GITHUB_TOKEN: ${{ steps.vault2.outputs.token }}
+          # Per-rule record of this selection; appended to the PR once Slack accepts the ping.
+          PING_RECORD_FILE: ${{ runner.temp }}/ping_record.json
         run: |
           python3 .github/scripts/select_owners_to_ping.py
 
@@ -2622,6 +2652,14 @@ jobs:
               echo "✅ Successfully sent Slack notification to channel $SLACK_CHANNEL (message ts: $SLACK_TS)"
               echo "📋 Notified users: $SELECTED_OWNERS"
               echo "📋 Notified groups: $SELECTED_SLACK_GROUPS"
+
+              # Record who was pinged in a hidden block on the CodeOwners bot
+              # comment, for the follow-up reminder. Best effort: never fails the step.
+              PR_NUMBER="$PR_NUMBER" \
+              PING_RECORD_FILE="${RUNNER_TEMP}/ping_record.json" \
+              GITHUB_TOKEN="${{ github.token }}" \
+              GITHUB_REPOSITORY="${{ github.repository }}" \
+                python3 .github/scripts/codeowners_ping_record.py append || true
             else
               SLACK_ERROR=$(echo "$SLACK_RESPONSE" | jq -r '.error // "Unknown error"')
               echo "❌ Failed to send Slack notification: $SLACK_ERROR"
