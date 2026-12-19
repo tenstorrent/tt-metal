@@ -173,19 +173,27 @@ def main():
         for order_by_start in (False, True):
             tpf.ORDER_BY_START = order_by_start
             M.prefill_forward(
-                torch.flip(tok, [1]), prompt_lens=[P], start_pos=[0], empty_slots=[2], page_tables_per_layer=t2, **pre
-            )  # stale content
+                torch.randint(300, 200000, (1, P), generator=torch.Generator().manual_seed(0)),
+                prompt_lens=[P],
+                start_pos=[0],
+                empty_slots=[2],
+                page_tables_per_layer=t2,
+                **pre,
+            )  # stale content: another (random) text
             M.prefill_forward(tok, prompt_lens=[128], start_pos=[0], empty_slots=[2], page_tables_per_layer=t2, **pre)
             o = M.prefill_forward(
                 tk2, prompt_lens=[P, P], start_pos=[512, 128], empty_slots=[3, 2], page_tables_per_layer=shared, **pre
             )
             ks = acc.kl_top1(o[:, 0], full[:, 0].expand(2, -1))
+            dl = (o[:, 0].float() - full[:, 0].float()).abs().amax(-1)  # KL alone misses it: the last token is certain
             print(
                 f"shared prefix written in the same call, rows by {'start' if order_by_start else 'slot'}: "
-                f"reader KL {ks[0][0].item():.5f} top1 {bool(ks[1][0])}, writer KL {ks[0][1].item():.5f}",
+                f"reader KL {ks[0][0].item():.5f} max|dlogit| {dl[0].item():.3f}, writer KL {ks[0][1].item():.5f} "
+                f"max|dlogit| {dl[1].item():.3f}",
                 flush=True,
             )
-        assert ks[0][0].item() < 0.01 and bool(ks[1][0]), "reader row of a shared prefix differs (rows by start)"
+        # chunked vs at-once differs by ~0.4-0.6 in max |dlogit|; a stale prefix by 7 (probe_prefix_read.py)
+        assert dl[0].item() < 2.0, "reader row of a shared prefix differs (rows by start)"
         # 5. time a 128-token prefill (device-sampled first token, as TTFT) and a 900-token suffix on a cached prefix
         for label, (s5, e5) in (("prefill 128", (0, 128)), ("suffix 128 at 448", (448, 576))):
             ts = []
