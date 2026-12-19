@@ -6,6 +6,9 @@
 #endif
 #ifdef REFINE_INDEX
 #include "refine.hpp"
+#ifdef NEMO_DIRECT_RANK
+#include "direct_rank.hpp"
+#endif
 #ifdef NEMO_FUSED_WINDOW
 #include "fused_window.hpp"
 #ifdef NEMO_SOURCE_ORDER
@@ -128,7 +131,13 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         }
 #ifdef HANDOFF_TAIL
         const auto handoff = handoff_active();
-#ifdef NEMO_FUSED_WINDOW
+#ifdef NEMO_DIRECT_RANK
+        bool joined = false;
+        if (handoff && refine::team::active(id, first, nr) &&
+            terminal_rank::attempt<Half>(peer, scores, local + page * i, end, r, joined)) {
+            continue;
+        }
+#elif defined(NEMO_FUSED_WINDOW)
         bool joined = false;
         if (handoff && refine::team::active(id, first, nr) &&
             fused_window::attempt<Half>(peer, scores, local + page * i, end, r, joined)) {
@@ -203,7 +212,7 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
             const auto refine_start = stamp();
 #endif
 #ifdef NEMO_TEAM_REFINE
-#ifdef NEMO_FUSED_WINDOW
+#if defined(NEMO_FUSED_WINDOW) || defined(NEMO_DIRECT_RANK)
             // A failed speculative repair already joined the other four
             // processors. Rebuild from immutable inputs and rescore locally.
             const bool parallel = !joined && refine::team::active(id, first, nr);

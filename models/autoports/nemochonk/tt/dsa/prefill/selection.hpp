@@ -850,10 +850,10 @@ inline void consume(
 #endif
         const auto selection = stamp();
 
-#if defined(FAST_TAIL) || defined(NEMO_FUSED_WINDOW)
+#if defined(FAST_TAIL) || defined(NEMO_FUSED_WINDOW) || defined(NEMO_DIRECT_RANK)
         // No ranking pass is necessary when every entry is forwarded.
         // The explicit IDs already have exactly the expected order.
-#ifdef NEMO_FUSED_WINDOW
+#if defined(NEMO_FUSED_WINDOW) || defined(NEMO_DIRECT_RANK)
         if (last && size <= TOP && !initial && handoff_active()) {
 #else
         if (last && size <= TOP) {

@@ -100,6 +100,47 @@ def report_scan(events, full, relay_ring=False):
         show(half + " checkpoint 1-4", counters.sum(dim=2))
 
 
+def report_terminal_rank(records):
+    buckets = [0] * 6
+    rows = []
+    for rank, table in enumerate(records.long().tolist()):
+        for query in range(0, 512, 2):
+            if query // 8 % 4 != rank:
+                continue
+            timing, trace = table[query : query + 2]
+            assert timing[1] == 2 and trace[1] == trace[9] == 0
+            for half in (0, 1):
+                count, _, tail, flags, dma, ranked, repaired, finish = trace[half * 8 : (half + 1) * 8]
+                status = flags & 15
+                assert 1 <= status <= 5 and 0 <= tail <= 4096 and tail <= count <= 14336
+                buckets[status] += 1
+                phases = [dma, ranked - dma, max(0, repaired - ranked), max(0, finish - repaired)]
+                # Column 4 includes the peer gather barrier and the worker's final publication.
+                rows.append(
+                    (timing[4], max(dma, ranked, repaired, finish), query + half, status, count, tail, flags, phases)
+                )
+    assert len(rows) == 512
+    print("direct rank rows, size fallback, rank fallback, repair replay, ordered, sorted", buckets[1:])
+    for key, desc in [(0, "last merge interval"), (1, "longest direct attempt")]:
+        span, _, row, status, count, tail, flags, phases = max(rows, key=lambda x: (x[key], x[1]))
+        print(
+            desc,
+            row,
+            "status",
+            status,
+            "total/tail/near",
+            count,
+            tail,
+            (flags >> 4) & 255,
+            "cutoff high",
+            hex(flags >> 12),
+            "merge us/token",
+            round(span / 691200, 4),
+            "DMA/rank/refine/emit",
+            [round(x / 691200, 4) for x in phases],
+        )
+
+
 def run(
     mesh,
     prefix,
@@ -235,6 +276,7 @@ def run(
     rank_window,
     fused_window,
     source_order,
+    direct_rank,
     pair_digits,
     retained_pairs,
     window_stream,
@@ -511,6 +553,7 @@ def run(
         rank_window=rank_window,
         fused_window=fused_window,
         source_order=source_order,
+        direct_rank=direct_rank,
         pair_digits=pair_digits,
         retained_pairs=retained_pairs,
         window_stream=window_stream,
@@ -550,6 +593,8 @@ def run(
             records = torch.stack([ttnn.to_torch(t) for t in counters])
             if scan_epochs:
                 report_scan(records[:, capacity:], full=prefix >= 32768 and tokens == capacity, relay_ring=relay_ring)
+            if direct_rank and scan_epochs and tokens == capacity == 512 and prefix >= 262144:
+                report_terminal_rank(records[:, :capacity])
             all_workers = records[:, :capacity].reshape(-1, 16).float()
             stats = all_workers[all_workers[:, 1] > 0]
             end = stats[:, 6]
@@ -777,6 +822,7 @@ def run(
                     "rank_window": False,
                     "fused_window": False,
                     "source_order": False,
+                    "direct_rank": False,
                     "pair_digits": False,
                 },
             )
@@ -1099,6 +1145,7 @@ def check_case(mesh, args, ckpt, path):
                 a.rank_window,
                 a.fused_window,
                 a.source_order,
+                a.direct_rank,
                 a.pair_digits,
                 a.retained_pairs,
                 a.window_stream,
@@ -1239,6 +1286,7 @@ def main():
     parser.add_argument("--rank-window", action="store_true")
     parser.add_argument("--fused-window", action="store_true")
     parser.add_argument("--source-order", action="store_true")
+    parser.add_argument("--direct-rank", action="store_true")
     parser.add_argument("--pair-digits", action="store_true")
     parser.add_argument("--retained-pairs", action="store_true")
     parser.add_argument("--window-stream", action="store_true")

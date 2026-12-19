@@ -190,6 +190,7 @@ def bind(
     rank_window=False,
     fused_window=False,
     source_order=False,
+    direct_rank=False,
     pair_digits=False,
     retained_pairs=False,
     window_stream=False,
@@ -995,7 +996,9 @@ def bind(
         cache_options.append(("NEMO_PAIR_DIGITS", "1"))
     if source_order:
         assert fused_window and ordered_bits
-    if fused_window:
+    if direct_rank:
+        assert not (fused_window or source_order)
+    if fused_window or direct_rank:
         assert rank_window and team_refine and mask_pairs and peer_signals
         assert compact and trim_merge and sample_threshold == 4 and not fast_tail
     if team_refine or rank_window:
@@ -1174,6 +1177,8 @@ def bind(
             defines.append(("NEMO_SPARSE_TABLE", "1"))
         if source_order and name in ("read.cpp", "write.cpp"):
             defines.append(("NEMO_SOURCE_ORDER", "1"))
+        if direct_rank and name in ("read.cpp", "write.cpp"):
+            defines.append(("NEMO_DIRECT_RANK", "1"))
         if fused_window and name in ("read.cpp", "write.cpp"):
             defines.append(("NEMO_FUSED_WINDOW", "1"))
         if mask_pairs and name in ("read.cpp", "write.cpp"):

@@ -135,6 +135,7 @@ class DSA:
     rank_window = False
     fused_window = False
     source_order = False
+    direct_rank = False
     pair_digits = False
     retained_pairs = False
     window_stream = False
@@ -357,6 +358,7 @@ class DSA:
                     rank_window=self.rank_window,
                     fused_window=self.fused_window,
                     source_order=self.source_order,
+                    direct_rank=self.direct_rank,
                     pair_digits=self.pair_digits,
                     retained_pairs=self.retained_pairs,
                     window_stream=self.window_stream,

@@ -125,6 +125,7 @@ def main():
         "rank_window",
         "fused_window",
         "source_order",
+        "direct_rank",
         "pair_digits",
         "retained_pairs",
         "window_stream",

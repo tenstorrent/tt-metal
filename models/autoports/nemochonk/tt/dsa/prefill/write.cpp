@@ -876,6 +876,12 @@ void kernel_main() {
                 for (uint32_t j = 0; j < 4; ++j) {
                     noc_async_write(buffer + 64 * j, debug.get_noc_addr(TOKENS + 4 * id + j), 64);
                 }
+#ifdef NEMO_DIRECT_RANK
+                if (handoff_active() && refine::team::active(id, start + mine, owned)) {
+                    noc_async_write(
+                        get_read_ptr(INFO) + terminal_rank::PROFILE, debug.get_noc_addr(query_row(i, id, 1, rank)), 64);
+                }
+#endif
                 noc_async_write_barrier();
             }
 #endif

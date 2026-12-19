@@ -150,6 +150,7 @@ def check(mesh, ckpt, args):
             pair.stage.rank_window = False
             pair.stage.fused_window = False
             pair.stage.source_order = False
+            pair.stage.direct_rank = False
             pair.stage.pair_digits = False
             pair.stage.retained_pairs = False
             pair.stage.window_stream = False
@@ -276,6 +277,10 @@ def check(mesh, ckpt, args):
     if args.paired_bins:
         with patch.object(DSA, "idle_bins", False):
             sibling.append(setup(rows, False))
+    if args.paired_direct_rank:
+        use_order = args.paired_direct_rank == "order"
+        with patch.multiple(DSA, direct_rank=False, source_order=use_order, fused_window=use_order):
+            sibling.append(setup(rows, False))
     if args.paired_order:
         with patch.object(DSA, "source_order", False):
             sibling.append(setup(rows, False))
@@ -345,6 +350,7 @@ def check(mesh, ckpt, args):
                 args.roll_six
                 or args.paired_hits
                 or args.paired_window
+                or args.paired_direct_rank
                 or args.paired_order
                 or args.paired_pack
                 or args.paired_digits
@@ -402,6 +408,7 @@ def check(mesh, ckpt, args):
                             args.roll_six
                             or args.paired_hits
                             or args.paired_window
+                            or args.paired_direct_rank
                             or args.paired_order
                             or args.paired_pack
                             or args.paired_digits
@@ -483,6 +490,8 @@ def check(mesh, ckpt, args):
                 tests.append(("independent masks", rows))
             elif args.paired_pack:
                 tests.append(("MATH blend", rows))
+            elif args.paired_direct_rank:
+                tests.append(("source order" if args.paired_direct_rank == "order" else "rank window", rows))
             elif args.paired_order:
                 tests.append(("full chronological sort", rows))
             elif args.paired_window:
@@ -572,6 +581,7 @@ def main():
     p.add_argument("--paired-zero", action="store_true", help="Time --repeat-exit beside --zero-scatter")
     p.add_argument("--paired-hits", action="store_true", help="Time the masked pair reader without --hit-path")
     p.add_argument("--paired-window", action="store_true", help="Also time the locally trimmed tail")
+    p.add_argument("--paired-direct-rank", choices=("rank", "order"), help="Compare direct ranking to a sibling")
     p.add_argument("--paired-order", action="store_true", help="Also time unconditional chronological sorting")
     p.add_argument("--paired-pack", action="store_true", help="Time MATH and PACK blending on identical inputs")
     p.add_argument("--paired-fold", action="store_true", help="Time independent and interleaved SFPU masks")
@@ -695,6 +705,23 @@ def main():
         if args.paired_fold:
             p.error("--paired-fold requires --fold-mask on the six-shard BF16 T4096 path without other probes")
         p.error("--paired-pack requires --pack-blend on the six-shard BF16 T4096 path without other probes")
+    if args.paired_direct_rank and (
+        not DSA.direct_rank
+        or DSA.source_order
+        or DSA.fused_window
+        or not DSA.team_refine
+        or not DSA.rank_window
+        or DSA.long_shards != 6
+        or args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_direct_rank")
+    ):
+        p.error("--paired-direct-rank needs --direct-rank on six-shard BF16 T4096 without other probes")
     if args.paired_order and (args.paired_window or not DSA.source_order):
         p.error("--paired-order needs --source-order and cannot be combined with --paired-window")
     if args.paired_window and DSA.source_order:

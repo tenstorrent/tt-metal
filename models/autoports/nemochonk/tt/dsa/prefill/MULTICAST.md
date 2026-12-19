@@ -2441,3 +2441,75 @@ exact heads and IDs. In the 1797640911 T4096 setup add `--relay-skew
 --rank-window --team-refine --relay-depth 3` before the check name
 and `--paired-depth` after it. Compare output and cache bytes.
 Also run a separate `--roll-six 16` to exercise the W2 input alias.
+
+### Emitting the terminal winners after exact repair
+
+This experiment took .25 agent h from 08:24 to 08:39 UTC, December
+19. Estimate 1.5–3 h for the investigation. The first design would
+use all 30 processors in the six-worker group for the rescore.
+On the prior 1024-row FP32 workload proxy, assuming 16.5–23k cycles
+per key and a 30k-cycle rendezvous, it saved only .087–.138 µs per
+query. Keep the five local processors. No device timing yet.
+
+Replay 1797663368 with sparse page lookup, relay skew, team refinement
+and rank windows at prefix 811008 took 7.454 µs per query to the last
+scan and 8.949 to the last index. The opt-in `--direct-rank` targets
+that gap. It requires the six-shard team and rank window and replaces
+the separate `--fused-window` and `--source-order` experiments.
+
+* Load each merged list once, including the untrimmed tail. Keep the
+  original local selection for short and partial owner groups and for
+  merged lists outside 2049–6144 entries. The histogram has the high
+  twelve bits in its first pass and seven more bits in its second.
+  Each count holds both the total and the tail population. Neither
+  halfword can carry. The histogram, 6144 halfword indices and two
+  small crossing arrays fit in 30408 bytes before the 32 KiB scratch
+  becomes a rescore batch.
+* The local tail selector leaves the global provisional 2048th key
+  unchanged. Require the entire 8192-wide digit at the lower edge of
+  the near interval and every higher key to fit in the tail's own
+  2048 winners. Preserve near order even if the original local selector
+  separated adjacent high eleven-bit buckets. Prefix pads stay in
+  place and the tail DMA rounds up without changing its true length.
+* Count the fixed winners without writing their indices. Convert only
+  near tail IDs to absolute positions for the unchanged rescore and
+  stable repair. Mark the resulting near winners and losers explicitly.
+  Then the original cutoff comparison on all other keys and a single
+  pass over the IDs give the chronological output. An inversion takes
+  the original sort. A failed certificate or repair reruns the ordinary
+  selector from immutable inputs. After a failed repair the second
+  rescore stays on the one mover that requested it. Each row still
+  joins the team exactly once.
+
+A CPU proxy used all 4096 queries of 1797603235 at 811008, live
+causal positions and skewed boundaries. FP32 provisional scores and
+simulated checkpoints approximate candidate populations. With the
+production integer rescore on the captured BF16 operands, the two
+merges matched 57176 ordered near IDs and 8388608 winning IDs. All
+4096 lists passed certification and repair, nine required the
+high-bucket split and two needed the chronology sort. ASan and UBSan
+also covered 30000 synthetic lists, 273 high-bucket splits and 3236
+failed repairs. The 61440000 final IDs matched. Mocked comparisons
+covered 1152 descriptors and 44 invalid paired commands. Twelve
+synthetic Blackhole mover builds succeeded, including the baseline.
+The ordinary candidate added 5204 and 5156 text bytes to the two
+unlinked objects. Check actual JIT fit.
+
+The Blackhole instruction interpreter included the original token
+positions, both stand-alone local trim and merged rank, plus stable
+repair and final ordering. It omitted DMA, barriers and the rescore
+loop. At one instruction per cycle the mean of eight peak ranking
+costs drops .474→.235 µs per query. With three load-dependency and
+two taken-branch cycles the estimate is .801→.334. Charging each team
+23k cycles per five keys and taking the maximum over the mesh gives
+.226–.460 µs per query saved against rank-window and .048–.090 over
+the earlier fused-window and source-order pair. The latter simulation
+omits the local 8 KiB copy. A sustained .226–.460 across the last
+786432 queries in eight layers is 1.42–2.89 s at 1M. No CB, barrier,
+score arithmetic, launch or change to defaults is involved.
+
+Repeat 1797663368 with `--direct-rank`. For 1797663256 add the
+same option before the check name and `--paired-direct-rank rank`
+after it. Use `--paired-direct-rank order` to compare against fused
+ranking and source order. Keep all eight replay layers, seven window
+checks, cache checks and an independent `--roll-six 16` comparison.
