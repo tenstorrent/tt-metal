@@ -262,6 +262,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 04:0xZ mqa_kringt (b7402ade271): kring cost per MQA layer: b1 32K +1.4 us, b1 1M +19.9 (cause: page-table load
+  of the whole row in serial 4 KB reads; fixed in 8b918ab2e9d, opt-in), B=16 32K +22.8 us (~0.18 ms/step,
+  unexplained, being split by mqa_kringd). Without kring the 1M build does not fit (B=16 1M: L1 clash), so the
+  alternative is a shorter served max context; kring goes default unless mqa_kringd shows a large cost. Next
+  measurement: B=16 steps with 1-2 long users (128K-1M) and the rest short, with the default ring.
 - 03:4xZ moe_epb16 (8a4390d, NEMO_MOE_EPB16=4): B=16 step 20.637 -> 19.551 ms (-1.086; expected -1.8 to -2.1),
   in-step MoE 404.9 -> 372.9 us/program, bit-identical (routes, gain, KL, greedy unchanged); bucket switching KL
   mean 3.15e-4, top-1 36/36; L1 margin 157 KB. Kept (default flip by the MoE agent). Shortfall: compute per
