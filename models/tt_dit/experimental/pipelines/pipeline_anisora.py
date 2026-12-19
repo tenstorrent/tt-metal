@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 
 
 class AniSoraPipeline(WanPipelineI2V):
+    # Ring on the Blackhole 4x8, as its tests run it (WanPipelineI2V's is Linear).
+    _VARIANT_PRESETS_BH = {(4, 8): {"topology": ttnn.Topology.Ring}}
+
     HF_REPO = "IndexTeam/Index-anisora"
     HIGH_NOISE_FILE = "V3.2/high_noise_model/diffusion_pytorch_model.safetensors"
     LOW_NOISE_FILE = "V3.2/low_noise_model/diffusion_pytorch_model.safetensors"
@@ -51,9 +54,9 @@ class AniSoraPipeline(WanPipelineI2V):
     ANISORA_BOUNDARY_RATIO = 0.9
 
     @classmethod
-    def _config_overrides(cls) -> dict[str, object]:
+    def _variant_defaults(cls) -> dict[str, object]:
         # Matches upstream anisoraV3.2/wan/configs/wan_i2v_A14B.py.
-        return {**super()._config_overrides(), "boundary_ratio": cls.ANISORA_BOUNDARY_RATIO}
+        return {**super()._variant_defaults(), "boundary_ratio": cls.ANISORA_BOUNDARY_RATIO}
 
     def __init__(
         self,

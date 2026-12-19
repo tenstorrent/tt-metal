@@ -188,10 +188,16 @@ def test_tt_dit_accuracy(
     logger.info(f"  Inference steps: {num_inference_steps}")
 
     # Create pipeline similar to test_performance_flux1.py
+    # A model with config overrides runs the config its device params were built from.
+    config_args = {}
+    if "config" in model_metadata:
+        config_args["pipeline_config"] = dit_pipeline.get_pipeline_config(
+            tuple(mesh_device.shape), **model_metadata["config"]
+        )
     pipeline = dit_pipeline.create_pipeline(
         mesh_device=mesh_device,
         checkpoint_name=model_location_generator(model_metadata["hf_id"]),
-        **model_metadata.get("pipeline_args", {}),
+        **config_args,
     )
 
     images = []

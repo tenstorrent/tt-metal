@@ -92,6 +92,9 @@ def _patch_torch_transformer_random(seed: int = 0):
 
 
 class WanDistillPipelineI2V(WanPipelineI2V):
+    # Ring on the Blackhole 4x8, as its tests run it (WanPipelineI2V's is Linear).
+    _VARIANT_PRESETS_BH = {(4, 8): {"topology": ttnn.Topology.Ring}}
+
     LIGHTX2V_REPO = "lightx2v/Wan2.2-Distill-Models"
     HIGH_NOISE_FILE = "wan2.2_i2v_A14b_high_noise_lightx2v_4step.safetensors"
     LOW_NOISE_FILE = "wan2.2_i2v_A14b_low_noise_lightx2v_4step.safetensors"
@@ -100,9 +103,9 @@ class WanDistillPipelineI2V(WanPipelineI2V):
     DISTILL_BOUNDARY_RATIO = 0.5
 
     @classmethod
-    def _config_overrides(cls) -> dict[str, object]:
+    def _variant_defaults(cls) -> dict[str, object]:
         # The 4-step distill splits 2 high-noise + 2 low-noise steps.
-        return {**super()._config_overrides(), "boundary_ratio": cls.DISTILL_BOUNDARY_RATIO}
+        return {**super()._variant_defaults(), "boundary_ratio": cls.DISTILL_BOUNDARY_RATIO}
 
     def __init__(
         self,

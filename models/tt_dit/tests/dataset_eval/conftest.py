@@ -84,10 +84,8 @@ targets_setup = {
         "hf_id": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         "num_inference_steps": 40,
         "pipeline": WanPipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-        },
-        "pipeline_args": {"config_overrides": {"topology": ttnn.Topology.Linear}},
+        # get_pipeline_config overrides: Linear CCLs on a line fabric.
+        "config": {"topology": ttnn.Topology.Linear},
         "accuracy": {"16": {"clip_valid_range": [28.25276, 30.00036]}},
         "is_video": True,
         "extra_args": {"output_type": "pil"},
@@ -187,7 +185,8 @@ def device_params(request, model_id):
         return {**setup["device_params"], **overrides}
     mesh_shape = request.node.callspec.params["mesh_device"]
     try:
-        return setup["pipeline"].get_device_params(mesh_shape, **overrides)
+        pipeline_config = setup["pipeline"].get_pipeline_config(mesh_shape, **setup.get("config", {}))
+        return setup["pipeline"].get_device_params(mesh_shape, pipeline_config, **overrides)
     except MissingPresetError as error:
         pytest.skip(str(error))
 

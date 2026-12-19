@@ -8,12 +8,20 @@ import os
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from loguru import logger
 from PIL import Image
 
 import ttnn
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import center_crop_to_aspect
+
+# Each chip type's layouts that tests also run on the other chip type.
+WH_LAYOUT_2X4 = {"sp": (2, 0), "tp": (4, 1), "num_links": 1, "is_fsdp": True}
+WH_LAYOUT_4X8 = {"num_links": 4, "is_fsdp": True}
+BH_LAYOUT_4X8 = {"num_links": 2, "is_fsdp": False}
+BH_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Wormhole runs this layout as its preset")
+WH_ONLY = pytest.mark.skipif(ttnn.device.is_blackhole(), reason="Blackhole runs this layout as its preset")
 
 
 # A photo from the repo, so CI needs no download. 2048x1365, so the pipeline center-crops it to each

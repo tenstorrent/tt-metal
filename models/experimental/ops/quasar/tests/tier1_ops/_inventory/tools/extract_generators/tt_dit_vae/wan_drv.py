@@ -226,7 +226,7 @@ def do_pipelines():
             1,
             "480p",
             "t2v",
-            [f"{PW}[2x2_sp0tp1-resolution_480p-t2v]", f"{PP}[2x2sp0tp1nl2_linear_is_fsdp1-resolution_480p-t2v]"],
+            [f"{PW}[2x2-resolution_480p-t2v]", f"{PP}[2x2-resolution_480p-t2v]"],
             False,
         ),
         (
@@ -239,7 +239,7 @@ def do_pipelines():
             1,
             "720p",
             "t2v",
-            [f"{PW}[wh_4x8_sp1tp0-resolution_720p-t2v]", f"{PP}[4x8sp1tp0nl4_ring_is_fsdp1-resolution_720p-t2v]"],
+            [f"{PW}[4x8_ring-resolution_720p-t2v]", f"{PP}[4x8_ring-resolution_720p-t2v]"],
             False,
         ),
         (
@@ -252,7 +252,7 @@ def do_pipelines():
             1,
             "480p",
             "i2v",
-            [f"{PP}[4x8sp1tp0nl4_ring_is_fsdp1-resolution_480p-i2v]"],
+            [f"{PP}[4x8_ring-resolution_480p-i2v]"],
             False,
         ),
         (
@@ -265,7 +265,7 @@ def do_pipelines():
             1,
             "720p",
             "i2v",
-            [f"{PP}[4x8sp1tp0nl4_ring_is_fsdp1-resolution_720p-i2v]"],
+            [f"{PP}[4x8_ring-resolution_720p-i2v]"],
             False,
         ),
         (
@@ -278,7 +278,7 @@ def do_pipelines():
             None,
             "480p",
             "t2v",
-            [f"{PW}[ring_bh_4x8_sp1tp0-resolution_480p-t2v]"],
+            [f"{PW}[4x8_ring-resolution_480p-t2v]"],
             False,
         ),
         (
@@ -291,7 +291,7 @@ def do_pipelines():
             None,
             "720p",
             "t2v",
-            [f"{PW}[ring_bh_4x8_sp1tp0-resolution_720p-t2v]", f"{PP}[4x8sp1tp0nl2_ring_is_fsdp0-resolution_720p-t2v]"],
+            [f"{PW}[4x8_ring-resolution_720p-t2v]", f"{PP}[4x8_ring-resolution_720p-t2v]"],
             False,
         ),
         (
@@ -304,7 +304,7 @@ def do_pipelines():
             None,
             "720p",
             "i2v",
-            [f"{PP}[4x8sp1tp0nl2_linear_is_fsdp0-resolution_720p-i2v]"],
+            [f"{PP}[4x8_line-resolution_720p-i2v]"],
             False,
         ),
         (
@@ -317,7 +317,7 @@ def do_pipelines():
             None,
             "480p",
             "i2v",
-            [f"{PP}[4x8sp1tp0nl2_linear_is_fsdp0-resolution_480p-i2v]"],
+            [f"{PP}[4x8_line-resolution_480p-i2v]"],
             False,
         ),
         (
@@ -330,7 +330,7 @@ def do_pipelines():
             None,
             "720p",
             "t2v",
-            [f"{PP}[4x32sp1tp0nl2_ring_is_fsdp0-resolution_720p-t2v]", f"{PW}[bh_4x32sp1tp0-resolution_720p-t2v]"],
+            [f"{PP}[4x32-resolution_720p-t2v]", f"{PW}[4x32-resolution_720p-t2v]"],
             True,
         ),
         (
@@ -343,7 +343,7 @@ def do_pipelines():
             None,
             "720p",
             "i2v",
-            [f"{PP}[4x32sp1tp0nl2_ring_is_fsdp0-resolution_720p-i2v]", f"{PW}[bh_4x32sp1tp0-resolution_720p-i2v]"],
+            [f"{PP}[4x32-resolution_720p-i2v]", f"{PW}[4x32-resolution_720p-i2v]"],
             True,
         ),
     ]

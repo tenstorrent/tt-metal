@@ -39,9 +39,8 @@ import torch
 from loguru import logger
 from PIL import Image
 
-import ttnn
 from models.tt_dit.experimental.pipelines.pipeline_wan_svi import WanPipelineSVI
-from models.tt_dit.utils.test import line_params, ring_params
+from models.tt_dit.utils.test import preset_row
 
 PromptArg = Union[str, List[str]]
 FloatArg = Union[float, List[float]]
@@ -185,12 +184,12 @@ def _touch(path) -> str:
 
 
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), (2, 4), 2, True, line_params, ttnn.Topology.Linear, False],
-        [(4, 8), (4, 8), 2, False, ring_params, ttnn.Topology.Ring, False],
+        preset_row(WanPipelineSVI, (2, 4)),
+        preset_row(WanPipelineSVI, (4, 8)),
     ],
-    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring"],
+    ids=["2x4", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -206,17 +205,13 @@ def _touch(path) -> str:
 )
 def test_long_video(
     mesh_device,
-    mesh_shape,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_config,
     width,
     height,
-    is_fsdp,
     regime,
 ):
     config = _read_svi_config(regime, width, height)
-    mesh_device = mesh_device.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = mesh_device.create_submesh(mesh_device.shape)
     pipeline = WanPipelineSVI(
         device=mesh_device,
         config=WanPipelineSVI.default_config(
@@ -224,12 +219,7 @@ def test_long_video(
             height=config.height,
             width=config.width,
             num_frames=config.num_frames,
-            config_overrides={
-                "num_links": num_links,
-                "dynamic_load": dynamic_load,
-                "topology": topology,
-                "is_fsdp": is_fsdp,
-            },
+            pipeline_config=pipeline_config,
         ),
         **_pipeline_kwargs(config),
     )

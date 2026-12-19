@@ -33,6 +33,7 @@ from pathlib import Path
 
 from loguru import logger
 
+import ttnn
 from models.tt_dit.experimental.lora.adapter_loader import AdapterHandle, load_adapter_into
 from models.tt_dit.layers.lora import LoRAMixin
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
@@ -265,3 +266,6 @@ class WanPipelineRuntimeLoRA(_LoRAPipelineMixin, WanPipeline):
 
 class WanPipelineI2VRuntimeLoRA(_LoRAPipelineMixin, WanPipelineI2V):
     """I2V pipeline with runtime LoRA support."""
+
+    # Ring on the Blackhole 4x8, as on main (WanPipelineI2V's is Linear).
+    _VARIANT_PRESETS_BH = {(4, 8): {"topology": ttnn.Topology.Ring}}
