@@ -1,5 +1,8 @@
 # Migrate Device Operation to TMP (Template Metaprogramming) Pattern
 
+> [!NOTE]
+> **Historical document.** The migration this guide describes is finished: no device operation on main still uses the old vector-based structure (`operation::ProgramWithCallbacks`, `operation::run`). The program factory structure shown below (`shared_variables_t`, `CachedProgram`, `create`, `override_runtime_arguments` returning `void`) is also legacy. Newer factories, including the current Dropout factories in `ttnn/cpp/ttnn/operations/experimental/dropout/device/dropout_program_factory.hpp`, use `create_program_artifacts` / `create_mesh_workload_artifacts` from `ttnn/api/ttnn/metal_v2_artifacts.hpp`. For the factory kinds the framework accepts, see `ttnn/api/ttnn/operation_concepts.hpp`.
+
 **Task**: Migrate a device operation from the old vector-based structure to the new TMP device operation pattern that eliminates unnecessary heap allocations.
 
 **Instructions**:
