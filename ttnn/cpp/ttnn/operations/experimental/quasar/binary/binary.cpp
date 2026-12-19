@@ -347,16 +347,26 @@ inline bool is_layout_or_scalar([[maybe_unused]] unary::ScalarVariant input, [[m
     return true;
 }
 
-inline Tensor to_layout(const Tensor& input, Layout layout) {
+inline Tensor to_layout(const Tensor& input, Layout layout, const std::optional<CoreRangeSet>& sub_core_grids) {
     if (detail::is_layout_or_scalar(input, layout)) {
         return input;
     }
 
-    return ttnn::operations::experimental::quasar::to_layout(input, layout);
+    // A sharded tensor is converted where its shards live; the tilize and untilize factories reject a grid for it.
+    return ttnn::operations::experimental::quasar::to_layout(
+        input, layout, std::nullopt, std::nullopt, input.is_sharded() ? std::nullopt : sub_core_grids);
 }
 
-inline float to_layout(float input, [[maybe_unused]] Layout layout) { return input; }
-inline unary::ScalarVariant to_layout(unary::ScalarVariant input, [[maybe_unused]] Layout layout) { return input; }
+inline float to_layout(
+    float input, [[maybe_unused]] Layout layout, [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids) {
+    return input;
+}
+inline unary::ScalarVariant to_layout(
+    unary::ScalarVariant input,
+    [[maybe_unused]] Layout layout,
+    [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids) {
+    return input;
+}
 
 constexpr bool is_associative(BinaryOpType op) {
     return op == BinaryOpType::ADD || op == BinaryOpType::MUL || op == BinaryOpType::EQ || op == BinaryOpType::NE ||
@@ -532,45 +542,23 @@ inline auto invoke_binary_ng_impl(
         TT_FATAL(*dtype == out_dtype, "If both output dtype and output tensor are provided, their dtypes should match");
     }
 
-    // RM is never BFLOAT8 or BFLOAT4 so we can assume it goes in here.
-
     const auto input_a_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(lhs, Layout::ROW_MAJOR);
     const auto input_b_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(rhs, Layout::ROW_MAJOR);
-    const auto input_a_sharded = lhs.memory_config().is_sharded();
-    const auto input_b_sharded = [&]() {
-        if constexpr (requires { rhs.memory_config(); }) {
-            return rhs.memory_config().is_sharded();
-        } else {
-            return false;
-        }
-    }();
     // we don't support to_layout with optional output tensor
     TT_FATAL(
         !(output_preallocated && input_a_rm && input_b_rm),
         "Optional output tensor with Row Major input is not supported right now for Elementwise operations");
-    if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
-        auto result = ttnn::prim::qsr::binary_ng(
-            lhs,
-            rhs,
-            binary_op_type,
-            out_dtype,
-            memory_config,
-            output,
-            fast_and_approximate_mode,
-            lhs_activations,
-            rhs_activations,
-            post_activations,
-            std::nullopt,
-            sub_core_grids,
-            sub_device_id);
-
-        return result;
-    }
-    // Either one or both are tiles
-    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(lhs, Layout::TILE);
-    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(rhs, Layout::TILE);
+    // MX and block-float tensors exist in TILE layout only, and two row-major inputs give a row-major result.
+    const bool tile_only_dtype = tt::tt_metal::is_mx(out_dtype) || tt::tt_metal::is_block_float(out_dtype);
+    TT_FATAL(
+        !(input_a_rm && input_b_rm && tile_only_dtype),
+        "Two row-major inputs give a row-major output, and a row-major output cannot have the dtype {}",
+        out_dtype);
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
+    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(lhs, Layout::TILE, sub_core_grids);
+    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(rhs, Layout::TILE, sub_core_grids);
 
     auto result = ttnn::prim::qsr::binary_ng(
         input_a,
@@ -591,7 +579,7 @@ inline auto invoke_binary_ng_impl(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm and input_b_rm) {
-        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR);
+        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
     }
 
     return result;
@@ -667,33 +655,12 @@ Tensor invoke_binary_ng_isclose(
 
     const auto input_a_rm = fa.layout() == Layout::ROW_MAJOR;
     const auto input_b_rm = fb.layout() == Layout::ROW_MAJOR;
-    const auto input_a_sharded = fa.memory_config().is_sharded();
-    const auto input_b_sharded = fb.memory_config().is_sharded();
 
     using BinaryOpType = ttnn::operations::experimental::quasar::binary_ng::BinaryOpType;
 
-    if (input_a_rm && input_b_rm && !input_a_sharded && !input_b_sharded) {
-        return ttnn::prim::qsr::binary_ng(
-            fa,
-            fb,
-            BinaryOpType::ISCLOSE,
-            std::nullopt,
-            memory_config,
-            output,
-            std::nullopt,
-            {},
-            {},
-            {},
-            std::nullopt,
-            sub_core_grids,
-            std::nullopt,
-            rtol,
-            atol,
-            equal_nan);
-    }
-
-    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(fa, Layout::TILE);
-    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(fb, Layout::TILE);
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
+    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(fa, Layout::TILE, sub_core_grids);
+    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(fb, Layout::TILE, sub_core_grids);
     auto result = ttnn::prim::qsr::binary_ng(
         input_a,
         input_b,
@@ -716,7 +683,7 @@ Tensor invoke_binary_ng_isclose(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm && input_b_rm) {
-        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR);
+        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
     }
     return result;
 }

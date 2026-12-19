@@ -9,7 +9,8 @@
 namespace ttml::ops {
 
 // Fused implementation using custom sdpa_fw and sdpa_bw kernels (default)
-// When no mask is provided, uses on-device causal mask generation
+// When no mask is provided, uses on-device causal mask generation. With a (1, 1, Sq, Sk) mask, the key/value
+// sequence may be longer or shorter than the query's (for example a shared context plus the queries' own rows).
 // When a gate is provided, the output is sdpa(Q, K, V) * sigmoid(gate); gate has the output's
 // shape (B, H, S, Dv) and receives its own gradient in backward. To save memory, when the gate requires grad
 // backward overwrites the output's value with grad_gate: don't read it after backward, and don't run backward

@@ -2,14 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <optional>
+
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
-#include <optional>
-
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/embedding_backward/device/embedding_backward_device_operation.hpp"
 
 using namespace tt;
@@ -42,13 +42,11 @@ bool embedding_backward_uses_onehot(const Tensor& index_tensor, const Tensor& gr
 
 namespace {
 
-// Output-stationary path: every (output tile row, hidden chunk) unit is owned by one core, which accumulates
-// onehot(indices) x grad for the grad tile rows that hit it in DEST and writes each output tile once. Returns
-// std::nullopt when the shape or dtypes are outside what it handles, and the caller falls back to the scatter path.
-std::optional<ProgramDescriptor> create_onehot_descriptor(
+// Each unit owns one output tile row and hidden chunk until all hits have been accumulated.
+std::optional<ttnn::device_operation::ProgramArtifacts> create_onehot_program_artifacts(
     const EmbeddingBackwardParams& operation_attributes,
     const EmbeddingBackwardInputs& tensor_args,
-    Tensor& tensor_return_value) {
+    const Tensor& tensor_return_value) {
     const auto& index_tensor = tensor_args.index_tensor;
     const auto& grad_tensor = tensor_args.grad_tensor;
     if (!embedding_backward_uses_onehot(index_tensor, grad_tensor, operation_attributes.num_embeddings) ||
@@ -61,8 +59,7 @@ std::optional<ProgramDescriptor> create_onehot_descriptor(
     const uint32_t hidden_tiles = grad_tensor.padded_shape()[-1] / TILE_WIDTH;
     const uint32_t vocab_tiles = tt::div_up(operation_attributes.num_embeddings, TILE_HEIGHT);
 
-    // FP32 DEST holds 4 tiles in half-sync mode. Every chunk has the same width, so the grad and output rings (two
-    // chunks each) always take whole windows and never wrap inside one.
+    // FP32 DEST holds four tiles in double-buffered mode. Use equal-width chunks to keep ring windows contiguous.
     uint32_t chunk_tiles = 4;
     while (hidden_tiles % chunk_tiles != 0) {
         --chunk_tiles;
@@ -72,93 +69,162 @@ std::optional<ProgramDescriptor> create_onehot_descriptor(
 
     auto* device = grad_tensor.device();
     auto grid_size = device->compute_with_storage_grid_size();
-    // Units are dealt round-robin (unit u on core u % num_cores): with contiguous ranges, skewed token
-    // distributions put every frequent (low-index) row on one core. Each core buckets all output rows.
+    // Assign units round-robin so the hidden chunks of a hot output row can run on different cores.
     auto [num_cores, all_cores, core_group_1, core_group_2, units_per_core_1, units_per_core_2] =
         tt::tt_metal::split_work_to_cores(grid_size, num_units);
     const uint32_t scratch_bytes = onehot_scratch_bytes(num_tokens, vocab_tiles);
 
-    const tt::DataFormat bf16 = tt::DataFormat::Float16_b;
-    const tt::DataFormat out_format = datatype_to_dataformat_converter(tensor_return_value.dtype());
-    const uint32_t tile_bytes = tt::tile_size(bf16);
-    const uint32_t out_tile_bytes = tt::tile_size(out_format);
-    ProgramDescriptor desc;
-    auto add_cb = [&](CBIndex index, uint32_t total, uint32_t page, tt::DataFormat format) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = total,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(index),
-                .data_format = format,
-                .page_size = page,
-            }}},
-        });
+    const auto& grad_mesh_tensor = grad_tensor.mesh_tensor();
+    const auto& index_mesh_tensor = index_tensor.mesh_tensor();
+    const auto& out_mesh_tensor = tensor_return_value.mesh_tensor();
+    const TensorParamName GRAD{"grad"};
+    const TensorParamName INDEX{"index"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName GRAD_DFB{"grad"};
+    const DFBSpecName ONEHOT_DFB{"onehot"};
+    const DFBSpecName COUNT_DFB{"count"};
+    const DFBSpecName OUT_DFB{"out"};
+    const ScratchpadSpecName BUCKETS{"buckets"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName WRITER{"writer"};
+
+    ProgramSpec spec;
+    spec.name = "embedding_backward_onehot";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = GRAD, .spec = grad_mesh_tensor.tensor_spec()},
+        TensorParameter{.unique_id = INDEX, .spec = index_mesh_tensor.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = out_mesh_tensor.tensor_spec()},
     };
-    // The reader keeps up to 4 pairs in flight, so both pair rings hold 8 per-pair windows.
-    add_cb(CBIndex::c_0, 8 * chunk_tiles * tile_bytes, tile_bytes, bf16);                 // grad tiles
-    add_cb(CBIndex::c_1, 8 * tile_bytes, tile_bytes, bf16);                               // one-hot tiles
-    add_cb(CBIndex::c_2, 2 * 16, 16, bf16);                                               // per-unit count
-    add_cb(CBIndex::c_16, 2 * chunk_tiles * out_tile_bytes, out_tile_bytes, out_format);  // finished output tiles
-    add_cb(CBIndex::c_25, scratch_bytes, scratch_bytes, bf16);                            // index and bucket scratch
 
-    std::vector<uint32_t> reader_ct_args = {
-        hidden_tiles,
-        chunk_tiles,
-        num_chunks,
-        num_index_pages,
-        index_page_len,
-        static_cast<uint32_t>(index_tensor.dtype() == DataType::BFLOAT16)};
-    TensorAccessorArgs(grad_tensor.mesh_tensor()).append_to(reader_ct_args);
-    TensorAccessorArgs(index_tensor.mesh_tensor()).append_to(reader_ct_args);
-    std::vector<uint32_t> writer_ct_args = {hidden_tiles, chunk_tiles, num_chunks};
-    TensorAccessorArgs(tensor_return_value.mesh_tensor()).append_to(writer_ct_args);
+    constexpr auto bf16 = tt::DataFormat::Float16_b;
+    const uint32_t tile_bytes = tt::tile_size(bf16);
+    constexpr uint32_t pair_batch = 4;
+    constexpr uint32_t pair_slots = 2 * pair_batch;
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = GRAD_DFB,
+            .entry_size = tile_bytes,
+            .num_entries = pair_slots * chunk_tiles,
+            .data_format_metadata = bf16,
+        },
+        DataflowBufferSpec{
+            .unique_id = ONEHOT_DFB,
+            .entry_size = tile_bytes,
+            .num_entries = pair_slots,
+            .data_format_metadata = bf16,
+        },
+        DataflowBufferSpec{
+            .unique_id = COUNT_DFB,
+            .entry_size = 16,
+            .num_entries = 2,
+            .data_format_metadata = bf16,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUT_DFB,
+            .entry_size = tile_bytes,
+            .num_entries = 2 * chunk_tiles,
+            .data_format_metadata = bf16,
+        },
+    };
+    spec.scratchpads.push_back(ScratchpadSpec{.unique_id = BUCKETS, .size_per_node = scratch_bytes});
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/reader_embedding_backward_onehot.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct_args);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/writer_embedding_backward_onehot.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = WriterConfigDescriptor{};
-
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/compute/embedding_backward_onehot.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = {hidden_tiles, chunk_tiles, num_chunks};
-    compute_desc.config = ComputeConfigDescriptor{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
-
-    uint32_t first_unit = 0;
-    for (const auto& core : corerange_to_cores(all_cores)) {
-        reader_desc.emplace_runtime_args(
-            core, {grad_tensor.mesh_tensor(), index_tensor.mesh_tensor(), first_unit, num_cores, num_units});
-        writer_desc.emplace_runtime_args(core, {tensor_return_value.mesh_tensor(), first_unit, num_cores, num_units});
-        compute_desc.emplace_runtime_args(core, {first_unit, num_cores, num_units});
-        ++first_unit;
+    auto reader_config = ttnn::create_reader_datamovement_config();
+    auto writer_config = CreateWriterDataMovementConfig();
+    if (device->arch() == tt::ARCH::QUASAR) {
+        const DataMovementHardwareConfig::DataMovement2XXConfig explicit_sync{
+            .disable_dfb_implicit_sync_for_all = true,
+        };
+        reader_config.config_2xx = explicit_sync;
+        writer_config.config_2xx = explicit_sync;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    return desc;
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/reader_embedding_backward_onehot.cpp",
+        .dfb_bindings =
+            {ProducerOf(GRAD_DFB, "grad"), ProducerOf(ONEHOT_DFB, "onehot"), ProducerOf(COUNT_DFB, "count")},
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = BUCKETS, .accessor_name = "buckets"}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = GRAD, .accessor_name = "grad"},
+                TensorBinding{.tensor_parameter_name = INDEX, .accessor_name = "index"},
+            },
+        .compile_time_args =
+            {
+                {"hidden_tiles", hidden_tiles},
+                {"chunk_tiles", chunk_tiles},
+                {"num_chunks", num_chunks},
+                {"num_index_pages", num_index_pages},
+                {"index_page_len", index_page_len},
+                {"index_is_bf16", static_cast<uint32_t>(index_tensor.dtype() == DataType::BFLOAT16)},
+                {"pair_batch", pair_batch},
+                {"pair_slots", pair_slots},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"first_unit", "unit_stride", "total_units"}},
+        .hw_config = reader_config,
+    });
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/compute/embedding_backward_onehot.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(GRAD_DFB, "grad"),
+                ConsumerOf(ONEHOT_DFB, "onehot"),
+                ConsumerOf(COUNT_DFB, "count"),
+                ProducerOf(OUT_DFB, "out"),
+            },
+        .compile_time_args = {{"chunk_tiles", chunk_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"first_unit", "unit_stride", "total_units"}},
+        .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true},
+    });
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/writer_embedding_backward_onehot.cpp",
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "out")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args = {{"hidden_tiles", hidden_tiles}, {"chunk_tiles", chunk_tiles}, {"num_chunks", num_chunks}},
+        .runtime_arg_schema = {.runtime_arg_names = {"first_unit", "unit_stride", "total_units"}},
+        .hw_config = writer_config,
+    });
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "main", .kernels = {READER, COMPUTE, WRITER}, .target_nodes = all_cores});
+
+    ProgramRunArgs run_args;
+    KernelRunArgs reader_ra{.kernel = READER};
+    KernelRunArgs compute_ra{.kernel = COMPUTE};
+    KernelRunArgs writer_ra{.kernel = WRITER};
+    uint32_t first_unit = 0;
+    for (auto core : corerange_to_cores(all_cores)) {
+        for (auto* kernel_ra : {&reader_ra, &compute_ra, &writer_ra}) {
+            AddRuntimeArgsForNode(
+                kernel_ra->runtime_arg_values,
+                core,
+                {{"first_unit", first_unit}, {"unit_stride", num_cores}, {"total_units", num_units}});
+        }
+        ++first_unit;
+    }
+    run_args.kernel_run_args.push_back(std::move(reader_ra));
+    run_args.kernel_run_args.push_back(std::move(compute_ra));
+    run_args.kernel_run_args.push_back(std::move(writer_ra));
+
+    run_args.tensor_args.emplace(GRAD, TensorArgument{grad_mesh_tensor});
+    run_args.tensor_args.emplace(INDEX, TensorArgument{index_mesh_tensor});
+    run_args.tensor_args.emplace(OUTPUT, TensorArgument{out_mesh_tensor});
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace
 
-ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts
+EmbeddingBackwardDeviceOperation::EmbeddingBackwardProgramFactory::create_program_artifacts(
     const EmbeddingBackwardParams& operation_attributes,
     const EmbeddingBackwardInputs& tensor_args,
     Tensor& tensor_return_value) {
-    if (auto onehot = create_onehot_descriptor(operation_attributes, tensor_args, tensor_return_value)) {
+    if (auto onehot = create_onehot_program_artifacts(operation_attributes, tensor_args, tensor_return_value)) {
         return std::move(*onehot);
     }
 
@@ -166,9 +232,9 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
     //                 Buffer Setup
     ////////////////////////////////////////////////////////////////////////////
 
-    const auto& index_tensor_tensor = tensor_args.index_tensor.mesh_tensor();
-    const auto& grad_tensor_tensor = tensor_args.grad_tensor.mesh_tensor();
-    const auto& out_tensor = tensor_return_value.mesh_tensor();
+    const auto& index_mesh_tensor = tensor_args.index_tensor.mesh_tensor();
+    const auto& grad_mesh_tensor = tensor_args.grad_tensor.mesh_tensor();
+    const auto& out_mesh_tensor = tensor_return_value.mesh_tensor();
 
     auto* device = tensor_args.grad_tensor.device();
 
@@ -180,19 +246,17 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
     uint32_t index_element_size_bytes = index_tensor.element_size();
     constexpr uint32_t INPUT_SIZE = 32;
 
-    tt::DataFormat grad_cb_data_format = datatype_to_dataformat_converter(tensor_args.grad_tensor.dtype());
-    uint32_t grad_single_tile_size = tt::tile_size(grad_cb_data_format);
+    tt::DataFormat grad_dfb_data_format = datatype_to_dataformat_converter(tensor_args.grad_tensor.dtype());
+    uint32_t grad_single_tile_size = tt::tile_size(grad_dfb_data_format);
 
-    tt::DataFormat index_cb_data_format = datatype_to_dataformat_converter(tensor_args.index_tensor.dtype());
     uint32_t index_single_page_size =
         INPUT_SIZE * index_element_size_bytes;  // Only need 32 at most at a time, which is less than full page size
-    uint32_t index_page_size = index_tensor.padded_shape()[-1] * index_element_size_bytes;
 
-    tt::DataFormat mask_cb_data_format = tt::DataFormat::UInt8;
+    tt::DataFormat mask_dfb_data_format = tt::DataFormat::UInt8;
     uint32_t mask_single_page_size = INPUT_SIZE * 1;  // UInt8 is 1 byte per element
 
-    tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(tensor_return_value.dtype());
-    uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
+    tt::DataFormat output_dfb_data_format = datatype_to_dataformat_converter(tensor_return_value.dtype());
+    uint32_t output_single_tile_size = tt::tile_size(output_dfb_data_format);
 
     uint32_t embedding_dim = tensor_args.grad_tensor.padded_shape()[-1];
     uint32_t embedding_tiles = embedding_dim / TILE_WIDTH;
@@ -218,75 +282,73 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
     log_debug(LogType::LogOp, "Max hidden size tiles per core: {}", max_tiles_per_core);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                 Circular buffers
+    //                 Dataflow buffers
     ////////////////////////////////////////////////////////////////////////////
 
-    ProgramDescriptor desc;
+    const TensorParamName GRAD{"grad"};
+    const TensorParamName INDEX{"index"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName GRAD_DFB{"grad"};
+    const DFBSpecName OUT_INTERMED_DFB{"out_intermed"};
+    const DFBSpecName MASK_DFB{"mask"};
+    const DFBSpecName CHUNK_COUNT_SCRATCH_DFB{"chunk_count_scratch"};
+    const DFBSpecName OUT_DFB{"out"};
+    const ScratchpadSpecName INDEX_SCRATCH{"index"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+
+    ProgramSpec spec;
+    spec.name = "embedding_backward";
+
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = GRAD, .spec = grad_mesh_tensor.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INDEX, .spec = index_mesh_tensor.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = out_mesh_tensor.tensor_spec()});
 
     // To read from grad tensor
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = max_tiles_per_core * grad_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_0),
-            .data_format = grad_cb_data_format,
-            .page_size = grad_single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = GRAD_DFB,
+        .entry_size = grad_single_tile_size,
+        .num_entries = max_tiles_per_core,
+        .data_format_metadata = grad_dfb_data_format,
     });
 
-    // To store index values for a single tile
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = index_single_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_1),
-            .data_format = index_cb_data_format,
-            .page_size = index_single_page_size,
-        }}},
+    // To store index values for a single tile (reader-only scratch)
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INDEX_SCRATCH,
+        .size_per_node = index_single_page_size,
     });
 
-    // To read from output tensor: two sets of tiles, so the next chunk is read while the current one is computed
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * max_tiles_per_core * output_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_2),
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
+    // Double-buffer partial output so the next chunk can be read early.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_INTERMED_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = 2 * max_tiles_per_core,
+        .data_format_metadata = output_dfb_data_format,
     });
 
     // To store mask values for a single tile
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = mask_single_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_24),
-            .data_format = mask_cb_data_format,
-            .page_size = mask_single_page_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = MASK_DFB,
+        .entry_size = mask_single_page_size,
+        .num_entries = 1,
+        .data_format_metadata = mask_dfb_data_format,
     });
 
     // L1 scratch space to pass chunk_count from reader to UNPACK
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 16,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_25),
-            .data_format = grad_cb_data_format,
-            .page_size = 16,
-        }}},
-    });  // grad_cb_data_format doesn't matter here
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = CHUNK_COUNT_SCRATCH_DFB,
+        .entry_size = 16,
+        .num_entries = 1,
+        // It holds an integer, so the format does not matter; a Float32 one would need an unpack mode.
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    });
 
-    // For tiles to be written to the output: two sets, so compute can start the next chunk while one is written back
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * max_tiles_per_core * output_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CBIndex::c_16),
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
+    // Double-buffer completed chunks to overlap compute and writeback.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = 2 * max_tiles_per_core,
+        .data_format_metadata = output_dfb_data_format,
     });
 
     ////////////////////////////////////////////////////////////////////////////
@@ -294,51 +356,125 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
     ////////////////////////////////////////////////////////////////////////////
 
     // reader
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/reader_embedding_backward.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = GRAD_DFB,
+                    .accessor_name = "grad",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_INTERMED_DFB,
+                    .accessor_name = "out_intermed",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = MASK_DFB,
+                    .accessor_name = "mask",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                // Sync-free: the reader writes chunk_count, compute reads it after the grad DFB handshake.
+                DFBBinding{
+                    .dfb_spec_name = CHUNK_COUNT_SCRATCH_DFB,
+                    .accessor_name = "chunk_count_scratch",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_DFB,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = INDEX_SCRATCH, .accessor_name = "index"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = GRAD, .accessor_name = "grad"},
+                TensorBinding{.tensor_parameter_name = INDEX, .accessor_name = "index"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .compile_time_args =
+            {
+                {"max_tiles_per_core", max_tiles_per_core},
+                {"batch_size", batch_size},
+                {"seq_len_tiles", seq_len_tiles},
+                {"num_embeddings", num_embeddings_tiles},
+                {"is_index_bfloat16", static_cast<uint32_t>(tensor_args.index_tensor.dtype() == DataType::BFLOAT16)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tiles_per_hidden", "hidden_offset", "tiles_per_core"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        (uint32_t)max_tiles_per_core,
-        (uint32_t)batch_size,
-        (uint32_t)seq_len_tiles,
-        (uint32_t)num_embeddings_tiles,
-        (uint32_t)index_page_size,
-        (uint32_t)(tensor_args.index_tensor.dtype() == DataType::BFLOAT16)};
-    TensorAccessorArgs(grad_tensor_tensor).append_to(reader_compile_time_args);
-    TensorAccessorArgs(index_tensor_tensor).append_to(reader_compile_time_args);
-    TensorAccessorArgs(out_tensor).append_to(reader_compile_time_args);
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/dataflow/reader_embedding_backward.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/compute/embedding_backward.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    // A FLOAT32 output is accumulated in 32-bit DEST. The partial output tile is unpacked straight to DEST so it is
-    // not rounded to TF32 on its way through SrcA. A bfloat16 or bfloat8_b gradient is exact in TF32, so it goes
-    // through SrcA into the FP32 DEST without a separate cast pass; only a FLOAT32 gradient needs the direct unpack.
     const bool fp32_accumulate = tensor_return_value.dtype() == DataType::FLOAT32;
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    ComputeHardwareConfig compute_config{.enable_32_bit_dest = fp32_accumulate};
     if (fp32_accumulate) {
+        // Unpack partial sums directly to DEST to preserve all FP32 bits.
+        compute_config.unpack_modes.emplace(OUT_INTERMED_DFB, UnpackMode::UnpackToDest);
         if (tensor_args.grad_tensor.dtype() == DataType::FLOAT32) {
-            unpack_to_dest_mode[CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
+            compute_config.unpack_modes.emplace(GRAD_DFB, UnpackMode::UnpackToDest);
         }
-        unpack_to_dest_mode[CBIndex::c_2] = UnpackToDestMode::UnpackToDestFp32;
     }
-    compute_desc.compile_time_args = {max_tiles_per_core, input_height_tiles};
-    compute_desc.config = ComputeConfigDescriptor{
-        .fp32_dest_acc_en = fp32_accumulate,
-        .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-    };
+
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/embedding_backward/device/kernels/compute/embedding_backward.cpp",
+        .compiler_options =
+            {
+                .defines = fp32_accumulate ? KernelSpec::CompilerOptions::Defines{{"FP32_ACCUMULATE", "1"}}
+                                           : KernelSpec::CompilerOptions::Defines{},
+                .opt_level = KernelBuildOptLevel::O3,
+            },
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = GRAD_DFB,
+                    .accessor_name = "grad",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_INTERMED_DFB,
+                    .accessor_name = "out_intermed",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = MASK_DFB,
+                    .accessor_name = "mask",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = CHUNK_COUNT_SCRATCH_DFB,
+                    .accessor_name = "chunk_count_scratch",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_DFB,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .compile_time_args =
+            {
+                {"max_tiles_per_core", max_tiles_per_core},
+                {"input_height", input_height_tiles},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tiles_per_core"}},
+        .hw_config = std::move(compute_config),
+    });
+
+    spec.work_units.push_back(WorkUnitSpec{.name = "main", .kernels = {READER, COMPUTE}, .target_nodes = all_cores});
 
     ////////////////////////////////////////////////////////////////////////////
     //                 Run-time arguments
     ////////////////////////////////////////////////////////////////////////////
+
+    ProgramRunArgs run_args;
+    KernelRunArgs reader_ra{.kernel = READER};
+    KernelRunArgs compute_ra{.kernel = COMPUTE};
 
     auto cores = corerange_to_cores(all_cores);
     uint32_t offset = 0;
@@ -349,18 +485,23 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
         } else {
             tiles_this_core = num_tiles_per_core_group_2;
         }
-        // Buffer* entries register for fast cache-hit address patching (see PR #42992).
-        reader_desc.emplace_runtime_args(
-            core, {grad_tensor_tensor, index_tensor_tensor, out_tensor, embedding_tiles, offset, tiles_this_core});
-        compute_desc.emplace_runtime_args(core, {tiles_this_core});
+        AddRuntimeArgsForNode(
+            reader_ra.runtime_arg_values,
+            core,
+            {{"tiles_per_hidden", embedding_tiles}, {"hidden_offset", offset}, {"tiles_per_core", tiles_this_core}});
+        AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"tiles_per_core", tiles_this_core}});
 
         offset += tiles_this_core;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    run_args.kernel_run_args.push_back(std::move(reader_ra));
+    run_args.kernel_run_args.push_back(std::move(compute_ra));
 
-    return desc;
+    run_args.tensor_args.emplace(GRAD, TensorArgument{grad_mesh_tensor});
+    run_args.tensor_args.emplace(INDEX, TensorArgument{index_mesh_tensor});
+    run_args.tensor_args.emplace(OUTPUT, TensorArgument{out_mesh_tensor});
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

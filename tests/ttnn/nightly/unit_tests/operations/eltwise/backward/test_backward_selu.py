@@ -7,7 +7,8 @@ import pytest
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.eltwise.backward.utility_funcs import data_gen_with_range, compare_pcc
 from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_blackhole
-from tests.ttnn.utils_for_testing import assert_with_pcc, generate_all_bfloat16_bitpatterns
+from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp, generate_all_bfloat16_bitpatterns
+from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import generate_float32_bits_in_range
 
 
 @pytest.mark.parametrize(
@@ -30,6 +31,27 @@ def test_bw_selu(input_shapes, device):
     comp_pass = compare_pcc(tt_output_tensor_on_device, golden_tensor)
 
     assert comp_pass
+
+
+def test_selu_bw_float32_ulp(device):
+    """Float32 selu_bw within 3 ULP of torch's float64 SELU gradient (the exact SELU constants).
+
+    Inputs are every bf16 value in [-16, 16] and as many random full-mantissa float32 values in the same range;
+    gradients are nonzero, in +-[0.5, 2]. Constants rounded to 5-6 digits put results up to ~50 ULP off.
+    """
+    generator = torch.Generator().manual_seed(0)
+    lattice = generate_float32_bits_in_range(-16, 16).flatten()
+    random = (torch.rand(lattice.numel(), generator=generator, dtype=torch.float64) * 32 - 16).float()
+    x = torch.cat([lattice, random]).reshape(-1, 32)
+    sign = torch.where(torch.rand(x.shape, generator=generator) < 0.5, -1.0, 1.0)
+    grad = sign * (0.5 + 1.5 * torch.rand(x.shape, generator=generator))
+
+    tt_x = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_grad = ttnn.from_torch(grad, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.selu_bw(tt_grad, tt_x)[0])
+
+    golden = _selu_bw_torch_reference(grad, x, False).float()
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=3)
 
 
 # Exhaustive BF16 accuracy of ttnn.selu_bw: every BF16 bit pattern with each gradient in SELU_BW_GRADS.

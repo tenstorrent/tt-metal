@@ -8,31 +8,30 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-// Streams tile-rows ("bands") of every input into cb_in, band-major then input-major:
+// Streams tile-rows ("bands") of every input into the `in` DFB, band-major then input-major:
 // for each band, input 0's tiles, then input 1's, etc. The compute kernel untilizes them
 // in the same order.
 void kernel_main() {
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t num_tensors = get_compile_time_arg_val(1);
-    constexpr auto tensor_accessor_args = make_tensor_accessor_args_tuple<num_tensors, 2>();
+    // The inputs come positionally through the `inputs` tensor binding sequence, which carries its
+    // own length, so the host passes no tensor count.
+    constexpr uint32_t num_tensors = std::tuple_size_v<decltype(tensor::inputs)>;
 
-    const uint32_t num_bands = get_arg_val<uint32_t>(0);
-    const uint32_t band_start = get_arg_val<uint32_t>(1);
-    constexpr uint32_t addr_base_idx = 2;
+    const uint32_t num_bands = get_arg(args::num_bands);
+    const uint32_t band_start = get_arg(args::band_start);
 
-    auto tensor_accessors_tuple = make_tensor_accessor_tuple(tensor_accessor_args, addr_base_idx);
+    auto tensor_accessors_tuple = make_tensor_accessors(tensor::inputs);
     auto accessors = make_abstract_tensor_accessor_wrappers(tensor_accessors_tuple);
 
     uint32_t wt[num_tensors];
-    tt_l1_ptr uint32_t* arg_ptr = (tt_l1_ptr uint32_t*)get_arg_addr(addr_base_idx + num_tensors);
+    const auto in_wt = get_arg(args::in_wt);
     for (uint32_t i = 0; i < num_tensors; ++i) {
-        wt[i] = arg_ptr[i];
+        wt[i] = in_wt[i];
     }
 
-    const uint32_t tile_bytes = get_tile_size(cb_in);
-
-    DataflowBuffer dfb_in(cb_in);
+    DataflowBuffer dfb_in(dfb::in);
+    const uint32_t tile_bytes = dfb_in.get_tile_size();
     Noc noc;
 
     for (uint32_t b = 0; b < num_bands; ++b) {

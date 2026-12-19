@@ -32,16 +32,13 @@ Tensor embedding_bw(
 
     const auto output_mem_config = memory_config.value_or(output_gradient_tensor_arg.memory_config());
     const auto out_dtype = dtype.value_or(output_gradient_tensor_arg.dtype());
-    // Both programs format the output from out_dtype; a preallocated tensor of another dtype would be written in the
-    // wrong format, so require the two to agree.
     TT_FATAL(
         !optional_output_tensor.has_value() || optional_output_tensor->dtype() == out_dtype,
         "embedding_bw: preallocated output dtype {} must match the requested dtype {}",
         optional_output_tensor.has_value() ? optional_output_tensor->dtype() : out_dtype,
         out_dtype);
 
-    // A bfloat16 gradient takes the output-stationary program: it accumulates every hit of an output tile in FP32
-    // DEST and writes the tile once, so a bfloat16 output is rounded once with no FLOAT32 intermediate to cast back.
+    // The one-hot path packs BFLOAT16 once after accumulating in FP32 DEST.
     const bool onehot =
         ttnn::prim::embedding_backward_uses_onehot(input_tensor, output_gradient_tensor_arg, num_embeddings);
     if (onehot && out_dtype == DataType::BFLOAT16) {
@@ -68,11 +65,7 @@ Tensor embedding_bw(
             optional_output_tensor);
     }
 
-    // The scatter program adds each index's gradient rows into its partial output one chunk at a time. Kept in bfloat16
-    // or bfloat8_b, that running sum stops absorbing small terms once it grows, so a row that many indices hit loses
-    // most of its gradient. Accumulate in FLOAT32 (the kernel reads the gradient in its own dtype) and round to the
-    // requested dtype once at the end. For a non-FLOAT32 output this holds a num_embeddings x hidden FLOAT32
-    // intermediate until the typecast (about 4 extra bytes per element at peak).
+    // Keep scatter partial sums in FLOAT32 and round once to the requested output dtype.
     const bool fp32_output = out_dtype == DataType::FLOAT32;
     auto accumulated = ttnn::prim::embedding_backward(
         input_tensor,

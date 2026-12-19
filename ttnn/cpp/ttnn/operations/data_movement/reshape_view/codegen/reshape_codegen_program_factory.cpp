@@ -5,22 +5,21 @@
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_program_factory.hpp"
 
 #include <algorithm>
-#include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_plan.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_mapped_plan.hpp"
@@ -30,40 +29,71 @@ namespace ttnn::prim {
 
 using namespace tt::tt_metal;
 namespace rcg = ttnn::operations::data_movement::reshape_codegen;
+using ttnn::device_operation::ProgramArtifacts;
 
 namespace {
 
 constexpr const char* kCommonKernelDir = "ttnn/cpp/ttnn/operations/data_movement/common/kernels/codegen";
 constexpr const char* kKernelDir = "ttnn/cpp/ttnn/operations/data_movement/reshape_view/codegen/kernels";
-constexpr uint32_t kCbIn = tt::CBIndex::c_0;
-constexpr uint32_t kCbMid = tt::CBIndex::c_1;
-constexpr uint32_t kCbOut = tt::CBIndex::c_16;
-constexpr uint32_t kSeqIdentity = 0;  // mirrors common/kernels/codegen/sequencers.h SEQ_IDENTITY
-// The LCM reader pushes one tile per barrier. A larger batch must divide chunk_tiles so a read never crosses the CB
+constexpr const char* kSeqIdentity = "0";  // common/kernels/codegen/sequencers.h SEQ_IDENTITY
+// The LCM reader pushes one tile per barrier. A larger batch must divide chunk_tiles so a read never crosses the DFB
 // wrap.
 constexpr uint32_t kLcmReadBatch = 1;
-constexpr uint32_t kCbPlan = tt::CBIndex::c_0;
-constexpr uint32_t kCbStaged = tt::CBIndex::c_1;
-constexpr uint32_t kCbRing = tt::CBIndex::c_2;
-constexpr uint32_t kCbZero = tt::CBIndex::c_3;
-constexpr uint32_t kCbMap = tt::CBIndex::c_0;
-constexpr uint32_t kCbMappedInput = tt::CBIndex::c_1;
-constexpr uint32_t kCbScratch = tt::CBIndex::c_2;
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+const TensorParamName INPUT{"input"};
+const TensorParamName OUTPUT{"output"};
+const TensorParamName TABLE{"table"};
 
 std::string common_kernel(const char* name) { return std::string(kCommonKernelDir) + "/" + name; }
 std::string op_kernel(const char* name) { return std::string(kKernelDir) + "/" + name; }
 
-CBDescriptor make_cb(
-    uint32_t cb_id, tt::DataFormat fmt, uint32_t page_size, uint32_t depth, const CoreRangeSet& cores) {
-    return CBDescriptor{
-        .total_size = page_size * depth,
-        .core_ranges = cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_id),
-            .data_format = fmt,
-            .page_size = page_size,
-        }}},
+DataflowBufferSpec make_dfb(const char* name, tt::DataFormat fmt, uint32_t entry_size, uint32_t num_entries) {
+    return DataflowBufferSpec{
+        .unique_id = DFBSpecName{name},
+        .entry_size = entry_size,
+        .num_entries = num_entries,
+        .data_format_metadata = fmt,
     };
+}
+
+DFBBinding dfb_binding(const char* dfb, const char* accessor, DFBEndpointType endpoint) {
+    return DFBBinding{.dfb_spec_name = DFBSpecName{dfb}, .accessor_name = accessor, .endpoint_type = endpoint};
+}
+
+// The spec's input and output parameters, plus the work unit every kernel of the program runs on.
+ProgramSpec make_spec(
+    const char* name, const Tensor& input, const Tensor& output, const CoreRangeSet& cores, bool has_compute) {
+    ProgramSpec spec;
+    spec.name = name;
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.mesh_tensor().tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()});
+    WorkUnitSpec work_unit{.name = "main", .kernels = {READER, WRITER}, .target_nodes = cores};
+    if (has_compute) {
+        work_unit.kernels.push_back(COMPUTE);
+    }
+    spec.work_units.push_back(std::move(work_unit));
+    return spec;
+}
+
+ProgramArtifacts make_artifacts(
+    ProgramSpec spec,
+    std::vector<KernelRunArgs> kernel_run_args,
+    const Tensor& input,
+    const Tensor& output,
+    std::vector<MeshTensor> op_owned = {}) {
+    ProgramRunArgs run_args;
+    for (auto& kra : kernel_run_args) {
+        run_args.kernel_run_args.push_back(std::move(kra));
+    }
+    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
+    if (!op_owned.empty()) {
+        run_args.tensor_args.insert({TABLE, TensorArgument{op_owned.front()}});
+    }
+    return ProgramArtifacts{
+        .spec = std::move(spec), .run_params = std::move(run_args), .op_owned_tensors = std::move(op_owned)};
 }
 
 struct RmCoreWork {
@@ -129,393 +159,427 @@ RmCoreWork rm_core_work(const rcg::RmPlan& p, uint32_t start, uint32_t n_split) 
     return w;
 }
 
-ProgramDescriptor build_rm(const rcg::RmPlan& p, const Tensor& input, Tensor& output, const rcg::WorkSplit& split) {
-    ProgramDescriptor desc;
+ProgramArtifacts build_rm(const rcg::RmPlan& p, const Tensor& input, Tensor& output, const rcg::WorkSplit& split) {
     const CoreRangeSet& all_cores = split.all_cores;
     const auto fmt = datatype_to_dataformat_converter(input.dtype());
-    Buffer* in_buf = input.buffer();
-    Buffer* out_buf = output.buffer();
+    const bool nonaligned = !p.can_coalesce;
 
-    desc.cbs.push_back(make_cb(kCbIn, fmt, p.cb_page, p.cb_depth, all_cores));
-    if (!p.can_coalesce) {
-        desc.cbs.push_back(make_cb(kCbMid, fmt, p.scratch_bytes, 1, all_cores));
+    ProgramSpec spec = make_spec("reshape_codegen_rm", input, output, all_cores, /*has_compute=*/false);
+    spec.dataflow_buffers.push_back(make_dfb("sticks", fmt, p.cb_page, p.cb_depth));
+    if (nonaligned) {
+        spec.scratchpads.push_back(
+            ScratchpadSpec{.unique_id = ScratchpadSpecName{"scratch"}, .size_per_node = p.scratch_bytes});
     }
 
-    KernelDescriptor reader;
-    reader.kernel_source = op_kernel("reader_reshape_rm.cpp");
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    // The scratch layout and the repacked page pitch come from the plan, so the reader fills exactly the CBs sized
+    // The scratch layout and the repacked page pitch come from the plan, so the reader fills exactly the buffers sized
     // for it.
-    TensorAccessorArgs(*in_buf).append_to(reader.compile_time_args);
-    reader.named_compile_time_args = {
-        {"cb_id", kCbIn},
-        {"stick_bytes", p.old_stick},
-        {"aligned_page_size", p.old_aligned},
-        {"nonaligned", p.can_coalesce ? 0u : 1u},
-        {"nonaligned_batch", rcg::kRmScratchSticks},
-        {"cb_scratch_id", kCbMid},
-        {"cb_page_bytes", p.cb_page},
-        {"read_alignment", rcg::kRmScratchSlackBytes},
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = op_kernel("reader_reshape_rm.cpp"),
+        .dfb_bindings = {dfb_binding("sticks", "out", DFBEndpointType::PRODUCER)},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+        .compile_time_args =
+            {
+                {"stick_bytes", p.old_stick},
+                {"aligned_page_size", p.old_aligned},
+                {"nonaligned_batch", rcg::kRmScratchSticks},
+                {"cb_page_bytes", p.cb_page},
+                {"read_alignment", rcg::kRmScratchSlackBytes},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"num_reads", "sticks_per_read", "sticks_per_cb_push", "start_stick"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    reader.config = ReaderConfigDescriptor{};
+    if (nonaligned) {
+        reader.compiler_options.defines.insert({"NONALIGNED", "1"});
+        reader.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"scratch"}, .accessor_name = "scratch"});
+        reader.runtime_arg_schema.common_runtime_arg_names = {"old_stick_size", "new_stick_size", "ratio", "split"};
+    }
+    spec.kernels.push_back(std::move(reader));
 
-    KernelDescriptor writer;
-    writer.kernel_source = op_kernel("writer_reshape_rm.cpp");
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-    writer.named_compile_time_args = {
-        {"cb_out0", kCbIn},
-        {"new_stick_size", p.new_stick},
-        {"aligned_page_size", p.new_aligned},
-    };
-    writer.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = op_kernel("writer_reshape_rm.cpp"),
+        .dfb_bindings = {dfb_binding("sticks", "in", DFBEndpointType::CONSUMER)},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args = {{"new_stick_size", p.new_stick}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"num_reads", "sticks_per_read", "sticks_per_cb_push", "start_stick"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    reader.emplace_common_runtime_args({in_buf});
-    writer.emplace_common_runtime_args({out_buf});
+    KernelRunArgs reader_args{.kernel = READER};
+    KernelRunArgs writer_args{.kernel = WRITER};
+    if (nonaligned) {
+        reader_args.common_runtime_arg_values = {
+            {"old_stick_size", p.old_stick},
+            {"new_stick_size", p.new_stick},
+            {"ratio", p.ratio},
+            {"split", p.split_nonaligned ? 1u : 0u}};
+    }
     const auto cores = corerange_to_cores(split.all_cores, split.num_cores, false);
     uint32_t start = 0;
     for (const auto& core : cores) {
         const uint32_t n = split.group1.contains(core) ? split.units_group1 : split.units_group2;
         const RmCoreWork w = rm_core_work(p, start, n);
-        if (p.can_coalesce) {
-            reader.emplace_runtime_args(core, {w.num_old_reads, w.old_per_read, w.old_per_push, w.curr_old});
-        } else {
-            reader.emplace_runtime_args(
-                core,
-                {w.num_old_reads,
-                 w.old_per_read,
-                 w.curr_old,
-                 p.old_stick,
-                 p.new_stick,
-                 p.ratio,
-                 p.split_nonaligned ? 1u : 0u});
-        }
-        writer.emplace_runtime_args(core, {w.num_new_reads, w.new_per_read, w.new_per_push, w.curr_new});
+        AddRuntimeArgsForNode(
+            reader_args.runtime_arg_values,
+            core,
+            {{"num_reads", w.num_old_reads},
+             {"sticks_per_read", w.old_per_read},
+             {"sticks_per_cb_push", w.old_per_push},
+             {"start_stick", w.curr_old}});
+        AddRuntimeArgsForNode(
+            writer_args.runtime_arg_values,
+            core,
+            {{"num_reads", w.num_new_reads},
+             {"sticks_per_read", w.new_per_read},
+             {"sticks_per_cb_push", w.new_per_push},
+             {"start_stick", w.curr_new}});
         start += n;
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+    return make_artifacts(std::move(spec), {std::move(reader_args), std::move(writer_args)}, input, output);
 }
 
-ProgramDescriptor build_rm_arbitrary(
+ProgramArtifacts build_rm_arbitrary(
     const rcg::RmArbitraryPlan& p, const Tensor& input, Tensor& output, const rcg::WorkSplit& split) {
-    ProgramDescriptor desc;
     const auto fmt = datatype_to_dataformat_converter(input.dtype());
-    Buffer* in_buf = input.buffer();
-    Buffer* out_buf = output.buffer();
     const CoreRangeSet& all_cores = split.all_cores;
 
-    desc.cbs.push_back(make_cb(kCbIn, fmt, p.slot, 2 * p.batch, all_cores));
-    desc.cbs.push_back(make_cb(kCbMid, fmt, p.scratch_bytes, 1, all_cores));
+    ProgramSpec spec = make_spec("reshape_codegen_rm_arbitrary", input, output, all_cores, /*has_compute=*/false);
+    spec.dataflow_buffers.push_back(make_dfb("slabs", fmt, p.slot, 2 * p.batch));
+    spec.scratchpads.push_back(
+        ScratchpadSpec{.unique_id = ScratchpadSpecName{"scratch"}, .size_per_node = p.scratch_bytes});
 
-    KernelDescriptor reader;
-    reader.kernel_source = op_kernel("reader_reshape_rm_arbitrary.cpp");
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    TensorAccessorArgs(*in_buf).append_to(reader.compile_time_args);
-    reader.named_compile_time_args = {
-        {"cb_out", kCbIn},
-        {"cb_scratch", kCbMid},
-        {"old_stick_bytes", p.old_stick},
-        {"old_page_bytes", p.old_page},
-        {"new_stick_bytes", p.new_stick},
-        {"slab_bytes", p.slab},
-        {"slot_bytes", p.slot},
-        {"slabs_per_stick", p.slabs_per_stick},
-        {"input_alignment", p.in_alignment},
-        {"noc_max_burst_bytes", tt::tt_metal::hal::get_noc_max_burst_size_bytes()},
-        {"batch", p.batch},
-        {"region_stride", p.region_stride},
-    };
-    reader.config = ReaderConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = op_kernel("reader_reshape_rm_arbitrary.cpp"),
+        .dfb_bindings = {dfb_binding("slabs", "out", DFBEndpointType::PRODUCER)},
+        .scratchpad_bindings = {ScratchpadBinding{
+            .scratchpad_spec_name = ScratchpadSpecName{"scratch"}, .accessor_name = "scratch"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+        .compile_time_args =
+            {
+                {"old_stick_bytes", p.old_stick},
+                {"new_stick_bytes", p.new_stick},
+                {"slab_bytes", p.slab},
+                {"slot_bytes", p.slot},
+                {"slabs_per_stick", p.slabs_per_stick},
+                {"input_alignment", p.in_alignment},
+                {"noc_max_burst_bytes", tt::tt_metal::hal::get_noc_max_burst_size_bytes()},
+                {"batch", p.batch},
+                {"region_stride", p.region_stride},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_unit", "num_units"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer;
-    writer.kernel_source = op_kernel("writer_reshape_rm_arbitrary.cpp");
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-    writer.named_compile_time_args = {
-        {"cb_out", kCbIn},
-        {"new_stick_bytes", p.new_stick},
-        {"new_page_bytes", p.new_page},
-        {"slab_bytes", p.slab},
-        {"slot_bytes", p.slot},
-        {"slabs_per_stick", p.slabs_per_stick},
-        {"batch", p.batch},
-    };
-    writer.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = op_kernel("writer_reshape_rm_arbitrary.cpp"),
+        .dfb_bindings = {dfb_binding("slabs", "in", DFBEndpointType::CONSUMER)},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args =
+            {
+                {"new_stick_bytes", p.new_stick},
+                {"slab_bytes", p.slab},
+                {"slot_bytes", p.slot},
+                {"slabs_per_stick", p.slabs_per_stick},
+                {"batch", p.batch},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_unit", "num_units"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    reader.emplace_common_runtime_args({in_buf});
-    writer.emplace_common_runtime_args({out_buf});
+    KernelRunArgs reader_args{.kernel = READER};
+    KernelRunArgs writer_args{.kernel = WRITER};
     const auto cores = corerange_to_cores(all_cores, split.num_cores, false);
     uint32_t start = 0;
     for (const auto& core : cores) {
         const uint32_t n = split.group1.contains(core) ? split.units_group1 : split.units_group2;
-        reader.emplace_runtime_args(core, {start, n});
-        writer.emplace_runtime_args(core, {start, n});
+        AddRuntimeArgsForNode(reader_args.runtime_arg_values, core, {{"start_unit", start}, {"num_units", n}});
+        AddRuntimeArgsForNode(writer_args.runtime_arg_values, core, {{"start_unit", start}, {"num_units", n}});
         start += n;
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+    return make_artifacts(std::move(spec), {std::move(reader_args), std::move(writer_args)}, input, output);
 }
 
-ProgramDescriptor build_lcm(const rcg::LcmPlan& p, const Tensor& input, Tensor& output, const rcg::WorkSplit& split) {
-    ProgramDescriptor desc;
+ProgramArtifacts build_lcm(const rcg::LcmPlan& p, const Tensor& input, Tensor& output, const rcg::WorkSplit& split) {
     const CoreRangeSet& all_cores = split.all_cores;
     // 16-bit data runs as UInt16 through a 16-bit DEST: unpack, MOVA2D and pack then copy the bits, where as bf16 or
     // through fp32 DEST they would convert them. UInt16 also keeps both phases off their fast paths.
     const bool is_16bit = input.element_size() == 2;
-    const auto fmt = is_16bit ? tt::DataFormat::UInt16 : datatype_to_dataformat_converter(input.dtype());
-    Buffer* in_buf = input.buffer();
-    Buffer* out_buf = output.buffer();
+    const auto fmt = rcg::lcm_dfb_format(input.dtype());
     TT_FATAL(
         rcg::lcm_bit_exact(input.dtype()),
         "ReshapeCodegen: the LCM program takes only bfloat16, uint16, float32, int32 and uint32");
 
-    desc.cbs.push_back(make_cb(kCbIn, fmt, p.tile_bytes, p.chunk_tiles, all_cores));
-    desc.cbs.push_back(make_cb(kCbMid, fmt, p.tile_bytes, p.chunk_tiles, all_cores));
-    desc.cbs.push_back(make_cb(kCbOut, fmt, p.tile_bytes, p.out_cb_depth, all_cores));
+    ProgramSpec spec = make_spec("reshape_codegen_lcm", input, output, all_cores, /*has_compute=*/true);
+    spec.dataflow_buffers.push_back(make_dfb("in", fmt, p.tile_bytes, p.chunk_tiles));
+    spec.dataflow_buffers.push_back(make_dfb("mid", fmt, p.tile_bytes, p.chunk_tiles));
+    spec.dataflow_buffers.push_back(make_dfb("out", fmt, p.tile_bytes, p.out_cb_depth));
 
-    KernelDescriptor reader;
-    reader.kernel_source = common_kernel("reader_tile_interleaved_unified.cpp");
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    TensorAccessorArgs(*in_buf).append_to(reader.compile_time_args);
-    reader.named_compile_time_args = {
-        {"seq_id", kSeqIdentity},
-        {"cb_id", kCbIn},
-        {"batch", kLcmReadBatch},
-        {"src_page_pitch", 0},  // 0: use the accessor's own page size
-    };
-    reader.config = ReaderConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = common_kernel("reader_tile_interleaved_unified.cpp"),
+        .compiler_options = {.defines = {{"SEQ_ID", kSeqIdentity}}},
+        .dfb_bindings = {dfb_binding("in", "out", DFBEndpointType::PRODUCER)},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+        .compile_time_args = {{"batch", kLcmReadBatch}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer;
-    writer.kernel_source = common_kernel("writer_interleaved.cpp");
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    writer.compile_time_args = {/*cb_out*/ kCbOut, /*write_size*/ p.tile_bytes, /*batch*/ p.write_batch};
-    TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-    writer.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = common_kernel("writer_interleaved.cpp"),
+        .dfb_bindings = {dfb_binding("out", "in", DFBEndpointType::CONSUMER)},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args = {{"write_size", p.tile_bytes}, {"batch", p.write_batch}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    KernelDescriptor compute;
-    compute.kernel_source = op_kernel("compute_reshape_lcm.cpp");
-    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute.core_ranges = all_cores;
-    compute.named_compile_time_args = {
-        {"cb_in", kCbIn},
-        {"cb_mid", kCbMid},
-        {"cb_out", kCbOut},
-        {"wt_in", p.wt_in},
-        {"wt_out", p.wt_out},
-        {"in_tile_rows", p.in_tile_rows},
-        {"out_tile_rows", p.out_tile_rows},
-    };
-    ComputeConfigDescriptor compute_config{.fp32_dest_acc_en = !is_16bit};
-    // Untilize reads cb_in and tilize reads cb_mid; both must unpack 32-bit data straight to DEST. On Wormhole UInt16
-    // through fp32 DEST with UnpackToDestFp32 comes back as zeros, so 16-bit keeps the default.
-    compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    ComputeHardwareConfig compute_config{.enable_32_bit_dest = !is_16bit};
+    // Untilize reads dfb::in and tilize reads dfb::mid; both must unpack 32-bit data straight to DEST. On Wormhole
+    // UInt16 through fp32 DEST with UnpackToDest comes back as zeros, so 16-bit keeps the default.
     if (!is_16bit) {
-        compute_config.unpack_to_dest_mode[kCbIn] = UnpackToDestMode::UnpackToDestFp32;
-        compute_config.unpack_to_dest_mode[kCbMid] = UnpackToDestMode::UnpackToDestFp32;
+        compute_config.unpack_modes.insert({DFBSpecName{"in"}, UnpackMode::UnpackToDest});
+        compute_config.unpack_modes.insert({DFBSpecName{"mid"}, UnpackMode::UnpackToDest});
     }
-    compute.config = compute_config;
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = op_kernel("compute_reshape_lcm.cpp"),
+        .dfb_bindings =
+            {
+                dfb_binding("in", "in", DFBEndpointType::CONSUMER),
+                dfb_binding("mid", "mid", DFBEndpointType::PRODUCER),
+                dfb_binding("mid", "mid", DFBEndpointType::CONSUMER),
+                dfb_binding("out", "out", DFBEndpointType::PRODUCER),
+            },
+        .compile_time_args =
+            {
+                {"wt_in", p.wt_in},
+                {"wt_out", p.wt_out},
+                {"in_tile_rows", p.in_tile_rows},
+                {"out_tile_rows", p.out_tile_rows},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_chunks"}},
+        .hw_config = std::move(compute_config),
+    };
+    compute.compiler_options.opt_level = KernelBuildOptLevel::O3;  // the legacy compute config's default
+    spec.kernels.push_back(std::move(compute));
 
+    KernelRunArgs reader_args{.kernel = READER};
+    KernelRunArgs writer_args{.kernel = WRITER};
+    KernelRunArgs compute_args{.kernel = COMPUTE};
     const auto cores = corerange_to_cores(split.all_cores, split.num_cores, false);
     uint32_t tile_offset = 0;
     for (const auto& core : cores) {
         const uint32_t n_chunks = split.group1.contains(core) ? split.units_group1 : split.units_group2;
         const uint32_t n_tiles = n_chunks * p.chunk_tiles;
-        reader.emplace_runtime_args(core, {in_buf, n_tiles, tile_offset});
-        writer.emplace_runtime_args(core, {out_buf, n_tiles, tile_offset});
-        compute.emplace_runtime_args(core, {n_chunks});
+        AddRuntimeArgsForNode(
+            reader_args.runtime_arg_values, core, {{"num_pages", n_tiles}, {"start_id", tile_offset}});
+        AddRuntimeArgsForNode(
+            writer_args.runtime_arg_values, core, {{"num_pages", n_tiles}, {"start_id", tile_offset}});
+        AddRuntimeArgsForNode(compute_args.runtime_arg_values, core, {{"num_chunks", n_chunks}});
         tile_offset += n_tiles;
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
-    return desc;
+    return make_artifacts(
+        std::move(spec), {std::move(reader_args), std::move(writer_args), std::move(compute_args)}, input, output);
 }
 
-ProgramDescriptor build_tile_rows(
+// The table is raw 32-bit words only the data movement kernels read. Quasar has no UInt32 device format, so it is
+// described as RawUInt32 there, which has the same datum size.
+tt::DataFormat table_format(const Tensor& input) {
+    return input.device()->arch() == tt::ARCH::QUASAR ? tt::DataFormat::RawUInt32 : tt::DataFormat::UInt32;
+}
+
+ProgramArtifacts build_tile_rows(
     const rcg::TileRowsLayout& layout,
     uint32_t staged_batches,
     uint32_t tile_bytes,
     const Tensor& input,
-    Buffer* plan_buf,
+    std::vector<MeshTensor> plan_owner,
     Tensor& output,
     const CoreRangeSet& grid) {
-    ProgramDescriptor desc;
     const auto fmt = datatype_to_dataformat_converter(input.dtype());
-    Buffer* in_buf = input.buffer();
-    Buffer* out_buf = output.buffer();
     const auto [num_cores, all_cores, group1, group2, batches1, batches2] =
         split_work_to_cores(grid, layout.num_batches, false);
 
-    desc.cbs.push_back(make_cb(kCbPlan, tt::DataFormat::UInt32, layout.page_bytes(), 2, all_cores));
-    desc.cbs.push_back(make_cb(kCbStaged, fmt, tile_bytes, staged_batches * layout.in_slots, all_cores));
-    desc.cbs.push_back(make_cb(kCbRing, fmt, tile_bytes, rcg::kTileRowsWriteGroup, all_cores));
-    desc.cbs.push_back(make_cb(kCbZero, fmt, tile_bytes, 1, all_cores));
+    ProgramSpec spec = make_spec("reshape_codegen_tile_rows", input, output, all_cores, /*has_compute=*/false);
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = TABLE, .spec = plan_owner.front().tensor_spec()});
+    spec.dataflow_buffers.push_back(make_dfb("plan", table_format(input), layout.page_bytes(), 2));
+    spec.dataflow_buffers.push_back(make_dfb("staged", fmt, tile_bytes, staged_batches * layout.in_slots));
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"ring"}, .size_per_node = tile_bytes * rcg::kTileRowsWriteGroup});
+    spec.scratchpads.push_back(ScratchpadSpec{.unique_id = ScratchpadSpecName{"zero"}, .size_per_node = tile_bytes});
 
-    KernelDescriptor reader;
-    reader.kernel_source = op_kernel("reader_reshape_tile_rows.cpp");
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    TensorAccessorArgs(*plan_buf).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*in_buf).append_to(reader.compile_time_args);
-    reader.named_compile_time_args = {
-        {"plan_page_bytes", layout.page_bytes()},
-        {"tile_bytes", tile_bytes},
-        {"plan_cb", kCbPlan},
-        {"input_cb", kCbStaged},
-        {"in_slots", layout.in_slots},
-        {"header_words", rcg::kTileRowsHeaderWords},
-    };
-    reader.config = ReaderConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = op_kernel("reader_reshape_tile_rows.cpp"),
+        .dfb_bindings =
+            {
+                dfb_binding("plan", "plan", DFBEndpointType::PRODUCER),
+                dfb_binding("staged", "input", DFBEndpointType::PRODUCER),
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = TABLE, .accessor_name = "plan"},
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+            },
+        .compile_time_args =
+            {
+                {"plan_page_bytes", layout.page_bytes()},
+                {"tile_bytes", tile_bytes},
+                {"in_slots", layout.in_slots},
+                {"header_words", rcg::kTileRowsHeaderWords},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_batch", "end_batch"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer;
-    writer.kernel_source = op_kernel("writer_reshape_tile_rows.cpp");
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-    writer.named_compile_time_args = {
-        {"tile_bytes", tile_bytes},
-        {"face_row_bytes", tt::constants::FACE_WIDTH * static_cast<uint32_t>(input.element_size())},
-        {"plan_cb", kCbPlan},
-        {"input_cb", kCbStaged},
-        {"ring_cb", kCbRing},
-        {"zero_cb", kCbZero},
-        {"in_slots", layout.in_slots},
-        {"entry_words", layout.entry_words()},
-        {"write_group", rcg::kTileRowsWriteGroup},
-        {"header_words", rcg::kTileRowsHeaderWords},
-        {"entry_header_words", rcg::kTileRowsEntryHeaderWords},
-        {"zero_slot", rcg::kZeroSlot},
-        {"slot_shift", rcg::kRunSlotShift},
-        {"src_row_shift", rcg::kRunSrcRowShift},
-        {"dst_row_shift", rcg::kRunDstRowShift},
-        {"row_mask", rcg::kRunRowMask},
-    };
-    writer.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = op_kernel("writer_reshape_tile_rows.cpp"),
+        .dfb_bindings =
+            {
+                dfb_binding("plan", "plan", DFBEndpointType::CONSUMER),
+                dfb_binding("staged", "input", DFBEndpointType::CONSUMER),
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"ring"}, .accessor_name = "ring"},
+                ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"zero"}, .accessor_name = "zero"},
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args =
+            {
+                {"tile_bytes", tile_bytes},
+                {"face_row_bytes", tt::constants::FACE_WIDTH * static_cast<uint32_t>(input.element_size())},
+                {"in_slots", layout.in_slots},
+                {"entry_words", layout.entry_words()},
+                {"write_group", rcg::kTileRowsWriteGroup},
+                {"header_words", rcg::kTileRowsHeaderWords},
+                {"entry_header_words", rcg::kTileRowsEntryHeaderWords},
+                {"zero_slot", rcg::kZeroSlot},
+                {"slot_shift", rcg::kRunSlotShift},
+                {"src_row_shift", rcg::kRunSrcRowShift},
+                {"dst_row_shift", rcg::kRunDstRowShift},
+                {"row_mask", rcg::kRunRowMask},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_batch", "end_batch"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    reader.emplace_common_runtime_args({in_buf, plan_buf});
-    writer.emplace_common_runtime_args({out_buf});
+    KernelRunArgs reader_args{.kernel = READER};
+    KernelRunArgs writer_args{.kernel = WRITER};
     const auto cores = corerange_to_cores(all_cores, num_cores, false);
     uint32_t start = 0;
     for (const auto& core : cores) {
         const uint32_t end = start + (group1.contains(core) ? batches1 : batches2);
-        reader.emplace_runtime_args(core, {start, end});
-        writer.emplace_runtime_args(core, {start, end});
+        AddRuntimeArgsForNode(reader_args.runtime_arg_values, core, {{"start_batch", start}, {"end_batch", end}});
+        AddRuntimeArgsForNode(writer_args.runtime_arg_values, core, {{"start_batch", start}, {"end_batch", end}});
         start = end;
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+    return make_artifacts(
+        std::move(spec), {std::move(reader_args), std::move(writer_args)}, input, output, std::move(plan_owner));
 }
 
-ProgramDescriptor build_tile_mapped(
+ProgramArtifacts build_tile_mapped(
     const rcg::TileMappedLayout& layout,
     uint32_t input_depth,
     uint32_t tile_bytes,
     const Tensor& input,
-    Buffer* map_buf,
+    std::vector<MeshTensor> map_owner,
     Tensor& output,
     const CoreRangeSet& grid) {
-    ProgramDescriptor desc;
     const auto fmt = datatype_to_dataformat_converter(input.dtype());
-    Buffer* in_buf = input.buffer();
-    Buffer* out_buf = output.buffer();
     const auto [num_cores, all_cores, group1, group2, rows1, rows2] = split_work_to_cores(grid, layout.num_rows, false);
 
-    desc.cbs.push_back(make_cb(kCbMap, tt::DataFormat::UInt32, layout.page_bytes(), 1, all_cores));
-    desc.cbs.push_back(make_cb(kCbMappedInput, fmt, tile_bytes, input_depth, all_cores));
-    desc.cbs.push_back(make_cb(kCbScratch, fmt, tile_bytes, 1, all_cores));
+    ProgramSpec spec = make_spec("reshape_codegen_tile_mapped", input, output, all_cores, /*has_compute=*/false);
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = TABLE, .spec = map_owner.front().tensor_spec()});
+    spec.dataflow_buffers.push_back(make_dfb("map", table_format(input), layout.page_bytes(), 1));
+    spec.dataflow_buffers.push_back(make_dfb("mapped_input", fmt, tile_bytes, input_depth));
+    spec.scratchpads.push_back(ScratchpadSpec{.unique_id = ScratchpadSpecName{"output"}, .size_per_node = tile_bytes});
 
-    KernelDescriptor reader;
-    reader.kernel_source = op_kernel("reader_reshape_tile_mapped_pipelined.cpp");
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    TensorAccessorArgs(*map_buf).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*in_buf).append_to(reader.compile_time_args);
-    reader.named_compile_time_args = {
-        {"map_page_bytes", layout.page_bytes()},
-        {"tile_bytes", tile_bytes},
-        {"map_cb", kCbMap},
-        {"input_cb", kCbMappedInput},
-        // Half-depth batches keep a slot free for the tile the writer still holds across rows.
-        {"read_batch", std::max<uint32_t>(1, input_depth / 2)},
-        {"input_cb_depth", input_depth},
-    };
-    reader.config = ReaderConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = op_kernel("reader_reshape_tile_mapped_pipelined.cpp"),
+        .dfb_bindings =
+            {
+                dfb_binding("map", "map", DFBEndpointType::PRODUCER),
+                dfb_binding("mapped_input", "input", DFBEndpointType::PRODUCER),
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = TABLE, .accessor_name = "map"},
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+            },
+        .compile_time_args =
+            {
+                {"map_page_bytes", layout.page_bytes()},
+                {"tile_bytes", tile_bytes},
+                // Half-depth batches keep an entry free for the tile the writer still holds across rows.
+                {"read_batch", std::max<uint32_t>(1, input_depth / 2)},
+                {"input_cb_depth", input_depth},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_row", "end_row"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer;
-    writer.kernel_source = op_kernel("writer_reshape_tile_mapped.cpp");
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-    writer.named_compile_time_args = {
-        {"tile_bytes", tile_bytes},
-        {"max_entries", layout.entries_per_page},
-        {"element_bytes", static_cast<uint32_t>(input.element_size())},
-        {"map_cb", kCbMap},
-        {"input_cb", kCbMappedInput},
-        {"output_cb", kCbScratch},
-        {"sliced", static_cast<uint32_t>(layout.sliced)},
-    };
-    writer.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = op_kernel("writer_reshape_tile_mapped.cpp"),
+        .dfb_bindings =
+            {
+                dfb_binding("map", "map", DFBEndpointType::CONSUMER),
+                dfb_binding("mapped_input", "input", DFBEndpointType::CONSUMER),
+            },
+        .scratchpad_bindings = {ScratchpadBinding{
+            .scratchpad_spec_name = ScratchpadSpecName{"output"}, .accessor_name = "output"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args =
+            {
+                {"tile_bytes", tile_bytes},
+                {"max_entries", layout.entries_per_page},
+                {"element_bytes", static_cast<uint32_t>(input.element_size())},
+                {"sliced", static_cast<uint32_t>(layout.sliced)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_row", "end_row"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    reader.emplace_common_runtime_args({in_buf, map_buf});
-    writer.emplace_common_runtime_args({out_buf});
+    KernelRunArgs reader_args{.kernel = READER};
+    KernelRunArgs writer_args{.kernel = WRITER};
     const auto cores = corerange_to_cores(all_cores, num_cores, false);
     uint32_t start = 0;
     for (const auto& core : cores) {
         const uint32_t end = start + (group1.contains(core) ? rows1 : rows2);
-        reader.emplace_runtime_args(core, {start, end});
-        writer.emplace_runtime_args(core, {start, end});
+        AddRuntimeArgsForNode(reader_args.runtime_arg_values, core, {{"start_row", start}, {"end_row", end}});
+        AddRuntimeArgsForNode(writer_args.runtime_arg_values, core, {{"start_row", start}, {"end_row", end}});
         start = end;
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+    return make_artifacts(
+        std::move(spec), {std::move(reader_args), std::move(writer_args)}, input, output, std::move(map_owner));
 }
 
-// ~Tensor force-frees its device buffer, so the table is held through a shared Tensor the workload owns. It lives
-// in interleaved DRAM, one table row per page.
-std::shared_ptr<Tensor> upload_table(
+// ~Tensor force-frees its device buffer, so the owning MeshTensor moves out of the Tensor into the artifact's
+// op_owned_tensors. It lives in interleaved DRAM, one table row per page.
+std::vector<MeshTensor> upload_table(
     std::vector<uint32_t> table, uint32_t rows, uint32_t row_words, const Tensor& input) {
     const TensorSpec spec(
         ttnn::Shape{rows, row_words}, TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-    return std::make_shared<Tensor>(Tensor::from_vector(std::move(table), spec).to_device(input.device()));
-}
-
-WorkloadDescriptor table_workload(
-    const std::shared_ptr<Tensor>& table_owner,
-    ProgramDescriptor desc,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    WorkloadDescriptor workload_descriptor;
-    workload_descriptor.buffers.push_back({table_owner, table_owner->buffer()});
-    const auto& ranges = tensor_coords.ranges();
-    workload_descriptor.programs.reserve(ranges.size());
-    for (size_t i = 0; i + 1 < ranges.size(); ++i) {
-        workload_descriptor.programs.push_back({ranges[i], desc});
-    }
-    if (!ranges.empty()) {
-        workload_descriptor.programs.push_back({ranges.back(), std::move(desc)});
-    }
-    return workload_descriptor;
+    Tensor device_table = Tensor::from_vector(std::move(table), spec).to_device(input.device());
+    std::vector<MeshTensor> owner;
+    owner.push_back(device_table.device_storage().release_mesh_tensor());
+    return owner;
 }
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor ReshapeCodegenRMProgramFactory::create_descriptor(
+ProgramArtifacts ReshapeCodegenRMProgramFactory::create_program_artifacts(
     const ReshapeCodegenParams& operation_attributes,
     const ReshapeCodegenInputs& tensor_args,
     Tensor& tensor_return_value) {
@@ -543,7 +607,7 @@ tt::tt_metal::ProgramDescriptor ReshapeCodegenRMProgramFactory::create_descripto
     return build_rm_arbitrary(slab, input, tensor_return_value, rcg::split_units(grid, slab.split.units));
 }
 
-tt::tt_metal::ProgramDescriptor ReshapeCodegenLcmProgramFactory::create_descriptor(
+ProgramArtifacts ReshapeCodegenLcmProgramFactory::create_program_artifacts(
     const ReshapeCodegenParams& operation_attributes,
     const ReshapeCodegenInputs& tensor_args,
     Tensor& tensor_return_value) {
@@ -561,11 +625,10 @@ tt::tt_metal::ProgramDescriptor ReshapeCodegenLcmProgramFactory::create_descript
     return build_lcm(*lcm, input, tensor_return_value, rcg::split_units(grid, lcm->split.units));
 }
 
-tt::tt_metal::WorkloadDescriptor ReshapeCodegenTileRowsProgramFactory::create_workload_descriptor(
+ProgramArtifacts ReshapeCodegenTileRowsProgramFactory::create_program_artifacts(
     const ReshapeCodegenParams& operation_attributes,
     const ReshapeCodegenInputs& tensor_args,
-    Tensor& tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    Tensor& tensor_return_value) {
     const Tensor& input = tensor_args.input;
     const auto& in_shape = input.logical_shape();
     const auto& out_shape = operation_attributes.logical_output_shape;
@@ -588,19 +651,20 @@ tt::tt_metal::WorkloadDescriptor ReshapeCodegenTileRowsProgramFactory::create_wo
     const rcg::TileRowsLayout layout = plan.layout;
     TT_ASSERT(tensor_return_value.mesh_buffer().num_pages() == layout.num_output_pages);
 
-    const auto plan_owner = upload_table(std::move(plan.table), layout.num_batches, layout.page_words, input);
-    return table_workload(
-        plan_owner,
-        build_tile_rows(
-            layout, chosen->staged_batches, tile_bytes, input, plan_owner->buffer(), tensor_return_value, grid),
-        tensor_coords);
+    return build_tile_rows(
+        layout,
+        chosen->staged_batches,
+        tile_bytes,
+        input,
+        upload_table(std::move(plan.table), layout.num_batches, layout.page_words, input),
+        tensor_return_value,
+        grid);
 }
 
-tt::tt_metal::WorkloadDescriptor ReshapeCodegenTileMappedProgramFactory::create_workload_descriptor(
+ProgramArtifacts ReshapeCodegenTileMappedProgramFactory::create_program_artifacts(
     const ReshapeCodegenParams& operation_attributes,
     const ReshapeCodegenInputs& tensor_args,
-    Tensor& tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    Tensor& tensor_return_value) {
     const Tensor& input = tensor_args.input;
     const auto grid = rcg::reshape_core_grid(input, operation_attributes.sub_core_grids);
     const auto num_cores = static_cast<uint32_t>(grid.num_cores());
@@ -627,12 +691,14 @@ tt::tt_metal::WorkloadDescriptor ReshapeCodegenTileMappedProgramFactory::create_
         num_cores,
         layout.sliced,
         tt::tt_metal::experimental::get_device_properties(*input.device()).dram_alignment());
-    const auto map_owner = upload_table(std::move(plan.table), layout.num_rows, layout.page_words(), input);
-    return table_workload(
-        map_owner,
-        build_tile_mapped(
-            layout, mapped->input_depth, tile_bytes, input, map_owner->buffer(), tensor_return_value, grid),
-        tensor_coords);
+    return build_tile_mapped(
+        layout,
+        mapped->input_depth,
+        tile_bytes,
+        input,
+        upload_table(std::move(plan.table), layout.num_rows, layout.page_words(), input),
+        tensor_return_value,
+        grid);
 }
 
 }  // namespace ttnn::prim

@@ -5,6 +5,7 @@
 #include "moreh_softmax_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 using namespace tt::tt_metal;
 
@@ -213,6 +214,7 @@ ttnn::operations::moreh::moreh_softmax::MorehSoftmaxOperation::tensor_return_val
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_softmax::MorehSoftmaxOperation;
+    operations::check_tensor_on_device(input, "moreh_softmax", "input");
     const bool is_fp32 = input.dtype() == DataType::FLOAT32;
     const auto arch = input.device()->arch();
     // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
