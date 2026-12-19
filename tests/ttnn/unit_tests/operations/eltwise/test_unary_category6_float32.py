@@ -193,6 +193,7 @@ def test_hardtanh_default_bounds(device):
         (-0.0, 1.0),
         (-FLT_MAX, FLT_MAX),
         (-SMALLEST_NORMAL_BF16, SMALLEST_NORMAL_BF16),
+        (0, 6.5),
     ],
     ids=[
         "both",
@@ -205,6 +206,7 @@ def test_hardtanh_default_bounds(device):
         "neg_zero_min",
         "max_bounds",
         "tiny_bounds",
+        "mixed_int_float_bounds",
     ],
 )
 @pytest.mark.parametrize("ttnn_op", [ttnn.clamp, ttnn.clip])
@@ -218,12 +220,38 @@ def test_clamp_clip_scalar(device, ttnn_op, min_val, max_val):
 
     degenerate (min > max) collapses to a constant. inexact_* bounds are not
     bfloat16 values. max_bounds and tiny_bounds are the ends of the normal range.
+    mixed_int_float_bounds has one int and one float bound.
     """
     input_tensor = generate_float32_bits()
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
     golden_function = ttnn.get_golden_function(ttnn_op)
     golden = golden_function(input_tensor, min_val, max_val, device=device)
+
+    result = ttnn.to_torch(ttnn_op(tt_in, min_val, max_val))
+
+    _assert_bitwise_equal(result, golden, f"{ttnn_op.__name__}({min_val}, {max_val})")
+
+
+@pytest.mark.parametrize(
+    "min_val, max_val",
+    [(0.0, None), (None, 1.0), (0, None), (None, 1)],
+    ids=["min_only", "max_only", "int_min_only", "int_max_only"],
+)
+@pytest.mark.parametrize("ttnn_op", [ttnn.clamp, ttnn.clip])
+def test_clamp_clip_one_bound_keeps_inf(device, ttnn_op, min_val, max_val):
+    """clamp/clip(x, min) and (x, max) with ±inf inputs.
+
+    | Input range | Check               | Reason                                    |
+    |-------------|---------------------|-------------------------------------------|
+    | ±inf, ±3e38 | exact (bit pattern) | the missing bound must not clamp, so an   |
+    |             |                     | infinity on its side stays an infinity    |
+    """
+    row = [float("inf"), float("-inf"), 3e38, -3e38, FLT_MAX, -FLT_MAX, 0.5, -0.5]
+    input_tensor = torch.tensor([row * 4] * 32, dtype=torch.float32)
+
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+    golden = torch.clamp(input_tensor, min_val, max_val)
 
     result = ttnn.to_torch(ttnn_op(tt_in, min_val, max_val))
 

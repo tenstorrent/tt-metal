@@ -288,6 +288,7 @@ def test_hardtanh_default_bounds(device):
         (-0.0, 1.0),  # signed-zero bound
         (-MAX_BF16_VAL, MAX_BF16_VAL),  # widest finite bounds: a no-op clamp
         (-TINY_BF16, TINY_BF16),  # narrowest: collapses onto the normal boundary
+        (0, 6.5),  # one int and one float bound
     ],
     ids=[
         "both",
@@ -300,6 +301,7 @@ def test_hardtanh_default_bounds(device):
         "neg_zero_min",
         "max_bounds",
         "tiny_bounds",
+        "mixed_int_float_bounds",
     ],
 )
 @pytest.mark.parametrize("ttnn_op", [ttnn.clamp, ttnn.clip])
