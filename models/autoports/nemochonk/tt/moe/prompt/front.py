@@ -148,6 +148,7 @@ class Prompt:
     sum_ahead = 0
     sum_triplets = False
     subpanels = False
+    half_transport = 0  # Bit 0 releases 64 sums early. Bit 1 normalizes the first 64 arrivals.
     fourth_start = 0
     short_fourth = 0
     slot_reuse = 0
@@ -205,6 +206,7 @@ class Prompt:
             "stream_groups",
             "lane_tilers",
             "residual_stream",
+            "half_transport",
             "peer_guard",
             "group_batch",
             "push_w1",
@@ -480,6 +482,15 @@ class Prompt:
         if self.early_odd:
             assert self.early_odd in (8, 16, 28) and self.expanded_l1 and self.window == 128 and self.publish_rows == 4
             assert self.h == 16 and self.links == 2 and not (self.half_credit or self.pair_tail or self.subpanels)
+        if self.half_transport:
+            assert self.half_transport in (1, 2, 3) and self.lane_reuse == 96 and self.expanded_l1
+            assert self.hidden_reader and self.w2_quarters and self.stream_tail and self.overlap_sum
+            assert self.h == 16 and self.links == 2 and self.window == 128 and self.expand_rows == 64
+            assert self.publish_rows == 4 and self.pull_rows == 8 and self.norm_prefix in (32, 64)
+            assert not (self.half_sum or self.subpanels or self.half_credit or self.pair_tail)
+            assert not (self.sum_ahead or self.local_delivery or self.normalize_half or self.assist_input)
+            if self.half_transport & 2:
+                assert self.norm_prefix == 64
         if self.split_expand:
             assert self.split_expand in (1, 2) and self.expanded_l1 and self.hidden_reader
             assert self.compact_split and self.norm_l1 == 24 and self.norm_prefix in (0, 64)
@@ -1124,6 +1135,14 @@ class Prompt:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
             if self.overlap_scatter and role(k) == "exchange.cpp" and k.compile_time_args[0] == 32:
                 k.defines = [*k.defines, ("NEMO_OVERLAP_SCATTER", str(self.overlap_scatter))]
+        if self.half_transport:
+            for k in ks:
+                if self.half_transport & 1 and (
+                    role(k) == "pull.cpp" or (role(k) == "exchange.cpp" and k.compile_time_args[0] == 24)
+                ):
+                    k.defines = [*k.defines, ("NEMO_MOE_HALF_PULL", "1")]
+                if self.half_transport & 2 and role(k) in {"wide_io.cpp", "wide.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_MOE_HALF_RECEIVE", "1")]
         if self.early_shared:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
@@ -1519,7 +1538,7 @@ class Prompt:
                     i,
                     ttnn.CoreType.WORKER,
                     participants.merge(ranges(self.senders))
-                    if (self.subpanels or self.rows == 8192) and i < 12
+                    if (self.subpanels or self.rows == 8192 or self.half_transport & 1) and i < 12
                     else participants,
                     0,
                 )
@@ -1551,6 +1570,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.half_transport & 2:
+                    sender.defines = [*sender.defines, ("NEMO_MOE_HALF_RECEIVE", "1")]
                 if self.local_delivery:
                     sender.defines = [*sender.defines, ("NEMO_MOE_LOCAL_DELIVERY", "1")]
                 if self.packet_headers:

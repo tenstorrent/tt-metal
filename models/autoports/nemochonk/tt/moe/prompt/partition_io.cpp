@@ -257,6 +257,15 @@ void kernel_main() {
 #else
             for (uint32_t row = base + bank; row < base + width && row < rows; row += 8) {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
+#ifdef NEMO_MOE_HALF_PULL
+                // The usual 128-row scatter watermark still guards the whole
+                // panel. Signal the first 64 rows after all eight local writes
+                // have drained. The final signal stays on the original words.
+                static_assert(width == 128 && rows == 4096 && projection::links == 2);
+                if (row == base + bank + 56) {
+                    projection::signal(projection::fabric, 2, 8 + sum_panels::credit(p), 1u << (4 * (7 - p % 8)));
+                }
+#endif
             }
 #endif
             events::stamp(sum_panels::stamp(p));

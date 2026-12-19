@@ -249,6 +249,27 @@ def peer_schedules():
     }
 
 
+def half_schedules():
+    base = peer_schedules()["front_peer"]
+    lead = dict(base, early_odd=16)
+    both = dict(lead, half_transport=3, norm_prefix=64)
+    join = dict(both, split_expand=2)
+    pulse = dict(join, packet_headers=2, early_odd=28)
+    return {
+        "front_mix16": replica_schedules()["front_mix16"],
+        "front_peer": base,
+        "front_peer16": lead,
+        "half_pull": dict(lead, half_transport=1),
+        "half_receive": dict(lead, half_transport=2, norm_prefix=64),
+        "half_both": both,
+        "half_join": join,
+        "half_pulse": pulse,
+        "half_pair_join": dict(join, lane_tilers=(16, 2)),
+        "half_pair_pulse": dict(pulse, lane_tilers=(16, 2)),
+        "front_peer_repeat": base.copy(),
+    }
+
+
 def residual_schedules():
     fast = replica_schedules()["front_mix16"]
     pair = dict(peer_schedules()["front_peer"], lane_tilers=(16, 2), early_odd=16)
@@ -362,5 +383,6 @@ def available():
         **stream_schedules(),
         **tiler_schedules(),
         **residual_schedules(),
+        **half_schedules(),
         **split_expansion_schedules(),
     }

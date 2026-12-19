@@ -259,7 +259,12 @@ void kernel_main() {
         index %= 16;
 #endif
         uint32_t slot = base + index * 4 * payload_bytes;
-#ifdef MOE_PAYLOAD
+#ifdef NEMO_MOE_HALF_RECEIVE
+        // Only the destination counters change. Every 128-row grant,
+        // 64-row heartbeat, packet and credit retains its position.
+        static_assert(workers == 16 && links == 2 && payload_pages == 4 && NEMO_MOE_WINDOW == 128);
+        uint32_t arrival = get_semaphore((i % 256) / 64);
+#elif defined(MOE_PAYLOAD)
         uint32_t arrival = get_semaphore((i % 256) / NEMO_MOE_WINDOW);
 #elif defined(NEMO_ROW_READY)
         uint32_t arrival = get_write_ptr(53) + index * 64;

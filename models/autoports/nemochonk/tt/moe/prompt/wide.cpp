@@ -162,8 +162,17 @@ void kernel_main() {
             sum_projections();
         }
 #endif
+#ifdef NEMO_MOE_HALF_RECEIVE
+        static_assert(panel == 8 && group == panel);
+        // Wait cumulatively for 4 then 8 rows. The CB4 read pointer
+        // only advances inside combine(), in the original order.
+        constexpr uint32_t arrival = 4;
+        for (uint32_t start = 0; start < window; start += arrival) {
+            const uint32_t end = start + arrival < window ? start + arrival : window;
+#else
         for (uint32_t start = 0; start < window; start += panel) {
             const uint32_t end = start + panel < window ? start + panel : window;
+#endif
             cb_wait_front(received, 16 * end);
             for (uint32_t i = start; i < end; ++i) {
                 normalize_latent(i);

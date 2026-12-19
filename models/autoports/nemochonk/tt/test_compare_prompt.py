@@ -206,6 +206,20 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[key], case)
             self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
 
+    def test_half_transport(self):
+        from .read_channels import available, half_schedules
+
+        cases = half_schedules()
+        self.assertEqual(cases["front_peer"], cases["front_peer_repeat"])
+        self.assertEqual(cases["half_pull"], dict(cases["front_peer16"], half_transport=1))
+        self.assertEqual(cases["half_receive"], dict(cases["front_peer16"], half_transport=2, norm_prefix=64))
+        self.assertEqual(cases["half_both"], dict(cases["half_receive"], half_transport=3))
+        self.assertEqual(cases["half_join"], dict(cases["half_both"], split_expand=2))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            if name.startswith("half_pair_"):
+                self.assertEqual(value, dict(cases[name.replace("pair_", "")], lane_tilers=(16, 2)))
+
     def test_residual_streams(self):
         from .read_channels import available, residual_schedules
 

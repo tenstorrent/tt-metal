@@ -325,8 +325,10 @@ void kernel_main() {
     constexpr uint32_t panel = NEMO_MOE_WINDOW;
     auto normalize = [&](uint32_t base) {
         const uint32_t end = base + panel < rows ? base + panel : rows;
+#ifndef NEMO_MOE_HALF_RECEIVE
         const uint32_t completed = (end + helpers - 1 - first) / helpers;
         const uint32_t window = completed - base / helpers;
+#endif
 #if defined(NEMO_STREAM_TAIL) && !defined(NEMO_OVERLAP_SUM)
         static_assert(panel == 128 && helpers == 16);
         uint32_t p = base / panel;
@@ -344,6 +346,18 @@ void kernel_main() {
         // A later window can arrive first. Count one complete group of
         // packets per slot, including the empty lanes of a partial tail.
         const uint32_t generation = base / 256;
+#ifdef NEMO_MOE_HALF_RECEIVE
+        // Consume four complete rows per helper from each 64-row burst.
+        // The sender cannot reuse either half until the whole combine
+        // returns its ordinary credit. CB4 still holds two 128-row panels.
+        static_assert(panel == 128 && helpers == 16 && rows == 4096 && NEMO_NORM_PREFIX == 64);
+        auto receive_half = [&](uint32_t row) {
+            wait(row % 256 / 64, (generation + 1) * 4 * (1 + 3 * packets));
+            cb_reserve_back(4, 64);
+            cb_push_back(4, 64);
+        };
+        receive_half(base);
+#else
         const uint32_t slot = base % 256 / panel;
         wait(slot, (generation * (panel / 16) + window) * (1 + 3 * packets));
         if (base == 0) {
@@ -358,6 +372,7 @@ void kernel_main() {
             cb_reserve_back(4, window * 16);
             cb_push_back(4, window * 16);
         }
+#endif
         for (uint32_t row = base + first; row < end; row += helpers) {
             cb_wait_front(15, 1);
 #ifndef NEMO_NORM_L1
@@ -384,6 +399,16 @@ void kernel_main() {
             static_assert(NEMO_NORM_PREFIX == 32 || NEMO_NORM_PREFIX == 64);
             if (row == base + NEMO_NORM_PREFIX - helpers + first) {
                 notify_expansion(5);
+#ifdef NEMO_MOE_HALF_RECEIVE
+                // Preserve the receipt timestamps at the complete panel.
+                receive_half(base + 64);
+                if (base == 0) {
+                    events::stamp(last + 2);
+                }
+                if (first == 0) {
+                    events::stamp(8 + base / 256);
+                }
+#endif
             }
 #endif
         }

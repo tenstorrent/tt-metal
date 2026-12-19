@@ -418,6 +418,7 @@ def main():
             "stream",
             "tiler",
             "residual",
+            "half",
             "columns",
         ),
         const="base",

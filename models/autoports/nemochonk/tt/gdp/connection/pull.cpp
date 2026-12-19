@@ -66,10 +66,22 @@ void kernel_main() {
 #endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
         constexpr uint32_t panel = sum_panels::rows;
+#ifdef NEMO_MOE_HALF_PULL
+        static_assert(panel == 128 && burst == 8 && payload_pages == 4 && NEMO_STREAM_SHARED == 4096);
+        // Eight workers report each completed half. The first half uses
+        // sender words 8..11 and the second keeps words 0..3. The shared
+        // quarter is still required. No 16-row pull crosses a half.
+        if (i % 64 < links) {
+            const uint32_t p = i / panel;
+            const uint32_t slot = sum_panels::credit(p) + (i % panel < 64 ? 8 : 0);
+            const uint32_t shift = 4 * (7 - p % 8);
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(slot));
+#else
         if (i % panel < links) {
             const uint32_t p = i / panel;
             const uint32_t shift = 4 * (7 - p % 8);
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sum_panels::credit(p)));
+#endif
             noc_semaphore_wait_min(flag, 0x88888888u & (~0u << shift));
         }
 #elif defined(NEMO_STREAM_TAIL)
