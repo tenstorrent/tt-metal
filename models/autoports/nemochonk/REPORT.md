@@ -1,4 +1,4 @@
-Current item: Check all 28 expert outputs with quarter panels | Started 2026-12-19T02:16:30Z | Next: Select the best B1 trace for full regression | B1 32768 decode DRAM utilization: 73.340% forward, 73.065% sampled (1797646496 tail4 100/57 provisional)
+Current item: Find when staged expert reads start to impede GDP | Started 2026-12-19T02:17:21Z | Next: Recheck selected timing through the HTTP worker | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54 provisional)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1894,3 +1894,22 @@ Layer 5 is unusually heavily loaded. Estimate 12 × 11 paired
 timings in 28 layers with 13 ms/schedule setup per layer, ~.04 h
 including trace construction and loading. 1797646496 first
 control 6.4624 ms, four-block variant 100k/57k at 6.3918 ms.
+
+02:17 UTC. At six blocks and delay 100k, advancing the
+gate and latent read 59→56→54k saved 44.6 then 12.1 µs.
+Both planes leave <17 KiB/shard, too little for another
+paired block. Try 46–52k and 96–100k, expecting up to
+8k × 6.05 ns/cycle = 48.4 µs per step if that slope
+continues. Anticipate regression once the new requests
+impede the prior program. .02 h estimate implementation,
+.005 h initial changes through 287+7 CPU checks, .05 h
+estimate board. In parallel allow .40 agent h for a
+new exact attention study targeting >1.5 µs/query.
+
+GPQA-198 planning. The ≥50% trigger has been met.
+512 resamples of GPQA-10 1797644400 with HTTP 1797646281
+steady intervals give median 1.06 h, p10–90 .96–1.16 h.
+Median peak 377227, p90 433697 tokens within 589312.
+A 592 s underfilled tail and 24.68 s prefill are included.
+Reserve 4 h given the variance in answer lengths and
+additional board setup. Cost of projection .003 h.

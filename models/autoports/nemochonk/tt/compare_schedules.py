@@ -23,6 +23,7 @@ MODES = (
     "next_input",
     "stagger",
     "tail_delays",
+    "tail_early",
     "late",
     "networks",
     "route_input",
@@ -160,6 +161,29 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "tail_early":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Early tail timing needs the standard B1 programs")
+        return [
+            ("control", {}),
+            *(
+                (f"tail6_{t}_{a}", {"E.next_input": (t * 1000, 6, "tail"), "E.ahead": (a * 1000, 80, 2)})
+                for t, a in (
+                    (100, 54),
+                    (100, 52),
+                    (100, 50),
+                    (100, 48),
+                    (100, 46),
+                    (98, 54),
+                    (98, 52),
+                    (98, 50),
+                    (96, 52),
+                    (96, 50),
+                    (102, 52),
+                )
+            ),
+            ("repeat", {}),
         ]
     if mode == "tail_delays":
         if batch != 1 or max(contexts) > 73728:
@@ -368,7 +392,7 @@ def run(model, args, replay):
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
             case = copy(args)
-            if args.compare_schedules in ("tp_unmarked", "tail_delays") or (
+            if args.compare_schedules in ("tp_unmarked", "tail_delays", "tail_early") or (
                 args.compare_schedules == "instrumentation" and name == "unmarked"
             ):
                 case.profile = 0
