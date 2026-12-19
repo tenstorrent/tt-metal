@@ -375,3 +375,41 @@ def test_pfgate_core_is_free(T, nm):
         and {FT.GATE_SEM, FT.REL_SEM}.isdisjoint({FT.KSEM, FT.T2SEM})
         and max(FT.GATE_SEM, FT.REL_SEM) < 16
     )
+
+
+def test_standalone_router_takes_dspo(env, monkeypatch):
+    """DSV41_FZTAIL_DSPO at T 9..16: the standalone router hands its program to router_shared._dspo (dispatch merged), else runs alone"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
+    from models.demos.blackhole.deepseek_v41_flash.tt import router as R
+
+    seen = {}
+
+    def fake_program(x, wk, bt, S, k, eps, scale, **kw):
+        seen.setdefault("done", []).append(kw.get("done"))
+        return "prog", ["io"], kw["outs"]
+
+    monkeypatch.setattr(RM, "router_program", fake_program)
+    monkeypatch.setattr(RM, "router_outputs", lambda md, T, k: ("w2", "i2"))
+    monkeypatch.setattr(CD, "host_prog", lambda md, io, prog: (io, prog))
+    ran = []
+    monkeypatch.setattr(ttnn, "generic_op", lambda io, prog: ran.append(prog))
+    called = {}
+
+    def fake_dspo(md, gate, rc, routs, build, io, dspo, T):
+        called.update(routs=routs, dspo=dspo, T=T, prog=build(None, done=("c", 7)))
+        return True
+
+    monkeypatch.setattr(RS, "_dspo", fake_dspo)
+    monkeypatch.setattr(kft_fpf, "take", lambda *a: None)
+    g = object.__new__(R.DSV41Gate)
+    g._E, g.k, g.scaling_factor = 384, 6, 1.5
+    g._mm_consts = lambda S, *a: ("wk", "bias")
+    g._fzt_dspo = ("dec", "htok")
+    x = types.SimpleNamespace(shape=(1, 1, 12, 5120), device=lambda: "md")
+    assert g._forward_fused2(x) == ("w2", "i2")
+    assert ran == [] and called["dspo"] == ("dec", "htok") and called["T"] == 12 and called["routs"] == ("w2", "i2")
+    assert seen["done"][-1] == ("c", 7) and "_fzt_dspo" not in g.__dict__
+    # the merge refused: the router runs alone
+    monkeypatch.setattr(RS, "_dspo", lambda *a: False)
+    g._fzt_dspo = ("dec", "htok")
+    assert g._forward_fused2(x) == ("w2", "i2") and ran == ["prog"]
