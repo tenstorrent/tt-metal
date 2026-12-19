@@ -21,7 +21,9 @@ from ..tt.kv_layout import standalone_layout
 from ..tt.l1cfg import device_kwargs
 
 BW = 512e9
-OUT = "/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/sweep.json"
+# GEMMA4_SWEEP_DIR: where sweep.json and the GEMMA4_TS stamp files go (experiments keep the report's files intact)
+OUTDIR = os.environ.get("GEMMA4_SWEEP_DIR", "/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode")
+OUT = os.path.join(OUTDIR, "sweep.json")
 
 
 def kv_read_bytes(ctx):
@@ -98,7 +100,7 @@ def main():
             ttnn.release_trace(dev, tid)
             if os.environ.get("GEMMA4_TS"):
                 T = torch.stack([ttnn.to_torch(core.ts_tensor(i)).to(torch.int64) & 0xFFFFFFFF for i in range(49)])
-                torch.save(T, f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/ts_chain_b{B}_c{ctx}.pt")
+                torch.save(T, os.path.join(OUTDIR, f"ts_chain_b{B}_c{ctx}.pt"))
                 # tripwire: consecutive same-kind layer programs share one binary; a gap above 10 us means the
                 # kernel-config ring no longer holds binary + two layers' args (each launch then waits for the previous)
                 base = T[:, :, 0].min()
