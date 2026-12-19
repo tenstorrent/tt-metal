@@ -91,4 +91,58 @@ std::array<ttnn::Tensor, 3> all_to_all_dispatch_metadata(
         cross_device_semaphore);
 }
 
+tt::tt_metal::experimental::MeshProgramDescriptor all_to_all_dispatch_metadata_descriptor(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& expert_indices_tensor,
+    const ttnn::Tensor& expert_scores_tensor,
+    const ttnn::Tensor& expert_mapping_tensor,
+    const std::optional<std::vector<uint32_t>>& shared_expert_ids,
+    std::optional<uint32_t> axis,
+    const std::array<ttnn::Tensor, 3>& output_tensors,
+    std::optional<uint32_t> num_links,
+    const std::optional<tt::tt_metal::CoreCoord>& drain_sync_tilizer_core,
+    ttnn::operations::experimental::ccl::WorkerMode worker_mode,
+    ttnn::operations::experimental::ccl::DispatchAlgorithm dispatch_algorithm,
+    const std::optional<tt::tt_metal::CoreRangeSet>& worker_core_range_set,
+    const std::optional<tt::tt_metal::CoreRangeSet>& mux_core_range_set,
+    const GlobalSemaphore& cross_device_semaphore) {
+    using Op = ttnn::operations::experimental::ccl::AllToAllDispatchMetadataDeviceOperation;
+    auto* mesh_device = input_tensor.device();
+    // the same argument resolution as all_to_all_dispatch_metadata above
+    const uint32_t num_links_ = num_links.value_or(ttnn::operations::ccl::common::get_num_links(*mesh_device, axis));
+    const tt::tt_fabric::Topology topology_ = ::ttnn::ccl::get_usable_topology(input_tensor, std::nullopt, axis);
+    std::optional<tt::tt_metal::CoreCoord> drain = drain_sync_tilizer_core;
+    if (!drain.has_value()) {
+        const auto& shard_spec = output_tensors[1].memory_config().shard_spec();
+        TT_FATAL(shard_spec.has_value(), "Persistent metadata tensor must have a shard spec");
+        auto cores = tt::tt_metal::corerange_to_cores(shard_spec->grid);
+        TT_FATAL(
+            cores.size() == 1, "Persistent metadata tensor must be sharded on exactly 1 core, got {}", cores.size());
+        drain = cores[0];
+    }
+    const tt::tt_metal::CoreRangeSet worker_cores = worker_core_range_set.value_or(tt::tt_metal::CoreRangeSet(
+        tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord(0, 0), tt::tt_metal::CoreCoord(0, 7))));
+    const tt::tt_metal::CoreRangeSet mux_cores = mux_core_range_set.value_or(tt::tt_metal::CoreRangeSet(
+        tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord(1, 0), tt::tt_metal::CoreCoord(1, 7))));
+    return ttnn::operations::experimental::ccl::all_to_all_dispatch_metadata_mesh_descriptor(
+        Op::operation_attributes_t{
+            .shared_expert_ids = shared_expert_ids,
+            .worker_core_range_set = worker_cores,
+            .axis = axis,
+            .num_links = num_links_,
+            .topology = topology_,
+            .drain_sync_tilizer_core = drain,
+            .worker_mode = worker_mode,
+            .mux_core_range_set = mux_cores,
+            .dispatch_algorithm = dispatch_algorithm,
+            .cross_device_semaphore = cross_device_semaphore,
+            .has_cross_device_semaphore = true},
+        Op::tensor_args_t{
+            .input_tensor = input_tensor,
+            .expert_indices_tensor = expert_indices_tensor,
+            .expert_scores_tensor = expert_scores_tensor,
+            .expert_mapping_tensor = expert_mapping_tensor,
+            .optional_output_tensors = output_tensors});
+}
+
 }  // namespace ttnn::experimental
