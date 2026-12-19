@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from reply_log import Reply, pin_request
-from report import generate, iter_rows, read_json, read_rows, score, write_json
+from report import audit_candidates, generate, iter_rows, read_json, read_rows, score, write_json
 from run import HERE, gpqa_question, group_concurrency, harbor_groups, swe_checkpoint
 
 
@@ -230,6 +230,23 @@ class OfflineTest(unittest.TestCase):
             self.assertTrue(all(reply["elapsed_s"] - reply["first_token_s"] >= 0.02 for reply in replies))
             self.assertEqual(Counter(call["max_tokens"] for call in server.calls), {16: 1, 24: 10})
             self.assertTrue(all(call["top_k"] == 0 and call["reasoning_effort"] == "high" for call in server.calls))
+
+    def test_audit_includes_installed_source_and_original_checks(self):
+        commands = [
+            "git fetch",
+            "sed -n '1,20p' /opt/lib/python3/site-packages/example/models.py",
+            "python -c 'import inspect; print(inspect.getsource(example))'",
+            "python -m pip download example",
+            "inspect fixtures",
+        ]
+        steps = [
+            dict(source="agent", step_id=i, tool_calls=[dict(arguments=dict(command=cmd))])
+            for i, cmd in enumerate(commands)
+        ]
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "trajectory.json"
+            write_json(path, {"steps": steps})
+            self.assertEqual([hit["step"] for hit in audit_candidates(path, "example__example-10")], [0, 1, 2, 3])
 
     def test_agent_audit_tracks_missing_trials_and_requires_verdicts(self):
         with tempfile.TemporaryDirectory() as temp:

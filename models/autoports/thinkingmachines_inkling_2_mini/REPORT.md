@@ -1,4 +1,4 @@
-Current item: use elapsed time from SWE-10 to set safe concurrency for the remaining 90 | started 2026-12-19 07:27:17 UTC | next: audit the second short trial and verify the upcoming Terminal workload | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: extend SWE fetch review to installed source and indirect downloads | started 2026-12-19 07:29:32 UTC | next: check both completed trajectories and monitor the Terminal subset | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2220,3 +2220,5 @@ Repriced the two prior short trajectories and this longer one using actual tool 
 To limit artificial cutoffs choose two for the first ten. Prespecify a time-only rule with a 20% reserve on a tenfold extrapolation, switching to four for the final 90 only when the two-worker pace exceeds budget. No grade or answer enters the choice. Keep the original task order, agent, step and wall limits. Estimate .043 h harness implementation and checks.
 
 The SWE-100 plan now supports the time-only choice at the existing boundary, leaving fixed-concurrency commands unchanged. With a 22 h target, ten tasks in ≤6,600 s keep two workers and a slower first ten select four. The plan and exact Harbor commands retain the actual worker counts for each group. The same 100 tasks, two groups and all agent, verifier and network settings are preserved. The CPU tests exercise both sides of the boundary, four malformed plans and the existing checkpoint. A separate rescan of the earlier two accepted trajectories did not find the newer-release access seen in the new Requests run.
+
+**Audit follow-up.** Broadened the local review hints to include installed package locations, source introspection and indirect downloads. These are review candidates only. Every solved task still needs a verdict and evidence. The added fixture checks the original fetch case and new leads, and all five relevant source inspection steps from the first task were recovered. Estimate .025 h, actual .02 h. This is an offline report change and does not alter the model, trial artifacts or the active server. The timing rule passed 123 host checks and malformed plan tests before this addition.

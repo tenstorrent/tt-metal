@@ -63,6 +63,17 @@ def audit_candidates(path, task_id):
     project = re.escape(task_id.partition("__")[2].rsplit("-", 1)[0])
     # Search model-written command text, where these patterns are leads for human review.
     patterns = [r"\bgit\s+(?:fetch|pull|clone|cherry-pick|show|log\s+--all)\b", r"\b(?:curl|wget|gh)\b"]
+    # A task image can include a newer source tree even without a
+    # download. Surface reads of installed code as well as remote patches.
+    patterns.extend(
+        [
+            r"\b(?:site|dist)-packages\b",
+            r"\binspect\.(?:getsource|getsourcelines|getfile)\b",
+            r"\b(?:raw\.githubusercontent\.com|api\.github\.com|codeload\.github\.com)\b",
+            r"\bgithub\.com/[^/\s]+/[^/\s]+/(?:pull|commit|blob|raw|compare)/",
+            r"\b(?:pip[0-9.]*|uv|conda|poetry)\b[^\n;]*\b(?:download|install)\b",
+        ]
+    )
     if project:
         patterns.append(rf"\b(?:pip|uv|conda|poetry)\b[^\n;]*\binstall\b[^\n;]*\b{project}\b")
     pattern = re.compile("|".join(patterns), re.I)
