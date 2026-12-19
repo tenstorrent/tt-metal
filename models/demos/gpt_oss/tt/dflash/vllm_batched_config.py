@@ -7,7 +7,6 @@ read once at import, and the plugin / vLLM patches some of them install at impor
 
 import os
 
-import torch
 from loguru import logger
 
 from . import devlook as _dl
@@ -205,9 +204,6 @@ SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "8192"))  # snapshot blocks (2 
 SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "256"))  # snapshot spacing (positions)
 
 
-_PF_SPLIT = (
-    os.environ.get("DFLASH_PF_SPLIT", "0") == "1"
-)  # fresh prompts: exact fresh bucket + resumed rest (pf_split.py)
 DEFIDX = os.environ.get("DFLASH_DEFER_INDEX", "1") == "1"  # build a prompt's lookup index behind its prefill dispatch
 SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "1") == "1"  # snapshots in a prompt's last ring blocks too
 SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "8192"))  # snapshot spacing away from a prompt's end

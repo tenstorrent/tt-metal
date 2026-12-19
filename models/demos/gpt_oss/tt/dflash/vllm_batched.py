@@ -40,7 +40,6 @@ from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K
 from .vllm_batched_b1 import _B1Mixin
 from .vllm_batched_build import _BuildMixin
 from .vllm_batched_config import (
-    _PF_SPLIT,
     B1,
     DEFIDX,
     EARLY,
@@ -297,12 +296,6 @@ class GptOssBatchedDFlashForCausalLM(
                 kwargs["start_pos"] = _np.array(new, dtype=start_pos.dtype)
             else:
                 kwargs["start_pos"] = list(new)
-        if _PF_SPLIT and not getattr(self, "_pf_split_in", False):
-            # (after the APC branch: a prompt it resumes at 0, e.g. vLLM's 64-token hit on the shared chat header,
-            # is a fresh prompt here)
-            sp_ = self._pf_split_plan(kwargs)
-            if sp_ is not None:
-                return self._pf_split_run(args, kwargs, page_tables_per_layer, sp_)
         if slots is None:
             slots = list(range(len(prompt_lens)))
         for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
@@ -347,7 +340,7 @@ class GptOssBatchedDFlashForCausalLM(
         # request order (prefill_forward_single_user_text)
         kwargs["enable_trace"] = False
         self._prefill_queue = [(int(s), int(n)) for s, n in zip(slots, prompt_lens)]
-        if LOOKUP and kwargs.get("tokens") is not None and not getattr(self, "_pf_split_in", False):
+        if LOOKUP and kwargs.get("tokens") is not None:
             toks = kwargs["tokens"]
             for i, (s, n) in enumerate(zip(slots, prompt_lens)):
                 if int(s) < USERS:
@@ -381,7 +374,7 @@ class GptOssBatchedDFlashForCausalLM(
             logger.warning("gpt-oss batched DFlash: the prefill compiled new programs; re-capturing the round trace")
             self._seed_round_inputs()
             self._capture()
-        if os.environ.get("DFLASH_PRE_BOOT", "1") == "1" and not getattr(self, "_pf_split_in", False):
+        if os.environ.get("DFLASH_PRE_BOOT", "1") == "1":
             try:
                 self._pre_boot(out, slots, prompt_lens, kwargs.get("page_table"))
             except Exception as e:  # (diagnosis: never fail a prefill over the optimisation)

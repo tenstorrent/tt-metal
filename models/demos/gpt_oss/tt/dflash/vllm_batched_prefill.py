@@ -1,94 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prefill helpers: DFLASH_PF_SPLIT, DFLASH_PRE_BOOT, the drafter's target-layer taps (the slice taps, the SEL window
+"""Prefill helpers: DFLASH_PRE_BOOT, the drafter's target-layer taps (the slice taps, the SEL window
 gather, batched-prefill taps) and the drafter's prompt context."""
-
-import os
-import time
 
 import torch
 from loguru import logger
 
 import ttnn
 
-from . import pf_split as _pfs
 from .vllm import DRAFT_WINDOW, TAP_DEFER, K, _gather_tap
-from .vllm_batched_config import SAMPLE, SWR, SWR_R, SWR_SNAP, USERS
-from .vllm_batched_swr import _SlidingRings
+from .vllm_batched_config import SAMPLE, USERS
 
 
 class _PrefillMixin:
-    """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: prefill taps, split / traced prefill, contexts."""
-
-    def _pf_split_plan(self, kwargs):
-        """DFLASH_PF_SPLIT (pf_split.py): (B, S0, modelled s unsplit, split) for a single fresh prompt that a fresh
-        prefill of the exact bucket B plus a resumed prefill from S0 runs faster than its padded bucket, else None."""
-        pl, sp, sl = kwargs.get("prompt_lens"), kwargs.get("start_pos"), kwargs.get("empty_slots")
-        if pl is None or len(pl) != 1 or kwargs.get("tokens") is None or os.environ.get("DFLASH_APC", "1") != "1":
-            return None
-        if int(kwargs["tokens"].shape[0]) != 1 or not self._traced():  # (serving only: not vLLM's warmup sweep)
-            return None
-        if (sp is not None and any(int(x) for x in sp)) or (sl is not None and int(sl[0]) >= USERS):
-            return None
-        a_ = self.model_args[0]
-        pad = getattr(a_, "get_padded_prefill_len", None)
-        if not callable(pad):
-            return None
-        pad_r = (lambda n: pad(n, resumed=True)) if getattr(a_, "pads_resumed_suffix", False) else pad
-        return _pfs.plan(
-            int(pl[0]),
-            pad,
-            pad_r,
-            DRAFT_WINDOW,
-            int(self._dflash.draft.block_size),
-            SWR,
-            ring_rows=SWR_R * 64,
-            snap=SWR_SNAP if SWR else 1,
-        )
-
-    def _pf_split_run(self, args, kwargs, page_tables_per_layer, plan):
-        """The split prefill: a fresh prefill of the prompt's first B tokens (no padding rows; its lookup index and
-        pre-boot are skipped, its drafter context and sliding-window snapshots are made as for any prompt), then this
-        prompt as a prefix-cache hit of B tokens: prefill_forward's APC branch resumes it at the snapshot S0 <= B
-        (plan() picks B so that S0 lands where the branch's checks put it) and prefills the rest in a resumed bucket."""
-        B, S0, t_a, t_b = plan
-        L = int(kwargs["prompt_lens"][0])
-
-        def like(v, x):  # [x] in v's container type
-            if isinstance(v, torch.Tensor):
-                return torch.tensor([x], dtype=v.dtype)
-            if hasattr(v, "dtype"):
-                import numpy as _np
-
-                return _np.array([x], dtype=v.dtype)
-            return [x]
-
-        k1 = dict(kwargs)
-        k1["tokens"] = kwargs["tokens"][:, :B].clone()
-        k1["prompt_lens"] = like(kwargs["prompt_lens"], B)
-        if kwargs.get("start_pos") is not None:
-            k1["start_pos"] = like(kwargs["start_pos"], 0)
-        t_ = time.perf_counter()
-        self._pf_split_in = True
-        try:
-            self.prefill_forward(*args, page_tables_per_layer=page_tables_per_layer, **k1)
-        finally:
-            self._pf_split_in = False
-        t1_ = time.perf_counter()
-        if SWR and not self._swr.has(_SlidingRings.chain(kwargs["tokens"][0], L), S0):
-            logger.warning(f"DFLASH_PF_SPLIT prompt {L}: no sliding-window snapshot at {S0} after the fresh {B}; "
-                           f"the resumed prefill backs off further")  # fmt: skip
-        k2 = dict(kwargs)
-        sp = kwargs.get("start_pos")
-        k2["start_pos"] = like(sp if sp is not None else [], B)
-        out = self.prefill_forward(*args, page_tables_per_layer=page_tables_per_layer, **k2)
-        self._bstats["pf_split"] = self._bstats.get("pf_split", 0) + 1
-        if self._bstats["pf_split"] <= 20 or self._bstats["pf_split"] % 50 == 0:
-            logger.info(f"DFLASH_PF_SPLIT prompt {L} (bucket {self.model_args[0].get_padded_prefill_len(L)}): fresh {B} "
-                        f"+ resumed from {S0}; modelled {t_a * 1e3:.0f} -> {t_b * 1e3:.0f} ms; host {(t1_ - t_) * 1e3:.0f} "
-                        f"+ {(time.perf_counter() - t1_) * 1e3:.0f} ms (split #{self._bstats['pf_split']})")  # fmt: skip
-        return out
+    """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: prefill taps, pre-boot, contexts."""
 
     def _pre_boot(self, out, slots, prompt_lens, pt):
         if len(slots) != 1 or pt is None or self._b1 is None or self._b1.round_trace is None:
