@@ -22,6 +22,11 @@ def main():
         "--pace-output", action="store_true", help="Delay B1 GDP W2 reads until the protected W1 reader finishes"
     )
     parser.add_argument(
+        "--gdp-history",
+        choices=("off", "native", "explicit"),
+        help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
+    )
+    parser.add_argument(
         "--gdp-tp",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -76,6 +81,11 @@ def main():
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.environ["NEMO_GDP_TP"] = str(int(args.gdp_tp))
+    os.environ["NEMO_GDP_HISTORY"] = args.gdp_history or "off"
+    if args.gdp_history not in (None, "off"):
+        if args.check == "tt.gdp.check_dynamic":
+            parser.error("--gdp-history needs ordered GDP, incompatible with the T32 spare-slot control")
+        print("GDP scaled half history", args.gdp_history, flush=True)
     if args.gdp_tp:
         print("Binary16 GDP TP in decode", flush=True)
     if args.wide_gate is not None:

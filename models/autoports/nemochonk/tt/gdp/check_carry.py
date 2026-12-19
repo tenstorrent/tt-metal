@@ -14,6 +14,7 @@ from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..mixer import Mixer
 from ..prefill import Prefill
 from ..runtime import Runtime
+from . import history as history_format
 from .cases import state_tiles
 from .connection import Exchange
 from .mixer import ProjectionPair, allocate
@@ -21,7 +22,12 @@ from .mixer import ProjectionPair, allocate
 
 def lanes(tensor, lane, width):
     """Concatenate six local heads per rank at a single physical slot."""
-    shards = [ttnn.to_torch(t).float().reshape(-1, 6, width)[lane] for t in ttnn.get_device_tensors(tensor)]
+    shards = []
+    for t in ttnn.get_device_tensors(tensor):
+        data = ttnn.to_torch(t)
+        if width == 2112:
+            data = history_format.unpack(data)
+        shards.append(data.float().reshape(-1, 6, width)[lane])
     return torch.cat(shards)
 
 

@@ -13,6 +13,10 @@
 #include "api/compute/experimental/custom_mm.h"
 #endif
 
+#ifdef NEMO_GDP_HALF
+#include "../gdp/half_math.hpp"
+#endif
+
 void kernel_main() {
     [[maybe_unused]] constexpr auto up = get_compile_time_arg_val(0);
     constexpr auto down = get_compile_time_arg_val(1);
@@ -20,12 +24,20 @@ void kernel_main() {
     constexpr auto chunk = get_compile_time_arg_val(3);
     constexpr auto groups = get_compile_time_arg_val(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#ifdef NEMO_GDP_HALF
+    half_pack(16);
+#endif
 #if !defined(NEMO_BFP_UP) && !defined(NEMO_GROUPED_UNPACK)
     matmul_init(0, 1);
 #endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0;
         const uint32_t y = pass ? 17 : 16;
+#ifdef NEMO_GDP_HALF
+        if (pass) {
+            pack_reconfig_data_format(17);
+        }
+#endif
 #if defined(NEMO_SPLIT_VALUE) || defined(NEMO_REBALANCE)
         if (pass && !get_arg_val<uint32_t>(2)) {
             break;

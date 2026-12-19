@@ -7,6 +7,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reconfig_data_format.h"
+#ifdef NEMO_GDP_HALF
+#include "half_untilize.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t m = NEMO_GDP_K_BLOCK;
@@ -22,6 +25,9 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(2, w);
     matmul_block_init<true>(2, w, 0, 1, m, chunk);
     pack_untilize_dest_init<1, up>(16);
+#ifdef NEMO_GDP_HALF
+    half_untilize<up>();
+#endif
 #ifdef NEMO_WAVE_W1
     const uint32_t waves = get_arg_val<uint32_t>(0) / 64;
 #else

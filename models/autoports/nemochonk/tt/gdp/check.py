@@ -48,8 +48,11 @@ def boundary(mesh, workers):
     )
 
 
-def verify(name, device, refs, limit):
-    actual = torch.cat([ttnn.to_torch(t).float().flatten() for t in ttnn.get_device_tensors(device)])
+def verify(name, device, refs, limit, *, unpack=None):
+    shards = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(device)]
+    if unpack is not None:
+        shards = [unpack(s) for s in shards]
+    actual = torch.cat([s.float().flatten() for s in shards])
     expected = torch.cat([r.flatten() for r in refs])
     diff = (actual - expected).norm() / expected.norm().clamp_min(1e-12)
     gain = actual.dot(expected) / expected.dot(expected).clamp_min(1e-12)

@@ -8,6 +8,8 @@ import torch
 
 import ttnn
 
+from . import history as history_format
+
 HERE = Path(__file__).resolve().parent
 WORKERS = tuple((3, y) for y in range(3, 9))
 READY, DONE = 3, 4
@@ -96,7 +98,7 @@ def stage(
 ):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
-    if wide:
+    if wide or history_format.enabled():
         assert compact
     if early_qk:
         assert rows == 1 and compact and not (head_waves or both_gates or paired_conv or collectors)
@@ -126,8 +128,8 @@ def stage(
 
     cbs = [
         cb([20], 3, BF16),
-        cb([21], 4, BF16),
-        cb([22], 8 if head_waves or paired_conv else 5 if early_qk else 4, BF16),
+        history_format.storage(cb([21], 4, BF16)),
+        history_format.storage(cb([22], 8 if head_waves or paired_conv else 5 if early_qk else 4, BF16)),
         cb([23], 2 if paired_conv else 1),
         cb([24, 39], 10 if compact else 26),
         cb([25], 12 if both_gates else 6, BF16),
@@ -178,6 +180,7 @@ def stage(
             runtime_args=rt,
             config=config,
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
+            + (history_format.flags() if name in ("compact_reader", "compact_compute") else [])
             + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
             + (source_rounding("decode", round_sources) if name == "compact_compute" else [])
             + ([("NEMO_GDP_WIDE_GATE", "1")] if wide and name != "compact_reader" else [])

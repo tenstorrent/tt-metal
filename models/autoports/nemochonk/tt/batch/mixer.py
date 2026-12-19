@@ -9,6 +9,7 @@ import ttnn
 
 from ..attention import Attention
 from ..dense import BF16, coords, flat, stream
+from ..gdp import history as history_format
 from ..gdp import op as gdp
 from ..gdp.prefill_op import cb
 from ..mixer import SPARE_COLUMNS, input_columns, mixed_ring
@@ -317,7 +318,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             activation(0, 96),
             *wcbs,
             *([] if scatter else [down_input]),
-            activation(16, up),
+            activation(16, up) if sparse else history_format.storage(activation(16, up)),
             activation(17, down),
         ]
         if batch_return & 4:
@@ -379,6 +380,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=layer.projection_args(workers, rebalance=rebalance),
             defines=layer.projection_defines
+            + ([] if sparse else history_format.flags())
             + flush
             + divide
             + grouped

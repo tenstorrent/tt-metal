@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt.hpp"
+#ifdef NEMO_GDP_HALF
+#include "../half_word.hpp"
+#endif
 #include "../markers.hpp"
 #include "../projection/sync.hpp"
 
@@ -53,7 +56,11 @@ void kernel_main() {
     }
     auto gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(t + 3 * 2048 + 708 * 2);
     for (uint32_t i = 0; i < 32; ++i) {
+#ifdef NEMO_GDP_HALF
+        gate[i] = 0x78007800;  // Two binary16 taps of 32768.
+#else
         gate[i] = 0x3f803f80;
+#endif
     }
     noc_async_read_barrier();
     cb_push_back(24, 4);
@@ -197,12 +204,20 @@ void kernel_main() {
         auto c = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(control);
         uint16_t rate[8];
         for (uint32_t t = 0; t < 8; ++t) {
+#ifdef NEMO_GDP_HALF
+            rate[t] = t < valid ? half_control(x[t * 1024 + 707]) : 0xc480;
+#else
             rate[t] = t < valid ? x[t * 1024 + 707] : 0xc480;
+#endif
         }
         for (uint32_t r = 0; r < 32; ++r) {
             uint32_t row = r / 16 * 512 + r % 16 * 16;
             // Solve masks beta by the identity, so only its diagonal is used.
+#ifdef NEMO_GDP_HALF
+            c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : half_control(x[(r / 4) * 1024 + 704 + r % 4]);
+#else
             c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : x[(r / 4) * 1024 + 704 + r % 4];
+#endif
 #ifdef NEMO_HALF_DECAY
             // The diagonal beta entries above still use all 32 rows.
             // Store one decay row for each time. The SFPU broadcasts it after exp.

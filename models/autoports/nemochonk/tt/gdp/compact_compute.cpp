@@ -100,6 +100,11 @@ ALWI void conv() {
     }
 #ifdef NEMO_EARLY_QK
     four_sum();
+#ifdef NEMO_GDP_HALF
+    // Input projection 2^6, taps 2^15. Undo both before the nonlinearity.
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x35000000);
+#endif
     silu_tile_init();
     if constexpr (second) {
         silu_tile(0);
@@ -111,6 +116,11 @@ ALWI void conv() {
     add_binary_tile(0, 1, 0);
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
+#ifdef NEMO_GDP_HALF
+    // Input projection 2^6, taps 2^15. Undo both before the nonlinearity.
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x35000000);
+#endif
     silu_tile_init();
     silu_tile(0);
 #endif

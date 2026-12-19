@@ -71,6 +71,11 @@ ALWI void conv() {
         add_binary_tile(2, 3, 2);
         add_binary_tile(0, 2, 0);
 #endif
+#ifdef NEMO_GDP_HALF
+        // W1 is scaled by 2^6 and all four taps by 2^15.
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0x35000000);  // 2^-21, before SiLU
+#endif
         silu_tile_init();
 #ifdef NEMO_ACTIVE_PREP
         MATH((_llk_math_eltwise_unary_sfpu_params_(active_silu, 0, VectorMode::None)));
@@ -127,7 +132,12 @@ ALWI void decay() {
     cb_wait_front(control, 5);
     cb_reserve_back(beta, 1);
     tile_regs_acquire();
+#ifdef NEMO_GDP_HALF
+    // Both convolution inputs were binary16. Restore BF16 for the controls.
+    reconfig_data_format(control, control);
+#else
     reconfig_data_format_srca(control);
+#endif
     copy_init(control);
     copy_tile(control, 0, 0);
     sigmoid_tile_init<false>();

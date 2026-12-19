@@ -11,6 +11,7 @@ import ttnn
 from ..reference.value_columns import VALUE_SLOTS
 from .attention import Attention
 from .dense import BF16, Wide, coords, ring, stream
+from .gdp import history as history_format
 from .gdp import op as gdp
 from .gdp.cases import parameters, state_tiles
 from .next_input import SPARE_COLUMNS
@@ -97,7 +98,7 @@ class GDP:
 
     def __init__(self, mesh, w):
         self.mesh = mesh
-        self.packed = gdp.dram(mesh, parameters(w).chunk(4), BF16)
+        self.packed = gdp.dram(mesh, history_format.tap_parameters(parameters(w)).chunk(4), BF16)
         self.routing = ()
         self.compact = False
         self.depth = 4
@@ -109,12 +110,16 @@ class GDP:
         if history is None:
             history = torch.zeros(24, 3, 704)
             state = torch.zeros(24, 128, 64)
+        if history_format.enabled():
+            history = history_format.encode(history)
         self.history = gdp.dram(self.mesh, [a.reshape(-1, 2112) for a in history.chunk(4, dim=-3)], BF16)
         self.state = gdp.dram(self.mesh, [state_tiles(a) for a in state.chunk(4, dim=-3)], ttnn.float32)
 
     def weights(self, w):
         names = ("wq", "wk", "wv", "w_beta", "w_decay", "wo_gate")
         mat = torch.cat([w(k + ".weight").reshape(24, -1, 3072) for k in names], dim=1)
+        if history_format.enabled():
+            mat.mul_(1 << history_format.INPUT_SHIFT)
         return torch.nn.functional.pad(mat, (0, 0, 0, 12)).reshape(4, self.in_width, 3072), w("wo.weight").chunk(
             4, dim=1
         )
@@ -453,6 +458,9 @@ class Mixer(stream._BankStreamOp):
         participate = getattr(ahead, "direct", None) is not None or getattr(ahead, "waves", None) is not None
         # The existing 2048-byte L1 scratch page fits 384 FP32 lanes.
         tp = not indexer and gdp.tp_decode()
+        history_flags = [] if indexer else history_format.flags()
+        if history_flags and not self.stage.compact:
+            raise ValueError("Half GDP history requires the compact recurrence")
         wide = not indexer and self.stage.compact and gdp.wide_gate("decode")
         wide_flags = [("NEMO_GDP_WIDE_GATE", "1")] if wide else []
         extra_args = (x, self.peers, ahead if participate else None) if indexer else (wide,)
@@ -498,6 +506,8 @@ class Mixer(stream._BankStreamOp):
                 cb(16, BF16, 64, self.cols, tiny=True),
                 cb(17, BF16, 64, down_cols, tiny=True),
             ]
+            if history_flags:
+                cbs[-2] = history_format.storage(cbs[-2])
             writer = ttnn.KernelDescriptor(
                 kernel_source=str(gdp.HERE / "early_writer.cpp" if early is not None else KERNELS / "mixer_writer.cpp"),
                 core_ranges=layout.cores,
@@ -513,12 +523,13 @@ class Mixer(stream._BankStreamOp):
             compute = ttnn.KernelDescriptor(
                 kernel_source=str(
                     gdp.HERE.parent / "batch/project.cpp"
-                    if self.bfp8 or early is not None or wide or tp
+                    if self.bfp8 or early is not None or wide or history_flags or tp
                     else KERNELS / "mixer_compute.cpp"
                 ),
                 core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
                 defines=self.projection_defines
+                + history_flags
                 + divide
                 + ring_flags
                 + ([("NEMO_GDP_TP_ROWS", "1")] if tp else [])

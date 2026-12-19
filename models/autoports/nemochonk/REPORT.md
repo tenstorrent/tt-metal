@@ -1,4 +1,4 @@
-Current item: Fix per-core argument counts in cached expert relay schedules | Started 2026-12-19T10:53:13Z | Next: Verify GDP history descriptor layouts | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
+Current item: Time gate splitting and batched projection startup on the release stack | Started 2026-12-19T10:56:28Z | Next: Validate scaled GDP history on device and resume context ablations | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest scheduling trial 73.984% at 6.3125 ms and repeat 73.955% (1797674990)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2465,3 +2465,11 @@ For 1M attention, replace peer pulls with a three-slot chain across neighboring 
 1797677281 compared paired selection with independent masks across seven sparse prefixes. Savings at 32K, 196608 and 262144 were 14.63, 48.39 and 135.37 µs per attention layer, but the final two prefixes cost 975 and 1458 µs extra. Interpolation gives a 0.987 s loss on the full prompt. Keep independent masks at long positions.
 
 1797677443 stopped during the change from the original ordering to column scheduling, before producing a valid comparison. Blaze correctly reported a cached 9-word argument vector receiving 13 words. The relay has one or two 4-word records per mover. Reordering targets changes which movers get the second record. Pad the **end** after the two wait parameters to make the size constant while preserving every kernel offset and the cache check. Estimate .03 h plus .03 h device for this correction. No change to normal serving.
+
+### Dec 19 10:56 UTC · Scaled history and W1
+
+fe5e556bc8f took .025 h to fix and check the cache issue. The exclusive reset after 1797677443 completed before 1797677618. 1797677618 took .0217 h device. On all 28 layers at T128, gate-split, split-overlap and split-faces all beat the bracketed control in every comparison, by 1.0185, 1.0130 and 1.0831 ms across layers respectively, with identical snapshots. These are alternatives to other short-prompt kernel changes, not additive.
+
+--gdp-history retains BF16 tensor containers and 16-bit packet lengths. CB16 and the convolution operand CBs switch to raw binary16. Use explicit pack source conversion only if the hardware probe validates it. B1 and batch share one path including the return to the W2 pack format. Prompt uses ordered W1 with separate W2 helpers. Disabled by default while testing. The decoder and checks took .160 h so far. Host checks included 176 synthetic Blackhole objects with 44 disabled pairs binary identical, 768 B1 plus 1536 multirow enabled descriptor comparisons and all finite half encodings including subnormals. Prompt CPU checks included 140 builds with 35 unchanged pairs, 1872 rank descriptors, C++ mocks on 528492 head-token rows with partial checkpoints and 541175808 pre-SiLU elements. This does not establish device correctness. 402 + 8 host tests passed.
+
+Tool-control CPU simulation with seven-bit projection cuts yielded .002506/.010861 mean/p95 KL and 98.44% top-1. Widening both GDP projections to ten fraction bits reduced this to .001929/.007851 and 98.44%, while W1 alone gave .004066/.019646 and Wo alone .003226/.015019. Run both directions before selecting precision. Device work estimate .22 h including isolated, alignment and teacher checks.

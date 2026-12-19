@@ -184,6 +184,11 @@ def interleave_options(parser):
         help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
     )
     parser.add_argument(
+        "--gdp-history",
+        choices=("off", "native", "explicit"),
+        help="Scaled binary16 GDP W1 output, convolution taps and history for both decode and prompt",
+    )
+    parser.add_argument(
         "--gdp-pack-round",
         choices=("off", "decode", "prompt", "both"),
         help="Round GDP sources to nearest before unpacking to ten fraction bits",
@@ -680,6 +685,7 @@ def weight_environment(args):
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
+        NEMO_GDP_HISTORY=getattr(args, "gdp_history", None) or "off",
         NEMO_GDP_WIDE_GATE=getattr(args, "gdp_wide_gate", None) or "off",
         NEMO_GDP_PACK_ROUND=getattr(args, "gdp_pack_round", None) or "off",
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",

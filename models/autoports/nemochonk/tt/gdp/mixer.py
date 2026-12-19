@@ -11,6 +11,7 @@ from ..dense import BF16, coords, stream
 from ..dsa.prefill.paired_up import PairedUp
 from ..dsa.prefill.stage import DSA
 from ..dsa.prefill.strips import Strips
+from . import history as projection_history
 from . import prefill_op
 from .op import HERE, wide_gate
 from .prefill_op import cb, core_set
@@ -272,6 +273,9 @@ class ProjectionPair:
         ordered = blocked and bool(self.mode & 131072)
         if ordered:
             assert self.mode & 1024
+        half_flags = projection_history.flags() if not self.dsa and first == 0 else []
+        if half_flags and not (ordered and stop == 1):
+            raise ValueError("Binary16 GDP history requires ordered W1 with separate W2 helpers")
         shadow = ordered and pair.shadow_v and stop == 1
         dedicated = ordered and (not pair.bfp8 or shadow) and stop == 1
         # Bits 64–65 select 64-row waves on the shadow-V prompt path.
@@ -429,6 +433,10 @@ class ProjectionPair:
                 cb(grid, [2, 3] if i == 2 and local_gate else [i], n, BF16)
                 for i, n in [(0, 96), (1, chunk * (4 if tagged else 2)), (2, 96 * m), (16, m * 2)]
             ]
+        if half_flags:
+            # CB16 holds only W1 on this grid. W2 has its own packer on the helpers.
+            (index,) = [i for i, c in enumerate(cbs) if c.format_descriptors[0].buffer_index == 16]
+            cbs[index] = projection_history.storage(cbs[index])
         if self.profile is not None:
             assert not self.dsa and len(layout.assignments) <= 48
             cbs.append(cb(grid, [55 if helper_outputs else 51], 1, BF16))
@@ -541,6 +549,7 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
+                + (half_flags if name in ("ordered", "short") else [])
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
                 + (prefill_op.cadence(self.profile) if (helper_outputs or cached or wave_w1) and name == "io" else [])

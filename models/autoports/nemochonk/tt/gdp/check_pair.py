@@ -12,6 +12,7 @@ import ttnn
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..mixer import Mixer
 from ..probe import traced_us
+from . import history as history_format
 from .cases import fixtures, state_tiles
 from .check import verify
 from .check_connection import upload
@@ -113,7 +114,7 @@ def check(
         x = upload(mesh, inputs[start : start + rows])
         op, projected, mixed, partial = pair.bind(x, rows, start=start, lane=lane)
         op()
-        good = verify("projected", projected, p.chunk(4, 1), 0.01)
+        good = verify("projected", projected, p.chunk(4, 1), 0.01, unpack=history_format.unpack)
         good &= verify("gated", mixed, y.chunk(4, 1), 0.04)
         good &= verify("partial", partial, target, 0.04)
     else:
@@ -136,7 +137,8 @@ def check(
     ):
         selected = []
         for rank in ttnn.get_device_tensors(buf):
-            slots = ttnn.to_torch(rank).float().reshape(lane + 1, -1)
+            stored = ttnn.to_torch(rank)
+            slots = (history_format.unpack(stored) if name == "history" else stored).float().reshape(lane + 1, -1)
             assert torch.all(slots[:lane] == guard), f"unexpected change to another slot in {name}"
             selected.append(slots[lane])
         actual = torch.cat(selected)

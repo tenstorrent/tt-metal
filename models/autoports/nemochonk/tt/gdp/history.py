@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Storage of projected GDP heads and three outstanding convolution rows."""
+
+import os
+
+import torch
+
+INPUT_SHIFT = 6
+TAP_SHIFT = 15
+
+
+def flags():
+    mode = os.getenv("NEMO_GDP_HISTORY", "off")
+    if mode not in ("off", "native", "explicit"):
+        raise ValueError("Unknown GDP history storage")
+    return [] if mode == "off" else [("NEMO_GDP_HALF", "1" if mode == "native" else "2")]
+
+
+def enabled():
+    return bool(flags())
+
+
+def storage(cb):
+    if enabled():
+        from ...encoding.descriptor import bridge
+
+        (old,) = cb.format_descriptors
+        f = bridge().raw16(old.buffer_index, old.page_size)
+        if old.tile is not None:
+            f.tile = old.tile
+        cb.format_descriptors = [f]
+    return cb
+
+
+def encode(data, shift=INPUT_SHIFT):
+    scaled = (data * (1 << shift)).to(torch.float16)
+    if not torch.isfinite(scaled).all():
+        raise ValueError("Nonfinite GDP storage")
+    return scaled.contiguous().view(torch.bfloat16)
+
+
+def unpack(data):
+    if not enabled():
+        return data
+    return data.contiguous().view(torch.float16).float() * (2.0**-INPUT_SHIFT)
+
+
+def tap_parameters(packed):
+    if not enabled():
+        return packed
+    out = packed.to(torch.bfloat16, copy=True)
+    out[:, :2816] = encode(packed[:, :2816], TAP_SHIFT)
+    return out

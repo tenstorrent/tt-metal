@@ -16,6 +16,7 @@ from ..batch.wide import Boundary
 from ..dense import Exchange as Single
 from ..dense import flat, ring
 from ..mixer import GDP, Mixer
+from . import history as history_format
 from .cases import fixtures, state_tiles
 from .check_columns import RecordingExchange
 from .check_connection import upload as upload_rows
@@ -35,7 +36,7 @@ def snapshot(layer, normalized, projected, update, residual, *, users=1, prompt=
 
         return torch.stack([rows(t) for t in ttnn.get_device_tensors(buf)], 1).contiguous()
 
-    return {
+    captured = {
         "normalized": read(normalized, 3072, True),
         "projected": read(projected, 4704, True),
         "history": read(stage.history, 6 * 2112) if not prompt else carry(stage.history, lane, 6 * 2112),
@@ -43,6 +44,9 @@ def snapshot(layer, normalized, projected, update, residual, *, users=1, prompt=
         "update": read(update, 3072, True),
         "residual": read(residual, 9216, True),
     }
+    for field in ("history", "projected"):
+        captured[field] = history_format.unpack(captured[field])
+    return captured
 
 
 def carry(buf, lane, width):
@@ -125,6 +129,9 @@ def compare(label, baseline, candidate, gold, exact):
         good &= a < 0.04 and b < 0.04
         if exact and name in ("normalized", "projected", "history"):
             good &= torch.equal(actual, ref)
+            if history_format.enabled() and name in ("projected", "history"):
+                # The power-of-two rescale is exact. Check the sign of zero too.
+                good &= torch.equal(actual.view(torch.int32), ref.view(torch.int32))
     return good
 
 

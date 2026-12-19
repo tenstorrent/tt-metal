@@ -11,6 +11,10 @@ void clear_tiles(uint32_t base, uint32_t size) {
 }
 }  // namespace
 
+#ifdef NEMO_GDP_HALF
+#include "half_word.hpp"
+#endif
+
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
@@ -82,7 +86,11 @@ void kernel_main() {
     // Gate has no temporal filtering. Apply its SiLU together with q,k,v.
     auto gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(taps + 3 * 2048 + 708 * 2);
     for (uint32_t i = 0; i < 32; ++i) {
+#ifdef NEMO_GDP_HALF
+        gate[i] = 0x78007800;  // Same 2^15 scale as the three temporal filters.
+#else
         gate[i] = 0x3f803f80;
+#endif
     }
     noc_async_read_barrier();
     cb_push_back(21, 4);
@@ -251,6 +259,13 @@ void kernel_main() {
 #endif
         auto publish_gates = [&](uint32_t from, uint32_t to) {
             auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(from);
+            auto decode = [](uint16_t value) {
+#ifdef NEMO_GDP_HALF
+                return half_control(value);
+#else
+                return value;
+#endif
+            };
             // beta[3] = 1 for the query. Fill two BF16 values per store.
             auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to);
 #ifdef NEMO_PAIRED_SOLVE
@@ -258,17 +273,17 @@ void kernel_main() {
             // to gates() is still needed for its independent decay.
             auto other = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 6016);
             for (uint32_t r = 0; r < (to == scalar ? 8u : 4u); ++r) {
-                const uint32_t value = (r % 4 == 3 ? 0x42a0 : r < 4 ? x[r] : other[r - 4]) * 0x10001u;
+                const uint32_t value = (r % 4 == 3 ? 0x42a0 : r < 4 ? decode(x[r]) : decode(other[r - 4])) * 0x10001u;
 #else
             for (uint32_t r = 0; r < 4; ++r) {
-                const uint32_t value = (r == 3 ? 0x42a0 : x[r]) * 0x10001u;
+                const uint32_t value = (r == 3 ? 0x42a0 : decode(x[r])) * 0x10001u;
 #endif
                 for (uint32_t i = 0; i < 8; ++i) {
                     pair[r * 8 + i] = value;
                     pair[128 + r * 8 + i] = value;
                 }
             }
-            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(to)[1024] = x[3];
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(to)[1024] = decode(x[3]);
             cb_push_back(25, 6);
         };
 #ifdef NEMO_EARLY_GATE

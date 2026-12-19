@@ -103,6 +103,7 @@ def flags(args):
         "short_read",
         "gdp_transport",
         "gdp_pack_round",
+        "gdp_history",
         "gdp_wide_gate",
     ):
         if getattr(args, name, None):
@@ -390,6 +391,7 @@ def run(base, args, stats, ids):
                 "rolling_gdp",
                 "gdp_transport",
                 "gdp_pack_round",
+                "gdp_history",
                 "gdp_wide_gate",
                 "local_plans",
                 "protect_gdp",

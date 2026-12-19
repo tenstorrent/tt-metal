@@ -5,6 +5,7 @@ import torch
 
 import ttnn
 
+from . import history as projection_history
 from .op import BF16, FP32, HERE, source_rounding
 from .prefill_cases import masks, solve_masks
 
@@ -109,6 +110,9 @@ def stage(
     the single-row decode layout. Use one invocation per contiguous sequence.
     """
     assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
+    half_flags = projection_history.flags()
+    if half_flags and sync is None:
+        raise ValueError("Binary16 GDP history requires the matching fused W1 producer")
     if packed_gdp:
         assert rows in (512, 1024, 2048) and panels and metadata is not None and start == 0
         assert diagnostic is None and profile is None and sync is not None
@@ -160,8 +164,10 @@ def stage(
         ),
         cb(pg, [22], 13),
         cb(pg, [23], 3, BF16),
-        cb(pg, [24], 4, BF16),
-        cb(pg, [25], 11, BF16),
+        # The tap and projection inputs must unpack with matching exponents.
+        # The history, direct ring and parameter staging buffers move bytes only.
+        projection_history.storage(cb(pg, [24], 4, BF16)),
+        projection_history.storage(cb(pg, [25], 11, BF16)),
         cb(pg, [26], 8),
         cb(pg, [27], 8),
         cb(pg, [28], 5, BF16),
@@ -310,6 +316,8 @@ def stage(
                     values.append((x << 16) | y)
             rt[c.x][c.y] = values
         flags = [("FUSED_PROJ", "1")] if sync is not None else []
+        if name in ("prepare", "prepare_read"):
+            flags.extend(half_flags)
         if remote_gate and not is_prep:
             flags.append(("NEMO_REMOTE_GATE", str(remote_gate)))
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):

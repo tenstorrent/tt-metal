@@ -7,6 +7,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reconfig_data_format.h"
+#ifdef NEMO_GDP_HALF
+#include "half_untilize.hpp"
+#endif
 #include "down.hpp"
 #include "cache.hpp"
 
@@ -31,6 +34,9 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(2, w);
     matmul_block_init<true>(2, w, 0, 1, m, kt);
     pack_untilize_dest_init<1, up>(16);
+#ifdef NEMO_GDP_HALF
+    half_untilize<up>();
+#endif
 #if defined(NEMO_W1_STALLS) && defined(TRISC_UNPACK)
     auto now = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
     uint32_t wait[5] = {};
