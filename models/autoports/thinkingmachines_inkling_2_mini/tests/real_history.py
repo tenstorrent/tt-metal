@@ -211,7 +211,7 @@ def run(mesh, options):
     if options.route_planes > 1:
         from ..tt.moe.planes import configure
 
-        configure(net, Checkpoint(CHECKPOINT), options.route_planes)
+        configure(net, Checkpoint(CHECKPOINT), options.route_planes, signs="INK_ROUTE_SIGNS" in options.variant)
     if "INK_HALF_MLP" in options.variant:
         from ..tt.moe.input_format import configure as configure_half
 

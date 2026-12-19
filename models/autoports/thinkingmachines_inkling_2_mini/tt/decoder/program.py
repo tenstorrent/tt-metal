@@ -294,6 +294,8 @@ def descriptor(
     if "qkv_planes" in w:
         n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))
+    if w.get("route_signs", False) != ("INK_ROUTE_SIGNS" in variant):
+        raise ValueError("Router weights and partial sum signs disagree")
     if "INK_GROUP_AHEAD" in variant and ("INK_MOE_GROUP" not in variant or "INK_ROUTER_AHEAD" in variant):
         raise ValueError("Prefetch either the ordinary or the grouped router with its own scheduler")
     if "INK_MOE_GROUP" in variant and not {"INK_MOE_BLOCK", "INK_ROUTE_SUM"}.issubset(variant):

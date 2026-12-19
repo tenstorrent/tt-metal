@@ -62,6 +62,7 @@ def program(
     planes=1,
     fine_a=False,
     route_sum=False,
+    route_signs=False,
     expert_sum=0,
     mask_low=False,
     half_mlp=False,
@@ -137,6 +138,10 @@ def program(
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
         flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
+    if route_signs:
+        if not route_sum or half_mlp:
+            raise ValueError("Router signs require four BF16 lane pairs")
+        flags.append(("INK_ROUTE_SIGNS", "1"))
     if route_sum:
         if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
             raise ValueError("Four router partials require eight planes with one input slab")
@@ -379,6 +384,7 @@ def launch(
     planes=1,
     fine_a=False,
     route_sum=False,
+    route_signs=False,
     expert_sum=0,
     mask_low=False,
     half_mlp=False,
@@ -442,6 +448,7 @@ def launch(
         planes=planes,
         fine_a=fine_a,
         route_sum=route_sum,
+        route_signs=route_signs,
         expert_sum=expert_sum,
         mask_low=mask_low,
         half_mlp=half_mlp,

@@ -46,7 +46,7 @@ def check(mesh, args, record=None):
         paired="INK_LOW_REL" in args.variant,
         signs="INK_TP_SIGNS" in args.variant,
     )
-    configure(net, Checkpoint(CHECKPOINT), args.route_planes)
+    configure(net, Checkpoint(CHECKPOINT), args.route_planes, signs="INK_ROUTE_SIGNS" in args.variant)
     if "INK_HALF_MLP" in args.variant:
         from ..moe.input_format import configure as configure_half
 

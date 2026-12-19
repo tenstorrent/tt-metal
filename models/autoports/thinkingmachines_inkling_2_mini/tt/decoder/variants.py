@@ -25,6 +25,7 @@ VARIANTS = (
     "INK_PRECISE_TAU",
     "INK_WIDE_FLOAT_PIPE",
     "INK_ROUTE_SUM",
+    "INK_ROUTE_SIGNS",
     "INK_MOE_GROUP",
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
@@ -211,6 +212,8 @@ def schedule(variant, rows):
     expansion = {"INK_EXPAND_LOOP", "INK_EXPAND_MASK", "INK_EXPAND_UNROLL"}.intersection(variant)
     if expansion and ("INK_FOLD_QKV" not in variant or len(expansion) > 1):
         raise ValueError("Select a single expansion for folded QKV")
+    if "INK_ROUTE_SIGNS" in variant and ("INK_ROUTE_SUM" not in variant or "INK_HALF_MLP" in variant):
+        raise ValueError("Router signs require four BF16 lane pairs")
     if "INK_QKV_SIGNS" in variant:
         required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
         if not required.issubset(variant) or "INK_LIGHT_LATE" in variant:
@@ -231,6 +234,7 @@ def schedule(variant, rows):
             "INK_MOE_LOW_X",
             "INK_MOE_PLANES",
             "INK_ROUTE_SUM",
+            "INK_ROUTE_SIGNS",
             "INK_MOE_OUTER",
             "INK_DIRECT",
         }

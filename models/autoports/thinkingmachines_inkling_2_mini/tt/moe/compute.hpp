@@ -62,6 +62,22 @@ inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
     }
 }
 
+// Slots 0..3 correspond to consecutive pairs of K classes in the
+// checkpoint expansion. Grouped decode restores these same slot IDs.
+inline void merge_router_groups() {
+#ifdef INK_ROUTE_SIGNS
+    sub_binary_tile_init();
+    sub_binary_tile(0, 1, 0);
+    sub_binary_tile(2, 3, 2);
+    add_binary_tile_init();
+#else
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+#endif
+    add_binary_tile(0, 2, 0);
+}
+
 template <uint32_t X, uint32_t W, uint32_t Block>
 inline void project_router() {
 #ifdef INK_HALF_MLP
@@ -73,10 +89,7 @@ inline void project_router() {
     for (unsigned p = 0; p < INK_ROUTE_PLANES; ++p) {
         project_into<X, W, Block>(p / 2);
     }
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-    add_binary_tile(2, 3, 2);
-    add_binary_tile(0, 2, 0);
+    merge_router_groups();
 #elif defined(INK_ROUTE_PLANES)
     for (unsigned p = 0; p < INK_ROUTE_PLANES; ++p) {
         project_into<X, W, Block>(0);
@@ -177,10 +190,7 @@ inline void compute(uint32_t worker) {
             copy_tile(42, 1 + i, i);
         }
         partials.pop_front(6);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        add_binary_tile(2, 3, 2);
-        add_binary_tile(0, 2, 0);
+        merge_router_groups();
 #else
     if (worker < 4) {
 #ifdef INK_MOE_BLOCK

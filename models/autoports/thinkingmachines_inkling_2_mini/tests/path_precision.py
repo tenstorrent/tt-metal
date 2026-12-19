@@ -210,7 +210,7 @@ def run(mesh, args):
         signs="INK_QKV_SIGNS" in args.variant,
         half_wo="INK_HALF_WO" in args.variant,
     )
-    routers(net, ckpt, args.route_planes)
+    routers(net, ckpt, args.route_planes, signs="INK_ROUTE_SIGNS" in args.variant)
     if "INK_HALF_MLP" in args.variant:
         from ..tt.moe.input_format import configure as configure_half
 

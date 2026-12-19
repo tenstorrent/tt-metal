@@ -102,6 +102,8 @@ class Workspace:
         raw, kv, ah, mh = cache
         if w.get("half_wo", False) != ("INK_HALF_WO" in self.variant):
             raise ValueError("WO weight format mismatch")
+        if w.get("route_signs", False) != ("INK_ROUTE_SIGNS" in self.variant):
+            raise ValueError("Router weights and partial sum signs disagree")
         if w.get("half_mlp", False) != ("INK_HALF_MLP" in self.variant):
             raise ValueError("W13 and router precision mismatch")
         paired = paired_cache(self.variant, visit, raw, kv)
@@ -254,6 +256,7 @@ class Workspace:
             **({"half_mlp": True} if "INK_HALF_MLP" in self.variant else {}),
             **({"weight_mask": True} if "INK_MOE_WEIGHT_MASK" in self.variant else {}),
             **({"mask_batch": True} if "INK_MOE_MASK_BATCH" in self.variant else {}),
+            **({"route_signs": True} if "INK_ROUTE_SIGNS" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
             fast=(

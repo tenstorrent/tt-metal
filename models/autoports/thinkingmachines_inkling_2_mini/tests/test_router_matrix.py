@@ -10,6 +10,17 @@ from ..tt.moe.planes import expand
 
 
 class TestRouterMatrix(unittest.TestCase):
+    def test_signed_reconstruction(self):
+        w = torch.randn(128, 2304).bfloat16().float()
+        banks = expand(w, 8, signs=True)
+        self.assertEqual(banks.dtype, torch.bfloat16)
+        a, b, c, d = banks.float().view(4, 4, 2, 2304, 32).sum(2).unbind(1)
+        merged = (a - b) + (c - d)
+        self.assertTrue(torch.equal(w, merged.transpose(1, 2).reshape_as(w)))
+        for planes in (2, 4):
+            with self.assertRaises(ValueError):
+                expand(w, planes, signs=True)
+
     def test_planes(self):
         w = torch.randn(128, 2304).bfloat16().float()
         for n in (2, 4, 8):
