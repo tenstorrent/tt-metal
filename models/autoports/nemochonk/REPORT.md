@@ -1,4 +1,4 @@
-Current item: Measure wave64 GDP transport over complete prefill with state checks | Started 2026-12-19T01:38:22Z | Next: Inspect staggered decode and monitor served GPQA-10 | B1 32768 decode DRAM utilization: 72.570% forward, 72.264% sampled (1797643792 unmarked, 149 KiB)
+Current item: Select wave64 for served prefill and verify staggered GDP input timings | Started 2026-12-19T01:38:48Z | Next: Run served short evals with the faster exact transport | B1 32768 decode DRAM utilization: 72.570% forward, 72.264% sampled (1797643792 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1473,3 +1473,12 @@ Six prompt hashes match the traced route job. B1 128/128 improves
 B16 T32768 mean 37.897 s still 6.90× its relaxed floor. No host
 draws in the 4431 timed steps. Checkpoint refresh .033 h, 277+7
 CPU tests. The standard profile audit covers all seven jobs.
+
+01:38 UTC. 1797644274 f58415b9fa (39 s). 64-row W1 halves win
+61 of 64 layer-pairs. Over T4096 direct8lead8 took 123.469 and
+123.741 ms of GDP vs wave64 119.567 and 119.597 ms. Saving
+3.902 and 4.144 ms vs 3.57 ms predicted. Identical final logits
+and 28,409,856 history/state bytes. Select wave64 for the next
+HTTP comparison, with an expected .032 s gain at 32768. The
+01:38 standard profile audit was recorded before this change.
+Budget .02 h for integration and .18 h for adapter and HTTP replay.

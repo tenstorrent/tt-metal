@@ -59,7 +59,7 @@ class Release(unittest.TestCase):
             self.assertEqual(opt.short_read, "full64_late2")
             self.assertEqual(opt.route_input, 2 if profile.users == 16 else None)
             self.assertEqual(opt.early_tp, 4 if profile.users == 16 else None)
-            self.assertEqual(opt.gdp_transport, "direct8lead8")
+            self.assertEqual(opt.gdp_transport, "wave64")
             self.assertEqual(opt.gate_fraction, 3)
             self.assertEqual(opt.rms_scale, "both")
             self.assertEqual(opt.ring_kib, 149)

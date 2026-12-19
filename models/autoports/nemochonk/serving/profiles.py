@@ -52,7 +52,7 @@ class Profile:
             "149",
             "--rolling-gdp",
             "--gdp-transport",
-            "direct8lead8",
+            "wave64",
             "--short-projection",
             "--row-decode",
             "--early-experts",
