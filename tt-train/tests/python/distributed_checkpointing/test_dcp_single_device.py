@@ -7,8 +7,8 @@
 The device is the one ``AutoContext`` opens on first use, so ``ttml.maybe_mesh()`` is None and the index records the
 device's own shape. The cases: a FLOAT32 parameter (every other test is BF16), the optimizers beyond plain AdamW
 (AdamW with amsgrad, SGD with momentum, Muon), optimizer state not keyed by a parameter of the model passed, the byte
-budget that bounds the host buffers in flight, a missing data file and a restored tensor whose spec does not match the
-live one.
+budget that bounds the host buffers in flight, a missing data file, a restored tensor whose spec does not match the
+live one, and a fused weight loaded into a model that declares its segments in another order.
 """
 
 import errno
@@ -19,13 +19,15 @@ import weakref
 import numpy as np
 import pytest
 import ttnn
-from dcp_shards import assert_same_shards, assert_some_differ, model_shards, optimizer_shards
+from dcp_shards import assert_every_key_differs, assert_same_shards, assert_some_differ, model_shards, optimizer_shards
 from tp_block import make_adamw, train_step
 
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing import _load, _save
 from ttml.distributed_checkpointing._coordinator import Election, PlanPart, ResultPart
+from ttml.distributed_checkpointing._layouts import FusedSegments
+from ttml.distributed_checkpointing._state_dict import collect_model
 from ttml.modules import AbstractModuleBase, LinearLayer, Parameter
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(900)]
@@ -61,6 +63,88 @@ class _F32(AbstractModuleBase):
         super().__init__()
         values = np.random.default_rng(seed).standard_normal((1, 1, 48, DIM)).astype(np.float32)
         self.w = Parameter(ttml.autograd.Tensor.from_numpy(values, ttnn.Layout.TILE, ttnn.DataType.FLOAT32))
+
+
+class _FusedKV(AbstractModuleBase):
+    """One fused projection of two DIM-row segments, declared in ``order`` (or not at all, for ``None``)."""
+
+    def __init__(self, order: tuple[str, str] | None) -> None:
+        super().__init__()
+        segments = tuple((name, DIM) for name in order) if order is not None else None
+        self.kv_linear = LinearLayer(DIM, 2 * DIM, has_bias=True, fused_segments=segments)
+
+    def forward(self, x):
+        return self.kv_linear(x)
+
+
+def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path, expect_error):
+    """A checkpoint of a fused [k | v] weight records its segments by name, on one device too, for the weight, its bias
+    and their moments. It loads into a model that declares the same segments, and is refused before anything is placed
+    by one declaring them the other way round, which nothing else would tell from the checkpoint's own (the same
+    shapes), or declaring none. A checkpoint of the weight saved without a declaration is refused by a model that
+    declares one: it cannot say which rows hold which segment."""
+    model = _FusedKV(("k", "v"))
+    opt = make_adamw(model.parameters())
+    train_step(model, opt, DIM)
+    path = str(tmp_path / "step_0000001")
+    dcp.save(path, model=model, optimizer=opt)
+    fused = [entry.fused for entry in dcp.read_index(path).entries.values()]
+    recorded = {FusedSegments(dim, ("k", "v"), (DIM, DIM)) for dim in (2, 3)}  # the weight's rows, the bias's columns
+    assert len(fused) == 6 and set(fused) == recorded, fused
+
+    same = _FusedKV(("k", "v"))
+    same_opt = make_adamw(same.parameters())
+    # Two steps: this loss's gradient for the bias is a constant, so after one step its moments would already equal
+    # the saved ones and the comparison below could not tell whether the load placed them.
+    train_step(same, same_opt, DIM, input_scale=0.5)
+    train_step(same, same_opt, DIM, input_scale=0.5)
+    assert_every_key_differs(model_shards(same.parameters()), model_shards(model.parameters()))
+    assert_every_key_differs(optimizer_shards(same_opt)[0], optimizer_shards(opt)[0])
+    dcp.load(path, model=same, optimizer=same_opt)
+    assert_same_shards(model_shards(same.parameters()), model_shards(model.parameters()))
+    assert_same_shards(optimizer_shards(same_opt)[0], optimizer_shards(opt)[0])
+
+    for order, declared in ((("v", "k"), r"\[v 64, k 64\] on dim [23]; the fused layout changed"), (None, "none")):
+        other = _FusedKV(order)
+        before = model_shards(other.parameters())
+        with expect_error(
+            dcp.LayoutError,
+            rf"kv_linear/(weight|bias): the checkpoint holds the fused segments \[k 64, v 64\] on dim [23], but the "
+            rf"live model declares {declared}",
+        ):
+            dcp.load(path, model=other)
+        assert_same_shards(model_shards(other.parameters()), before, "nothing placed")
+
+    undeclared_path = str(tmp_path / "undeclared")
+    dcp.save(undeclared_path, model=_FusedKV(None))
+    declared = _FusedKV(("k", "v"))
+    before = model_shards(declared.parameters())
+    with expect_error(
+        dcp.LayoutError,
+        r"kv_linear/(weight|bias): the live model declares the fused segments \[k 64, v 64\] on dim [23], but the "
+        r"checkpoint records none",
+    ):
+        dcp.load(undeclared_path, model=declared)
+    assert_same_shards(model_shards(declared.parameters()), before, "nothing placed")
+
+
+def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(expect_error):
+    """LinearLayer refuses segments without names or with a non-int size when it is built, and a copy made the way
+    pickle makes one, from ``__reduce__``, keeps the declarations on its weight and bias, which a checkpoint of the copy
+    records."""
+    with expect_error(ValueError, "must name every segment"):
+        LinearLayer(DIM, 2 * DIM, fused_segments=(DIM, DIM))
+    with expect_error(ValueError, "every segment's size must be an int"):
+        LinearLayer(DIM, 2 * DIM, fused_segments=(("k", float(DIM)), ("v", DIM)))
+    segments = (("k", DIM), ("v", DIM))
+    layer = LinearLayer(DIM, 2 * DIM, has_bias=True, fused_segments=segments)
+    cls, args, state = layer.__reduce__()
+    copy = cls(*args)
+    copy.__setstate__(state)
+    assert copy.weight.checkpoint_layout == {"fused": (2, segments)}
+    assert copy.bias.checkpoint_layout == {"fused": (3, segments)}
+    assert {lt.info.fused for lt in collect_model(copy)} == {FusedSegments(d, ("k", "v"), (DIM, DIM)) for d in (2, 3)}
+    assert_same_shards(model_shards(copy.parameters()), model_shards(layer.parameters()))
 
 
 def test_float32_round_trip_records_the_device(tmp_path):

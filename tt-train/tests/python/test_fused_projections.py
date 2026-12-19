@@ -2,7 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Numeric coverage of the fused Llama projections on one device."""
+"""Numeric coverage of the fused Llama projections on one device.
+
+The fused inputs are laid out as each layer declares its segments for checkpoints (``fused_segments``), so the tests
+also pin the single-device layers' declarations to the op that consumes the weight (the tensor-parallel layers pass the
+same tuple): a declaration naming the segments in another order than ``heads_creation`` or ``swiglu_packed`` reads them
+fails here, rather than recording wrong names in every checkpoint.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ import pytest
 import ttnn
 import ttml
 from bf16_ulp import assert_within_bf16_ulp
+from ttml.models.llama.gqattn import GroupedQueryAttention
 from ttml.models.llama.transformer import LlamaMLP
 
 BATCH = 2
@@ -59,6 +66,19 @@ def loss_with_upstream(tensors, upstream) -> ttml.autograd.Tensor:
     return loss
 
 
+def declared_segments(layer) -> list[tuple[str, int]]:
+    """The fused segments ``layer`` declares on its weight's rows, as ``(name, size)`` in row order."""
+    dim, segments = layer.weight.checkpoint_layout["fused"]
+    assert dim == 2, f"declared on dim {dim}, not the weight's rows"
+    return [(name, size) for name, size in segments]
+
+
+def by_segment(array: np.ndarray, segments: list[tuple[str, int]], axis: int) -> dict[str, np.ndarray]:
+    """``array`` split along ``axis`` into the declared segments, by name."""
+    bounds = np.cumsum([size for _, size in segments])[:-1]
+    return dict(zip((name for name, _ in segments), np.split(array, bounds, axis=axis)))
+
+
 def split_heads(x: np.ndarray, num_heads: int) -> np.ndarray:
     """(B, 1, S, heads * D) -> (B, heads, S, D)."""
     b, _, s, _ = x.shape
@@ -81,12 +101,19 @@ def merge_heads(x: np.ndarray) -> np.ndarray:
 # where only the link does. Without it, "kvq" crashes in backward.
 @pytest.mark.parametrize("loss_order", ["qkv", "kvq"])
 def test_heads_creation_matches_grouped_heads_creation(num_heads, num_groups, loss_order):
+    """The fused projection is laid out as GroupedQueryAttention declares its segments, so heads_creation must read
+    them back under the declared names."""
     rng = np.random.default_rng(0)
     q = rng.standard_normal((BATCH, 1, SEQ, num_heads * HEAD_DIM), dtype=np.float32)
     kv = rng.standard_normal((BATCH, 1, SEQ, 2 * num_groups * HEAD_DIM), dtype=np.float32)
     k, v = np.split(kv, 2, axis=3)
+    rope = ttml.ops.rope.build_rope_params(SEQ, HEAD_DIM)
+    attention = GroupedQueryAttention(num_heads * HEAD_DIM, num_heads, num_groups, dropout=0.0, rope_params=rope)
+    segments = declared_segments(attention.qkv_linear)
+    blocks = {"q": q, "k": k, "v": v}
+    assert [size for _, size in segments] == [blocks[name].shape[3] for name, _ in segments], segments
 
-    qkv_t = to_device(np.concatenate([q, kv], axis=3), requires_grad=True)
+    qkv_t = to_device(np.concatenate([blocks[name] for name, _ in segments], axis=3), requires_grad=True)
     q_t, kv_t = to_device(q, requires_grad=True), to_device(kv, requires_grad=True)
     fused = ttml.ops.multi_head_utils.heads_creation(qkv_t, num_heads, num_groups)
     split = ttml.ops.multi_head_utils.grouped_heads_creation(q_t, kv_t, num_heads, num_groups)
@@ -108,18 +135,24 @@ def test_heads_creation_matches_grouped_heads_creation(num_heads, num_groups, lo
     sizes = [e.size for e in expected]
     assert all(n & (n - 1) == 0 for n in sizes), f"exact gradient checks need power-of-two numels, got {sizes}"
     d_heads = [merge_heads(bf16_round(u) / u.size) for u in upstream]
-    np.testing.assert_array_equal(grad(qkv_t), np.concatenate(d_heads, axis=3), err_msg="d qkv")
+    d_blocks = dict(zip("qkv", d_heads))
+    np.testing.assert_array_equal(
+        grad(qkv_t), np.concatenate([d_blocks[name] for name, _ in segments], axis=3), err_msg="d qkv"
+    )
     np.testing.assert_array_equal(grad(q_t), d_heads[0], err_msg="d q")
     np.testing.assert_array_equal(grad(kv_t), np.concatenate(d_heads[1:], axis=3), err_msg="d kv")
 
 
 def test_llama_mlp_matches_composite_swiglu_on_split_halves():
+    """The reference splits w_gate_up into the segments LlamaMLP declares, by name, so swiglu_packed must read them in
+    the declared order."""
     embedding_size, intermediate_size = 64, 128
     rng = np.random.default_rng(0)
     ttml.init.manual_seed(0)
     mlp = LlamaMLP(embedding_size, intermediate_size)
-    w_gate_up = to_host(mlp.w_gate_up.weight.tensor)
-    w_gate, w_up = w_gate_up[:, :, :intermediate_size], w_gate_up[:, :, intermediate_size:]
+    segments = declared_segments(mlp.w_gate_up)
+    halves = by_segment(to_host(mlp.w_gate_up.weight.tensor), segments, axis=2)
+    w_gate, w_up = halves["gate"], halves["up"]
     w_down = to_host(mlp.w2.weight.tensor)
     x = rng.standard_normal((BATCH, 1, SEQ, embedding_size), dtype=np.float32)
 
@@ -138,9 +171,10 @@ def test_llama_mlp_matches_composite_swiglu_on_split_halves():
     loss_with_upstream([out_fused], upstream).backward(False)
     loss_with_upstream([out_ref], upstream).backward(False)
     assert_within_bf16_ulp(grad(x_fused), grad(x_ref), "d x", max_ulp=MLP_MAX_ULP)
+    d_halves = {"gate": grad(w_gate_ref), "up": grad(w_up_ref)}
     assert_within_bf16_ulp(
         grad(mlp.w_gate_up.weight.tensor),
-        np.concatenate([grad(w_gate_ref), grad(w_up_ref)], axis=2),
+        np.concatenate([d_halves[name] for name, _ in segments], axis=2),
         "d w_gate_up",
         max_ulp=MLP_MAX_ULP,
     )

@@ -34,6 +34,7 @@ from ._state_dict import (
     NUMPY_CARRIERS,
     TTNN_DTYPES,
     LiveTensor,
+    check_fused_segments_match,
     check_label_unchanged,
     check_member_union,
     check_param_groups,
@@ -599,6 +600,7 @@ def load(
             )
         for key, kplan in plan.keys.items():
             check_undeclared_fusion(by_key[key], kplan.entry)
+            check_fused_segments_match(by_key[key], kplan.entry)
         if optimizer is not None:
             check_param_groups(optimizer, index.scalars, strict, excluded=excluded)  # before anything is placed
         return plan
