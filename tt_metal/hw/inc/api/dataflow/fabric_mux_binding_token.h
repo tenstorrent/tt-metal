@@ -25,15 +25,18 @@
 //   if (const auto* token = fabric_mux::v1::get_token_if_present<"to_receiver">()) { ... }
 
 class FabricMuxV1BindingToken;
+class FabricMuxV2BindingToken;
 
-namespace tt::tt_fabric {
-template <bool EAGER_STAGING, uint8_t NUM_BUFFERS>
-class FabricMuxV2Sender;
-namespace runtime_interface::fabric_mux_v1_binding {
-enum Word : uint32_t;
-uint32_t arg(FabricMuxV1BindingToken token, Word word);
-}  // namespace runtime_interface::fabric_mux_v1_binding
-}  // namespace tt::tt_fabric
+namespace binding_details {
+namespace fabric_mux_v1 {
+struct ClientArgs;
+ClientArgs get_args(FabricMuxV1BindingToken token);
+}  // namespace fabric_mux_v1
+namespace fabric_mux_v2 {
+struct ClientArgs;
+ClientArgs get_args(FabricMuxV2BindingToken token);
+}  // namespace fabric_mux_v2
+}  // namespace binding_details
 
 // The binding of a kernel to a V1 fabric mux.
 //
@@ -51,8 +54,8 @@ private:
     // The index of the binding's first word in the kernel's runtime args.
     constexpr uint32_t rta_word() const noexcept { return rta_word_; }
 
-    friend uint32_t tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::arg(
-        FabricMuxV1BindingToken token, tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::Word word);
+    friend binding_details::fabric_mux_v1::ClientArgs binding_details::fabric_mux_v1::get_args(
+        FabricMuxV1BindingToken token);
 
     uint32_t rta_word_;
     uint8_t num_buffers_per_client_;
@@ -74,8 +77,8 @@ private:
     // The index of the binding's first word in the kernel's runtime args.
     constexpr uint32_t rta_word() const noexcept { return rta_word_; }
 
-    template <bool EAGER_STAGING, uint8_t NUM_BUFFERS>
-    friend class tt::tt_fabric::FabricMuxV2Sender;
+    friend binding_details::fabric_mux_v2::ClientArgs binding_details::fabric_mux_v2::get_args(
+        FabricMuxV2BindingToken token);
 
     uint32_t rta_word_;
     uint8_t num_buffers_per_client_;

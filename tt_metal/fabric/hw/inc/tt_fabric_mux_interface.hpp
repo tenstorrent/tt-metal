@@ -6,7 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/fabric_mux_binding_token.h"
-#include "tt_metal/fabric/impl/kernels/fabric_mux_binding_support.hpp"
+#include "internal/dataflow/fabric_mux_binding_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "internal/profiler/fabric_event_profiler.hpp"
@@ -154,25 +154,25 @@ FORCE_INLINE void fabric_endpoint_terminate(
 template <uint8_t FABRIC_MUX_CHANNEL_NUM_BUFFERS = 0>
 WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_program_local_fabric_mux(
     FabricMuxV1BindingToken token) {
-    using namespace runtime_interface::fabric_mux_v1_binding;
-    uint32_t fabric_mux_l1_base = 0;
+    const auto args = ::binding_details::fabric_mux_v1::get_args(token);
+    uint32_t unused_fabric_mux_l1_base = 0;
     return build_connection_to_program_local_fabric_mux<FABRIC_MUX_CHANNEL_NUM_BUFFERS>(
-        static_cast<uint8_t>(arg(token, MUX_NOC_X)),
-        static_cast<uint8_t>(arg(token, MUX_NOC_Y)),
-        static_cast<uint8_t>(arg(token, CHANNEL_ID)),
-        static_cast<uint8_t>(arg(token, NUM_BUFFERS_PER_CLIENT)),
-        arg(token, CHANNEL_BUFFER_SIZE_BYTES),
-        arg(token, L1_BASE_SEMAPHORE_ID),
-        arg(token, CHANNEL_BASE_OFFSET),
-        arg(token, CONNECTION_INFO_OFFSET),
-        arg(token, CONNECTION_HANDSHAKE_OFFSET),
-        arg(token, FLOW_CONTROL_OFFSET),
-        arg(token, BUFFER_INDEX_OFFSET),
-        get_semaphore(arg(token, LOCAL_FLOW_CONTROL_SEMAPHORE_ID)),
-        get_semaphore(arg(token, LOCAL_TEARDOWN_SEMAPHORE_ID)),
-        get_semaphore(arg(token, LOCAL_BUFFER_INDEX_SEMAPHORE_ID)),
-        get_semaphore(arg(token, LOCAL_SCRATCH_SEMAPHORE_ID)),
-        fabric_mux_l1_base);
+        args.mux_noc_x,
+        args.mux_noc_y,
+        args.channel_id,
+        args.num_buffers_per_client,
+        args.channel_buffer_size_bytes,
+        args.l1_base_semaphore_id,
+        args.channel_base_offset,
+        args.connection_info_offset,
+        args.connection_handshake_offset,
+        args.flow_control_offset,
+        args.buffer_index_offset,
+        args.local_flow_control_address,
+        args.local_teardown_address,
+        args.local_buffer_index_address,
+        args.local_scratch_address,
+        unused_fabric_mux_l1_base);
 }
 
 // Terminates the mux client of a Metal 2.0 fabric mux binding to a V1 mux. After this call, the kernel must not
@@ -184,7 +184,22 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
 // This is a synchronization call for the termination master: on the termination master, this call waits until every
 // other client of the mux has ended.
 FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
-    runtime_interface::fabric_mux_v1_binding::end_client(token);
+    const auto args = ::binding_details::fabric_mux_v1::get_args(token);
+    if (!args.is_termination_master) {
+        noc_semaphore_inc(
+            get_noc_addr(args.termination_master_noc_x, args.termination_master_noc_y, args.termination_count_address),
+            1);
+        noc_async_atomic_barrier();
+        return;
+    }
+    noc_semaphore_wait(
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.termination_count_address), args.num_clients - 1);
+    const uint32_t fabric_mux_l1_base = poll_fabric_mux_l1_base(
+        args.mux_noc_x, args.mux_noc_y, args.l1_base_semaphore_id, args.local_scratch_address, noc_index);
+    noc_inline_dw_write(
+        get_noc_addr(args.mux_noc_x, args.mux_noc_y, fabric_mux_l1_base + args.termination_signal_offset),
+        tt::tt_fabric::TerminationSignal::GRACEFULLY_TERMINATE);
+    noc_async_write_barrier();
 }
 
 // assumes packet header is correctly populated

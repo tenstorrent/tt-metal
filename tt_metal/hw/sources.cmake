@@ -304,6 +304,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/dataflow/dataflow_api_common.h
     inc/internal/dataflow/dataflow_api_raw.h
     inc/internal/dataflow/dataflow_cmd_bufs.h
+    inc/internal/dataflow/fabric_mux_binding_args.h
     inc/internal/dataflow/noc_address_backend_xy.h
     inc/internal/debug/assert_common.h
     inc/internal/debug/dprint_buffer.h

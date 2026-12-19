@@ -9,6 +9,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/fabric_mux_binding_token.h"
+#include "internal/dataflow/fabric_mux_binding_args.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
@@ -66,7 +67,7 @@ public:
     // To terminate the mux client, call open() and then close() on the sender. Failure to terminate the mux clients
     // before kernel exit will put the runtime in an undefined state.
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
-        std::size_t arg_idx = token.rta_word();
+        std::size_t arg_idx = ::binding_details::fabric_mux_v2::get_args(token).first_rta_word;
         return build_from_args(arg_idx);
     }
 
