@@ -167,6 +167,44 @@ boundary (device score rounding ~1e-4 relative). The 1e-3 absolute bound bites o
 (~0.1-0.2); the interim path (same selection kernel) has the same margins. Removing it needs a 3rd radix round on the
 threshold bucket's fp32 low bits (not built).
 
+### fp8 indexer (NEMOCHONK_MQA_FP8IDX=1 = cache.IDX_FP8; opt-in at 62723867426, one switch with prefill)
+
+The checkpoint config runs the indexer q / k in fp8 e4m3 with a pow2 scale per 128 values (reference act_quant); the
+bf16 qI / bfp8_b kI indexer was a deviation (lead). Past 2048 keys test_mqa_decode now scores the output against fp32
+attention over the fp8-indexer selection (golden.fp8_indexer, |gain - 1| < 1e-3, also through wo; REF8 lines with
+the fp32-select overlap / margin / gains alongside; 4042b4ff35c). The fp32-score margin is printed, no longer a gate.
+- CPU emulation (real weights, the test's inputs; scratchpad emu_fp8*.py), gain vs the fp8 golden: today's inputs
+  (bf16 qI, bfp8 kI) overlap 0.969-0.985, gain 0.986-1.0009 / wo 0.985-0.999 (fails everywhere); fp8 q, bfp8(fp8 k)
+  overlap 0.995-0.998; exact fp8 q / k with bf16 w 0.997-0.9995, gain 0.9989-1.0017 (a few marginal keys move the
+  attention by ~1e-3: the indexer score does not track the attention weight). qI quantized from bf16 instead of fp32
+  changes ~13 / 512 values (double rounding) and costs 0.5-1.6% overlap: the landing path quantizes the fp32 LN output.
+  The fp8 and fp32 selections overlap only 0.969-0.988: the r_b16g2 "margin" fails were 16-bit-key effects vs fp32.
+- Device (62723867426): key cache bf16 tiles (IDXB 2048; bf16 holds e4m3 x pow2 exactly), kidx 32 bf16 pages (2
+  sub-pushes of 16 tiles per S_r tile), kold / patched bf16 (+3 KB per core). qI and the new key quantized in the stage
+  by integer code on the data movers (kernels/mqa_fp8.h): landing mode on the leader's BRISC (fp32 q-LayerNorm tile
+  left by TRISC in cb_s, the PT placement done while writing cb_cout pages 0..3; the bf16 key from cb_cout page 0 ->
+  page 4), DRAM mode on each core's NCRISC on the staged bf16 rows (qI: idempotent on qdq'd inputs; an interim
+  producer with bf16 qI double-rounds). ksplit is not built for it (raises).
+- tests/host_mqa_fp8.py: the kernel quantizer bit-exact vs fp8_qdq_groups on 5.7M values (random at 7 magnitudes,
+  bf16 rows, heavy tails, exact e4m3 / subnormal ties, amax at the 1.75 boundary, the 1e-10 floor, zeros). The
+  reference's scale is ceil(fp32 log2(fp32 amax / 448)): with amax's mantissa within ~|e - 8| 2^-24 above 1.75 that
+  log2 rounds to the integer and the scale is half the exact ceil (559 crafted rows; never for bf16 amax, ~1e-6 per
+  group for fp32 qI); the kernel (and prefill's qdq_rows_tt) take the exact ceil; those rows are compared against the
+  exact-scale quantization and counted apart (REFLOG2).
+- DRAM cost of bf16 keys: +120 B per position per chip per layer: b1/32K +7.9 MB/chip/step (+15 us, 0.27% of the
+  5.73 ms step); B=16 with all rows at 32K +126 MB (+246 us at 512 GB/s, ~1.1-1.3%); KV pool +10% bytes per token.
+- Device check: mqa_fp8a (case list + r_b16g2, REF8), timing mqa_fp8t (b1/32K land, B=16 G=2 land 4K / 32K): queued.
+
+### StepTrace marks (decode_mqaf_b16g2d)
+
+Negative starts / tens-of-ms spans in the B=16 fused StepTrace: the trace tensor [1260800, 1355520) sits right below
+the B=16 residents; no static CB reaches it (tt-metal checks the CB regions against every L1 buffer at the first
+enqueue, as it threw at 78da24a) and stglocal's staging lies low on the CCL core (CB base + landings). The tensor is
+not zero-filled and timeline() reads every core for every slot (only a program's own cores init theirs): stale L1 of
+earlier processes (the bucket-1 residents lived in that band) passes the 100 ms filter. tests/diag_step_trace.py
+(0596e392b7b): zero-fill, run the 74 programs one at a time, diff the whole tensor per core after each (stray =
+outside the program's slot, or in it on a core it does not use): mqa_stdiag queued.
+
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
 Floor = bytes each chip must read per step / 512 GB/s: indexer keys of its (t+1)/4 positions (136 B each) + K|V rows of
