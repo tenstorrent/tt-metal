@@ -362,6 +362,28 @@ measured -2.73 ms.
 | 5ddf6fcc40a (prefill rows of one call in ascending start: fix of the same-call shared-prefix read; release defaults otherwise) | 21/22 (`serving/api_results/5ddf6fcc40a_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g25b.log`; batched == solo with 10 users, session reuse == cold with 29952 cached tokens) | `tests/test_adapter.py` passes (4c: shared prefix written in the same call, start order); `tests/probe_prefix_read.py` reproduces the defect in slot order (7.34 vs 0.57 max logit difference) |
 | 96b98b62468 (release: 5ddf6fcc40a + adapter prefill counters; model code = HEAD) | 21/22 (`serving/api_results/96b98b62468_google_gemma-4-12B-it_20261219T151352`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 4/4 PASS (`logs/probe_g26b.log`) | GPQA-10 80% (8/10, CI [49.0, 94.3], 305 s, no cap hits, reply scan clean); bench `logs/bench_g26b.log`. A first run (`logs/val26.out`, api_results 20261219T143133/143139) was invalid: my launch ran the script twice on one server (two suites, probes, benches and GPQA-10s at once); its probe failure (one user differing at token 53 while the other copy's logprobs/penalty requests shared the batch) did not recur alone, see the host-vs-device greedy check |
 | 6fe61571c90 / b3a91783432 (sampler: exact ties at the row max -> lowest vocab id, `GEMMA4_SAMPLER_TIE_LOW=1`; b3a91783432 adds the probe's mismatch diagnosis) | 21/22 (`serving/api_results/6fe61571c90_*`): the same repetition_penalty=1.5 natural_repetition case, same numbers (0.7527 -> 0.7487) | 3/4 (`logs/probe_g27.log`, `logs/probe_g28.log`): long_session_continuation_equals_cold fails at output token 14 on both builds. Class: the check compares two different numerical paths, not a defect (see Known limits). Diagnosis (`logs/probe_g28.json`): warm "://" 0.55 / "https" 0.44, cold "https" 0.84 / "://" 0.15 at that token | device vs host greedy (`serving/host_device_greedy.py`, 6 prompts x 2000 tokens): 0/6 differ (96b98b62468: 2/6, both at exact fp32 ties). GPQA-10 70% (7/10, 544 s, no caps, scan clean). Bench A/B in one session (`logs/val28.out`): 1 user 128/128 15.50 / 15.59 ms per token on vs 15.47 / 15.48 off; 16 users 679 / 669 vs 659 / 676 tok/s |
+| c651c24e994 (serving option: seeded requests on vLLM's host sampler, `SEEDED_POLICY=host`; not kept, default auto since f083434e3f2) | 21/22 (`serving/api_results/c651c24e994_*`): repetition_penalty=1.5 natural_repetition still fails with both sides of every seed pair now on vLLM's sampler: 0.7589 -> 0.7487 (seeds 1234 0.7467 -> 0.7363, 1 0.7568 -> 0.7363, 2 0.7671 -> 0.7792, 3 0.7671 -> 0.7556, 4 0.7568 -> 0.7363) | 3/4 (`logs/probe_g29.log`): the same long-session token-14 difference (Known limits) | seeded request at 1 user: 47.3 ms per token on the host sampler vs 15.6 unseeded (`logs/seedcost_g29.log`); penalty probe below |
+
+
+**API spec tests: 21/22 on the release; the one failure is waived, with this reason.** The failing case is
+`test_penalties[repetition_penalty-1.5-natural_repetition]`: at temperature 0.1 the suite draws one reply per seed for
+5 fixed seeds (1234, 1, 2, 3, 4), with and without the penalty, and requires the mean unique-word ratio to rise
+(no margin). It falls 0.7589 -> 0.7487 on every build since 7ae833eb828 except f328ed13f5a (passed: ~1 bf16 ulp of
+prefill numerics moved the draws).
+- The penalty works. vLLM applies it on the host to this port's fp32 logits, the same code as on GPU. Greedy, one
+  deterministic draw: 0.7123 -> 0.7614. Every penalized reply differs from its baseline (45/45 seeds).
+- The rule is a coin toss for this model. `serving/penalty_probe.py` (`logs/penalty_g29.log`, both sides on vLLM's
+  sampler, so each seed is a matched pair as on GPU) ran 45 seeds, the suite's 5 included, which it reproduces
+  exactly. Mean 0.7452 -> 0.7533 (+0.008); raised on only 25 of 45 seeds; of 20000 random 5-seed groups, 27.9% fail
+  the suite's rule. At T=0.1 the replies are near-greedy, so the 5 seeds give 2-3 distinct texts (0.7363 three
+  times on the penalized side), and the verdict hangs on one or two texts. The suite's own comment records the same
+  weakness for this model (natural_repetition passed 13 of 16 single seeds, gemma-4-12B-it, 2026-11-24).
+- Nothing on our side changes the verdict. Moving seeded requests to the host sampler (the plugin's
+  `seeded_sampling_policy=host`, c651c24e994) gives the same failure. It also makes a seeded request 3x slower
+  (47.3 vs 15.6 ms per token), so it is not the default. A device implementation of penalties would make the
+  baseline and penalized draws share the device sampler. It is estimated at 4-6 h (per-user token counts over the
+  262144-token vocab, penalties applied before the fused top-64; exact only for positive penalties) and gives no
+  reason to expect a different verdict on these 5 seeds. Low gain for the work; not done.
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
