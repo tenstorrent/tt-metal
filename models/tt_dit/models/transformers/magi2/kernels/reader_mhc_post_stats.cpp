@@ -80,39 +80,22 @@ void kernel_main() {
     };
     read_phi();
 
-    cbraw.reserve_back(2);  // private scratch, never pushed
+    // private scratch, never pushed: two slots of (comb, post) raw tiles, the next unit's read while this one's
+    // coefficient tiles are built
+    cbraw.reserve_back(4);
     const uint32_t raw_base = get_write_ptr(cb_raw);
-    volatile tt_l1_ptr uint16_t* comb_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base);
-    volatile tt_l1_ptr uint16_t* post_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + raw_page);
-
-    for (uint32_t r = j; r < RT; r += J) {
-        noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
-        noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
+    auto read_raw = [&](uint32_t r, uint32_t slot) {
+        noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = (2 * slot) * raw_page});
+        noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = (2 * slot + 1) * raw_page});
+    };
+    if (j < RT) {
+        read_raw(j, 0);
         noc.async_read_barrier();
-        // N + 1 compact coefficient tiles (compute_mhc_post_stats.cpp): tile k < N holds h_res[k, 0..3] (comb columns
-        // k * N ...), tile N h_post[0..3] (post columns POST_OFF ...); element (t, c) = coefficient 2 (c / 16) + c % 2
-        // of row t, written as 32-bit pairs (c even, c odd)
-        cbcol.reserve_back(N_COL);
-        const uint32_t col_base = get_write_ptr(cb_col);
-        for (uint32_t k = 0; k < N_COL; ++k) {
-            volatile tt_l1_ptr uint16_t* src = (k < N) ? comb_w : post_w;
-            const uint32_t off = (k < N) ? k * N : POST_OFF;
-            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
-            for (uint32_t t = 0; t < 32; ++t) {
-                for (uint32_t fc = 0; fc < 2; ++fc) {
-                    // columns off + 2 fc (even) and + 1: one aligned 32-bit word of the face row
-                    const uint32_t word =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src)[tile_word(t, off + 2 * fc) >> 1];
-                    const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
-                    for (uint32_t w = 0; w < 8; ++w) {
-                        dst[base + w] = word;
-                    }
-                }
-            }
-        }
-        cbcol.push_back(N_COL);
-
-        // the unit's CC column positions under one read barrier (CB_X / CB_Y hold two units)
+    }
+    uint32_t slot = 0;
+    for (uint32_t r = j; r < RT; r += J) {
+        // the unit's CC column positions (CB_X / CB_Y hold three units) and the next unit's coefficients in flight
+        // while the coefficient tiles are built
         cbx.reserve_back(CC * N);
         cby.reserve_back(CC);
         for (uint32_t cl = 0; cl < CC; ++cl) {
@@ -123,8 +106,37 @@ void kernel_main() {
             }
             noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
         }
+        if (r + J < RT) {
+            read_raw(r + J, 1 - slot);
+        }
+        // N + 1 compact coefficient tiles (compute_mhc_post_stats.cpp): tile k < N holds h_res[k, 0..3] (comb columns
+        // k * N ...), tile N h_post[0..3] (post columns POST_OFF ...); element (t, c) = coefficient 2 (c / 16) + c % 2
+        // of row t, written as 32-bit pairs (c even, c odd)
+        volatile tt_l1_ptr uint32_t* comb_w =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot) * raw_page);
+        volatile tt_l1_ptr uint32_t* post_w =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot + 1) * raw_page);
+        cbcol.reserve_back(N_COL);
+        const uint32_t col_base = get_write_ptr(cb_col);
+        for (uint32_t k = 0; k < N_COL; ++k) {
+            volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
+            const uint32_t off = (k < N) ? k * N : POST_OFF;
+            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
+            for (uint32_t t = 0; t < 32; ++t) {
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    // columns off + 2 fc (even) and + 1: one aligned 32-bit word of the face row
+                    const uint32_t word = src[tile_word(t, off + 2 * fc) >> 1];
+                    const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        dst[base + w] = word;
+                    }
+                }
+            }
+        }
         noc.async_read_barrier();
+        cbcol.push_back(N_COL);
         cbx.push_back(CC * N);
         cby.push_back(CC);
+        slot = 1 - slot;
     }
 }

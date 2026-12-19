@@ -192,7 +192,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         bf16 = lambda index, tiles: _cb(index, tiles, ttnn.bfloat16, BF16_TILE, cores)  # noqa: E731
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
         # CB_COL: two row tiles' n + 1 compact coefficient tiles
-        cbs = [bf16(CB_X, 2 * cc * n), bf16(CB_Y, 2 * cc), bf16(CB_RAW, 2), bf16(CB_COL, 2 * (n + 1)),
+        cbs = [bf16(CB_X, 3 * cc * n), bf16(CB_Y, 3 * cc), bf16(CB_RAW, 4), bf16(CB_COL, 2 * (n + 1)),
                f32(CB_PHI2, kc * wt), bf16(CB_SN, kc), bf16(CB_OUT2, 2 * n * cc), f32(CB_PART, 2 * (1 + wt))]  # fmt: skip
         reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, n, ct, cc, wt, rt, j, post_off]
         for t in (s, y, h_res, post, phi):
