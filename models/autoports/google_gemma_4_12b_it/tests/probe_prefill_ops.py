@@ -118,8 +118,12 @@ def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600, approx=False, acc=True
     ttv = rep(mesh, cache_v, ttnn.bfloat8_b)
     ttpt = rep(mesh, pt, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
     ttq = rep(mesh, q[None])
+    import os
+
+    g = os.environ.get("GB_GRID")  # "XxY" sub-grid, e.g. 8x8
+    grid = ttnn.CoreCoord(*map(int, g.split("x"))) if g else mesh.compute_with_storage_grid_size()
     pc = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=mesh.compute_with_storage_grid_size(),
+        compute_with_storage_grid_size=grid,
         q_chunk_size=qc,
         k_chunk_size=kc,
         exp_approx_mode=approx,
@@ -522,13 +526,16 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "gbound":
         import os
 
         if os.environ.get("GB_QUICK") == "1":  # chains on/off comparison (TTNN_GEMMA4_CHUNKED_KV_CHAINS per process)
-            for start, S, qc, kc in [
+            cfgs = [
                 (28672, 4096, 128, 128),
                 (28672, 4096, 64, 128),
                 (0, 4096, 128, 128),
                 (4096, 4096, 128, 128),
                 (1280, 256, 128, 128),
-            ]:
+            ]
+            if os.environ.get("GB_CFGS"):  # start:S:qc:kc,...
+                cfgs = [tuple(map(int, c.split(":"))) for c in os.environ["GB_CFGS"].split(",")]
+            for start, S, qc, kc in cfgs:
                 probe_sdpa(mesh, "global", start, S, qc, kc, nblocks=140, acc=True)
         else:
             for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
