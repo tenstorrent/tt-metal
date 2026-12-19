@@ -126,7 +126,7 @@ class SFTTrainer:
         compute_loss_func: Optional[Callable] = None,
         loss_composer: Any = None,
         attention_mask: Any = None,
-        checkpoint_saver: Optional[Callable[["SFTTrainer", str], None]] = None,
+        checkpoint_saver: Optional[Callable[["SFTTrainer", str], Any]] = None,
         checkpoint_loader: Optional[Callable[["SFTTrainer", str], int]] = None,
         *,
         lr_lambda: Optional[Callable[[int], float]] = None,
@@ -165,10 +165,11 @@ class SFTTrainer:
             attention_mask: Optional attention mask passed as the second
                 argument to ``model(input_ids, mask)``.  ``None`` (default)
                 lets the model generate a causal mask on the fly.
-            checkpoint_saver: Optional ``(trainer, path) -> None`` that
-                replaces the default thin save (which stores only
+            checkpoint_saver: Optional ``(trainer, path) -> str | os.PathLike | None``
+                that replaces the default thin save (which stores only
                 ``{step, model_state}``).  Caller is free to serialise
-                tokenizer, configs, RNG, etc.
+                tokenizer, configs, RNG, etc.  If it returns a ``str`` or
+                ``os.PathLike`` path, ``on_save`` reports that path as a ``str``.
             checkpoint_loader: Optional ``(trainer, path) -> int`` that
                 restores ``model.parameters()`` from ``path`` and returns
                 the step the checkpoint was taken at.  Called by
@@ -431,7 +432,7 @@ class SFTTrainer:
         or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
         that returns anything else wrote to the given path.
         ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
-        exactly, on any mesh; the default saver is deprecated in its favour.
+        exactly, on any mesh.
 
         .. note::
             When a ``peft_config`` is used and the model is wrapped in
@@ -448,14 +449,11 @@ class SFTTrainer:
 
         if self._checkpoint_saver is not None:
             written = self._checkpoint_saver(self, path)
-            return os.fspath(written) if isinstance(written, (str, os.PathLike)) else path
-
-        warnings.warn(
-            "SFTTrainer's default checkpoint (a pickle of the parameters, without the optimizer state or the data "
-            "position) is deprecated; pass checkpoint_saver/checkpoint_loader from ttml.trainers.DcpCheckpointing",
-            DeprecationWarning,
-            stacklevel=3,
-        )
+            if isinstance(written, (str, os.PathLike)):
+                resolved = os.fspath(written)
+                if isinstance(resolved, str):
+                    return resolved
+            return path
 
         state = {}
         for name, param in self.model.parameters().items():
