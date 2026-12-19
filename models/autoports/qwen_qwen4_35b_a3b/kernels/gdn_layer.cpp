@@ -1265,7 +1265,7 @@ void kernel_main() {
         Q4_TS(0);
         cb_wait_front(cb_gy, gdn::NC + 1);
         Q4_TS(1);
-        gdn::qk_norm<cb_gy, cb_cst, cb_gsq, cb_rn, cb_qk>(eps_bits);
+        gdn::qk_norm<cb_gy, cb_cst, cb_gsq, cb_rn, cb_qk, NCT("norm_batch")>(eps_bits);
         Q4_TS(2);
         gdn::gates<cb_gy, cb_adt, cb_cst, cb_t, cb_gb, gdn::NC>(h);
         Q4_TS(3);
@@ -1307,7 +1307,7 @@ void kernel_main() {
         if constexpr (GZ_SPLIT) {  // z (gx) is pushed by NCRISC on its own semaphore, after the S reads
             cb_wait_front(cb_gx, gdn::NX);
         }
-        gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out>(eps_bits);
+        gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out, NCT("norm_batch")>(eps_bits);
         Q4_TS(5);
     }
     if constexpr (Role::hc) {

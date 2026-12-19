@@ -332,6 +332,8 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
         ("xf_direct", int(os.environ.get("GDN_XF_DIRECT", "0"))),
         ("h_direct", int(os.environ.get("GDN_H_DIRECT", "0"))),
     ]
+    # norm_batch: qk_norm / out_norm with several tiles per DST batch (fewer inits and handshakes), same ops
+    named += [("norm_batch", int(os.environ.get("GDN_NORM_BATCH", "0")))]
     # NOC of the HC dp partial sends: 1 = the other NOC (NCRISC's: DRAM weight reads run there), 0 = BRISC's own
     named += [
         ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))

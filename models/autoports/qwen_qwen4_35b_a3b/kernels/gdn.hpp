@@ -79,6 +79,7 @@ ALWI void conv() {
 
 // row-wise inverse norm of 4 tiles [in0 + 0..3]: r[:,0] = rsqrt(scale_sum * sum_cols(x^2) + eps) * post
 // sq: scratch fp32 (4 tiles, one-shot region at sq0), out tile -> cb_r slot ro
+template <uint32_t NB = 0>
 ALWI void row_rnorm(
     uint32_t cb_in,
     uint32_t in0,
@@ -92,13 +93,26 @@ ALWI void row_rnorm(
     uint32_t post_bits) {
     cfg_bin(cb_in, cb_in, cb_sq);
     mul_init(cb_in, cb_in);
-    for (uint32_t t = 0; t < 4; t++) {
+    if constexpr (NB) {  // GDN_NORM_BATCH: the 4 squares in one DST batch (same ops, one handshake)
         tile_regs_acquire();
-        mul_tiles(cb_in, cb_in, in0 + t, in0 + t, 0);
+        for (uint32_t t = 0; t < 4; t++) {
+            mul_tiles(cb_in, cb_in, in0 + t, in0 + t, t);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, cb_sq, sq0 + t);
+        for (uint32_t t = 0; t < 4; t++) {
+            pack_to(t, cb_sq, sq0 + t);
+        }
         tile_regs_release();
+    } else {
+        for (uint32_t t = 0; t < 4; t++) {
+            tile_regs_acquire();
+            mul_tiles(cb_in, cb_in, in0 + t, in0 + t, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_sq, sq0 + t);
+            tile_regs_release();
+        }
     }
     cb_push_back(cb_sq, 4);
     cb_wait_front(cb_sq, 4);
@@ -127,9 +141,23 @@ ALWI void row_rnorm(
 }
 
 // out[o0+t] = in[in0+t] * r[ri][:,0]  (t < 4)
+template <uint32_t NB = 0>
 ALWI void scale_rows(uint32_t cb_in, uint32_t in0, uint32_t cb_r, uint32_t ri, uint32_t cb_o, uint32_t o0) {
     cfg_bin(cb_in, cb_r, cb_o);
     mul_bcast_cols_init(cb_in, cb_r);
+    if constexpr (NB) {
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < 4; t++) {
+            mul_tiles_bcast_cols(cb_in, cb_r, in0 + t, ri, t);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < 4; t++) {
+            pack_to(t, cb_o, o0 + t);
+        }
+        tile_regs_release();
+        return;
+    }
     for (uint32_t t = 0; t < 4; t++) {
         tile_regs_acquire();
         mul_tiles_bcast_cols(cb_in, cb_r, in0 + t, ri, 0);
@@ -141,19 +169,19 @@ ALWI void scale_rows(uint32_t cb_in, uint32_t in0, uint32_t cb_r, uint32_t ri, u
 }
 
 // q,k l2norm (q also * 128^-0.5) -> cb_qk (8 tiles fp32 one-shot)
-template <uint32_t cb_y, uint32_t cb_cst, uint32_t cb_sq, uint32_t cb_rn, uint32_t cb_qk>
+template <uint32_t cb_y, uint32_t cb_cst, uint32_t cb_sq, uint32_t cb_rn, uint32_t cb_qk, uint32_t NB = 0>
 ALWI void qk_norm(uint32_t eps_bits) {
     cb_wait_front(cb_cst, 1);
     cb_reserve_back(cb_rn, 2);
     cb_reserve_back(cb_sq, 4);
-    row_rnorm(cb_y, 0, cb_cst, cb_sq, 0, cb_rn, 0, 0, eps_bits, 0x3db504f3u /* 1/sqrt(128) */);
+    row_rnorm<NB>(cb_y, 0, cb_cst, cb_sq, 0, cb_rn, 0, 0, eps_bits, 0x3db504f3u /* 1/sqrt(128) */);
     cb_reserve_back(cb_sq, 4);
-    row_rnorm(cb_y, 4, cb_cst, cb_sq, 0, cb_rn, 1, 0, eps_bits, 0);
+    row_rnorm<NB>(cb_y, 4, cb_cst, cb_sq, 0, cb_rn, 1, 0, eps_bits, 0);
     cb_push_back(cb_rn, 2);
     cb_wait_front(cb_rn, 2);
     cb_reserve_back(cb_qk, 8);
-    scale_rows(cb_y, 0, cb_rn, 0, cb_qk, 0);
-    scale_rows(cb_y, 4, cb_rn, 1, cb_qk, 4);
+    scale_rows<NB>(cb_y, 0, cb_rn, 0, cb_qk, 0);
+    scale_rows<NB>(cb_y, 4, cb_rn, 1, cb_qk, 4);
     cb_push_back(cb_qk, 8);
     cb_pop_front(cb_rn, 2);
 }
@@ -477,20 +505,47 @@ template <
     uint32_t cb_rn,
     uint32_t cb_nw,
     uint32_t cb_tmp,
-    uint32_t cb_out>
+    uint32_t cb_out,
+    uint32_t NB = 0>
 ALWI void out_norm(uint32_t eps_bits) {
     cb_wait_front(cb_O, 4);
     cb_wait_front(cb_nw, 4);
     cb_reserve_back(cb_rn, 1);
     cb_reserve_back(cb_sq, 4);
-    row_rnorm(cb_O, 0, cb_cst, cb_sq, 0, cb_rn, 0, 0x3c000000u /* 1/128 */, eps_bits, 0);
+    row_rnorm<NB>(cb_O, 0, cb_cst, cb_sq, 0, cb_rn, 0, 0x3c000000u /* 1/128 */, eps_bits, 0);
     cb_push_back(cb_rn, 1);
     cb_wait_front(cb_rn, 1);
     cb_reserve_back(cb_tmp, 4);
-    scale_rows(cb_O, 0, cb_rn, 0, cb_tmp, 0);
+    scale_rows<NB>(cb_O, 0, cb_rn, 0, cb_tmp, 0);
     cb_push_back(cb_tmp, 4);
     cb_wait_front(cb_tmp, 4);
     cb_reserve_back(cb_out, 4);
+    if constexpr (NB) {  // two tiles per DST batch: DST 0,1 = tmp * nw, DST 2,3 = sigmoid(z); half the inits
+        for (uint32_t t = 0; t < 4; t += 2) {
+            tile_regs_acquire();
+            cfg_bin(cb_tmp, cb_nw, cb_out);
+            mul_bcast_rows_init(cb_tmp, cb_nw);
+            mul_tiles_bcast_rows(cb_tmp, cb_nw, t, t, 0);
+            mul_tiles_bcast_rows(cb_tmp, cb_nw, t + 1, t + 1, 1);
+            cfg_un(cb_x, cb_out);
+            copy_init(cb_x);
+            copy_tile(cb_x, 12 + t, 2);
+            copy_tile(cb_x, 13 + t, 3);
+            sigmoid_tile_init();
+            sigmoid_tile(2);
+            sigmoid_tile(3);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 2, 0);
+            mul_binary_tile(1, 3, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_out, t);
+            pack_to(1, cb_out, t + 1);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, 4);
+        return;
+    }
     for (uint32_t t = 0; t < 4; t++) {
         tile_regs_acquire();
         cfg_bin(cb_tmp, cb_nw, cb_out);
