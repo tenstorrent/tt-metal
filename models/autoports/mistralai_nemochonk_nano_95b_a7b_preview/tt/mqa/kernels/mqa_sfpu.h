@@ -99,6 +99,36 @@ inline void split_rows_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_split_rows<K, O>, dst_index, VectorMode::R);
 }
 
+// klnx3: per face (0, 1), FOLD: rows [0, 2K) = their sum with rows [2K, 4K) and [4K, 6K) first (a row-sum matmul's
+// outputs of the 3 parts); then rows [0, 2K) -> 3 bf16 parts (low 16 bits cleared: exact in any source register at
+// any fidelity phase split): hi in place, mid into rows [2K, 4K), lo (the remaining 8 bits, exact) into [4K, 6K)
+// (zero there before when !FOLD). A matmul over the tile then sums the 3 parts exactly in fp32.
+template <int K, bool FOLD>
+inline void calculate_split3_rows() {
+    static_assert(3 * K <= 8, "inside the face");
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        if (d < K) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            if constexpr (FOLD) {
+                x = x + sfpi::dst_reg[K] + sfpi::dst_reg[2 * K];
+            }
+            sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFF0000u));
+            sfpi::vFloat r = x - h;
+            sfpi::vFloat m = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(r) & sfpi::vInt(0xFFFF0000u));
+            sfpi::dst_reg[0] = h;
+            sfpi::dst_reg[K] = m;
+            sfpi::dst_reg[2 * K] = r - m;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K, bool FOLD>
+inline void split3_rows_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split3_rows<K, FOLD>, dst_index, VectorMode::R);
+}
+
 // tile dst_index -> hi, tile dst_index + 1 -> lo
 inline void split_tf32_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_split_tf32, dst_index, VectorMode::RC);

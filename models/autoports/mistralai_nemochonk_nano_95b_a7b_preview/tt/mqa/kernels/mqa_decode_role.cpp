@@ -177,6 +177,7 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // row 0 (M_c, M, l_c: 8 columns each), U rows 0..3 x cols 0..15 of both cb_m pages (fp32), stack tile 0 face 0 rows
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
+constexpr bool EXP_KLNX3 = NAMED("EXP_KLNX3") != 0;  // klnx with 3 bf16 parts (opt-in)
 // mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
 // fp32 (biased at t < 32). Default since mqa_r7e at 6be4517dda7 (NEMO_MQA_EXP=nor7even: the old rounding)
 constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
@@ -2191,7 +2192,11 @@ void kernel_main() {
             NL_copy_tile(cb_x, 1, 0);
             NL_mul_binary_tile_init();
             NL_mul_binary_tile(0, 0, 1);
-            if constexpr (EXP_KLNX) {  // rows 0..3: hi, rows 4..7: lo (zero before)
+            if constexpr (EXP_KLNX3) {  // rows 0..3: hi, 4..7: mid, 8..11: lo (bf16 parts; zero before)
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split3_rows_tile<2, false>(0)));
+                MATH((mqa_sfpu::split3_rows_tile<2, false>(1)));
+            } else if constexpr (EXP_KLNX) {  // rows 0..3: hi, rows 4..7: lo (zero before)
                 MATH((mqa_sfpu::round_bf16_init()));
                 MATH((mqa_sfpu::split_rows_tile<2, 2>(0)));
                 MATH((mqa_sfpu::split_rows_tile<2, 2>(1)));
@@ -2210,7 +2215,11 @@ void kernel_main() {
             NL_matmul_init(cb_corr, cb_const, 0);
             NL_matmul_tiles(cb_corr, cb_const, 1, K_ONES, 0);
             NL_matmul_tiles(cb_corr, cb_const, 0, K_ONES, 1);
-            if constexpr (EXP_KLNX) {  // the row sums (rows 0..7): hi, lo into rows 8..15 (zero: rows 8.. of X are)
+            if constexpr (EXP_KLNX3) {  // row sums of the parts (rows 0..11) -> rows 0..3, split again into 3 parts
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split3_rows_tile<2, true>(0)));
+                MATH((mqa_sfpu::split3_rows_tile<2, true>(1)));
+            } else if constexpr (EXP_KLNX) {  // the row sums (rows 0..7): hi, lo into rows 8..15 (zero: rows 8.. of X are)
                 MATH((mqa_sfpu::round_bf16_init()));
                 MATH((mqa_sfpu::split_rows_tile<4, 4>(0)));
                 MATH((mqa_sfpu::split_rows_tile<4, 4>(1)));
