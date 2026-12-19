@@ -5,6 +5,7 @@
 def short_schedules():
     from ...read_channels import (
         short_active,
+        short_carry,
         short_delivery,
         short_flow,
         short_hold,
@@ -48,6 +49,7 @@ def short_schedules():
         **short_flow(),
         **short_pulse(),
         **short_planes(),
+        **short_carry(),
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

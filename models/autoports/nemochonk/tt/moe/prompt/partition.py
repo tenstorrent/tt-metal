@@ -660,12 +660,18 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         kernels[-2].defines = [*kernels[-2].defines, ("NEMO_COMPACT_DMA", str(full.short_dma))]
                         if full.short_planes and full.short_planes[int(k == 32)]:
                             mask = full.short_planes[int(k == 32)]
+                            cb_id = 1 if full.high_planes & (1 if k == 24 else 2) else 2
                             for mover in kernels[-2:]:
                                 mover.defines = [
                                     *mover.defines,
-                                    ("NEMO_LOW_BANKS", str(mask)),
-                                    ("NEMO_LOW_AHEAD", str(full.short_planes[2])),
+                                    ("NEMO_HANDOFF_BANKS", str(mask)),
+                                    ("NEMO_HANDOFF_AHEAD", str(full.short_planes[2])),
+                                    ("NEMO_HANDOFF_CB", str(cb_id)),
                                 ]
+                            if full.short_reuse:
+                                kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SHORT_REUSE", "1")]
+                            if full.short_burst and (kib := full.short_burst[int(k == 32)]):
+                                kernels[-1].defines = [*kernels[-1].defines, ("NEMO_SHORT_BURST", str(kib))]
                         if full.short_reuse:
                             kernels[-2].defines = [*kernels[-2].defines, ("NEMO_SHORT_REUSE", "1")]
                         if full.short_burst:

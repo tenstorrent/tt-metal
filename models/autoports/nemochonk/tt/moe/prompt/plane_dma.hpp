@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if defined(NEMO_SHORT_BURST) || defined(NEMO_HANDOFF_CB)
+#include "plane_transfer.hpp"
+#endif
 
 // The two projection operands use separate CBs with independent credits.
 // A worker may start high[g] as soon as high[g-2] has been consumed.
@@ -53,26 +56,7 @@ inline void queue(uint32_t group, uint64_t src, Stalls& waits) {
 #endif
 
 #ifdef NEMO_SHORT_BURST
-// Each expert spans 21 contiguous 4096 B blocks per bank. Use the
-// same dual-plane pages, splitting only the block at the plane seam.
 static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_COMPACT_DMA == 1 && NEMO_PLANE_ISSUE == 2);
-template <uint32_t tile>
-inline void burst(uint64_t src, uint32_t dst) {
-    constexpr uint32_t block = NEMO_SHORT_BURST * 1024;
-    constexpr uint32_t lead = tile == 320 ? 2048 : 0;
-    constexpr uint32_t bytes = tile * 96;
-    constexpr uint32_t tail = (bytes - lead) % block;
-    static_assert(block <= 16384 && block % 2048 == 0 && (tile == 320 || tile == 576));
-    if constexpr (lead) {
-        noc_async_read_one_packet(src, dst, lead);
-    }
-    for (uint32_t t = lead; t < bytes - tail; t += block) {
-        noc_async_read_one_packet(src + t, dst + t, block);
-    }
-    if constexpr (tail) {
-        noc_async_read_one_packet(src + bytes - tail, dst + bytes - tail, tail);
-    }
-}
 #endif
 
 template <typename Stalls>

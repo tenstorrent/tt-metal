@@ -164,9 +164,9 @@ void kernel_main() {
 #endif
 #ifdef NEMO_PLANE_ISSUE
     plane_dma::start();
-#ifdef NEMO_LOW_BANKS
+#ifdef NEMO_HANDOFF_BANKS
     static_assert(NEMO_SHORT_ROUTE == 5 && NEMO_COMPACT_DMA == 1 && NEMO_PLANE_ISSUE == 2);
-    const bool split_low = (NEMO_LOW_BANKS >> bank) & 1;
+    const bool handoff = (NEMO_HANDOFF_BANKS >> bank) & 1;
 #endif
 #endif
 #if NEMO_SHORT_ROUTE >= 3
@@ -244,24 +244,24 @@ void kernel_main() {
 #ifdef NEMO_TRIPLE_QUEUE
         triple_queue::submit(i, src, fetch, peers, waits);
 #elif defined(NEMO_PLANE_ISSUE)
-#ifdef NEMO_LOW_BANKS
-        if (split_low && i >= 5) {
-            static_assert(fetch);
+#ifdef NEMO_HANDOFF_BANKS
+        if (handoff && i >= 5) {
             if (i == 5) {
-                // Five low pushes wrap CB2 to its base. Its other producer
+                // Five pushes wrap both CBs to their bases. The next producer
                 // has the same initial pointer and shares the credit counter.
                 plane_dma::finish(5, waits);
                 asm volatile("fence" ::: "memory");
                 noc_semaphore_set(phase, 3);
             }
-            cb_reserve_back(1, 96);
+            constexpr uint32_t kept = 3 - NEMO_HANDOFF_CB;
+            cb_reserve_back(kept, 96);
             waits.charge(0);
-            for (uint32_t t = 0; t < 96; t += plane_dma::high_tiles) {
-                noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, plane_dma::high_tiles * 576);
+            if (fetch) {
+                plane_dma::issue<kept>(src);
             }
             waits.charge(1);
             noc_async_read_barrier();
-            cb_push_back(1, 96);
+            cb_push_back(kept, 96);
             waits.charge(2);
             continue;
         }
@@ -330,8 +330,8 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
 #ifdef NEMO_PLANE_ISSUE
-#ifdef NEMO_LOW_BANKS
-    if (!split_low || groups <= 5) {
+#ifdef NEMO_HANDOFF_BANKS
+    if (!handoff || groups <= 5) {
         plane_dma::finish(groups, waits);
     }
 #else

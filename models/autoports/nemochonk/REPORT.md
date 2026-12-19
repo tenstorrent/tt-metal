@@ -1,4 +1,4 @@
-Current item: Study combined B1 sparse reads and 32K index overlap | Started 2026-12-19T12:49:02Z | Next: Check the T128 GDP and expert trials | B1 32768 decode DRAM utilization: 74.511% unmarked at 6.2678 ms, 173 KiB (1797684387), best unmarked 74.754% (1797674242), best marked 75.585% (1797683699)
+Current item: Test high-plane prompt reads on the second NoC | Started 2026-12-19T12:54:09Z | Next: Check B1 vocabulary streaming and B16 shared transfers | B1 32768 decode DRAM utilization: 74.511% unmarked at 6.2678 ms, 173 KiB (1797684387), best unmarked 74.754% (1797674242), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2250,3 +2250,15 @@ fd287a2b029, 423+8 CPU passed. History rounding implementation took .060 h throu
 Bring the sparse index lead into automatic dispatch for standard BF16 capacity only. Exposure estimate .118 ms using L5. Keep benchmark overrides strict, suppress lookahead for B2–B16 sharing the same module as B1, and test interactions with the 48-page two-wave expert transfer. Integration estimate .066 h. 63 CLI tests passed. An initial unittest invocation used the package-local report module prefix and failed import before tests, then used the standalone unittest module.
 
 1797684531 (.005 h) GDP depth-eight short W1. L0 control 391.429/391.585 µs, prep 377.353, compact 368.541, fold 365.935, lag 366.029. L2 357.455/356.677, 317.283, 311.867, 310.008, 310.372. Five tensors identical across the 12 snapshots. Projected .0256 + 31×.0471 = 1.49 ms T128 saving from fold before any contention.
+
+5015c0ec29b, 424 + 8 CPU checks. Integration .061 h. 1797684549 (.0322 h) multicast at T4096. All 28 snapshots matched exactly on L5 and L27. Controls bracket 7272–7310 / 6738 µs. Placement alone 7690/7025 or 7770/7072. Moving activation traffic to multicast increases time to 8030–8282 / 7812–8248 µs. Drop.
+
+1797684666 (.0078 h) T128 folded recurrence, 81 dynamic windows on L0/2/70, all three state, history, live update and output comparisons exact, including count zero and changes of physical bucket. 1797684694 (.0314 h) standard mixed T128 dot-five-all, T4096 front_peer plus wave64_lag_compact_x24. Cold median 43.612/387.427/3413.816 ms, FPU 5.61/20.55/18.94%. Synchronized T128 measured GDP/attention/experts 13.407/3.184/31.955 ms. At T4096 115.889/65.130/192.485 ms. At T32768 933.057/838.355/1553.249 ms. Suffix 4096 at 28672 453.214 ms. The change from 1797684038 is −1.025/−20.962/−165.087 ms. The two TTFT speedups should not be added to that of 1797683832, which already has the expert schedules.
+
+Dense causal attention investigation .025 h vs .05 h. Window groups of eight already fill 32 rows with four heads, and the key/value loads span the active prefix. Halving the group would double KV bytes per window with unchanged causal length and worker-pair critical path. Even eliminating 512 local 32-byte transposition reads at an estimated 10 cycles/issue and 43.2 GB/s delivery would yield at most ~.17 ms on the first five dense windows over eight layers. Focus on expert and GDP throughput.
+
+1797684808 (.0056 h), routed precision 3 at B2/4/8/16, fp32 checks passed for L5/27/66, isolated smallest CB margin 67136 B. B16 times 602.552/494.975/490.418 µs. Need session accuracy.
+
+### Prompt plane ownership
+
+T128 carry experiment .35 agent h estimate, .050 device h. No numerical change. During steady state, the high plane accounts for 64.3% of the payload (60.1% including fixed startup). Move those packets to NoC1 after five groups. Compare with low planes, four KiB bursts and five-slot reuse with exact rank selection. Same 0–1.3 ms envelope as planes. All 20 options passed 112-actor simulation with 47 plans and five dropped-signal controls each. 165 synthetic offline builds, 392 bindings, 4480 worker maps, 1018 prior long and 280 short layouts passed.

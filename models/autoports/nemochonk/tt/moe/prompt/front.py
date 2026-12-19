@@ -371,6 +371,7 @@ class Prompt:
                 "burst",
                 "eight",
                 "planes",
+                "high_planes",
                 "fast_rank",
                 "weight_noc1",
             }
@@ -421,12 +422,14 @@ class Prompt:
             self.short_burst = self.short_reads.get("burst", ())
             self.short_eight = self.short_reads.get("eight", False)
             self.short_planes = self.short_reads.get("planes", ())
+            self.high_planes = self.short_reads.get("high_planes", 0)
+            assert not self.high_planes or (self.short_planes and self.high_planes in (1, 2, 3))
             if self.short_planes:
                 up, down, ahead = self.short_planes
                 assert 0 <= up <= 255 and 0 <= down <= 255 and ahead in (2, 3, 4)
                 assert self.short_route == 5 and self.short_dma == 1 and self.short_list == 2
                 assert self.short_panel == 32 and self.short_hold == 3 and self.plane_issue == 2
-                assert not (self.short_reuse or self.short_burst or self.short_eight)
+                assert not self.short_eight
                 assert not (self.weight_noc1 or self.short_twin or self.front_replica)
             if self.short_eight or self.short_reads.get("fast_rank"):
                 assert self.short_route == 5 and self.short_list == 2 and self.short_tail == 4

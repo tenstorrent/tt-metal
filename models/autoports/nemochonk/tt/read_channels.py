@@ -247,6 +247,26 @@ def short_planes():
     }
 
 
+def short_carry():
+    """Test either plane on the activation RISC and retain five-slot hits."""
+    high = dict(short_hold()["hold-early"], high_planes=3)
+    both = dict(high, planes=(255, 255, 3))
+    joint = dict(both, reuse=True, fast_rank=True)
+    return {
+        "carry-up": dict(high, planes=(17, 0, 3)),
+        "carry-down": dict(high, planes=(0, 17, 3)),
+        "carry-dual": dict(high, planes=(17, 17, 3)),
+        "carry-all": both,
+        "carry-mix": dict(both, high_planes=1),
+        "carry-reverse": dict(both, high_planes=2),
+        "carry-first": dict(joint, planes=(17, 17, 3)),
+        "carry-full": joint,
+        "carry-low": dict(joint, high_planes=0),
+        "carry-four": dict(joint, burst=(4, 4)),
+        "carry-trim": dict(joint, live_faces=16),
+    }
+
+
 def active_schedules():
     active = short_active()
     return {
