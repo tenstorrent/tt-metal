@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from loguru import logger
 
 from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 from models.tt_dit.pipelines.magi2.step_cache_magi2 import CATEGORIES, PreviewCacheConfig, PreviewStepCache
@@ -123,12 +124,17 @@ def test_preview_step_cache_traced(mesh_device):
     try:
         # untraced, captured, replayed (cached), replayed (computed)
         inputs = [("same", video), ("same", video), ("same", video), ("moved", moved), ("same", video)]
-        for i, (key, v) in enumerate(inputs):
-            out = model.forward_cfg(pair, text_rows, v, audio, t, step_cache=cache)
+        outs = [model.forward_cfg(pair, text_rows, v, audio, t, step_cache=cache) for _, v in inputs]
+        logger.info(f"traced step cache: cached {cache.cached}, diffs {cache.step_diffs}")
+        assert cache.cached == [False, False, True, False, False], cache.cached
+        for i, ((key, _), out) in enumerate(zip(inputs, outs)):
+            for (pv, pa), (cv, ca) in zip(plain[key], out):
+                check(f"step {i} video", cv, pv, pcc=0.9999, rmse=0.01, asserted=False)
+                check(f"step {i} audio", ca, pa, pcc=0.9999, rmse=0.01, asserted=False)
+        for i, ((key, _), out) in enumerate(zip(inputs, outs)):
             for (pv, pa), (cv, ca) in zip(plain[key], out):
                 check(f"step {i} video", cv, pv, pcc=0.9999, rmse=0.01)
                 check(f"step {i} audio", ca, pa, pcc=0.9999, rmse=0.01)
-        assert cache.cached == [False, False, True, False, False], cache.cached
     finally:
         model.trace = False
         cache.release()
