@@ -297,7 +297,7 @@ void kernel_main() {
 #ifdef MOE_PHASE_PROF
     // per-thread phase cycles (value records after the weight wait): W1 + activation + pack a, y += a W2, time in
     // tile_regs_acquire (math waiting for the packer), time in tile_regs_wait (packer waiting for math)
-    uint32_t p_w1 = 0, p_w2 = 0, p_acq = 0, p_rw = 0, p_t = 0, p_pk = 0, p_post = 0, p_q = 0;
+    uint32_t p_w1 = 0, p_w2 = 0, p_acq = 0, p_rw = 0, p_t = 0, p_pk = 0, p_post = 0, p_q = 0, p_rc = 0, p_in = 0, p_l1 = 0;
 #define MOE_T0() (p_t = ncf::wall_clock_lo())
 #define MOE_ACC(v) (v += ncf::wall_clock_lo() - p_t)
 #define MOE_ACQ() do { const uint32_t q0 = ncf::wall_clock_lo(); tile_regs_acquire(); p_acq += ncf::wall_clock_lo() - q0; } while (0)
@@ -367,7 +367,9 @@ void kernel_main() {
         MOE_ACC(p_w1);
         MOE_T0();
         // ---- y += a W2^T
+        MOE_Q0();
         pack_reconfig_data_format(cb_y);
+        MOE_QACC(p_rc);
         for (uint32_t rt = 0; rt < RT; ++rt) {
             if (!((mask >> rt) & 1)) {
                 continue;
@@ -394,12 +396,16 @@ void kernel_main() {
                 pack_reconfig_l1_acc(0);
                 custom_mm_block_uninit<DEF>(cb_y);
             } else {
+                MOE_Q0();
                 custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
 #ifdef MOE_YBLOCK
                 pack_block_contiguous_init(cb_y);
                 yblk = true;
 #endif
+                MOE_QACC(p_in);
+                MOE_Q0();
                 pack_reconfig_l1_acc(1);
+                MOE_QACC(p_l1);
                 for (uint32_t hf = 0; hf < 2; ++hf) {
                     MOE_ACQ();
                     for (uint32_t u = 0; u < U; ++u) {
@@ -446,6 +452,9 @@ void kernel_main() {
     tr.mark(0x10000000u | (p_rw >> 4));
     tr.mark(0x10000000u | (p_pk >> 4));
     tr.mark(0x10000000u | (p_post >> 4));
+    tr.mark(0x10000000u | (p_rc >> 4));
+    tr.mark(0x10000000u | (p_in >> 4));
+    tr.mark(0x10000000u | (p_l1 >> 4));
 #endif
 #endif
 }
