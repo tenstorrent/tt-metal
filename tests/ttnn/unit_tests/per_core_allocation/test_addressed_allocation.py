@@ -65,6 +65,35 @@ def test_per_core_single_device_tensor_at_addresses(device, expect_error):
         ttnn.experimental_allocate_single_device_tensor(device, coord, spec, per_core_addresses={})
 
 
+@requires_hybrid_allocator
+def test_l1_allocations_name_their_allocator_and_buffer(device):
+    coord = ttnn.MeshCoordinate(0, 0)
+
+    def at(core, start):
+        return [a for a in ttnn.experimental_get_l1_allocations(device, coord, core) if a.start == start]
+
+    lockstep = ttnn.allocate_tensor_on_device(_spec(per_core=False), device)
+    address = lockstep.buffer_address()
+    (mirror,) = at(CORE0, address)
+    assert mirror.kind == ttnn.ExperimentalL1AllocationKind.MESH_BUFFER_MIRROR
+    assert mirror.allocator_id == 0
+    assert mirror.buffer_id == lockstep.buffer_unique_id()
+
+    per_core = ttnn.experimental_allocate_single_device_tensor(device, coord, _spec(per_core=True))
+    per_core_address = per_core.experimental_per_core_buffer_address(coord, CORE1)
+    (entry,) = at(CORE1, per_core_address)
+    assert entry.kind == ttnn.ExperimentalL1AllocationKind.PER_CORE
+    assert entry.allocator_id > 0
+    assert entry.buffer_id == per_core.buffer_unique_id()
+    by_core = ttnn.experimental_get_l1_allocations(device, coord)
+    assert any(a.start == per_core_address and a.buffer_id == entry.buffer_id for a in by_core[CORE1])
+
+    ttnn.deallocate(lockstep)
+    ttnn.deallocate(per_core)
+    assert not at(CORE0, address)
+    assert not at(CORE1, per_core_address)
+
+
 def test_socket_memory_config_addresses():
     mem_config = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 1024)
     assert mem_config.fifo_address is None
