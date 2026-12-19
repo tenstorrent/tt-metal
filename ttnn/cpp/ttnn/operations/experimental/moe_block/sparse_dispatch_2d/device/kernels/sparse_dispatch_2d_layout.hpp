@@ -28,7 +28,12 @@ struct Field {
 
 // ---- A manifest entry: 16 bytes (the metadata page a reader hands its sender has the same shape) ----
 inline constexpr uint32_t kEntryWords = 4;
-inline constexpr uint32_t kEntryBytes = kEntryWords * 4;
+inline constexpr uint32_t kEntryBytes = kEntryWords * sizeof(uint32_t);
+
+// Each port continues straight or turns in either direction on the other axis.
+inline constexpr uint32_t kStraight = 0, kTurnPlus = 1, kTurnMinus = 2, kStreamCount = 3;
+inline constexpr uint32_t kTurnMask = (1u << kTurnPlus) | (1u << kTurnMinus);
+inline constexpr uint32_t kSemaphoreStride = 16;  // Bytes between independent NoC atomic targets.
 // Word 0 identifies a row and its remaining hops and axis order. Word 1 is the destination mask.
 inline constexpr Field kSlot{0, 16}, kHops{kSlot.end(), 4}, kOrder{kHops.end(), 1};
 // An END entry (no row) carries a phase in word 0; a metadata page of SKIP is filler.
@@ -40,13 +45,22 @@ namespace relay {
 constexpr uint32_t kOriginX = 2, kOriginY = 1;
 constexpr uint32_t kWidth = 8, kHeight = 8;
 constexpr uint32_t kWorkers = kWidth * kHeight;
-constexpr uint32_t virtual_x_offset(uint32_t x) { return x + 2 * (x >= 5); }
+constexpr uint32_t virtual_x_offset(uint32_t x) {
+    constexpr uint32_t gap_start = 5, gap_width = 2;  // Logical columns relative to kOriginX.
+    return x + gap_width * (x >= gap_start);
+}
 
 // Group workers by DRAM bank. Alternate the NoC serving each group of
 // eight consecutive slots, reversing the X placement on the other NoC.
-constexpr uint32_t network(uint32_t slot) { return (slot >> 3) & 1; }
-constexpr uint32_t x(uint32_t slot) { return ((slot ^ 4 ^ (network(slot) << 2)) & 4) | ((slot >> 3) & 3); }
-constexpr uint32_t y(uint32_t slot) { return (3 - (slot & 3)) * 2 + ((slot >> 5) & 1); }
+// Slot bits select row pair, X half, column pair and row within a pair.
+// The low bit of the column pair picks the NoC. NoC 0 flips the X half.
+constexpr Field kRowPair{0, 2}, kSide{kRowPair.end(), 1}, kColumnPair{kSide.end(), 2}, kRow{kColumnPair.end(), 1};
+constexpr uint32_t network(uint32_t slot) { return (slot >> kColumnPair.shift) & 1; }
+constexpr uint32_t x(uint32_t slot) {
+    constexpr auto half = kWidth / 2;
+    return ((slot ^ half ^ kSide.pack(network(slot))) & half) | kColumnPair.get(slot);
+}
+constexpr uint32_t y(uint32_t slot) { return (kRowPair.mask() - kRowPair.get(slot)) * 2 + kRow.get(slot); }
 
 constexpr bool valid_worker_map() {
     bool seen[kWorkers]{};
@@ -65,7 +79,8 @@ static_assert(valid_worker_map());
 // Ports address the incoming and encoded regions at the start of each worker's arena.
 namespace codec {
 constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
-constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
+constexpr uint32_t kPendingBytes = 640;             // Local memory budget for the landing kernel's pending list.
+constexpr uint32_t kMaxPages = kPendingBytes / sizeof(uint32_t);
 // A piece contains whole or half tiles. Each BFP8_b tile starts with
 // 64 shared exponents, even when only the first two faces are sent.
 constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t);
@@ -89,22 +104,32 @@ constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
         return {};
     }
     const uint32_t halves = row_bytes / kHalfTileBytes;
-    const uint32_t width = halves <= kMaxHalfTiles ? halves : halves / 2;
-    if (width < kMinHalfTiles || width > kMaxHalfTiles || (halves > kMaxHalfTiles && (halves & 1))) {
+    const auto supported = [](uint32_t n) { return n >= kMinHalfTiles && n <= kMaxHalfTiles; };
+    if (!supported(halves) && !(halves % 2 == 0 && supported(halves / 2))) {
         return {};
     }
     if (wire_bytes(halves) <= payload) {
         return {1, halves};
     }
-    if (halves % 4 == 0 && wire_bytes(halves / 2) <= payload) {
+    if (row_bytes % (2 * kTileBytes) == 0 && wire_bytes(halves / 2) <= payload) {
         return {2, halves / 2};
     }
     return {};
 }
-static_assert(packet_plan(10240, 10304).half_tiles == 10);
-static_assert(packet_plan(14336, 14400).half_tiles == 14);
-static_assert(packet_plan(12288, 6528).pieces == 1 && packet_plan(12288, 6527).pieces == 2);
-static_assert(packet_plan(12288, 3263).pieces == 0);
+// A wide row that just misses one packet can only split if both halves contain whole tiles.
+constexpr bool valid_packet_boundaries() {
+    for (uint32_t n = kMinHalfTiles; n <= kMaxHalfTiles; ++n) {
+        const auto row = n * kTileBytes;
+        const auto payload = n * kBfpTile;
+        if (packet_plan(row, payload).half_tiles != 2 * n ||
+            packet_plan(row, payload - 1).pieces != (n % 2 == 0 ? 2u : 0u) ||
+            packet_plan(row, payload / 2 - 1).pieces != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(valid_packet_boundaries());
 
 struct Plan {
     uint32_t chips, waves, pieces, piece_tiles;
@@ -114,9 +139,6 @@ struct Plan {
     // Only the packed pages must survive for forwarding. Double-buffer the input
     // so the next DRAM read can overlap conversion of the current piece.
     constexpr uint32_t input_bytes() const { return (waves * pieces == 1 ? 1 : 2) * piece_tiles * kTileBytes; }
-    constexpr uint32_t scratch_bytes() const {
-        return incoming_bytes() + encoded_bytes() + input_bytes();
-    }
 };
 
 // Every worker participates in every wave, including a partially filled last wave.
@@ -181,14 +203,14 @@ inline constexpr uint32_t kIdlePort = 0xFFFFFFFFu;
 namespace reader_arg {
 // Route plan and port semaphore addresses followed by the routing parameters.
 inline constexpr uint32_t kPlan = 0, kWords = 1, kRingOffsets = 2, kRingMask = 3, kMyRow = 4, kMyCol = 5, kDir = 6,
-                          kLink = 7, kCount = 8;
+                          kLink = 7;
 }  // namespace reader_arg
 
 namespace sender_arg {
 // Port semaphore address, routing parameters and fabric connection.
 inline constexpr uint32_t kWords = 0, kReadyX = 1, kReadyY = 2, kDstMeshId = 3, kDstChipId = 4, kRingOffsets = 5;
 // per output stream (0: continue, 1 / 2: turn + / -): on, x, y, ring
-inline constexpr uint32_t kStreams = 6, kStreamCount = 3, kStreamWords = 4;
+inline constexpr uint32_t kStreams = kRingOffsets + 1, kStreamWords = 4;
 inline constexpr uint32_t kStreamOn = 0, kStreamX = 1, kStreamY = 2, kStreamRing = 3;
 inline constexpr uint32_t kNeighbourRow = kStreams + kStreamCount * kStreamWords, kNeighbourCol = kNeighbourRow + 1,
                           kDir = kNeighbourCol + 1;

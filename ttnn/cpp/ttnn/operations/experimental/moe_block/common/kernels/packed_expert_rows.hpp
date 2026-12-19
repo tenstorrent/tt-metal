@@ -13,7 +13,8 @@ namespace packed_expert_rows {
 constexpr uint32_t kRows = 32;
 constexpr uint32_t kColumns = 32;
 constexpr uint32_t kMantissas = kRows * kColumns;
-constexpr uint32_t kBfpExponents = kMantissas / 16;
+constexpr uint32_t kValuesPerExponent = 16;
+constexpr uint32_t kBfpExponents = kMantissas / kValuesPerExponent;
 constexpr uint32_t kBfpTile = kBfpExponents + kMantissas;
 constexpr uint32_t row_bytes(uint32_t width) { return width + ((width + kMantissas - 1) / kMantissas) * kBfpExponents; }
 }  // namespace packed_expert_rows

@@ -13,7 +13,8 @@
 #include <vector>
 
 #include <internal/fabric.hpp>
-#include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -38,31 +39,9 @@ namespace wire = lay::codec;
 
 constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/";
 
-// The mesh constants the kernels' common header reads (sparse_dispatch_2d_common.hpp), as named compile-time args.
-KernelDescriptor::NamedCompileTimeArgs mesh_named_args(const MeshTopology& topo, uint32_t S, const SpanTables& span) {
-    namespace names = sparse_dispatch_2d_names;
-    return {
-        {names::kMeshRows, topo.R},
-        {names::kMeshColumns, topo.C},
-        {names::kRowsPerChip, S},
-        {names::kXHops, axis_hops(topo.C, topo.wrap_x, span.xring)},
-        {names::kYHops, axis_hops(topo.R, topo.wrap_y, span.yring)},
-        {names::kRouteWords, route_words(topo.num_chips())},
-        {names::kWrapX, span.wrap_x ? 1u : 0u},
-        {names::kWrapY, span.wrap_y ? 1u : 0u},
-    };
-}
-
-// A CB of `size` bytes; its page is the whole CB unless `page_size` says otherwise.
-tt::tt_metal::CBDescriptor cb(
-    uint8_t index, uint32_t size, tt::DataFormat fmt, const CoreRangeSet& cores, uint32_t page_size = 0) {
-    return tt::tt_metal::CBDescriptor{
-        .total_size = size,
-        .core_ranges = cores,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = index, .data_format = fmt, .page_size = page_size != 0 ? page_size : size}},
-    };
-}
+namespace names = sparse_dispatch_2d_names;
+using tt::DataFormat;
+using tt::tt_metal::ProgramDescriptor;
 
 // Keep the source order identical when binding a new program and patching a cached one.
 auto sources_of(const SparseDispatch2dInputs& t) {
@@ -78,41 +57,40 @@ std::array<uint32_t, N> addresses_of(const std::array<tt::tt_metal::Buffer*, N>&
     return out;
 }
 
-// Measured Blackhole crossover points in rows per chip. Flush continuations
+// Measured Blackhole crossover points in rows per chip. Flush straight streams
 // earlier than turns so the next port can forward while the turn streams fill.
-constexpr uint32_t kMediumRows = 160, kLongRows = 320;
-struct ManifestBatch {
-    uint32_t capacity;
-    uint32_t straight;
-};
-constexpr ManifestBatch kDefaultBatch{kManifestBatch, kManifestBatch};
-constexpr ManifestBatch kEarlyBatch{8, 8}, kMediumBatch{32, 16}, kLongBatch{96, 64};
-
 struct Batches {
     uint32_t group;
-    ManifestBatch manifest;
+    uint32_t capacity = kManifestBatch;
+    uint32_t straight = kManifestBatch;
+    uint32_t stage_bytes() const { return lay::kStreamCount * capacity * lay::kEntryBytes; }
 };
 
-// Only the two-link 8x4 torus uses the wide-row tuning. Keep the block's group cap
-// and the default stage size when the arena or payload cannot support larger batches.
-Batches select_batches(const SparseDispatch2dParams& args, uint32_t rows, wire::PacketPlan encoded, size_t payload) {
-    if (args.group < kGroups.back() || payload < kLongBatch.capacity * lay::kEntryBytes) {
-        return {args.group, kDefaultBatch};
+Batches select_batches(const SparseDispatch2dParams& args, uint32_t rows, wire::PacketPlan packet, size_t payload) {
+    constexpr uint32_t medium_rows = 160, long_rows = 320;
+    const auto group = args.group;
+    const Batches medium{.group = group, .capacity = 32, .straight = 16};
+    const Batches large{.group = group, .capacity = 96, .straight = 64};
+    if (group < kGroups.back() || payload < large.capacity * lay::kEntryBytes) {
+        return {group};
     }
+    // Two-link 8x4 torus measurements favor smaller batches for wide rows.
     const auto& plan = args.ports->plan;
     const auto& topo = plan.topo;
-    const bool wide = topo.R == 8 && topo.C == 4 && topo.wrap_x && topo.wrap_y && plan.num_links == 2 &&
-                      encoded.pieces * encoded.half_tiles > wire::kMaxHalfTiles;
-    if (!wide) {
-        return {args.group, rows >= kLongRows ? kLongBatch : rows >= kMediumRows ? kMediumBatch : kDefaultBatch};
+    const auto halves = packet.pieces * packet.half_tiles;
+    const bool wide = halves > wire::kMaxHalfTiles;
+    if (wide && topo.R == 8 && topo.C == 4 && topo.wrap_x && topo.wrap_y && plan.num_links == 2) {
+        if (packet.pieces > 1) {
+            return rows < medium_rows ? Batches{group} : medium;
+        }
+        constexpr Batches early{.group = 4, .capacity = 8, .straight = 8};
+        const auto threshold = halves == 2 * wire::kMinHalfTiles ? medium_rows : long_rows;
+        return rows < threshold ? early : Batches{early.group, medium.capacity, medium.straight};
     }
-    // Keep split packets moving even on long streams. The larger group feeds both packets.
-    if (encoded.pieces > 1) {
-        return {args.group, rows < kMediumRows ? kDefaultBatch : kMediumBatch};
+    if (rows >= long_rows) {
+        return large;
     }
-    // The shortest wide rows switch batches at 160 rows/chip. Wider rows switch at 320.
-    const auto threshold = encoded.pieces * encoded.half_tiles == 2 * wire::kMinHalfTiles ? kMediumRows : kLongRows;
-    return {4, rows < threshold ? kEarlyBatch : kMediumBatch};
+    return rows >= medium_rows ? medium : Batches{group};
 }
 
 constexpr CoreCoord worker_origin{relay::kOriginX, relay::kOriginY};
@@ -120,22 +98,21 @@ constexpr CoreCoord worker_core(uint32_t i) { return {relay::kOriginX + relay::x
 
 // Ports address remote L1 by arithmetic from one virtual origin. Validate the
 // placement once per program before any port can use those addresses.
-const char* worker_grid_issue(const Tensor& arena, const CoreRangeSet& workers, const CoreRangeSet& ports) {
-    if (!arena.memory_config().shard_spec()->grid.contains(workers)) {
-        return "arena does not cover worker grid";
-    }
-    if (ports.intersects(workers)) {
-        return "port overlaps worker grid";
-    }
+void validate_worker_grid(const Tensor& arena, const CoreRangeSet& workers, const CoreRangeSet& ports) {
+    TT_FATAL(
+        arena.memory_config().shard_spec()->grid.contains(workers), "Packed dispatch arena does not cover workers");
+    TT_FATAL(!ports.intersects(workers), "Packed dispatch port overlaps worker grid");
     auto* mesh = arena.device();
     const auto origin = mesh->worker_core_from_logical_core(worker_origin);
     for (uint32_t i = 0; i < relay::kWorkers; ++i) {
         const auto v = mesh->worker_core_from_logical_core(worker_core(i));
-        if (v.x != origin.x + relay::virtual_x_offset(relay::x(i)) || v.y != origin.y + relay::y(i)) {
-            return "unexpected virtual worker coordinates";
-        }
+        TT_FATAL(
+            v.x == origin.x + relay::virtual_x_offset(relay::x(i)) && v.y == origin.y + relay::y(i),
+            "Packed dispatch worker {} has unexpected virtual coordinates ({}, {})",
+            i,
+            v.x,
+            v.y);
     }
-    return nullptr;
 }
 
 // All chip descriptors have the same kernel order. Capture the data-movement
@@ -146,18 +123,13 @@ struct DispatchWorkload {
 };
 
 DispatchWorkload build_workload(const SparseDispatch2dParams& args, const SparseDispatch2dInputs& t) {
-    using tt::tt_metal::Buffer;
-
     auto* mesh = t.xbuf.device();
     const auto& plan = args.ports->plan;
     const auto& port_cores = args.ports->cores;
     const auto& topo = plan.topo;
     const uint32_t N = topo.num_chips();
     const uint32_t S = t.xbuf.logical_shape()[-2];
-    Buffer* input_buf = t.xbuf.buffer();
-    Buffer* out_buf = t.packed.buffer();
-    Buffer* plan_buf = t.route.buffer();
-    Buffer* sems_buf = t.sems.buffer();
+    const auto [input_buf, plan_buf, sems_buf, out_buf, arena_buf] = sources_of(t);
     const uint32_t row_bytes = input_buf->aligned_page_size();
     const uint32_t packed_bytes = out_buf->aligned_page_size();
     const uint32_t plan_bytes = plan_buf->aligned_page_size();
@@ -167,7 +139,6 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     // Port kernels run idle on cells used only by another chip. Exclude the entire union from staging.
     const auto port_cells = port_cell_ranges(port_cores);
     const CoreRangeSet port_set(port_cells);
-    Buffer* arena_buf = t.arena.buffer();
     const CoreRangeSet workers(
         CoreRange(worker_origin, {relay::kOriginX + relay::kWidth - 1, relay::kOriginY + relay::kHeight - 1}));
     const auto payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
@@ -175,18 +146,9 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const auto encoded = wire::packet_plan(row_bytes, payload);
     const uint32_t space = arena_buf->aligned_size_per_bank();
     auto batch = select_batches(args, S, encoded, payload);
-    const auto size_for = [&](const Batches& b) {
-        return cb_sizes(ml.total_entries, packed_bytes, plan_bytes, b.group, b.manifest.capacity);
-    };
-    auto sizes = size_for(batch);
-    if (sizes.arena_bytes() > space) {
-        batch.manifest = kDefaultBatch;
-        sizes = size_for(batch);
-    }
     const auto geometry = wire::plan(N, S, encoded);
 
-    const char* grid_error = worker_grid_issue(t.arena, workers, port_set);
-    TT_FATAL(grid_error == nullptr, "Packed dispatch: {}", grid_error);
+    validate_worker_grid(t.arena, workers, port_set);
     TT_FATAL(
         geometry.waves <= wire::kMaxWaves && geometry.pages() <= wire::kMaxPages,
         "Packed dispatch needs {} waves and {} landing pages per worker, limits are {} and {}",
@@ -194,167 +156,167 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         geometry.pages(),
         wire::kMaxWaves,
         wire::kMaxPages);
-    TT_FATAL(
-        geometry.scratch_bytes() + sizes.args <= space,
-        "Packed dispatch needs {} B per worker, arena has {} B",
-        geometry.scratch_bytes() + sizes.args,
-        space);
-    const auto counter_cores = port_set.merge(workers);
-    const auto arena_off = sizes.arena_offsets();
-    TT_FATAL(
-        space >= sizes.arena_bytes(),
-        "sparse_dispatch_2d: the arena holds {} B a core, the dispatch's CBs need {} B",
-        space,
-        sizes.arena_bytes());
-    // Each port CB aliases its region of the shared arena.
-    const auto place = [&](tt::tt_metal::CBDescriptor c, uint32_t which) {
-        c.buffer = arena_buf;
-        c.address_offset = arena_off[which];
-        return c;
+    // All chips share the same program layout. Only the wiring and runtime arguments vary.
+    ProgramDescriptor common;
+    const auto alignment = tt::tt_metal::experimental::get_device_properties(*mesh).dram_alignment();
+    uint32_t offset = 0;
+    const auto add_cb = [&](const CoreRangeSet& cores,
+                            uint8_t id,
+                            uint32_t bytes,
+                            uint32_t page = 0,
+                            DataFormat format = DataFormat::UInt32) {
+        common.cbs.push_back(tt::tt_metal::CBDescriptor{
+            .total_size = bytes,
+            .core_ranges = cores,
+            .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = id, .data_format = format, .page_size = page ? page : bytes}},
+            .buffer = arena_buf,
+            .address_offset = offset});
+        offset += tt::round_up(bytes, alignment);
     };
+
+    // Remote senders address the manifest at the arena base. Double-buffer row handoffs.
+    const auto buffered_rows = 2 * batch.group;
+    add_cb(port_set, CB_MANIFEST, ml.total_entries * lay::kEntryBytes);
+    add_cb(port_set, CB_ROWS, buffered_rows * packed_bytes, packed_bytes);
+    add_cb(port_set, CB_META, buffered_rows * lay::kEntryBytes, lay::kEntryBytes);
+    add_cb(port_set, CB_PLAN, plan_bytes);
+    if (offset + tt::round_up(batch.stage_bytes(), alignment) + ARGS_BYTES > space) {
+        batch = {batch.group};
+    }
+    add_cb(port_set, CB_STAGE, batch.stage_bytes());
+    add_cb(port_set, CB_ARGS, ARGS_BYTES);
+    TT_FATAL(offset <= space, "Packed dispatch needs {} B per port, arena has {} B", offset, space);
+
+    // Worker cores have a separate arena. Ports address incoming and encoded pages in this order.
+    offset = 0;
+    add_cb(workers, CB_INCOMING, geometry.incoming_bytes(), wire::kBfpTile, DataFormat::Bfp8_b);
+    add_cb(workers, CB_ENCODED, geometry.encoded_bytes(), wire::kBfpTile, DataFormat::Bfp8_b);
+    add_cb(workers, CB_INPUT, geometry.input_bytes(), wire::kTileBytes, DataFormat::Float16_b);
+    add_cb(workers, CB_ARGS, ARGS_BYTES);
+    TT_FATAL(offset <= space, "Packed dispatch needs {} B per worker, arena has {} B", offset, space);
+
     // Both ports use the same span tables. The positional tensor accessors follow the tables.
     const auto span = span_subs(topo.R, topo.C, topo.wrap_x, topo.wrap_y);
     KernelDescriptor::CompileTimeArgs span_ct;
     span_ct.insert(span_ct.end(), span.xring.begin(), span.xring.end());
     span_ct.insert(span_ct.end(), span.yring.begin(), span.yring.end());
-    namespace names = sparse_dispatch_2d_names;
-    auto mesh_args = mesh_named_args(topo, S, span);
     const auto origin = virt(worker_origin);
-    mesh_args.insert(
-        mesh_args.end(),
-        {
-            {names::kRowBytes, row_bytes},
-            {names::kPayloadBytes, static_cast<uint32_t>(payload)},
-            {names::kWorkerX, static_cast<uint32_t>(origin.x)},
-            {names::kWorkerY, static_cast<uint32_t>(origin.y)},
-        });
+    KernelDescriptor::NamedCompileTimeArgs shared_args{
+        {names::kMeshRows, topo.R},
+        {names::kMeshColumns, topo.C},
+        {names::kRowsPerChip, S},
+        {names::kRowBytes, row_bytes},
+        {names::kPayloadBytes, static_cast<uint32_t>(payload)},
+        {names::kWorkerX, static_cast<uint32_t>(origin.x)},
+        {names::kWorkerY, static_cast<uint32_t>(origin.y)}};
 
-    // Semaphore IDs are the indices into this list, reserved before fabric setup.
-    constexpr std::array counter_names{names::kRelaySem, names::kRelayReadSem, names::kWaveSem, names::kWaveReadSem};
-    for (uint32_t id = 0; id < counter_names.size(); ++id) {
-        mesh_args.emplace_back(counter_names[id], id);
+    // Reserve counter IDs before fabric setup. Reset them on each trace replay.
+    const auto counter_cores = port_set.merge(workers);
+    for (const auto* name : {names::kRelaySem, names::kRelayReadSem, names::kWaveSem, names::kWaveReadSem}) {
+        const auto id = static_cast<uint32_t>(common.semaphores.size());
+        shared_args.emplace_back(name, id);
+        common.semaphores.push_back(
+            tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = counter_cores, .initial_value = 0});
     }
-    auto port_args = mesh_args;
-    auto worker_args = std::move(mesh_args);
-    worker_args.insert(
-        worker_args.end(),
-        {{names::kIncomingCb, CB_INCOMING}, {names::kInputCb, CB_INPUT}, {names::kEncodedCb, CB_ENCODED}});
+    shared_args.insert(
+        shared_args.end(),
+        {{names::kXHops, axis_hops(topo.C, topo.wrap_x, span.xring)},
+         {names::kYHops, axis_hops(topo.R, topo.wrap_y, span.yring)},
+         {names::kRouteWords, route_words(N)},
+         {names::kWrapX, span.wrap_x},
+         {names::kWrapY, span.wrap_y}});
+    auto port_args = shared_args;
     port_args.insert(
         port_args.end(),
         {{names::kManifestCb, CB_MANIFEST},
          {names::kRowsCb, CB_ROWS},
          {names::kMetaCb, CB_META},
          {names::kGroup, batch.group}});
-    auto reader_named = port_args;
-    reader_named.insert(reader_named.end(), {{names::kPlanCb, CB_PLAN}, {names::kPlanBytes, plan_bytes}});
-    auto sender_named = std::move(port_args);
-    sender_named.insert(
-        sender_named.end(),
+    auto reader_args = port_args;
+    reader_args.insert(reader_args.end(), {{names::kPlanCb, CB_PLAN}, {names::kPlanBytes, plan_bytes}});
+    port_args.insert(
+        port_args.end(),
         {{names::kStageCb, CB_STAGE},
-         {names::kManifestBatch, batch.manifest.capacity},
-         {names::kStraightBatch, batch.manifest.straight}});
+         {names::kManifestBatch, batch.capacity},
+         {names::kStraightBatch, batch.straight}});
+    shared_args.insert(
+        shared_args.end(),
+        {{names::kIncomingCb, CB_INCOMING}, {names::kInputCb, CB_INPUT}, {names::kEncodedCb, CB_ENCODED}});
     auto land_ct = span_ct;
     tt::tt_metal::TensorAccessorArgs(input_buf).append_to(land_ct);
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(land_ct);
     auto reader_ct = span_ct;
     tt::tt_metal::TensorAccessorArgs(plan_buf).append_to(reader_ct);
 
+    const auto add_kernel = [&](const char* path,
+                                const CoreRangeSet& cores,
+                                KernelDescriptor::CompileTimeArgs ct,
+                                KernelDescriptor::NamedCompileTimeArgs named,
+                                KernelDescriptor::ConfigDescriptor config) {
+        auto& kernel = common.kernels.emplace_back();
+        kernel.kernel_source = std::string(KERNEL_DIR) + path;
+        kernel.core_ranges = cores;
+        kernel.compile_time_args = std::move(ct);
+        kernel.named_compile_time_args = std::move(named);
+        kernel.config = config;
+        return common.kernels.size() - 1;
+    };
+    using tt::tt_metal::DataMovementConfigDescriptor;
+    using tt::tt_metal::DataMovementProcessor;
+    using tt::tt_metal::NOC;
+    DispatchWorkload result{};
+    result.reader = add_kernel(
+        "dataflow/sparse_dispatch_2d_port_reader.cpp",
+        port_set,
+        std::move(reader_ct),
+        std::move(reader_args),
+        DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0});
+    result.sender = add_kernel(
+        "dataflow/sparse_dispatch_2d_port_writer.cpp",
+        port_set,
+        std::move(span_ct),
+        std::move(port_args),
+        DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1});
+    for (const auto& d : tt::tt_metal::internal::get_fabric_kernel_defines(tt::tt_fabric::FabricApiType::Mesh)) {
+        common.kernels[result.sender].defines.push_back(d);
+    }
+    result.land = add_kernel(
+        "dataflow/sparse_dispatch_2d_land.cpp",
+        workers,
+        std::move(land_ct),
+        shared_args,
+        DataMovementConfigDescriptor{
+            .processor = DataMovementProcessor::RISCV_1,
+            .noc = NOC::NOC_0,
+            .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
+    add_kernel(
+        "compute/sparse_dispatch_2d_codec.cpp",
+        workers,
+        {},
+        std::move(shared_args),
+        tt::tt_metal::ComputeConfigDescriptor{});
+
     const auto node = [&](ChipCoord ch) { return mesh->get_fabric_node_id(mesh_coord(ch, plan.topo)); };
 
-    DispatchWorkload result{};
     result.chips.reserve(plan.chips.size());
     for (const auto& [chip, ports] : plan.chips) {
-        struct Port {
-            Dir dir;
-            uint32_t li;
-            tt::tt_metal::CoreCoord core;
-        };
-        std::vector<Port> mine;
-        for (Dir d : kDirs) {
-            const auto& p = ports[static_cast<size_t>(d)];
-            if (!p) {
-                continue;
-            }
-            for (uint32_t li = 0; li < p->links.size(); ++li) {
-                const auto core = port_cores.at(PortKey{.chip = chip, .dir = d, .link_index = li});
-                mine.push_back(Port{d, li, core});
-            }
-        }
-        TT_FATAL(!mine.empty(), "sparse_dispatch_2d: chip ({}, {}) has no port", chip.r, chip.c);
-
-        tt::tt_metal::ProgramDescriptor desc;
-        // (the manifest first: at the CB base, the same address on every port core of every chip - remote senders
-        // write into it at their own manifest's address)
-        // (with an arena: the arena's first CbSizes::arena_bytes() a port core, the manifest at its base)
-        desc.cbs.push_back(place(cb(CB_MANIFEST, sizes.manifest, tt::DataFormat::UInt32, port_set), 0));
-        desc.cbs.push_back(place(cb(CB_ROWS, sizes.rows, tt::DataFormat::UInt32, port_set, packed_bytes), 1));
-        desc.cbs.push_back(place(cb(CB_META, sizes.meta, tt::DataFormat::UInt32, port_set, META_PAGE), 2));
-        desc.cbs.push_back(place(cb(CB_PLAN, sizes.plan, tt::DataFormat::UInt32, port_set), 3));
-        desc.cbs.push_back(place(cb(CB_STAGE, sizes.stage, tt::DataFormat::UInt32, port_set), 4));
-        // (the port kernels' blocks of values, read from the DRAM args table at the kernels' start)
-        desc.cbs.push_back(place(cb(CB_ARGS, sizes.args, tt::DataFormat::UInt32, port_set), 5));
-
-        {
-            // Reset the counters and their readback slots on each trace replay.
-            for (uint32_t id = 0; id < counter_names.size(); ++id) {
-                desc.semaphores.push_back(
-                    tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = counter_cores, .initial_value = 0});
-            }
-            // Give workers the same arena base as the ports. Encoded pages and
-            // incoming slots stay live until all port readers have finished.
-            uint32_t offset = 0;
-            const auto add = [&](uint8_t id, uint32_t len, uint32_t page, tt::DataFormat format) {
-                auto b = cb(id, len, format, workers, page);
-                b.buffer = arena_buf;
-                b.address_offset = offset;
-                offset += len;
-                desc.cbs.push_back(std::move(b));
-            };
-            add(CB_INCOMING, geometry.incoming_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
-            add(CB_ENCODED, geometry.encoded_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
-            add(CB_INPUT, geometry.input_bytes(), wire::kTileBytes, tt::DataFormat::Float16_b);
-            TT_FATAL(offset == geometry.scratch_bytes(), "Inconsistent dispatch worker scratch size");
-            add(CB_ARGS, sizes.args, sizes.args, tt::DataFormat::UInt32);
-        }
-        KernelDescriptor reader;
-        reader.kernel_source = std::string(KERNEL_DIR) + "dataflow/sparse_dispatch_2d_port_reader.cpp";
-        reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader.core_ranges = port_set;
-        reader.compile_time_args = reader_ct;
-        reader.named_compile_time_args = reader_named;
-        // (the sender on NOC1, the NoC the port cores are placed nearest their Ethernet core on; the reader on NOC0)
-        reader.config = tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::NOC_0};
-
-        KernelDescriptor sender;
-        sender.kernel_source = std::string(KERNEL_DIR) + "dataflow/sparse_dispatch_2d_port_writer.cpp";
-        sender.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        sender.core_ranges = port_set;
-        sender.compile_time_args = span_ct;
-        sender.named_compile_time_args = sender_named;
-        // the fabric's kernel defines (FABRIC_2D on a 2D fabric): the writer sends through the public mesh API
-        // (tt_metal/fabric/hw/inc/mesh/api.h), which needs them
-        for (const auto& d : tt::tt_metal::internal::get_fabric_kernel_defines(tt::tt_fabric::FabricApiType::Mesh)) {
-            sender.defines.push_back(d);
-        }
-        sender.config = tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_1};
-
+        auto desc = common;
+        auto& reader = desc.kernels[result.reader];
+        auto& sender = desc.kernels[result.sender];
         const auto src_node = node(chip);
-        for (const auto& [d, li, core] : mine) {
+        const auto set_reader = [&](CoreCoord core, uint32_t dir, uint32_t link = 0, uint32_t mask = 0) {
+            reader.emplace_runtime_args(core, {plan_buf, sems_buf, ring_offs, mask, chip.r, chip.c, dir, link});
+        };
+        // The port map is ordered by chip, direction and link.
+        auto it = port_cores.lower_bound({chip, kDirs.front()});
+        for (; it != port_cores.end() && it->first.chip == chip; ++it) {
+            const auto& [key, core] = *it;
+            const auto d = key.dir;
+            const auto li = key.link_index;
             const auto& port = *ports[static_cast<size_t>(d)];
             const auto w = wiring(plan, chip, d);
-
-            // the reader's args, in lay::reader_arg order: plan, words, then the values from kRingOffsets on
-            static_assert(
-                lay::reader_arg::kWords == 1 && lay::reader_arg::kRingOffsets == 2 &&
-                lay::reader_arg::kLink == lay::reader_arg::kCount - 1 &&
-                lay::reader_arg::kLink - lay::reader_arg::kRingOffsets == 5);
-            KernelDescriptor::RTArgList rd;
-            rd.push_back(plan_buf);
-            rd.push_back(sems_buf);
-            rd.append({ring_offs, w.ring_mask, chip.r, chip.c, static_cast<uint32_t>(d), li});
-            reader.emplace_runtime_args(core, rd);
+            set_reader(core, static_cast<uint32_t>(d), li, w.ring_mask);
 
             const ChipCoord peer = port.peer;
             const auto ready = virt(port_cores.at(PortKey{.chip = peer, .dir = opposite(d), .link_index = li}));
@@ -372,7 +334,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
                     // (lay::sender_arg kStreamOn, kStreamX, kStreamY, kStreamRing)
                     tail.insert(tail.end(), {s.on, static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), s.ring});
                 } else {
-                    tail.insert(tail.end(), {0u, 0u, 0u, 0u});
+                    tail.insert(tail.end(), lay::sender_arg::kStreamWords, 0u);
                 }
             }
             tail.insert(tail.end(), {peer.r, peer.c, static_cast<uint32_t>(d)});
@@ -392,57 +354,19 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
             sd.append(tail);
             sender.emplace_runtime_args(core, sd);
         }
-        // (another chip's port core only: idle - sparse_dispatch::IDLE_PORT)
+        const auto active_ports = static_cast<uint32_t>(reader.runtime_args.size());
+        TT_FATAL(active_ports != 0, "Packed dispatch chip ({}, {}) has no port", chip.r, chip.c);
+        // A cell used only on other chips must return before accessing the fabric.
         for (const auto& cell : port_cells) {
             const auto& core = cell.start_coord;
-            if (std::ranges::find(mine, core, &Port::core) != mine.end()) {
-                continue;
+            if (std::ranges::none_of(reader.runtime_args, [&](const auto& entry) { return entry.first == core; })) {
+                set_reader(core, lay::kIdlePort);
+                sender.emplace_runtime_args(core, {sems_buf, lay::kIdlePort});
             }
-            // (the reader's args from kRingOffsets on: zeros but the direction; the sender's from kReadyX on: the mark)
-            std::vector<uint32_t> idle_reader(lay::reader_arg::kCount - lay::reader_arg::kRingOffsets, 0u);
-            idle_reader[lay::reader_arg::kDir - lay::reader_arg::kRingOffsets] = lay::kIdlePort;
-            KernelDescriptor::RTArgList rd;
-            rd.push_back(plan_buf);
-            rd.push_back(sems_buf);
-            rd.append(idle_reader);
-            reader.emplace_runtime_args(core, rd);
-            KernelDescriptor::RTArgList sd;
-            sd.push_back(sems_buf);
-            sd.append({lay::kIdlePort});
-            sender.emplace_runtime_args(core, sd);
         }
-        result.reader = desc.kernels.size();
-        desc.kernels.push_back(std::move(reader));
-        result.sender = desc.kernels.size();
-        desc.kernels.push_back(std::move(sender));
-        {
-            KernelDescriptor land;
-            land.kernel_source = std::string(KERNEL_DIR) + "dataflow/sparse_dispatch_2d_land.cpp";
-            land.source_type = KernelDescriptor::SourceType::FILE_PATH;
-            land.core_ranges = workers;
-            land.compile_time_args = land_ct;
-            land.named_compile_time_args = worker_args;
-            land.config = tt::tt_metal::DataMovementConfigDescriptor{
-                .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
-                .noc = tt::tt_metal::NOC::NOC_0,
-                .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC};
-            for (uint32_t i = 0; i < relay::kWorkers; i++) {
-                KernelDescriptor::RTArgList a;
-                // lay::land_arg order: local rows, packed buffer, worker index, home chip and incoming link count.
-                a.push_back(input_buf);
-                a.push_back(out_buf);
-                a.append({i, static_cast<uint32_t>(chip.r * topo.C + chip.c), static_cast<uint32_t>(mine.size())});
-                land.emplace_runtime_args(worker_core(i), a);
-            }
-            result.land = desc.kernels.size();
-            desc.kernels.push_back(std::move(land));
-            KernelDescriptor compute;
-            compute.kernel_source = std::string(KERNEL_DIR) + "compute/sparse_dispatch_2d_codec.cpp";
-            compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-            compute.core_ranges = workers;
-            compute.named_compile_time_args = worker_args;
-            compute.config = tt::tt_metal::ComputeConfigDescriptor{};
-            desc.kernels.push_back(std::move(compute));
+        auto& land = desc.kernels[result.land];
+        for (uint32_t i = 0; i < relay::kWorkers; ++i) {
+            land.emplace_runtime_args(worker_core(i), {input_buf, out_buf, i, topo.index(chip), active_ports});
         }
         result.chips.emplace_back(mesh_coord(chip, topo), std::move(desc));
     }

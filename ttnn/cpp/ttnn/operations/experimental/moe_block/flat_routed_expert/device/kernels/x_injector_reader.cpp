@@ -25,6 +25,7 @@ void kernel_main() {
     constexpr uint32_t sbt = flat_options::super_block_tiles;
     constexpr bool packed = flat_options::x_packed;
     constexpr uint32_t gathered_tiles = rows::kRows;
+    constexpr uint32_t sub_block_rows = xr * rows::kRows;
     constexpr uint32_t segment_bytes = sbt * rows::kColumns * sizeof(uint16_t);
     constexpr uint32_t page_bytes = packed ? rows::kBfpTile : segment_bytes;
     static_assert(
@@ -35,7 +36,8 @@ void kernel_main() {
     uint64_t idx_base = 0;
     if constexpr (flat_options::x_indexed) {
         constexpr uint32_t token_index_arg = get_named_compile_time_arg_val("token_index_arg");
-        idx_base = TensorAccessor(flat_acc::token_index, moe_block_args::arg(token_index_arg), 4).get_noc_addr(0);
+        idx_base = TensorAccessor(flat_acc::token_index, moe_block_args::arg(token_index_arg), sizeof(uint32_t))
+                       .get_noc_addr(0);
     }
     // (XR x 32 words, <= 512 B: within this RISC's schedule scratch)
     const uint32_t idx_l1 = schedule_scratch(ScratchOwner::Brisc);
@@ -93,13 +95,16 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
             if constexpr (flat_options::x_indexed) {
                 if (j < nsb) {
-                    const uint32_t rows = count - s * xr * 32 < xr * 32 ? count - s * xr * 32 : xr * 32;
+                    const uint32_t remaining = count - s * sub_block_rows;
+                    const uint32_t live = remaining < sub_block_rows ? remaining : sub_block_rows;
                     // whole 32-row groups: the region is padded to 32 rows, so the read stays inside it
                     if constexpr (pipeline) {
                         noc_async_read_set_trid(index_trid);
                     }
                     noc_async_read(
-                        idx_base + (off + s * xr * 32) * 4, reinterpret_cast<uint32_t>(idx), (rows + 31) / 32 * 128);
+                        idx_base + (off + s * sub_block_rows) * sizeof(uint32_t),
+                        reinterpret_cast<uint32_t>(idx),
+                        ((live + rows::kRows - 1) / rows::kRows) * rows::kRows * sizeof(uint32_t));
                     if constexpr (pipeline) {
                         noc_async_read_set_trid(data_trid(issued));
                         noc_async_read_barrier_with_trid(index_trid);
@@ -125,8 +130,8 @@ void kernel_main() {
                         }
                     }
                     const uint32_t dst = l1 + (issued % capacity) * gathered_tiles * page_bytes;
-                    const uint32_t r0 = s * xr * 32 + m * 32;
-                    const uint32_t live = r0 >= count ? 0 : (count - r0 < 32 ? count - r0 : 32);
+                    const uint32_t r0 = s * sub_block_rows + m * rows::kRows;
+                    const uint32_t live = r0 >= count ? 0 : (count - r0 < rows::kRows ? count - r0 : rows::kRows);
                     const auto* indices = idx + m * gathered_tiles;
                     if constexpr (packed) {
                         // Each exponent covers 16 values. Use the same offset in DRAM and L1
@@ -135,11 +140,13 @@ void kernel_main() {
                         const uint32_t start = j * sbt;
                         const uint32_t at = (start / rows::kColumns) * rows::kBfpTile;
                         const uint32_t half = (start % rows::kColumns) * rows::kColumns;
-                        const uint32_t exponents = dst + half / 16;
+                        const uint32_t exponent_offset = half / rows::kValuesPerExponent;
                         const uint32_t mantissas = dst + gathered_tiles * rows::kBfpExponents + half;
                         const auto fetch = [&](uint32_t r, uint64_t addr) {
                             noc_async_read_one_packet(
-                                addr + half / 16, exponents + r * rows::kBfpExponents, values / 16);
+                                addr + exponent_offset,
+                                dst + exponent_offset + r * rows::kBfpExponents,
+                                values / rows::kValuesPerExponent);
                             noc_async_read_one_packet(
                                 addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
                         };

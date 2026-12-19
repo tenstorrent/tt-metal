@@ -57,23 +57,26 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d) {
     const auto& port = plan.chips.at(chip)[static_cast<size_t>(d)];
     TT_FATAL(port.has_value(), "sparse_dispatch_2d: chip ({}, {}) has no port {}", chip.r, chip.c, dir_name(d));
     const auto [pa, ma] = axis_dirs(d);
+    namespace lay = sparse_dispatch_2d_layout;
     PortWiring w;
     const auto behind = topo.neighbor(chip, opposite(d));
     if (behind && has_port(plan, *behind, d)) {
-        w.ring_mask |= 1;
+        w.ring_mask |= 1u << lay::kStraight;
     }
     const auto src_plus = topo.neighbor(chip, ma);  // a row moving + arrives from the - side
     if (src_plus && has_port(plan, *src_plus, pa)) {
-        w.ring_mask |= 2;
+        w.ring_mask |= 1u << lay::kTurnPlus;
     }
     const auto src_minus = topo.neighbor(chip, pa);
     if (src_minus && has_port(plan, *src_minus, ma)) {
-        w.ring_mask |= 4;
+        w.ring_mask |= 1u << lay::kTurnMinus;
     }
     const ChipCoord peer = port->peer;
-    const uint32_t k_turn = is_plus(d) ? 1 : 2;  // (ring 1 at the neighbour if this port moves rows +, else ring 2)
-    const std::array<std::pair<Dir, uint32_t>, 3> targets = {{{d, 0}, {pa, k_turn}, {ma, k_turn}}};
-    for (size_t s = 0; s < 3; ++s) {
+    // Each turn enters the neighbour's ring for the original direction.
+    const uint32_t turn = is_plus(d) ? lay::kTurnPlus : lay::kTurnMinus;
+    const std::array<std::pair<Dir, uint32_t>, lay::kStreamCount> targets = {
+        {{d, lay::kStraight}, {pa, turn}, {ma, turn}}};
+    for (size_t s = 0; s < targets.size(); ++s) {
         const auto [t, k] = targets[s];
         const uint32_t on = has_port(plan, peer, t) ? 1 : 0;
         w.streams[s] = StreamWiring{.on = on, .target = t, .ring = k};
@@ -90,17 +93,6 @@ std::vector<tt::tt_metal::CoreRange> port_cell_ranges(const PortCores& cores) {
         }
     }
     return ranges;
-}
-
-CbSizes cb_sizes(
-    uint32_t manifest_entries, uint32_t row_bytes, uint32_t plan_bytes, uint32_t group, uint32_t manifest_batch) {
-    return CbSizes{
-        .rows = 2 * group * row_bytes,
-        .meta = 2 * group * META_PAGE,
-        .plan = plan_bytes,
-        .stage = 3 * manifest_batch * sparse_dispatch_2d_layout::kEntryBytes,
-        .manifest = manifest_entries * sparse_dispatch_2d_layout::kEntryBytes,
-    };
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

@@ -65,8 +65,9 @@ struct SenderArgs {
     uint16_t dst_mesh_id;
     uint16_t dst_chip_id;
     uint32_t ring_offs;
-    uint32_t cnt_addr[3];
-    uint32_t stream_on[3], stream_x[3], stream_y[3], stream_ring[3];
+    uint32_t cnt_addr[lay::kStreamCount];
+    uint32_t stream_on[lay::kStreamCount], stream_x[lay::kStreamCount], stream_y[lay::kStreamCount],
+        stream_ring[lay::kStreamCount];
     uint32_t neighbour_row;  // the neighbour's coordinates
     uint32_t neighbour_col;
     uint32_t dir;
@@ -83,10 +84,10 @@ FORCE_INLINE SenderArgs sender_args(uint32_t man_addr) {
     s.dst_mesh_id = static_cast<uint16_t>(moe_block_args::arg(sender_arg::kDstMeshId));
     s.dst_chip_id = static_cast<uint16_t>(moe_block_args::arg(sender_arg::kDstChipId));
     s.ring_offs = moe_block_args::arg(sender_arg::kRingOffsets);
-    for (uint32_t k = 0; k < 3; ++k) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         s.cnt_addr[k] = words + k * SEM_STRIDE;
     }
-    for (uint32_t i = 0; i < sender_arg::kStreamCount; ++i) {
+    for (uint32_t i = 0; i < lay::kStreamCount; ++i) {
         const uint32_t at = sender_arg::kStreams + i * sender_arg::kStreamWords;
         s.stream_on[i] = moe_block_args::arg(at + sender_arg::kStreamOn);
         s.stream_x[i] = moe_block_args::arg(at + sender_arg::kStreamX);
@@ -112,9 +113,9 @@ struct ManifestStager {
     CONN& conn;
     volatile tt_l1_ptr PACKET_HEADER_TYPE* mhdr;  // the header of every manifest packet
     const SenderArgs& args;
-    uint32_t stage_l1;               // 3 streams x manifest_batch entries
-    uint32_t staged[3] = {0, 0, 0};  // entries ready to send
-    uint32_t sent[3] = {0, 0, 0};    // entries already put into the neighbour's ring
+    uint32_t stage_l1;                     // 3 streams x manifest_batch entries
+    uint32_t staged[lay::kStreamCount]{};  // entries ready to send
+    uint32_t sent[lay::kStreamCount]{};    // entries already put into the neighbour's ring
 
     FORCE_INLINE uint32_t stream_l1(uint32_t stream) const {
         return stage_l1 + stream * manifest_batch * lay::kEntryBytes;
@@ -149,13 +150,13 @@ struct ManifestStager {
         p[1] = w1;
         constexpr uint32_t straight = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kStraightBatch);
         static_assert(straight > 0 && straight <= manifest_batch);
-        const uint32_t limit = stream == 0 ? straight : manifest_batch;
+        const uint32_t limit = stream == lay::kStraight ? straight : manifest_batch;
         if (++staged[stream] == limit) {
             send(stream);
         }
     }
     FORCE_INLINE void flush_all() {
-        for (uint32_t stream = 0; stream < 3; ++stream) {
+        for (uint32_t stream = 0; stream < lay::kStreamCount; ++stream) {
             send(stream);
         }
     }
@@ -167,17 +168,17 @@ template <typename STAGER>
 FORCE_INLINE void follow(STAGER& stager, const Neighbour& nb, uint32_t w0, uint32_t m) {
     const uint32_t slot = lay::kSlot.get(w0), h = lay::kHops.get(w0), order = lay::kOrder.get(w0);
     if (h > 1) {
-        stager.stage(0, lay::entry_word0(slot, h - 1, order), m);
+        stager.stage(lay::kStraight, lay::entry_word0(slot, h - 1, order), m);
     }
     if (nb.axis_x == (order == 0)) {  // first leg: the neighbour turns into the other axis where its line needs it
         const uint32_t t = slot % S;
         const uint32_t span = turn_span(!nb.axis_x, nb.row, nb.col, m, t);
         const uint32_t fwd = lay::kSpanForward.get(span), bwd = lay::kSpanBackward.get(span);
         if (fwd) {
-            stager.stage(1, lay::entry_word0(slot, fwd, order), m);
+            stager.stage(lay::kTurnPlus, lay::entry_word0(slot, fwd, order), m);
         }
         if (bwd) {
-            stager.stage(2, lay::entry_word0(slot, bwd, order), m);
+            stager.stage(lay::kTurnMinus, lay::entry_word0(slot, bwd, order), m);
         }
     }
 }
@@ -203,7 +204,7 @@ void send(const SenderArgs& args, CONN& conn) {
     (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
     // Delay the peer handshake until all receive slots have been initialised.
     do {
-        noc_async_read(relay_counter(), get_semaphore(relay_read_sem), 4);
+        noc_async_read(relay_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
     } while (poll_counter() < relay::kWorkers);
     // READY is additive. A peer can finish before we consume its start signal.
     const auto fence = [&]() {
@@ -244,7 +245,9 @@ void send(const SenderArgs& args, CONN& conn) {
                 }
                 // Flush each marker immediately, even if the next group is ready.
                 const bool turn = phase == lay::turn_phase(hops);
-                for (uint32_t stream = turn ? 1 : 0; stream < (turn ? 3u : 1u); ++stream) {
+                for (uint32_t stream = turn ? lay::kTurnPlus : lay::kStraight;
+                     stream < (turn ? lay::kStreamCount : lay::kTurnPlus);
+                     ++stream) {
                     if (args.stream_on[stream]) {
                         stager.stage(stream, w0, 0);
                         stager.send(stream);

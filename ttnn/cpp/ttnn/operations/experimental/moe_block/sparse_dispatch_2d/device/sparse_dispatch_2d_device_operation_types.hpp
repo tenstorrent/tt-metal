@@ -10,8 +10,7 @@
 
 #include <tt_stl/reflection.hpp>
 
-#include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
-#include "ttnn/operations/experimental/moe_block/common/port_placement.hpp"
+#include "sparse_dispatch_2d_plan.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
@@ -26,7 +25,7 @@ struct SparseDispatch2dParams {
     // Structural, hashed. plan_key: MoEBlockResources::plan_key() (config, dims, mesh shape, wrap, fabric config, max
     // payload): it determines `ports`.
     ttsl::hash::hash_t plan_key = 0;
-    uint32_t group = 8;  // L1 ceiling for a reader -> sender hand-off
+    uint32_t group = kGroups.back();  // L1 ceiling for a reader -> sender hand-off
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
 
@@ -42,9 +41,8 @@ struct SparseDispatch2dInputs {
     // core the three ring counters and the fence's ready word, 16 B apart. Persistent and zero between calls.
     Tensor sems;
     Tensor packed;  // [1, 1, N * S, packed_words] DRAM pages, one per global token
-    // The block's L1 arena of the call (height-sharded over the worker grid, one address on every core and chip): the
-    // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
-    // 64 B aligned. Codec workers use separate cores in this arena.
+    // One L1 address across all worker cores and chips. Each port places its manifest at the
+    // arena base, followed by rows, metadata, plan, stage and arguments at DRAM-aligned offsets.
     Tensor arena;
 };
 

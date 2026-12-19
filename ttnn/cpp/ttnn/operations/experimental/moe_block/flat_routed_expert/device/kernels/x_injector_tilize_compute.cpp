@@ -13,16 +13,17 @@
 constexpr uint32_t sbt = flat_options::super_block_tiles;  // K tiles per super-block
 
 namespace rows = packed_expert_rows;
+constexpr uint32_t kTilesPerChunk = 4;  // Blackhole fast tilize processes four tile columns per MOP.
 constexpr uint32_t rm_cb = get_named_compile_time_arg_val("x_row_major_cb");
 constexpr uint32_t sb_cb = get_named_compile_time_arg_val("x_super_block_cb");
 
 inline void configure_packed_unpacker() {
     // One contiguous exponent plane followed by a plane of 32 rows of BFP8 mantissas.
     // A fixed base keeps the two planes in sync as Y advances four tile columns at a time.
-    static_assert(sbt % 4 == 0);
+    static_assert(sbt % kTilesPerChunk == 0);
     UNPACK(([]() {
         TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK);
-        cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(4 * TILE_C_DIM);
+        cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(kTilesPerChunk * TILE_C_DIM);
         TT_SETDMAREG(0, rows::kRows, 0, LO_16(p_gpr_unpack::TMP0));
         TT_SETDMAREG(0, rows::kColumns, 0, HI_16(p_gpr_unpack::TMP0));
         TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG0_TileDescriptor_ADDR32 + 1);
@@ -32,7 +33,7 @@ inline void configure_packed_unpacker() {
 
 inline void tilize_packed_row(uint32_t m, uint32_t segment) {
     PACK((llk_pack_fast_tilize_row_begin(sb_cb, m * sbt)));
-    for (uint32_t col = 0; col < sbt; col += 4) {
+    for (uint32_t col = 0; col < sbt; col += kTilesPerChunk) {
         MATH((llk_math_wait_for_dest_available()));
         PACK((llk_packer_wait_for_math_done()));
         UNPACK(([&]() {
@@ -46,15 +47,14 @@ inline void tilize_packed_row(uint32_t m, uint32_t segment) {
                 TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0011);
                 if constexpr (sbt < rows::kColumns) {
                     if (segment & 1) {
-                        // Advance to column 16 in four encodable steps.
-                        TTI_INCADCXY(p_setadc::UNP_A, 0, 0, 4, 0);
-                        TTI_INCADCXY(p_setadc::UNP_A, 0, 0, 4, 0);
-                        TTI_INCADCXY(p_setadc::UNP_A, 0, 0, 4, 0);
-                        TTI_INCADCXY(p_setadc::UNP_A, 0, 0, 4, 0);
+                        // The increment field cannot encode a full half-tile offset.
+                        for (uint32_t skip = 0; skip < sbt; skip += kTilesPerChunk) {
+                            TTI_INCADCXY(p_setadc::UNP_A, 0, 0, kTilesPerChunk, 0);
+                        }
                     }
                 }
             } else {
-                TTI_INCADCXY(p_setadc::UNP_A, 0, 0, 4, 0);
+                TTI_INCADCXY(p_setadc::UNP_A, 0, 0, kTilesPerChunk, 0);
             }
             TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b1111);
             // End each group of eight rows in the fast tilize MOP.
@@ -64,8 +64,8 @@ inline void tilize_packed_row(uint32_t m, uint32_t segment) {
             t6_semaphore_get(semaphore::UNPACK_SYNC);
             switch_config_context(unp_cfg_context);
         }()));
-        MATH((llk_math_fast_tilize_block_<DST_ACCUM_MODE>(0, rm_cb, 4)));
-        PACK((llk_pack_fast_tilize_row_chunk(0, sb_cb, 4)));
+        MATH((llk_math_fast_tilize_block_<DST_ACCUM_MODE>(0, rm_cb, kTilesPerChunk)));
+        PACK((llk_pack_fast_tilize_row_chunk(0, sb_cb, kTilesPerChunk)));
         MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
         PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
     }

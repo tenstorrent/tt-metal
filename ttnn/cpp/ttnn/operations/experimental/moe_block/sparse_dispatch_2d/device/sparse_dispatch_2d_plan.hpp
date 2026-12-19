@@ -26,10 +26,12 @@ inline constexpr uint32_t CB_ROWS = 0, CB_META = 1, CB_PLAN = 2, CB_STAGE = 3, C
 inline constexpr uint32_t CB_INCOMING = 7, CB_INPUT = 8, CB_ENCODED = 16;
 // The port kernels' per-core values (common/args_table.hpp): a CB of ARGS_BYTES on every port core, the reader's block
 // at ARGS_READER_OFF and the sender's at ARGS_SENDER_OFF (each at most ARGS_KERNEL_BYTES: the args, then the fixups).
-inline constexpr uint32_t CB_ARGS = 6, ARGS_KERNEL_BYTES = 128, ARGS_READER_OFF = 0, ARGS_SENDER_OFF = 128;
-inline constexpr uint32_t ARGS_BYTES = 256;
-inline constexpr uint32_t META_PAGE = sparse_dispatch_2d_layout::kEntryBytes;
-inline constexpr uint32_t SEM_WORDS = 16;  // per port core: 4 semaphore words, 16 B apart
+inline constexpr uint32_t CB_ARGS = 6, ARGS_KERNEL_BYTES = 128, ARGS_READER_OFF = 0,
+                          ARGS_SENDER_OFF = ARGS_KERNEL_BYTES;
+inline constexpr uint32_t ARGS_BYTES = 2 * ARGS_KERNEL_BYTES;
+// One counter per inbound stream and a ready word.
+inline constexpr uint32_t SEM_WORDS =
+    (sparse_dispatch_2d_layout::kStreamCount + 1) * sparse_dispatch_2d_layout::kSemaphoreStride / sizeof(uint32_t);
 
 struct StreamWiring {
     uint32_t on = 0;          // 0 off, 1 on
@@ -42,7 +44,7 @@ struct StreamWiring {
 // + / - along the other axis); streams[s] (0: continue, 1 / 2: turn + / -).
 struct PortWiring {
     uint32_t ring_mask = 0;
-    std::array<StreamWiring, 3> streams{};
+    std::array<StreamWiring, sparse_dispatch_2d_layout::kStreamCount> streams{};
 };
 PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d);
 
@@ -62,21 +64,5 @@ inline constexpr std::array<uint32_t, 3> kGroups = {2, 4, 8};
 // Default entries per fused write and counter increment. With a Blackhole arena
 // the factory may tune this limit. Each stream reserves one batch in CB_STAGE.
 inline constexpr uint32_t kManifestBatch = 16;
-
-// CB sizes in bytes on every port core.
-struct CbSizes {
-    uint32_t rows = 0, meta = 0, plan = 0, stage = 0, manifest = 0, args = ARGS_BYTES;
-    // In the block's arena: each CB at a 64 B aligned offset, the manifest at 0 (the same address on every port core of
-    // every chip, which the remote senders write at); arena_offsets() = {manifest, rows, meta, plan, stage, args}.
-    std::array<uint32_t, 6> arena_offsets() const {
-        const auto a = [](uint32_t v) { return (v + 63u) / 64u * 64u; };
-        const uint32_t o_rows = a(manifest), o_meta = o_rows + a(rows), o_plan = o_meta + a(meta),
-                       o_stage = o_plan + a(plan), o_args = o_stage + a(stage);
-        return {0u, o_rows, o_meta, o_plan, o_stage, o_args};
-    }
-    uint32_t arena_bytes() const { return arena_offsets()[5] + (args + 63u) / 64u * 64u; }
-};
-CbSizes cb_sizes(
-    uint32_t manifest_entries, uint32_t row_bytes, uint32_t plan_bytes, uint32_t group, uint32_t manifest_batch);
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

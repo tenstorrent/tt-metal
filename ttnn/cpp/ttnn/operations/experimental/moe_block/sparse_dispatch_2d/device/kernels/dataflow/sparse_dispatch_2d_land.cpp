@@ -31,8 +31,8 @@ void kernel_main() {
     for (uint32_t j = 0; j < worker_pages; j++) {
         page_order[j] = j;
         for (uint32_t part = 0; part < pieces; ++part) {
-            auto p = last_words(base + (j * pieces + part) * landing_stride);
-            for (uint32_t i = 0; i < 16; i += 4) {
+            auto* p = last_words(base + (j * pieces + part) * landing_stride);
+            for (uint32_t i = 0; i < kNocStreams * kStreamWords; i += kStreamWords) {
                 p[i] = kEmptyWord;
             }
         }
@@ -79,7 +79,7 @@ void kernel_main() {
     bool drained = false;
     for (;;) {
         if (!drained) {
-            noc_async_read(relay_counter(), get_semaphore(relay_read_sem), 4);
+            noc_async_read(relay_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
         }
         invalidate_l1_cache();
         for (uint32_t pos = 0; pos < pending;) {

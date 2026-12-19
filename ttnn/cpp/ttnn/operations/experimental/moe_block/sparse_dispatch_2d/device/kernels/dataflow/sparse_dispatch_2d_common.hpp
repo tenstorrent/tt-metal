@@ -30,8 +30,7 @@ constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names:
 constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
 constexpr uint32_t worker_x = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerX);
 constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerY);
-static_assert(
-    waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
+static_assert(waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
 
 constexpr uint32_t relay_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelaySem);
 constexpr uint32_t relay_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelayReadSem);
@@ -70,12 +69,19 @@ FORCE_INLINE uint32_t poll_counter() {
 // The final bytes are BFP8_b mantissas. The packer always encodes zero
 // magnitude with a clear sign, so 0x80 cannot occur in a complete packet.
 constexpr uint32_t kEmptyWord = 0x80808080u;
+constexpr uint32_t kNocStreams = 4;
+constexpr uint32_t kStreamBytes = 16;
+constexpr uint32_t kStreamWords = kStreamBytes / sizeof(uint32_t);
 FORCE_INLINE volatile tt_l1_ptr uint32_t* last_words(uint32_t src) {
-    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + wire - 64 + 12);
+    const uint32_t last_beat = src + wire - kNocStreams * kStreamBytes;
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(last_beat + kStreamBytes - sizeof(uint32_t));
 }
 FORCE_INLINE bool complete_piece(uint32_t src) {
+    // Keep the four polls explicit. The RISC-V compiler leaves a loop on this hot path.
+    static_assert(kNocStreams == 4);
     auto* p = last_words(src);
-    return p[0] != kEmptyWord && p[4] != kEmptyWord && p[8] != kEmptyWord && p[12] != kEmptyWord;
+    return p[0] != kEmptyWord && p[kStreamWords] != kEmptyWord && p[2 * kStreamWords] != kEmptyWord &&
+           p[3 * kStreamWords] != kEmptyWord;
 }
 
 // A port core of another chip only (one program for the mesh, common/chip_program.hpp): the reader's direction arg
@@ -98,8 +104,8 @@ constexpr uint32_t accessor_offset = XRING.size() + YRING.size();
 constexpr uint32_t END = lay::kEndBit;
 constexpr uint32_t SKIP = lay::kSkipBit;
 constexpr uint32_t META_WORDS = lay::kEntryWords;
-constexpr uint32_t SEM_STRIDE = 16;  // bytes between the semaphore words
-constexpr uint32_t READY_SEM = 3;    // the fence's ready word (after the three ring counters)
+constexpr uint32_t SEM_STRIDE = lay::kSemaphoreStride;  // bytes between the semaphore words
+constexpr uint32_t READY_SEM = lay::kStreamCount;       // the fence's ready word (after the three ring counters)
 
 constexpr uint32_t RW = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRouteWords);
 FORCE_INLINE uint32_t route_mask(const uint32_t* w, uint32_t t) {

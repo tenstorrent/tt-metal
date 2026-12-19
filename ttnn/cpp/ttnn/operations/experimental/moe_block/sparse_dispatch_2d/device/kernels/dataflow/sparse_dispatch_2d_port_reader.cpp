@@ -37,7 +37,7 @@ struct ReaderArgs {
     uint32_t plan_addr;
     uint32_t man_addr;  // this port core's manifest rings (the same address on every port core of every chip)
     uint32_t ring_offs;
-    uint32_t cnt_addr[3];
+    uint32_t cnt_addr[lay::kStreamCount];
     // Input bits 0..2 identify the straight, positive turn and negative turn streams.
     uint32_t ring_mask;
     uint32_t my_r;
@@ -53,7 +53,7 @@ FORCE_INLINE ReaderArgs reader_args(uint32_t man_addr) {
     const uint32_t words = moe_block_args::arg(reader_arg::kWords);
     r.man_addr = man_addr;
     r.ring_offs = moe_block_args::arg(reader_arg::kRingOffsets);
-    for (uint32_t k = 0; k < 3; ++k) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         r.cnt_addr[k] = words + k * SEM_STRIDE;
     }
     r.ring_mask = moe_block_args::arg(reader_arg::kRingMask);
@@ -69,8 +69,8 @@ FORCE_INLINE ReaderArgs reader_args(uint32_t man_addr) {
 FORCE_INLINE uint32_t entries_arrived(volatile tt_l1_ptr uint32_t* cnt) { return *cnt; }
 
 // whether every input in `mask` (bit k: ring k) has delivered END(phase) or later
-FORCE_INLINE bool inputs_reached(const int32_t (&end_in)[3], int32_t phase, uint32_t mask) {
-    for (uint32_t k = 0; k < 3; ++k) {
+FORCE_INLINE bool inputs_reached(const int32_t (&end_in)[lay::kStreamCount], int32_t phase, uint32_t mask) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         if (((mask >> k) & 1) && end_in[k] < phase) {
             return false;
         }
@@ -180,15 +180,15 @@ void read(const ReaderArgs& args) {
     noc_async_read_barrier();
     const uint32_t* words = reinterpret_cast<const uint32_t*>(plan_l1);
 
-    volatile tt_l1_ptr uint32_t* cnt[3];
-    volatile tt_l1_ptr uint32_t* ring[3];
-    for (uint32_t k = 0; k < 3; ++k) {
+    volatile tt_l1_ptr uint32_t* cnt[lay::kStreamCount];
+    volatile tt_l1_ptr uint32_t* ring[lay::kStreamCount];
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         cnt[k] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.cnt_addr[k]);
         ring[k] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             args.man_addr + lay::ring_offset(ring_offs, k) * lay::kEntryBytes);
     }
-    uint32_t ring_consumed[3] = {0, 0, 0};
-    int32_t end_in[3] = {-1, -1, -1};
+    uint32_t ring_consumed[lay::kStreamCount]{};
+    int32_t end_in[lay::kStreamCount] = {-1, -1, -1};
     int32_t end_out = 0;
 
     const OwnRows own{words, my_r, my_c, axis_x, plus, link};
@@ -204,7 +204,7 @@ void read(const ReaderArgs& args) {
         // All ports wait once per wave, including ports with no sends in it.
         if (own_t % relay::kWorkers == 0) {
             do {
-                noc_async_read(wave_counter(own_t / relay::kWorkers), get_semaphore(wave_read_sem), 4);
+                noc_async_read(wave_counter(own_t / relay::kWorkers), get_semaphore(wave_read_sem), sizeof(uint32_t));
                 noc_async_read_barrier();
                 invalidate_l1_cache();
             } while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(wave_read_sem)) < relay::kWorkers);
@@ -219,10 +219,10 @@ void read(const ReaderArgs& args) {
     while (true) {
         bool did = false;
         invalidate_l1_cache();
-        for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t i = 0; i < lay::kStreamCount; ++i) {
             const bool take_turns = end_out == turn;
-            const uint32_t k = take_turns ? (i == 2 ? 0 : i + 1) : i;
-            if (take_turns && i == 2 && did) {
+            const uint32_t k = take_turns ? (i == lay::kStreamCount - 1 ? lay::kStraight : i + 1) : i;
+            if (take_turns && i == lay::kStreamCount - 1 && did) {
                 break;
             }
             if (((ring_mask >> k) & 1) && ring_consumed[k] < entries_arrived(cnt[k])) {
@@ -235,15 +235,15 @@ void read(const ReaderArgs& args) {
                     batch.put(lay::kSlot.get(word0), word0, word1, false);
                 }
                 did = true;
-                if (k == 0 && end_out < turn && end_in[0] < end_out) {
+                if (k == lay::kStraight && end_out < turn && end_in[lay::kStraight] < end_out) {
                     break;
                 }
             }
         }
         // Missing inputs on line edges are already closed. An END is ordered after all
         // previously consumed rows in the same CB, even when it fills a partial group.
-        const bool ready = end_out == turn ? inputs_reached(end_in, peer_turn, ring_mask & 6)
-                                           : !(ring_mask & 1) || end_in[0] >= end_out;
+        const bool ready = end_out == turn ? inputs_reached(end_in, peer_turn, ring_mask & lay::kTurnMask)
+                                           : !(ring_mask & (1u << lay::kStraight)) || end_in[lay::kStraight] >= end_out;
         if (ready) {
             batch.put_end(++end_out);
             if (end_out == last) {
@@ -256,7 +256,7 @@ void read(const ReaderArgs& args) {
         }
     }
     batch.flush();
-    for (uint32_t k = 0; k < 3; ++k) {
+    for (uint32_t k = 0; k < lay::kStreamCount; ++k) {
         if (ring_consumed[k]) {
             noc_semaphore_inc(get_noc_addr(args.cnt_addr[k]), 0u - ring_consumed[k]);
         }

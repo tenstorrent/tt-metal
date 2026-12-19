@@ -318,11 +318,12 @@ ManifestLayout manifest_layout(uint32_t R, uint32_t C, bool wrap_x, bool wrap_y,
             }
         }
     }
-    const int64_t gmax = (static_cast<int64_t>(C) - 1) + (static_cast<int64_t>(R) - 1) - 1;
-    // A dispatch port closes the straight stream once per continuation on each of two legs.
-    // Preserve existing offsets unless an elongated mesh needs more marker capacity.
-    const int64_t straight = std::max<int64_t>(gmax + 4, 2 * (static_cast<int64_t>(std::max(R, C)) - 2));
-    const int64_t e0 = n0 * S + straight, e1 = n1 * S + gmax + 4, e2 = n2 * S + gmax + 4;
+    // The shared manifest reserves R + C + 1 marker slots per ring. On long lines,
+    // the straight stream needs an END per intermediate chip on both routing legs.
+    const int64_t markers = static_cast<int64_t>(R) + C + 1;
+    const int64_t intermediates = static_cast<int64_t>(std::max(R, C)) - 2;
+    const int64_t e0 = n0 * S + std::max(markers, 2 * intermediates);
+    const int64_t e1 = n1 * S + markers, e2 = n2 * S + markers;
     TT_FATAL(e0 + e1 < (1 << 16), "moe_block: manifest ring offsets are 16-bit entry counts ({} + {})", e0, e1);
     return ManifestLayout{
         .ring1_offset = static_cast<uint32_t>(e0),
