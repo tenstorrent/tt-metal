@@ -1,4 +1,4 @@
-Current item: Measure gate delivery on short expert panels | Started 2026-12-19T15:36:35Z | Next: Check both sampler regions before wider dense teachers | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Check short panel read sizes and routed precision compatibility | Started 2026-12-19T15:39:42Z | Next: Measure dense teacher accuracy and sampler regions | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1966,3 +1966,11 @@ In a separate GDP study, an agent's git apply --check under a scratch path retur
 - Bit 85 reuses scatter destination offsets across the four rows per token. Same packet order.
 
 Reviewed the generated kernels and integrated the nine synthetic source files with exact before and after manifest hashes. The scratch relative-path check remains unexecuted past its initial error. Offline 49 Blackhole objects, seven controls byte-identical. 1728 scanner interleavings, 8388608 products, 16777216 normalized outputs CPU exact. 454+8 checks passed. Start with all three single modes plus edge+query, all, and all with rolling adjustment, control on both ends.
+
+### Check short reads and routed precision
+
+1797694566 (.0414 h). Paired against hold-early and its repeat, flow-16 wins all 28 layers, sums to 29.620 ms, saving .601 ms (.076 ms paired 95% t half-width). Flow-8 saves .468, reuse .395 and both .364. Two and four lose .323 and .052 ms, one-sided changes lose at least 3.5 ms. Compare the winner against the low-plane path for end-to-end TTFT.
+
+1797694715 (.0028 h). Region 128 with penalties passed the exact steps, B4/8/16 47.66/249.71/366.26 µs vs compulsory reads 4.096/8.192/16.384 µs. Penalty-free timings decide the greedy default.
+
+Routed precision review .016 h estimated, .013 actual. Both variants already passed isolated L5/27/66 at B1/2/4/8/16. The six teachers have only seen other changes to date. The lead-stripe variant precludes this experiment, and is disabled here. Bit 1 splits the latent, 2 widens expert inputs, 4 adds scaled FP16 transport. Compare 7 then 3 with the same conversation flags, .04 h board each. This tests decode, leaving the prompt fixed.
