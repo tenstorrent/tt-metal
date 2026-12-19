@@ -403,8 +403,22 @@ Exact vs torch.topk on 7 cases, test_sampler_card PASS, test_draw PASS. LocalTop
 139 → 71 us. Traced step with the draw: 203.8 → **135.6 us** with grammar on, 182.7 → **114.7 us** with grammar off
 (it was 1648 us before this phase). Zones: stage 23.2 (includes the FPU wait), select 29.6, group reads 3.0, top-32
 14.6 us. That is less than expected: the RISC still spends about 40 cycles per 32-bit key word.
-**Merge v3** (opt-in `NEMOCHONK_SAMPLER_TOPK_WRITER=3`, `b6ad78b3eda`, job `topk3`) splits both scans between the
-merge core's BRISC and NCRISC. Expected LocalTopK about 71 → 49 us.
+**Merge v3** (`topk_writer3.cpp` + `topk_reader3.cpp`; default since `05676b6dfc5`, the lead's flip after job `topk3`
+at `b6ad78b3eda`) splits both scans between the merge core's BRISC and NCRISC. Expected LocalTopK about 71 → 49 us.
+Measured: exact vs torch.topk on 7 cases, test_sampler_card PASS, test_draw PASS. LocalTopK 76.8 → 62.5 us (program
+span 54.7 us). Traced step **119.9 us** with grammar on, **101.2 us** off. test_sampler_card also PASS at the RC
+defaults of that time (draw + writer 2). Zones: stage 23.1, select 20.1 / 18.9 (BRISC / NCRISC), top-32 10.0 / 9.2,
+reduce 13.3, read 11.5 us. All-gathers 10.0 + 6.7 us, candidates + draw 25.4 us.
+**Grammar fold** (opt-in `NEMOCHONK_SAMPLER_GMASK=fold`, `37f010b7177`, job `fold`). `FoldedMask` hands the packed
+mask to LocalTopK v3 (`TK_MASK`): the reader sets -inf at the 0 bits of each 8-tile batch in L1 before the FPU reduce,
+and the merge re-applies its groups' mask words to the rows it reads from DRAM. No GrammarMask program runs, and the
+logits stay unmasked. It falls back to GrammarMask off the per-shard v3 path (forced argmax, multi-step reduction, a pad
+before top-k) and with logprobs, whose logits would otherwise be unmasked. Expected about -20 us on grammar steps with
+llguidance-like masks.
+**One all-gather** (opt-in `NEMOCHONK_SAMPLER_AG=one`, `08c4ed5dbaf`, job `ag1`). LocalTopK v3 writes values and the
+uint16 index bits as one bf16 [32, 64] (`TK_PACKED`). TTSampling (`models/common/sampling/tt_sampling.py`, opt-in hook)
+calls `local_topk(packed=True)` only when the candidate stage consumes the result, and gathers once. cand.cpp reads
+tiles 2t / 2t+1 (`CAND_PACKED`). Expected about -6 us per step.
 
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in

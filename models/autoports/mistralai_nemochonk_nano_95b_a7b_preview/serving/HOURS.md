@@ -71,4 +71,8 @@ penalties note 0.3 h.
 | `ca5dfc8f90f` LocalTopK default (topk32 + draw2) | tt-metal | 19:56 | 19:57 | - | |
 | `e8ee3307138` zones + prof2 (broke the sampler build: compute zone without the profiler header) | tt-metal | 19:57 | 19:58 | - | job prof2 21:19: trisc build failure |
 | `9e5a92963ab` fix; `tools/check_kernels.py` (lead) | tt-metal | 21:22 | 21:24 | 0.3 h | job prof3 queued 21:23 |
-
+| `5e686129ef6` / `b22c27c4cd1` RC flips (lead): writer 2, draw | tt-metal | - | - | - | jobs topk2, draw2 |
+| `b6ad78b3eda` merge v3 (BRISC + NCRISC split) | tt-metal | - | - | 1 h | job topk3 00:28: PASS, step 135.6 → 119.9 us |
+| `05676b6dfc5` merge v3 default (lead) | tt-metal | 00:29 | 00:29 | - | smoke_sampling2 queued at it |
+| `37f010b7177` grammar fold, opt-in | tt-metal | 00:30 | 00:36 | 1 h | job fold queued 00:36 |
+| `08c4ed5dbaf` one all-gather, opt-in | tt-metal | 00:36 | 00:40 | 0.7 h | job ag1 queued 00:40 |
