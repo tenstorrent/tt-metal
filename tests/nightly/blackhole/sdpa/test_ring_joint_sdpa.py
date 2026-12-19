@@ -8675,6 +8675,11 @@ def test_ring_joint_attention_score_bound_interleave_pv(
             **case,
         )
         assert torch.equal(streamed, off)
+        for width in (1, 2):
+            for stream in (False, True):
+                kwargs = {"score_bound": bound, "interleave_pv": True, "stream_scores": stream, "pv_slice_width": width}
+                sliced, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=kwargs, **case)
+                assert torch.equal(sliced, off), kwargs
         with expect_error(RuntimeError, "interleave_pv needs score_bound"):
             run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"interleave_pv": True}, **case)
         with expect_error(RuntimeError, "stream_scores needs interleave_pv"):

@@ -494,6 +494,15 @@ constexpr bool kSdpaFixedMaxStream = kSdpaFixedMaxInterleave;
 constexpr bool kSdpaFixedMaxStream = false;
 #endif
 
+// SDPAProgramConfig::pv_slice_width (with interleave_pv): each ready P@V row group runs as column slices of this
+// many tiles, one after each Q@K^T score block of the next rows, so the math thread has P@V work while the pack
+// thread runs every block's exp. 0: whole row groups between Q@K^T rows.
+#ifdef SDPA_FIXED_MAX_PV_SLICE_W
+constexpr uint32_t kSdpaPvSliceW = kSdpaFixedMaxInterleave ? SDPA_FIXED_MAX_PV_SLICE_W : 0;
+#else
+constexpr uint32_t kSdpaPvSliceW = 0;
+#endif
+
 // Tile index `idx` past a CB's read pointer, wrapped at the end of its FIFO (unpack thread; others unchanged): a row
 // of a streamed score FIFO can lie past the FIFO end when older rows are still unread.
 ALWI uint32_t sdpa_cb_front_index_wrapped([[maybe_unused]] uint32_t cb, uint32_t idx) {
@@ -1311,6 +1320,68 @@ static void sdpa_inner_loop_step(
             fx_normalize_group(g);
         }
     };
+    // Sliced P@V (kSdpaPvSliceW): slice fx_slice_next of row group g, then (all slices done) its state update.
+    [[maybe_unused]] constexpr uint32_t fx_slice_w = kSdpaPvSliceW;
+    [[maybe_unused]] constexpr uint32_t fx_slices = fx_slice_w ? vDHt / fx_slice_w : 0;
+    [[maybe_unused]] uint32_t fx_slice_next = 0;
+    [[maybe_unused]] bool fx_pending = false;  // row group fx_next_group is ready and partly sliced
+    [[maybe_unused]] auto fx_pv_slice = [&](auto g) {
+        static_assert(fx_slice_w == 0 || vDHt % fx_slice_w == 0, "pv_slice_width must divide the head dim tiles");
+        if (fx_slice_next == 0) {
+            if (g == 0) {
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+            }
+            CircularBuffer(cb_qkt_im).wait_front((fx_stream ? 1 : g + 1) * fx_qktv_h * KT_stride);
+        }
+        if constexpr (fx_kv8) {
+            reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
+        }
+        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, fx_slice_w, fx_qktv_h, KT_stride);
+        configure_row_pack_width(fx_out_cb, fx_slice_w);
+        blocked_matmul_and_pack<false, vDHt, vDHt>(
+            cb_qkt_im,
+            cb_v_in,
+            fx_out_cb,
+            fx_stream ? 0 : g * fx_qktv_h * KT_stride,
+            fx_slice_next * fx_slice_w,
+            0,
+            fx_slice_next * fx_slice_w,
+            fx_slice_w,
+            fx_qktv_h,
+            active_Sk,
+            KT_stride,
+            /*skip_pack_configure=*/true);
+        ++fx_slice_next;
+    };
+    [[maybe_unused]] auto fx_pv_finish = [&](auto g) {
+        if constexpr (fx_kv8) {
+            reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
+        }
+        if (!is_first_iter) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+            sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
+        }
+        if constexpr (fx_stream) {
+            CircularBuffer(cb_qkt_im).pop_front(fx_qktv_h * KT_stride);
+        }
+        CircularBuffer(cur.sum).push_back(fx_qktv_h);
+        CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
+        if (is_last_iter && !fx_stream) {
+            fx_normalize_group(g);
+        }
+        fx_slice_next = 0;
+    };
+    // Completes the pending sliced row group (its remaining slices and state update).
+    [[maybe_unused]] auto fx_pv_complete_pending = [&]() {
+        while (fx_slice_next < fx_slices) {
+            fx_pv_slice(fx_next_group);
+        }
+        fx_pv_finish(fx_next_group);
+        ++fx_next_group;
+        fx_pending = false;
+    };
 
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
@@ -1391,7 +1462,17 @@ static void sdpa_inner_loop_step(
             if constexpr (fx_stream) {
                 CircularBuffer(cb_qkt_im).reserve_back(row_tiles);
             }
+            [[maybe_unused]] bool fx_resume_qk = false;  // a P@V slice ran since the Q@K^T matmul setup
             for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
+                if constexpr (fx_slice_w != 0) {
+                    if (fx_resume_qk) {
+                        if constexpr (fx_kv8) {
+                            reconfig_data_format(cb_kt_in, cb_q_in);  // srcA K, srcB Q
+                        }
+                        sdpa_pv_mm_setup(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+                        fx_resume_qk = false;
+                    }
+                }
                 if (stamp) {
                     blocked_matmul_and_pack<true, KT_stride, KT_stride>(
                         cb_q_in,
@@ -1419,6 +1500,15 @@ static void sdpa_inner_loop_step(
                         actual_sbw,
                         qkt_subblock_h,
                         in0_block_w);
+                    if constexpr (fx_slice_w != 0) {
+                        if (fx_pending) {
+                            fx_pv_slice(fx_next_group);
+                            if (fx_slice_next == fx_slices) {
+                                fx_pv_complete_pending();
+                            }
+                            fx_resume_qk = true;
+                        }
+                    }
                 }
                 kt_index_offset += actual_sbw;
             }
@@ -1495,8 +1585,19 @@ static void sdpa_inner_loop_step(
             if constexpr (kSdpaFixedMaxInterleave) {
                 if (fx_interleave) {
                     const uint32_t rows_done = (q_subblock + 1) * qkt_subblock_h;
-                    while (fx_next_group < fx_groups && (fx_next_group + 2) * fx_qktv_h <= rows_done) {
-                        fx_pv_group(fx_next_group++);
+                    if constexpr (fx_slice_w != 0) {
+                        // One row group pending at a time: a later one that is ready completes the pending one.
+                        while (fx_next_group + (fx_pending ? 1 : 0) < fx_groups &&
+                               (fx_next_group + (fx_pending ? 1 : 0) + 2) * fx_qktv_h <= rows_done) {
+                            if (fx_pending) {
+                                fx_pv_complete_pending();
+                            }
+                            fx_pending = true;
+                        }
+                    } else {
+                        while (fx_next_group < fx_groups && (fx_next_group + 2) * fx_qktv_h <= rows_done) {
+                            fx_pv_group(fx_next_group++);
+                        }
                     }
                 }
             }
@@ -1693,6 +1794,11 @@ static void sdpa_inner_loop_step(
     // Lightweight ring mask tiles are permanently fronted — no pop needed.
 
     if constexpr (fixed_max) {
+        if constexpr (fx_slice_w != 0) {
+            if (fx_pending) {
+                fx_pv_complete_pending();
+            }
+        }
         while (fx_next_group < fx_groups) {
             fx_pv_group(fx_next_group++);
         }

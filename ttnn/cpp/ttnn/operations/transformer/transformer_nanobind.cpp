@@ -43,7 +43,8 @@ void py_module(nb::module_& mod) {
                 std::optional<uint32_t>,
                 std::optional<float>,
                 bool,
-                bool>(),
+                bool,
+                uint32_t>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
             nb::arg("sub_core_grids") = nb::none(),
@@ -59,7 +60,8 @@ void py_module(nb::module_& mod) {
             nb::arg("ccl_row_sdpa_start_x") = nb::none(),
             nb::arg("score_bound") = nb::none(),
             nb::arg("interleave_pv") = false,
-            nb::arg("stream_scores") = false)
+            nb::arg("stream_scores") = false,
+            nb::arg("pv_slice_width") = 0)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -96,13 +98,21 @@ void py_module(nb::module_& mod) {
             Ring joint SDPA with interleave_pv only: keep a few row groups of the score block in L1 instead of the
             whole Q chunk, leaving room for larger Q / K chunks. Outputs are byte-identical.
             )doc")
+        .def_rw(
+            "pv_slice_width",
+            &SDPAProgramConfig::pv_slice_width,
+            R"doc(
+            Ring joint SDPA with interleave_pv only: run each ready softmax @ V row group as column slices of this
+            many tiles, one after each QK^T score block, so the matmuls overlap the exp more evenly. 0: whole row
+            groups. Outputs are byte-identical.
+            )doc")
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
                 "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
                 "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={}, interleave_pv={}, "
-                "stream_scores={})",
+                "stream_scores={}, pv_slice_width={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -117,7 +127,8 @@ void py_module(nb::module_& mod) {
                 config.ccl_row_sdpa_start_x,
                 config.score_bound,
                 config.interleave_pv,
-                config.stream_scores);
+                config.stream_scores,
+                config.pv_slice_width);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

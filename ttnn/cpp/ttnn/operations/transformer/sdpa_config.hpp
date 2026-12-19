@@ -56,6 +56,10 @@ struct SDPAProgramConfig {
     // chunk (each softmax @ V row group frees its rows), which leaves L1 for larger Q / K chunks, e.g. one Q chunk
     // per core. Byte-identical outputs.
     bool stream_scores = false;
+    // Ring joint SDPA with interleave_pv only: run each ready softmax @ V row group as column slices of this many
+    // tiles (dividing the head dim tiles), one after each QK^T score block, instead of whole between QK^T rows.
+    // 0 (default): whole row groups. Byte-identical outputs.
+    uint32_t pv_slice_width = 0;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

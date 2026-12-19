@@ -2556,6 +2556,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TT_FATAL(args.program_config->score_bound.has_value(), "interleave_pv needs score_bound");
         defines["SDPA_FIXED_MAX_IL"] = "1";
     }
+    if (args.program_config.has_value() && args.program_config->pv_slice_width) {
+        const uint32_t w = args.program_config->pv_slice_width;
+        TT_FATAL(args.program_config->interleave_pv, "pv_slice_width needs interleave_pv");
+        TT_FATAL(vDHt % w == 0, "pv_slice_width {} must divide the head dim tiles {}", w, vDHt);
+        defines["SDPA_FIXED_MAX_PV_SLICE_W"] = std::to_string(w);
+    }
     if (args.program_config.has_value() && args.program_config->stream_scores) {
         TT_FATAL(args.program_config->interleave_pv, "stream_scores needs interleave_pv");
         // Score FIFO rows: P@V of row group g is issued once the Q@K^T rows of group g + 1 are done and before the
@@ -2564,7 +2570,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         // keeps every row and row group contiguous in the FIFO.
         const uint32_t pv_rows = Sq_chunk_t % writer_out_row_group_h == 0 ? writer_out_row_group_h : out_out_subblock_h;
         const uint32_t unit = std::lcm(qk_out_subblock_h, pv_rows);
-        const uint32_t live_rows = 2 * pv_rows - std::gcd(qk_out_subblock_h, pv_rows) + qk_out_subblock_h;
+        // A sliced row group (pv_slice_width) stays pending through the next Q@K^T row: one row group more.
+        const uint32_t sliced_rows = args.program_config->pv_slice_width ? pv_rows : 0;
+        const uint32_t live_rows =
+            2 * pv_rows - std::gcd(qk_out_subblock_h, pv_rows) + qk_out_subblock_h + sliced_rows;
         const uint32_t fifo_rows = std::min<uint32_t>(Sq_chunk_t, tt::round_up(live_rows, unit));
         qk_tiles = fifo_rows * Sk_chunk_t;
         defines["SDPA_FIXED_MAX_STREAM"] = "1";
