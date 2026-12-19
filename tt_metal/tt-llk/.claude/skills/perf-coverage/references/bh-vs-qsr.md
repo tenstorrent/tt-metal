@@ -61,6 +61,14 @@ FLOAT_SWEEP = dict(
 )
 ```
 
+For a plain `QuasarSfpuVariant` list (or a callable over earlier axes that
+returns one), `**quasar_sfpu_variant_axes(VARIANTS)` from
+`helpers.param_config` yields the `formats` / `dest_acc` / `unpack_to_dest`
+axes with the same cases, and `select_quasar_sfpu_variant(VARIANTS, formats,
+dest_acc, unpack_to_dest)` maps them back inside the test. In a `flat_axes`
+tuple list, splice `*quasar_sfpu_variant_fields(variant)` over
+`QUASAR_SFPU_VARIANT_AXES`.
+
 Resolve `QuasarSfpuVariant` inside the test, not as a sweep axis. The kernel
 enumerator comes from `MATH_OP(mathop=mathop)`, never from a sweep axis.
 
