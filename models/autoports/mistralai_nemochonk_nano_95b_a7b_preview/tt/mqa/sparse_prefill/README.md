@@ -128,7 +128,28 @@ the pass count (stable_rows). Measured:
   keep = finite & sc32 >= tau32 (ties kept, counted against the golden's exactly-2048 topk). Host simulation of the
   algorithm vs torch on crafted rows: 0 mismatches. Device: sel32_t1 (unit), sel32_p1 (test_p0_buckets), then the
   whole-model TT vs TT measurement test_sel32_model.py (lead's decision rule: KL mean < ~1e-4 and top-1 > 99.5 %
-  past 2048 keeps bf16 selection, else SEL32 becomes the default).
+  past 2048 keeps bf16 selection, else SEL32 becomes the default). Judged by test_sel32_model's KL against the
+  default (lead, 07:2xZ), not by test_sel32's strict score check, which this FPU cannot meet (kept as is).
+- fp8idx is the default since 19de57a4792 (ovl_off / ovl_on 744cab80128: overlap vs the fp8 golden's selection on /
+  off 0.99340 / 0.98917, 0.98803 / 0.98068, 0.98436 / 0.97457, 0.97742 / 0.96298; REF8 stable gain on / off 0.99613 /
+  0.99477, 0.99225 / 0.99011, 0.99280 / 0.99002, 0.99809 / 0.99554; stable ms per layer on / off 10.9 / 6.5, 9.2 /
+  4.9, 11.6 / 7.4, 25.1 / 22.2). The fused qdq kernel (kernels/fp8_qdq.cpp, NEMOCHONK_MQA_FP8QDQ_FUSED) is the default
+  since 0c01be7c9ed: fp8qdq_t1 bit-exact, kI [1,1,8192,128] 1.70 -> 0.66 ms, qI fp32 [1,4,8192,128] 2.70 -> 1.35 ms.
+- The 0-overlap row (32768+1000, position 33173; test_lowov, lowov_t2 8a96eff3c32): closed as a tie artifact. Its 4
+  indexer head weights are all negative, so every score is <= 0 and 2633 keys tie at +0. The golden's torch.topk
+  picks 2048 of them arbitrarily; the bf16 dense path keeps all 2635 keys at 0 (ties kept; 2628 of the 2633). -0 >= +0
+  holds in bf16 and fp32 (ttnn.ge).
+- MEASURED TRAP, FPU matmul accumulation (sel32_dbg in sel32_t1 / sel32_t2): ttnn.matmul of e4m3-valued bf16
+  [64,128] x [128,2080] (exact products), HiFi4, fp32_dest_acc_en, fp32 output, is off the fp32 product sums by up to
+  1.6e-2 at |s| 52.6 (0.39 % exact); results lie on a 2^-10 / 2^-11 grid at |s| 5..16: the accumulation keeps about
+  2^-15 of the row's largest product. Identical with packer_l1_acc off and on, and with transpose_b or an explicit
+  transpose: no compute config makes an FPU matmul exact fp32. So scores32 is not exact (about 2^6 finer than bf16
+  scores). Any fp32-output matmul has it: KI32's K=3072 projection (ki32_t2: 16088 el / 1M still differ from the fp32
+  reference after the fp32 LN); decode with klnx is 12 el off over 17 rows, not exact as a54ebe13175's message says.
+  Emulations of device matmuls should assume it.
+- Host readback: small integers stored in an fp32 tensor are denormals and read back as 0 (to_torch flushes); the
+  kernel output is uint32. sel32_t2 (c5e9de9f237): the kernel still wrote no word (out = stale data of a freed
+  [R,1] fp32 tensor); sel32_t3 (2f3fbe9d77c) probes it.
 
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
