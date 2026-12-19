@@ -165,6 +165,11 @@ def logits_tensor(mesh, cfg: Gemma4Config = None):
     )
 
 
+# exact ties at the row max go to the lowest vocab id (vLLM's host greedy, torch.argmax, picks the first max): the
+# others of the tie are pushed 2^-20 below the max before ttnn.sampling, whose own order among equal values differs.
+# Without it a greedy request's tokens at an exact fp32 tie (~1 in 4500 tokens, logits from HiFi2 products) depend
+# on whether a logprobs or penalty request moved its batch to the host sampler.
+TIE_LOW = os.environ.get("GEMMA4_SAMPLER_TIE_LOW", "1") == "1"
 LM_SPLIT = os.environ.get("GEMMA4_LM_SPLIT", "1") == "1"  # top-64 scan split writer / compute pack thread
 
 
@@ -386,11 +391,20 @@ class Sampler:
         gv, gi = self.candidates(cand)
         mx = ttnn.max(gv, dim=-1, keepdim=True)
         rel = ttnn.subtract(gv, mx)
+        tmp = []
+        if TIE_LOW:
+            gif = ttnn.typecast(gi, ttnn.float32)  # ids < 2^24: exact
+            ids = ttnn.where(ttnn.eqz(rel), gif, 1.0e9)  # ids of the row max's ties, 1e9 elsewhere
+            low = ttnn.min(ids, dim=-1, keepdim=True)
+            nl = ttnn.ne(ids, low)  # 1 everywhere except at the lowest tied id
+            rel2 = ttnn.subtract(rel, ttnn.multiply(nl, 2.0**-20))
+            tmp = [gif, ids, low, nl, rel]
+            rel = rel2
         relb = ttnn.typecast(rel, ttnn.bfloat16)
         gi_rm = ttnn.to_layout(gi, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.manual_seed(seeds=self.seeds, user_ids=self.uids)
         tok = ttnn.sampling(relb, gi_rm, k=self.k, p=self.p, temp=self.t, output_tensor=out)
         ttnn.plus_one(self.seeds)
-        for t in (gv, gi, mx, rel, relb, gi_rm):
+        for t in [gv, gi, mx, rel, relb, gi_rm] + tmp:
             ttnn.deallocate(t)
         return tok
