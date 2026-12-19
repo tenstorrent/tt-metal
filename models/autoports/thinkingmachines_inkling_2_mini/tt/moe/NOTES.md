@@ -147,6 +147,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:15 | Compact decoder face reads and four-row folded gate diagnostics | 0.095 | 0.073 | Seven native variants built, all five control instruction streams and 92 common sigmoid and tanh operations matched. Host emulation verified 1,797,120 pairs of 32-bit activation words. |
 | 03:21 | Direct compact row publication and contiguous W2 projections | 0.065 | 0.056 | All six native builds passed, five control streams matched. Host checks simulated 3,264 wave handoffs and all trimmed ring rotations. |
 | 03:24 | Fetch gate and up weights from both NoCs on each active worker | 0.060 | 0.043 | Five native variants passed. The five disabled streams matched. Simulation exercised 2,304 interleavings across all worker roles, trimmed tails, grouped and individual down reads. |
+| 03:27 | Record PACK subtotals in the folded prefill diagnostic | 0.035 | 0.024 | Host timing layout passed at 116 waves. Native builds covered ordinary and paired down stages and all disabled instructions matched. |
 
 ### Device results on 8f3296e606b
 
@@ -935,3 +936,7 @@ FOLD_SLOT expands all nine W2 tiles of a compact expert at once. Reserve 12 page
 FOLD_BOTH alternates the ownership of four consecutive K tiles between local data movers. Each burst carries both gate and up tiles for those K indices. The first owner changes with worker parity, distributing the initial requests over all eight DRAM banks. One 72-page rotation on CB48 from NCRISC precedes its ordered W2 stream. BRISC uses the existing 16-page CB51. FOLD_BLEND keeps rows 0 through 2 on BRISC alone and uses alternating owners for the remaining rows.
 
 At eight active slots the three writer rows issued 7.96 MB on BRISC against 23.89 MB on NCRISC. Shared reads change this to 10.62 and 21.23 MB, while blended reads change it to 14.60 and 17.25 MB. The DRAM floor is unchanged at 62.2 µs. The target is a 3–6 µs improvement per full wave on the first-arrival imbalance. No new addresses or buffers are needed. Probe timing includes the last arrival of both streams.
+
+### Folded stage timing
+
+The optional `--fold-clocks` argument measures PACK time in input conversion, W13 issue, capture and balanced reduction, destination restore, activation, W2 setup, issue, capture and scatter. It reuses the 11 counters at offset 720 in the existing per-worker record page, beyond the 696 W13 samples beginning at word 16. The direct fast launch stays uninstrumented. The reported values include time waiting for UNPACK, MATH and the data movers. Three additional counter updates per W2 product at 20 cycles each would add 0.094 ms to the profiled 2048-row visit.

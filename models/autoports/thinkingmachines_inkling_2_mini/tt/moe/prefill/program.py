@@ -49,6 +49,7 @@ def program(
     rows,
     *,
     records=None,
+    fold_clocks=False,
     exact=False,
     low_x=None,
     low_a=False,
@@ -351,6 +352,10 @@ def program(
     times = records is not None and tuple(records.shape) == (blocks + len(coords), 32, 32)
     if "I" in experiment and not times:
         raise ValueError("The PACK timing option requires a record tile for each worker")
+    if fold_clocks:
+        if not (times and fold and team):
+            raise ValueError("Folded stage clocks require per-worker records on folded teams")
+        flags.append(("INK_MOE_PHASES", "1"))
     if times:
         flags.append(("INK_MOE_TIMES", "1"))
     compute = fp32_compute_config(
@@ -459,6 +464,7 @@ def launch(
     rows,
     *,
     records=None,
+    fold_clocks=False,
     exact=False,
     low_x=None,
     low_a=False,
@@ -544,6 +550,7 @@ def launch(
         out,
         rows,
         records=records,
+        fold_clocks=fold_clocks,
         exact=exact or bool(fast) or planes == 8,
         planes=planes,
         fine_a=fine_a,

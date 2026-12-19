@@ -132,7 +132,7 @@ def report(profile, dual):
     )
 
 
-def resident_times(profile, experiment=""):
+def resident_times(profile, experiment="", fold_clocks=False):
     workers = profile.shape[1]
     raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
     sizes = raw[:, :, 6]
@@ -165,6 +165,27 @@ def resident_times(profile, experiment=""):
     if waves > ahead:
         writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1])[mask[:, :, 1:]].median()
         writer["wait issued"] = (activated[:, :, :-ahead] - inputs[:, :, ahead:])[mask[:, :, ahead:]].median()
+    if fold_clocks:
+        names = (
+            "input",
+            "restore",
+            "finish",
+            "W13 launch",
+            "W13 capture+reduce",
+            "W2 setup",
+            "W2 launch",
+            "W2 capture",
+            "W2 reduce",
+            "close",
+        )
+        clocks = raw[:, :, 721:731].float() / 1350
+
+        def measured(values):
+            return {name: round(float(values[:, i].median()), 2) for i, name in enumerate(names)}
+
+        ranks = torch.arange(4)
+        print("folded PACK median us", measured(clocks.flatten(0, 1)), flush=True)
+        print("folded PACK tail us", measured(clocks[ranks, clocks.sum(-1).argmax(1)]), flush=True)
     if "I" in experiment:
         names = [
             "tilize",
@@ -249,6 +270,7 @@ def check(
     group=False,
     fold_schedules=("triples",),
     w2_modes=(0,),
+    fold_clocks=False,
     router_copies=(0,),
     router_short=False,
     router_block=False,
@@ -506,6 +528,7 @@ def check(
                     fold_publish=fold_publish,
                     fold_coop=fold_coop,
                     fold_w2=fold_w2,
+                    fold_clocks=fold_clocks,
                     router_copies=copies,
                     router_short=router_short,
                     router_block=router_block,
@@ -515,7 +538,7 @@ def check(
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -workers:], experiment)
+                    resident_times(routes[:, -workers:], experiment, fold_clocks)
                 else:
                     report(routes[:, -workers:], dual)
                 routes = routes[:, :-workers]
@@ -602,6 +625,7 @@ def main():
     ap.add_argument("--router-block", action="store_true")
     ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument("--fold-clocks", action="store_true")
     ap.add_argument("--fold-w2", type=int, choices=(0, 1, 2), nargs="+", default=(0,))
     ap.add_argument(
         "--fold-schedules",
@@ -733,6 +757,7 @@ def main():
                 args.group,
                 args.fold_schedules or ("triples",),
                 args.fold_w2,
+                args.fold_clocks,
                 args.router_copies,
                 args.router_short,
                 args.router_block,

@@ -122,7 +122,9 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
             fold::product<false, 8, 2, 1>(input + k * 2048, code, k * 2, 0);
         }
 #endif
+        lap<4>();
         fold::gate_ready(code, first);
+        lap<5>();
         first += step;
     } while (first < n);
 #ifdef INK_MOE_FOLD_COOP
@@ -158,6 +160,7 @@ inline void folded_down(
     reconfig_data_format<SrcOrder::Reverse>(60, 48);
     matmul_block_init<true>(60, 48, 0, 2, 1, 3);
 #endif
+    lap<6>();
     bool load = true;
     for (unsigned g = 0; g < count; g += 4) {
 #ifndef INK_MOE_FOLD_LOCAL
@@ -179,7 +182,9 @@ inline void folded_down(
                 tile_regs_acquire();
                 ckernel::paired_down();
                 activation.pop_front(18);
+                lap<7>();
                 paired_capture();
+                lap<8>();
 #ifdef TRISC_PACK
                 auto* dest = reinterpret_cast<float*>(out.get_write_ptr() << 4);
                 for (unsigned j = 0; j < 2 && first + 3 * j < n; ++j) {
@@ -194,6 +199,7 @@ inline void folded_down(
                     }
                 }
 #endif
+                lap<9>();
             }
 #else
 #ifdef INK_MOE_QUADS
@@ -230,7 +236,9 @@ inline void folded_down(
                     fold::product<false, 3, 2, 48>(input + (j * 9 + k) * 2048, code, 2 * k, 0);
                 }
 #endif
+                lap<7>();
                 [[maybe_unused]] const unsigned src = fold::capture<2>();
+                lap<8>();
 #ifdef TRISC_PACK
                 auto* dest = reinterpret_cast<float*>(out.get_write_ptr() << 4);
                 const auto* values = reinterpret_cast<const float*>(src);
@@ -258,6 +266,7 @@ inline void folded_down(
 #ifndef INK_MOE_FOLD_STREAM
                 DataflowBuffer(fold::products).pop_front(2);
 #endif
+                lap<9>();
             }
 #ifdef INK_MOE_QUADS
             if (full) {
@@ -281,6 +290,7 @@ inline void folded_down(
 #endif
     factors.pop_front(1);
     meta.pop_front(compact_pages);
+    lap<10>();
     out.push_back(output_pages);
 }
 }  // namespace ink::moe::prefill::resident
