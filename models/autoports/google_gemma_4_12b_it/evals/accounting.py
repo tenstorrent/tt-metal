@@ -17,6 +17,7 @@ STAT = re.compile(
 )
 TS = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d)")
 ADP = re.compile(r"\[gemma4-adapter\] (?:final )?host_sampled_steps=(\d+) total_steps=(\d+) prefill_rows=(\d+)")
+PF = re.compile(r"prefill_calls=(\d+) prefill_multi=(\d+) prefill_tokens=(\d+) prefill_s=([\d.]+)")
 
 
 def metrics(path):
@@ -39,7 +40,7 @@ def main():
     a = ap.parse_args()
     t0 = dt.datetime.fromisoformat(a.start.rstrip("Z"))
     t1 = dt.datetime.fromisoformat(a.end.rstrip("Z"))
-    stats, steps = [], []
+    stats, steps, pfs = [], [], []
     last_ts = None
     for line in open(a.log, errors="replace"):
         m = TS.search(line)
@@ -51,6 +52,9 @@ def main():
         p = ADP.search(line)
         if p and last_ts and t0 <= last_ts <= t1 + dt.timedelta(seconds=90):
             steps.append(tuple(int(v) for v in p.groups()))
+            q = PF.search(line)
+            if q:
+                pfs.append((int(q.group(1)), int(q.group(2)), int(q.group(3)), float(q.group(4))))
     wall = (t1 - t0).total_seconds()
     print(f"window {a.start} .. {a.end}: wall {wall:.0f} s ({wall / 3600:.2f} h), {len(stats)} stats lines")
     if stats:
@@ -71,6 +75,12 @@ def main():
         h1, s1, r1 = steps[-1]
         ds = s1 - s0
         print(f"  decode steps {ds} (adapter counters), host-sampled {h1 - h0} ({100 * (h1 - h0) / max(1, ds):.2f}%)")
+    if len(pfs) >= 2:
+        c, m, t, sec = (pfs[-1][i] - pfs[0][i] for i in range(4))
+        print(
+            f"  prefill: {c} calls ({m} with > 1 row), {t} tokens computed, {sec:.0f} s host wall = {100 * sec / wall:.1f}% "
+            f"of the window ({1e3 * sec / max(1, c):.1f} ms per call, {t / max(1, c):.0f} tokens per call)"
+        )
     if a.pre and a.post:
         m0, m1 = metrics(a.pre), metrics(a.post)
         d = {k: m1.get(k, 0) - m0.get(k, 0) for k in m1}

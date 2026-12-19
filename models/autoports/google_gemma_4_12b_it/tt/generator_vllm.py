@@ -107,6 +107,10 @@ class Gemma4ForCausalLM:
         obj.steps = 0
         obj.host_steps = 0
         obj.prefill_rows = 0
+        obj.prefill_calls = 0  # served-speed accounting (evals/accounting.py): calls, multi-row calls, tokens, host s
+        obj.prefill_multi = 0
+        obj.prefill_tokens = 0
+        obj.prefill_s = 0.0
         obj._last_report = time.time()
         return obj
 
@@ -228,7 +232,11 @@ class Gemma4ForCausalLM:
     def _report(self):
         if time.time() - self._last_report > 60:
             self._last_report = time.time()
-            _log(f"host_sampled_steps={self.host_steps} total_steps={self.steps} prefill_rows={self.prefill_rows}")
+            _log(
+                f"host_sampled_steps={self.host_steps} total_steps={self.steps} prefill_rows={self.prefill_rows} "
+                f"prefill_calls={self.prefill_calls} prefill_multi={self.prefill_multi} "
+                f"prefill_tokens={self.prefill_tokens} prefill_s={self.prefill_s:.1f}"
+            )
 
     # ------------------------------------------------------------------ warmup / traces
     def _use_bucket_l1(self, B):
@@ -352,7 +360,14 @@ class Gemma4ForCausalLM:
         Bb = self._bucket_of(B)
         if Bb not in self.traces:
             raise RuntimeError("prefill before decode warmup")
+        t_pf = time.perf_counter()
         hh = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache, host=True)  # torch [B, 3840]
+        # host wall of the prefill rows (synchronous: their last hidden rows are read back; includes waiting for a
+        # decode step still in flight when the call starts)
+        self.prefill_s += time.perf_counter() - t_pf
+        self.prefill_calls += 1
+        self.prefill_multi += int(B > 1)
+        self.prefill_tokens += sum(e - s for s, e in zip(starts, ends))
         self.prefill_rows += B
         bk = self.dec.bucket(Bb)
         par = len(self.dec.layer_ids) % 2
