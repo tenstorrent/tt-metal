@@ -10,6 +10,7 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
+PACK_SFPU_API(3)
 namespace ckernel {
 /**
  * Controls whether the fast approximate exponential clamps very negative inputs.
@@ -141,8 +142,10 @@ ALWI void exp_tile(
 template <
     bool approx = false,
     uint32_t scale = 0x3F800000,
-    InputClamping input_clamping = InputClamping::ClampToNegative, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+    InputClamping input_clamping = InputClamping::ClampToNegative,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp_packthread_tile_init() {
+    PACK_SFPU_CONTEXT();
     PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(
         sfpu::exp_init<approx, scale, (input_clamping == InputClamping::ClampToNegative), is_fp32_dest_acc_en>));
 }
