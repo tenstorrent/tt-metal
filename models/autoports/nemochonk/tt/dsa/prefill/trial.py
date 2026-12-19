@@ -100,6 +100,8 @@ def main():
         "dual_ring",
         "relay_ring",
         "peer_signals",
+        "twin_score",
+        "twin_pack",
         "quick_pull",
         "short_packet",
         "pack_blend",

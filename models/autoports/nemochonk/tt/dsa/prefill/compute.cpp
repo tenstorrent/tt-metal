@@ -386,6 +386,45 @@ ALWI void pack_mask_pair() {
 }
 #endif
 
+#ifdef NEMO_TWIN_SCORE
+}  // namespace pf
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && defined(NEMO_TWIN_PACK))
+#include "twin.hpp"
+#endif
+namespace pf {
+
+#ifdef NEMO_TWIN_PACK
+// Transfer SFPU ownership only at the edges of the masked tiled
+// interval. Acquiring both empty packets retires all old payloads
+// without changing the next half, pack program or LOGITS credits.
+ALWI void score_owner_fence() {
+    static_assert(DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
+    for (uint32_t i = 0; i < 2; ++i) {
+        tile_regs_acquire();
+        tile_regs_commit();
+        tile_regs_wait();
+        tile_regs_release();
+    }
+}
+
+// The gate includes CFG, SYNC and SFPU. PACK must use its own half
+// and must not begin packing before both score vectors are complete.
+ALWI void twin_pack() {
+    tile_regs_commit();
+#ifdef TRISC_PACK
+    TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
+    SFPU_UNARY_INIT(unused);
+    _llk_math_eltwise_unary_sfpu_params_(twin::scores, 0, VectorMode::RC_custom);
+    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+#endif
+    pack_tile(0, LOGITS);
+    pack_tile(1, LOGITS);
+    tile_regs_release();
+}
+#endif
+#endif
+
 ALWI void score_pages(uint32_t source) {
     for (uint32_t tile = 0; tile < 2; ++tile) {
         cb_wait_front(source, 4);
@@ -587,6 +626,11 @@ ALWI void rank_scores(
             // All following pairs have exactly the same full-tile
             // BF16 sources and the same two-face FP32 destination.
             if (k < shared_lo + 64) {
+#ifdef NEMO_TWIN_PACK
+                if (masked) {
+                    score_owner_fence();
+                }
+#endif
                 reconfig_data_format(source, IQ);
                 pack_reconfig_data_format<true>(LOGITS);
             }
@@ -599,8 +643,28 @@ ALWI void rank_scores(
             matmul_init(IQ, source, 1);
             score_pages(source);
             copy_init(WEIGHTS);
+#ifdef NEMO_TWIN_SCORE
+            if (masked) {
+                static_assert(key_filter::DELAY % 64 == 0);
+                copy_tile(key_filter::FIRST, 0, 2);
+#ifdef NEMO_TWIN_PACK
+                twin_pack();
+                if (k + 128 > shared_hi) {
+                    score_owner_fence();
+                }
+#else
+                binop_with_scalar_tile_init();
+                MATH((_llk_math_eltwise_unary_sfpu_params_(twin::scores, 0, VectorMode::RC_custom)));
+                pack_result<LOGITS, 2>();
+#endif
+                cb_push_back(LOGITS, 2);
+                cb_push_back(SECOND_LOGITS, 2);
+                k += 32;
+                continue;
+            }
+#endif
             copy_tile(WEIGHTS, 0, 2);
-#ifdef KEY_MASKS
+#if defined(KEY_MASKS) && !defined(NEMO_TWIN_SCORE)
             // Threshold updates are on even page boundaries, including
             // the pilot offset and the lag after each cutoff.
             static_assert(key_filter::DELAY % 64 == 0);
@@ -619,7 +683,7 @@ ALWI void rank_scores(
             }
 #endif
             binop_with_scalar_tile_init();
-#ifdef KEY_MASKS
+#if defined(KEY_MASKS) && !defined(NEMO_TWIN_SCORE)
             if (masked) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom)));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom)));
@@ -687,11 +751,15 @@ ALWI void rank_scores(
         }
         Left::restore();
         copy_init(WEIGHTS);
+#ifdef NEMO_TWIN_SCORE
+        copy_tile(masked ? key_filter::FIRST : WEIGHTS, 0, 1);
+#else
         copy_tile(WEIGHTS, 0, 1);
 #ifdef KEY_MASKS
         if (masked) {
             copy_tile(key_filter::FIRST, 0, 2);
         }
+#endif
 #endif
         binop_with_scalar_tile_init();
 #ifdef BLEND_AND_SCREEN
@@ -702,7 +770,11 @@ ALWI void rank_scores(
 #endif
 #ifdef KEY_MASKS
             if (masked) {
+#ifdef NEMO_TWIN_SCORE
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32, true>, 0, VectorMode::RC_custom)));
+#else
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 0, VectorMode::RC_custom)));
+#endif
             } else
 #endif
             {

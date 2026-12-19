@@ -212,6 +212,8 @@ def run(
     dual_ring,
     relay_ring,
     peer_signals,
+    twin_score,
+    twin_pack,
     quick_pull,
     short_packet,
     pack_blend,
@@ -480,6 +482,8 @@ def run(
         dual_ring=dual_ring,
         relay_ring=relay_ring,
         peer_signals=peer_signals,
+        twin_score=twin_score,
+        twin_pack=twin_pack,
         quick_pull=quick_pull,
         short_packet=short_packet,
         pack_blend=pack_blend,
@@ -748,6 +752,8 @@ def run(
                     "hit_path": False,
                     "pack_blend": False,
                     "fold_mask": False,
+                    "twin_score": False,
+                    "twin_pack": False,
                     "team_refine": False,
                     "lane_cutoff": False,
                     "rank_window": False,
@@ -1052,6 +1058,8 @@ def check_case(mesh, args, ckpt, path):
                 a.dual_ring,
                 a.relay_ring,
                 a.peer_signals,
+                a.twin_score,
+                a.twin_pack,
                 a.quick_pull,
                 a.short_packet,
                 a.pack_blend,
@@ -1184,6 +1192,8 @@ def main():
     parser.add_argument("--dual-ring", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--peer-signals", action="store_true")
+    parser.add_argument("--twin-score", action="store_true")
+    parser.add_argument("--twin-pack", action="store_true")
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--pack-blend", action="store_true")

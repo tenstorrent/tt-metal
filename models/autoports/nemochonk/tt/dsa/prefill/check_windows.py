@@ -124,6 +124,8 @@ def check(mesh, ckpt, args):
             pair.stage.dual_ring = False
             pair.stage.relay_ring = False
             pair.stage.peer_signals = False
+            pair.stage.twin_score = False
+            pair.stage.twin_pack = False
             pair.stage.quick_pull = False
             pair.stage.short_packet = False
             pair.stage.pack_blend = False

@@ -2208,3 +2208,50 @@ ordered ID, output and cache check before comparing timings. No
 retained DST, relay prefetch or alternative metadata layout is used.
 Estimated integration and verification 0.30–0.45 agent h, actual
 0.09 h (06:10–06:15 UTC) reusing the resident and relay harnesses.
+
+### One SFPU traversal per score pair
+
+Use the same real replay as paired masks with `--short-packet`
+and either `--twin-score` (MATH) or `--twin-pack` (PACK).
+`--quick-pull` is independent. Use the identical flags in trial
+before check_windows. The resident probe supports `--twin-score`
+and `--twin-pack` on their own. Require both resident lengths on
+all four ranks, including ownership transitions for PACK, before
+running the corresponding integrated job.
+
+Each active reader has finished the pilot before publishing its
+initial threshold. The original IQ and mix remain live until
+rescoring. Each half copies its four rows of all four repeated
+coefficients to the left faces of its threshold tile, moving the
+conservative threshold and mask basis to the right. Base tile and
+queue epochs are unchanged. The two halves use disjoint addresses.
+A masked single and pair now copy one metadata tile. For a pair,
+load each weight once for both columns on both pages, then execute
+the original ReLU, MUL and three ordered MADs independently. The
+masks still consume the unrounded scores.
+
+Only complete aligned masked pairs delegate SFPU to PACK. Two empty
+acquire/commit/wait/release sequences at each ownership change
+force retirement of all old packets with two half-credits and leave
+the destination half unchanged. No metadata survives PACK. The
+MATH_PACK gate covers all pipelines, and a WAIT_SFPU precedes packing.
+Single rows, pilot, short scans, mask-disabled windows and the
+subsequent attention retain MATH ownership.
+
+Synthetic Blackhole assembly expanded to 228 SFPU and cursor
+instructions/page vs 272 original and 244 folded. The new schedule
+avoids all 32 adjacent SWAP-to-dependent-product pairs of the folded
+path. At 4160 pages and 1.35 GHz the 256-cycle HiFi4 floor is
+1.54 µs/query, and overlapping that amount at the mean 2509 shared
+pages/window gives a raw 7.80 s cold ceiling before issue stalls.
+Saving another 44 instruction slots/page alone would give 1.34 s
+at one cycle each. These ceilings overlap and are not additive.
+
+Symbolic playback of generated SFPU assembly including replay found
+identical ordered operation trees on all 24 score and mask vectors
+for each of MATH, PACK and resident transition cases. The metadata
+mock exercised 217728 half sends with 4032 published tiles. The
+host credit model checked 12907 schedules and 21236 owner changes
+with each starting half. Descriptor tests compared 864 rank programs,
+rejected six invalid flag combinations and constructed 108 rolling
+plans. CPU work through these probes totals 0.42 agent hours.

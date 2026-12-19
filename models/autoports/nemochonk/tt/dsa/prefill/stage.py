@@ -110,6 +110,8 @@ class DSA:
     dual_ring = False
     relay_ring = False
     peer_signals = False
+    twin_score = False
+    twin_pack = False
     quick_pull = False
     short_packet = False
     pack_blend = False
@@ -324,6 +326,8 @@ class DSA:
                     dual_ring=self.dual_ring,
                     relay_ring=self.relay_ring,
                     peer_signals=self.peer_signals,
+                    twin_score=self.twin_score,
+                    twin_pack=self.twin_pack,
                     quick_pull=self.quick_pull,
                     short_packet=self.short_packet,
                     pack_blend=self.pack_blend,

@@ -167,6 +167,8 @@ def bind(
     dual_ring=False,
     relay_ring=False,
     peer_signals=False,
+    twin_score=False,
+    twin_pack=False,
     quick_pull=False,
     short_packet=False,
     pack_blend=False,
@@ -265,6 +267,12 @@ def bind(
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (paired or retained_pairs or relay_pilot or share_startup or sfpu_keys)
+    if twin_pack:
+        twin_score = True
+    if twin_score:
+        assert not (pack_blend or fold_mask)
+        assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
+        assert not (preload_scores or sfpu_keys)
     if quick_pull or short_packet:
         assert mask_pairs and peer_signals and lookahead and prefetch_index
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
@@ -1109,6 +1117,10 @@ def bind(
                 assert overlay.mixed_args == list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
                 defines.append(("DSA_OUT_ARGS", str(len(ct))))
                 compile_args = [*ct, *overlay.wide_args]
+        if twin_score and name in ("read.cpp", "write.cpp", "compute.cpp"):
+            defines.append(("NEMO_TWIN_SCORE", "1"))
+        if twin_pack and name == "compute.cpp":
+            defines.append(("NEMO_TWIN_PACK", "1"))
         if quick_pull and name == "read.cpp":
             defines.append(("NEMO_QUICK_PULL", "1"))
         if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):
