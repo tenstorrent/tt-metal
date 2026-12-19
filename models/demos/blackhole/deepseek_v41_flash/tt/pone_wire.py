@@ -2099,6 +2099,10 @@ class PoneBackend:
         m = self.m
         built = [int(L) for L in self.p.runtime.layer_ids]
         part_b = [L for L in built if L in set(part_layers()["B"])] if self.decoder else []
+        # DSV41_PFINT_HIT_NOB_SUFFIX (comma list, default empty): hit requests with these suffixes restore part A only, as a served hit
+        # whose APC record has no part B: its zone then starts at n - R, not at h, and its chunk replays the key with the decoder layers'
+        # windows masked, which the part-B junk requests never capture
+        nob = {int(v) for v in os.environ.get("DSV41_PFINT_HIT_NOB_SUFFIX", "").split(",") if v.strip()}
         mib0 = self._trace_mib()
         ran = 0
         for k, (h, n) in enumerate(hits):
@@ -2128,7 +2132,7 @@ class PoneBackend:
                 )
             self.seed_history(user, ids, h)
             self.carry_restored(user, "A", h, self._part_a())
-            if part_b:
+            if part_b and (n - h) not in nob:
                 self.carry_restored(user, "B", h, part_b)  # (a lane hit's zone starts at h: zone_flag needs carry_from)
             self._warm_pieces(user, ids, h, n, k % 2 == 1, halos)
             self.first([user], False)
