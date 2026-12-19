@@ -14684,6 +14684,41 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.93 The sparse multicast's late start: one kernel group where the groups split into several rectangles (SPM10, 2026-12-19)
+
+Branch `tcheda/automatmul-spm10c` (on head 4b59d084872). Tools: `scratchpad/spm10/tools/zfw.py` (per RISC: firmware and
+kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.sh`.
+- **Measurement (Galaxy 297309 and 295762 zones).** Every sparse multicast plan with several groups a row (s 4, 3 groups a
+  row: sp3_small_b 2:8:4:1:1, sp2_l1ws 4:8:8:1:1, sp3_small_t16 2:8:2:1:1, sp3_b512 4:11:1:1:1) started its kernels 2.4-2.6
+  k cycles later than the other 14 plans captured (BRISC kernel start 3.3-4.3 k vs 0.7-1.9 k); the kernel spans themselves
+  were equal (t16 2:8:2:1:1 vs 2:8:2:1:0: 9.4 k vs 9.6 k). Per core: the sender columns entered the firmware at 0-1.8 k,
+  the receivers at 1.9-3.5 k. These were int-j's small-cell losses (§2.91: sp3_small_b / glx_small 1.09, t16 2:8:2:1:1
+  1.18).
+- **Mechanism.** tt-metal sends each kernel group's binaries once per core range of the group (tt_metal/impl/program/
+  dispatch.cpp, ProgramBinaryCommandGenerator: one transfer per (kernel group, core range), every binary of the group).
+  The sparse program's receivers ran their own kernel (amm_sp_in0r.cpp), so the senders and the receivers were two kernel
+  groups; with several groups a row each is 3 rectangles (hw::rects_crs), 6 range transfers of the whole group's
+  binaries instead of 2.
+- **Fix (kernel + program, no price change).** Where the senders' or the receivers' cores span more than one rectangle, the
+  receivers run the in0 sender kernel (mm2d_in0_sender.cpp, define AMM_SP_ROLE; runtime arg 9 the role): amm_sp_in0r.cpp's
+  logic unchanged, on the sender's compile-time args (block tiles ct 6, blocks ct 12, semaphores ct 15 / 16, the mask
+  accessor at AMM_SP_ACC_OFF), runtime args 2 / 3 its group's sender, 7 / 8 the mask and the group. One kernel group. The
+  launch check reads the role (guard program_mcasts: a receiver is no multicast source; K18: receivers grouped by runtime
+  args 2 / 3). With one rectangle each (one group a row, every pick the planner makes today) the program is the head's,
+  bit for bit (sparse audit: 0 / 78 diffs). Debug hook SP_SPLIT_IN0=1: the split program (A / B).
+- **Device (Galaxy 297590, bh-glx-110-a09u02, tree 01dafd44fc1 = the role on every multicast plan).** Kernel start back to
+  0.8-1.7 k (t16 role / split 1.69 k / 4.22 k, b512 1.75 k / 4.26 k). ABBA role / split, same forced plan: sp3_small_t16
+  2:8:2:1:1 6.87 / 8.11 us (0.847), sp3_small_b 2:8:4:1:1 8.37 / 9.10 (0.919), sp2_l1ws 4:8:8:1:1 0.959, sp3_b512
+  4:11:1:1:1 0.964, kol_idx_gu 8:6:2:1:1 0.978; one rectangle each (the head's picks): sp2_dsh 1.000, sp2_glx_dsh 0.997,
+  g4_dn_d 0.993, sp2_th8_a 0.988, q36_dn_d8 1.008 (82.95 vs 82.06 / 82.50, every window): hence the role only where the
+  groups split. Race 100 k producer calls, both consumer NoCs, comparator check, plain and FABRIC_BIT=1: the planner's
+  picks (6 cases) and a forced 3-groups-a-row plan (sp_bg 4:8:*:*:1), 0 bad; sparse tests 150 passed / 1 skipped plain
+  and FABRIC_BIT=1; PCC 0.9999-1.0.
+- **Effect on picks.** None today (no planner pick has several groups a row). int-j's small-cell moves are now near ties
+  (sp3_small_b 2:8:4:1:1 8.37 vs the head's 8.30 us): §4 SPM10-1 keeps the door-law moves below the queue limit unlanded.
+- **Offline gates (vs 4b59d084872).** Dense 0 / 332, 0 / 498, deterministic, 551 identical, krn 0 / 830 off and on, sparse
+  audit 0 / 72 exposed off and on and 0 diffs, kspl / kspl2 / natw / KRN_RM clean, lint ok; -Werror build 0 warnings.
+
 ### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
 
 Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
@@ -16289,6 +16324,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   q36_dn_d8 0.952, sp2_th16_bf8 0.970, glm_dn_bat 0.980 of the head's plan; 19 other moves measured slower. Needed: a law
   that orders the 76 measured pairs (scratchpad/spm10/tools/ev.py: the doors' aggregate shared by row rank, DOOR5; the
   6-9 us cells' per-call part, which no zone capture covers yet), or faster kernels for the head's plans.
+  Update (§2.93): the 6-9 us cells' per-call part was the sparse multicast's late start (several groups a row), fixed in the
+  program; the in-kernel order (the activation multicast's receivers waiting against own activation reads) stays open.
 
 - **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.86, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
