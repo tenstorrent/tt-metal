@@ -33,7 +33,7 @@ def global_ms(start, timing):
 
 
 @lru_cache(maxsize=None)
-def chunk_work(start, kind, full):
+def chunk_work(start, kind, full, share):
     return costs(
         start,
         ROWS,
@@ -45,11 +45,13 @@ def chunk_work(start, kind, full):
         low_wo=True,
         float_ring=True,
         dynamic=True,
-        window=kind == 1 and full,
+        window=kind == 1 and (full or share),
+        share=share and kind != 2,
+        once=share,
     )
 
 
-def estimate(length, schedule, base_ms, timing):
+def estimate(length, schedule, base_ms, timing, *, share=False):
     """Compute decimal TB read per chip, floors and extrapolations, all in seconds."""
     if not ROWS <= length <= LONG or length % ROWS:
         raise ValueError(length)
@@ -58,7 +60,7 @@ def estimate(length, schedule, base_ms, timing):
         chunk_ms = base_ms
         for kind, count in enumerate(BANKS[schedule]):
             for full, visits in ((True, count), (False, count * 5)):
-                work = chunk_work(start, kind, full)
+                work = chunk_work(start, kind, full, share)
                 read += visits * work["kv_read_bytes"] / 1e12
                 traffic = visits * work["dram_us"] / 1e6
                 compute = visits * work["tiled_fpu_cycles_96"] / 1.35e9
@@ -75,13 +77,19 @@ def estimate(length, schedule, base_ms, timing):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ms", type=float, default=1299.037986, help="Time per chunk outside attention")
+    parser.add_argument(
+        "--share", action="store_true", help="Only traffic and bounds with shared paired readers and sliding expansion"
+    )
     args = parser.parse_args()
     timing = (*WORD8, RESIDENT)
-    print("| Schedule | Tokens | KV TB | DRAM s | FPU s | Floor s | Attention s | Prompt s | Last 2K s |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    titles = ["Schedule", "Tokens", "KV TB", "DRAM s", "FPU s", "Floor s"]
+    if not args.share:
+        titles.extend(("Attention s", "Prompt s", "Last 2K s"))
+    print("| " + " | ".join(titles) + " |")
+    print("|---|" + "---:|" * (len(titles) - 1))
     for schedule in BANKS:
         for length in (4096, 32768, 131072, 262144, 524288, LONG):
-            numbers = estimate(length, schedule, args.base_ms, timing)
+            numbers = estimate(length, schedule, args.base_ms, timing, share=args.share)[: len(titles) - 2]
             print(f"| {schedule} | {length} | " + " | ".join(f"{x:.3f}" for x in numbers) + " |")
 
 

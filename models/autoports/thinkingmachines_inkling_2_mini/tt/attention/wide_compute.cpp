@@ -167,6 +167,12 @@ __attribute__((noinline)) inline void expand_window(const Parameters& p, unsigne
         finish_vectors();
         input.pop_front(16);
     }
+#ifdef INK_SHARE_TILED
+    if (batch.pad(p.worker)) {
+        input.wait_front(16);
+        input.pop_front(16);
+    }
+#endif
 }
 #endif
 inline void cache(const Parameters& p) {

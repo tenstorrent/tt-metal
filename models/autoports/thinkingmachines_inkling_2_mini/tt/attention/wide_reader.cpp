@@ -160,7 +160,9 @@ void kernel_main() {
     // All workers in a triple process the same page range, including boundary pages,
     // and reserve the same slot in their double-buffered K and V streams.
     auto remote = [](unsigned i, unsigned addr) {
-#ifdef INKLING_DYNAMIC
+#ifdef INK_KV_WINDOW
+        constexpr unsigned first_peer = 12;
+#elif defined(INKLING_DYNAMIC)
         constexpr unsigned first_peer = 11;
 #else
         constexpr unsigned first_peer = 10;
@@ -169,7 +171,14 @@ void kernel_main() {
         return get_noc_addr(xy & 255, xy >> 8, addr);
     };
     unsigned epoch = 0;
+#ifdef INK_KV_WINDOW
+#ifdef INK_SPLIT_PAGES
+#error "A window uses semaphore 2, and the shared reader uses 3"
+#endif
+    unsigned flag = get_semaphore(3);
+#else
     unsigned flag = get_semaphore(2);
+#endif
     auto counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag);
 #ifdef INK_SPLIT_PAGES
     const unsigned owner = p.worker % 3;
@@ -245,6 +254,12 @@ void kernel_main() {
                     noc_async_read_barrier();
                     k.push_back(16);
                 }
+#ifdef INK_SHARE_TILED
+                if (batch.pad(p.worker)) {
+                    k.reserve_back(16);
+                    k.push_back(16);
+                }
+#endif
                 wait_for(2 + 2 * ticket);
             }
 #endif

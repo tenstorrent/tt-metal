@@ -147,6 +147,12 @@ def run(
             or ({"three", "cross", "bias", "cache", "rel"}.issubset(float_options) and "stride" not in float_options)
         )
         and ("edge4" not in float_options or "edge" in float_options)
+        and (
+            "share" not in float_options
+            or (
+                dynamic and paired and "cross" in float_options and not grouped and not shared_pages and not split_pages
+            )
+        )
         and ("mass" not in float_options or {"defer", "fold", "cross", "store"}.issubset(float_options))
         and (
             "vector_update" not in float_options
@@ -190,6 +196,7 @@ def run(
                 "mass",
                 "vector_update",
                 "once",
+                "share",
                 "cache_rows",
                 "cache_triples",
                 "early_query",

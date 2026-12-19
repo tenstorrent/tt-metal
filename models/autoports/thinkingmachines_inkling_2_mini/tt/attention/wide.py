@@ -66,7 +66,8 @@ def launch(
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
-    grouped = grouped or shared_pages
+    share_tiled = "share" in float_options
+    grouped = grouped or shared_pages or share_tiled
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -137,7 +138,9 @@ def launch(
             flags.append(("INK_BIAS_TILES", "1"))
         if resident:
             flags.append(("INK_RESIDENT_ATTN", "1"))
-        if shared_pages:
+        if share_tiled:
+            flags.append(("INK_SHARE_TILED", "1"))
+        if shared_pages or share_tiled:
             flags.append(("INK_SHARED_PAGES", "1"))
         if split_pages:
             flags.append(("INK_SPLIT_PAGES", "1"))
@@ -378,7 +381,7 @@ def launch(
         cbs=cbs,
         semaphores=[
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
-            for i in range(4 if split_pages else 3 if grouped or scratch else 2)
+            for i in range(4 if split_pages or (share_tiled and scratch) else 3 if grouped or scratch else 2)
         ],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors, *scratch], desc)

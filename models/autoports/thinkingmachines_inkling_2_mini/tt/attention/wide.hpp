@@ -73,8 +73,8 @@ struct Parameters {
 };
 #ifdef INK_KV_WINDOW
 #if !defined(INK_BYTE_KV) || !defined(INKLING_DYNAMIC) || !defined(INK_CROSS_PAGES) || defined(INK_CAPTURE_CONTEXT) || \
-    defined(INKLING_GROUPED)
-#error "Expanded windows require dynamic, ungrouped tiled compact attention"
+    (defined(INKLING_GROUPED) && !defined(INK_SHARE_TILED))
+#error "Expanded windows require dynamic tiled compact attention and compatible reader groups"
 #endif
 // A 32 MiB temporary holds 256 logical pages of expanded low words.
 // All 96 workers traverse the same windows newest first. The first
@@ -118,6 +118,12 @@ struct Window {
         first = end > pages ? end - pages : 0;
         count = (end - first) * 8;
     }
+#ifdef INK_SHARE_TILED
+    // Grouped senders use the same L1 address on all three peers.
+    // A short final round of expansions would leave the K queues
+    // half a buffer apart. Advance any trailing worker once.
+    bool pad(unsigned worker) const { return count % cores && worker >= count % cores; }
+#endif
     static unsigned destination(unsigned page, unsigned head) { return page % pages * 64 + head * 16; }
     unsigned page(unsigned task) const { return first + task / 8; }
     static unsigned head(unsigned task) { return task / 2 % 4; }

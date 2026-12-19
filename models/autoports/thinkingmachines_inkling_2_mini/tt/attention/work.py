@@ -18,6 +18,7 @@ def costs(
     profile=False,
     window=False,
     once=False,
+    share=False,
 ):
     """Return HiFi4 chip cycles at ideal balance, plus the 512 GB/s traffic floor in microseconds."""
     if start < 0 or valid_rows < 1 or start + valid_rows > 1048576:
@@ -40,7 +41,10 @@ def costs(
         raise ValueError("Byte corrections require the paired precision control")
     terms = 11 if float_attn else 3 if paired else 1
     matmuls = 32 * (kv_pages * terms + q_blocks * (8 if float_attn else 1))
-    kv_bytes = kv_pages * (3 if byte_kv else 4 if paired else 2) * 128 * 128 * 2 // (3 if grouped else 1)
+    if share and (not float_attn or grouped):
+        raise ValueError("Grouped high-precision traffic requires paired operands and distinct readers")
+    divisor = 3 if grouped or share else 1
+    kv_bytes = kv_pages * (3 if byte_kv else 4 if paired else 2) * 128 * 128 * 2 // divisor
     expansion_writes = 0
     if window:
         if not byte_kv or not (full or once) or grouped or q_blocks % 96:
@@ -52,7 +56,7 @@ def costs(
         if not full and end - first > 256:
             raise ValueError("Sliding expansions must fit one 256-page window")
         expanded = end - first if once and end - first <= 256 else end * (q_blocks // 96)
-        kv_bytes += (2 * kv_pages + 12 * expanded) * 128 * 128
+        kv_bytes += (2 * kv_pages // divisor + 12 * expanded) * 128 * 128
         expansion_writes = 8 * expanded * 128 * 128
     # One task reads Q, gate, relative and sink, plus 32 transposed relative profiles.
     # It also loads two coefficient sticks and writes four gated tiles per output tensor.

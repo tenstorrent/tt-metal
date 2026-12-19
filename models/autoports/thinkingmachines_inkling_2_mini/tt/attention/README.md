@@ -716,3 +716,22 @@ For compact local attention in mixed12 the 1ba3bf043c profile measured 4.922 ms 
 This trades some additional DRAM traffic for fewer vector conversions. Local attention at 32768+2048 would read 457.70 MB in place of 339.74 MB per chip, increasing the traffic bound from 776 to 1013 µs. A global visit ending exactly at 32768 would read 12557.75 MB instead of 12708.74 MB and save 492 µs of DRAM time including writes. All figures exclude profile output.
 
 A standalone C++ host check covered 851,968 scheduling cases, including every combination of packed starts across sixteen pages, 512–16384 row capacities, all valid tail sizes and every starting offset around the 32K and 1M boundaries. The maximum local span was 137 pages. The checks included both reader and writer schedules, modulo addressing and reservation count. Offline reader, writer and three-TRISC builds passed for the original and single-expansion modes, including the vector update path. Estimate .10 h, actual .07 h. To enable the additional comparisons in `window_speed`, pass `--sliding --packed --verify-stages` and include `once` in `--stages`.
+
+At 1622569a969 the original TILED control, the expanded control and the compact call all matched bitwise. The sixteen packed prompts ranged from 1 to 128 tokens and left unwritten rows poisoned. All five solo cases passed, including 32765+2039. Use `window_speed --packed --physical --finish --verify-stages --stages row defer ahead_pv word8 three edge edge4 mass early_gate early_query cache_rows cache_triples`. The first section took .033 device h against .05 h estimated, excluding the subsequent isolated stage trials.
+
+| Global start and rows | Original TILED ms | Expanded ms | Compact ms |
+|---|---:|---:|---:|
+| 0+512 | .779 | .619 | .699 |
+| 32768+512 | 13.718 | 9.494 | 9.693 |
+| 32768+2048 | 55.841 | 38.363 | 39.667 |
+| 1048064+512 | 403.456 | 284.878 | 294.087 |
+
+The suffix reads from 8192 physical pages. At this shape the expanded and compact traffic floors were 201.325 ms and 206.568 ms. This gives 70.7% and 70.2% of the assumed DRAM rate, respectively. Both use 184,531,968 tiled HiFi4 cycles at perfect balance, or 136.690 ms. The maximum relative gated context error was 11.90 ppm against the repeated-prefix FP32 fixture.
+
+### Reading the paired operands once per three query heads
+
+The optional `share` stage groups each triple of adjacent GQA heads. One reader gets K and V for the triple, then publishes the same tiles to its two peers. With a workspace, keep semaphore 2 for expansion and place reader credits on 3. The extra workspace address precedes the peer list. The last expansion round can leave a different number of 16-tile reservations on each reader. Workers missing the last reservation advance the K queue once without issuing any read or consuming any data. The next actual page then has the same L1 offset at all three peers. No change in cache format, precision, or allocated circular buffers.
+
+Run `python -m tt.attention.context_cost --share` for the projected K/V traffic and attention bounds, including `once` on compact sliding and short global calls. At 1M, mixed12 drops from 681.38 to 255.68 TB read per chip and mixed18 from 589.71 to 234.56 TB. Their lower bounds would be 920.31 and 813.71 s. These estimates omit NoC contention and reservation latency. Actual speed still needs a device trial.
+
+A host check exercised 851,968 scheduling cases and verified the same page range on every peer. For all 1–256 page counts, the K queue consumed an equal number of slots per reader and exactly eight real tasks per logical page. Offline checks covered DMA, all three compute cores, the direct and expanded forms and 12 Python call signatures. No RVV spills appeared. Estimate .14 h, actual .10 h. In `window_speed`, `--resumed` runs all single-row and resumed corner cases and `--update` includes the six clocked update variants for each visit. The combinations share one device allocation.

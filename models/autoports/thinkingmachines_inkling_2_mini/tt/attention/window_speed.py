@@ -133,6 +133,26 @@ def packed(mesh, checkpoint, gold, workspace, options, *, visit=5):
     print("window packed exact", lengths, flush=True)
 
 
+def suffixes(mesh, checkpoint, directory, options, failures):
+    from . import check_tau
+
+    short = directory.parent / "short"
+    gold = torch.load(short / "layer_05.pt", weights_only=True, mmap=True, map_location="cpu")
+    for pages in (64, 65, 128, 256, check_tau.edge.PAGES):
+        try:
+            check_tau.compare(mesh, checkpoint, short, gold, pages, options)
+        except AssertionError as failure:
+            failures.append(("position", pages, str(failure)))
+            print("failed position", pages, str(failure), flush=True)
+    for visit in (5, 0):
+        data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+        try:
+            check_tau.resumed(mesh, checkpoint, data, visit, options, True)
+        except AssertionError as failure:
+            failures.append(("resumed", visit, str(failure)))
+            print("failed resumed", visit, str(failure), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--signed", action="store_true")
@@ -160,6 +180,7 @@ def main():
             "mass",
             "vector_update",
             "once",
+            "share",
             "cache_rows",
             "cache_triples",
             "early_query",
@@ -171,6 +192,8 @@ def main():
     parser.add_argument("--sparse", action="store_true")
     parser.add_argument("--finish", action="store_true")
     parser.add_argument("--sliding", action="store_true")
+    parser.add_argument("--resumed", action="store_true")
+    parser.add_argument("--update", action="store_true")
     parser.add_argument("--verify-stages", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
@@ -179,6 +202,8 @@ def main():
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/prefill_34816"
     gold = torch.load(directory / "layer_05.pt", weights_only=True, mmap=True, map_location="cpu")
     options = dict(ninth_bit=not args.eight, offset_kv=not args.signed, float_options=TILED + tuple(args.stages or ()))
+    if args.update and "defer" not in options["float_options"]:
+        parser.error("--update requires --stages row defer")
     if args.sliding and "once" not in options["float_options"]:
         parser.error("--sliding requires --stages once and a complete tiled path")
     if args.sparse and (
@@ -198,6 +223,14 @@ def main():
         workspace = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1024, 128, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
+        if args.update:
+            from .control_speed import compare as update_speed
+
+            for visit in (5, 0):
+                data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+                update_speed(mesh, ckpt, data, visit, 32768, failures, None, None, update=options["float_options"])
+        if args.resumed:
+            suffixes(mesh, ckpt, directory, options["float_options"], failures)
         if args.controls:
             from .check_bytes import validate
             from .decode_speed import ALIGNED

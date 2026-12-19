@@ -410,6 +410,7 @@ def check(
                     byte_kv=byte_kv,
                     window=byte_workspace is not None,
                     once="once" in float_options,
+                    share="share" in float_options,
                     low_wo=low_wo,
                     float_ring=float_ring,
                     dynamic=dynamic,
