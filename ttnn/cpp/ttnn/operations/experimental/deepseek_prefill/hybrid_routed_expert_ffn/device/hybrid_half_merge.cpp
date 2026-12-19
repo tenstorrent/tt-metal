@@ -537,6 +537,12 @@ tt::tt_metal::ProgramDescriptor merge_halves(
             *bases_it->second));
     }
     mark_unified_pack_precision(unified, *unified_by_role.at(compute_role()), merged);
+    // The merged compute binary has 37-39 CBs, near the kernel config buffer limit: main's code size.
+    for (auto& kernel : merged.kernels) {
+        if (kernel.config.index() == compute_role()) {
+            kernel.defines.emplace_back("LLK_SIZE_MODE", "1");
+        }
+    }
     return merged;
 }
 
