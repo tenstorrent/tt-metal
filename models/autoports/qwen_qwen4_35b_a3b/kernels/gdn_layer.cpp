@@ -946,6 +946,10 @@ void kernel_main() {
                 noc_async_write(src, get_noc_addr(mx, my, dst), 2048);
             }
             noc_async_write_barrier();
+            // dynamic NOC mode: BRISC's atomic cmd buf is its read cmd buf, whose transaction id the expert read
+            // pipe sets (moe::rp_issue). A multicast atomic tagged with a live read trid gets nn - 1 responses on
+            // that trid and the pipe's noc_async_read_barrier_with_trid never returns (job25/27 hangs): tag 0.
+            noc_async_read_set_trid(0, noc_index);
             noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_xf), 1, nn - 1);
             noc_semaphore_inc(get_noc_addr(mx, my, s_xf), 1);
             noc_async_atomic_barrier();
