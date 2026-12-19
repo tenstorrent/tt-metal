@@ -1,4 +1,4 @@
-Current item: Reduce repeated DSA page table transfers and verify GDP changes | Started 2026-12-19T02:24:30Z | Next: Compare eight scan and 32 GDP layers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Qualify the conversation profile and estimate SWE-100 timing | Started 2026-12-19T02:26:44Z | Next: Analyze B16 GDP paired timings and selected layers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2027,3 +2027,19 @@ parallel refinement and shortlisting show 13.364 vs
 13.777 µs/query, index 9.339 vs 9.788, scan 7.845 vs 7.847.
 Expect an additional .35 µs/query from relay skew if
 independent. Budget .03 h replay plus .03 h window tests.
+
+02:26 UTC. First long GPQA run queued after the release
+checks. Keep the current standard defaults stable for this
+evaluation. Earlier changes and opt-in trials will be tested
+in the next cohort. Timing estimate .96–1.16 h above.
+SWE-100 projection at 12 workers, 32 consumed-first snapshots,
+983040 KV, nominal/1.25×/1.5× prompt lengths 1.765/1.921/
+2.942 h. Peak estimates 824352/1026981/1237943 tokens.
+Based on SWE-short 1797644933 and step samples from that run,
+1797646281 and 1797644400. The latest standard extension test
+uses a 28672 prefix for a full legal bucket so it cannot supply
+an exact 32768 baseline. Use the older 1797617933 and 1797603646
+extension timings in this forecast. Allow at least 4 h and
+additional verifier time. Projection .01 h, .02 h planned.
+Before SWE-100 allow .2 h for saved-turn replay, stagger
+and teacher checks with the selected B1 staging.
