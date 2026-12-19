@@ -688,6 +688,22 @@ jobs:
     with:
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.llk-ci-docker-image }}
 
+  # Quasar perf: builds the ELFs for the Quasar perf simulation, which runs outside tt-metal. Not in the result job.
+  llk-quasar-perf-gate:
+    needs: [resolve-docker-pull-refs, build-docker-images, find-changed-files]
+    if: ${{
+        github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+        github.event.action != 'destroyed' &&
+        (needs.find-changed-files.outputs.llk-quasar-changed == 'true' ||
+         needs.find-changed-files.outputs.llk-common-changed == 'true' ||
+         needs.find-changed-files.outputs.llk-sfpi-changed == 'true' ||
+         needs.find-changed-files.outputs.llk-ci-changed == 'true' ||
+         needs.find-changed-files.outputs.llk-tests-changed == 'true')
+      }}
+    uses: ./.github/workflows/llk-perf-quasar-gate-impl.yaml
+    with:
+      docker-image: ${{ needs.resolve-docker-pull-refs.outputs.llk-ci-docker-image }}
+
   # Host-only LLK tests (tests/pipeline_reorg/llk_hardware_free_tests.yaml, cpu_medium).
   # Same change set as llk-smoke-tests, plus a hardware-free-only change and a
   # Quasar change: the stall-wrapper probe used to run inside the Quasar compile
