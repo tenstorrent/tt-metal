@@ -51,3 +51,4 @@
 | moe_tail1 readout (RED2 bit-identical -0.96 us/program, -0.019 ms/step; NC1 12/8 slower, rejected) | 0.2 | 0.2 | RED2 default flip proposed to the lead (B=1 only) |
 | RED2 default flip (lead approved; =0 restores); A.6 closed as not done at its -0.006 ms/step bound | 0.1 | 0.1 | - |
 | moe_final3 readout (FINAL2 fixed: experts start -1.5 us, but reads done +0.5, whole step +0.005 ms: no gain, not flipped) | 0.2 | 0.2 | experts phase paced by ring + compute, not its start |
+| moe_upush readout (A.1: -0.65 us stage, -0.010 ms/step, bit-identical); moe_w2up16 readout (B=16 +0.057 ms one pair, 1M build PASS, repeat queued) | 0.2 | 0.2 | UPUSH default flip proposed |

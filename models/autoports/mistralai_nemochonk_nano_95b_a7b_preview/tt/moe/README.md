@@ -397,13 +397,19 @@ Tail options at B=1 (20.3 us with DRAM idle, chain floor ~9 us; x 28 programs = 
 | A.5 RED TRISC: row sum as one kt=24 matmul, rs inside the norm passes (`NEMO_MOE_RED2=1`) | 4.3 -> ~1.5 | -0.8..-1.5 us | 1.5 | measured (moe_tail1): -0.96 us/program (stage), -0.019 ms/step, bit-identical (z and logits sha); default on (NEMO_MOE_RED2=0 restores) |
 | A.2 y slices: fewer combine cores at B=1 (`NEMO_MOE_NC1` 12 / 8) | send 1.9 + combine 1.9 -> ~1.6 | -0.3 (send -0.7, combine +0.4) | 0.2 | measured (moe_tail1): +0.46 (12) / +1.03 (8) us/program, step +0.006 ms (12): rejected, default stays 24 |
 | A.2 stateful NoC commands for the y slices | send 1.9 -> ~1.4 | -0.3..-0.5 (the coordinate changes per write, the two barriers stay) | 0.5 | not built (revised down from -1.0) |
-| A.1 weights pushed per unit (last expert's compute overlaps its second unit's read; `NEMO_MOE_UPUSH=1`) | 1.7 -> ~1.0 | -0.3..-0.5 | 0.5 | built (0daed6433e0), moe_upush |
+| A.1 weights pushed per unit (last expert's compute overlaps its second unit's read; `NEMO_MOE_UPUSH=1`) | 1.7 -> ~1.0 | -0.3..-0.5 | 0.5 | measured (moe_upush): drain 1.7 -> 1.3, program end -0.3 in-step, stage -0.65 us, whole step -0.010 ms (2 pairs); bit-identical B=1/16 |
 | A.6 rn to the streamers (rn sent per 3-tile norm pass, the first half overlapping the second pass) | 0.5-0.8 -> ~0.4 | -0.2 (-0.006 ms/step) | 1 | not done (bound too small for 1 h; lead's call): re-bounded below |
 | A.7 NCF_W2UP_STAGE=1 (framework flag, W2s before rn) | w2up 2.9 -> ~1.1 | -1.8 (moe_w2gate4 standalone) | 0 | measured -0.053 ms/step, logits identical (moe_final2) |
 | norm after up: z = rs * W_up(gamma * s), W_up in parallel with the stats | ~2 off the chain | -2 | 2 framework + 0.5 | not built (needs a streamer epilogue scale; not bit-identical) |
 | B: next GDP mixer's first blocks prefetched by the MoE readers into GDP's ring during the tail | DRAM idle 20 us | <= -9.8 us per GDP after a MoE (12 blocks x 32 cores x 13 KB), <= -0.27 ms/step, realistic ~-0.18 | 6-8 + a shared resident arena (~6) | not done: the 156 KB/core resident ring does not fit the L1 contract next to bucket 16 (30.6 KB static-CB margin at 1M); pf_moe placed nothing because the GDP streamer cores are the MoE's own expert and streamer cores |
 
 The chain items together (A.1, A.2, A.5, A.6, A.7) bound at ~-5..-6.5 us/program, -0.14..-0.18 ms/step.
+
+moe_upush (0daed6433e0): `NEMO_MOE_UPUSH=1` is bit-identical (z sha1 B=1 b2461feddc191ae6, B=16 ae1c42068ae9f314,
+logits sha f19478f37d90802d). test_moe_ffn B=1 83.82 -> 83.17 us; B=16 421.44 (U = 1 at B=16: one unit per expert,
+the same pushes). Whole step B=1, two alternating pairs: 5.295 / 5.295 -> 5.285 / 5.286 ms (-0.010 ms, ~-0.35
+us/program). In-step (b1u1 vs b1t0): reads done 61.0 -> 61.1, expert compute done 62.7 -> 62.4 (drain 1.7 -> 1.3),
+program end 81.2 -> 80.9; the unpacker's weight wait 10.6 -> 10.2 us.
 
 A.6 re-bounded (moe_final2 trace, B=1 FINAL2): the "rn -> streamers 1.7 us" hop is mostly the RED TRISC's norm passes.
 The TRISCs' 0x304 mark (rn pushed, 75.0 us) is taken when the RISCs have issued the passes, not when the Tensix has
