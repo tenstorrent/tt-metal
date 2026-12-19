@@ -101,6 +101,13 @@ inline void reader(
         const uint32_t expert = schedule[1 + i * 8 + expert_row];
         records[2 + i * 2] = records[512 + expert * 2];
         records[3 + i * 2] = records[513 + expert * 2];
+#if defined(INK_MOE_FOLD_KEEP) || defined(INK_MOE_FOLD_MATES)
+#ifdef INK_MOE_FOLD_MATES
+        records[35 + i] = schedule[131 + i] | (pair_role(schedule[131 + i], expert_row) << 16);
+#else
+        records[35 + i] = schedule[131 + i];
+#endif
+#endif
     }
 #else
     meta.reserve_back(1);
@@ -115,6 +122,9 @@ inline void reader(
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr())[34] = schedule[130];
 #endif
     meta.push_back(1);
+#ifdef INK_MOE_FOLD_MATES
+    unsigned expected = worker < schedule[130] ? 4 : 0;
+#endif
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const auto slots = schedule + 1 + wave * 8;
 #ifdef INK_MOE_TRIM
@@ -147,7 +157,15 @@ inline void reader(
                 ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
 #else
 #ifdef INK_MOE_FOLD_PAIR
-                stream_pair<1>(pair, (expert * 9 + worker % 9) * 144, worker);
+#ifdef INK_MOE_FOLD_MATES
+                const unsigned role = pair_role(schedule[131 + wave], expert_row);
+                if (role) {
+                    share_pair<1>(pair, (expert * 9 + worker % 9) * 144, role, expected);
+                } else
+#endif
+                {
+                    stream_pair<1>(pair, (expert * 9 + worker % 9) * 144, worker);
+                }
 #else
                 ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif
@@ -174,7 +192,15 @@ inline void reader(
             weights.push_back(9 * count);
         }
 #else
+#ifdef INK_MOE_FOLD_KEEP
+        const unsigned skip = (schedule[131 + wave] << 1) | (wave ? (schedule[130 + wave] >> 7) & 1 : 0);
+#endif
         for (uint32_t slot = 0; slot < live; ++slot) {
+#ifdef INK_MOE_FOLD_KEEP
+            if (skip & (1u << slot)) {
+                continue;
+            }
+#endif
             const uint32_t start = (slots[slot] * 72 + worker) * 9;
             weights.reserve_back(9);
             for (uint32_t j = 0; j < 9; ++j) {

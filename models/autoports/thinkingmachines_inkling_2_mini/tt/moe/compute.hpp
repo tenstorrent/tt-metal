@@ -255,10 +255,15 @@ inline void compute(uint32_t worker) {
 #ifdef INK_MOE_FOLD_BOTH
             fold::narrow_both(code, worker);
 #else
+#ifdef INK_MOE_FOLD_MATES
+            const unsigned role = count.read_tile_value<uint32_t>(0, 35 + wave) >> 16;
+#else
+            constexpr unsigned role = 0;
+#endif
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
-                fold::narrow_gate<51>(code);
+                fold::narrow_gate<51>(code, role);
             } else {
-                fold::narrow_gate<1>(code);
+                fold::narrow_gate<1>(code, role);
             }
 #endif
 #else

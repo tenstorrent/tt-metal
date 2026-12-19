@@ -387,6 +387,12 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #if defined(INK_MOE_PUSH) || defined(INK_MOE_SINGLE)
         schedule[130] = rows;
 #endif
+#if defined(INK_MOE_FOLD_KEEP) || defined(INK_MOE_FOLD_MATES)
+        const unsigned selected = (schedule[0] - 1) * 8 + schedule[129];
+        for (unsigned offset = 0; offset < selected; offset += 8) {
+            schedule[131 + offset / 8] = reuse_plan(schedule + 1 + offset, selected - offset);
+        }
+#endif
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {
             noc.async_write_multicast(
                 scratch,
@@ -414,6 +420,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     const uint32_t stripe = rows == 1 ? exchange_rows(worker) : worker;
 #else
     const uint32_t stripe = worker;
+#endif
+#ifdef INK_MOE_FOLD_MATES
+    unsigned expected = worker < rows ? 4 : 0;
 #endif
     for (uint32_t wave = 0; wave < waves; ++wave) {
 #ifdef INK_MOE_EARLY
@@ -446,6 +455,12 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #endif
 #ifdef INK_MOE_EARLY
 #ifdef INK_MOE_WRITER_ROWS
+#ifdef INK_MOE_FOLD_MATES
+            const unsigned role = pair_role(schedule[131 + wave], worker / 9);
+            if (role) {
+                stripe_count.up(noc, my_x[0], peer_y(role), 16);
+            }
+#endif
 #ifdef INK_MOE_FOLD_BOTH
             {
 #else
@@ -456,7 +471,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 mark(64 + 3 * wave);
 #endif
 #ifdef INK_MOE_FOLD_PAIR
-                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
+#ifdef INK_MOE_FOLD_MATES
+                if (role) {
+                    share_pair<51>(pair, (expert * 9 + worker % 9) * 144, role, expected);
+                } else
+#endif
+                {
+                    stream_pair<51>(pair, (expert * 9 + worker % 9) * 144, worker);
+                }
 #else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
 #endif

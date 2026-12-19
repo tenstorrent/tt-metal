@@ -81,6 +81,22 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if {"FOLD_KEEP", "FOLD_MATES"}.intersection(diagnostic):
+        need = {"FOLD", "FOLD_PAIR", "FOLD_ACT", "ROWSEND", "SINGLE", "BLOCK", "GROUP"}
+        incompatible = {
+            "FOLD_BOTH",
+            "FOLD_BURST",
+            "W2",
+            "PUSH",
+            "FORWARD",
+            "RELAY",
+            "ROWCAST",
+            "COLUMNSEND",
+            "TWIN",
+            "TANDEM",
+        }
+        if not early or not need.issubset(diagnostic) or incompatible.intersection(diagnostic):
+            raise ValueError("Repeated weights require early grouped row sends and ordinary W2 stripes")
     if "FOLD_BLEND" in diagnostic and "FOLD_BOTH" not in diagnostic:
         raise ValueError("Blended rows need shared gate and up streams")
     if "FOLD_BOTH" in diagnostic and (
@@ -225,7 +241,7 @@ def program(
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 16),
             buffer(cores, 16, ttnn.float32, 1),
-            *buffers(cores, gate_scratch=expert_sum >= 2, fold="FOLD" in diagnostic),
+            *buffers(cores, gate_scratch=expert_sum >= 2, fold="FOLD" in diagnostic, mates="FOLD_MATES" in diagnostic),
             *scratch,
         ],
         semaphores=semaphores(cores),

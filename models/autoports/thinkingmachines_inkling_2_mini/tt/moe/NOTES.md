@@ -150,6 +150,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:27 | Record PACK subtotals in the folded prefill diagnostic | 0.035 | 0.024 | Host timing layout passed at 116 waves. Native builds covered ordinary and paired down stages and all disabled instructions matched. |
 | 03:29 | Cooperative W13 device test and opt-in graph | 0.07 | 0.10 | Device 0.054 h. 384 exact comparisons. Two local processors shortened 2048 rows from 21.60 to 18.69 ms. |
 | 03:35 | Chunked W13 lead and alternating schedules | 0.06 | 0.04 | Five masks checked over 20,183,040 high and low pairs. Unselected binaries retain all five instruction streams. |
+| 03:37 | Repeated W2 reuse and adjacent W13 peer exchange | 0.12 | 0.08 | Probe-only. C++ checked 1,113,214 waves and 7,992,498 slots. All five baseline instruction streams match. |
 
 ### Device results on 8f3296e606b
 
@@ -961,3 +962,16 @@ At 2048 rows cooperation brought the measured W13 phase from 14.606 to 11.654 ms
 ### Staggering BRISC and PACK work
 
 The original duo emits a 36-tile BRISC batch after PACK has supplied the first 36 tiles of each triple. The probe can publish groups of 12 instead. Five masks assign BRISC the leading 24, 36, 48, alternating or final 36 tiles. All six groups always multiply in increasing K order. Both rings hold a whole number of groups. For every triple, a fully exposed 36-tile suffix costs 72 tile products, or 1.92 ms across 563 triples at 64 cycles each and 1.35 GHz. The 3.84 ms floor is unchanged. The target saving is 0.8 ms per visit at 2048 rows. In the CPU ring check, each of the five choices matched the original slot, diagonal and low address over 220 varying token counts. The experiment adds no buffers and is disabled in every graph.
+
+### Sharing repeated decoder weights
+
+At most three tokens occupy a folded slot. When more choose the same expert, the sorted routing schedule contains consecutive copies. Over the 48 short reference visits, these are useful per-chip DRAM savings at 512 GB/s. A W2 stripe costs 1,327,104 bytes per expert across all workers and a W13 pair costs twice that number.
+
+| Batch | Occupied slots | Unique experts | Shareable W13 pairs | W2 saving µs | W13 saving µs |
+|---|---:|---:|---:|---:|---:|
+| 4 | 21.17 | 19.77 | 1.25 | 3.62 | 6.50 |
+| 16 | 61.79 | 42.68 | 12.52 | 49.54 | 64.88 |
+
+FOLD_KEEP retains nine W2 pages until the last consecutive copy of an expert. This works across waves as well as within them. FOLD_MATES pairs adjacent equal expert rows within each wave. Each side reads half the interleaved gate and up tiles and writes them to its partner one row away in the same verified grid column. The receiving ring aliases CB47. A receiver signals 16 credits after reserving its previous activation buffer. The sender then adds one completion credit for each of nine 16 KiB packets following a write fence. The partner consumes the incoming tiles and local tiles in the original K order. The activation publication barrier separates the last packet and the first activation write. Requiring the whole reservation, the publication barrier and a 72-page rotation avoids overlap across waves. The partner transfer floor per paired worker is 4.6 µs at 32 GB/s. The combined DRAM bound improves by 5.49 ms per 48 visits at B16, before scheduled overlap, peer traffic and start delays.
+
+The host test used the compiled reuse and pairing functions for all equal-neighbor patterns of length 1 through 17, 75,000 random cases through length 128, and short batches 1, 2, 3, 4, 8, 12 and 16 at every visit. It checked W2 FIFO retention through wave boundaries, W13 K order, peer coordinates, and odd tails. Real inputs comprised 146,075 waves, 64,854 peer pairs and 91,468 retained W2 stripes. The options are restricted to the grouped router and ordered ROWSEND in the diagnostic probe.

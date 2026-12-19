@@ -315,7 +315,7 @@ inline void narrow_both(unsigned code, unsigned worker) {
 }
 #endif
 template <unsigned W>
-inline void narrow_gate(unsigned code) {
+inline void narrow_gate(unsigned code, [[maybe_unused]] unsigned role) {
     DataflowBuffer(62).reserve_back(2);
     const auto addr = DataflowBuffer(0).get_tile_address(0);
 #ifdef INK_MOE_FOLD_BURST
@@ -331,9 +331,21 @@ inline void narrow_gate(unsigned code) {
     matmul_block_init<true>(60, src, 0, 2, 1, step);
     tile_regs_acquire();
     for (unsigned k = 0; k < 72; k += step) {
-        weights.wait_front(step * 2);
-        product<false, step, 2, src>(addr + 2048 * k, code, 0, 0);
-        weights.pop_front(step * 2);
+#ifdef INK_MOE_FOLD_MATES
+        // Roles one and two fetch the even and odd groups locally.
+        // Keep K increasing, regardless of the arrival order.
+        if (role && ((k / step) & 1) != (role - 1)) {
+            DataflowBuffer peer(56);
+            peer.wait_front(8);
+            product<false, 4, 2, 56>(addr + 2048 * k, code, 0, 0);
+            peer.pop_front(8);
+        } else
+#endif
+        {
+            weights.wait_front(step * 2);
+            product<false, step, 2, src>(addr + 2048 * k, code, 0, 0);
+            weights.pop_front(step * 2);
+        }
     }
 #else
     matmul_block_init<true>(60, W, 0, 1, 1, 8);
@@ -400,6 +412,9 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     matmul_block_init<true>(60, 48, 0, 1, 1, 3);
 #endif
 #endif
+#ifdef INK_MOE_FOLD_KEEP
+    const unsigned keep = meta.read_tile_value<uint32_t>(0, 35 + wave);
+#endif
     for (unsigned slot = 0; slot < live; ++slot) {
         [[maybe_unused]] const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
 #ifdef INK_MOE_FOLD_PUSH
@@ -440,7 +455,13 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
             }
 #endif
 #endif
+#ifdef INK_MOE_FOLD_KEEP
+        if (!(keep & (1u << slot))) {
+            wt.pop_front(9);
+        }
+#else
         wt.pop_front(9);
+#endif
         [[maybe_unused]] uint32_t src = capture<1>();
 #ifdef TRISC_PACK
         for (unsigned t = 0; t < length(code); ++t) {

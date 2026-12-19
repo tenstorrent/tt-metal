@@ -297,6 +297,12 @@ def main():
             if not (args.fold and "FOLD_PAIR" in flags) or {"FOLD_BURST", "FOLD_PUSH"}.intersection(flags):
                 ap.error("FOLD_BOTH requires folded pairs without FOLD_BURST or FOLD_PUSH")
             allowed.update({"FOLD_BOTH", "FOLD_BLEND"})
+        if {"FOLD_KEEP", "FOLD_MATES"}.intersection(flags):
+            need = {"FOLD_PAIR", "FOLD_ACT", "ROWSEND", "SINGLE", "BLOCK", "GROUP"}
+            unsafe = {"FOLD_BOTH", "FOLD_BURST", "W2", "PUSH", "FORWARD", "RELAY", "ROWCAST", "COLUMNSEND"}
+            if not args.fold or not need.issubset(flags) or unsafe.intersection(flags):
+                ap.error("Repeated expert weights require the ordinary grouped row-send path")
+            allowed.update({"FOLD_KEEP", "FOLD_MATES"})
         if "FOLD_BLEND" in flags and "FOLD_BOTH" not in flags:
             ap.error("FOLD_BLEND requires FOLD_BOTH")
         if "FOLD_SHORT" in flags:
@@ -392,6 +398,8 @@ def main():
                 "FOLD_ROLL",
                 "FOLD_BOTH",
                 "FOLD_BLEND",
+                "FOLD_KEEP",
+                "FOLD_MATES",
                 "FOLD_LINE",
                 "FOLD_FAN",
                 "FOLD_SLOT",
