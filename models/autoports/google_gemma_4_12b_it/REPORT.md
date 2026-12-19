@@ -468,6 +468,12 @@ chips). Target: p150 = chip 2 of a p300c card (TT_VISIBLE_DEVICES=2; card 2,3 re
 next to this file.
 
 ## Choices and why (running list)
+- Owner note at ~18:20Z on 12-19: (1) the release needs the 22 API spec tests passing or a clear waiver: all 22 pass
+  on every release commit so far (ab8a44d1adb, 35a9412f66b) and are rerun on each new one; no waiver needed. (2) once
+  speed with proven accuracy is mostly done, spend the remaining time on evals that have a model-card score rather than
+  minor improvements or long checks without a reference: added AIME 2026 (card 77.5), MMLU-Pro (77.2) and MMMLU (83.4)
+  to the harness (text-only, offline-gradable; LiveCodeBench v6, BBEH and HLE not chosen: code-execution sandbox,
+  harmonic-mean scoring and a 5% score respectively). They run on the release commit after the prefill window.
 - Prefill package (sliding K-loop narrowing, fused q/k/v epilogue, HiFi3 SDPA) on by default: kept by accuracy
   against fp32 first (agentic, the served workload closest to its bound, KL 0.0265 → 0.0195; reasoning better; code
   p95/top-1 better, mean worse from one position; window1536 top-1 −0.3 point; long32k 0.0089 → 0.0116, within bounds)
