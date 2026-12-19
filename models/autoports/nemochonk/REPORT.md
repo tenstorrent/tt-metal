@@ -1,4 +1,4 @@
-Current item: Test six-block GDP staging across all release profiles | Started 2026-12-19T02:18:24Z | Next: Measure DSA projection interference and tail workers | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Measure later release of six DSA workers and monitor long scan replays | Started 2026-12-19T02:20:03Z | Next: Evaluate MoE expansion overlap and B1 at 1048576 | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1926,3 +1926,22 @@ improvement vs mean control, 38.4 µs better than 4 at 100/59
 within the 20–50 µs estimate. Forward 6.3471. Integration
 .01 h estimate and .004 h through 287+7 CPU tests. Allow
 .09 h for accuracy and HTTP before relying on it.
+
+02:19 UTC. 1797646683 505076a1b7, 22 s. T384 adjacent DSA
+projections in µs. Controls 609.516/609.393, all 12 rank
+tensors restored. W1/W2/both when eliminating most reads
+571.501/542.691/530.366, activation copies 572.651/564.105/
+547.522, all but the first K block 618.151/600.155/612.713,
+all three omissions 470.919/509.257/406.418. Compute-only
+savings are negligible. The combined effects are nonadditive.
+Bound W2 read reduction at 66.76 µs/pair × 576 = 38.45 ms
+at 32K. Test existing retained W2 under four-scatter, .01 h.
+Timing implementation and board check within .12+.025 h.
+
+02:19 UTC. 1797646705 505076a1b7, 68 s. Releasing W1 at
+40 blocks left with W2 on retired relays. Exact projections,
+gross savings 1.763/1.654/1.532/1.560 µs per query at 32768,
+262144, 811008, 1044480. Just below the 1.60 threshold at
+long prefixes. Try 16, .02 h device. If interference scales
+with lead this recovers .203/.178 µs, but leaves ~2.04 µs
+for W1 at selection (1.55–2.58 µs measured before KV).
