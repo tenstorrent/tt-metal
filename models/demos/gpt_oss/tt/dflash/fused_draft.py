@@ -130,9 +130,12 @@ class FusedDraft:
         )
         self.gu, self.down = self.mlp_fused.gate_up, self.mlp_fused.down
         self._load_weights(dtype, banks)
-        # LM head: the verify pass's BFP4 prescreen head (the drafts only need the argmax to agree with the target's
-        # often; the verify pass rescores its candidates in BF8)
-        assert len(verify.lm_head.assignments) == LM_READERS * banks
+        # LM head: the verify pass's BFP4 prescreen weights (the drafts only need the argmax to agree with the target's
+        # often; the verify pass rescores its candidates in BF8). The verify pass always loads them, even when its own
+        # head streams the BF8 weights (the sampled verify with <= 8 rows), so check their layout, not its head's.
+        from .verify import LM_PRESCREEN_READERS
+
+        assert LM_READERS == LM_PRESCREEN_READERS
         self.lm_w, n = verify.lm_weights, verify.lm_n4
         import os as _os
 
