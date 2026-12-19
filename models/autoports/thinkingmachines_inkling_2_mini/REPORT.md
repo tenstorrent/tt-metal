@@ -1,4 +1,4 @@
-Current item: compare HTTP speed on 70c002d4a37 after 22 of 22 API passes | started 2026-12-19 09:14:03 UTC | next: check staggered decoding and retention across the generated page | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: measure tool-turn reuse and audit SWE-short at 70c002d4a37 | started 2026-12-19 09:27:49 UTC | next: complete the nine Pi tasks then start the 100-task eval | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -13,15 +13,15 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 ## Results for the serving configuration
 
-The deployed revision is **3d05333c791**. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
+The deployed revision is **70c002d4a37**. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
-| Decode | B1/B16 at 32,768 cached tokens took 16.1072/94.0246 ms. Floors 5.9058/28.0749 ms, **36.67/29.86%**. At 4,096 the times were 14.1314/65.5314 ms. | [Integrated program timing](#combined-schedule-with-twelve-ordered-visits-at-8c6959f23ad) before promotion. The chosen per-visit schedules match the tested ones for every decode bucket. The largest B1 excess is 4.418 ms in attention and its projection. |
-| Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
-| HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. One-user 4K and 32K TTFT 2.446 and 21.306 s. [All 1,797 decode steps](#cold-http-sweep-at-3d05333c791) used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
-| FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
-| Evaluations | [Short SWE](#short-swe-evaluation-at-3d05333c791) 2/2 raw and 1/2 audited (50%, Wilson 95% 9.45–90.55%) vs 79.2%. [Terminal 2.1 subset](#terminal-bench-21-subset-at-3d05333c791) 4/9 (44.44%, Wilson 95% 18.88–73.33%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+| Decode | At 32,768 cached tokens B1/B16 took **15.7732/86.0354 ms**. Floors 5.9058/28.0749 ms, **37.44/32.63%**. At 4,096 the times were 14.2615/64.8116 ms. | [Integrated comparison](#integrated-comparison-at-778fb43be3b). Same decoder schedule, wider diagnostic cutoff for prefill. |
+| Prefill | At 4,096 and 32,768, 2.32335/20.19175 s and 2.88/3.04% useful FPU. 128-row prompts averaged .15436 s in the full-pool test. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
+| HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
+| FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
+| Evaluations | SWE and Terminal checkpoints running on this worker. At 3d05333c791, [SWE](#short-swe-evaluation-at-3d05333c791) 1/2 audited, [Terminal](#terminal-bench-21-subset-at-3d05333c791) 4/9. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -2407,3 +2407,49 @@ Profile took .0873 h on device. Analysis .012 h. 128-context decode costs .114�
 Engine startup 224.65 s including 223.23 s compilation. The server reported the requested retention interval of 128. All 22 unique API identifiers passed in 439.54 s with the original pinned harness. The parameter suite deliberately exercises options that sample on the host. The parameter table and per-case matrix include this run.
 
 First cold 128-input trials 217.31, 219.47 and 228.44 ms TTFT, engine mean 169.98 ms vs client 221.74 ms. 72.41 tokens/s per user, 63.83 including prefill. At B16 the corresponding TTFTs averaged 1.389 and 1.429 s, 17.55 tokens/s per user, 280.73 total. No preemptions or host decode samples at these two points. Vs earlier 73.19 tokens/s and .21182 s for B1 this is a small short-prefix regression. Measure the gain across long sessions before the final decision.
+
+### Cold HTTP sweep at 70c002d4a37
+
+The same sweep and usage checks as the previous server. The first-token floor column uses the greater of useful FPU and weight-bandwidth minima plus first output work. The tier calculation uses the rounded card parameters separately, as above. Each point produces 128 tokens per request.
+
+| Users | Input | TTFT s | Floor ms | Floor / TTFT | User t/s | Decode t/s | End-to-end t/s | Engine TTFT s | Engine ITL ms | Host steps | Preemptions |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.22174 | 54.796 | 24.71% | 72.41 | 72.41 | 63.83 | 0.16998 | 14.415 | 0/381 | 0.0 |
+| 16 | 128 | 1.42886 | — | — | 17.55 | 280.73 | 235.27 | 1.38890 | 57.423 | 0/127 | 0.0 |
+| 1 | 4096 | 2.35144 | 72.190 | 3.07% | 66.02 | 66.02 | 29.84 | 2.34180 | 15.286 | 0/127 | 0.0 |
+| 1 | 2048 | 1.19030 | 54.949 | 4.62% | 68.35 | 68.35 | 41.98 | 1.16275 | 14.759 | 0/127 | 0.0 |
+| 1 | 8192 | 4.76627 | 142.393 | 2.99% | 65.84 | 65.84 | 19.12 | 4.74746 | 15.307 | 0/127 | 0.0 |
+| 1 | 32768 | 20.49826 | 620.556 | 3.03% | 63.70 | 63.70 | 5.69 | 20.43797 | 16.101 | 0/127 | 0.0 |
+| 16 | 4096 | 21.75220 | — | — | 5.35 | 85.61 | 44.60 | 20.31940 | 198.669 | 0/142 | 0.0 |
+| 16 | 32768 | 178.35126 | — | — | 0.77 | 12.36 | 5.92 | 178.07407 | 1295.397 | 0/247 | 0.0 |
+| 2 | 4096 | 3.61555 | — | — | 30.55 | 61.09 | 32.82 | 3.54011 | 33.450 | 0/128 | 0.0 |
+| 4 | 4096 | 5.96913 | — | — | 16.16 | 64.63 | 36.91 | 5.94145 | 62.100 | 0/130 | 0.0 |
+| 8 | 4096 | 11.66042 | — | — | 9.69 | 77.56 | 41.08 | 10.70388 | 110.914 | 0/134 | 0.0 |
+
+Host sampling covered 0/1797 steps (0.000%).
+
+**FUNCTIONAL** at 128/128. Decode 34.91% of 207.41 t/s, TTFT 9.41× 23.571 ms. FUNCTIONAL needs ≥20.74 t/s and ≤235.71 ms. COMPLETE needs ≥103.70 t/s and ≤47.14 ms. At 512 GB/s the 13.811 ms step reaches 36.31% of the bandwidth bound (5.015 ms). The first-token floor of 54.796 ms is 24.71% of observed TTFT.
+
+#### Interleaved prefill and decode
+
+Client and engine are seconds in 127 output intervals after first text and first token respectively. “Other prefills” weights blocking calls by the number of requests that have entered decode. Model times use 778fb43be3b by bucket and maximum position. The residual includes estimation error. A partially occupied bucket can finish sooner than calibration with every row active. Asynchronous submission intervals can also be shorter than device execution. Preserve negative residuals to show that uncertainty.
+
+| Users | Input | Client s | Engine s | Other prefills s | Decode estimate s | Remainder s | Resident ms | Gap ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 1.7540 | 1.8307 | 0.0000 | 1.7140 | 0.1167 | 14.281 | 0.785 |
+| 16 | 128 | 7.2383 | 7.2928 | 0.0000 | 6.8936 | 0.3992 | 56.295 | 2.016 |
+| 1 | 4096 | 1.9236 | 1.9414 | 0.0000 | 1.8116 | 0.1297 | 15.251 | 0.986 |
+| 1 | 2048 | 1.8582 | 1.8744 | 0.0000 | 1.7618 | 0.1126 | 14.718 | 0.846 |
+| 1 | 8192 | 1.9290 | 1.9440 | 0.0000 | 1.8391 | 0.1050 | 15.152 | 0.671 |
+| 1 | 32768 | 1.9937 | 2.0448 | 0.0000 | 2.0036 | 0.0412 | 15.970 | 0.193 |
+| 16 | 4096 | 23.7359 | 25.2310 | 17.4541 | 8.1319 | -0.3550 | 58.402 | -6.462 |
+| 16 | 32768 | 164.3364 | 164.5154 | 152.1574 | 9.6442 | 2.7139 | 55.161 | -9.288 |
+| 2 | 4096 | 4.1576 | 4.2482 | 1.1653 | 3.0631 | 0.0198 | 23.944 | -0.253 |
+| 4 | 4096 | 7.8603 | 7.8868 | 3.4973 | 4.3363 | 0.0532 | 33.808 | -0.495 |
+| 8 | 4096 | 13.1000 | 14.0861 | 8.1573 | 5.7548 | 0.1740 | 44.950 | -0.665 |
+
+At 32K B1, TTFT improved by .808 s and user rate by 4.46% against 3d05333c791. At B16 over 32K, other prefills account for 152.16/164.52 s (92.5%) of mean engine time in the 127 decode intervals. At B16 over 4K, 17.45/25.23 s (69.2%). These are simultaneous cold inputs. At 128 inputs all rows fit in one prefill, so there is no intervening prefill activity. Client TTFT still exceeds all three one-user targets. Initial sweep analysis .006 h. Check sessions and tool-loop workload with exactly this server before selection.
+
+### Concurrent session checks at 70c002d4a37
+
+The 10 staggered requests reached 9 overlapping generations. The two long streams emitted 10,047 and 10,241 tokens. The six solo reruns matched, as did repeated 64-token greedy and seeded controls, offline controls, the accepted 3d05333c791 streams and the salted cold continuation. The 30,000-input parent with 97 generated tokens gave **30,080 cached positions** on continuation versus 29,952 at 3d05333c791 and zero on the cold control. This reuses the completed page including 80 generated tokens. All 11,318 decode steps ran full sampling on the device. Fresh positions 62,807. No mismatches. Session validation and sweep including startup and API suite took .430 h vs .56 h estimated. SWE-short began on the same server.
