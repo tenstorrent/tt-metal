@@ -285,6 +285,10 @@ def descriptor(
     if expert_rows and not (fold and batch > 1):
         raise ValueError("The extra row buffer is reserved for folded multirow experts")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    # With contiguous input, the DM is the sole producer of CB2.
+    # fold_tiled requires PACK ownership of a previously unused CB2.
+    if {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant) and "INK_FOLD_COMPACT" not in variant:
+        raise ValueError("Fold contiguous stripes directly to avoid dual CB2 producers")
     if "INK_FOLD_COMPACT" in variant and not {"INK_BATCH_STRIPES", "INK_FOLD_BATCH"}.issubset(variant):
         raise ValueError("Direct folding requires contiguous stripes and the two-bank projection")
     if "INK_BATCH_READ" in variant and "INK_BATCH_STRIPES" not in variant:
