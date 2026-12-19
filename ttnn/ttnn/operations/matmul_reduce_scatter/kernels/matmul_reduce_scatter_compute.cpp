@@ -145,13 +145,27 @@ struct FinishInDest {
     }
 };
 
-// Streamed / resident windows are pushed at the nominal size; drop the A rows past core_m after each K-block.
+// PostKBlockFn. Streamed / resident windows are pushed at the nominal size; drop the A rows past core_m after each
+// K-block. With packer L1 accumulation every non-last K-block must pack its partial onto the SAME spill pages: the
+// helper drains them after each K-block but the last two, so this wraps the spill FIFO back to its base (credit-only
+// push + pop of the spill_pages - tiles pages past the core's tiles) after each drained K-block. Block nkb-2 is not
+// drained (the last K-block reloads it), so it is not wrapped.
+template <bool L1_ACC>
 struct PopActPad {
     uint32_t pad;
-    ALWI void operator()(uint32_t, uint32_t, bool) const {
+    uint32_t spill_pad;
+    ALWI void operator()(uint32_t block, uint32_t num_k_blocks, bool) const {
         if (pad) {
             cb_wait_front(cb_act, pad);
             cb_pop_front(cb_act, pad);
+        }
+        if constexpr (L1_ACC) {
+            if (spill_pad && num_k_blocks >= 3 && block < num_k_blocks - 2) {
+                cb_reserve_back(cb_spill, spill_pad);
+                cb_push_back(cb_spill, spill_pad);
+                cb_wait_front(cb_spill, spill_pad);
+                cb_pop_front(cb_spill, spill_pad);
+            }
         }
     }
 };
@@ -171,6 +185,10 @@ void kernel_main() {
     constexpr uint32_t spill_pages = get_compile_time_arg_val(11);  // cb_partial_spill capacity (host spill_pages)
     constexpr bool finish_hold = get_compile_time_arg_val(12) != 0;  // finish=hold (see finish_from_hold)
     constexpr uint32_t hold_pages = get_compile_time_arg_val(13);    // cb_hold capacity (multiple of every subblock)
+    // packer L1 accumulation across K-blocks (gains from nkb >= 3: one pack per K-block boundary and a single
+    // reload, instead of a pack + fp32 reload per boundary)
+    constexpr bool l1_acc = nkb > 2 && get_compile_time_arg_val(14) != 0;
+    using PostKBlock = PopActPad<l1_acc>;
     static_assert(sb_limit >= 1 && sb_limit <= ckl::DEST_AUTO_LIMIT, "subblock limit exceeds DEST");
     constexpr uint32_t a_push = nom_m * kb;
     constexpr uint32_t w_push = kb * nom_n;
@@ -214,7 +232,8 @@ void kernel_main() {
                     cb_wait_front(cb_spill, pad);
                     cb_pop_front(cb_spill, pad);
                 }
-                spill_wr = ((nkb - 1) * tiles) % spill_pages;  // one spill of the core's tiles per non-last K-block
+                // one spill of the core's tiles per non-last K-block; under L1 acc the wraps leave only the last one
+                spill_wr = ((l1_acc ? 1 : nkb - 1) * tiles) % spill_pages;
             }
             const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
             const auto shape = ckl::MatmulBlockShape::of(core_m / sb.h, core_n / sb.w, sb.h, sb.w, kb, nkb);
@@ -231,7 +250,7 @@ void kernel_main() {
                 hold_wr = tiles % hold_pages;
                 ckl::matmul_block<
                     false,
-                    false,
+                    l1_acc,
                     ckl::LastBlockTarget::Out,
                     ckl::OutputCBLayout::SubblockMajor,
                     ckl::matmul_config::InitMode::Short,
@@ -239,7 +258,7 @@ void kernel_main() {
                     ckl::InputPolicy::WaitAndPopPerKBlock,
                     FinishInDest,
                     ckl::NoPreKBlock,
-                    PopActPad>(
+                    PostKBlock>(
                     act_buf,
                     weight_buf,
                     hold_buf,
@@ -249,12 +268,12 @@ void kernel_main() {
                     ckl::NoPreKBlock{},
                     nom_n,
                     0,
-                    PopActPad{(nom_m - core_m) * kb});
+                    PostKBlock{(nom_m - core_m) * kb, (spill_pages - tiles % spill_pages) % spill_pages});
                 finish_from_hold<sb_limit>(fwd, bwd, tiles, P_land);
             } else {
                 ckl::matmul_block<
                     false,
-                    false,
+                    l1_acc,
                     ckl::LastBlockTarget::Out,
                     ckl::OutputCBLayout::SubblockMajor,
                     ckl::matmul_config::InitMode::Short,
@@ -262,7 +281,7 @@ void kernel_main() {
                     ckl::InputPolicy::WaitAndPopPerKBlock,
                     FinishInDest,
                     ckl::NoPreKBlock,
-                    PopActPad>(
+                    PostKBlock>(
                     act_buf,
                     weight_buf,
                     fin_buf,
@@ -272,7 +291,7 @@ void kernel_main() {
                     ckl::NoPreKBlock{},
                     nom_n /* in1_per_core_w: W windows keep the nominal row stride */,
                     0,
-                    PopActPad{(nom_m - core_m) * kb});
+                    PostKBlock{(nom_m - core_m) * kb, (spill_pages - tiles % spill_pages) % spill_pages});
             }
         } else {
             // empty extent in this piece: drain the windows the line pushed anyway

@@ -37,6 +37,9 @@ D_STREAM = 2  # streamed operand windows in flight
 D_FIN = 2  # cb_finished piece slots
 # Line plans take LINE_D_FIN cb_finished slots when that keeps the plan's K-block (see _tune_plan)
 LINE_D_FIN = 4
+# Packer L1 accumulation across K-blocks (nkb >= 3): each non-last K-block packs onto the same fp32 spill pages with
+# the packer adding, and the last K-block reloads once, instead of a pack + fp32 reload per K-block boundary.
+PACKER_L1_ACC = True
 D_STAGE = 8  # cb_port_stage packets
 # Port pipeline (Refinement 3). The port reader keeps up to PORT_READ_DEPTH packet pulls in flight across the cores it
 # serves (trid ring; 1 = the old read / barrier / push per packet). The port sender sends up to STAGE_BATCH packets,
@@ -149,7 +152,7 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows", "port_noc",
-# "line_order", "dest_sync", "line_rotate", "d_fin".
+# "line_order", "dest_sync", "line_rotate", "d_fin", "l1_acc".
 _PLAN_OVERRIDES: dict = {}
 # perf work only: TT_MRS_OVERRIDES='{"C": 1}' pins knobs from the environment (merged in at import)
 _PLAN_OVERRIDES.update(json.loads(os.environ.get("TT_MRS_OVERRIDES") or "{}"))
@@ -1089,6 +1092,7 @@ def create_mesh_program_descriptor(
             plan.spill_pages,
             int(fin == "hold"),
             plan.spill_pages,  # cb_hold capacity: P rounded up to a multiple of every subblock size
+            int(bool(_PLAN_OVERRIDES.get("l1_acc", PACKER_L1_ACC))),
         ]
         return reader_ct, compute_ct
 
