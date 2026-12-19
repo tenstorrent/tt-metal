@@ -1,4 +1,4 @@
-Current item: Trace excess KL in the complete 720-token tool reply | Started 2026-12-19T09:23:54Z | Next: Quantify precision choices on short and long expert routes | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Control recurrent source rounding on the served path | Started 2026-12-19T09:29:26Z | Next: Compare ingress captures against FP32 layer states | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2213,3 +2213,11 @@ At T4096, 1797671948 (.015 h) retained W2 plus tiled W1 550.46→468.46 µs on t
 38254e1966f passed 379 + 8 CPU tests (.040 h with hooks). 1797672063 (.0445 h) replayed the complete response from 1797665298. Exactly 720/720 IDs match HTTP, 192 tokens restored, all 720 logit rows bit-identical cold vs warm. FP32 top 1 agreed on 708/720 (98.33%). Mean KL .00196462 passed. P95 .01013786 exceeds the .010 limit by .00013786 and fails. Token indices of FP32 disagreements were 62, 141, 238, 270, 422, 423, 444, 448, 461, 496, 550, 570. Estimate .10 h CPU to compare positions, distribution shifts and first layer changes across interventions.
 
 09:26 UTC. CPU vocabulary estimate .026 h. Fit actual TT hidden inputs from 8192 logit columns, then test the fit on a different 8192. Relative RMS .0002915 for the 720-token case. Restoring BF16 at these fitted inputs projects mean/p95 .001951/.009518, top-1 98.33%. Raising only the first 1280 of each 8192 output channels yields .001967/.010450, 98.19%. The separate 128-output FP32 continuation gains nothing from BF16 alone (.005008/.026516). This still needs earlier-layer diagnosis. Estimates omit device accumulation changes. Check the entire head in isolation across six corpora (.09 h device, at least .369 ms extra reads/step) before choosing it.
+
+#### 09:29 UTC • Controlled source rounding and inline state
+
+968038517ea passed 380 + 8 tests. CPU common-prefix split took 8.5 s. The tool-control and tool-reply teachers predict the same first 62 tokens. TT logits are identical through all 63 common inputs. FP32 maximum absolute difference .0005665 between the two different lengths. The first 63 have mean/p95 .004879/.027304, 9 over .010. Positions 63–127 of the served continuation .001881/.009688, 4 over, and 128–719 .001664/.008557, 25 over. The other 65 inputs of the FP32 continuation .004920/.019110, 9 over. Keep the complete-window gates unchanged.
+
+1797672224 (.088 h) versus 1797653286. With inline snapshots, all 80 warm and 80 cold prompt digests, lengths, cache counts and 6480 tokens identical, peak 16. Warm 53.273→51.073 s (369152 cached tokens), cold 104.678→102.573 s. No host draws among 3424 decode steps, vs 0/3425 in the control. 346 saves each. Retain for further stagger and full conversation trials.
+
+For GDP nearest pack rounding, CPU residual trials reduced tool-reply cutoff RMS .00095420→.00088740 and routing changes 273→234 of 18320. Stagger-0 214→209 of 12800, but near ties there 178→182. Add an explicit launcher setting to isolate prompt from decode and ensure an inherited diagnostic variable cannot enable the experiment in a normal launch. Projection and DRAM work unchanged. Estimate .04 h integration plus .09 h per full replay.

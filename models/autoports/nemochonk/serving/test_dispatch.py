@@ -213,6 +213,22 @@ class TestDispatch(unittest.TestCase):
         for key in extra:
             self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
 
+    def test_gdp_pack_round(self):
+        from ..tt import dispatch
+        from .launch import weight_environment, worker_environment
+
+        try:
+            with patch.dict(os.environ, NEMO_GDP_PACK_ROUND="both", NEMO_STAGE_INPUT="6"):
+                worker_environment(weight_environment(options([])))
+                self.assertEqual(os.environ["NEMO_GDP_PACK_ROUND"], "off")
+                self.assertNotIn("NEMO_STAGE_INPUT", os.environ)
+        finally:
+            importlib.reload(dispatch)
+        for mode in ("off", "decode", "prompt", "both"):
+            cfg = options(flags(options(["--gdp-pack-round", mode])))
+            self.assertEqual(cfg.gdp_pack_round, mode)
+            self.assertEqual(weight_environment(cfg)["NEMO_GDP_PACK_ROUND"], mode)
+
     def test_gdp_transport(self):
         flags0 = "--prefill-4096 --dual --shadow-v --rolling-gdp".split()
         for name in ("lead8", "direct8", "direct8lead8", "wave64"):

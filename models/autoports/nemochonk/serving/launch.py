@@ -154,6 +154,11 @@ def interleave_options(parser):
         help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
     )
     parser.add_argument(
+        "--gdp-pack-round",
+        choices=("off", "decode", "prompt", "both"),
+        help="Round GDP sources to nearest before unpacking to ten fraction bits",
+    )
+    parser.add_argument(
         "--gdp-transport",
         choices=("lead8", "direct8", "direct8lead8", "wave64"),
         help="4096-row GDP output transfer and next input release schedule",
@@ -623,6 +628,7 @@ def weight_environment(args):
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
+        NEMO_GDP_PACK_ROUND=getattr(args, "gdp_pack_round", None) or "off",
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_SHORT_READ=getattr(args, "short_read", None) or "",
@@ -831,6 +837,7 @@ def worker_environment(environment):
     os.environ.pop("NEMO_BATCH_SHARED_DEPTH", None)
     os.environ.pop("NEMO_PREFIX_INLINE", None)
     os.environ.pop("NEMO_SPLIT_EXPANSION", None)
+    os.environ.pop("NEMO_STAGE_INPUT", None)
     os.environ.update(environment)
     # The CLI defaults to spawn, but a fork inherits the launcher's
     # imports. Refresh the CPU-only constants before vLLM imports MoE.
