@@ -144,7 +144,20 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
-        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d, th=th)
+        prog = pa.build_program(
+            mesh,
+            W,
+            attn_d,
+            xres_d,
+            xo_d,
+            xob_d,
+            B,
+            ready,
+            full=full,
+            prof=prof_d,
+            th=th,
+            ring_blocks=int(os.environ.get("P4_RING", "0")) or None,
+        )
         io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam(th)] + ([prof_d] if prof_d else [])
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(mesh)
