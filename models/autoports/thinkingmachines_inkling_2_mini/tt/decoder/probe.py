@@ -175,6 +175,7 @@ if __name__ == "__main__":
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     ap.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
+    ap.add_argument("--half-wo", action="store_true", help="Upload the scaled binary16 WO bank")
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
         "--stripe-profile-space",
@@ -182,6 +183,15 @@ if __name__ == "__main__":
         help="Reserve another 16 KiB for code in unpaired, fixed, resident stripe profiles",
     )
     args = ap.parse_args()
+    if args.half_wo:
+        if "INK_HALF_WO" not in args.variant:
+            args.variant = (*args.variant, "INK_HALF_WO")
+        from .variants import schedule
+
+        # The isolated probe passes options directly to descriptor.
+        # Verify the same weight and activation constraints as the graph.
+        for batch in args.batches:
+            schedule(args.variant, batch)
     if args.stripe_profile_space and (
         not args.stripe_profile
         or not {"INK_STRIPE", "INK_RESIDENT", "INKLING_FIXED_SPLITS"}.issubset(args.variant)
@@ -210,8 +220,19 @@ if __name__ == "__main__":
         for visit in args.visits:
             print("loading", visit)
             weights = load(
-                mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant, paired="INK_LOW_REL" in args.variant
+                mesh,
+                ckpt,
+                VISITS[visit],
+                scaled="INK_MOE_OUTER" in args.variant,
+                paired="INK_LOW_REL" in args.variant,
+                signs="INK_TP_SIGNS" in args.variant,
             )
+            if args.half_wo:
+                from .planes import configure_output_layer
+
+                configure_output_layer(
+                    mesh, ckpt.layer(VISITS[visit], experts=None), weights, signs="INK_TP_SIGNS" in args.variant
+                )
             if args.route_planes != 1:
                 from ..moe.planes import expand
 

@@ -60,6 +60,8 @@ VARIANTS = (
     "INK_LOCAL_CTRL",
     "INK_CTRL_BLOCK",
     "INK_CTRL_SPLIT_DOWN",
+    "INK_CTRL_FOLD",
+    "INK_WO_FOLD",
     "INK_CTRL_UP_BLOCK",
     "INK_CTRL_REUSE",
     "INK_LOCAL_WO",
@@ -233,7 +235,6 @@ def schedule(variant, rows):
         if not required.issubset(variant) or {
             "INK_TINY_HEADS",
             "INK_WO_MASK_PIPE",
-            "INK_WO_FOLD",
             "INK_LIGHT_LATE",
         }.intersection(variant):
             raise ValueError("Scaled WO needs paired attention and ordinary local masks")
@@ -286,7 +287,7 @@ def schedule(variant, rows):
             )
         )
     else:
-        skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV"))
+        skip.update(("INK_PREFETCH_LOCAL", "INK_FOLD_QKV", "INK_CTRL_FOLD", "INK_WO_FOLD"))
         skip.update(
             (
                 "INK_PULL_STRIPES",
@@ -430,6 +431,8 @@ def visit_schedule(variant, visit):
     if visit < n:
         return variant
     drop = {
+        "INK_CTRL_FOLD",
+        "INK_WO_FOLD",
         "INK_LOCAL_CTRL",
         "INK_LOCAL_WO",
         "INK_WO_MASK_BLOCK",

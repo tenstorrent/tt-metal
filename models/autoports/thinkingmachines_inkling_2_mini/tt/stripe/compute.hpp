@@ -8,6 +8,9 @@
 #include "../controller/down.hpp"
 #ifdef INK_LOCAL_CTRL
 #include "../controller/local.hpp"
+#if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
+#include "../controller/fold.hpp"
+#endif
 #elif defined(INK_CTRL_PLANES)
 #include "../controller/split.hpp"
 #endif
@@ -532,7 +535,12 @@ inline void compute(
     // per tile. Full rotations preserve every zero row in CB60. At the
     // first up projection only the sixteen non-down owners need a fill.
     const bool fill_down = initialize;
-    const bool fill_up = initialize && local >= control::down_workers;
+    bool fill_up = initialize && local >= control::down_workers;
+#if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
+    // The folded down operands use a different zero pattern. Each
+    // owner must clear its up masks before the first up product.
+    fill_up |= count == 1 && local < 8;
+#endif
 #elif defined(INK_LOCAL_CTRL)
     constexpr bool fill_down = true, fill_up = true;
 #endif
@@ -711,12 +719,19 @@ inline void compute(
             reconfig_data_format<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format(16);
 #ifdef INK_LOCAL_CTRL
-            reconfig_data_format<SrcOrder::Reverse>(9, 60);
-            if constexpr (control::down_workers == 16) {
-                control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots, 8, true>(
-                    fill_down, local < 8 ? 0 : 2);
-            } else {
-                control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>(fill_down);
+#if defined(INK_CTRL_FOLD) && defined(INK_NARROW_COMPUTE)
+            if (count == 1) {
+                control::folded_projection<9, 15, 60, 16, 36>(count);
+            } else
+#endif
+            {
+                reconfig_data_format<SrcOrder::Reverse>(9, 60);
+                if constexpr (control::down_workers == 16) {
+                    control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots, 8, true>(
+                        fill_down, local < 8 ? 0 : 2);
+                } else {
+                    control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>(fill_down);
+                }
             }
 #elif defined(INK_CTRL_PLANES)
             control::split_project<9, 15, 16, 36, 6, INK_CTRL_PLANES>();

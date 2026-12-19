@@ -1131,3 +1131,55 @@ of the ordinary stage and decoder and 25 additional half WO stage
 builds passed without whole-vector PACK spills. About 0.10 agent h
 through the offline tests. The decoder activation remains separate
 until the direct stage checks pass.
+
+## B1 folded results and isolated decoder proposal
+
+Log `d872ceb22a-1797642669`, 0.0038 device h. Both mask builders
+passed the WO checks at visits 18, 23, 41, 0 and 47. The first three
+also passed the controller down checks. All 16 input rotations, four
+ranks and both raw terms matched the reference exactly, as did trace
+replays. The maximum term-relative error against FP64 was 1.834 ppm.
+
+| Median µs | Four sums | Fold with split_row | Fold with gather | Fold math floor |
+| --- | ---: | ---: | ---: | ---: |
+| WO | 42.36 | 27.99 | 44.41 | 2.28 |
+| Down | 40.87 | 24.52 | 48.28 | 3.41 |
+
+Use split_row for both projections and keep gather confined to the
+probe. Median differences project to 1.47 ms per B1 step if the gains
+are fully exposed in 48 calls to each kernel. These standalone runs
+include DRAM input and output. A fused visit already has activations
+in L1 and overlaps some of the controller and WO traffic.
+
+INK_CTRL_FOLD and INK_WO_FOLD select the B1 decoder variants. Both
+retire the complete CB11 scratch ring before the following layer
+phase, without additional buffers. A folded down product changes the
+CB60 mask pattern. Its owners clear both up slots, or all three in
+decode, before scattering. Both options drop at later light visits
+and for batches above one. The --half-wo upload uses the same layer
+helper as the full graph, including the negative weights on odd ranks
+when INK_TP_SIGNS is present.
+
+Estimate 0.14 agent h and 0.065 device h for two decoder comparisons.
+The host schedule test covered every batch and visit, both late
+schedules and all seven missing or conflicting half WO options.
+Fifteen offline RISC builds passed without whole-vector PACK spills
+with ordinary, signed half and signed half plus controller reuse
+and early routing. About 0.04 agent h for initial integration.
+
+Log `b4f8450ebc-1797644201`, 0.0111 device h. All 104 width and
+implementation combinations matched both terms exactly for all 16
+rotations, including the signed half WO bank and trace replays. The
+merged signed WO error was 0.669–1.503 ppm versus FP64. These are
+median µs on the standalone stage with split_row.
+
+| Projection | Reference | B1 | B2 | B3 | B4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WO | 43.39 | 28.84 | 34.41 | 40.86 | 47.82 |
+| Signed half WO | 42.30 | 27.82 | 34.65 | 41.04 | 46.94 |
+| Down | 41.50 | 24.10 | 33.50 | 42.92 | 53.37 |
+
+Only B1 enters the decoder experiments. B2 merits a separate study,
+while B3 was near neutral and B4 regressed on every projection.
+The half WO format check now permits B1 folding. All seven checks
+for missing flags and incompatible schedules remain in force.

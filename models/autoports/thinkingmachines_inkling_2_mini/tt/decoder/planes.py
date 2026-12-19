@@ -68,21 +68,24 @@ def half_weights(packed, shift=15):
     return words.view(torch.bfloat16)
 
 
+def configure_output_layer(mesh, params, w, *, signs):
+    from .weights import put
+
+    matrices = []
+    for rank in range(4):
+        packed = output(params, rank)
+        if signs and rank % 2:
+            packed.neg_()
+        matrices.append(half_weights(packed, shift=16))
+    w["o"] = put(mesh, matrices, tile=True)
+    w["half_wo"] = True
+
+
 def configure_output(net, checkpoint):
     import ttnn
 
-    from .weights import put
-
     for index, w in enumerate(net.weights):
-        params = checkpoint.layer(index, experts=None)
-        matrices = []
-        for rank in range(4):
-            packed = output(params, rank)
-            if net.signs and rank % 2:
-                packed.neg_()
-            matrices.append(half_weights(packed, shift=16))
-        w["o"] = put(net.mesh, matrices, tile=True)
-        w["half_wo"] = True
+        configure_output_layer(net.mesh, checkpoint.layer(index, experts=None), w, signs=net.signs)
         ttnn.synchronize_device(net.mesh)
 
 
