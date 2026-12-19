@@ -152,6 +152,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:35 | Chunked W13 lead and alternating schedules | 0.06 | 0.04 | Five masks checked over 20,183,040 high and low pairs. Unselected binaries retain all five instruction streams. |
 | 03:37 | Repeated W2 reuse and adjacent W13 peer exchange | 0.12 | 0.08 | Probe-only. C++ checked 1,113,214 waves and 7,992,498 slots. All five baseline instruction streams match. |
 | 03:42 | Adjacent W13 column pairs with shared folded inputs | 0.14 | 0.11 | Probe-only. Exhaustive ownership check for 2,198,340 columns. All five baseline instruction streams match. |
+| 03:51 | Compare ordered products independently of folded controls | 0.035 | 0.025 | Explicit ordered baseline plus CACHE, SEPARATE_LOW and DIRECT_LOW. CLI and call checks passed. |
 
 ### Device results on 8f3296e606b
 
@@ -982,3 +983,7 @@ The host test used the compiled reuse and pairing functions for all equal-neighb
 Each new W13 worker expands eight input tiles and multiplies them into gate and up for two adjacent columns. The four FP32 destinations use identical K order. Column eight has a separate set of single-column workers. Four disjoint groups divide the full block list among 21, 22 or 23 workers per pair, with the remaining 24, 20 or 16 workers assigned to the ninth column. The result always lands in the original nine-stripe stash. One whole weight burst stays on the worker across repeated blocks. A second weight burst occupies CB57 after the router retires. Reducing the input ring from 24 to 16 pages allows both FP32 product and reduction rings to grow from two to four pages with unchanged total L1. Thirteen of the 16 input pages serve as W2 redistribution scratch after the full W13 fence.
 
 The 22-worker paired case shares the input expansion once per pair, about 5/9 of the previous expansion work. Its ideal critical-path W13 matrix floor at 2048 rows is 3.84 × 24 / 22 = 4.19 ms before slot imbalance. Applying the 12/20 single-worker ratio to the previous 14.71 ms solo W13 time suggests about 8.83 ms for that group. Target a 2 ms improvement over the measured 11.65 ms cooperative W13 time. Host tests enumerated all 115 legal multiples of 12 blocks for each setting, checking the worker, column, source interval, local address and exact one-time destination coverage. The probe requires more than 32 live tokens.
+
+### Ordered prefix comparison
+
+The precision probe option `--also-ordered` runs an independent original high-only baseline before each folded visit. The cached activation path, separate activation halves and direct low destination path all compare their raw TP partials, expert IDs, routing weights and batch prefixes bit for bit. The folded sweep retains its own independent baseline. These groups preserve different summation orders and are never treated as interchangeable for the exact checks. No graph dispatch changes.

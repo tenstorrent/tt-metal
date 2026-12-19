@@ -281,9 +281,23 @@ def main():
     )
     ap.add_argument("--signed-w13", action="store_true")
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument(
+        "--also-ordered",
+        action="store_true",
+        help="Measure independent ordered expert controls before each folded visit",
+    )
     args = ap.parse_args()
     if args.fold and (args.planes != 8 or args.mask_low or args.parts or args.fine_a or args.expert_sum):
         ap.error("--fold requires ordinary high-only expert masks")
+    if args.also_ordered and not (
+        args.fold
+        and args.precise_situ
+        and args.precise_norm
+        and args.route_sum
+        and args.route_planes == 8
+        and args.modes == ["XA"]
+    ):
+        ap.error("--also-ordered needs folded XA with corrected SiTU, norm, eight router planes and four router sums")
     if args.signed_w13 and not all(int(v[-1]) in (2, 3) for v in args.parts or (str(args.expert_sum),)):
         ap.error("--signed-w13 requires W13 quarters in sum mode 2 or 3")
     if args.parts and (args.expert_sum or args.fine_a or args.planes != 8 or args.modes != ["XA"]):
@@ -437,6 +451,30 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
+            if args.also_ordered:
+                # Each arithmetic order has its own bit-exact baseline.
+                # Compare every variant, batch prefix, rank and route.
+                print("ordered visit", visit, flush=True)
+                check(
+                    mesh,
+                    golden,
+                    ckpt,
+                    visit,
+                    args.modes,
+                    [
+                        "base",
+                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD",
+                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+SEPARATE_LOW",
+                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+DIRECT_LOW",
+                    ],
+                    precise_situ=True,
+                    precise_norm=True,
+                    batches=args.batches,
+                    planes=8,
+                    route_planes=8,
+                    route_sum=True,
+                )
+                print("folded visit", visit, flush=True)
             check(
                 mesh,
                 golden,
