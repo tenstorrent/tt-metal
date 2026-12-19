@@ -1,4 +1,4 @@
-Current item: Assess ordered append in the DSA mask reader | Started 2026-12-19T07:45:39Z | Next: Check T4096 sender isolation and tooling accuracy | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Localize expert routing errors in recorded decode states | Started 2026-12-19T07:47:45Z | Next: Compare T4096 delivery and T128 early routing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1901,3 +1901,11 @@ GDP BFP8_B alone with protected V plus BF16 head input and BFP8_B weights .00195
 CPU perturbations 07:33:24–07:42:16 .148 h elapsed for seven, .019/.019/.018/.022/.018/.020/.027 h individually. All three rounding modes plus GDP and head compression, .002277/.010458, 126/128 on tool-control. Same internal approximation with exact head .002303/.010976. In isolation BF16 inputs and BFP8_B head .000039/.000157. Prioritize upstream. No relaxation of accuracy requirements.
 
 07:45 UTC. 350 + 8 host tests passed, .017 h. Extended profile exposed for explicit sessions and SWE, existing defaults unchanged. Additional GDP prompt structural study in parallel, estimate 1–3 h, aim at least 6 ms per T4096. For ordered append, measured 5.990 µs/query stream of which up to 1.17 µs/query in candidate service, near 1.27 µs with faster scanning and larger credits. Forecast .2–.5 µs/query at 811008 depending on burstiness. Compare 1797652907 and 1797666257.
+
+#### 07:47 UTC • Router observation
+
+1797666257, .033 h. At P811008 --hit-path got 7.396 vs 7.457 µs/query scan, 5.967 vs 5.990 in stream, last worker 1.347 vs 1.356 consume on the 8 real layers. Host 13.390 vs 13.010, below projected gain. Deferred paired run checks integrated effect.
+
+Add exact selection readback at the four highest KL positions per control, estimate .05 h. Measure switches at the actual input with the same gate evaluated on CPU versus the device's top ten. The CPU route oracle on TT activations is diagnostic only. Count all expert selection errors against original FP32 IDs. No speed gain expected from observation itself. Prior isolated CPU residual perturbation went from .077671 KL to about .000005 when the original FP32 expert choices were held fixed.
+
+1797666378, .025 h. All 16 T4096 sender snapshots exact. L5/L27 in µs, prefix32 7772.803/7548.746 to local delivery 7792.440/7597.680. Headers2 7748.826/7561.193 to 7839.755/7545.436. Join64-late 7829.736/7566.480 to 7832.159/7596.053. Fence8 delivery 7755.412/7613.411. Local delivery reduced one of the sender waits (75.31/75.37 to 54.99/57.28) but lost end-to-end. Keep control.

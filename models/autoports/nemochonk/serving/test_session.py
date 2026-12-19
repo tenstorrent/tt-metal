@@ -14,6 +14,14 @@ from .session import compare, fixed, session, trajectory
 
 
 class TestTeacherSession(unittest.TestCase):
+    def test_ingress_selection(self):
+        from .ingress import validate_ids
+
+        validate_ids(torch.arange(502, 512, dtype=torch.int32))
+        for x in (torch.arange(503, 513), torch.arange(-1, 9), torch.arange(9), torch.zeros(10)):
+            with self.assertRaises(ValueError):
+                validate_ids(x)
+
     def test_ingress_positions(self):
         from .ingress import largest
 

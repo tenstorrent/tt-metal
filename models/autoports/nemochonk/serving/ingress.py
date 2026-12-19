@@ -49,8 +49,11 @@ class Observer:
         import ttnn
 
         from ..tt.dense import ring
+        from ..tt.moe import MoE
+        from ..tt.trace_long import host
 
         self.rows = []
+        self.routes = {}
         self.ops[0]()
         for index, (op, dst) in enumerate(zip(self.ops[1:-1], self.path[1:], strict=True)):
             op()
@@ -62,6 +65,20 @@ class Observer:
             assert len(shards) == 4 and torch.isfinite(shards[0]).all(), index
             assert all(torch.equal(shards[0], x) for x in shards[1:]), index
             self.rows.append(shards[0].clone())
+            if self.gen.model.pattern[index] == "E":
+                views = self.gen.model.moe_exchange._buffers
+                selected = views[5, 1]
+                replicas = [
+                    ring.tile_rows_to_flat(ttnn.to_torch(t), 1024).reshape(1024).view(torch.int32)[:10].clone()
+                    for t in ttnn.get_device_tensors(selected)
+                ]
+                assert len(replicas) == 4 and all(torch.equal(r, replicas[0]) for r in replicas[1:])
+                validate_ids(replicas[0])
+                parts = 3 if MoE.gate_fraction else 2 if MoE.correction else 1
+                shortcut = host(views[1, 3 * parts], 3072 * parts)[-6144:]
+                self.routes[index] = dict(
+                    selected=replicas[0], scores=host(views[4, 1], 1024).view(torch.float32), shortcut=shortcut
+                )
         self.ops[-1]()
 
 
@@ -80,7 +97,12 @@ def one(model, x, table, i, trace):
     )[0, 0]
 
 
-def replay(model, case, table, chunk, positions, ordinary):
+def validate_ids(ids):
+    if ids.shape != (10,) or ids.unique().numel() != 10 or ids.min() < 0 or ids.max() >= 512:
+        raise ValueError(f"Invalid decode route {ids}")
+
+
+def replay(model, case, table, chunk, positions, ordinary, routes=None):
     x, start = case.inputs, case.start
     observer = Observer(model.generator)
     logits = torch.empty_like(case.reference["logits"])
@@ -94,6 +116,13 @@ def replay(model, case, table, chunk, positions, ordinary):
             with patch.object(observer.binding, "forward", observer):
                 z = one(model, x, table, i, False)
             layers[i] = torch.stack(observer.rows)
+            if routes is not None:
+                assert len(observer.routes) == 28
+                # Match route_diff.project. Expert program j+1 uses the
+                # residual before attention j, produced by j-1.
+                routes[i] = {
+                    j: dict(output=value, **observer.routes.get(j, {})) for j, value in enumerate(observer.rows)
+                }
             print("observed", case.name, ordinary, i, flush=True)
         else:
             z = one(model, x, table, i, True)
@@ -129,14 +158,17 @@ def check(model, directory, case, chunk, count, output=Path(".")):
     positions = largest(case.reference, previous, case.mask, count)
     gen = model.generator
     table = (1 + torch.randperm(gen.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
-    single, b = replay(model, case, table, chunk, positions, False)
+    one_routes, cold_routes = {}, {}
+    single, b = replay(model, case, table, chunk, positions, False, one_routes)
     result = dict(largest=positions, single=score(case.reference, single, case.mask))
     torch.save(single, output / f"ingress_{case.name}.pt")
     print("single token prefix", case.name, result["single"]["all"], flush=True)
-    cold, a = replay(model, case, table, chunk, positions, True)
+    cold, a = replay(model, case, table, chunk, positions, True, cold_routes)
     assert torch.equal(cold["logits"].view(torch.int32), previous["logits"].view(torch.int32))
     result["cold"] = score(case.reference, cold, case.mask)
     result["layers"] = hidden(directory, gen.model.pattern, positions, a, b)
+    for mode, rows in (("cold", cold_routes), ("single", one_routes)):
+        torch.save(rows, output / f"routes_{mode}_{case.name}.pt")
     torch.save(dict(cold=a, single=b), output / f"hidden_{case.name}.pt")
     (output / f"ingress_{case.name}.json").write_text(json.dumps(result, indent=2) + "\n")
     print("cold trace exact", case.name, len(cold["logits"]), flush=True)
