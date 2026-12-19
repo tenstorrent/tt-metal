@@ -145,8 +145,8 @@ This holds verbatim for both prefetcher variants and across the fit-ladder
 sub-band/M-chunk paths — the receiver's per-block byte layout is
 sub-band/chunk-order invariant (see §6 for how the DRAM-core path splits a
 block into sub-bands/chunks). The
-DRAM-prefetcher validator
-(`tests/tt_metal/tt_metal/test_kernels/misc/gcb_validator_receiver.cpp`)
+PrefetcherPipe validator
+(`tests/tt_metal/tt_metal/test_kernels/misc/prefetcher_pipe_validator_receiver.cpp`)
 relies on this mapping to derive expected bytes from the source tensor via
 `TensorAccessor`.
 

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Bandwidth-bench receiver for PrefetcherPipe delivery: the PrefetcherPipe counterpart of
-// gcb_bench_discard_receiver.cpp. Per-entry wait_front + pop_front in a loop, discards the data.
+// Bandwidth-bench receiver for PrefetcherPipe delivery. Per-entry wait_front + pop_front in a loop,
+// discards the data.
 //
 // Draining one entry at a time (rather than one wait_front(num_iters)) is what keeps the ring --
 // which holds only a few entries of in-flight data -- refilling as the sender pushes through

@@ -52,27 +52,56 @@ In order to add a new device operation, follow the directory structure shown bel
  Add as many program factories as needed. But the minimum requirement is one program factory.
 
 .. note::
- **All new operations must use the ProgramDescriptor pattern** (see below).
- The old ``CachedProgram`` / ``shared_variables_t`` pattern is legacy and should not
- be used for new operations.
+ **New operations use a Metal 2.0 spec factory** (``create_program_artifacts``, see below), as the
+ example does. Every TT-NN program factory is being ported to one so that operations run on Quasar
+ (#68117). The ``ProgramDescriptor`` pattern and the older ``CachedProgram`` / ``shared_variables_t``
+ pattern remain only in operations that have not been ported yet; do not use them for new operations.
 
 A concrete example of a device operation can be found in `ttnn/cpp/ttnn/operations/examples/example/device`
 
-ProgramDescriptor Pattern (Recommended)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Metal 2.0 Spec Factory (Recommended)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The **ProgramDescriptor** pattern is the recommended way to write program factories.
+A program factory with a static ``create_program_artifacts`` describes the program as a Metal 2.0
+``ProgramSpec`` and returns it with its ``ProgramRunArgs``, the values of one call:
+
+.. code-block:: cpp
+
+   struct MyDeviceOperation {
+       // ... operation_attributes_t, tensor_args_t, etc. ...
+
+       struct MultiCore {
+           static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+               const operation_attributes_t& operation_attributes,
+               const tensor_args_t& tensor_args,
+               tensor_return_value_t& tensor_return_value);
+       };
+       using program_factory_t = std::variant<MultiCore>;
+   };
+
+- The ``ProgramSpec`` holds the tensor parameters, the dataflow buffers between kernels, and one
+  ``KernelSpec`` per kernel with its dataflow buffer and tensor bindings and the names of its runtime
+  arguments. Kernels find everything by name (``dfb::``, ``tensor::``, ``args::``).
+- The ``ProgramRunArgs`` holds the runtime argument values per core and the common ones, and the
+  tensors for each tensor parameter.
+- The framework builds and caches the program and rebinds the tensors on every cache hit, so most
+  factories need nothing else. A factory whose other values change between calls with the same
+  program (a random seed, for example) also defines ``override_runtime_arguments`` returning a
+  ``ProgramRunArgs``; one that needs a different program per device defines
+  ``create_mesh_workload_artifacts`` instead. The concepts are in ``ttnn/api/ttnn/operation_concepts.hpp``.
+
+:ref:`generic_op_program_spec` describes the ``ProgramSpec`` and ``ProgramRunArgs`` fields, and the
+full example files below show a complete factory.
+
+ProgramDescriptor Pattern (Legacy)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Operations that have not been ported to a spec factory yet use the **ProgramDescriptor** pattern.
 Instead of imperatively constructing a ``Program`` object and returning a ``CachedProgram``,
-you declaratively describe the program using a ``ProgramDescriptor`` struct. The framework
+they declaratively describe the program using a ``ProgramDescriptor`` struct. The framework
 then handles program construction, caching, and buffer address patching on cache hits.
 
-**Key benefits:**
-
-- **No ``shared_variables_t``** — you don't need to store kernel handles or core lists.
-- **No manual buffer address patching** — the framework auto-patches buffer addresses on cache hits.
-- **Cleaner code** — the declarative style is easier to read and less error-prone.
-
-**Single-descriptor operations (recommended):**
+**Single-descriptor operations:**
 
 Place ``create_descriptor`` directly on the operation struct. No wrapper struct,
 ``program_factory_t``, or ``select_program_factory`` needed:
@@ -183,7 +212,10 @@ with ``create_descriptor`` and put them in a variant:
    This enables automated tooling to introspect which circular buffers each kernel
    references without parsing the kernel source.
 
-Full example files:
+Full Example
+^^^^^^^^^^^^
+
+The example's spec factory, in full:
 
 .. literalinclude::  examples/example/device/example_device_operation.hpp
    :language: cpp
@@ -195,12 +227,6 @@ Full example files:
    :language: cpp
    :linenos:
    :caption: ttnn/cpp/ttnn/operations/examples/example/device/example_device_operation.cpp
-
-
-.. literalinclude::  examples/example/device/single_core_program_factory.cpp
-   :language: cpp
-   :linenos:
-   :caption: ttnn/cpp/ttnn/operations/examples/example/device/single_core_program_factory.cpp
 
 
 .. literalinclude::  examples/example/device/multi_core_program_factory.cpp

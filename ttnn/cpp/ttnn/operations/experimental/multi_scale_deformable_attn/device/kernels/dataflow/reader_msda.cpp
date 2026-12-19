@@ -25,7 +25,7 @@
 // compute kernel calls mul_tiles_bcast<COL> with clear_fp32_dst_acc=true so
 // DST is cleared on entry and only col-0 broadcasts contribute.
 //
-// Per-tile runtime args (3 per tile): (n, q_start, v_rows). 1 ≤ v_rows ≤ 32.
+// Per-tile runtime args (3 per tile, in the tile_args array): (n, q_start, v_rows). 1 ≤ v_rows ≤ 32.
 // Zero-fill contract:
 //   * scalar tile: col 0 is explicitly written for all 32 rows. Tail rows
 //     (r ≥ v_rows) and OOB-corner rows get bf16 0, so their contribution
@@ -40,10 +40,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include <ttnn/operations/pool/device/kernels/fixed_point_arithmetic.hpp>
 #include "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/msda_tile_layout.hpp"
 
@@ -166,29 +168,19 @@ inline uint16_t attn_times_weight_bf16(uint16_t attn_bf16, uint32_t weight_q16) 
 
 }  // namespace
 
-constexpr uint32_t value_scratch_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t grid_cb_index = get_compile_time_arg_val(1);
-constexpr uint32_t attn_cb_index = get_compile_time_arg_val(2);
-constexpr uint32_t input_tile_cb_index = get_compile_time_arg_val(3);
-constexpr uint32_t scalar_tile_cb_index = get_compile_time_arg_val(4);
-
-constexpr uint32_t D = get_compile_time_arg_val(5);
-constexpr uint32_t Q = get_compile_time_arg_val(6);
-constexpr uint32_t P = get_compile_time_arg_val(7);
-constexpr uint32_t h_in = get_compile_time_arg_val(8);
-constexpr uint32_t w_in = get_compile_time_arg_val(9);
-constexpr uint32_t value_stick_nbytes = get_compile_time_arg_val(10);
-constexpr uint32_t grid_stick_nbytes = get_compile_time_arg_val(11);
-constexpr uint32_t attn_stick_nbytes = get_compile_time_arg_val(12);
-constexpr bool ALIGN_CORNERS = get_compile_time_arg_val(13) != 0;
+constexpr uint32_t D = get_arg(args::D);
+constexpr uint32_t Q = get_arg(args::Q);
+constexpr uint32_t P = get_arg(args::P);
+constexpr uint32_t h_in = get_arg(args::h_in);
+constexpr uint32_t w_in = get_arg(args::w_in);
+constexpr uint32_t value_stick_nbytes = get_arg(args::value_stick_nbytes);
+constexpr uint32_t grid_stick_nbytes = get_arg(args::grid_stick_nbytes);
+constexpr uint32_t attn_stick_nbytes = get_arg(args::attn_stick_nbytes);
+constexpr bool ALIGN_CORNERS = get_arg(args::align_corners) != 0;
 
 // See bf16_to_q16: align_corners scales by (size - 1), so a 2-wide map needs a
 // wider clamp for an out-of-range coordinate to stay out of range.
 constexpr int32_t GRID_CLAMP_Q16 = ALIGN_CORNERS ? 3 * FIXED_ONE : 2 * FIXED_ONE;
-
-constexpr auto value_args = TensorAccessorArgs<14>();
-constexpr auto grid_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
-constexpr auto attn_args = TensorAccessorArgs<grid_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t TILE_MAX_ROWS = 32;
 constexpr uint32_t HALF_STICK_NBYTES = 32;  // one face-row half: 16 bf16 (TL or TR portion of one row)
@@ -204,33 +196,40 @@ constexpr uint32_t WORDS_PER_TILE_ROW = 2 * HALF_WORDS;
 constexpr uint32_t N_D_TILES = (STICK_WORDS + WORDS_PER_TILE_ROW - 1) / WORDS_PER_TILE_ROW;
 static_assert(D % 16 == 0 && D > 0, "D must be a positive multiple of 16");
 
-void kernel_main() {
-    const uint32_t value_addr = get_arg_val<uint32_t>(0);
-    const uint32_t grid_addr = get_arg_val<uint32_t>(1);
-    const uint32_t attn_addr = get_arg_val<uint32_t>(2);
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(3);
+// The CPU reads the scratchpads after NoC writes land in them: on Quasar DM use the uncached L1 alias, as
+// DataflowBuffer::get_write_ptr() does.
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+constexpr uint32_t L1_UNCACHED_OFFSET = MEM_L1_UNCACHED_BASE;
+#else
+constexpr uint32_t L1_UNCACHED_OFFSET = 0;
+#endif
 
-    const auto value_acc = TensorAccessor(value_args, value_addr, value_stick_nbytes);
-    const auto grid_acc = TensorAccessor(grid_args, grid_addr, grid_stick_nbytes);
-    const auto attn_acc = TensorAccessor(attn_args, attn_addr, attn_stick_nbytes);
+void kernel_main() {
+    const uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+    const auto tile_args = get_arg(args::tile_args);
+
+    const auto value_acc = TensorAccessor(tensor::value);
+    const auto grid_acc = TensorAccessor(tensor::grid);
+    const auto attn_acc = TensorAccessor(tensor::attn);
 
     Noc noc;
-    CircularBuffer value_scratch_cb(value_scratch_cb_index);
-    CircularBuffer grid_cb(grid_cb_index);
-    CircularBuffer attn_cb(attn_cb_index);
-    CircularBuffer input_tile_cb(input_tile_cb_index);
-    CircularBuffer scalar_tile_cb(scalar_tile_cb_index);
+    Scratchpad<uint32_t> value_scratch(scratch::value_scratch);
+    Scratchpad<uint32_t> grid_scratch(scratch::grid_scratch);
+    Scratchpad<uint32_t> attn_scratch(scratch::attn_scratch);
+    DataflowBuffer input_tile_cb(dfb::input_tile);
+    DataflowBuffer scalar_tile_cb(dfb::scalar_tile);
 
     constexpr int32_t h_in_i = static_cast<int32_t>(h_in);
     constexpr int32_t w_in_i = static_cast<int32_t>(w_in);
 
-    // Reserve scratch CBs once and treat them as fixed linear L1 arenas.
-    value_scratch_cb.reserve_back(TILE_MAX_ROWS);
-    const uint32_t value_scratch_l1 = value_scratch_cb.get_write_ptr();
-    grid_cb.reserve_back(TILE_MAX_ROWS * P);
-    const uint32_t grid_scratch_l1 = grid_cb.get_write_ptr();
-    attn_cb.reserve_back(TILE_MAX_ROWS);
-    const uint32_t attn_scratch_l1 = attn_cb.get_write_ptr();
+    // The scratchpads are fixed linear L1 arenas.
+    const uint32_t value_scratch_l1 =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(value_scratch.local_mem())) +
+        L1_UNCACHED_OFFSET;
+    const uint32_t grid_scratch_l1 =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(grid_scratch.local_mem())) + L1_UNCACHED_OFFSET;
+    const uint32_t attn_scratch_l1 =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(attn_scratch.local_mem())) + L1_UNCACHED_OFFSET;
 
     // Per-(p, corner) precompute scratch (one entry per row in the current tile).
     uint16_t attn_bits_arr[TILE_MAX_ROWS];
@@ -245,11 +244,11 @@ void kernel_main() {
     int32_t w_sw_arr[TILE_MAX_ROWS];
     int32_t w_se_arr[TILE_MAX_ROWS];
 
-    uint32_t arg_idx = 4;
+    uint32_t arg_idx = 0;
     for (uint32_t t = 0; t < num_output_tiles; ++t) {
-        const uint32_t n = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t q_start = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t v_rows = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t n = tile_args[arg_idx++];
+        const uint32_t q_start = tile_args[arg_idx++];
+        const uint32_t v_rows = tile_args[arg_idx++];
 
         // Stage attn for the v_rows queries (one P-wide stick each).
         for (uint32_t r = 0; r < v_rows; ++r) {

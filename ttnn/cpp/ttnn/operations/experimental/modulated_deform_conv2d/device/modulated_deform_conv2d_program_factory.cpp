@@ -10,15 +10,14 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <internal/kernel_build_options.hpp>
-#include "hostdevcommon/kernel_structs.h"
 
 #include "modulated_deform_conv2d_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::modulated_deform_conv2d {
 
@@ -31,9 +30,9 @@ using namespace tt::tt_metal;
 // The work unit is a block of 32 consecutive output rows, which shares one set of offset and mask
 // loads; blocks are split evenly over the cores, or by shard for a sharded input, and each core keeps
 // the geometry and output accumulators of a wave of its blocks, all of them where L1 allows.
-ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts
+ModulatedDeformConv2dOperation::ModulatedDeformConv2dProgramFactory::create_program_artifacts(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args, Tensor& output) {
-    ProgramDescriptor descriptor{};
     const auto s = derive_shapes(attrs, tensor_args);
 
     const auto& input = tensor_args.input;
@@ -94,31 +93,34 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
     const uint32_t num_cores = cores.size();
     const uint32_t max_blocks = *std::max_element(core_blocks.begin(), core_blocks.end());
 
-    constexpr uint8_t offset_mask_arena_cb = tt::CBIndex::c_0;
-    constexpr uint8_t corner_block_cb = tt::CBIndex::c_2;
-    constexpr uint8_t scalar_tile_cb = tt::CBIndex::c_3;
-    constexpr uint8_t tiled_block_cb = tt::CBIndex::c_4;
-    constexpr uint8_t geom_in_cb = tt::CBIndex::c_5;
-    constexpr uint8_t geom_index_cb = tt::CBIndex::c_6;
-    constexpr uint8_t geom_weight_cb = tt::CBIndex::c_7;
-    constexpr uint8_t geom_kernel_cb = tt::CBIndex::c_8;
+    const DFBSpecName offset_mask_arena_dfb{"offset_mask_arena"};
+    const DFBSpecName corner_block_dfb{"corner_block"};
+    const DFBSpecName scalar_tile_dfb{"scalar_tile"};
+    const DFBSpecName tiled_block_dfb{"tiled_block"};
+    const DFBSpecName geom_in_dfb{"geom_in"};
+    const DFBSpecName geom_index_dfb{"geom_index"};
+    const DFBSpecName geom_weight_dfb{"geom_weight"};
+    const DFBSpecName geom_kernel_dfb{"geom_kernel"};
     // The second reader's buffers, for the odd blocks.
-    constexpr uint8_t odd_corner_block_cb = tt::CBIndex::c_9;
-    constexpr uint8_t odd_scalar_tile_cb = tt::CBIndex::c_10;
-    constexpr uint8_t odd_geom_index_cb = tt::CBIndex::c_11;
-    constexpr uint8_t odd_geom_weight_cb = tt::CBIndex::c_12;
-    constexpr uint8_t band_a_cb = tt::CBIndex::c_13;
-    constexpr uint8_t band_b_cb = tt::CBIndex::c_14;
-    constexpr uint8_t conv_weight_cb = tt::CBIndex::c_15;
-    constexpr uint8_t output_tile_cb = tt::CBIndex::c_16;
-    constexpr uint8_t odd_output_tile_cb = tt::CBIndex::c_17;
-    constexpr uint8_t column_cb = tt::CBIndex::c_18;
-    constexpr uint8_t acc_cb = tt::CBIndex::c_19;
-    constexpr uint8_t bias_cb = tt::CBIndex::c_20;
+    const DFBSpecName odd_corner_block_dfb{"odd_corner_block"};
+    const DFBSpecName odd_scalar_tile_dfb{"odd_scalar_tile"};
+    const DFBSpecName odd_geom_index_dfb{"odd_geom_index"};
+    const DFBSpecName odd_geom_weight_dfb{"odd_geom_weight"};
+    const DFBSpecName band_a_dfb{"band_a"};
+    const DFBSpecName band_b_dfb{"band_b"};
+    const DFBSpecName conv_weight_dfb{"conv_weight"};
+    const DFBSpecName output_tile_dfb{"output"};
+    const DFBSpecName odd_output_tile_dfb{"odd_output"};
+    const DFBSpecName column_dfb{"column"};
+    const DFBSpecName acc_dfb{"acc"};
+    const DFBSpecName bias_dfb{"bias"};
     // The second reader stages the odd blocks' geometry inputs.
-    constexpr uint8_t odd_offset_mask_arena_cb = tt::CBIndex::c_1;
-    constexpr uint8_t odd_geom_in_cb = tt::CBIndex::c_21;
-    constexpr uint8_t geom_scratch_cb = tt::CBIndex::c_22;
+    const DFBSpecName odd_offset_mask_arena_dfb{"odd_offset_mask_arena"};
+    const DFBSpecName odd_geom_in_dfb{"odd_geom_in"};
+    const DFBSpecName geom_scratch_dfb{"geom_scratch"};
+
+    ProgramSpec spec;
+    spec.name = "modulated_deform_conv2d";
 
     // A core's blocks are consecutive output rows, which sample a band of input rows: the dilated
     // kernel's rows plus the bottom corners' row, widened by a margin on each side for the offsets.
@@ -144,53 +146,59 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
         return {static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo)};
     };
 
-    auto push_cb =
-        [&](uint8_t idx, uint32_t pages, uint32_t page_size, tt::DataFormat format = tt::DataFormat::Invalid) {
-            descriptor.cbs.push_back(CBDescriptor{
-                .total_size = pages * page_size,
-                .core_ranges = all_cores,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = idx,
-                    .data_format = format == tt::DataFormat::Invalid ? tile_format : format,
-                    .page_size = page_size,
-                }}},
-            });
-        };
-    // Every CB but the readers' outputs and the band, for waves of wave_blocks blocks.
-    auto push_cbs = [&](uint32_t wave_blocks) {
+    auto push_dfb = [&](const DFBSpecName& name,
+                        uint32_t entries,
+                        uint32_t entry_size,
+                        tt::DataFormat format = tt::DataFormat::Invalid) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = entry_size,
+            .num_entries = entries,
+            .data_format_metadata = format == tt::DataFormat::Invalid ? tile_format : format,
+        });
+    };
+    // Every DFB but the readers' outputs and the band, for waves of wave_blocks blocks.
+    auto push_dfbs = [&](uint32_t wave_blocks) {
         // Each reader's staging arena, half a block's offset-mask rows.
-        for (const uint8_t cb : {offset_mask_arena_cb, odd_offset_mask_arena_cb}) {
-            push_cb(cb, TILE_ROWS / 2, offset_mask_page_nbytes);
+        for (const auto* dfb : {&offset_mask_arena_dfb, &odd_offset_mask_arena_dfb}) {
+            push_dfb(*dfb, TILE_ROWS / 2, offset_mask_page_nbytes);
         }
         // The four corners of a (pass, block) and one scalar tile per corner, per reader, two deep.
-        for (const uint8_t cb : {corner_block_cb, odd_corner_block_cb}) {
-            push_cb(cb, 2 * CORNERS * chunk_tiles, tile_nbytes);
+        for (const auto* dfb : {&corner_block_dfb, &odd_corner_block_dfb}) {
+            push_dfb(*dfb, 2 * CORNERS * chunk_tiles, tile_nbytes);
         }
-        for (const uint8_t cb : {scalar_tile_cb, odd_scalar_tile_cb}) {
-            push_cb(cb, 2 * CORNERS, tile_nbytes);
+        for (const auto* dfb : {&scalar_tile_dfb, &odd_scalar_tile_dfb}) {
+            push_dfb(*dfb, 2 * CORNERS, tile_nbytes);
         }
-        push_cb(tiled_block_cb, CORNERS * chunk_tiles, tile_nbytes);
+        push_dfb(tiled_block_dfb, CORNERS * chunk_tiles, tile_nbytes);
         // Each reader's geometry inputs, one block deep, and its blocks' geometry for the wave.
-        for (const uint8_t cb : {geom_in_cb, odd_geom_in_cb}) {
-            push_cb(cb, GEOM_IN_TILES, fp32_tile_nbytes, tt::DataFormat::Float32);
+        for (const auto* dfb : {&geom_in_dfb, &odd_geom_in_dfb}) {
+            push_dfb(*dfb, GEOM_IN_TILES, fp32_tile_nbytes, tt::DataFormat::Float32);
         }
-        push_cb(geom_kernel_cb, 2, fp32_tile_nbytes, tt::DataFormat::Float32);
+        push_dfb(geom_kernel_dfb, 2, fp32_tile_nbytes, tt::DataFormat::Float32);
         // The geometry's fp32 intermediates between its rounds in dest: a block pushes five, so each
         // block starts at the front and its four last stay contiguous.
-        push_cb(geom_scratch_cb, 5, fp32_tile_nbytes, tt::DataFormat::Float32);
+        push_dfb(geom_scratch_dfb, 5, fp32_tile_nbytes, tt::DataFormat::Float32);
         const uint32_t even_slots = std::max<uint32_t>(1, (wave_blocks + 1) / 2);
         const uint32_t odd_slots = std::max<uint32_t>(1, wave_blocks / 2);
-        push_cb(geom_index_cb, even_slots, int32_tile_nbytes, tt::DataFormat::Int32);
-        push_cb(odd_geom_index_cb, odd_slots, int32_tile_nbytes, tt::DataFormat::Int32);
-        push_cb(geom_weight_cb, CORNERS * even_slots, tile_nbytes);
-        push_cb(odd_geom_weight_cb, CORNERS * odd_slots, tile_nbytes);
+        push_dfb(geom_index_dfb, even_slots, int32_tile_nbytes, tt::DataFormat::Int32);
+        push_dfb(odd_geom_index_dfb, odd_slots, int32_tile_nbytes, tt::DataFormat::Int32);
+        push_dfb(geom_weight_dfb, CORNERS * even_slots, tile_nbytes);
+        push_dfb(odd_geom_weight_dfb, CORNERS * odd_slots, tile_nbytes);
         // A block's columns of one pass; two weight slices, the next loading while compute works
         // through the current one; the output of every block of the wave, accumulated across passes
         // in bfloat16 (fp32 within a pass, in dest); the bias.
-        push_cb(column_cb, chunk_tiles, tile_nbytes);
-        push_cb(conv_weight_cb, 2 * chunk_tiles * out_tiles, tile_nbytes);
-        push_cb(acc_cb, wave_blocks * out_tiles, tile_nbytes);
-        push_cb(bias_cb, out_tiles, tile_nbytes);
+        push_dfb(column_dfb, chunk_tiles, tile_nbytes);
+        push_dfb(conv_weight_dfb, 2 * chunk_tiles * out_tiles, tile_nbytes);
+        push_dfb(acc_dfb, wave_blocks * out_tiles, tile_nbytes);
+        push_dfb(bias_dfb, out_tiles, tile_nbytes);
+    };
+    auto dfbs_nbytes = [&]() {
+        uint64_t nbytes = 0;
+        for (const auto& dfb : spec.dataflow_buffers) {
+            nbytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
+        }
+        return nbytes;
     };
 
     // Each core keeps the geometry and output accumulators of the blocks it works on at once, so a
@@ -200,19 +208,16 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
     // On a full grid one wave takes all of a core's blocks. The readers' outputs count one block deep,
     // and the band its least: its two halves take one page each even when unused, and a band of
     // pages takes both halves rounded up to whole pages.
-    auto band_cbs_nbytes = [&](uint32_t pages) -> uint64_t {
+    auto band_dfbs_nbytes = [&](uint32_t pages) -> uint64_t {
         return 2ull * std::max<uint32_t>(1, (pages + 1) / 2) * input_page_nbytes;
     };
-    const uint64_t min_band_nbytes = band_cbs_nbytes(0);
+    const uint64_t min_band_nbytes = band_dfbs_nbytes(0);
     uint32_t wave_blocks = std::max<uint32_t>(1, max_blocks);
     for (;; --wave_blocks) {
-        descriptor.cbs.clear();
-        push_cbs(wave_blocks);
-        uint64_t wave_cbs = 2ull * out_tiles * tile_nbytes + min_band_nbytes;
-        for (const auto& cb : descriptor.cbs) {
-            wave_cbs += cb.total_size;
-        }
-        if (wave_cbs <= attrs.l1_budget || wave_blocks == 1 || sharded_input) {
+        spec.dataflow_buffers.clear();
+        push_dfbs(wave_blocks);
+        const uint64_t wave_dfbs = 2ull * out_tiles * tile_nbytes + min_band_nbytes + dfbs_nbytes();
+        if (wave_dfbs <= attrs.l1_budget || wave_blocks == 1 || sharded_input) {
             break;
         }
     }
@@ -220,20 +225,17 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
 
     const auto* device = input.device();
     const uint64_t l1_budget = attrs.l1_budget;
-    uint64_t other_cbs = 0;
-    for (const auto& cb : descriptor.cbs) {
-        other_cbs += cb.total_size;
-    }
+    uint64_t other_dfbs = dfbs_nbytes();
     // Each reader's output, two blocks deep where L1 allows; it only drains the epilogue.
-    const uint32_t output_depth = other_cbs + 4 * out_tiles * tile_nbytes + min_band_nbytes <= l1_budget ? 2 : 1;
-    for (const uint8_t cb : {output_tile_cb, odd_output_tile_cb}) {
-        push_cb(cb, output_depth * out_tiles, tile_nbytes);
-        other_cbs += output_depth * out_tiles * tile_nbytes;
+    const uint32_t output_depth = other_dfbs + 4 * out_tiles * tile_nbytes + min_band_nbytes <= l1_budget ? 2 : 1;
+    for (const auto* dfb : {&output_tile_dfb, &odd_output_tile_dfb}) {
+        push_dfb(*dfb, output_depth * out_tiles, tile_nbytes);
+        other_dfbs += output_depth * out_tiles * tile_nbytes;
     }
     // The band is optional: without room for it the readers fetch the corners from the input where it
     // is. A sharded input needs none, its corners being in the core's own shard or a neighbour's.
     // In waves the band would hold a core's whole range of input rows for any one wave's.
-    const uint64_t band_budget = !sharded_input && waves == 1 && l1_budget > other_cbs ? l1_budget - other_cbs : 0;
+    const uint64_t band_budget = !sharded_input && waves == 1 && l1_budget > other_dfbs ? l1_budget - other_dfbs : 0;
     uint32_t band_margin = 0;
     uint32_t band_pages = 0;
     bool use_band = false;
@@ -244,7 +246,7 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
             pages = std::max(pages, band(cursor, blocks, margin).second);
             cursor += blocks;
         }
-        if (band_cbs_nbytes(pages) > band_budget) {
+        if (band_dfbs_nbytes(pages) > band_budget) {
             break;
         }
         use_band = true;
@@ -252,15 +254,15 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
         band_pages = pages;
     }
     const uint32_t band_half_pages = std::max<uint32_t>(1, (band_pages + 1) / 2);
-    for (const uint8_t cb : {band_a_cb, band_b_cb}) {
-        push_cb(cb, 1, band_half_pages * input_page_nbytes);
+    for (const auto* dfb : {&band_a_dfb, &band_b_dfb}) {
+        push_dfb(*dfb, 1, band_half_pages * input_page_nbytes);
     }
-    other_cbs += band_cbs_nbytes(band_pages);
+    other_dfbs += band_dfbs_nbytes(band_pages);
     TT_FATAL(
-        other_cbs <= l1_budget,
+        other_dfbs <= l1_budget,
         "modulated_deform_conv2d: needs {} KB of L1 per core, {} KB free: {} blocks of 32 rows per core at once, C {}, "
         "C_out {} (output accumulators {} KB, weight slices {} KB)",
-        other_cbs / 1024,
+        other_dfbs / 1024,
         l1_budget / 1024,
         wave_blocks,
         s.channels,
@@ -274,197 +276,270 @@ ProgramDescriptor ModulatedDeformConv2dOperation::create_descriptor(
     const CoreRange core_rect = *all_cores.ranges().begin();
     const CoreCoord mcast_start = device->worker_core_from_logical_core(core_rect.start_coord);
     const CoreCoord mcast_end = device->worker_core_from_logical_core(core_rect.end_coord);
-    constexpr uint32_t weight_sender_sem_id = 0;
-    constexpr uint32_t weight_receiver_sem_id = 1;
-    for (const uint32_t id : {weight_sender_sem_id, weight_receiver_sem_id}) {
-        descriptor.semaphores.push_back(SemaphoreDescriptor{
-            .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    const SemaphoreSpecName weight_sender_sem{"weight_sender"};
+    const SemaphoreSpecName weight_receiver_sem{"weight_receiver"};
+    for (const auto* sem : {&weight_sender_sem, &weight_receiver_sem}) {
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = *sem, .target_nodes = all_cores});
     }
+
+    const TensorParamName input_param{"input"};
+    const TensorParamName offset_mask_param{"offset_mask"};
+    const TensorParamName output_param{"output"};
+    const TensorParamName weight_param{"weight"};
+    const TensorParamName bias_param{"bias"};
+    const auto& input_tensor = input.mesh_tensor();
+    const auto& offset_mask_tensor = offset_mask.mesh_tensor();
+    const auto& output_tensor = output.mesh_tensor();
+    const auto& weight_tensor = weight.mesh_tensor();
+    // Without a bias the weight stands in, so the accessor exists; the kernel never reads it.
+    const auto& bias_tensor = has_bias ? tensor_args.bias->mesh_tensor() : weight_tensor;
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = input_param, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = offset_mask_param, .spec = offset_mask_tensor.tensor_spec()},
+        TensorParameter{.unique_id = output_param, .spec = output_tensor.tensor_spec()},
+        TensorParameter{.unique_id = weight_param, .spec = weight_tensor.tensor_spec()},
+        TensorParameter{.unique_id = bias_param, .spec = bias_tensor.tensor_spec()},
+    };
 
     // The weight slices go to the reader with fewer blocks on the busiest cores: with an odd count
-    // the even reader has one more block of corners to gather.
+    // the even reader has one more block of corners to gather. That reader also loads the bias; the
+    // other writes the kernel offset tiles.
     const uint32_t weight_parity = wave_blocks % 2;
+    const KernelSpecName reader_names[2] = {KernelSpecName{"reader"}, KernelSpecName{"odd_reader"}};
+    const KernelSpecName compute_name{"compute"};
     // The copy of a block parity: 0 takes the even blocks, 1 the odd ones.
-    auto reader_named_ct = [&](uint32_t parity) {
+    auto reader_spec = [&](uint32_t parity) {
         const bool even = parity == 0;
-        return KernelDescriptor::NamedCompileTimeArgs{
-            {"offset_mask_arena_cb", even ? offset_mask_arena_cb : odd_offset_mask_arena_cb},
-            {"corner_block_cb", even ? corner_block_cb : odd_corner_block_cb},
-            {"scalar_tile_cb", even ? scalar_tile_cb : odd_scalar_tile_cb},
-            {"geom_in_cb", even ? geom_in_cb : odd_geom_in_cb},
-            {"geom_index_cb", even ? geom_index_cb : odd_geom_index_cb},
-            {"geom_weight_cb", even ? geom_weight_cb : odd_geom_weight_cb},
-            {"output_cb", even ? output_tile_cb : odd_output_tile_cb},
-            {"geom_kernel_cb", geom_kernel_cb},
-            {"band_a_cb", band_a_cb},
-            {"band_b_cb", band_b_cb},
-            {"conv_weight_cb", conv_weight_cb},
-            {"bias_cb", bias_cb},
-            {"block_parity", parity},
-            {"weight_parity", weight_parity},
-            {"channels", s.channels},
-            {"in_h", s.in_h},
-            {"in_w", s.in_w},
-            {"out_h", s.out_h},
-            {"out_w", s.out_w},
-            {"kernel_w", attrs.kernel_size[1]},
-            {"kernel_positions", s.kernel_positions},
-            {"stride_h", attrs.stride[0]},
-            {"stride_w", attrs.stride[1]},
-            {"pad_h", attrs.padding[0]},
-            {"pad_w", attrs.padding[1]},
-            {"dilation_h", attrs.dilation[0]},
-            {"dilation_w", attrs.dilation[1]},
-            {"input_page_nbytes", input_page_nbytes},
-            {"offset_mask_page_nbytes", offset_mask_page_nbytes},
-            {"offset_clamp", kOffsetClampPixels},
-            {"tile_nbytes", tile_nbytes},
-            {"out_tiles", out_tiles},
-            {"chunk_tiles", chunk_tiles},
-            {"has_bias", has_bias ? 1u : 0u},
-            {"mcast_weight", mcast_weight ? 1u : 0u},
-            {"mcast_num_dests", num_cores - 1},
-            {"weight_sender_sem_id", weight_sender_sem_id},
-            {"weight_receiver_sem_id", weight_receiver_sem_id},
-            {"input_shard_pages", sharded_input ? input.shard_spec()->shape[0] : 0u},
-            {"wave_blocks", wave_blocks},
-            {"waves", waves},
+        const bool loads_weight = parity == weight_parity;
+        KernelSpec reader{
+            .unique_id = reader_names[parity],
+            .source = std::string(kKernelDir) + "dataflow/reader_deform_conv.cpp",
+            .dfb_bindings =
+                {
+                    ProducerOf(even ? offset_mask_arena_dfb : odd_offset_mask_arena_dfb, "offset_mask_arena"),
+                    ConsumerOf(even ? offset_mask_arena_dfb : odd_offset_mask_arena_dfb, "offset_mask_arena"),
+                    ProducerOf(even ? corner_block_dfb : odd_corner_block_dfb, "corner_block"),
+                    ProducerOf(even ? scalar_tile_dfb : odd_scalar_tile_dfb, "scalar_tile"),
+                    ProducerOf(even ? geom_in_dfb : odd_geom_in_dfb, "geom_in"),
+                    ConsumerOf(even ? geom_index_dfb : odd_geom_index_dfb, "geom_index"),
+                    ConsumerOf(even ? geom_weight_dfb : odd_geom_weight_dfb, "geom_weight"),
+                    ConsumerOf(even ? output_tile_dfb : odd_output_tile_dfb, "output"),
+                    // Each copy brings in its half of the band, and reads the other's once it is in.
+                    ProducerOf(even ? band_a_dfb : band_b_dfb, "band_own"),
+                    ConsumerOf(even ? band_b_dfb : band_a_dfb, "band_other"),
+                },
+            .tensor_bindings =
+                {
+                    TensorBinding{.tensor_parameter_name = input_param, .accessor_name = "input"},
+                    TensorBinding{.tensor_parameter_name = offset_mask_param, .accessor_name = "offset_mask"},
+                    TensorBinding{.tensor_parameter_name = output_param, .accessor_name = "output"},
+                },
+            .compile_time_args =
+                {
+                    {"block_parity", parity},
+                    {"channels", s.channels},
+                    {"in_h", s.in_h},
+                    {"in_w", s.in_w},
+                    {"out_h", s.out_h},
+                    {"out_w", s.out_w},
+                    {"kernel_w", attrs.kernel_size[1]},
+                    {"kernel_positions", s.kernel_positions},
+                    {"stride_h", attrs.stride[0]},
+                    {"stride_w", attrs.stride[1]},
+                    {"pad_h", attrs.padding[0]},
+                    {"pad_w", attrs.padding[1]},
+                    {"dilation_h", attrs.dilation[0]},
+                    {"dilation_w", attrs.dilation[1]},
+                    {"input_page_nbytes", input_page_nbytes},
+                    {"offset_mask_page_nbytes", offset_mask_page_nbytes},
+                    {"offset_clamp", kOffsetClampPixels},
+                    {"tile_nbytes", tile_nbytes},
+                    {"out_tiles", out_tiles},
+                    {"chunk_tiles", chunk_tiles},
+                    {"has_bias", has_bias ? 1u : 0u},
+                    {"mcast_weight", mcast_weight ? 1u : 0u},
+                    {"mcast_num_dests", num_cores - 1},
+                    {"input_shard_pages", sharded_input ? input.shard_spec()->shape[0] : 0u},
+                    {"wave_blocks", wave_blocks},
+                    {"waves", waves},
+                },
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names = {"core_start_block", "core_num_blocks", "band_first_page", "band_pages"},
+                    .common_runtime_arg_names = {"num_rows"},
+                },
         };
-    };
-    // Only the tensor accessors' args are positional, chained from index 0.
-    auto reader_ct = [&]() {
-        KernelDescriptor::CompileTimeArgs ct;
-        TensorAccessorArgs(*input.buffer()).append_to(ct);
-        TensorAccessorArgs(*offset_mask.buffer()).append_to(ct);
-        TensorAccessorArgs(*output.buffer()).append_to(ct);
-        TensorAccessorArgs(*weight.buffer()).append_to(ct);
-        // Without a bias the weight stands in, so the accessor's args exist; the kernel never reads it.
-        TensorAccessorArgs(has_bias ? *tensor_args.bias->buffer() : *weight.buffer()).append_to(ct);
-        return ct;
+        if (loads_weight) {
+            reader.compiler_options.defines.emplace("LOADS_WEIGHT", "1");
+            reader.dfb_bindings.push_back(ProducerOf(conv_weight_dfb, "conv_weight"));
+            reader.dfb_bindings.push_back(ProducerOf(bias_dfb, "bias"));
+            reader.semaphore_bindings = {
+                SemaphoreBinding{.semaphore_spec_name = weight_sender_sem, .accessor_name = "weight_sender"},
+                SemaphoreBinding{.semaphore_spec_name = weight_receiver_sem, .accessor_name = "weight_receiver"},
+            };
+            reader.tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = weight_param, .accessor_name = "weight"});
+            reader.tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = bias_param, .accessor_name = "bias"});
+            // The multicast's sender and its destination rectangle, in NoC coordinates.
+            reader.runtime_arg_schema.runtime_arg_names.push_back("is_weight_sender");
+            for (const char* name : {"sender_noc_x", "sender_noc_y", "mcast_x0", "mcast_y0", "mcast_x1", "mcast_y1"}) {
+                reader.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+            }
+        } else {
+            reader.dfb_bindings.push_back(ProducerOf(geom_kernel_dfb, "geom_kernel"));
+        }
+        if (sharded_input) {
+            // Both readers issue on either NoC, so each corner can take the NoC that suits its shard.
+            // The second copy runs on the other data-movement RISC-V and NoC.
+            reader.hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = even ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
+                    .noc = even ? NOC::NOC_0 : NOC::NOC_1,
+                    .noc_mode = NOC_MODE::DM_DYNAMIC_NOC,
+                }};
+        } else {
+            reader.hw_config =
+                even ? ttnn::create_reader_datamovement_config() : ttnn::create_writer_datamovement_config();
+        }
+        return reader;
     };
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = std::string(kKernelDir) + "dataflow/reader_deform_conv.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = reader_ct();
-    reader_desc.named_compile_time_args = reader_named_ct(0);
-    if (sharded_input) {
-        // Both readers issue on either NoC, so each corner can take the NoC that suits its shard.
-        reader_desc.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
-    } else {
-        reader_desc.config = ReaderConfigDescriptor{};
-    }
-
-    KernelDescriptor odd_reader_desc;
-    odd_reader_desc.kernel_source = reader_desc.kernel_source;
-    odd_reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    odd_reader_desc.core_ranges = all_cores;
-    odd_reader_desc.compile_time_args = reader_ct();
-    odd_reader_desc.named_compile_time_args = reader_named_ct(1);
-    // The second copy runs on the other data-movement RISC-V and NoC.
-    if (sharded_input) {
-        odd_reader_desc.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
-    } else {
-        odd_reader_desc.config = WriterConfigDescriptor{};
-    }
-
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = std::string(kKernelDir) + "compute/compute_deform_conv.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.named_compile_time_args = {
-        {"corner_block_cb", corner_block_cb},
-        {"scalar_tile_cb", scalar_tile_cb},
-        {"geom_in_cb", geom_in_cb},
-        {"geom_index_cb", geom_index_cb},
-        {"geom_weight_cb", geom_weight_cb},
-        {"output_cb", output_tile_cb},
-        {"odd_corner_block_cb", odd_corner_block_cb},
-        {"odd_scalar_tile_cb", odd_scalar_tile_cb},
-        {"odd_geom_in_cb", odd_geom_in_cb},
-        {"odd_geom_index_cb", odd_geom_index_cb},
-        {"odd_geom_weight_cb", odd_geom_weight_cb},
-        {"odd_output_cb", odd_output_tile_cb},
-        {"geom_kernel_cb", geom_kernel_cb},
-        {"geom_scratch_cb", geom_scratch_cb},
-        {"tiled_block_cb", tiled_block_cb},
-        {"column_cb", column_cb},
-        {"conv_weight_cb", conv_weight_cb},
-        {"acc_cb", acc_cb},
-        {"bias_cb", bias_cb},
-        {"chunk_tiles", chunk_tiles},
-        {"chunks", chunks},
-        {"kernel_positions", s.kernel_positions},
-        {"out_tiles", out_tiles},
-        {"has_bias", has_bias ? 1u : 0u},
-        {"relu", attrs.relu ? 1u : 0u},
-        {"in_h_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_h))},
-        {"in_h_less_one_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_h) - 1.0f)},
-        {"in_w_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_w))},
-        {"in_w_less_one_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_w) - 1.0f)},
-        {"wave_blocks", wave_blocks},
-        {"waves", waves},
-    };
     // The geometry runs in fp32: its inputs and intermediates unpack straight to dest, as srcA would
     // round them to TF32. Each pass's matmul reduction accumulates in fp32 too. Half-sync dest, four
     // fp32 tiles a half, lets math fill one half while the packer drains the other.
     // HiFi2 for the corner products and the matmul: it drops the products' low bits, which costs
     // about as much accuracy as rounding the output to bfloat16, and the cycles it saves are on the
     // conv's critical path.
-    ComputeConfigDescriptor compute_config{};
-    compute_config.fp32_dest_acc_en = true;
-    compute_config.math_fidelity = MathFidelity::HiFi2;
-    compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    compute_config.unpack_to_dest_mode[geom_in_cb] = UnpackToDestMode::UnpackToDestFp32;
-    compute_config.unpack_to_dest_mode[odd_geom_in_cb] = UnpackToDestMode::UnpackToDestFp32;
-    compute_config.unpack_to_dest_mode[geom_kernel_cb] = UnpackToDestMode::UnpackToDestFp32;
-    compute_config.unpack_to_dest_mode[geom_scratch_cb] = UnpackToDestMode::UnpackToDestFp32;
-    compute_desc.config = compute_config;
+    KernelSpec compute{
+        .unique_id = compute_name,
+        .source = std::string(kKernelDir) + "compute/compute_deform_conv.cpp",
+        // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(corner_block_dfb, "corner_block"),
+                ConsumerOf(scalar_tile_dfb, "scalar_tile"),
+                ConsumerOf(geom_in_dfb, "geom_in"),
+                ProducerOf(geom_index_dfb, "geom_index"),
+                ProducerOf(geom_weight_dfb, "geom_weight"),
+                ProducerOf(output_tile_dfb, "output"),
+                ConsumerOf(odd_corner_block_dfb, "odd_corner_block"),
+                ConsumerOf(odd_scalar_tile_dfb, "odd_scalar_tile"),
+                ConsumerOf(odd_geom_in_dfb, "odd_geom_in"),
+                ProducerOf(odd_geom_index_dfb, "odd_geom_index"),
+                ProducerOf(odd_geom_weight_dfb, "odd_geom_weight"),
+                ProducerOf(odd_output_tile_dfb, "odd_output"),
+                ConsumerOf(geom_kernel_dfb, "geom_kernel"),
+                ProducerOf(geom_scratch_dfb, "geom_scratch"),
+                ConsumerOf(geom_scratch_dfb, "geom_scratch"),
+                ProducerOf(tiled_block_dfb, "tiled_block"),
+                ConsumerOf(tiled_block_dfb, "tiled_block"),
+                ProducerOf(column_dfb, "column"),
+                ConsumerOf(column_dfb, "column"),
+                ConsumerOf(conv_weight_dfb, "conv_weight"),
+                ProducerOf(acc_dfb, "acc"),
+                ConsumerOf(acc_dfb, "acc"),
+                ConsumerOf(bias_dfb, "bias"),
+            },
+        .compile_time_args =
+            {
+                {"chunk_tiles", chunk_tiles},
+                {"chunks", chunks},
+                {"kernel_positions", s.kernel_positions},
+                {"out_tiles", out_tiles},
+                {"has_bias", has_bias ? 1u : 0u},
+                {"relu", attrs.relu ? 1u : 0u},
+                {"in_h_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_h))},
+                {"in_h_less_one_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_h) - 1.0f)},
+                {"in_w_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_w))},
+                {"in_w_less_one_fp32", std::bit_cast<uint32_t>(static_cast<float>(s.in_w) - 1.0f)},
+                {"wave_blocks", wave_blocks},
+                {"waves", waves},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"core_num_blocks"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi2,
+                .sfpu_precision_mode = Precision::Precise,  // legacy math_approx_mode = false
+                .enable_32_bit_dest = true,
+                .unpack_modes =
+                    {
+                        {geom_in_dfb, UnpackMode::UnpackToDest},
+                        {odd_geom_in_dfb, UnpackMode::UnpackToDest},
+                        {geom_kernel_dfb, UnpackMode::UnpackToDest},
+                        {geom_scratch_dfb, UnpackMode::UnpackToDest},
+                    },
+            },
+    };
     // On Wormhole the compiler's replay recordings of the geometry's SFPU loops share the replay
     // buffer with the LLK's own, which overwrite them, so a loop such as the y0 * W multiply never runs.
-    if (input.device()->arch() == tt::ARCH::WORMHOLE_B0) {
-        compute_desc.defines.emplace_back(tt::tt_metal::internal::DISABLE_SFPU_REPLAY_OPTIMIZATION_DEFINE, "1");
+    if (device->arch() == tt::ARCH::WORMHOLE_B0) {
+        compute.compiler_options.defines.emplace(tt::tt_metal::internal::DISABLE_SFPU_REPLAY_OPTIMIZATION_DEFINE, "1");
     }
 
+    KernelRunArgs reader_run_args[2] = {{.kernel = reader_names[0]}, {.kernel = reader_names[1]}};
+    KernelRunArgs compute_run_args{.kernel = compute_name};
     uint32_t block_cursor = 0;
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const auto& core = cores[i];
         const uint32_t blocks_here = core_blocks[i];
         const auto [band_first_page, band_core_pages] =
             use_band ? band(block_cursor, blocks_here, band_margin) : std::pair<uint32_t, uint32_t>{0, 0};
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.push_back(input.buffer());
-        reader_args.push_back(offset_mask.buffer());
-        reader_args.push_back(block_cursor);
-        reader_args.push_back(blocks_here);
-        reader_args.push_back(s.rows);
-        reader_args.push_back(output.buffer());
-        reader_args.push_back(band_first_page);
-        reader_args.push_back(band_core_pages);
-        reader_args.push_back(weight.buffer());
-        reader_args.push_back(has_bias ? tensor_args.bias->buffer() : weight.buffer());
-        reader_args.push_back(core == core_rect.start_coord ? 1u : 0u);
-        reader_args.push_back(static_cast<uint32_t>(mcast_start.x));
-        reader_args.push_back(static_cast<uint32_t>(mcast_start.y));
-        reader_args.push_back(static_cast<uint32_t>(mcast_start.x));
-        reader_args.push_back(static_cast<uint32_t>(mcast_start.y));
-        reader_args.push_back(static_cast<uint32_t>(mcast_end.x));
-        reader_args.push_back(static_cast<uint32_t>(mcast_end.y));
-        reader_desc.emplace_runtime_args(core, reader_args);
-        odd_reader_desc.emplace_runtime_args(core, reader_args);
-
-        compute_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{blocks_here});
-
+        for (auto& run_args : reader_run_args) {
+            AddRuntimeArgsForNode(
+                run_args.runtime_arg_values,
+                core,
+                {{"core_start_block", block_cursor},
+                 {"core_num_blocks", blocks_here},
+                 {"band_first_page", band_first_page},
+                 {"band_pages", band_core_pages}});
+        }
+        AddRuntimeArgsForNode(
+            reader_run_args[weight_parity].runtime_arg_values,
+            core,
+            {{"is_weight_sender", core == core_rect.start_coord ? 1u : 0u}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"core_num_blocks", blocks_here}});
         block_cursor += blocks_here;
     }
+    for (auto& run_args : reader_run_args) {
+        run_args.common_runtime_arg_values.emplace("num_rows", s.rows);
+    }
+    reader_run_args[weight_parity].common_runtime_arg_values = {
+        {"num_rows", s.rows},
+        {"sender_noc_x", static_cast<uint32_t>(mcast_start.x)},
+        {"sender_noc_y", static_cast<uint32_t>(mcast_start.y)},
+        {"mcast_x0", static_cast<uint32_t>(mcast_start.x)},
+        {"mcast_y0", static_cast<uint32_t>(mcast_start.y)},
+        {"mcast_x1", static_cast<uint32_t>(mcast_end.x)},
+        {"mcast_y1", static_cast<uint32_t>(mcast_end.y)},
+    };
 
-    descriptor.kernels.push_back(std::move(reader_desc));
-    descriptor.kernels.push_back(std::move(compute_desc));
-    descriptor.kernels.push_back(std::move(odd_reader_desc));
-    return descriptor;
+    spec.kernels.push_back(reader_spec(0));
+    spec.kernels.push_back(std::move(compute));
+    spec.kernels.push_back(reader_spec(1));
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "modulated_deform_conv2d",
+        .kernels = {reader_names[0], compute_name, reader_names[1]},
+        .target_nodes = all_cores,
+    });
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        std::move(reader_run_args[0]),
+        std::move(compute_run_args),
+        std::move(reader_run_args[1]),
+    };
+    run_args.tensor_args.emplace(input_param, input_tensor);
+    run_args.tensor_args.emplace(offset_mask_param, offset_mask_tensor);
+    run_args.tensor_args.emplace(output_param, output_tensor);
+    run_args.tensor_args.emplace(weight_param, weight_tensor);
+    run_args.tensor_args.emplace(bias_param, bias_tensor);
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::operations::experimental::modulated_deform_conv2d

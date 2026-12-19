@@ -7,13 +7,15 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <variant>
 #include <vector>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt_stl/small_vector.hpp>
 
 #include "ttnn/operations/experimental/fused_msda/fused_msda.hpp"
@@ -43,8 +45,11 @@ struct MSDAShapes {
     ValueLayout value_layout = ValueLayout::Canonical;
 };
 
+// One DFB, or with `scratch` one kernel-private L1 arena (scratchpad), of the
+// program; `name` is its spec name.
 struct MSDACircularBufferSpec {
-    uint8_t index = 0;
+    std::string_view name;
+    bool scratch = false;
     uint32_t total_size = 0;
     uint32_t page_size = 0;
     tt::DataFormat data_format = tt::DataFormat::Invalid;
@@ -53,6 +58,12 @@ struct MSDACircularBufferSpec {
 using MSDACircularBufferPlan = ttsl::SmallVector<MSDACircularBufferSpec>;
 
 struct FusedMSDAOperation {
+    // Batches the valid_counts common arg covers. The reader, compute and writer each take it, and they share the
+    // kernel config buffer (about 70 KB on WH/BH) with the kernel binaries: 1024 batches take 12 KB of it. Past it a
+    // host num_valid_queries list is rejected, and without counts the kernels take no counts arg and every query is
+    // valid.
+    static constexpr uint32_t max_host_valid_counts = 1024;
+
     struct operation_attributes_t {
         MemoryConfig output_memory_config;
         // (H_0, W_0, H_1, W_1, ...) — flattened so the attribute hashes with the
@@ -76,8 +87,8 @@ struct FusedMSDAOperation {
         // Program-cache key and the attributes op reports print. List every field
         // that changes compile-time args, circular buffers, or the kernel, in both
         // tuples. Omitting one is a silent cache hit on the wrong program.
-        // num_valid_queries stays off this list: it only changes the tile list and
-        // buffer addresses, which override_runtime_arguments rewrites on every hit.
+        // num_valid_queries stays off this list: it only changes the valid_counts
+        // common arg, which override_runtime_arguments re-applies on every hit.
         // Adding it here misses the cache for every distinct count.
         static constexpr auto attribute_names = std::forward_as_tuple(
             "output_memory_config",
@@ -119,15 +130,13 @@ struct FusedMSDAOperation {
     using tensor_return_value_t = Tensor;
 
     struct ProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& attrs, const tensor_args_t& tensor_args, tensor_return_value_t& output);
 
-        // Rewrites every runtime arg in place on a cache hit: buffer addresses and
-        // the tile lists, which depend on the hash-excluded num_valid_queries.
-        // With device_valid_counts the kernels derive the tile lists themselves,
-        // so only addresses change.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Re-applies on a cache hit the valid_counts common arg, which follows the
+        // hash-excluded num_valid_queries, and rebinds the tensors. With
+        // device_valid_counts only the tensors change.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& attrs,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
@@ -150,8 +159,8 @@ MSDAShapes derive_shapes(
     const FusedMSDAOperation::tensor_args_t& args,
     bool require_value_row_major = true);
 
-// The program's CBs. Shared by create_descriptor and the L1-fit check so both
-// see the same set.
+// The program's DFBs and scratchpads. Shared by create_program_artifacts and the
+// L1-fit check so both see the same set.
 MSDACircularBufferPlan derive_circular_buffer_plan(
     const FusedMSDAOperation::operation_attributes_t& attrs,
     const FusedMSDAOperation::tensor_args_t& args,

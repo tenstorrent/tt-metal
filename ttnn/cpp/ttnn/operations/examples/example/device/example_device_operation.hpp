@@ -7,11 +7,11 @@
 #include <optional>
 #include <variant>
 
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::operations::examples {
 
@@ -58,32 +58,22 @@ struct ExampleDeviceOperation {
     // should be std::vector<std::optional<Tensor>>
 
     // -------------------------------------------------------------------------
-    // Descriptor-based program factories
+    // Metal 2.0 spec factory
     //
-    // Each factory returns a ProgramDescriptor. The framework handles program
-    // construction, caching, and runtime argument patching automatically --
-    // no shared_variables_t or override_runtime_arguments needed.
+    // The factory returns a ProgramSpec plus its run args. The framework builds and caches
+    // the program and refreshes the tensor bindings on every cache hit -- no
+    // shared_variables_t or override_runtime_arguments needed.
     // -------------------------------------------------------------------------
-
-    // Single-core: pins work to core {0,0}
-    struct SingleCore {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-    };
 
     // Multi-core: distributes tiles across all available cores
     struct MultiCore {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
     };
 
-    using program_factory_t = std::variant<SingleCore, MultiCore>;
-
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+    using program_factory_t = std::variant<MultiCore>;
 
     // Validate the operation when it creates a program. Also called on cache hit by default.
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);

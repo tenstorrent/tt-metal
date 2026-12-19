@@ -135,9 +135,9 @@ def _packed_value_fits_dram(device, num_heads, head_dim):
     return num_heads == 1 or (head_dim * 2) % ttnn.device.get_dram_alignment(device) == 0
 
 
-def _num_valid_queries_case(B, Q, H, seed, packed=True, D=32, ref_fp32=False):
-    spatial_shapes = [(12, 20), (6, 10)]
-    L, P, Z = 2, 4, 2
+def _num_valid_queries_case(B, Q, H, seed, packed=True, D=32, ref_fp32=False, spatial_shapes=((12, 20), (6, 10))):
+    spatial_shapes = list(spatial_shapes)
+    L, P, Z = len(spatial_shapes), 4, 2
     S = sum(h * w for h, w in spatial_shapes)
     torch.manual_seed(seed)
     value = _bf16(torch.randn(B, S, H, D))
@@ -154,19 +154,19 @@ def _num_valid_queries_case(B, Q, H, seed, packed=True, D=32, ref_fp32=False):
     return (_pack_value(value), ref_pts, offsets, attn), spatial_shapes, reference
 
 
+NUM_VALID_QUERIES_CASES = [
+    # 18 tiles: fewer than any grid has cores, one slot per core.
+    (3, 70, 2, ([70, 33, 1], [5, 64, 69])),
+    # 160 tiles: more than any grid has cores and not a multiple of them, so the
+    # cores split into two work groups and the slots are padded per core.
+    (2, 300, 8, ([300, 129], [17, 288])),
+]
+
+
 # Packed inputs take the tiled geometry on Blackhole, unpacked ones the per-point geometry; their
 # runtime args differ, so each is checked through a cache hit.
 @pytest.mark.parametrize("packed", [True, False], ids=["packed", "unpacked"])
-@pytest.mark.parametrize(
-    "B,Q,H,counts",
-    [
-        # 18 tiles: fewer than any grid has cores, one slot per core.
-        (3, 70, 2, ([70, 33, 1], [5, 64, 69])),
-        # 160 tiles: more than any grid has cores and not a multiple of them, so the
-        # cores split into two work groups and the slots are padded per core.
-        (2, 300, 8, ([300, 129], [17, 288])),
-    ],
-)
+@pytest.mark.parametrize("B,Q,H,counts", NUM_VALID_QUERIES_CASES, ids=["small", "large"])
 def test_fused_msda_v2_num_valid_queries_matches_reference_and_reuses_program(device, B, Q, H, counts, packed):
     """Rows below each batch's count match the reference, and changing the counts is a cache hit.
 
@@ -216,6 +216,58 @@ def test_fused_msda_v2_num_valid_queries_matches_reference_and_reuses_program(de
             if num_valid_queries is not None:
                 torch.testing.assert_close(full_got[b, :n], got[b, :n], rtol=0, atol=0)
     assert device.cache_entries_counter.total == 1
+
+
+# FusedMSDAOperation::max_host_valid_counts: the most batches whose valid counts the kernels take as a common arg.
+MAX_HOST_VALID_COUNTS = 1024
+# Eight levels, the most the op takes: the reader's other runtime args are at their largest next to the counts.
+EIGHT_LEVELS = [(4, 4)] * 8
+
+
+@pytest.mark.parametrize("path", ["v1", "v2-packed", "v2-unpacked"])
+def test_fused_msda_batch_past_host_counts_limit(device, path):
+    """Past MAX_HOST_VALID_COUNTS batches the kernels take no counts: every core derives its tiles from Q alone,
+    so every query of every batch is computed."""
+    B, Q, H = MAX_HOST_VALID_COUNTS + 1, 33, 1
+    if path == "v1":
+        value, loc, attn = _random_case(B, Q, H, len(EIGHT_LEVELS), 4, 32, EIGHT_LEVELS)
+        reference = _msda_reference(value, loc, attn, EIGHT_LEVELS)
+        out = ttnn.experimental.fused_msda(
+            _to_device(value, device), _to_device(loc, device), _to_device(attn, device), EIGHT_LEVELS
+        )
+    else:
+        tensors, spatial_shapes, reference = _num_valid_queries_case(
+            B, Q, H, seed=0, packed=path == "v2-packed", spatial_shapes=EIGHT_LEVELS
+        )
+        value_t, ref_t, off_t, attn_t = [_to_device(t, device) for t in tensors]
+        out = ttnn.experimental.fused_msda_from_offsets(
+            value_t, ref_t, off_t, attn_t, spatial_shapes, reference_mode="pillar"
+        )
+    _assert_close(reference, ttnn.to_torch(out).to(torch.float32))
+
+
+def test_fused_msda_v2_host_counts_at_limit(device, expect_error):
+    """A num_valid_queries list of MAX_HOST_VALID_COUNTS batches fits next to the kernels with eight levels, and
+    rows below each count match the reference; a list one batch longer is rejected for num_valid_queries_tensor."""
+    B, Q, H = MAX_HOST_VALID_COUNTS, 33, 1
+    counts = [b % (Q + 1) for b in range(B)]
+    tensors, spatial_shapes, reference = _num_valid_queries_case(B, Q, H, seed=0, spatial_shapes=EIGHT_LEVELS)
+    value_t, ref_t, off_t, attn_t = [_to_device(t, device) for t in tensors]
+    out = ttnn.experimental.fused_msda_from_offsets(
+        value_t, ref_t, off_t, attn_t, spatial_shapes, reference_mode="pillar", num_valid_queries=counts
+    )
+    got = ttnn.to_torch(out).to(torch.float32)
+    _assert_close(
+        torch.cat([reference[b, :n] for b, n in enumerate(counts)]),
+        torch.cat([got[b, :n] for b, n in enumerate(counts)]),
+    )
+
+    tensors, spatial_shapes, _ = _num_valid_queries_case(B + 1, Q, H, seed=1, spatial_shapes=EIGHT_LEVELS)
+    value_t, ref_t, off_t, attn_t = [_to_device(t, device) for t in tensors]
+    with expect_error(RuntimeError, f"covers at most {MAX_HOST_VALID_COUNTS} batches"):
+        ttnn.experimental.fused_msda_from_offsets(
+            value_t, ref_t, off_t, attn_t, spatial_shapes, reference_mode="pillar", num_valid_queries=[Q] * (B + 1)
+        )
 
 
 def _counts_tensor(counts, device=None, layout=ttnn.ROW_MAJOR_LAYOUT) -> ttnn.Tensor:

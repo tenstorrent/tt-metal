@@ -15,34 +15,24 @@
 #include <tt_stl/reflection.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-
-#include <unordered_map>
 
 namespace ttnn::operations::experimental::test {
 
 namespace metal_exp = tt::tt_metal::experimental;
 
 namespace {
-constexpr uint32_t kValidatorRemoteCBId = 31;
-constexpr uint32_t kValidatorScratchCBId = 30;
-
-// Everything both validator paths derive from the delivery target's topology plus the source
-// tensor's shape. Kept in one place because the whole point of the validator is that the host
-// re-derives the expected (receiver, block) -> tile mapping independently of the prefetcher; two
-// copies of that derivation could drift apart and start agreeing with a bug.
+// Everything the validator derives from the delivery target's topology plus the source tensor's
+// shape: the host re-derives the expected (receiver, block) -> tile mapping independently of the
+// prefetcher.
 struct ValidatorReceiverPlan {
     CoreCoord core;
     uint32_t bank_id;
@@ -67,26 +57,6 @@ struct ValidatorBankPlan {
     std::vector<std::pair<uint32_t, std::vector<CoreCoord>>> bank_receivers;
     uint32_t num_senders = 0;
 };
-
-// A GlobalCircularBuffer's mapping is in factory order (a bank's senders adjacent, primary first),
-// so a bank's slab order is its senders' receivers concatenated in mapping order.
-ValidatorBankPlan bank_plan_from_factory_order_mapping(
-    const std::vector<std::pair<CoreCoord, CoreRangeSet>>& sr_mapping) {
-    ValidatorBankPlan plan;
-    plan.num_senders = static_cast<uint32_t>(sr_mapping.size());
-    std::unordered_map<uint32_t, size_t> index_of_bank;
-    for (const auto& [sender_logical, receivers] : sr_mapping) {
-        const auto bank_id = static_cast<uint32_t>(sender_logical.x);
-        auto [it, inserted] = index_of_bank.try_emplace(bank_id, plan.bank_receivers.size());
-        if (inserted) {
-            plan.bank_receivers.emplace_back(bank_id, std::vector<CoreCoord>{});
-        }
-        auto& cores = plan.bank_receivers[it->second].second;
-        const auto sender_cores = corerange_to_cores(receivers, std::nullopt, /*row_wise=*/true);
-        cores.insert(cores.end(), sender_cores.begin(), sender_cores.end());
-    }
-    return plan;
-}
 
 // The bank_to_receivers a set of pipes was created from: the factory splits each bank's receivers,
 // in row-major order, across that bank's senders, so that order is the bank's slab order whatever
@@ -244,158 +214,6 @@ uint32_t lead_block_for(const std::vector<uint32_t>& rotation, uint32_t ring_pos
     return rotation[ring_pos];
 }
 }  // namespace
-
-void DramPrefetcherValidatorDeviceOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
-    TT_FATAL(attrs.num_layers > 0, "num_layers must be > 0");
-    const auto* tensor_buffer = tensor_args.source_tensor.buffer();
-    TT_FATAL(tensor_buffer != nullptr, "source_tensor must be on device");
-    TT_FATAL(tensor_buffer->is_dram(), "source_tensor must be a DRAM buffer");
-    TT_FATAL(attrs.global_cb.has_value(), "global_cb required");
-    TT_FATAL(attrs.global_cb->receiver_cores().num_cores() > 0, "GCB has no receiver cores");
-
-    const auto& sr_mapping = attrs.global_cb->sender_receiver_core_mapping();
-    TT_FATAL(!sr_mapping.empty(), "GCB has no senders");
-}
-
-void DramPrefetcherValidatorDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {}
-
-DramPrefetcherValidatorDeviceOperation::spec_return_value_t
-DramPrefetcherValidatorDeviceOperation::compute_output_specs(const operation_attributes_t&, const tensor_args_t&) {
-    return std::vector<tt::tt_metal::TensorSpec>{};
-}
-
-DramPrefetcherValidatorDeviceOperation::tensor_return_value_t
-DramPrefetcherValidatorDeviceOperation::create_output_tensors(const operation_attributes_t&, const tensor_args_t&) {
-    return std::vector<ttnn::Tensor>{};
-}
-
-ttsl::hash::hash_t DramPrefetcherValidatorDeviceOperation::compute_program_hash(
-    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
-    // Everything create_at reads has to be keyed, because override_runtime_arguments is a no-op here.
-    // The whole GlobalCircularBuffer goes in rather than just its config address: the sender/receiver
-    // core mapping becomes the kernels' core ranges and their compile- and runtime args, and the size
-    // and buffer type set the CB geometry, none of which a recycled config address distinguishes.
-    // On the tensor side, create_at derives k_tiles, total_n_tiles, n_per_recv_tiles, is_recv_contig,
-    // tile_bytes and the CB page sizes from the real shape, tile and memory config, and emits
-    // TensorAccessorArgs as compile-time args, so the address alone is not a sufficient identity.
-    const auto* tensor_buffer = &tensor_args.source_tensor.mesh_buffer();
-    const tt::DataFormat dataformat = tt::tt_metal::datatype_to_dataformat_converter(tensor_args.source_tensor.dtype());
-    return ttsl::hash::hash_objects_with_default_seed(
-        ttsl::hash::type_hash<DramPrefetcherValidatorDeviceOperation>,
-        attrs.num_layers,
-        attrs.print_stride,
-        attrs.streaming,
-        attrs.rotation,
-        attrs.global_cb.has_value() ? std::hash<tt::tt_metal::experimental::GlobalCircularBuffer>{}(*attrs.global_cb)
-                                    : std::size_t{0},
-        // std::hash covers the GCB's structure (core mapping, size, buffer type) but not which
-        // allocation it is. The remote CB is created against the GCB and bakes both of these addresses
-        // at build time, and UpdateDynamicCircularBufferAddress refuses to re-point a GCB-backed CB, so
-        // two same-shaped GCBs at different allocations must not share a program.
-        static_cast<uint64_t>(attrs.global_cb.has_value() ? attrs.global_cb->buffer_address() : 0),
-        static_cast<uint64_t>(attrs.global_cb.has_value() ? attrs.global_cb->config_address() : 0),
-        static_cast<uint64_t>(tensor_buffer != nullptr ? tensor_buffer->address() : 0),
-        static_cast<uint32_t>(dataformat),
-        tensor_args.source_tensor.tensor_spec().page_config(),
-        tensor_args.source_tensor.padded_shape(),
-        tensor_args.source_tensor.memory_config());
-}
-
-ttnn::device_operation::CachedProgram<DramPrefetcherValidatorDeviceOperation::ProgramFactory::shared_variables_t>
-DramPrefetcherValidatorDeviceOperation::ProgramFactory::create_at(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinate& /*mesh_coordinate*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& /*tensor_return_value*/) {
-    using namespace tt::tt_metal;
-
-    const auto& source_tensor = tensor_args.source_tensor;
-    const auto& global_cb = operation_attributes.global_cb.value();
-
-    const ValidatorGeometry geom = compute_validator_geometry(
-        source_tensor, bank_plan_from_factory_order_mapping(global_cb.sender_receiver_core_mapping()));
-    const CoreRangeSet receiver_cores = global_cb.receiver_cores();
-
-    Program program = CreateProgram(*source_tensor.device());
-
-    // Receiver-side remote CB: wait_front/pop_front units are one full per-receiver block.
-    CircularBufferConfig remote_cfg(geom.page_bytes_per_recv);
-    remote_cfg.remote_index(kValidatorRemoteCBId)
-        .set_page_size(geom.page_bytes_per_recv)
-        .set_data_format(geom.dataformat);
-    tt::tt_metal::experimental::CreateCircularBuffer(program, receiver_cores, remote_cfg, global_cb);
-
-    // Scratch CB: holds the expected page bytes during a single block comparison.
-    CircularBufferConfig scratch_cfg(geom.page_bytes_per_recv, {{kValidatorScratchCBId, geom.dataformat}});
-    scratch_cfg.set_page_size(kValidatorScratchCBId, geom.page_bytes_per_recv);
-    CreateCircularBuffer(program, receiver_cores, scratch_cfg);
-
-    // Compile-time args: scalars, then the TensorAccessor args for the source tensor.
-    std::vector<uint32_t> compile_args = {
-        kValidatorRemoteCBId,
-        kValidatorScratchCBId,
-        operation_attributes.num_layers,
-        geom.num_blocks,
-        geom.num_senders,
-        operation_attributes.print_stride,
-        operation_attributes.streaming ? 1u : 0u,
-    };
-    TensorAccessorArgs(source_tensor.mesh_tensor()).append_to(compile_args);
-
-    KernelHandle kernel_id = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/gcb_validator_receiver.cpp",
-        receiver_cores,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = compile_args});
-
-    const uint32_t bank_base_addr = static_cast<uint32_t>(source_tensor.mesh_buffer().address());
-    for (const auto& plan : geom.receivers) {
-        const std::vector<uint32_t> rt_args = {
-            plan.bank_id,
-            plan.bank_local_recv,
-            bank_base_addr,
-            geom.k_block_w_tiles,
-            geom.total_n_tiles,
-            geom.n_per_recv_tiles,
-            plan.ring_pos * geom.n_per_recv_tiles,
-            lead_block_for(operation_attributes.rotation, plan.ring_pos),
-        };
-        SetRuntimeArgs(program, kernel_id, plan.core, rt_args);
-    }
-
-    return {std::move(program), shared_variables_t{}};
-}
-
-void DramPrefetcherValidatorDeviceOperation::ProgramFactory::override_runtime_arguments(
-    cached_mesh_workload_t& /*cached_workload*/,
-    const operation_attributes_t& /*attrs*/,
-    const tensor_args_t& /*tensor_args*/,
-    tensor_return_value_t& /*tensor_return_value*/) {
-    // Nothing to override — buffer address is part of the cache key via compute_program_hash.
-}
-
-void test_dram_prefetcher_validator(
-    tt::tt_metal::distributed::MeshDevice* /*mesh_device*/,
-    const ttnn::Tensor& source_tensor,
-    uint32_t num_layers,
-    uint32_t print_stride,
-    const tt::tt_metal::experimental::GlobalCircularBuffer& global_cb,
-    bool streaming,
-    const std::vector<uint32_t>& rotation) {
-    using OperationType = DramPrefetcherValidatorDeviceOperation;
-    OperationType::operation_attributes_t attrs{
-        .num_layers = num_layers,
-        .print_stride = print_stride,
-        .global_cb = global_cb,
-        .streaming = streaming,
-        .rotation = rotation,
-    };
-    OperationType::tensor_args_t tensor_args{.source_tensor = source_tensor};
-    ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
-}
 
 tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_workload(
     tt::tt_metal::distributed::MeshDevice* mesh_device,

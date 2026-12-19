@@ -5,7 +5,7 @@
 """Push-bandwidth bench: Tensor prefetcher vs worker-core prefetcher.
 
 Mirrors `test_prefetcher_BH_bench.py`'s shape parametrization, but swaps the
-matmul receiver for `ttnn.experimental.test_dram_prefetcher_consumer` — a discard receiver
+matmul receiver for `ttnn.experimental.test_tensor_prefetcher_pipe_consumer` — a discard receiver
 that does `wait_front(1) + pop_front(1)` in a loop and throws the data
 away. This isolates the prefetcher's push bandwidth from receiver-side
 compute (no matmul, no L1 budget for matmul CBs).
@@ -25,7 +25,7 @@ binary to DRAM (incompatible with trace capture); subsequent calls with
 the same args reuse the cached workload and skip that write — so the
 warmup call outside the trace is what makes capture-then-replay legal.
 
-For the worker-core path the GCB sender/receiver mapping comes from
+For the worker-core path the sender/receiver mapping comes from
 prefetcher_bh_mapping.py, and a sub-device pins the consumer to
 the receivers so it doesn't collide with dispatch cores.
 
@@ -377,8 +377,7 @@ def test_bw_tensor_prefetcher_streaming(device, op_name, shape):
     indirect=True,
 )
 @pytest.mark.parametrize("op_name,shape", LLAMA_SHAPES)
-@pytest.mark.parametrize("transport", ["gcb", "pipe"])
-def test_bw_workercore_prefetcher(device, op_name, shape, transport):
+def test_bw_workercore_prefetcher(device, op_name, shape):
     """Worker-core prefetcher → discard receiver. Same shape as test_bw_dram_core:
     prefetcher enqueued ONCE outside the trace with `num_layers = trace_repeats + 1`,
     one warmup consumer call (drains 1 layer, primes the cached workload), then trace
@@ -386,9 +385,8 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     consumer to the receivers to avoid dispatch-core collision. Sender/receiver
     layout from `tests/ttnn/unit_tests/operations/transformers/prefetcher_bh_mapping.py`.
 
-    `transport` delivers through a GlobalCircularBuffer or through one worker-sender PrefetcherPipe
-    per sender, each one layer deep per receiver; both discard receivers wait and pop one page at a
-    time.
+    Delivers through one worker-sender PrefetcherPipe per sender, each one layer deep per receiver;
+    the discard receivers wait and pop one page at a time.
     """
     _apply_shape(shape)
     if device.dram_grid_size().x != 8:
@@ -443,22 +441,16 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     receiver_sub_device_id = ttnn.SubDeviceId(1)
     device.set_sub_device_stall_group([receiver_sub_device_id])
 
-    # Worker prefetcher validates max_tensor_size <= gcb.size(); size GCB to one full
-    # per-receiver tensor (= pages_per_layer * page_size). The pipes' rings match it.
-    gcb_size = pages_per_layer * page_size
-    if transport == "gcb":
-        target = dict(global_cb=ttnn.create_global_circular_buffer(device, sender_receiver_mapping, gcb_size))
-        consume_layer = ttnn.experimental.test_dram_prefetcher_consumer
-    else:
-        pipe_space = ttnn.experimental.create_prefetcher_pipe_space(
-            device,
-            sender_cores=sender_core_range_set,
-            receiver_domain=receiver_core_range_set,
-            ring_size=gcb_size,
-            max_receivers_per_pipe=_NUM_RECV_PER_BANK,
-        )
-        target = dict(prefetcher_pipes=pipe_space.create_pipes(sender_receiver_mapping))
-        consume_layer = ttnn.experimental.test_tensor_prefetcher_pipe_consumer
+    # Size each pipe's ring to one full per-receiver tensor (= pages_per_layer * page_size).
+    pipe_space = ttnn.experimental.create_prefetcher_pipe_space(
+        device,
+        sender_cores=sender_core_range_set,
+        receiver_domain=receiver_core_range_set,
+        ring_size=pages_per_layer * page_size,
+        max_receivers_per_pipe=_NUM_RECV_PER_BANK,
+    )
+    target = dict(prefetcher_pipes=pipe_space.create_pipes(sender_receiver_mapping))
+    consume_layer = ttnn.experimental.test_tensor_prefetcher_pipe_consumer
 
     tt_weight = _build_weight(device, num_senders)
 
@@ -504,7 +496,7 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     bw_total = _gbps(bytes_total, elapsed)
     bw_per_recv = bw_total / _RING_SIZE
     logger.info(
-        f"[workercore_bw][{transport}][{op_name}] trace_elapsed={elapsed * 1e3:.2f}ms "
+        f"[workercore_bw][{op_name}] trace_elapsed={elapsed * 1e3:.2f}ms "
         f"bytes_per_recv={bytes_per_recv / 1e6:.1f}MB total_bytes={bytes_total / 1e9:.2f}GB "
         f"aggregate_bw={bw_total:.2f} GB/s per_recv_bw={bw_per_recv:.3f} GB/s"
     )

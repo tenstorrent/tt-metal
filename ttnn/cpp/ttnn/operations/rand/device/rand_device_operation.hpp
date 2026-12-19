@@ -12,8 +12,7 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/distributed/tensor_topology.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::rand {
 
@@ -49,18 +48,22 @@ struct RandDeviceOperation {
     using tensor_return_value_t = Tensor;
 
     struct RandProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& output,
-            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+        // The devices' programs differ only in the compute kernel's per-core seeds (offset by the device's shard
+        // index), so each range runs one program with those seeds as per-device run args.
+        static constexpr bool uses_per_device_run_args = true;
 
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
-            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
+
+        // Re-applies the hash-excluded seeds and bounds, and the output binding, once per range on every cache hit.
+        static ttnn::device_operation::RangeRunArgs override_runtime_arguments(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& output,
+            const ttnn::MeshCoordinateRange& range);
     };
     using program_factory_t = std::variant<RandProgramFactory>;
 

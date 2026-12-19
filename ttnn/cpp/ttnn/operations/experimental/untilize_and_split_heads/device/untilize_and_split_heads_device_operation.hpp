@@ -6,10 +6,11 @@
 
 #include <cstdint>
 #include <optional>
+#include <variant>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -36,8 +37,12 @@ struct UntilizeAndSplitHeadsDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& attrs, const tensor_args_t& tensor_args, tensor_return_value_t& output);
+    // The page split derives from the hashed shape, so a cache hit only refreshes the tensor bindings.
+    struct UntilizeAndSplitHeadsProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& attrs, const tensor_args_t& tensor_args, tensor_return_value_t& output);
+    };
+    using program_factory_t = std::variant<UntilizeAndSplitHeadsProgramFactory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
