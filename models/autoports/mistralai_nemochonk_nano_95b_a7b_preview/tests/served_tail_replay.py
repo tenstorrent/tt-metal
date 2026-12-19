@@ -24,7 +24,8 @@ Not replayed: the prefix cache's GDP snapshot save / restore around a prefill (g
 Every decode prints a STEP line; HANG after NEMO_REPRO_HANG_S (default 90) s without progress (served_hang_repro's
 watchdog), so the devjob stall triage runs against the live process (TT_METAL_INSPECTOR_RPC=1 for callstacks).
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.served_tail_replay STEPS_JSONL [--host]
-(--host: the host pass only, no ttnn import)"""
+(--host: the host pass only, no ttnn import). Bisect: NEMO_TAIL_DECODES=0 skips the tail; NEMO_TAIL_STRESS_POS=P
+runs the stress from fresh rows at ~P (same live count) instead of the log's end state."""
 import json
 import math
 import os
@@ -215,7 +216,7 @@ def drive(st, recs, dog=None, carry=None):
 def host_pass(recs, ntail):
     """(k0, live rows at k0 [(id, pos, slot)], next_id, carry, max position per id, host notes)"""
     dec = [i for i, r in enumerate(recs) if r["f"] == "decode_forward"]
-    k0 = dec[max(0, len(dec) - ntail)]
+    k0 = dec[max(0, len(dec) - ntail)] if ntail > 0 else len(recs)
     st = State()
     carry = drive(st, recs[:k0])
     live = [(r["id"], r["pos"], st.slot_of[r["id"]]) for r in st.rows]
@@ -383,6 +384,17 @@ def main():
         drive(st, recs[k0:], dog, carry)
         print(f"RES tail replayed: {st.nstep} decode steps in {time.perf_counter() - t:.0f} s, NOTEs {st.notes}, "
               f"no hang", flush=True)
+        spos = int(os.environ.get("NEMO_TAIL_STRESS_POS", "0"))
+        if spos:  # bisect position vs re-capture: the same live count, fresh rows at about spos
+            n = max(2, len(st.rows))
+            while st.rows:
+                st.release(len(st.rows) - 1)
+            for i in range(n):
+                p0 = spos + 64 * i
+                st.prefill([(p0 - 1) // BLOCK * BLOCK], [p0], [i])
+            st.rows = sorted(st.rows, key=lambda r: st.slot_of[r["id"]])
+            st.gone_pos = spos
+            print(f"RES stress rows reset to {[r['pos'] for r in st.rows]} (NEMO_TAIL_STRESS_POS)", flush=True)
         cycles = int(os.environ.get("NEMO_TAIL_CYCLES", "6000"))
         rc = stress(st, dog, cycles, int(os.environ.get("NEMO_TAIL_K", "3")),
                     float(os.environ.get("NEMO_TAIL_MAX_S", "5400")))
