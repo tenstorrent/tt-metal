@@ -1,4 +1,4 @@
-Current item: isolate the effect of lowering precision in each stage after visit 24 | started 2026-12-19 02:20:45 UTC | next: compare scored text after 32768 tokens | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: correct the split reader cursor for sharded router columns | started 2026-12-19 02:24:34 UTC | next: check the scaled full and partial long replays | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 399 completed jobs through 2026-12-19 01:56:58 UTC. Total 9.5604 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 410 completed jobs through 2026-12-19 02:23:35 UTC. Total 9.9743 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 01:57:02 UTC
+## Run cost at 2026-12-19 02:23:52 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$938.0813 API-equivalent · 1,757,019,173 tokens
+$980.0633 API-equivalent · 1,835,568,872 tokens
 
-10.5754 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.0225 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1747374321 | 1733574046 | 0 | 3324679 | 1750699000 | 936.8190 | 51.4422 |
+| gpt-6.3-astra | 1825784940 | 1811319602 | 0 | 3463759 | 1829248699 | 978.8009 | 53.6041 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
+| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 708719247 | 703016926 | 0 | 1263570 | 709982817 | 377.3681 | 10.5754 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 383648542 | 380389886 | 0 | 764853 | 384413395 | 208.8193 | 10.5632 |
+| main | 741701866 | 735756722 | 0 | 1315428 | 743017294 | 394.4810 | 11.0225 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 395780303 | 392468810 | 0 | 778429 | 396558732 | 214.6166 | 11.0141 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 376952966 | 374202224 | 0 | 730744 | 377683710 | 200.9166 | 10.3804 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 396037155 | 393093520 | 0 | 766254 | 396803409 | 211.4366 | 10.8247 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 164209701 | 162967801 | 0 | 374056 | 164583757 | 90.0846 | 6.4065 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.5478 |
-| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 178421751 | 177003341 | 0 | 412192 | 178833943 | 98.6363 | 6.8102 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.9638 |
+| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -333,8 +333,17 @@ $938.0813 API-equivalent · 1,757,019,173 tokens
 | screen signed scaled projections and compact history on both short corpora | 5541545 | 5468462 | 0 | 6555 | 5548100 | 3.0342 | 0.0652 |
 | isolate 8-row SDPA geometry from scaled projection operands | 8336042 | 8285158 | 0 | 11689 | 8347731 | 4.1887 | 0.0553 |
 | test dense signed scaled QKV after the paired-cache boundary | 6303625 | 6257881 | 0 | 11189 | 6314814 | 3.3167 | 0.0490 |
-| share the immutable router weights across prefill rows | 2831891 | 2770599 | 0 | 5745 | 2837636 | 1.8284 | 0.0288 |
-| Total (elapsed) | 1753658187 | 1739715339 | 0 | 3360986 | 1757019173 | 938.0813 | 10.5754 |
+| share the immutable router weights across prefill rows | 8566739 | 8457141 | 0 | 13131 | 8579870 | 4.7849 | 0.0546 |
+| compare transition points on real 32K histories with identical weight allocation | 5648025 | 5605529 | 0 | 11946 | 5659971 | 3.0600 | 0.0305 |
+| parallelize masked router projections and selection for short prefill | 5850016 | 5800175 | 0 | 11525 | 5861541 | 3.1798 | 0.0455 |
+| fold two and four short rows directly from contiguous stripe transfers | 6915753 | 6863756 | 0 | 12146 | 6927899 | 3.6473 | 0.0468 |
+| audit prompt and generated precision separately over the cache sweep | 5290783 | 5247489 | 0 | 7532 | 5298315 | 2.7466 | 0.0309 |
+| localize the attention completion signal to the six head reducers | 19778880 | 19671970 | 0 | 28432 | 19807312 | 9.8613 | 0.0773 |
+| screen the changed MoE reduction across all visits at tight L1 | 8840400 | 8733091 | 0 | 21064 | 8861464 | 5.1943 | 0.0618 |
+| check prefetch of tiny attention terms and direct B2 and B4 assembly | 9104658 | 9029259 | 0 | 17074 | 9121732 | 4.8979 | 0.0512 |
+| issue eight contiguous router products at once on prefill | 4495773 | 4459967 | 0 | 10794 | 4506567 | 2.5022 | 0.0254 |
+| isolate the effect of lowering precision in each stage after visit 24 | 6751483 | 6647778 | 0 | 11181 | 6762664 | 3.9360 | 0.0519 |
+| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
 
 <!-- /measured-costs -->
 
@@ -3524,3 +3533,23 @@ At 891a33f7e3d both native B2/4 TRISC1 builds passed the relocation check. All 1
 **Contiguous router products.** At 2048 the 64 active workers each make two passes of 4 × 8 × 72 HiFi4 matmuls, 218.45 µs at 64 cycles per tile vs 1494.69 µs measured with one copy. Moving the repeated 604 MB on chip may already dominate. Issue eight K steps per call with the same partial registers and plane order, targeting 80–200 µs per visit at 2048 and 20–60 µs at 128. Estimate .045 agent h plus .02 device h. At e055f7dd3ac all 16 cache tests and all four TRISC1 loader checks passed.
 
 **One stage at a time.** At 596a74b267b the scaled shared bank with 24 paired visits matched 99.46% on the short text and 97.00% on the first SWE exchange. At 12 visits those values fell to 98.73% and 90.90%. Both matched 67/67 generated tokens. Test each of the three remaining dense computations independently on unpaired visits. All use the same weights and KV precision. Affected B1 ceilings from c97e3aa884e are at most 2.3 ms in the front and gates, 3.0 ms in attention and WO and 3.0 ms in the experts. In the compact middle test ordinary expert products, with up to half of the 2.448 s expert stage at 4096 affected, and repeat with the late controller and WO kept precise. Estimate .06 agent h, .09 device h. No production switches.
+
+#### Shared scaled QKV and late precision at 596a74b267b
+
+.0939 device h for all nine cases. Each cell reports mean KL / p95 KL / top-1 percent. Set changes include the first affected visit and position. The suffix dense moves the alternating signs from the accumulator to the input and uses the dense product after the split.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| split24 | 0.0011985 / 0.0025756 / 99.46 | 0.00057389 / 0.0018235 / 99.54 | 386 at 24,346 | 0.032784 / 0.037501 / 97.00 | 6.9311e-06 / 1.6015e-05 / 100.00 | 1084 at 24,387 |
+| split18 | 0.0011317 / 0.0045731 / 99.46 | 0.00071128 / 0.0021937 / 99.54 | 720 at 18,528 | 0.080149 / 0.20367 / 94.09 | 3.9269e-05 / 0.00013572 / 100.00 | 3214 at 18,42 |
+| split12 | 0.0025369 / 0.0081431 / 98.73 | 0.0014743 / 0.0051809 / 99.31 | 1463 at 14,285 | 0.11906 / 0.38489 / 90.90 | 8.0887e-05 / 0.00046683 / 100.00 | 6384 at 12,395 |
+| split6 | 0.0069692 / 0.017986 / 97.11 | 0.0036852 / 0.0093079 / 97.48 | 2992 at 6,568 | 0.24691 / 1.1578 / 86.40 | 0.00014775 / 0.00026108 / 100.00 | 10518 at 6,76 |
+| split24_dense | 0.0013881 / 0.0039094 / 99.10 | 0.00063604 / 0.0016121 / 99.31 | 518 at 24,95 | 0.038342 / 0.051193 / 96.62 | 1.0552e-05 / 3.8133e-05 / 100.00 | 1150 at 24,387 |
+| split18_dense | 0.0016424 / 0.0049025 / 99.46 | 0.00071763 / 0.0020709 / 99.77 | 671 at 19,539 | 0.08623 / 0.25176 / 93.53 | 1.4591e-05 / 6.2328e-05 / 100.00 | 3769 at 18,888 |
+| split12_dense | 0.0024021 / 0.0082611 / 98.92 | 0.0013852 / 0.0050517 / 99.77 | 1510 at 13,487 | 0.10663 / 0.4031 / 90.99 | 0.00023989 / 0.00037887 / 100.00 | 6643 at 12,395 |
+| split6_dense | 0.0033147 / 0.010541 / 98.55 | 0.0022698 / 0.0073345 / 99.08 | 1952 at 8,358 | 0.27682 / 1.4327 / 86.96 | 0.0002242 / 0.0012312 / 100.00 | 11392 at 6,111 |
+| mixed12_scaled | 0.00027143 / 0.00050775 / 100.00 | 9.9841e-05 / 0.00033882 / 100.00 | 122 at 26,293 | 0.0054062 / 0.0057793 / 99.16 | 1.2293e-06 / 4.2135e-06 / 100.00 | 335 at 25,712 |
+
+The first 67 generated positions all agreed on top-1 even with very different first-exchange errors, so retain the full diagnostics. Moving the switch earlier than 24 loses at least six points on the full exchange. Dense late QKV does not recover the regression. The mixed layout (12 expanded, 24 compact, 12 unpaired) with scaled QKV holds 100% on both reasoning sets and 99.16% on the full exchange. Ordinary signed QKV with that cache held 99.72%. Carry both to the long controls. At c3de2dae880 all 17 host tests passed, including the independent transitions and per-visit cache strides.
+
+**Sharded router reader offset.** At f0da56c5096 (.0056 device h) 1 and 17 rows were exact, with routing taking 54.60 and 70.94 µs. At 128, 635866 of 1179648 values differed from the single-step reference, max .005548. Each active owner on the four-column schedule publishes 72 pages into the 144-page activation ring CB7. The second data mover still calculated its offset for 32 rows per owner, where only a partial final block rotates the ring. This can mix the lower activation term of a reused expert with another wave. Compute the phase from the exact same group as the writer. The host check enumerates 55296 worker and length pairs and 221184 wave addresses. Repeat with no shared bank, one copy and four copies on two visits. Estimate .025 h agent and .035 h device.

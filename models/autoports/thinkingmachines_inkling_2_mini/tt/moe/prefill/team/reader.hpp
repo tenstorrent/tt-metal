@@ -109,6 +109,11 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             [[maybe_unused]] const uint32_t rows = get_arg_val<uint32_t>(5);
 #ifdef INK_MOE_ROUTER_PAIR
             constexpr uint32_t half = 0;
+#elif defined(INK_MOE_SHORT_COLUMNS)
+            // Each active column owner has published just one half
+            // of CB7 during routing. Both DM cores must agree which
+            // half holds the next pair of 16-row activation terms.
+            const uint32_t half = (worker / router_parts) * router_rows < rows ? 1 : 0;
 #else
             const uint32_t half = 32 * worker < rows && 32 * worker + 16 >= rows ? 1 : 0;
 #endif
