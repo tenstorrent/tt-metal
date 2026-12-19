@@ -1,4 +1,4 @@
-Current item: reuse each masked QKV tile across both input terms | started 2026-12-19 00:36:33 UTC | next: benchmark packed mask loads on 2048-row projections | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: size the 1M candidate with complete trace and sampler allocations | started 2026-12-19 00:39:06 UTC | next: test per-bucket feedback across physical page changes | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2939,3 +2939,7 @@ Both full and split schedules are queued. Next target the 2048-row QKV stage. Fo
 273546c8633 had no short route changes. KL .000001439/.000008195 and 100% top-1. The 1066-position SWE result .121865/.355678/92.87% had 4331 changed sets, first (9,300). No near-boundary improvement compared with f260648999a. Both sets of independent paths matched exactly. B1/B16 at 512 and 1024 took 22.0313/84.6171 ms and 22.0666/91.9351 ms. The 579 / 1066 prompts took .82485 / 1.34847 s. This build omitted the separate distributed-row and aligned-attention speedups, and spent about 64 s preparing the scaled banks. Keep the BF16 expert inputs unless a further comparison establishes an advantage.
 
 The paired QKV kernel compiled in all three TRISC modes. RVV group indices require literals even in fully unrolled loops. Four explicit field selections resolved the initial PACK error.
+
+#### Full pool with sampler and prompt traces
+
+Estimate .07 h tooling plus .07 h for a warmup covering B1/2/4/8/16, seven prompt widths and ten sampler traces. At 3aa27256d62, DRAM allocated per chip was 28,501,103,616 B with 5,140,756,480 B free using a 512 MiB trace region. A 128 MiB region frees 402,653,184 B. Add 4,840,226,816 B for a correction byte per element on all banks (or two bytes on half the banks), 226,885,632 B for unrounded raw history, 99,090,432 B for eight router planes, ~27 MB of packed logits, and an extra term for 768-wide gated vectors (~6.2 MB). That leaves about 344 MB before other changes to weights, transient allocations, decode contexts, and fragmentation. Measure the actual payload using the logical page widths, allocator headroom before and after all traces, and an async boundary crossing on noncontiguous users in each bucket. Test-only selection of the candidate flags, weights and physical shapes leaves the server configuration unchanged.
