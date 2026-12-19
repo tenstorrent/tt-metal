@@ -97,6 +97,12 @@ void kernel_main() {
     const uint32_t slice_Ht_per_core = ttnn::runtime_length::div_up(slice_Ht, mm_cores_y);
     const uint32_t mm_M_unit_blocks_per_core = ttnn::runtime_length::div_up(slice_Ht_per_core, mm_block_ht);
     const uint32_t input_batch_num_pages = slice_C * slice_Ht * input_tensor_Wt;
+#ifdef RS_SCATTER_ROWS
+    // Row scatter: each slice is slice_Ht / ring_size rows of the full width, from every N block.
+    const uint32_t rows_per_slice = slice_Ht / ring_size;
+    constexpr uint32_t mm_N_full_blocks_per_slice = (input_tensor_Wt + mm_N_full_block_wt - 1) / mm_N_full_block_wt;
+    constexpr uint32_t cols_before_actual_slice = 0;
+#endif
 
     constexpr uint32_t ct_idx = 19;  // [16]=mm_block_wt, [17]=fuse_mm_op (via FUSE_MM_OP_SIGNALER
                                      // define), [18]=mm_window_blocks
@@ -252,11 +258,20 @@ void kernel_main() {
                     const uint32_t addcmul_a_batch_pages = mm_cores_y * slice_Ht_per_core * slice_Wt;
 #endif
 
+#ifdef RS_SCATTER_ROWS
+                    const auto row_cores =
+                        get_row_slice_cores(actual_slice_idx, rows_per_slice, tiles_ht_per_core, mm_cores_y);
+                    const uint32_t slice_row_begin = actual_slice_idx * rows_per_slice;
+#ifdef FUSE_MM_OP_SIGNALER
+                    constexpr uint32_t mm_core_x_base = 0;  // every N block
+#endif
+#else
                     const auto [mm_N_full_blocks_per_slice, cols_before_actual_slice] =
                         get_slice_N_block_info(actual_slice_idx, slice_Wt, mm_N_full_block_wt);
 #ifdef FUSE_MM_OP_SIGNALER
                     // Producing MM core-x base for this ring slice
                     const uint32_t mm_core_x_base = (actual_slice_idx * slice_Wt) / mm_N_full_block_wt;
+#endif
 #endif
                     // Wait for the neighboring device's writer to signal that it has finished
                     // writing this chunk's tiles into our intermediate buffer.
@@ -270,7 +285,11 @@ void kernel_main() {
                          chunk_piece_idx++) {
                         uint32_t tile_row_in_mm_M_unit_block = 0;
                         uint32_t chunk_col_in_tiles = 0;
+#ifdef RS_SCATTER_ROWS
+                        uint32_t mm_core_idx = row_cores.first;
+#else
                         uint32_t mm_core_idx = 0;
+#endif
 #ifdef FUSE_MM_OP_SIGNALER
                         // core-x is constant across this chunk piece (one MM N-band)
                         const uint32_t mm_core_x = mm_core_x_base + chunk_piece_idx;
@@ -288,7 +307,11 @@ void kernel_main() {
                             chunk_col_in_tiles,
                             mm_core_idx,
                             effective_advance_by_tiles,
+#ifdef RS_SCATTER_ROWS
+                            row_cores.last,
+#else
                             last_mm_core_idx,
+#endif
                             effective_subchunk_size,
                             effective_chunk_width_in_tiles);
 
@@ -327,6 +350,20 @@ void kernel_main() {
                                     mm_block_ht,
                                     chunk_width_in_tiles);
 
+#ifdef RS_SCATTER_ROWS
+                                // slice_row / slice_col are the tile's row and column in the whole matrix.
+                                if (slice_row >= slice_row_begin && slice_row < slice_row_begin + rows_per_slice &&
+                                    slice_col < input_tensor_Wt) {
+                                    const uint32_t global_tile_idx = slice_row * input_tensor_Wt + slice_col;
+                                    uint32_t input_tile_id = global_tile_idx;
+                                    if constexpr (mm_window_blocks > 0) {
+                                        input_tile_id = (mm_core_idx * (mm_window_blocks * mm_block_ht) +
+                                                         (m_block_iter % mm_window_blocks) * mm_block_ht +
+                                                         tile_row_in_mm_M_unit_block) *
+                                                            input_tensor_Wt +
+                                                        slice_col;
+                                    }
+#else
                                 if (slice_row < slice_Ht && slice_col >= cols_before_actual_slice &&
                                     slice_col < cols_before_actual_slice + slice_Wt) {
                                     const uint32_t col_in_slice = slice_col - cols_before_actual_slice;
@@ -350,6 +387,7 @@ void kernel_main() {
                                             slice_Wt,
                                             input_tensor_Wt);
                                     }
+#endif
 #ifdef FUSE_MM_OP_SIGNALER
                                     // Per-tile gate: block until the MM core (row-major id) that produced this tile
                                     const uint32_t mm_core_id = mm_core_idx * mm_cores_x + mm_core_x;
