@@ -42,6 +42,22 @@ if(ENABLE_DISTRIBUTED)
                 ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
     )
 
+    # The rank program of tests/scripts/multihost/repro_mpi_shm_leak.sh: opens a MeshDevice, then faults or holds it.
+    add_executable(shm_leak_rank multiprocess/shm_leak_rank.cpp)
+    target_link_libraries(
+        shm_leak_rank
+        PRIVATE
+            tt_metal
+            OpenMPI::MPI
+    )
+    target_include_directories(shm_leak_rank PRIVATE "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>")
+    set_target_properties(
+        shm_leak_rank
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+
     # The rank program of test_rank_cpu_affinity.py: reports the CPUs tt-run binds it to.
     find_package(Threads REQUIRED)
     add_executable(rank_cpu_affinity_probe multiprocess/rank_cpu_affinity_probe.cpp)
